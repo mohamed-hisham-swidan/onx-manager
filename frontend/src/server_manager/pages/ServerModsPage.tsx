@@ -24,6 +24,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import { TableSkeleton } from "@/components/Skeleton";
 import { toast } from "@/stores/toastStore";
+import { useOperationStore } from "@/operations/stores/operationStore";
 import { useLastUsedServerStore } from "@/stores/lastUsedServerStore";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { ModpackInstallWizardModal } from "@/server_manager/components/p55";
@@ -33,6 +34,25 @@ const PAGE_SIZE = 15;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Action failed";
+}
+
+function ModIcon({ iconUrl, name }: { iconUrl?: string | null; name: string }) {
+  const [failed, setFailed] = useState(false);
+  if (iconUrl && !failed) {
+    return (
+      <img
+        src={iconUrl}
+        alt={`${name} icon`}
+        onError={() => setFailed(true)}
+        className="h-10 w-10 shrink-0 rounded-lg bg-surface-page object-cover border border-border-subtle"
+      />
+    );
+  }
+  return (
+    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-surface-page text-text-muted border border-border-subtle">
+      <Icon name="plugin" size={24} />
+    </div>
+  );
 }
 
 function ClientOnlyBadge({ warning }: { warning?: string | null }) {
@@ -403,7 +423,10 @@ export function ServerModsPage() {
                   type="button"
                   data-testid="open-modpack-wizard-btn"
                   disabled={isMainProtected || !canManagePlugins}
-                  onClick={() => setIsModpackWizardOpen(true)}
+                  onClick={() => {
+                    useOperationStore.getState().closeDrawer();
+                    setIsModpackWizardOpen(true);
+                  }}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 py-2 text-sm font-medium text-text-primary transition-colors hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                 >
                   <Icon name="download" size={16} />
@@ -618,17 +641,7 @@ export function ServerModsPage() {
                     >
                       <td className="px-4 py-3">
                         <div className="flex items-start gap-3">
-                          {m.icon_url ? (
-                            <img
-                              src={m.icon_url}
-                              alt={`${m.name} icon`}
-                              className="h-10 w-10 shrink-0 rounded-lg bg-surface-page object-cover border border-border-subtle"
-                            />
-                          ) : (
-                            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-surface-page text-text-muted border border-border-subtle">
-                              <Icon name="plugin" size={24} />
-                            </div>
-                          )}
+                          <ModIcon iconUrl={m.icon_url} name={m.name} />
                           <div>
                             <div className="flex flex-wrap items-center gap-2">
                               <p className="font-medium text-text-primary">{m.name}</p>

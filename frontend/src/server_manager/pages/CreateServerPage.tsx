@@ -30,16 +30,18 @@ export function CreateServerPage() {
   const [step, setStep] = useState<Step>("software");
   const [softwareList, setSoftwareList] = useState<SoftwareInfo[]>([]);
   const [data, setData] = useState<WizardData>(INITIAL_DATA);
+  const [versionsRetryKey, setVersionsRetryKey] = useState(0);
   const [versionsState, setVersionsState] = useState<{
-    serverType: string;
+    key: string;
     versions: string[];
     error: boolean;
   }>({
-    serverType: "",
+    key: ":0",
     versions: [],
     error: false,
   });
-  const versionsLoading = versionsState.serverType !== data.serverType;
+  const expectedVersionsKey = `${data.serverType}:${versionsRetryKey}`;
+  const versionsLoading = Boolean(data.serverType) && versionsState.key !== expectedVersionsKey;
   const [error, setError] = useState("");
   const [createdId, setCreatedId] = useState("");
   const [createdSnapshot, setCreatedSnapshot] = useState<ProvisioningSnapshot | null>(null);
@@ -124,24 +126,25 @@ export function CreateServerPage() {
   useEffect(() => {
     const serverType = data.serverType;
     if (!serverType) return;
+    const key = `${serverType}:${versionsRetryKey}`;
     let cancelled = false;
     api
       .listSoftwareVersions(serverType)
       .then((v) => {
         if (cancelled) return;
-        setVersionsState({ serverType, versions: v, error: false });
+        setVersionsState({ key, versions: v, error: false });
         if (v.length > 0) {
           setData((d) => (d.minecraftVersion ? d : { ...d, minecraftVersion: v[0] }));
         }
       })
       .catch(() => {
         if (cancelled) return;
-        setVersionsState({ serverType, versions: [], error: true });
+        setVersionsState({ key, versions: [], error: true });
       });
     return () => {
       cancelled = true;
     };
-  }, [api, data.serverType]);
+  }, [api, data.serverType, versionsRetryKey]);
 
   const portFetchedRef = useRef(false);
   useEffect(() => {
@@ -469,6 +472,12 @@ export function CreateServerPage() {
             softwareList={visibleSoftwareList}
             selected={data.serverType}
             onSelect={(t) => {
+              const shouldRefetchSame =
+                data.serverType === t &&
+                (versionsState.error || versionsState.versions.length === 0);
+              if (shouldRefetchSame) {
+                setVersionsRetryKey((k) => k + 1);
+              }
               update({
                 serverType: t,
                 minecraftVersion: "",
@@ -492,6 +501,7 @@ export function CreateServerPage() {
             setStep("config");
           }}
           onBack={() => setStep("software")}
+          onRetry={() => setVersionsRetryKey((k) => k + 1)}
         />
       )}
 

@@ -11,6 +11,7 @@ import {
 } from "@/stores/wsStore";
 import { ConnectionState } from "@/websocket/types";
 import { useClipboard } from "@/hooks/useClipboard";
+import { isAttentionStatus, useAttentionAckStore } from "@/stores/attentionAckStore";
 import { Icon } from "@/components/ui/Icon";
 import { CrashReportViewerModal } from "./CrashReportViewerModal";
 import {
@@ -48,6 +49,7 @@ interface ServerConsoleProps {
   compactHeader?: boolean;
   canConsole?: boolean;
   uptimeSeconds?: number | null;
+  updatedAt?: string | null;
 }
 
 function renderHighlightedText(text: string, query: string): ReactNode {
@@ -119,6 +121,7 @@ export function ServerConsole({
   compactHeader = false,
   canConsole = true,
   uptimeSeconds,
+  updatedAt,
 }: ServerConsoleProps) {
   const isBranchMode = Boolean(branch && branch !== "main");
   const displayAddress = host ? (port ? `${host}:${port}` : host) : null;
@@ -194,6 +197,19 @@ export function ServerConsole({
     }
     prevConnectionStateRef.current = connectionState;
   }, [connectionState, syncMissedTail]);
+
+  const acknowledgeAttention = useAttentionAckStore((s) => s.acknowledge);
+  const clearAttention = useAttentionAckStore((s) => s.clearServer);
+
+  // Dismiss the dashboard attention notification when the console displays an active crash/attention state
+  useEffect(() => {
+    if (!serverId || isBranchMode || !serverStatus) return;
+    if (isAttentionStatus(serverStatus)) {
+      acknowledgeAttention(serverId, serverStatus, updatedAt ?? "");
+    } else if (serverStatus === "starting" || serverStatus === "running") {
+      clearAttention(serverId);
+    }
+  }, [serverId, isBranchMode, serverStatus, updatedAt, acknowledgeAttention, clearAttention]);
 
   // Clear stale crash/offline console lines immediately when server transitions into starting
   const prevServerStatusRef = useRef(serverStatus);

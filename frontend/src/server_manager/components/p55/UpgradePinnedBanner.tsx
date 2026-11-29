@@ -7,7 +7,9 @@ import { useOperationStore } from "@/operations/stores/operationStore";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
+import { formatUpgradeStatus } from "@/server_manager/utils/versioningFormat";
 import { toast } from "@/stores/toastStore";
+import { useUIStore } from "@/stores/uiStore";
 
 export interface UpgradePinnedBannerProps {
   serverId: string;
@@ -78,6 +80,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
   const navigate = useNavigate();
   const branchCtx = useServerBranchContext();
   const queryClient = useQueryClient();
+  const changeVersionOpen = useUIStore((s) => s.changeVersionOpen);
   const hasUpgradeApi = typeof api.listServerUpgrades === "function";
 
   const upgradesQuery = useQuery({
@@ -222,6 +225,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
   }
 
   const isPinned = active.status === "active_pinned" && active.pinned_until_confirm;
+  // (changeVersionOpen is read at the top of the component)
   const overdue = data?.reminder_72h_overdue || active.reminder_72h_overdue;
 
   if (!isPinned) {
@@ -377,7 +381,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                     : "Change Version in Progress"}
                 </h3>
                 <span className="inline-flex items-center rounded-full border border-border-default bg-surface-card px-2 py-0.5 font-mono text-[10px] font-semibold text-text-secondary">
-                  {active.status}
+                  {formatUpgradeStatus(active.status)}
                 </span>
               </div>
               <p className="text-xs text-text-secondary">
@@ -519,6 +523,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                 Apply to Live
               </Button>
             )}
+            {!changeVersionOpen && (
             <Button
               type="button"
               data-testid="banner-resume-upgrade-btn"
@@ -533,6 +538,8 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
             >
               Resume
             </Button>
+            )}
+            {active.status !== "applying" && (
             <Button
               type="button"
               data-testid="banner-discard-upgrade-btn"
@@ -547,6 +554,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
             >
               Discard
             </Button>
+            )}
           </div>
         </div>
       </div>

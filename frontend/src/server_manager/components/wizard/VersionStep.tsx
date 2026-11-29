@@ -21,6 +21,7 @@ interface VersionStepProps {
   selected: string;
   onSelect: (v: string) => void;
   onBack: () => void;
+  onRetry?: () => void;
 }
 
 export function VersionStep({
@@ -31,6 +32,7 @@ export function VersionStep({
   selected,
   onSelect,
   onBack,
+  onRetry,
 }: VersionStepProps) {
   const isForge = serverType === "forge";
   const [edition, setEdition] = useState<ForgeEdition>(() => {
@@ -204,7 +206,10 @@ export function VersionStep({
       )}
 
       {error ? (
-        <ErrorState message="Failed to load versions — try again. If the problem persists, check your connection and refresh the page." />
+        <ErrorState
+          message="Failed to load versions — try again. If the problem persists, check your connection and refresh the page."
+          onRetry={onRetry}
+        />
       ) : displayedVersions.length === 0 ? (
         <p className="text-text-muted">
           {search.trim()

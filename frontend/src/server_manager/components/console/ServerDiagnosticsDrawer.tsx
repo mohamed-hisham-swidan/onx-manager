@@ -1,5 +1,5 @@
 import { Link } from "react-router-dom";
-import { Modal } from "@/components/ui/Modal";
+import { SidePanel } from "@/components/ui/SidePanel";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { Icon } from "@/components/ui/Icon";
 import { stripMinecraftFormatting } from "@/server_manager/utils/motd";
@@ -53,13 +53,14 @@ export function ServerDiagnosticsDrawer({
         : "Docker Container (Default)";
 
   return (
-    <Modal
+    <SidePanel
       open={open}
       onClose={onClose}
-      variant="drawer"
-      size="lg"
       title="Diagnostics & Runtime Info"
       description={`${server.name} · ${server.server_type} ${server.minecraft_version}`}
+      panelTestId="server-diagnostics-side-panel"
+      closeButtonTestId="hide-diagnostics-panel-btn"
+      closeButtonAriaLabel="Hide Diagnostics & Runtime Info panel"
     >
       <div data-testid="server-diagnostics-drawer" className="space-y-4">
         <DrawerSection title="Runtime & Process">
@@ -226,6 +227,6 @@ export function ServerDiagnosticsDrawer({
           </Link>
         </div>
       </div>
-    </Modal>
+    </SidePanel>
   );
 }

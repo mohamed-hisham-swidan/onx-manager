@@ -10,10 +10,39 @@ export interface ActivityEvent {
   timestamp: number;
 }
 
+const CLEARED_BEFORE_STORAGE_KEY = "onx.activity.clearedBeforeMs";
+
+function readStoredClearedBeforeMs(): number | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(CLEARED_BEFORE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredClearedBeforeMs(value: number | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (value === null) {
+      window.localStorage.removeItem(CLEARED_BEFORE_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(CLEARED_BEFORE_STORAGE_KEY, String(value));
+    }
+  } catch {
+    // Ignore storage failures (e.g. private mode / quota)
+  }
+}
+
 interface ActivityState {
   events: ActivityEvent[];
+  clearedBeforeMs: number | null;
   addEvent: (event: Omit<ActivityEvent, "id">) => void;
   setEvents: (events: Omit<ActivityEvent, "id">[]) => void;
+  dismissBefore: (timestampMs: number) => void;
   clear: () => void;
 }
 
@@ -30,14 +59,22 @@ function normalize(event: Omit<ActivityEvent, "id">): ActivityEvent {
 
 export const useActivityStore = create<ActivityState>((set) => ({
   events: [],
+  clearedBeforeMs: readStoredClearedBeforeMs(),
   addEvent: (event) =>
     set((state) => ({
       events: [normalize(event), ...state.events].slice(0, MAX_EVENTS),
     })),
   setEvents: (events) =>
     set({ events: events.map(normalize).slice(0, MAX_EVENTS) }),
-  clear: () => set({ events: [] }),
-  }));
+  dismissBefore: (timestampMs) => {
+    writeStoredClearedBeforeMs(timestampMs);
+    set({ events: [], clearedBeforeMs: timestampMs });
+  },
+  clear: () => {
+    writeStoredClearedBeforeMs(null);
+    set({ events: [], clearedBeforeMs: null });
+  },
+}));
 
 export function toActivityEvent(raw: Record<string, unknown>): Omit<ActivityEvent, "id"> {
   const eventType = (raw.event_type as string) ?? "UnknownEvent";

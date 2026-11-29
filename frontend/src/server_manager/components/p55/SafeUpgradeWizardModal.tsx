@@ -4,6 +4,7 @@ import { Banner } from "@/components/ui/Banner";
 import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
+import { SidePanel } from "@/components/ui/SidePanel";
 import {
   HealthGateChecklist,
   OperationStepper,
@@ -11,9 +12,10 @@ import {
 import type { OperationHealthCheckItem } from "@/operations/types";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
-import { useUIStore } from "@/stores/uiStore";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
+import { formatUpgradeStatus } from "@/server_manager/utils/versioningFormat";
+import { useUIStore } from "@/stores/uiStore";
 import type {
   CompatibilityMatrixPayload,
   ManualDownloadBlockerItem,
@@ -474,14 +476,6 @@ function SafeUpgradeWizardModalInner({
   const api = useMemo(() => createAuthenticatedApi(), []);
   const queryClient = useQueryClient();
   const branchCtx = useServerBranchContext();
-  const setChangeVersionOpen = useUIStore((s) => s.setChangeVersionOpen);
-
-  useEffect(() => {
-    setChangeVersionOpen(true);
-    return () => {
-      setChangeVersionOpen(false);
-    };
-  }, [setChangeVersionOpen]);
 
   const initialLoader = useMemo(
     () => resolveInitialLoader(serverType),
@@ -1214,53 +1208,25 @@ function SafeUpgradeWizardModalInner({
   const canHideWithEscape = !isApplying && !isPreparing && !isDiscarding;
 
   useEffect(() => {
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape" && canHideWithEscape) {
-        onClose();
-      }
-    }
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [canHideWithEscape, onClose]);
+    useUIStore.getState().setChangeVersionOpen(true);
+    return () => useUIStore.getState().setChangeVersionOpen(false);
+  }, []);
 
   return (
-    <>
-      <div
-        aria-hidden="true"
-        onClick={() => {
-          if (canHideWithEscape) onClose();
-        }}
-        className="fixed inset-x-0 top-14 bottom-0 z-30 bg-black/50 backdrop-blur-xs lg:hidden"
-      />
-      <aside
-        role="complementary"
-        aria-label="Change Version"
-        data-testid="change-version-side-panel"
-        className="fixed inset-x-3 top-16 z-40 mx-auto flex max-h-[calc(100vh-5rem)] max-h-[calc(100dvh-5rem)] max-w-xl flex-col overflow-hidden rounded-xl border border-border-subtle bg-surface-card shadow-2xl lg:inset-x-auto lg:left-auto lg:top-16 lg:right-4 lg:bottom-auto lg:mx-0 lg:h-fit lg:max-h-[calc(100vh-5.5rem)] lg:max-h-[calc(100dvh-5.5rem)] lg:w-[460px] xl:w-[500px] lg:shadow-xl"
-      >
-        <div className="flex items-start justify-between gap-3 border-b border-border-subtle px-4 py-3 shrink-0">
-          <div className="min-w-0">
-            <h2 className="text-sm font-bold text-text-primary">
-              Change Version
-            </h2>
-            <p className="text-[11px] text-text-muted leading-snug">
-              Plan version, review addons, test or apply in the background without blocking the workspace.
-            </p>
-          </div>
-          <Button
-            type="button"
-            data-testid="hide-upgrade-panel-btn"
-            aria-label="Hide Change Version panel"
-            title="Hide panel (keeps active plan & background tasks running)"
-            size="sm"
-            variant="ghost"
-            icon="panel-right-close"
-            onClick={onClose}
-          >
-            Hide
-          </Button>
-        </div>
-      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain space-y-4 p-4">
+    <SidePanel
+      open
+      size="wide"
+      onClose={onClose}
+      title="Change Version"
+      description="Plan version, review addons, test or apply in the background without blocking the workspace."
+      panelTestId="change-version-side-panel"
+      closeButtonTestId="hide-upgrade-panel-btn"
+      closeButtonAriaLabel="Hide Change Version panel"
+      closeButtonTitle="Hide panel (keeps active plan & background tasks running)"
+      closeOnBackdrop={canHideWithEscape}
+      closeOnEscape={canHideWithEscape}
+      bodyClassName="space-y-4"
+    >
         {upgrade && !TERMINAL_UPGRADE_STATUSES.has(upgrade.status) && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-subtle bg-surface-muted px-3.5 py-2.5 text-xs">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -1268,7 +1234,7 @@ function SafeUpgradeWizardModalInner({
                 Active Plan: MC {upgrade.target_mc} ({upgrade.target_loader_id})
               </span>
               <span className="inline-flex items-center rounded-full border border-border-default bg-surface-card px-2 py-0.5 font-mono text-[10px] font-medium text-text-secondary">
-                {upgrade.status}
+                {formatUpgradeStatus(upgrade.status)}
               </span>
             </div>
             <Button
@@ -1277,6 +1243,7 @@ function SafeUpgradeWizardModalInner({
               size="sm"
               variant="ghost"
               icon="restart"
+              disabled={isOperationInFlight}
               onClick={() => handleStartFresh()}
             >
               Start Fresh
@@ -1609,7 +1576,7 @@ function SafeUpgradeWizardModalInner({
                     ["Total Entries", entries.length],
                     ["Blockers", matrix?.blockers_count ?? 0],
                     ["Warnings", matrix?.warnings_count ?? 0],
-                    ["BFS Depth", matrix?.bfs_depth_reached ?? 0],
+                    ["Dependency Depth", matrix?.bfs_depth_reached ?? 0],
                     ["Projects Resolved", matrix?.bfs_projects_resolved ?? 0],
                   ].map(([label, value]) => (
                     <div
@@ -1646,10 +1613,10 @@ function SafeUpgradeWizardModalInner({
                   <table className="w-full table-fixed text-xs">
                     <thead>
                       <tr className="border-b border-border-subtle bg-surface-muted text-left text-[11px] text-text-muted">
-                        <th className="w-[31%] px-2.5 py-2 font-medium">Path</th>
-                        <th className="w-[21%] px-2 py-2 font-medium">Status</th>
-                        <th className="w-[24%] px-2 py-2 font-medium">Detail</th>
-                        <th className="w-[24%] px-2 py-2 font-medium">Action</th>
+                        <th className="w-[26%] px-2.5 py-2 font-medium">Path</th>
+                        <th className="w-[22%] px-2 py-2 font-medium">Status</th>
+                        <th className="w-[20%] px-2 py-2 font-medium">Detail</th>
+                        <th className="w-[32%] px-2 py-2 font-medium">Action</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1699,7 +1666,7 @@ function SafeUpgradeWizardModalInner({
                               </td>
                               <td className="px-2 py-2 whitespace-nowrap">
                                 <span
-                                  className={`inline-flex max-w-full truncate rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badge.tone}`}
+                                  className={`inline-flex shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badge.tone}`}
                                 >
                                   {badge.label}
                                 </span>
@@ -1761,7 +1728,7 @@ function SafeUpgradeWizardModalInner({
                                   <div
                                     role="group"
                                     aria-label={`Action for ${entry.path}`}
-                                    className="inline-flex flex-wrap gap-0.5 rounded-lg border border-border-subtle bg-surface-muted p-0.5 text-[10px] font-medium"
+                                    className="inline-flex flex-nowrap gap-0.5 whitespace-nowrap rounded-lg border border-border-subtle bg-surface-muted p-0.5 text-[10px] font-medium"
                                   >
                                     <button
                                       type="button"
@@ -2018,6 +1985,7 @@ function SafeUpgradeWizardModalInner({
                             variant="danger"
                             icon="x"
                             loading={isDiscarding}
+                            disabled={isOperationInFlight}
                             onClick={handleDiscardTest}
                           >
                             Discard Test
@@ -2379,9 +2347,7 @@ function SafeUpgradeWizardModalInner({
             )}
           </>
         )}
-      </div>
-      </aside>
-    </>
+    </SidePanel>
   );
 }
 

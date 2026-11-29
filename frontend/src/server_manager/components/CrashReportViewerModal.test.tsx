@@ -255,4 +255,29 @@ describe("CrashReportViewerModal Component", () => {
       expect(dialog.contains(document.activeElement)).toBe(true);
     });
   });
+
+  it("uses strictly vertical wrapped layout with no horizontal scrollbars", async () => {
+    const user = userEvent.setup();
+    render(
+      <CrashReportViewerModal
+        isOpen={true}
+        onClose={vi.fn()}
+        reports={sampleReports}
+        serverName="Server"
+      />
+    );
+
+    const snippet = screen.getByTestId("stack-trace-snippet");
+    expect(snippet.className).toContain("whitespace-pre-wrap");
+    expect(snippet.className).toContain("overflow-x-hidden");
+    expect(snippet.className).not.toContain("overflow-x-auto");
+
+    const toggleBtn = screen.getByRole("button", { name: /View Full Crash Report/i });
+    await user.click(toggleBtn);
+
+    const fullContent = screen.getByTestId("full-crash-content");
+    expect(fullContent.className).toContain("whitespace-pre-wrap");
+    expect(fullContent.className).toContain("overflow-x-hidden");
+    expect(fullContent.className).not.toContain("overflow-x-auto");
+  });
 });

@@ -13,12 +13,13 @@ import { useUIStore } from "@/stores/uiStore";
 export function AppShell() {
   const sidebarOpen = useUIStore((s) => s.sidebarOpen);
   const changeVersionOpen = useUIStore((s) => s.changeVersionOpen);
+  const rightPanelCount = useUIStore((s) => s.rightPanelCount);
   const syncRightPanelSidebarCollapse = useUIStore((s) => s.syncRightPanelSidebarCollapse);
   const setMobileSidebarOpen = useUIStore((s) => s.setMobileSidebarOpen);
   const activeDrawerId = useOperationStore((s) => s.activeDrawerId);
   const closeDrawer = useOperationStore((s) => s.closeDrawer);
   const location = useLocation();
-  const rightPanelOpen = Boolean(activeDrawerId) || changeVersionOpen;
+  const rightPanelOpen = Boolean(activeDrawerId) || changeVersionOpen || rightPanelCount > 0;
 
   useEffect(() => {
     setMobileSidebarOpen(false);

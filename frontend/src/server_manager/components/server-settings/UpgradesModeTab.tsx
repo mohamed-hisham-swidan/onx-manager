@@ -8,6 +8,7 @@ import { ServerP55SettingsCard } from "@/server_manager/components/p55/ServerP55
 import { ServerModeConversionCard } from "@/server_manager/components/ServerModeConversionCard";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
+import { formatUpgradeStatus } from "@/server_manager/utils/versioningFormat";
 import type { ServerDetailResponse } from "@/server_manager/types";
 
 export interface UpgradesModeTabProps {
@@ -95,9 +96,14 @@ export function UpgradesModeTab({
               variant="primary"
               size="sm"
               icon="restart"
+              disabled={isDrawerOpen}
               onClick={() => setIsDrawerOpen(true)}
             >
-              {hasResumableUpgrade ? "Resume Change Version" : "Change Version"}
+              {isDrawerOpen
+                ? "Change Version Open"
+                : hasResumableUpgrade
+                  ? "Resume Change Version"
+                  : "Change Version"}
             </Button>
           )}
         </div>
@@ -125,7 +131,7 @@ export function UpgradesModeTab({
             </p>
             <p className="mt-1 font-mono text-xs font-semibold text-text-primary">
               {hasResumableUpgrade && activeUpgrade
-                ? `${activeUpgrade.status} → MC ${activeUpgrade.target_mc}`
+                ? `${formatUpgradeStatus(activeUpgrade.status)} → MC ${activeUpgrade.target_mc}`
                 : "Up to date"}
             </p>
           </div>

@@ -476,9 +476,9 @@ export function ServerExposurePage() {
           </span>
         </div>
 
-        <div className="grid grid-cols-1 items-center gap-3 md:grid-cols-7">
+        <div className="grid grid-cols-1 items-center gap-3 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)]">
           {/* Node 1: Server Runtime */}
-          <div className="flex items-center gap-3 rounded-lg border border-border-subtle bg-surface-page p-3 md:col-span-2">
+          <div className="flex items-center gap-3 rounded-lg border border-border-subtle bg-surface-page p-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent-primary/10 text-accent-primary">
               <Icon name="server" size={18} />
             </div>
@@ -501,7 +501,7 @@ export function ServerExposurePage() {
           </div>
 
           {/* Node 2: Exposure Engine */}
-          <div className="flex items-center gap-3 rounded-lg border border-border-subtle bg-surface-page p-3 md:col-span-2">
+          <div className="flex items-center gap-3 rounded-lg border border-border-subtle bg-surface-page p-3">
             <div
               data-testid="topology-node-engine-icon"
               className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
@@ -548,7 +548,7 @@ export function ServerExposurePage() {
           </div>
 
           {/* Node 3: Public Internet Endpoint */}
-          <div className="flex items-center gap-3 rounded-lg border border-border-subtle bg-surface-page p-3 md:col-span-2">
+          <div className="flex items-center gap-3 rounded-lg border border-border-subtle bg-surface-page p-3">
             <div
               className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
                 isEnabled && aggregateStatus === "ACTIVE"

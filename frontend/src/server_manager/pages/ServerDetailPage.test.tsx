@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Routes, Route, useLocation, useNavigate } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ApiError, type MetricsSnapshot } from "@/services/api";
+import { useAttentionAckStore } from "@/stores/attentionAckStore";
 import type { RuntimeDiagnosticsResponse, ServerDetailResponse } from "@/server_manager/types";
 import { ServerDetailPage } from "./ServerDetailPage";
 
@@ -147,6 +148,7 @@ function renderPage(serverId = "srv-1") {
 
 describe("ServerDetailPage", () => {
   beforeEach(() => {
+    useAttentionAckStore.getState().clear();
     mockData = mockServer;
     mockIsLoading = false;
     mockError = null;
@@ -186,6 +188,9 @@ describe("ServerDetailPage", () => {
     const user = userEvent.setup();
     renderPage();
     await user.click(screen.getByTestId("open-diagnostics-drawer-btn"));
+    expect(
+      screen.getByRole("complementary", { name: "Diagnostics & Runtime Info" }),
+    ).toBeInTheDocument();
     const drawer = screen.getByTestId("server-diagnostics-drawer");
     expect(drawer).toBeInTheDocument();
     expect(drawer).toHaveTextContent("1.20.4");
@@ -194,6 +199,30 @@ describe("ServerDetailPage", () => {
     expect(drawer).toHaveTextContent("Gameplay Snapshot");
     expect(drawer).not.toHaveTextContent("Zone ID");
     expect(drawer).not.toHaveTextContent("Coming Soon");
+  });
+
+  it("opens Install Modpack as a complementary side panel and switches cleanly with Diagnostics", async () => {
+    const user = userEvent.setup();
+    mockData = { ...mockServer, server_type: "fabric" };
+    renderPage();
+
+    await user.click(screen.getByTestId("open-diagnostics-drawer-btn"));
+    expect(
+      screen.getByRole("complementary", { name: "Diagnostics & Runtime Info" }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("detail-open-modpack-wizard-btn"));
+    expect(
+      screen.queryByRole("complementary", { name: "Diagnostics & Runtime Info" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("complementary", { name: "Install Modpack (.mrpack / CurseForge)" }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("hide-modpack-panel-btn"));
+    expect(
+      screen.queryByRole("complementary", { name: "Install Modpack (.mrpack / CurseForge)" }),
+    ).not.toBeInTheDocument();
   });
 
   it("renders a cleaned MOTD inside Diagnostics drawer", async () => {
@@ -471,5 +500,37 @@ describe("ServerDetailPage", () => {
     expect(screen.getByTestId("settings-route-target")).toHaveTextContent(
       "/servers/srv-1/settings?tab=lifecycle&action=change-version",
     );
+  });
+
+  it("acknowledges a crashed server when opening its console and clears acknowledgment when running", () => {
+    mockData = {
+      ...mockServer,
+      status: "crashed",
+      updated_at: "2026-11-28T08:00:00Z",
+    };
+    const { rerender, qc } = renderPage("srv-1");
+
+    const ack = useAttentionAckStore.getState().acknowledgedByServerId["srv-1"];
+    expect(ack).toMatchObject({
+      status: "crashed",
+      updatedAt: "2026-11-28T08:00:00Z",
+    });
+
+    mockData = {
+      ...mockServer,
+      status: "running",
+      updated_at: "2026-11-28T08:05:00Z",
+    };
+    rerender(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-1"]}>
+          <Routes>
+            <Route path="/servers/:serverId" element={<ServerDetailPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(useAttentionAckStore.getState().acknowledgedByServerId["srv-1"]).toBeUndefined();
   });
 });

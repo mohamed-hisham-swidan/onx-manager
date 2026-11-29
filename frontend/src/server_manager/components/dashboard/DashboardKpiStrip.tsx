@@ -8,6 +8,7 @@ import {
   type HostTelemetryMetrics,
   type ServerStatusCounts,
 } from "@/server_manager/utils/telemetryAdapter";
+import type { ServerResponse } from "@/server_manager/types";
 import type { HealthDashboardResponse } from "@/types";
 
 export interface DashboardKpiStripProps {
@@ -16,6 +17,7 @@ export interface DashboardKpiStripProps {
   telemetry: HostTelemetryMetrics;
   healthDashboard?: HealthDashboardResponse | null;
   activeServerIds?: Set<string>;
+  servers?: ServerResponse[];
 }
 
 function getTpsToneClass(tps: number | null): string {
@@ -104,6 +106,7 @@ export function DashboardKpiStrip({
   telemetry,
   healthDashboard,
   activeServerIds,
+  servers,
 }: DashboardKpiStripProps) {
   const safeTotal = Math.max(1, totalServers);
   const onlinePct = (counts.onlineCount / safeTotal) * 100;
@@ -113,13 +116,30 @@ export function DashboardKpiStrip({
   const backupSuccessPct = (telemetry.backupCompletedCount / backupSafeTotal) * 100;
   const backupFailedPct = (telemetry.backupFailedCount / backupSafeTotal) * 100;
 
+  const hasAllocatableCapacity =
+    telemetry.allocatableRamMb !== null && telemetry.allocatableRamMb > 0;
+  const allocatedPct = hasAllocatableCapacity
+    ? Math.min(
+        100,
+        Math.max(
+          0,
+          Math.round((telemetry.activeAllocatedMb / telemetry.allocatableRamMb!) * 100),
+        ),
+      )
+    : 0;
+
+  const serverById = servers ? new Map(servers.map((s) => [s.server_id, s])) : null;
   const healthAlertsCount =
-    healthDashboard?.servers && healthDashboard.servers.length > 0 && activeServerIds
-      ? healthDashboard.servers.filter(
-          (entry) =>
-            activeServerIds.has(entry.server_id) &&
-            (entry.status === "warning" || entry.status === "critical"),
-        ).length
+    healthDashboard?.servers && healthDashboard.servers.length > 0 && (serverById || activeServerIds)
+      ? healthDashboard.servers.filter((entry) => {
+          if (entry.status !== "warning" && entry.status !== "critical") return false;
+          if (serverById) {
+            const srv = serverById.get(entry.server_id);
+            if (!srv) return false;
+            return srv.status !== "stopped" && srv.status !== "created" && srv.status !== "stopping";
+          }
+          return Boolean(activeServerIds?.has(entry.server_id));
+        }).length
       : (healthDashboard?.warning ?? 0) + (healthDashboard?.critical ?? 0);
 
   return (
@@ -249,32 +269,40 @@ export function DashboardKpiStrip({
             Memory &amp; Capacity
           </span>
           <span className="inline-flex h-6 items-center rounded-full bg-surface-muted px-2 text-[11px] font-mono tabular-nums text-text-secondary whitespace-nowrap shrink-0">
-            {telemetry.activeAllocatedMb > 0
-              ? `${Math.round(telemetry.liveRssOfAllocatedPct)}% heap`
-              : "Idle"}
+            {hasAllocatableCapacity
+              ? telemetry.activeAllocatedMb > 0
+                ? `${allocatedPct}% allocated`
+                : "Idle"
+              : telemetry.activeAllocatedMb > 0
+                ? `${formatRamGb(telemetry.activeAllocatedMb)} alloc`
+                : "Idle"}
           </span>
         </div>
 
         <div className="flex items-baseline gap-1 text-xl 2xl:text-2xl font-semibold tracking-tight text-text-primary font-mono tabular-nums whitespace-nowrap shrink-0">
-          <span>{formatRamGb(telemetry.liveRssMb)}</span>
-          {telemetry.activeAllocatedMb > 0 && (
+          <span>{formatRamGb(telemetry.activeAllocatedMb)}</span>
+          {hasAllocatableCapacity ? (
             <span className="text-xs font-normal text-text-muted">
-              / {formatRamGb(telemetry.activeAllocatedMb)}
+              / {formatRamGb(telemetry.allocatableRamMb!)}
             </span>
+          ) : (
+            <span className="text-xs font-normal text-text-muted">allocated</span>
           )}
         </div>
 
         <div className="h-2 w-full overflow-hidden rounded-full bg-surface-muted">
           <div
             className={`h-full transition-all duration-300 ${
-              telemetry.liveRssOfAllocatedPct >= 85 ? "bg-status-warning" : "bg-accent-primary"
+              allocatedPct >= 85 ? "bg-status-warning" : "bg-accent-primary"
             }`}
-            style={{ width: `${telemetry.liveRssOfAllocatedPct}%` }}
+            style={{ width: `${allocatedPct}%` }}
           />
         </div>
 
         <div className="flex items-center justify-between gap-2 text-xs">
-          <span className="text-text-muted whitespace-nowrap">Live RSS</span>
+          <span className="text-text-muted whitespace-nowrap">
+            Live RSS: {formatRamGb(telemetry.liveRssMb)}
+          </span>
           <span className="font-mono font-medium tabular-nums text-text-secondary whitespace-nowrap">
             {telemetry.availableRamMb !== null
               ? `${formatMemoryMb(telemetry.availableRamMb)} free`

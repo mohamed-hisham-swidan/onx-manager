@@ -1,5 +1,5 @@
 import { useCallback, useEffect } from "react";
-import { queryClient } from "@/services/queryClient";
+import { queryClient, queryKeys } from "@/services/queryClient";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { useAuthStore } from "@/stores/authStore";
 import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
@@ -131,6 +131,16 @@ export function WebSocketManager() {
   const onEvent = useCallback(
     (event: Record<string, unknown>) => {
       addEvent(toActivityEvent(event));
+      const eventType = event.event_type as string | undefined;
+      if (
+        eventType === "HealthStatusChangedEvent" ||
+        eventType === "ServerStartedEvent" ||
+        eventType === "ServerStoppedEvent" ||
+        eventType === "ServerCrashedEvent" ||
+        eventType === "CrashClassifiedEvent"
+      ) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.health.dashboard() });
+      }
       const provisionEvent = toProvisionProgressEvent(event);
       if (provisionEvent) {
         useProvisionProgressStore.getState().setProgress(event.server_id as string, provisionEvent);

@@ -49,6 +49,7 @@ export function useDeleteServer() {
       );
       qc.removeQueries({ queryKey: queryKeys.servers.detail(serverId) });
       qc.invalidateQueries({ queryKey: queryKeys.servers.list() });
+      qc.invalidateQueries({ queryKey: queryKeys.health.dashboard() });
     },
   });
 }
@@ -61,6 +62,7 @@ export function useStartServer() {
     onSuccess: (_data, serverId) => {
       qc.invalidateQueries({ queryKey: queryKeys.servers.all });
       qc.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) });
+      qc.invalidateQueries({ queryKey: queryKeys.health.dashboard() });
     },
   });
 }
@@ -73,6 +75,7 @@ export function useStopServer() {
     onSuccess: (_data, serverId) => {
       qc.invalidateQueries({ queryKey: queryKeys.servers.all });
       qc.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) });
+      qc.invalidateQueries({ queryKey: queryKeys.health.dashboard() });
     },
   });
 }
@@ -105,6 +108,7 @@ export function useRestartServer() {
     onSuccess: (_data, serverId) => {
       qc.invalidateQueries({ queryKey: queryKeys.servers.all });
       qc.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) });
+      qc.invalidateQueries({ queryKey: queryKeys.health.dashboard() });
     },
   });
 }
@@ -152,6 +156,7 @@ export function useRetryProvisioningServer() {
     onSuccess: (_data, serverId) => {
       qc.invalidateQueries({ queryKey: queryKeys.servers.all });
       qc.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) });
+      qc.invalidateQueries({ queryKey: queryKeys.health.dashboard() });
     },
   });
 }

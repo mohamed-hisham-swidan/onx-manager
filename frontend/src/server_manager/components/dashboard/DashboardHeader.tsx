@@ -1,6 +1,11 @@
 import { Link } from "react-router-dom";
 import { Icon } from "@/components/ui/Icon";
 import { formatUptime } from "@/server_manager/components/servers/serversUtils";
+import {
+  isAttentionStatus,
+  isServerAttentionAcknowledged,
+  useAttentionAckStore,
+} from "@/stores/attentionAckStore";
 import type { ServerResponse } from "@/server_manager/types";
 import type { HealthDashboardResponse, HealthResponse } from "@/types";
 
@@ -49,26 +54,40 @@ export function DashboardHeader({
   const dbKnown = typeof health?.database === "string" && health.database.trim().length > 0;
   const dbReady = isDatabaseReady(health?.database);
 
-  const attentionServers = servers.filter(
-    (s) =>
-      s.status === "crashed" ||
-      s.status === "broken" ||
-      s.status === "provisioning_failed",
+  const acknowledgedByServerId = useAttentionAckStore((s) => s.acknowledgedByServerId);
+  const rawAttentionServers = servers.filter((s) => isAttentionStatus(s.status));
+  const attentionServers = rawAttentionServers.filter(
+    (s) => !isServerAttentionAcknowledged(s, acknowledgedByServerId[s.server_id]),
   );
-  const activeServerIds = new Set(servers.map((s) => s.server_id));
+  const serverById = new Map(servers.map((s) => [s.server_id, s]));
+  const criticalEntries =
+    healthDashboard?.servers && healthDashboard.servers.length > 0
+      ? healthDashboard.servers.filter((entry) => {
+          const srv = serverById.get(entry.server_id);
+          if (!srv || entry.status !== "critical") return false;
+          if (srv.status === "stopped" || srv.status === "created" || srv.status === "stopping") {
+            return false;
+          }
+          return !isServerAttentionAcknowledged(srv, acknowledgedByServerId[entry.server_id]);
+        })
+      : [];
   const criticalCount =
     healthDashboard?.servers && healthDashboard.servers.length > 0
-      ? healthDashboard.servers.filter(
-          (entry) => activeServerIds.has(entry.server_id) && entry.status === "critical",
-        ).length
+      ? criticalEntries.length
       : (healthDashboard?.critical ?? 0);
   const showAttentionBanner =
     health?.docker === false || attentionServers.length > 0 || criticalCount > 0;
 
-  const targetHref =
+  const singleTargetServerId =
     attentionServers.length === 1
-      ? `/servers/${attentionServers[0].server_id}/console`
-      : "/servers?status=attention";
+      ? attentionServers[0].server_id
+      : attentionServers.length === 0 && criticalEntries.length === 1
+        ? criticalEntries[0].server_id
+        : null;
+
+  const targetHref = singleTargetServerId
+    ? `/servers/${singleTargetServerId}/console`
+    : "/servers?status=attention";
 
   return (
     <header className="space-y-4">
@@ -207,7 +226,7 @@ export function DashboardHeader({
             >
               <Icon name="terminal" size={13} />
               <span>
-                {attentionServers.length === 1 ? "Open Console" : "Inspect Servers"}
+                {singleTargetServerId ? "Open Console" : "Inspect Servers"}
               </span>
             </Link>
           )}

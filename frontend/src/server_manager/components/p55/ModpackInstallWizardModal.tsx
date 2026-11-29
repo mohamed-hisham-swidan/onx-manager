@@ -5,7 +5,7 @@ import { Banner } from "@/components/ui/Banner";
 import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
-import { Modal } from "@/components/ui/Modal";
+import { SidePanel } from "@/components/ui/SidePanel";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
@@ -53,6 +53,18 @@ function formatLabel(source: string): string {
   if (source === "modrinth") return "Modrinth (.mrpack)";
   if (source === "curseforge") return "CurseForge (.zip)";
   return source;
+}
+
+function parseClientHeavyWarning(
+  warnings: string[] | undefined,
+): { skipped: number; total: number } | null {
+  for (const warning of warnings ?? []) {
+    const match = /^client_heavy_modpack_detected:(\d+)\/(\d+)$/.exec(warning);
+    if (match) {
+      return { skipped: Number(match[1]), total: Number(match[2]) };
+    }
+  }
+  return null;
 }
 
 function StepHeader({ step, title }: { step: number; title: string }) {
@@ -148,7 +160,8 @@ function ModpackInstallWizardModalInner({
 
   const [file, setFile] = useState<File | null>(null);
   const [format, setFormat] = useState<ModpackFormat>(initialFormat);
-  const [includeOptional, setIncludeOptional] = useState(true);
+  const [includeOptional, setIncludeOptional] = useState(false);
+  const optionalTouchedRef = useRef(false);
   const [isInspecting, setIsInspecting] = useState(false);
   const [inspectError, setInspectError] = useState<ApiError | null>(null);
   const [inspection, setInspection] = useState<ModpackInspectResponse | null>(null);
@@ -175,6 +188,24 @@ function ModpackInstallWizardModalInner({
 
   const plan = inspection?.plan ?? null;
   const blockers = plan?.manual_blockers ?? [];
+  const clientHeavyInfo = parseClientHeavyWarning(plan?.warnings);
+
+  useEffect(() => {
+    if (typeof api.getServerP55Settings !== "function" || !serverId) return;
+    let cancelled = false;
+    void Promise.resolve(api.getServerP55Settings(serverId))
+      .then((settings) => {
+        if (!cancelled && settings && !optionalTouchedRef.current) {
+          setIncludeOptional(Boolean(settings.install_optional_server_files));
+        }
+      })
+      .catch(() => {
+        // Keep false default if settings cannot be fetched.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, serverId]);
 
   useEffect(() => {
     if (!activeOperationId || typeof api.getOperation !== "function") return;
@@ -383,13 +414,20 @@ function ModpackInstallWizardModalInner({
   const blockModalDismiss = isInspecting || (isInstalling && !activeOperationId);
 
   return (
-    <Modal
+    <SidePanel
       open
       onClose={onClose}
-      size="2xl"
       title="Install Modpack (.mrpack / CurseForge)"
       description="Inspect the archive and resolve manual downloads before anything is written to this server."
-      bodyClassName="flex flex-col overflow-hidden"
+      panelTestId="modpack-install-side-panel"
+      closeButtonTestId="hide-modpack-panel-btn"
+      closeButtonAriaLabel="Hide Install Modpack panel"
+      closeButtonTitle={
+        blockModalDismiss
+          ? "Wait for current step to finish"
+          : "Hide panel (keeps active background tasks running)"
+      }
+      scrollable={false}
       closeOnBackdrop={!blockModalDismiss}
       closeOnEscape={!blockModalDismiss}
     >
@@ -507,7 +545,10 @@ function ModpackInstallWizardModalInner({
                   <input
                     type="checkbox"
                     checked={includeOptional}
-                    onChange={(event) => setIncludeOptional(event.target.checked)}
+                    onChange={(event) => {
+                      optionalTouchedRef.current = true;
+                      setIncludeOptional(event.target.checked);
+                    }}
                     className="h-4 w-4 rounded border-border-default"
                   />
                   Include Optional Server Mods (env.server = optional)
@@ -542,7 +583,17 @@ function ModpackInstallWizardModalInner({
             <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden pr-1 space-y-4">
             <StepHeader step={2} title="Inspect Plan Preview & Manual Download Unblock" />
 
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            {clientHeavyInfo && (
+              <div data-testid="client-heavy-modpack-banner">
+                <Banner
+                  variant="warning"
+                  title="Client-side modpack detected"
+                  description={`This archive appears to be a client-side modpack (${clientHeavyInfo.skipped} of ${clientHeavyInfo.total} mods are client-only and will be skipped).`}
+                />
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-2.5">
               <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
                 <p className="text-[10px] uppercase tracking-wider text-text-muted">Source</p>
                 <p className="mt-1 text-sm font-semibold text-text-primary">
@@ -673,6 +724,48 @@ function ModpackInstallWizardModalInner({
                 ))}
               </ul>
             </details>
+
+            {plan && plan.skipped_client_override_jars.length > 0 && (
+              <details
+                data-testid="skipped-client-override-jars-details"
+                className="rounded-xl border border-border-subtle bg-surface-card"
+              >
+                <summary className="cursor-pointer px-4 py-3 text-xs font-semibold text-text-secondary">
+                  Filtered client-only override JARs ({plan.skipped_client_override_jars.length})
+                </summary>
+                <ul className="max-h-32 overflow-y-auto border-t border-border-subtle divide-y divide-border-subtle/60">
+                  {plan.skipped_client_override_jars.map((path) => (
+                    <li
+                      key={path}
+                      className="px-4 py-1.5 font-mono text-[11px] text-text-muted break-all"
+                    >
+                      {path}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+
+            {plan && plan.skipped_optional_files.length > 0 && (
+              <details
+                data-testid="skipped-optional-files-details"
+                className="rounded-xl border border-border-subtle bg-surface-card"
+              >
+                <summary className="cursor-pointer px-4 py-3 text-xs font-semibold text-text-secondary">
+                  Skipped optional server files ({plan.skipped_optional_files.length})
+                </summary>
+                <ul className="max-h-32 overflow-y-auto border-t border-border-subtle divide-y divide-border-subtle/60">
+                  {plan.skipped_optional_files.map((path) => (
+                    <li
+                      key={path}
+                      className="px-4 py-1.5 font-mono text-[11px] text-text-muted break-all"
+                    >
+                      {path}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
 
             {blockers.length > 0 && (
               <div
@@ -915,7 +1008,7 @@ function ModpackInstallWizardModalInner({
           </>
         )}
       </div>
-    </Modal>
+    </SidePanel>
   );
 }
 

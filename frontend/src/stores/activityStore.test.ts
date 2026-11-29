@@ -34,8 +34,13 @@ describe("activityStore", () => {
 
   it("clears all events", () => {
     useActivityStore.getState().addEvent({ event_type: "ServerStartedEvent", timestamp: 1 });
+    useActivityStore.getState().dismissBefore(5000);
+    expect(useActivityStore.getState().events).toHaveLength(0);
+    expect(useActivityStore.getState().clearedBeforeMs).toBe(5000);
+
     useActivityStore.getState().clear();
     expect(useActivityStore.getState().events).toHaveLength(0);
+    expect(useActivityStore.getState().clearedBeforeMs).toBeNull();
   });
 
   it("normalizes raw websocket events with seconds, milliseconds, strings, and missing timestamps", () => {

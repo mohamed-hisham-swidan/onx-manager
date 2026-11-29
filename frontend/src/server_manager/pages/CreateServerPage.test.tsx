@@ -84,8 +84,10 @@ describe("CreateServerPage version step", () => {
     getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: false });
   });
 
-  it("shows a distinct error message when the versions fetch fails", async () => {
-    listSoftwareVersionsMock.mockRejectedValue(new Error("network down"));
+  it("shows a distinct error message when the versions fetch fails and allows retrying", async () => {
+    listSoftwareVersionsMock
+      .mockRejectedValueOnce(new Error("network down"))
+      .mockResolvedValueOnce(["1.21.4", "1.21.1"]);
     const user = userEvent.setup();
     renderPage();
 
@@ -95,6 +97,9 @@ describe("CreateServerPage version step", () => {
       await screen.findByText(/Failed to load versions — try again/i),
     ).toBeInTheDocument();
     expect(screen.queryByText("No versions available.")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Try Again/i }));
+    expect(await screen.findByRole("button", { name: "1.21.4" })).toBeInTheDocument();
   });
 
   it("shows the empty message only when versions are genuinely empty", async () => {
@@ -605,7 +610,7 @@ describe("CreateServerPage Install Modpack creation mode", () => {
 
     expect(await screen.findByTestId("open-modpack-installer-btn")).toBeInTheDocument();
     expect(
-      await screen.findByRole("dialog", { name: "Install Modpack (.mrpack / CurseForge)" }),
+      await screen.findByRole("complementary", { name: "Install Modpack (.mrpack / CurseForge)" }),
     ).toBeInTheDocument();
   });
 });

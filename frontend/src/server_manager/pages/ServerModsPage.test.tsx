@@ -75,7 +75,7 @@ const mockMods = [
   },
 ];
 
-let mockModsData = mockMods;
+let mockModsData: Array<(typeof mockMods)[number] & { icon_url?: string | null }> = mockMods;
 let mockServersData: Array<{ server_id: string; name: string; server_type?: string }> = [
   { server_id: "srv-mc-100", name: "Modded Server" },
 ];
@@ -329,6 +329,21 @@ describe("ServerModsPage", () => {
 
     expect(screen.queryByText("Uploading mod...")).not.toBeInTheDocument();
     expect(screen.getByText("Mod uploads are currently disabled")).toBeInTheDocument();
+  });
+
+  it("renders mod icon_url and falls back cleanly on image load error", () => {
+    mockModsData = [
+      {
+        ...mockMods[0],
+        icon_url: "https://cdn.modrinth.com/data/sodium/icon.png",
+      },
+    ];
+    renderServerModsPage();
+    const img = screen.getByAltText("Sodium icon") as HTMLImageElement;
+    expect(img).toHaveAttribute("src", "https://cdn.modrinth.com/data/sodium/icon.png");
+
+    fireEvent.error(img);
+    expect(screen.queryByAltText("Sodium icon")).not.toBeInTheDocument();
   });
 });
 

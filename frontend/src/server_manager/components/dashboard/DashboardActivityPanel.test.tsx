@@ -189,9 +189,57 @@ describe("DashboardActivityPanel", () => {
     expect(screen.queryByText("Modpack Install")).not.toBeInTheDocument();
     expect(screen.getByText("Updated configuration for Alpha SMP")).toBeInTheDocument();
 
-    // Clear live buffer
+    // Clear both live buffer and persisted feed items
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
     expect(screen.queryByText("Updated configuration for Alpha SMP")).not.toBeInTheDocument();
+    expect(screen.queryByText("Alpha SMP started cleanly")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    expect(screen.queryByText("Modpack Install")).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/No recent activity yet\. Server actions, backups, and tasks appear here\./i),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Clear" })).not.toBeInTheDocument();
+
+    // New live events arriving after Clear still appear
+    useActivityStore.getState().addEvent({
+      event_type: "ServerStartedEvent",
+      server_id: "srv-1",
+      name: "Alpha SMP",
+      timestamp: Math.floor(Date.now() / 1000) + 5,
+    });
+    expect(await screen.findByText("Alpha SMP came online")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Clear" })).toBeInTheDocument();
+  });
+
+  it("shows Clear button for persisted-only items and clears them", async () => {
+    mockApi.listOperations.mockResolvedValue([
+      {
+        id: "op-old-1",
+        type: "safe_upgrade",
+        target_type: "server",
+        target_id: "srv-1",
+        status: "COMPLETED",
+        current_step_id: null,
+        last_event_seq: 1,
+        failure_code: null,
+        error_message: null,
+        created_at: new Date(Date.now() - 86_400_000).toISOString(),
+        started_at: new Date(Date.now() - 86_400_000).toISOString(),
+        finished_at: new Date(Date.now() - 86_400_000).toISOString(),
+        elapsed_ms: 1000,
+      },
+    ]);
+
+    renderPanel();
+
+    expect(await screen.findByText("Safe Upgrade")).toBeInTheDocument();
+    const clearBtn = screen.getByRole("button", { name: "Clear" });
+    fireEvent.click(clearBtn);
+
+    expect(screen.queryByText("Safe Upgrade")).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/No recent activity yet\. Server actions, backups, and tasks appear here\./i),
+    ).toBeInTheDocument();
   });
 
   it("renders single-server direct Quick Console CTA and navigates cleanly", () => {
@@ -277,5 +325,56 @@ describe("DashboardActivityPanel", () => {
     expect(screen.queryByText("Modpack Install")).not.toBeInTheDocument();
     expect(screen.getByText("Plugin/mod 'SkinsRestorer' disabled")).toBeInTheDocument();
     expect(screen.queryByText(/03b2ea67c4db450faac98f39f021b318/)).not.toBeInTheDocument();
+  });
+
+  it("deduplicates live PascalCase WebSocket events against persisted dot-case activity logs", async () => {
+    const baseSec = Math.floor(Date.now() / 1000) - 4;
+    mockApi.getServerActivity.mockResolvedValue({
+      items: [
+        {
+          id: "act-stop-1",
+          server_id: "srv-1",
+          timestamp: baseSec + 3,
+          event_type: "server.stopped",
+          actor_type: "system",
+          actor_id: null,
+          summary: "Server stopped",
+          details: {},
+        },
+        {
+          id: "act-stopping-1",
+          server_id: "srv-1",
+          timestamp: baseSec + 1,
+          event_type: "server.stopping",
+          actor_type: "system",
+          actor_id: null,
+          summary: "Server stopping",
+          details: {},
+        },
+      ],
+      total: 2,
+      limit: 5,
+      offset: 0,
+    });
+
+    useActivityStore.getState().addEvent({
+      event_type: "ServerStoppingEvent",
+      server_id: "srv-1",
+      name: "Alpha SMP",
+      timestamp: baseSec,
+    });
+    useActivityStore.getState().addEvent({
+      event_type: "ServerStoppedEvent",
+      server_id: "srv-1",
+      name: "Alpha SMP",
+      timestamp: baseSec + 2,
+    });
+
+    renderPanel();
+
+    expect(await screen.findByText("Alpha SMP stopped")).toBeInTheDocument();
+    expect(screen.getByText("Alpha SMP is stopping")).toBeInTheDocument();
+    expect(screen.queryByText("Server stopped")).not.toBeInTheDocument();
+    expect(screen.queryByText("Server stopping")).not.toBeInTheDocument();
   });
 });

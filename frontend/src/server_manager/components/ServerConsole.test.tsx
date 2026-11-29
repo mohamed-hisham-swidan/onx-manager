@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerConsole } from "./ServerConsole";
 import { notifyConsoleListeners } from "@/hooks/useWebSocket";
 import { useWSStore } from "@/stores/wsStore";
+import { useAttentionAckStore } from "@/stores/attentionAckStore";
 import { ChannelStatus, ConnectionState } from "@/websocket/types";
 import type { CrashReportSummary } from "@/server_manager/types";
 
@@ -103,6 +104,7 @@ describe("ServerConsole Component", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    useAttentionAckStore.getState().clear();
     useWSStore.setState({
       connected: false,
       connectionState: ConnectionState.DISCONNECTED,
@@ -700,5 +702,38 @@ describe("ServerConsole Component", () => {
     expect(await findConsoleLine("[Server thread/INFO]: New line after clear")).toBeInTheDocument();
     expect(queryConsoleLine("[Server thread/INFO]: Line before clear 1")).not.toBeInTheDocument();
     expect(queryConsoleLine("[Server thread/INFO]: Line before clear 2")).not.toBeInTheDocument();
+  });
+
+  it("acknowledges crash notification when console opens on crashed server and clears on starting", () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <ServerConsole
+          serverId="srv-crash-ack"
+          serverStatus="crashed"
+          updatedAt="2026-11-28T08:00:00Z"
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(useAttentionAckStore.getState().acknowledgedByServerId["srv-crash-ack"]).toMatchObject({
+      status: "crashed",
+      updatedAt: "2026-11-28T08:00:00Z",
+    });
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <ServerConsole
+          serverId="srv-crash-ack"
+          serverStatus="starting"
+          updatedAt="2026-11-28T08:01:00Z"
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(useAttentionAckStore.getState().acknowledgedByServerId["srv-crash-ack"]).toBeUndefined();
   });
 });

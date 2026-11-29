@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within, act } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { DashboardPage } from "./DashboardPage";
 import { useActivityStore } from "@/stores/activityStore";
+import { useAttentionAckStore } from "@/stores/attentionAckStore";
 import { useToastStore } from "@/stores/toastStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import type { ServerResponse } from "@/server_manager/types";
@@ -282,6 +283,7 @@ describe("DashboardPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useActivityStore.getState().clear();
+    useAttentionAckStore.getState().clear();
     useToastStore.getState().clear();
     useOperationStore.setState({ operations: {}, activeDrawerId: null });
 
@@ -386,13 +388,13 @@ describe("DashboardPage", () => {
     expect(screen.queryByText(/Host CPU/i)).not.toBeInTheDocument();
 
     const memRegion = screen.getByRole("region", { name: "Memory and Capacity" });
-    expect(within(memRegion).getByText("2.4 GB")).toBeInTheDocument();
-    expect(within(memRegion).getByText("/ 4.0 GB")).toBeInTheDocument();
+    expect(within(memRegion).getByText("4.0 GB")).toBeInTheDocument();
+    expect(within(memRegion).getByText("/ 12.0 GB")).toBeInTheDocument();
+    expect(within(memRegion).getByText("33% allocated")).toBeInTheDocument();
+    expect(within(memRegion).getByText("Live RSS: 2.4 GB")).toBeInTheDocument();
     expect(within(memRegion).getByText("8 GB free")).toBeInTheDocument();
 
-    const budgetRegion = screen.getByRole("region", { name: "Host Resource Budget" });
-    expect(within(budgetRegion).getByText("8 GB free")).toBeInTheDocument();
-    expect(within(budgetRegion).getByText("Shared CPU (6 cores)")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Host Resource Budget" })).not.toBeInTheDocument();
 
     const backupRegion = screen.getByRole("region", { name: "Backups and Schedules" });
     expect(await within(backupRegion).findByText("1.5 GB")).toBeInTheDocument();
@@ -645,5 +647,105 @@ describe("DashboardPage", () => {
     const serversHeading = screen.getByRole("heading", { name: "Servers" });
     const serversCard = serversHeading.closest(".rounded-xl.border.bg-surface-card");
     expect(serversCard?.className).not.toContain("h-full");
+  });
+
+  it("hides attention banner once the crashed server console has been opened and re-shows on a new crash", async () => {
+    const crashedWithTime: ServerResponse = {
+      ...mockServers[2],
+      updated_at: "2026-11-28T08:00:00Z",
+    };
+
+    vi.mocked(useServersList).mockReturnValue({
+      data: [mockServers[0], crashedWithTime],
+      isLoading: false,
+      error: null,
+      refetch: refetchServersMock,
+    } as unknown as ReturnType<typeof useServersList>);
+
+    mockApi.getHealthDashboard.mockResolvedValue({
+      ...mockHealthDashboard,
+      critical: 1,
+      servers: [
+        {
+          server_id: "srv-3",
+          status: "critical",
+          trend: "declining",
+          contributing_factors: ["Critical: crash=UNKNOWN_RUNTIME_FAILURE"],
+          last_updated: "2026-11-28T08:00:01Z",
+        },
+      ],
+    });
+
+    const { rerender, qc } = renderPage();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Crashed Server needs attention (crashed).");
+
+    act(() => {
+      useAttentionAckStore.getState().acknowledge("srv-3", "crashed", "2026-11-28T08:00:00Z");
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    // A subsequent newer crash re-displays the attention notification
+    vi.mocked(useServersList).mockReturnValue({
+      data: [
+        mockServers[0],
+        { ...crashedWithTime, updated_at: "2026-11-28T09:00:00Z" },
+      ],
+      isLoading: false,
+      error: null,
+      refetch: refetchServersMock,
+    } as unknown as ReturnType<typeof useServersList>);
+
+    rerender(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/"]}>
+          <Routes>
+            <Route path="/" element={<DashboardPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Crashed Server needs attention (crashed).");
+  });
+
+  it("ignores stale critical health entries for cleanly stopped servers in banner and KPI strip", async () => {
+    vi.mocked(useServersList).mockReturnValue({
+      data: [mockServers[0], mockServers[1]], // srv-1 running, srv-2 stopped
+      isLoading: false,
+      error: null,
+      refetch: refetchServersMock,
+    } as unknown as ReturnType<typeof useServersList>);
+
+    mockApi.getHealthDashboard.mockResolvedValue({
+      ...mockHealthDashboard,
+      total_servers: 2,
+      healthy: 1,
+      critical: 1,
+      servers: [
+        {
+          server_id: "srv-1",
+          status: "healthy",
+          trend: "stable",
+          contributing_factors: [],
+          last_updated: "2026-11-28T09:00:00Z",
+        },
+        {
+          server_id: "srv-2",
+          status: "critical",
+          trend: "declining",
+          contributing_factors: ["Critical: crash=UNKNOWN_RUNTIME_FAILURE"],
+          last_updated: "2026-11-28T07:55:40Z",
+        },
+      ],
+    });
+
+    renderPage();
+
+    const fleetRegion = await screen.findByRole("region", { name: "Fleet and Players" });
+    expect(within(fleetRegion).queryByText(/health warn/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

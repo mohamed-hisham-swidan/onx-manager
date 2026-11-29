@@ -72,11 +72,12 @@ export function ServerShell() {
   const navigate = useNavigate();
   const sidebarOpen = useUIStore((s) => s.sidebarOpen);
   const changeVersionOpen = useUIStore((s) => s.changeVersionOpen);
+  const rightPanelCount = useUIStore((s) => s.rightPanelCount);
   const syncRightPanelSidebarCollapse = useUIStore((s) => s.syncRightPanelSidebarCollapse);
   const setMobileSidebarOpen = useUIStore((s) => s.setMobileSidebarOpen);
   const activeDrawerId = useOperationStore((s) => s.activeDrawerId);
   const closeDrawer = useOperationStore((s) => s.closeDrawer);
-  const rightPanelOpen = Boolean(activeDrawerId) || changeVersionOpen;
+  const rightPanelOpen = Boolean(activeDrawerId) || changeVersionOpen || rightPanelCount > 0;
 
   useEffect(() => {
     syncRightPanelSidebarCollapse(rightPanelOpen);
@@ -543,73 +544,72 @@ export function ServerShell() {
                     </h1>
 
                     {/* Quick Server-Switcher Dropdown (strips ?branch= when changing server) */}
-                    <div className="relative inline-flex items-center">
-                      <select
-                        aria-label="Switch server"
-                        data-testid="server-switcher-select"
-                        value={serverId}
-                        onChange={(e) => {
-                          const targetId = e.target.value;
-                          if (targetId && targetId !== serverId) {
-                            const targetServer = availableServers.find(
-                              (s) => s.server_id === targetId,
-                            );
-                            const targetCaps = targetServer?.server_type
-                              ? getServerCapabilities(targetServer.server_type)
-                              : null;
-                            const targetMode = targetServer
-                              ? resolveServerMode(targetServer.mode)
-                              : null;
-                            const baseSegment = currentSubPath.split("/")[0];
-                            const restSegment = currentSubPath.includes("/")
-                              ? currentSubPath.slice(currentSubPath.indexOf("/"))
-                              : "";
-                            let nextSubPath = currentSubPath;
-                            if (baseSegment === "mods" && targetCaps && !targetCaps.supportsMods) {
-                              nextSubPath = targetCaps.supportsPlugins
-                                ? `plugins${restSegment}`
-                                : "console";
-                            } else if (
-                              baseSegment === "plugins" &&
-                              targetCaps &&
-                              !targetCaps.supportsPlugins
-                            ) {
-                              nextSubPath = targetCaps.supportsMods
-                                ? `mods${restSegment}`
-                                : "console";
-                            } else if (baseSegment === "versioning" && targetMode === "simple") {
-                              nextSubPath = "console";
-                            }
-
-                            const nextParams = new URLSearchParams(location.search);
-                            nextParams.delete("branch");
-                            const nextSearch = nextParams.toString();
-                            navigate(
-                              `/servers/${targetId}/${nextSubPath}${
-                                nextSearch ? `?${nextSearch}` : ""
-                              }`,
-                            );
-                          }
-                        }}
-                        className="appearance-none bg-surface-muted hover:bg-surface-hover text-text-secondary hover:text-text-primary text-xs font-medium py-1 pl-2.5 pr-7 rounded-lg border border-border-subtle hover:border-border-hover cursor-pointer transition-colors focus:outline-hidden focus:ring-1 focus:ring-border-focus"
+                    {availableServers.length > 1 && (
+                      <div
+                        className="relative inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-border-subtle bg-surface-muted text-text-secondary transition-colors hover:border-border-hover hover:bg-surface-hover hover:text-text-primary has-[:focus-visible]:ring-1 has-[:focus-visible]:ring-border-focus"
+                        title="Switch server"
                       >
-                        {availableServers.length > 0 ? (
-                          availableServers.map((s) => {
+                        <Icon name="chevron-down" size={14} className="pointer-events-none" />
+                        <select
+                          aria-label="Switch server"
+                          data-testid="server-switcher-select"
+                          value={serverId}
+                          onChange={(e) => {
+                            const targetId = e.target.value;
+                            if (targetId && targetId !== serverId) {
+                              const targetServer = availableServers.find(
+                                (s) => s.server_id === targetId,
+                              );
+                              const targetCaps = targetServer?.server_type
+                                ? getServerCapabilities(targetServer.server_type)
+                                : null;
+                              const targetMode = targetServer
+                                ? resolveServerMode(targetServer.mode)
+                                : null;
+                              const baseSegment = currentSubPath.split("/")[0];
+                              const restSegment = currentSubPath.includes("/")
+                                ? currentSubPath.slice(currentSubPath.indexOf("/"))
+                                : "";
+                              let nextSubPath = currentSubPath;
+                              if (baseSegment === "mods" && targetCaps && !targetCaps.supportsMods) {
+                                nextSubPath = targetCaps.supportsPlugins
+                                  ? `plugins${restSegment}`
+                                  : "console";
+                              } else if (
+                                baseSegment === "plugins" &&
+                                targetCaps &&
+                                !targetCaps.supportsPlugins
+                              ) {
+                                nextSubPath = targetCaps.supportsMods
+                                  ? `mods${restSegment}`
+                                  : "console";
+                              } else if (baseSegment === "versioning" && targetMode === "simple") {
+                                nextSubPath = "console";
+                              }
+
+                              const nextParams = new URLSearchParams(location.search);
+                              nextParams.delete("branch");
+                              const nextSearch = nextParams.toString();
+                              navigate(
+                                `/servers/${targetId}/${nextSubPath}${
+                                  nextSearch ? `?${nextSearch}` : ""
+                                }`,
+                              );
+                            }
+                          }}
+                          className="absolute inset-0 h-full w-full cursor-pointer opacity-0 focus:outline-hidden"
+                        >
+                          {availableServers.map((s) => {
                             const statusLabel = STATUS_MAP[s.status]?.label ?? s.status;
                             return (
                               <option key={s.server_id} value={s.server_id}>
                                 {s.name} ({statusLabel})
                               </option>
                             );
-                          })
-                        ) : (
-                          <option value={serverId}>{serverName}</option>
-                        )}
-                      </select>
-                      <span className="pointer-events-none absolute right-2 text-text-muted">
-                        <Icon name="chevron-down" size={12} />
-                      </span>
-                    </div>
+                          })}
+                        </select>
+                      </div>
+                    )}
 
                     {gitBacked && (
                       <div
@@ -625,7 +625,7 @@ export function ServerShell() {
                           data-testid="branch-switcher-select"
                           value={selectedBranch}
                           onChange={(e) => selectBranch(e.target.value)}
-                          className="appearance-none bg-surface-muted hover:bg-surface-hover text-text-secondary hover:text-text-primary text-xs font-medium py-1 pl-2.5 pr-7 rounded-lg border border-border-subtle hover:border-border-hover cursor-pointer transition-colors focus:outline-hidden focus:ring-1 focus:ring-border-focus"
+                          className="appearance-none bg-surface-muted hover:bg-surface-hover text-text-secondary hover:text-text-primary text-xs font-medium py-1 pl-2.5 pr-7 rounded-lg border border-border-subtle hover:border-border-hover cursor-pointer transition-colors focus:outline-hidden focus-visible:ring-1 focus-visible:ring-border-focus"
                         >
                           {branches.map((branch) => (
                             <option key={branch.name} value={branch.name}>

@@ -249,6 +249,49 @@ function toMs(ts: string | number | null | undefined): number {
   return parseServerDate(ts)?.getTime() ?? 0;
 }
 
+const EVENT_DEDUPE_WINDOW_MS = 10_000;
+
+const EVENT_TYPE_ALIASES: Record<string, string> = {
+  server_exposure_enabled: "exposure_enabled",
+  server_exposure_disabled: "exposure_disabled",
+  server_exposure_removed: "exposure_removed",
+};
+
+function normalizeEventTypeKey(eventType: string): string {
+  const canonical = eventType
+    .trim()
+    .replace(/Event$/i, "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/[.\-\s]+/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_|_$/g, "")
+    .toLowerCase();
+  return EVENT_TYPE_ALIASES[canonical] ?? canonical;
+}
+
+function hasNearbyEvent(
+  seenByKey: Map<string, number[]>,
+  key: string,
+  timestampMs: number,
+): boolean {
+  const existing = seenByKey.get(key);
+  if (!existing) return false;
+  return existing.some((ts) => Math.abs(ts - timestampMs) <= EVENT_DEDUPE_WINDOW_MS);
+}
+
+function recordSeenEvent(
+  seenByKey: Map<string, number[]>,
+  key: string,
+  timestampMs: number,
+): void {
+  const existing = seenByKey.get(key);
+  if (existing) {
+    existing.push(timestampMs);
+  } else {
+    seenByKey.set(key, [timestampMs]);
+  }
+}
+
 export function DashboardActivityPanel({
   servers,
   serverNames,
@@ -258,7 +301,8 @@ export function DashboardActivityPanel({
   const queryClient = useQueryClient();
   const [filter, setFilter] = useState<ActivityFilter>("all");
   const liveEvents = useActivityStore((s) => s.events);
-  const clearLiveEvents = useActivityStore((s) => s.clear);
+  const clearedBeforeMs = useActivityStore((s) => s.clearedBeforeMs);
+  const dismissBefore = useActivityStore((s) => s.dismissBefore);
   const connectionState = useEffectiveConnectionState();
   const serverChannelDegraded = useIsChannelDegraded("server:*");
 
@@ -300,9 +344,9 @@ export function DashboardActivityPanel({
     )
     .join("|");
 
-  const feedItems = useMemo<UnifiedFeedItem[]>(() => {
+  const allFeedItems = useMemo<UnifiedFeedItem[]>(() => {
     const items: UnifiedFeedItem[] = [];
-    const seenEventKeys = new Set<string>();
+    const seenEventsByKey = new Map<string, number[]>();
 
     // 1. Live WebSocket events
     for (const ev of liveEvents as ActivityEvent[]) {
@@ -310,8 +354,9 @@ export function DashboardActivityPanel({
         ev.name ?? (ev.server_id ? serverNames[ev.server_id] : undefined);
       const pres = presentEventType(ev.event_type, resolvedName);
       const ms = toMs(ev.timestamp);
-      const dedupeKey = `${ev.server_id ?? ""}:${ev.event_type}:${Math.floor(ms / 2000)}`;
-      seenEventKeys.add(dedupeKey);
+      const dedupeKey = `${ev.server_id ?? ""}:${normalizeEventTypeKey(ev.event_type)}`;
+      if (hasNearbyEvent(seenEventsByKey, dedupeKey, ms)) continue;
+      recordSeenEvent(seenEventsByKey, dedupeKey, ms);
 
       items.push({
         key: `ws-${ev.id}`,
@@ -331,9 +376,12 @@ export function DashboardActivityPanel({
       if (op.target_type === "server" && op.target_id && !serverNames[op.target_id]) {
         continue;
       }
+      const ms = toMs(op.started_at || op.created_at);
+      if (clearedBeforeMs !== null && ms <= clearedBeforeMs) {
+        continue;
+      }
       const badge = getOperationBadge(op.status);
       const targetName = op.target_id ? serverNames[op.target_id] : undefined;
-      const ms = toMs(op.started_at || op.created_at);
       items.push({
         key: `op-${op.id}`,
         category: "task",
@@ -362,9 +410,12 @@ export function DashboardActivityPanel({
         const logs = Array.isArray(cached?.items) ? cached.items : [];
         for (const log of logs) {
           const ms = toMs(log.timestamp);
-          const dedupeKey = `${log.server_id}:${log.event_type}:${Math.floor(ms / 2000)}`;
-          if (seenEventKeys.has(dedupeKey)) continue;
-          seenEventKeys.add(dedupeKey);
+          if (clearedBeforeMs !== null && ms <= clearedBeforeMs) {
+            continue;
+          }
+          const dedupeKey = `${log.server_id}:${normalizeEventTypeKey(log.event_type)}`;
+          if (hasNearbyEvent(seenEventsByKey, dedupeKey, ms)) continue;
+          recordSeenEvent(seenEventsByKey, dedupeKey, ms);
 
           const resolvedName = serverNames[log.server_id];
           const pres = presentEventType(log.event_type, resolvedName);
@@ -382,11 +433,7 @@ export function DashboardActivityPanel({
     }
 
     items.sort((a, b) => b.timestampMs - a.timestampMs);
-    return items.filter((item) => {
-      if (filter === "tasks") return item.category === "task";
-      if (filter === "events") return item.category === "event";
-      return true;
-    });
+    return items;
   }, [
     liveEvents,
     serverNames,
@@ -394,8 +441,23 @@ export function DashboardActivityPanel({
     activityTargetServers,
     activityQueriesKey,
     queryClient,
-    filter,
+    clearedBeforeMs,
   ]);
+
+  const feedItems = useMemo(() => {
+    if (filter === "all") return allFeedItems;
+    return allFeedItems.filter((item) =>
+      filter === "tasks" ? item.category === "task" : item.category === "event",
+    );
+  }, [allFeedItems, filter]);
+
+  function handleClear() {
+    const maxItemMs = allFeedItems.reduce(
+      (max, item) => (item.timestampMs > max ? item.timestampMs : max),
+      0,
+    );
+    dismissBefore(Math.max(Date.now(), maxItemMs));
+  }
 
   async function handleOpenOperation(operationId: string) {
     try {
@@ -464,10 +526,10 @@ export function DashboardActivityPanel({
             })}
           </div>
 
-          {liveEvents.length > 0 && (
+          {(feedItems.length > 0 || liveEvents.length > 0) && (
             <button
               type="button"
-              onClick={clearLiveEvents}
+              onClick={handleClear}
               className="rounded-md px-2 py-1 text-[11px] font-medium text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
             >
               Clear

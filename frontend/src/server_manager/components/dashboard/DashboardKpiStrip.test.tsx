@@ -70,8 +70,10 @@ describe("DashboardKpiStrip", () => {
     expect(within(compute).getByRole("img", { name: "Server CPU trend sparkline" })).toBeInTheDocument();
 
     const mem = screen.getByRole("region", { name: "Memory and Capacity" });
-    expect(within(mem).getByText("2.0 GB")).toBeInTheDocument();
-    expect(within(mem).getByText("/ 4.0 GB")).toBeInTheDocument();
+    expect(within(mem).getByText("4.0 GB")).toBeInTheDocument();
+    expect(within(mem).getByText("/ 12.0 GB")).toBeInTheDocument();
+    expect(within(mem).getByText("33% allocated")).toBeInTheDocument();
+    expect(within(mem).getByText("Live RSS: 2.0 GB")).toBeInTheDocument();
     expect(within(mem).getByText("8 GB free")).toBeInTheDocument();
 
     const backups = screen.getByRole("region", { name: "Backups and Schedules" });

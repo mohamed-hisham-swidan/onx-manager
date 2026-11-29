@@ -144,7 +144,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ serverContext }) => {
               <Link
                 to="/servers"
                 onClick={handleNavigate}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-text-muted hover:text-text-primary transition-colors"
+                className="inline-flex items-center gap-1.5 rounded-sm text-xs font-medium text-text-muted hover:text-text-primary transition-colors focus:outline-hidden focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus focus-visible:ring-inset"
               >
                 <Icon name="chevron-left" size={14} />
                 Back to Servers
@@ -312,7 +312,7 @@ function ServerNavLink({
       to={to}
       onClick={onNavigate}
       className={({ isActive }) =>
-        `group relative flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors ${
+        `group relative flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors focus:outline-hidden focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus focus-visible:ring-inset ${
           isActive
             ? "bg-accent-primary/10 text-text-accent font-semibold"
             : "text-text-secondary hover:bg-surface-hover hover:text-text-primary"
@@ -369,7 +369,7 @@ function GlobalNavList({
             end={end}
             onClick={() => handleGlobalNavigate(isMarketplace)}
             className={({ isActive }) =>
-              `group relative flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+              `group relative flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors focus:outline-hidden focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus focus-visible:ring-inset ${
                 isActive
                   ? "bg-accent-primary/10 text-text-accent font-semibold"
                   : "text-text-secondary hover:bg-surface-hover hover:text-text-primary"

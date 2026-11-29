@@ -9,7 +9,6 @@ import {
   useStopServer,
 } from "@/server_manager/hooks/useServers";
 import { useHostResources } from "@/server_manager/hooks/useHostResources";
-import { HostResourceBudgetBar } from "@/server_manager/components/HostResourceBudgetBar";
 import { StartingMonitorBanner } from "@/server_manager/components/StartingMonitorBanner";
 import { useFleetMetrics } from "@/server_manager/components/servers/useFleetMetrics";
 import { useFleetPermissions } from "@/server_manager/components/servers/serversUtils";
@@ -114,7 +113,8 @@ export function DashboardPage() {
     queryKey: queryKeys.health.dashboard(),
     queryFn: () => api.getHealthDashboard(),
     enabled: canFetchHealthDashboard,
-    staleTime: 15_000,
+    refetchInterval: 15_000,
+    staleTime: 10_000,
     retry: false,
   });
 
@@ -413,9 +413,8 @@ export function DashboardPage() {
             telemetry={telemetry}
             healthDashboard={healthDashboardQuery.data ?? null}
             activeServerIds={activeServerIds}
+            servers={serverList}
           />
-
-          {hostBudget && <HostResourceBudgetBar budget={hostBudget} compact />}
 
           <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 @5xl:grid-cols-12 items-start">
             <section className="xl:col-span-8 @5xl:col-span-8 @container min-w-0">

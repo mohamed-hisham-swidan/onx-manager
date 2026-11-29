@@ -25,6 +25,8 @@ import { useServerMetrics } from "@/server_manager/hooks/useServerMetrics";
 import { ApiError, createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { toast } from "@/stores/toastStore";
+import { isAttentionStatus, useAttentionAckStore } from "@/stores/attentionAckStore";
+import { useOperationStore } from "@/operations/stores/operationStore";
 import { ModpackInstallWizardModal } from "@/server_manager/components/p55";
 
 export function ServerDetailPage() {
@@ -128,12 +130,31 @@ export function ServerDetailPage() {
     },
   });
 
+  const acknowledgeAttention = useAttentionAckStore((s) => s.acknowledge);
+  const clearAttention = useAttentionAckStore((s) => s.clearServer);
+
   useEffect(() => {
     if (!serverId || isBranchView) return;
     const channel = `metrics:${serverId}`;
     subscribeChannels([channel]);
     return () => unsubscribeChannels([channel]);
   }, [serverId, isBranchView]);
+
+  // Dismiss the dashboard crash/attention banner once the user opens the server console
+  useEffect(() => {
+    if (!effectiveServerId || isBranchView || !server) return;
+    if (isAttentionStatus(server.status)) {
+      acknowledgeAttention(effectiveServerId, server.status, server.updated_at ?? "");
+    } else if (server.status === "starting" || server.status === "running") {
+      clearAttention(effectiveServerId);
+    }
+  }, [
+    effectiveServerId,
+    isBranchView,
+    server,
+    acknowledgeAttention,
+    clearAttention,
+  ]);
 
   if (!serverId) {
     return (
@@ -412,6 +433,7 @@ export function ServerDetailPage() {
                 compactHeader
                 canConsole={canConsole}
                 uptimeSeconds={runtime?.uptime_seconds ?? server.uptime_seconds}
+                updatedAt={server.updated_at}
               />
             )}
           </div>
@@ -433,8 +455,16 @@ export function ServerDetailPage() {
             supportsModpacks={supportsModpacks}
             canConsole={canConsole}
             canWrite={canWrite}
-            onOpenDiagnostics={() => setIsDiagnosticsOpen(true)}
-            onOpenModpackWizard={() => setIsModpackWizardOpen(true)}
+            onOpenDiagnostics={() => {
+              setIsModpackWizardOpen(false);
+              useOperationStore.getState().closeDrawer();
+              setIsDiagnosticsOpen(true);
+            }}
+            onOpenModpackWizard={() => {
+              setIsDiagnosticsOpen(false);
+              useOperationStore.getState().closeDrawer();
+              setIsModpackWizardOpen(true);
+            }}
             onOpenSafeUpgradeWizard={() =>
               navigate(
                 `/servers/${effectiveServerId}/settings?tab=lifecycle&action=change-version`,

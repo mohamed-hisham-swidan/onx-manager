@@ -137,6 +137,7 @@ export interface UIState {
   sidebarOpen: boolean;
   sidebarSavedBeforeRightPanel: boolean | null;
   changeVersionOpen: boolean;
+  rightPanelCount: number;
   mobileSidebarOpen: boolean;
   showFullVpsControls: boolean;
   setTheme: (theme: Theme) => void;
@@ -148,6 +149,8 @@ export interface UIState {
   setSidebarOpen: (open: boolean) => void;
   toggleSidebar: () => void;
   setChangeVersionOpen: (open: boolean) => void;
+  acquireRightPanel: () => void;
+  releaseRightPanel: () => void;
   syncRightPanelSidebarCollapse: (rightPanelOpen: boolean) => void;
   setMobileSidebarOpen: (open: boolean) => void;
   toggleMobileSidebar: () => void;
@@ -175,6 +178,7 @@ export const useUIStore = create<UIState>((set) => {
     sidebarOpen: true,
     sidebarSavedBeforeRightPanel: null,
     changeVersionOpen: false,
+    rightPanelCount: 0,
     mobileSidebarOpen: false,
     showFullVpsControls: initialShowFullVpsControls,
 
@@ -227,6 +231,12 @@ export const useUIStore = create<UIState>((set) => {
       })),
 
     setChangeVersionOpen: (changeVersionOpen) => set({ changeVersionOpen }),
+
+    acquireRightPanel: () =>
+      set((state) => ({ rightPanelCount: state.rightPanelCount + 1 })),
+
+    releaseRightPanel: () =>
+      set((state) => ({ rightPanelCount: Math.max(0, state.rightPanelCount - 1) })),
 
     syncRightPanelSidebarCollapse: (rightPanelOpen) =>
       set((state) => {

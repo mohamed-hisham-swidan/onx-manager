@@ -68,7 +68,7 @@ export function TopBar() {
         {hasSessionAccess && (
           <button
             onClick={handleToggleSidebar}
-            className="rounded-lg p-1.5 text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary focus:outline-hidden focus:ring-2 focus:ring-border-focus cursor-pointer"
+            className="rounded-lg p-1.5 text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary focus:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus cursor-pointer"
             aria-label={sidebarOpen || mobileSidebarOpen ? "Close sidebar" : "Open sidebar"}
           >
             <Icon name="menu" size={22} />

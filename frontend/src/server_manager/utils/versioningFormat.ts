@@ -97,3 +97,31 @@ export const RETENTION_POLICY_OPTIONS: readonly RetentionOption[] = [
       "Minimizes disk usage; undo is only available if startup health checks fail.",
   },
 ];
+
+const UPGRADE_STATUS_LABELS: Record<string, string> = {
+  draft: "Draft",
+  planned: "Planned",
+  blocked: "Blocked",
+  staging: "Staging",
+  testing: "Testing",
+  ready: "Ready",
+  awaiting_manual_uploads: "Awaiting Manual Uploads",
+  needs_resolution: "Needs Resolution",
+  applying: "Applying",
+  active_pinned: "Active (Pinned)",
+  confirmed: "Confirmed",
+  rolled_back: "Rolled Back",
+  failed: "Failed",
+};
+
+export function formatUpgradeStatus(status: string): string {
+  const trimmed = status.trim();
+  if (!trimmed) return "Unknown";
+  const mapped = UPGRADE_STATUS_LABELS[trimmed.toLowerCase()];
+  if (mapped) return mapped;
+  return trimmed
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(" ");
+}

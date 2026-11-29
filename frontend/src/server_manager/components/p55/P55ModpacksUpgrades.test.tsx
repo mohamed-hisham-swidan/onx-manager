@@ -423,7 +423,7 @@ describe("ModpackInstallWizardModal", () => {
         expect.any(File),
         expect.objectContaining({
           format: "auto",
-          install_optional_server_files: true,
+          install_optional_server_files: false,
         }),
       ),
     );
@@ -756,6 +756,60 @@ describe("ModpackInstallWizardModal", () => {
       await screen.findByText("Download failed: HTTP 0 — Download timed out"),
     ).toBeInTheDocument();
     expect(screen.getByTestId("confirm-install-modpack-btn")).toBeEnabled();
+  });
+
+  it("hydrates optional toggle from server P5.5 settings, shows client-heavy warning banner, and lists skipped override/optional files", async () => {
+    const user = userEvent.setup();
+    mockApi.getServerP55Settings.mockResolvedValue({
+      ...P55_SETTINGS,
+      install_optional_server_files: true,
+    });
+    mockApi.inspectModpack.mockResolvedValue({
+      ...INSPECTION,
+      plan: {
+        ...PLAN,
+        skipped_client_files: ["mods/e4mc.jar", "mods/sodium.jar"],
+        skipped_client_override_jars: ["mods/override-client.jar"],
+        skipped_optional_files: ["mods/opt-server.jar"],
+        warnings: ["client_heavy_modpack_detected:35/40"],
+      },
+    });
+
+    renderWithProviders(
+      <ModpackInstallWizardModal serverId="srv-p55" isOpen onClose={vi.fn()} />,
+    );
+
+    const optionalCheckbox = (await screen.findByLabelText(
+      /Include Optional Server Mods/i,
+    )) as HTMLInputElement;
+    await waitFor(() => expect(optionalCheckbox.checked).toBe(true));
+
+    await user.upload(
+      screen.getByTestId("modpack-file-input"),
+      new File(["archive"], "fo.mrpack", { type: "application/zip" }),
+    );
+    await user.click(screen.getByTestId("inspect-modpack-btn"));
+
+    await waitFor(() =>
+      expect(mockApi.inspectModpack).toHaveBeenCalledWith(
+        "srv-p55",
+        expect.any(File),
+        expect.objectContaining({ install_optional_server_files: true }),
+      ),
+    );
+
+    const banner = await screen.findByTestId("client-heavy-modpack-banner");
+    expect(banner).toHaveTextContent("Client-side modpack detected");
+    expect(banner).toHaveTextContent(
+      "35 of 40 mods are client-only and will be skipped",
+    );
+
+    expect(
+      screen.getByTestId("skipped-client-override-jars-details"),
+    ).toHaveTextContent("mods/override-client.jar");
+    expect(
+      screen.getByTestId("skipped-optional-files-details"),
+    ).toHaveTextContent("mods/opt-server.jar");
   });
 });
 
@@ -1566,7 +1620,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     );
 
     const panel = await screen.findByTestId("change-version-side-panel");
-    expect(panel.className).toContain("lg:w-[460px]");
+    expect(panel.className).toContain("lg:w-[600px]");
     expect(panel.className).toContain("lg:right-4");
     expect(panel.className).toContain("lg:h-fit");
 
