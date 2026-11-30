@@ -39,6 +39,12 @@ const sampleBudget: HostResourceBudget = {
   profile: "local",
   ram_reserve_override_mb: 0,
   cpu_reserve_override: 0,
+  disk_path: "/var/lib/onx",
+  disk_total_bytes: 100 * 1024 * 1024 * 1024,
+  disk_used_bytes: 80 * 1024 * 1024 * 1024,
+  disk_free_bytes: 20 * 1024 * 1024 * 1024,
+  host_cpu_percent: 17.25,
+  host_ram_used_mb: 6144,
   allocations: [
     {
       id: "srv-1",
@@ -134,6 +140,74 @@ describe("telemetryAdapter (honest telemetry math)", () => {
     expect(populated.lastBackupRelative).not.toBe("None");
   });
 
+  it("counts only enabled backup schedules and excludes internal system cron jobs", () => {
+    const schedules: ScheduleResponse[] = [
+      {
+        id: "sch-metrics",
+        name: "Metrics collector",
+        cron_expression: "*/1 * * * *",
+        task_name: "metrics_collect",
+        params: {},
+        enabled: true,
+        last_run_at: null,
+        created_at: null,
+      },
+      {
+        id: "sch-integrity",
+        name: "Integrity scan",
+        cron_expression: "0 4 * * *",
+        task_name: "integrity_scan",
+        params: {},
+        enabled: true,
+        last_run_at: null,
+        created_at: null,
+      },
+      {
+        id: "sch-backup-enabled",
+        name: "Nightly backup",
+        cron_expression: "0 3 * * *",
+        task_name: "run_backup_task",
+        params: { server_id: "srv-1" },
+        enabled: true,
+        last_run_at: null,
+        created_at: null,
+      },
+      {
+        id: "sch-backup-disabled",
+        name: "Paused backup",
+        cron_expression: "0 6 * * *",
+        task_name: "run_backup_task",
+        params: { server_id: "srv-1" },
+        enabled: false,
+        last_run_at: null,
+        created_at: null,
+      },
+    ];
+
+    const result = getHostTelemetry({
+      servers: [makeServer()],
+      snapshotsByServerId: {},
+      schedules,
+    });
+
+    expect(result.activeSchedulesCount).toBe(1);
+    expect(result.activeSchedulesCount).not.toBe(3);
+  });
+
+  it("folds pending upgrades into attention without double-counting crashed servers", () => {
+    const servers = [
+      makeServer({ server_id: "s1", status: "running", has_pending_upgrade: true }),
+      makeServer({ server_id: "s2", status: "stopped", has_pending_upgrade: true }),
+      makeServer({ server_id: "s3", status: "crashed", has_pending_upgrade: true }),
+      makeServer({ server_id: "s4", status: "broken" }),
+    ];
+
+    const counts = computeServerCounts(servers);
+    expect(counts.pendingUpgradeCount).toBe(3);
+    expect(counts.crashedCount).toBe(2);
+    expect(counts.attentionCount).toBe(4);
+  });
+
   it("sums multi-server CPU samples per 5s timestamp bucket without dropping earlier servers or fabricating 20 flat points", () => {
     const snapshots: Record<string, MetricsSnapshot[]> = {
       "srv-1": [
@@ -181,6 +255,9 @@ describe("telemetryAdapter (honest telemetry math)", () => {
     expect(withoutBudget.activeAllocatedMb).toBe(4096);
     expect(withoutBudget.availableRamMb).toBeNull();
     expect(withoutBudget.allocatableRamMb).toBeNull();
+    expect(withoutBudget.hostCpuPercent).toBeNull();
+    expect(withoutBudget.hostRamUsedMb).toBeNull();
+    expect(withoutBudget.hostTotalRamMb).toBeNull();
 
     // With hostBudget: matches hostBudget.available_ram_mb to the exact decimal
     const withBudget = getHostTelemetry({
@@ -195,6 +272,9 @@ describe("telemetryAdapter (honest telemetry math)", () => {
     expect(withBudget.activeAllocatedMb).toBe(4096);
     expect(withBudget.availableRamMb).toBe(8192);
     expect(withBudget.allocatableRamMb).toBe(12288);
+    expect(withBudget.hostCpuPercent).toBe(17.3);
+    expect(withBudget.hostRamUsedMb).toBe(6144);
+    expect(withBudget.hostTotalRamMb).toBe(16384);
     expect(withBudget.liveRssOfAllocatedPct).toBe(60);
   });
 });

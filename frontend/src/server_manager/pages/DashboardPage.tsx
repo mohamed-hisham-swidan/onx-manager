@@ -309,7 +309,7 @@ export function DashboardPage() {
   }
 
   return (
-    <div className="@container mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+    <div className="@container mx-auto w-full max-w-[1600px] px-4 sm:px-6 lg:px-8 py-6 space-y-6">
       <DashboardHeader
         isLocal={isLocal}
         showFullControls={showFullControls}
@@ -437,7 +437,11 @@ export function DashboardPage() {
             </section>
 
             <section className="xl:col-span-4 @5xl:col-span-4 min-w-0 flex flex-col">
-              <DashboardActivityPanel servers={serverList} serverNames={serverNames} />
+              <DashboardActivityPanel
+                servers={serverList}
+                serverNames={serverNames}
+                hostBudget={hostBudget}
+              />
             </section>
           </div>
         </>

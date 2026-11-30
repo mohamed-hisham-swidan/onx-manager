@@ -4,7 +4,8 @@ import { StatusBadge } from "@/components/ui/StatusBadge";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { ServerIcon } from "@/server_manager/components/ServerIcon";
 import { ProvisioningProgress } from "@/server_manager/components/ProvisioningProgress";
-import { stripMinecraftFormatting } from "@/server_manager/utils/motd";
+import { formatDisplayMotd } from "@/server_manager/utils/motd";
+import { formatRamGb } from "@/server_manager/utils/telemetryAdapter";
 import { resolveServerMode, serverModeLabel } from "@/server_manager/utils/serverMode";
 import type { ServerResponse } from "@/server_manager/types";
 import {
@@ -77,7 +78,7 @@ export function ServerListTable({
             const telemetry = metricsByServerId[s.server_id];
             const { address, isPublic } = resolveJoinAddress(s);
             const isCopied = copiedAddressId === s.server_id;
-            const cleanMotd = s.motd ? stripMinecraftFormatting(s.motd) : "";
+            const cleanMotd = formatDisplayMotd(s.motd);
             const serverMode = resolveServerMode(s.mode);
             const isRunning = s.status === "running";
             const isStarting = s.status === "starting";
@@ -200,8 +201,8 @@ export function ServerListTable({
                       </div>
                       <div className="flex items-center gap-2 text-[11px] text-text-muted">
                         <span>
-                          RAM {telemetry?.ramUsedMb != null ? formatMemoryMb(telemetry.ramUsedMb) : "0 MB"}
-                          {ramLimitMb ? ` / ${formatMemoryMb(ramLimitMb)}` : ""}
+                          RAM {telemetry?.ramUsedMb != null ? formatRamGb(telemetry.ramUsedMb) : "0.0 GB"}
+                          {ramLimitMb ? ` / ${formatRamGb(ramLimitMb)}` : ""}
                         </span>
                         <span>·</span>
                         <span>
@@ -256,9 +257,10 @@ export function ServerListTable({
                         disabled={isBusy || isCooldown}
                         aria-label={`Start ${s.name}`}
                         title="Start"
-                        className="rounded-lg p-1.5 text-status-success transition-colors hover:bg-status-success-bg disabled:opacity-40 disabled:hover:bg-transparent cursor-pointer"
+                        className="inline-flex h-8 items-center gap-1 rounded-lg bg-accent-primary px-3 text-xs font-semibold text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-50 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
                       >
-                        <Icon name="play" size={16} />
+                        <Icon name="play" size={12} />
+                        <span>{isBusy || isCooldown ? "Starting..." : "Start"}</span>
                       </button>
                     )}
 

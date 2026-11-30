@@ -15,7 +15,7 @@ const servers: ServerResponse[] = [
     status: "stopped",
     group_id: "default",
     port: 25577,
-    motd: "",
+    motd: "A Minecraft Server",
     max_players: 100,
     gamemode: "adventure",
     difficulty: "peaceful",
@@ -33,7 +33,7 @@ const servers: ServerResponse[] = [
     group_id: "default",
     port: 25565,
     public_address: "play.example.net:25565",
-    motd: "",
+    motd: "§aWelcome to Survival",
     max_players: 20,
     gamemode: "survival",
     difficulty: "normal",
@@ -95,6 +95,8 @@ describe("DashboardFleetPanel", () => {
     );
 
     expect(screen.getByText("release-2")).toBeInTheDocument();
+    expect(screen.queryByText("A Minecraft Server")).not.toBeInTheDocument();
+    expect(screen.getByText("Welcome to Survival")).toBeInTheDocument();
     const pubCopy = screen.getByRole("button", { name: "Copy join address play.example.net:25565" });
     fireEvent.click(pubCopy);
     expect(onCopyAddress).toHaveBeenCalledWith("play.example.net:25565", "s2", expect.any(Object));

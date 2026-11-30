@@ -2,6 +2,7 @@ import type { ServerResponse } from "@/server_manager/types";
 import type { BackupResponse, HostResourceBudget, ScheduleResponse } from "@/types";
 import type { MetricsSnapshot } from "@/services/api";
 import type { ServerLiveTelemetry } from "@/server_manager/components/servers/serversUtils";
+import { isBackupSchedule } from "@/server_manager/components/backups/backupUtils";
 import { formatRelativeTime, parseServerDate } from "@/server_manager/utils/format";
 
 export interface ServerStatusCounts {
@@ -10,6 +11,7 @@ export interface ServerStatusCounts {
   crashedCount: number;
   startingCount: number;
   stoppingCount: number;
+  pendingUpgradeCount: number;
   attentionCount: number;
 }
 
@@ -27,6 +29,9 @@ export interface HostTelemetryMetrics {
   allocatableRamGb: number | null;
   availableRamMb: number | null;
   availableRamGb: number | null;
+  hostCpuPercent: number | null;
+  hostRamUsedMb: number | null;
+  hostTotalRamMb: number | null;
   liveRssOfAllocatedPct: number;
   backupTotalBytes: number;
   backupCompletedCount: number;
@@ -57,28 +62,45 @@ export function formatRamGb(mb: number): string {
   return `${roundTo1(Math.max(0, mb) / 1024).toFixed(1)} GB`;
 }
 
+/** Shared GB formatter used by both Dashboard and Servers surfaces. */
+export function formatMemoryGb(mb: number): string {
+  return formatRamGb(mb);
+}
+
 export function computeServerCounts(servers: ServerResponse[]): ServerStatusCounts {
   let onlineCount = 0;
   let offlineCount = 0;
   let crashedCount = 0;
   let startingCount = 0;
   let stoppingCount = 0;
+  let pendingUpgradeCount = 0;
+  let attentionCount = 0;
 
   for (const s of servers) {
+    const isCrashed =
+      s.status === "crashed" ||
+      s.status === "broken" ||
+      s.status === "provisioning_failed";
+    const hasPendingUpgrade = s.has_pending_upgrade === true;
+
     if (s.status === "running") {
       onlineCount += 1;
     } else if (s.status === "starting" || s.status === "provisioning") {
       startingCount += 1;
     } else if (s.status === "stopping") {
       stoppingCount += 1;
-    } else if (
-      s.status === "crashed" ||
-      s.status === "broken" ||
-      s.status === "provisioning_failed"
-    ) {
+    } else if (isCrashed) {
       crashedCount += 1;
     } else {
       offlineCount += 1;
+    }
+
+    if (hasPendingUpgrade) {
+      pendingUpgradeCount += 1;
+    }
+    // A crashed server with a pending upgrade only counts once.
+    if (isCrashed || hasPendingUpgrade) {
+      attentionCount += 1;
     }
   }
 
@@ -88,7 +110,8 @@ export function computeServerCounts(servers: ServerResponse[]): ServerStatusCoun
     crashedCount,
     startingCount,
     stoppingCount,
-    attentionCount: crashedCount,
+    pendingUpgradeCount,
+    attentionCount,
   };
 }
 
@@ -238,6 +261,23 @@ export function getHostTelemetry({
       ? hostBudget.available_ram_mb
       : null;
 
+  const hostCpuPercent =
+    typeof hostBudget?.host_cpu_percent === "number" &&
+    Number.isFinite(hostBudget.host_cpu_percent)
+      ? roundTo1(Math.max(0, hostBudget.host_cpu_percent))
+      : null;
+  const hostRamUsedMb =
+    typeof hostBudget?.host_ram_used_mb === "number" &&
+    Number.isFinite(hostBudget.host_ram_used_mb)
+      ? roundTo1(Math.max(0, hostBudget.host_ram_used_mb))
+      : null;
+  const hostTotalRamMb =
+    typeof hostBudget?.total_ram_mb === "number" &&
+    Number.isFinite(hostBudget.total_ram_mb) &&
+    hostBudget.total_ram_mb > 0
+      ? hostBudget.total_ram_mb
+      : null;
+
   const liveRssOfAllocatedPct =
     activeAllocatedMb > 0
       ? roundTo1(clamp((liveRssMb / activeAllocatedMb) * 100, 0, 100))
@@ -266,7 +306,7 @@ export function getHostTelemetry({
   }
 
   const activeSchedulesCount = Array.isArray(schedules)
-    ? schedules.filter((sch) => sch.enabled !== false).length
+    ? schedules.filter((sch) => sch.enabled !== false && isBackupSchedule(sch)).length
     : null;
 
   return {
@@ -283,6 +323,9 @@ export function getHostTelemetry({
     allocatableRamGb: allocatableRamMb !== null ? roundTo1(allocatableRamMb / 1024) : null,
     availableRamMb,
     availableRamGb: availableRamMb !== null ? roundTo1(availableRamMb / 1024) : null,
+    hostCpuPercent,
+    hostRamUsedMb,
+    hostTotalRamMb,
     liveRssOfAllocatedPct,
     backupTotalBytes,
     backupCompletedCount,

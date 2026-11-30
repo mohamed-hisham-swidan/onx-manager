@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerShell } from "./ServerShell";
-import { useServerDetail } from "@/server_manager/hooks/useServers";
+import { useServerDetail, useServersList } from "@/server_manager/hooks/useServers";
 
 const getServerBranchesMock = vi.fn();
 
@@ -65,6 +65,7 @@ vi.mock("@/server_manager/hooks/useServers", () => ({
     isLoading: false,
     error: null,
   })),
+  useServersList: vi.fn(() => ({ data: [] })),
   useStartServer: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
   useStopServer: vi.fn(() => ({ mutate: mockStopMutate, isPending: false })),
   useRestartServer: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
@@ -96,6 +97,10 @@ function renderServerShell(initialPath = "/servers/srv-123/console") {
       <MemoryRouter initialEntries={[initialPath]}>
         <Routes>
           <Route path="/servers" element={<div data-testid="servers-page">Servers List</div>} />
+          <Route
+            path="/servers/srv-456/console"
+            element={<div data-testid="second-server-page">Second Server</div>}
+          />
           <Route path="/servers/:serverId" element={<ServerShell />}>
             <Route path="console" element={<div data-testid="console-page">Console Content</div>} />
             <Route path="files" element={<div data-testid="files-page">Files Content</div>} />
@@ -120,6 +125,9 @@ describe("ServerShell", () => {
       isLoading: false,
       error: null,
     } as unknown as ReturnType<typeof useServerDetail>);
+    vi.mocked(useServersList).mockReturnValue({
+      data: [],
+    } as unknown as ReturnType<typeof useServersList>);
   });
 
   it("renders top bar, contextual server sidebar with Mods for fabric server", () => {
@@ -588,6 +596,215 @@ describe("ServerShell", () => {
 
       renderServerShell("/servers/srv-123/files");
       expect(screen.queryByTestId("branch-selector")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("server switcher", () => {
+    it("renders only the heading when there is no other server to switch to", () => {
+      renderServerShell("/servers/srv-123/console");
+
+      expect(screen.getByRole("heading", { name: "Test Server" })).toBeInTheDocument();
+      expect(screen.queryByTestId("server-switcher-anchor")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("server-switcher-trigger")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("server-switcher-menu")).not.toBeInTheDocument();
+    });
+
+    it("renders a unified table-style menu with adaptive text, status dots, and navigation", async () => {
+      const user = userEvent.setup();
+      vi.mocked(useServersList).mockReturnValue({
+        data: [
+          mockServer,
+          {
+            ...mockServer,
+            server_id: "srv-456",
+            name: "Second Server",
+            status: "stopped",
+          },
+          {
+            ...mockServer,
+            server_id: "srv-789",
+            name: "Third",
+            status: "running",
+          },
+          {
+            ...mockServer,
+            server_id: "srv-999",
+            name: "A Very Long Server Name",
+            status: "starting",
+          },
+        ],
+      } as unknown as ReturnType<typeof useServersList>);
+
+      renderServerShell("/servers/srv-123/console");
+
+      expect(screen.getByRole("heading", { name: "Test Server" })).toBeInTheDocument();
+      const anchor = screen.getByTestId("server-switcher-anchor");
+      expect(anchor).toHaveClass(
+        "relative",
+        "inline-flex",
+        "items-center",
+        "gap-1.5",
+        "px-2",
+        "py-0.5",
+        "transition-colors",
+        "rounded-md",
+        "border",
+        "border-transparent",
+        "hover:border-border-subtle",
+        "hover:bg-surface-hover",
+        "has-[:focus-visible]:ring-2",
+        "has-[:focus-visible]:ring-border-focus",
+      );
+      expect(anchor).not.toHaveClass("rounded-b-none");
+      expect(anchor).not.toHaveClass("bg-surface-card");
+      expect(within(anchor).getByRole("heading", { name: "Test Server" })).toBeInTheDocument();
+
+      const trigger = screen.getByTestId("server-switcher-trigger");
+      expect(trigger).toHaveAttribute("aria-haspopup", "menu");
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
+      expect(trigger).toHaveAttribute("aria-label", "Switch server");
+      expect(trigger).toHaveClass(
+        "inline-flex",
+        "h-5",
+        "w-5",
+        "shrink-0",
+        "items-center",
+        "justify-center",
+        "text-text-muted",
+        "transition-colors",
+        "hover:text-text-primary",
+        "focus-visible:outline-hidden",
+        "after:absolute",
+        "after:inset-0",
+        "after:content-['']",
+      );
+      expect(trigger).not.toHaveClass("border");
+      expect(trigger).not.toHaveClass("rounded-md");
+      expect(trigger).not.toHaveClass("bg-surface-muted");
+
+      await user.click(trigger);
+
+      expect(trigger).toHaveAttribute("aria-expanded", "true");
+      expect(anchor).toHaveClass(
+        "rounded-t-md",
+        "rounded-b-none",
+        "border-border-subtle",
+        "bg-surface-card",
+      );
+      expect(anchor).not.toHaveClass("rounded-md");
+
+      const menu = screen.getByTestId("server-switcher-menu");
+      expect(within(anchor).getByTestId("server-switcher-menu")).toBeInTheDocument();
+      expect(menu).toHaveClass(
+        "absolute",
+        "left-0",
+        "right-0",
+        "top-full",
+        "-mt-px",
+        "z-40",
+        "w-full",
+        "overflow-hidden",
+        "rounded-b-md",
+        "rounded-t-none",
+        "border",
+        "border-border-subtle",
+        "bg-surface-card",
+        "shadow-lg",
+        "divide-y",
+        "divide-border-subtle",
+      );
+      expect(menu).not.toHaveClass("w-auto");
+      expect(menu).not.toHaveClass("min-w-[160px]");
+      expect(menu).not.toHaveClass("max-w-[280px]");
+      expect(menu).not.toHaveClass("mt-1");
+      expect(menu).not.toHaveClass("p-1");
+      expect(within(menu).queryByText("Test Server")).not.toBeInTheDocument();
+      expect(within(menu).queryByText(/\(Offline\)|\(Online\)/)).not.toBeInTheDocument();
+
+      const mediumServer = within(menu).getByRole("menuitem", { name: "Second Server" });
+      expect(mediumServer).toHaveAttribute("title", "Second Server — Offline");
+      expect(mediumServer).toHaveClass(
+        "flex",
+        "w-full",
+        "items-center",
+        "justify-between",
+        "gap-2",
+        "px-2",
+        "py-1.5",
+        "text-left",
+        "font-semibold",
+        "tracking-tight",
+        "text-text-primary",
+        "transition-colors",
+        "hover:bg-surface-hover",
+        "focus-visible:bg-surface-hover",
+        "focus-visible:outline-hidden",
+        "text-xs",
+        "leading-4",
+      );
+      const mediumName = within(mediumServer).getByText("Second Server");
+      expect(mediumServer.firstElementChild).toBe(mediumName);
+      expect(mediumName).toHaveClass("min-w-0", "flex-1", "truncate");
+      const mediumDot = mediumServer.querySelector("span[aria-hidden='true']");
+      expect(mediumServer.lastElementChild).toBe(mediumDot);
+      expect(mediumDot).toHaveAttribute("aria-hidden", "true");
+      expect(mediumDot).toHaveClass(
+        "h-2",
+        "w-2",
+        "shrink-0",
+        "rounded-full",
+        "bg-text-muted/35",
+        "ring-border-strong",
+      );
+
+      const shortServer = within(menu).getByRole("menuitem", { name: "Third" });
+      expect(shortServer).toHaveClass("text-sm", "leading-5");
+      expect(within(shortServer).getByText("Third")).toHaveClass("truncate");
+      expect(shortServer.lastElementChild).toHaveClass("bg-status-success");
+
+      const longServer = within(menu).getByRole("menuitem", {
+        name: "A Very Long Server Name",
+      });
+      expect(longServer).toHaveClass("text-[11px]", "leading-4");
+      expect(within(longServer).getByText("A Very Long Server Name")).toHaveClass("truncate");
+      expect(longServer.lastElementChild).toHaveClass("bg-status-warning");
+
+      await user.click(mediumServer);
+
+      expect(await screen.findByTestId("second-server-page")).toBeInTheDocument();
+      expect(screen.queryByTestId("server-switcher-menu")).not.toBeInTheDocument();
+    });
+
+    it("closes the menu on Escape and outside mousedown", async () => {
+      const user = userEvent.setup();
+      vi.mocked(useServersList).mockReturnValue({
+        data: [
+          mockServer,
+          {
+            ...mockServer,
+            server_id: "srv-456",
+            name: "Second Server",
+            status: "stopped",
+          },
+        ],
+      } as unknown as ReturnType<typeof useServersList>);
+
+      renderServerShell("/servers/srv-123/console");
+
+      const trigger = screen.getByTestId("server-switcher-trigger");
+      await user.click(trigger);
+      expect(screen.getByTestId("server-switcher-menu")).toBeInTheDocument();
+
+      await user.keyboard("{Escape}");
+      expect(screen.queryByTestId("server-switcher-menu")).not.toBeInTheDocument();
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
+
+      await user.click(trigger);
+      expect(screen.getByTestId("server-switcher-menu")).toBeInTheDocument();
+
+      await user.click(document.body);
+      expect(screen.queryByTestId("server-switcher-menu")).not.toBeInTheDocument();
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
     });
   });
 

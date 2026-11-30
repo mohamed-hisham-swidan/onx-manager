@@ -1,19 +1,21 @@
 import { useMemo, useState } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "react-router-dom";
 import { Icon, type IconName } from "@/components/ui/Icon";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { useActivityStore, type ActivityEvent } from "@/stores/activityStore";
 import { useEffectiveConnectionState, useIsChannelDegraded } from "@/stores/wsStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
+import { toast } from "@/stores/toastStore";
 import type { OperationStatus, OperationSummary } from "@/operations/types";
-import { formatRelativeTime, parseServerDate } from "@/server_manager/utils/format";
+import { formatBytes, formatRelativeTime, parseServerDate } from "@/server_manager/utils/format";
 import type { ServerActivityLog, ServerResponse } from "@/server_manager/types";
+import type { HostResourceBudget } from "@/types";
 
 export interface DashboardActivityPanelProps {
   servers: ServerResponse[];
   serverNames: Record<string, string>;
+  hostBudget?: HostResourceBudget | null;
 }
 
 type ActivityFilter = "all" | "tasks" | "events";
@@ -295,26 +297,18 @@ function recordSeenEvent(
 export function DashboardActivityPanel({
   servers,
   serverNames,
+  hostBudget,
 }: DashboardActivityPanelProps) {
-  const navigate = useNavigate();
   const api = useMemo(() => createAuthenticatedApi(), []);
   const queryClient = useQueryClient();
   const [filter, setFilter] = useState<ActivityFilter>("all");
+  const [copiedEndpointId, setCopiedEndpointId] = useState<string | null>(null);
   const liveEvents = useActivityStore((s) => s.events);
   const clearedBeforeMs = useActivityStore((s) => s.clearedBeforeMs);
   const dismissBefore = useActivityStore((s) => s.dismissBefore);
+  const resetClearedHistory = useActivityStore((s) => s.resetClearedHistory);
   const connectionState = useEffectiveConnectionState();
   const serverChannelDegraded = useIsChannelDegraded("server:*");
-
-  const [selectedConsoleId, setSelectedConsoleId] = useState<string>("");
-
-  const resolvedConsoleId = useMemo(() => {
-    if (selectedConsoleId && servers.some((s) => s.server_id === selectedConsoleId)) {
-      return selectedConsoleId;
-    }
-    const running = servers.find((s) => s.status === "running");
-    return running?.server_id ?? servers[0]?.server_id ?? "";
-  }, [servers, selectedConsoleId]);
 
   const canFetchOps = typeof api?.listOperations === "function";
   const operationsQuery = useQuery({
@@ -325,7 +319,7 @@ export function DashboardActivityPanel({
     retry: false,
   });
 
-  const activityTargetServers = useMemo(() => servers.slice(0, 5), [servers]);
+  const activityTargetServers = useMemo(() => servers.slice(0, 8), [servers]);
   const canFetchActivity = typeof api?.getServerActivity === "function";
   const activityQueries = useQueries({
     queries: activityTargetServers.map((s) => ({
@@ -478,7 +472,61 @@ export function DashboardActivityPanel({
       ? "bg-status-warning"
       : "bg-text-muted";
 
-  const singleServer = servers.length === 1 ? servers[0] : null;
+  const diskTotalBytes =
+    typeof hostBudget?.disk_total_bytes === "number" && hostBudget.disk_total_bytes > 0
+      ? hostBudget.disk_total_bytes
+      : null;
+  const diskFreeBytes =
+    diskTotalBytes !== null &&
+    typeof hostBudget?.disk_free_bytes === "number" &&
+    hostBudget.disk_free_bytes >= 0
+      ? Math.min(hostBudget.disk_free_bytes, diskTotalBytes)
+      : null;
+  const diskUsedBytes =
+    diskTotalBytes !== null &&
+    typeof hostBudget?.disk_used_bytes === "number" &&
+    hostBudget.disk_used_bytes >= 0
+      ? Math.min(hostBudget.disk_used_bytes, diskTotalBytes)
+      : diskTotalBytes !== null && diskFreeBytes !== null
+        ? diskTotalBytes - diskFreeBytes
+        : null;
+  const diskUsedPct =
+    diskTotalBytes !== null && diskUsedBytes !== null
+      ? Math.min(100, Math.max(0, Math.round((diskUsedBytes / diskTotalBytes) * 100)))
+      : null;
+
+  const endpointServers = useMemo(
+    () => servers.filter((s) => Boolean(s.public_address?.trim())),
+    [servers],
+  );
+
+  function endpointDotClass(status: string): string {
+    if (status === "running") return "bg-status-success";
+    if (
+      status === "starting" ||
+      status === "provisioning" ||
+      status === "stopping" ||
+      status === "restoring"
+    ) {
+      return "bg-status-warning";
+    }
+    if (
+      status === "crashed" ||
+      status === "broken" ||
+      status === "provisioning_failed"
+    ) {
+      return "bg-status-danger";
+    }
+    return "bg-text-muted";
+  }
+
+  function handleCopyEndpoint(address: string, serverId: string) {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(address).catch(() => {});
+    }
+    setCopiedEndpointId(serverId);
+    toast("info", "Address copied", `Copied ${address}`);
+  }
 
   return (
     <section
@@ -537,6 +585,21 @@ export function DashboardActivityPanel({
           )}
         </div>
       </div>
+
+      {clearedBeforeMs !== null && (
+        <div className="flex items-center justify-between gap-2 border-b border-border-subtle bg-surface-muted/40 px-4 py-2">
+          <span className="text-[11px] font-medium text-text-muted">
+            Activity cleared earlier
+          </span>
+          <button
+            type="button"
+            onClick={resetClearedHistory}
+            className="rounded-md px-2 py-1 text-[11px] font-semibold text-text-accent transition-colors hover:bg-surface-hover hover:underline cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
+          >
+            Show History
+          </button>
+        </div>
+      )}
 
       {/* Feed Content */}
       <div className="flex-1 overflow-y-auto px-4">
@@ -611,54 +674,98 @@ export function DashboardActivityPanel({
         )}
       </div>
 
-      {/* Honest Quick Console Footer */}
-      {servers.length > 0 && (
-        <div className="border-t border-border-subtle bg-surface-muted/40 px-4 py-3 space-y-2">
+      {/* Host Storage & Active Endpoints (derived from already-loaded data) */}
+      <div className="space-y-3 border-t border-border-subtle bg-surface-muted/40 px-4 py-3">
+        {diskTotalBytes !== null && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-text-muted">
+                <Icon name="hard-drive" size={12} />
+                <span>Host Storage</span>
+              </div>
+              <span className="font-mono text-[11px] tabular-nums text-text-secondary whitespace-nowrap">
+                {diskUsedPct}% used
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-muted">
+              <div
+                className={`h-full transition-all duration-300 ${
+                  (diskUsedPct ?? 0) >= 90
+                    ? "bg-status-danger"
+                    : (diskUsedPct ?? 0) >= 75
+                      ? "bg-status-warning"
+                      : "bg-accent-primary"
+                }`}
+                style={{ width: `${diskUsedPct ?? 0}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="truncate text-text-muted">
+                Disk Free: {formatBytes(diskFreeBytes)} free of{" "}
+                {formatBytes(diskTotalBytes)}
+              </span>
+              {hostBudget?.disk_path && (
+                <span
+                  className="max-w-[45%] truncate font-mono text-text-muted"
+                  title={hostBudget.disk_path}
+                >
+                  {hostBudget.disk_path}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div className="space-y-1.5">
           <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-text-muted">
-            <Icon name="terminal" size={12} />
-            <span>Quick Console</span>
+            <Icon name="globe" size={12} />
+            <span>Active Endpoints</span>
           </div>
 
-          {singleServer ? (
-            <button
-              type="button"
-              onClick={() => navigate(`/servers/${singleServer.server_id}/console`)}
-              className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 text-xs font-semibold text-text-accent transition-colors hover:bg-surface-hover hover:border-border-strong cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
-            >
-              <span>Open {singleServer.name} Console</span>
-              <Icon name="chevron-right" size={13} />
-            </button>
+          {endpointServers.length === 0 ? (
+            <p className="text-[11px] text-text-muted">No public tunnels active</p>
           ) : (
-            <div className="flex items-center gap-2">
-              <select
-                aria-label="Select server console"
-                value={resolvedConsoleId}
-                onChange={(e) => setSelectedConsoleId(e.target.value)}
-                className="h-8 min-w-0 flex-1 rounded-lg border border-border-default bg-surface-card px-2.5 text-xs text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
-              >
-                {servers.map((s) => (
-                  <option key={s.server_id} value={s.server_id}>
-                    {s.name} ({s.status.replace(/_/g, " ")})
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                disabled={!resolvedConsoleId}
-                onClick={() => {
-                  if (resolvedConsoleId) {
-                    navigate(`/servers/${resolvedConsoleId}/console`);
-                  }
-                }}
-                className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-border-default bg-surface-card px-3 text-xs font-semibold text-text-accent transition-colors hover:bg-surface-hover hover:border-border-strong disabled:opacity-50 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
-              >
-                <span>Open Console</span>
-                <Icon name="chevron-right" size={13} />
-              </button>
-            </div>
+            <ul role="list" className="space-y-1">
+              {endpointServers.map((s) => {
+                const address = s.public_address!.trim();
+                const isCopied = copiedEndpointId === s.server_id;
+                return (
+                  <li
+                    key={s.server_id}
+                    className="flex items-center justify-between gap-2"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${endpointDotClass(s.status)}`}
+                        aria-hidden="true"
+                      />
+                      <span className="truncate text-xs font-medium text-text-primary">
+                        {s.name}
+                      </span>
+                      <span className="truncate font-mono text-[11px] text-text-muted">
+                        {address}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyEndpoint(address, s.server_id)}
+                      aria-label={`Copy public address ${address}`}
+                      title={`Copy public address: ${address}`}
+                      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
+                    >
+                      <Icon
+                        name={isCopied ? "check" : "copy"}
+                        size={12}
+                        className={isCopied ? "text-status-success" : undefined}
+                      />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
           )}
         </div>
-      )}
+      </div>
     </section>
   );
 }

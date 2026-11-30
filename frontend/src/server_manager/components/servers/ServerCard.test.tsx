@@ -80,4 +80,48 @@ describe("ServerCard", () => {
     expect(fallbackIcon).toHaveAttribute("data-loader-icon", "purpur");
     expect(fallbackIcon).toHaveTextContent("");
   });
+
+  it("hides default MOTD filler and uses the Dashboard primary Start button", () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <ServerCard
+            server={{
+              ...runningServer,
+              server_id: "srv-stopped",
+              name: "Stopped World",
+              status: "stopped",
+              motd: "A Minecraft Server",
+              uptime_seconds: 0,
+            }}
+            isDeleting={false}
+            isBusy={false}
+            isStartCooldown={false}
+            copiedAddressId={null}
+            canPower={true}
+            onStart={vi.fn()}
+            onStop={vi.fn()}
+            onRestart={vi.fn()}
+            onRetryProvisioning={vi.fn()}
+            onCopyAddress={vi.fn()}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const card = screen.getByTestId("server-card-srv-stopped");
+    expect(card).not.toHaveTextContent(/A Minecraft Server/i);
+    expect(card).not.toHaveTextContent("Ready for players");
+    expect(screen.getByLabelText("Copy join address localhost:25565")).toBeInTheDocument();
+
+    const startButton = screen.getByLabelText("Start Stopped World");
+    expect(startButton).toHaveTextContent("Start");
+    expect(startButton.className).toContain("bg-accent-primary");
+    expect(startButton.className).toContain("text-accent-contrast-text");
+    expect(startButton.className).toContain("hover:bg-accent-hover");
+  });
 });

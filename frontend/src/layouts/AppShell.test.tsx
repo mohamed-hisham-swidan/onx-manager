@@ -84,20 +84,21 @@ describe("AppShell", () => {
     renderShell();
     const main = document.getElementById("main-content");
     expect(useUIStore.getState().sidebarOpen).toBe(true);
-    expect(main?.className).not.toContain("lg:pr-[488px]");
+    expect(main?.className).not.toContain("lg:pr-[508px]");
 
     // Simulate opening Change Version panel
     act(() => {
       useUIStore.getState().setChangeVersionOpen(true);
     });
     expect(useUIStore.getState().sidebarOpen).toBe(false);
-    expect(document.getElementById("main-content")?.className).toContain("lg:pr-[488px]");
+    expect(document.getElementById("main-content")?.className).toContain("lg:pr-[508px]");
+    expect(document.getElementById("main-content")?.className).toContain("xl:pr-[568px]");
 
     // Closing right panel restores sidebarOpen
     act(() => {
       useUIStore.getState().setChangeVersionOpen(false);
     });
     expect(useUIStore.getState().sidebarOpen).toBe(true);
-    expect(document.getElementById("main-content")?.className).not.toContain("lg:pr-[488px]");
+    expect(document.getElementById("main-content")?.className).not.toContain("lg:pr-[508px]");
   });
 });

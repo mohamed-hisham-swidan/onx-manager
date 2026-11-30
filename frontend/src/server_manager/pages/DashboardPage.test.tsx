@@ -89,6 +89,12 @@ const mockBudget: HostResourceBudget = {
   profile: "local",
   ram_reserve_override_mb: 0,
   cpu_reserve_override: 0,
+  disk_path: "/var/lib/onx",
+  disk_total_bytes: 100 * 1024 * 1024 * 1024,
+  disk_used_bytes: 80 * 1024 * 1024 * 1024,
+  disk_free_bytes: 20 * 1024 * 1024 * 1024,
+  host_cpu_percent: 12.5,
+  host_ram_used_mb: 6144,
   allocations: [
     {
       id: "srv-1",
@@ -588,7 +594,7 @@ describe("DashboardPage", () => {
     expect(screen.getByText("Online Server")).toBeInTheDocument();
   });
 
-  it("renders no fake daemon logs in Activity & Tasks and jumps Quick Console cleanly", () => {
+  it("renders no fake daemon logs, replaces Quick Console with Host Storage and Active Endpoints", () => {
     renderPage();
 
     expect(screen.getByRole("heading", { name: "Activity & Tasks" })).toBeInTheDocument();
@@ -597,10 +603,27 @@ describe("DashboardPage", () => {
     expect(screen.queryByText(/\[SYS\]/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/\[DOCKER\]/i)).not.toBeInTheDocument();
 
-    const select = screen.getByRole("combobox", { name: "Select server console" });
-    fireEvent.change(select, { target: { value: "srv-2" } });
-    fireEvent.click(screen.getByRole("button", { name: /Open Console/i }));
-    expect(screen.getByTestId("attached-console-route")).toBeInTheDocument();
+    expect(screen.queryByText("Quick Console")).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "Select server console" })).not.toBeInTheDocument();
+    expect(screen.getByText("Host Storage")).toBeInTheDocument();
+    expect(screen.getByText(/Disk Free: 20\.0 GB free of 100\.0 GB/i)).toBeInTheDocument();
+    expect(screen.getByText("Active Endpoints")).toBeInTheDocument();
+    expect(screen.getByText("No public tunnels active")).toBeInTheDocument();
+  });
+
+  it("degrades cleanly for viewer roles when host resources are unavailable", () => {
+    vi.mocked(useHostResources).mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      refetch: refetchBudgetMock,
+    } as unknown as ReturnType<typeof useHostResources>);
+
+    renderPage();
+
+    expect(screen.queryByText("Host Storage")).not.toBeInTheDocument();
+    expect(screen.getByText("No public tunnels active")).toBeInTheDocument();
+    expect(screen.queryByText(/NaN/i)).not.toBeInTheDocument();
+    expect(screen.getByText("Budget loading")).toBeInTheDocument();
   });
 
   it("ignores orphaned critical health entries for deleted servers and keeps left fleet panel unstretched", async () => {

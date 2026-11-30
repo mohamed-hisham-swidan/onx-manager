@@ -115,6 +115,10 @@ export function DashboardKpiStrip({
   const backupSafeTotal = Math.max(1, telemetry.backupTotalCount);
   const backupSuccessPct = (telemetry.backupCompletedCount / backupSafeTotal) * 100;
   const backupFailedPct = (telemetry.backupFailedCount / backupSafeTotal) * 100;
+  const hasBackups = telemetry.backupTotalCount > 0;
+  const allBackupsCompleted =
+    hasBackups && telemetry.backupCompletedCount === telemetry.backupTotalCount;
+  const showBackupRatioBar = hasBackups && telemetry.backupCompletedCount < telemetry.backupTotalCount;
 
   const hasAllocatableCapacity =
     telemetry.allocatableRamMb !== null && telemetry.allocatableRamMb > 0;
@@ -124,6 +128,26 @@ export function DashboardKpiStrip({
         Math.max(
           0,
           Math.round((telemetry.activeAllocatedMb / telemetry.allocatableRamMb!) * 100),
+        ),
+      )
+    : 0;
+
+  const hasRunningServers = counts.onlineCount > 0;
+  const showHostCpu = !hasRunningServers && telemetry.hostCpuPercent !== null;
+  const hostCpuValue = showHostCpu ? telemetry.hostCpuPercent! : telemetry.cpuPercent;
+  const safeCpuValue = Number.isFinite(hostCpuValue) ? hostCpuValue : 0;
+
+  const showHostRam =
+    !hasRunningServers &&
+    telemetry.hostRamUsedMb !== null &&
+    telemetry.hostTotalRamMb !== null &&
+    telemetry.hostTotalRamMb > 0;
+  const hostRamUsedPct = showHostRam
+    ? Math.min(
+        100,
+        Math.max(
+          0,
+          Math.round((telemetry.hostRamUsedMb! / telemetry.hostTotalRamMb!) * 100),
         ),
       )
     : 0;
@@ -147,7 +171,7 @@ export function DashboardKpiStrip({
       {/* Card 1: Fleet & Players */}
       <section
         aria-label="Fleet and Players"
-        className="flex flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0"
+        className="flex flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0 overflow-hidden"
       >
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-text-secondary truncate">
@@ -219,7 +243,7 @@ export function DashboardKpiStrip({
       {/* Card 2: Compute & Tickrate */}
       <section
         aria-label="Compute and Tickrate"
-        className="flex flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0"
+        className="flex flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0 overflow-hidden"
       >
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-text-secondary truncate">
@@ -237,24 +261,41 @@ export function DashboardKpiStrip({
         </div>
 
         <div className="text-xl 2xl:text-2xl font-semibold tracking-tight text-text-primary font-mono tabular-nums whitespace-nowrap shrink-0">
-          {telemetry.cpuPercent.toFixed(1)}%
+          {safeCpuValue.toFixed(1)}%
         </div>
 
-        <CpuSparkline
-          points={telemetry.cpuHistory}
-          isCollecting={counts.onlineCount > 0 && telemetry.cpuHistory.length < 2}
-        />
+        {showHostCpu ? (
+          <div
+            className="flex h-7 w-full items-center"
+            role="img"
+            aria-label="Host CPU utilisation"
+          >
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-muted">
+              <div
+                className="h-full bg-accent-primary transition-all duration-300"
+                style={{ width: `${Math.min(100, Math.max(0, safeCpuValue))}%` }}
+              />
+            </div>
+          </div>
+        ) : (
+          <CpuSparkline
+            points={telemetry.cpuHistory}
+            isCollecting={counts.onlineCount > 0 && telemetry.cpuHistory.length < 2}
+          />
+        )}
 
         <div className="flex items-center justify-between gap-2 text-xs">
           <span className="text-text-muted truncate">
-            Server CPU ({counts.onlineCount} active)
+            {showHostCpu
+              ? "Host CPU · 0 servers active"
+              : `Server CPU (${counts.onlineCount} active)`}
           </span>
           <span
             className={`font-medium whitespace-nowrap ${
-              counts.onlineCount > 0 ? "text-status-success" : "text-text-muted"
+              hasRunningServers || showHostCpu ? "text-status-success" : "text-text-muted"
             }`}
           >
-            {counts.onlineCount > 0 ? "Live" : "Standby"}
+            {hasRunningServers || showHostCpu ? "Live" : "Standby"}
           </span>
         </div>
       </section>
@@ -262,59 +303,100 @@ export function DashboardKpiStrip({
       {/* Card 3: Memory & Capacity */}
       <section
         aria-label="Memory and Capacity"
-        className="flex flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0"
+        className="flex flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0 overflow-hidden"
       >
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-text-secondary truncate">
             Memory &amp; Capacity
           </span>
           <span className="inline-flex h-6 items-center rounded-full bg-surface-muted px-2 text-[11px] font-mono tabular-nums text-text-secondary whitespace-nowrap shrink-0">
-            {hasAllocatableCapacity
-              ? telemetry.activeAllocatedMb > 0
-                ? `${allocatedPct}% allocated`
-                : "Idle"
-              : telemetry.activeAllocatedMb > 0
-                ? `${formatRamGb(telemetry.activeAllocatedMb)} alloc`
-                : "Idle"}
+            {showHostRam
+              ? `${hostRamUsedPct}% used`
+              : hasAllocatableCapacity
+                ? telemetry.activeAllocatedMb > 0
+                  ? `${allocatedPct}% allocated`
+                  : "Idle"
+                : telemetry.activeAllocatedMb > 0
+                  ? `${formatRamGb(telemetry.activeAllocatedMb)} alloc`
+                  : "Idle"}
           </span>
         </div>
 
-        <div className="flex items-baseline gap-1 text-xl 2xl:text-2xl font-semibold tracking-tight text-text-primary font-mono tabular-nums whitespace-nowrap shrink-0">
-          <span>{formatRamGb(telemetry.activeAllocatedMb)}</span>
-          {hasAllocatableCapacity ? (
-            <span className="text-xs font-normal text-text-muted">
-              / {formatRamGb(telemetry.allocatableRamMb!)}
-            </span>
-          ) : (
-            <span className="text-xs font-normal text-text-muted">allocated</span>
-          )}
-        </div>
+        {showHostRam ? (
+          <>
+            <div className="flex flex-wrap items-baseline gap-x-1.5 text-xl 2xl:text-2xl font-semibold tracking-tight text-text-primary font-mono tabular-nums min-w-0">
+              <span>{formatRamGb(telemetry.hostRamUsedMb!)}</span>
+              <span className="text-xs sm:text-sm font-normal text-text-muted">
+                / {formatRamGb(telemetry.hostTotalRamMb!)}
+              </span>
+            </div>
 
-        <div className="h-2 w-full overflow-hidden rounded-full bg-surface-muted">
-          <div
-            className={`h-full transition-all duration-300 ${
-              allocatedPct >= 85 ? "bg-status-warning" : "bg-accent-primary"
-            }`}
-            style={{ width: `${allocatedPct}%` }}
-          />
-        </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-surface-muted">
+              <div
+                className={`h-full transition-all duration-300 ${
+                  hostRamUsedPct >= 90
+                    ? "bg-status-danger"
+                    : hostRamUsedPct >= 75
+                      ? "bg-status-warning"
+                      : "bg-accent-primary"
+                }`}
+                style={{ width: `${hostRamUsedPct}%` }}
+              />
+            </div>
 
-        <div className="flex items-center justify-between gap-2 text-xs">
-          <span className="text-text-muted whitespace-nowrap">
-            Live RSS: {formatRamGb(telemetry.liveRssMb)}
-          </span>
-          <span className="font-mono font-medium tabular-nums text-text-secondary whitespace-nowrap">
-            {telemetry.availableRamMb !== null
-              ? `${formatMemoryMb(telemetry.availableRamMb)} free`
-              : "Budget loading"}
-          </span>
-        </div>
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-text-muted truncate">
+                {hasAllocatableCapacity
+                  ? `${formatRamGb(telemetry.allocatableRamMb!)} allocatable`
+                  : "Host RAM"}
+              </span>
+              <span className="font-mono font-medium tabular-nums text-text-secondary whitespace-nowrap">
+                {telemetry.availableRamMb !== null
+                  ? `${formatMemoryMb(telemetry.availableRamMb)} free`
+                  : "0 servers active"}
+              </span>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-baseline gap-x-1.5 text-xl 2xl:text-2xl font-semibold tracking-tight text-text-primary font-mono tabular-nums min-w-0">
+              <span>{formatRamGb(telemetry.activeAllocatedMb)}</span>
+              {hasAllocatableCapacity ? (
+                <span className="text-xs sm:text-sm font-normal text-text-muted">
+                  / {formatRamGb(telemetry.allocatableRamMb!)}
+                </span>
+              ) : (
+                <span className="text-xs sm:text-sm font-normal text-text-muted">allocated</span>
+              )}
+            </div>
+
+            <div className="h-2 w-full overflow-hidden rounded-full bg-surface-muted">
+              <div
+                className={`h-full transition-all duration-300 ${
+                  allocatedPct >= 85 ? "bg-status-warning" : "bg-accent-primary"
+                }`}
+                style={{ width: `${allocatedPct}%` }}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-text-muted whitespace-nowrap">
+                Live RSS: {formatRamGb(telemetry.liveRssMb)}
+              </span>
+              <span className="font-mono font-medium tabular-nums text-text-secondary whitespace-nowrap">
+                {telemetry.availableRamMb !== null
+                  ? `${formatMemoryMb(telemetry.availableRamMb)} free`
+                  : "Budget loading"}
+              </span>
+            </div>
+          </>
+        )}
       </section>
 
       {/* Card 4: Backups & Schedules */}
       <section
         aria-label="Backups and Schedules"
-        className="flex flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0"
+        className="flex flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0 overflow-hidden"
       >
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-text-secondary truncate">
@@ -338,20 +420,39 @@ export function DashboardKpiStrip({
           </span>
         </div>
 
-        <div className="h-2 w-full overflow-hidden rounded-full bg-surface-muted flex">
-          {telemetry.backupTotalCount > 0 && backupSuccessPct > 0 && (
-            <div
-              className="h-full bg-status-success transition-all duration-300"
-              style={{ width: `${backupSuccessPct}%` }}
+        {allBackupsCompleted ? (
+          <div className="flex h-2 items-center gap-1.5 text-xs leading-none text-text-muted">
+            <span
+              className="h-1.5 w-1.5 shrink-0 rounded-full bg-status-success"
+              aria-hidden="true"
             />
-          )}
-          {telemetry.backupTotalCount > 0 && backupFailedPct > 0 && (
-            <div
-              className="h-full bg-status-danger transition-all duration-300"
-              style={{ width: `${backupFailedPct}%` }}
-            />
-          )}
-        </div>
+            <span>All snapshots completed</span>
+          </div>
+        ) : showBackupRatioBar ? (
+          <div
+            className="h-2 w-full overflow-hidden rounded-full bg-surface-muted flex"
+            role="progressbar"
+            aria-label="Backup completion ratio"
+            aria-valuemin={0}
+            aria-valuemax={telemetry.backupTotalCount}
+            aria-valuenow={telemetry.backupCompletedCount}
+          >
+            {backupSuccessPct > 0 && (
+              <div
+                className="h-full bg-status-success transition-all duration-300"
+                style={{ width: `${backupSuccessPct}%` }}
+              />
+            )}
+            {backupFailedPct > 0 && (
+              <div
+                className="h-full bg-status-danger transition-all duration-300"
+                style={{ width: `${backupFailedPct}%` }}
+              />
+            )}
+          </div>
+        ) : (
+          <div className="h-2 w-full rounded-full bg-surface-muted" aria-hidden="true" />
+        )}
 
         <div className="flex items-center justify-between gap-2 text-xs">
           <span className="text-text-muted truncate">

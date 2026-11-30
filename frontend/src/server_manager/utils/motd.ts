@@ -6,6 +6,8 @@ const AMPERSAND_HEX_RE = /&x([0-9a-fA-F]{6})/g;
 const HASH_HEX_RE = /&#([0-9a-fA-F]{6})/g;
 const NEWLINE_RE = /\\n/g;
 
+const DEFAULT_MOTD = "a minecraft server";
+
 export function stripMinecraftFormatting(motd: string): string {
   return motd
     .replace(SECTION_HEX_RE, "")
@@ -16,4 +18,15 @@ export function stripMinecraftFormatting(motd: string): string {
     .replace(DOLLAR_CODE_RE, "")
     .replace(NEWLINE_RE, " ")
     .trim();
+}
+
+/**
+ * Normalize a MOTD for display. Default vanilla boilerplate and formatting-only
+ * values collapse to `null` so they do not clutter dashboard rows and cards.
+ */
+export function formatDisplayMotd(rawMotd?: string | null): string | null {
+  if (!rawMotd) return null;
+  const clean = stripMinecraftFormatting(rawMotd);
+  if (!clean || clean.toLowerCase() === DEFAULT_MOTD) return null;
+  return clean;
 }

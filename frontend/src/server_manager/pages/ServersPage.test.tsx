@@ -222,21 +222,14 @@ describe("ServersPage", () => {
     } as unknown as ReturnType<typeof useRetryProvisioningServer>);
   });
 
-  it("renders header with count pill, action buttons, and FleetOverviewStrip live totals", () => {
+  it("renders header with count pill, action buttons, and compact fleet summary", () => {
     renderPage();
     expect(screen.getByRole("heading", { name: "Servers" })).toBeInTheDocument();
     expect(screen.getByTestId("servers-count-pill")).toHaveTextContent("3");
     expect(screen.getByText("New Server")).toBeInTheDocument();
     expect(screen.getByText("Import")).toBeInTheDocument();
-
-    const strip = screen.getByTestId("fleet-overview-strip");
-    expect(strip).toHaveTextContent("Instances Online");
-    expect(strip).toHaveTextContent(/1\s*\/\s*3/);
-    expect(strip).toHaveTextContent("Active Players");
-    expect(strip).toHaveTextContent(/7\s*\/\s*20/);
-    expect(strip).toHaveTextContent("4 GB");
-    expect(strip).toHaveTextContent("12 GB");
-    expect(strip).toHaveTextContent(/2\s*\/\s*6 cores/);
+    expect(screen.getByText(/3 instances · 1 online · 7 players/)).toBeInTheDocument();
+    expect(screen.queryByTestId("fleet-overview-strip")).not.toBeInTheDocument();
   });
 
   it("defaults directly to Cards (grid) view with zero initial List flash", () => {
@@ -270,7 +263,7 @@ describe("ServersPage", () => {
     expect(card1).toHaveTextContent("7 / 20");
     expect(card1).toHaveTextContent("19.8");
     expect(card1).toHaveTextContent("34.5%");
-    expect(card1).toHaveTextContent("2 GB / 4 GB");
+    expect(card1).toHaveTextContent("2.0 GB / 4.0 GB");
     expect(card1.querySelector('[data-testid="server-card-uptime"]')).toHaveTextContent("Up 1h 2m");
     // Neutral loader emblem without monogram letters
     const fallbackIcon = card1.querySelector('[data-testid="server-icon-default"]');
@@ -314,7 +307,7 @@ describe("ServersPage", () => {
     expect(table).toHaveTextContent("alpha.playit.gg:25565");
     expect(table).toHaveTextContent("7/20 players");
     expect(table).toHaveTextContent("19.8 TPS");
-    expect(table).toHaveTextContent("RAM 2 GB / 4 GB");
+    expect(table).toHaveTextContent("RAM 2.0 GB / 4.0 GB");
     expect(table).toHaveTextContent("CPU 34.5%");
     expect(screen.getByLabelText("Open Console Alpha World")).toBeInTheDocument();
     expect(screen.getAllByTestId("server-icon").length).toBe(3);
@@ -556,5 +549,61 @@ describe("ServersPage", () => {
     renderPage();
     expect(screen.getByText("Restoring")).toBeInTheDocument();
     expect(screen.queryByLabelText("Start Restoring World")).not.toBeInTheDocument();
+  });
+
+  it("uses the Dashboard primary Start button styling in Cards and List views", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    const cardStart = screen.getByLabelText("Start Beta Plot");
+    expect(cardStart).toHaveTextContent("Start");
+    expect(cardStart.className).toContain("bg-accent-primary");
+    expect(cardStart.className).toContain("text-accent-contrast-text");
+    expect(cardStart.className).toContain("hover:bg-accent-hover");
+
+    await user.click(screen.getByRole("button", { name: "Compact list view" }));
+
+    const listStart = screen.getByLabelText("Start Beta Plot");
+    expect(listStart).toHaveTextContent("Start");
+    expect(listStart.className).toContain("bg-accent-primary");
+    expect(listStart.className).toContain("text-accent-contrast-text");
+    expect(listStart.className).toContain("hover:bg-accent-hover");
+  });
+
+  it("hides default/empty MOTD filler in Cards and List views", async () => {
+    vi.mocked(useServersList).mockReturnValue({
+      data: [
+        {
+          ...mockServers[0],
+          server_id: "srv-default-motd",
+          name: "Default Motd",
+          status: "stopped",
+          motd: "A Minecraft Server",
+        },
+        {
+          ...mockServers[0],
+          server_id: "srv-empty-motd",
+          name: "Empty Motd",
+          status: "stopped",
+          motd: "",
+        },
+      ],
+      isLoading: false,
+      error: null,
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useServersList>);
+
+    const user = userEvent.setup();
+    renderPage();
+
+    expect(screen.queryByText(/A Minecraft Server/i)).not.toBeInTheDocument();
+    expect(screen.queryByText("Ready for players")).not.toBeInTheDocument();
+    expect(screen.getAllByLabelText(/Copy join address/).length).toBeGreaterThanOrEqual(2);
+
+    await user.click(screen.getByRole("button", { name: "Compact list view" }));
+
+    expect(screen.queryByText(/A Minecraft Server/i)).not.toBeInTheDocument();
+    expect(screen.queryByText("Ready for players")).not.toBeInTheDocument();
+    expect(screen.getAllByLabelText(/Copy join address/).length).toBeGreaterThanOrEqual(2);
   });
 });

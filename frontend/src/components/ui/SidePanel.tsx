@@ -95,7 +95,7 @@ export function SidePanel({
         className={`fixed inset-x-3 top-16 z-40 mx-auto flex max-h-[calc(100vh-5rem)] max-h-[calc(100dvh-5rem)] max-w-xl flex-col overflow-hidden rounded-xl border border-border-subtle bg-surface-card shadow-2xl lg:inset-x-auto lg:left-auto lg:top-16 lg:right-4 lg:bottom-auto lg:mx-0 lg:h-fit lg:max-h-[calc(100vh-5.5rem)] lg:max-h-[calc(100dvh-5.5rem)] ${
           size === "wide"
             ? "lg:max-w-none lg:w-[600px] xl:w-[700px]"
-            : "lg:w-[460px] xl:w-[500px]"
+            : "lg:w-[480px] xl:w-[540px]"
         } lg:shadow-xl ${className}`}
       >
         <div className="flex items-start justify-between gap-3 border-b border-border-subtle px-4 py-3 shrink-0">

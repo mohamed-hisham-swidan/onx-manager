@@ -19,7 +19,6 @@ import { Pagination } from "@/components/ui/Pagination";
 import { type ViewMode } from "@/components/ui/ViewModeToggle";
 import { toast } from "@/stores/toastStore";
 import { StartingMonitorBanner } from "@/server_manager/components/StartingMonitorBanner";
-import { FleetOverviewStrip } from "@/server_manager/components/servers/FleetOverviewStrip";
 import { ServersToolbar } from "@/server_manager/components/servers/ServersToolbar";
 import { ServerCard } from "@/server_manager/components/servers/ServerCard";
 import { ServerListTable } from "@/server_manager/components/servers/ServerListTable";
@@ -141,14 +140,6 @@ export function ServersPage() {
     }
     return Array.from(set).sort();
   }, [serverList]);
-
-  const fallbackAllocatedRamMb = useMemo(
-    () =>
-      serverList
-        .filter((s) => s.status === "running" || s.status === "starting")
-        .reduce((sum, s) => sum + (s.max_memory_mb ?? 2048), 0),
-    [serverList],
-  );
 
   const hasActiveCooldown = useMemo(
     () => Object.values(startCooldowns).some((until) => until > now),
@@ -374,10 +365,18 @@ export function ServersPage() {
   };
 
   return (
-    <div className="mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+    <div className="mx-auto w-full max-w-[1600px] px-4 sm:px-6 lg:px-8 py-6 space-y-6">
       <PageHeader
         title="Servers"
-        description="Monitor, launch, and manage your Minecraft instances."
+        description={
+          servers
+            ? `${serverList.length} ${
+                serverList.length === 1 ? "instance" : "instances"
+              } · ${fleetMetrics.runningCount} online · ${fleetMetrics.totalOnlinePlayers} ${
+                fleetMetrics.totalOnlinePlayers === 1 ? "player" : "players"
+              }`
+            : "Monitor, launch, and manage your Minecraft instances."
+        }
         icon="server"
         className="mb-0"
         badge={
@@ -459,22 +458,6 @@ export function ServersPage() {
         />
       ) : (
         <>
-          <FleetOverviewStrip
-            totalServers={serverList.length}
-            runningCount={fleetMetrics.runningCount}
-            totalOnlinePlayers={fleetMetrics.totalOnlinePlayers}
-            totalOnlineCapacity={fleetMetrics.totalOnlineCapacity}
-            hostBudget={hostBudget}
-            activeStatusFilter={statusFilter}
-            onToggleRunningFilter={() =>
-              updateParams({
-                status: statusFilter === "running" ? null : "running",
-                page: null,
-              })
-            }
-            fallbackAllocatedRamMb={fallbackAllocatedRamMb}
-          />
-
           {startingServers.map((s) => (
             <StartingMonitorBanner
               key={s.server_id}

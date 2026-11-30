@@ -5,8 +5,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { DashboardActivityPanel } from "./DashboardActivityPanel";
 import { useActivityStore } from "@/stores/activityStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
+import { useToastStore } from "@/stores/toastStore";
 import type { ServerResponse } from "@/server_manager/types";
 import type { OperationDetail, OperationSummary } from "@/operations/types";
+import type { HostResourceBudget } from "@/types";
 
 const mockApi = {
   listOperations: vi.fn(),
@@ -40,10 +42,14 @@ const sampleServers: ServerResponse[] = [
   },
 ];
 
-function renderPanel(servers: ServerResponse[] = sampleServers) {
+function renderPanel(
+  servers: ServerResponse[] = sampleServers,
+  hostBudget?: HostResourceBudget | null,
+) {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
+  const serverNames = Object.fromEntries(servers.map((s) => [s.server_id, s.name]));
   return render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={["/"]}>
@@ -53,13 +59,10 @@ function renderPanel(servers: ServerResponse[] = sampleServers) {
             element={
               <DashboardActivityPanel
                 servers={servers}
-                serverNames={{ "srv-1": "Alpha SMP" }}
+                serverNames={serverNames}
+                hostBudget={hostBudget}
               />
             }
-          />
-          <Route
-            path="/servers/:serverId/console"
-            element={<div data-testid="quick-console-dest">Console</div>}
           />
         </Routes>
       </MemoryRouter>
@@ -67,11 +70,35 @@ function renderPanel(servers: ServerResponse[] = sampleServers) {
   );
 }
 
+const sampleHostBudget: HostResourceBudget = {
+  total_ram_mb: 16384,
+  os_reserve_ram_mb: 4096,
+  allocatable_ram_mb: 12288,
+  allocated_ram_mb: 4096,
+  available_ram_mb: 8192,
+  total_cpus: 8,
+  reserved_cpus: 2,
+  allocatable_cpus: 6,
+  allocated_cpus: 0,
+  available_cpus: 6,
+  profile: "local",
+  ram_reserve_override_mb: 0,
+  cpu_reserve_override: 0,
+  allocations: [],
+  disk_path: "/",
+  disk_total_bytes: 100 * 1024 * 1024 * 1024,
+  disk_used_bytes: 80 * 1024 * 1024 * 1024,
+  disk_free_bytes: 20 * 1024 * 1024 * 1024,
+  host_cpu_percent: 12.5,
+  host_ram_used_mb: 6144,
+};
+
 describe("DashboardActivityPanel", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useActivityStore.getState().clear();
     useOperationStore.setState({ operations: {}, activeDrawerId: null });
+    useToastStore.getState().clear();
     mockApi.listOperations.mockResolvedValue([]);
     mockApi.getServerActivity.mockResolvedValue({ items: [], total: 0, limit: 5, offset: 0 });
   });
@@ -242,11 +269,81 @@ describe("DashboardActivityPanel", () => {
     ).toBeInTheDocument();
   });
 
-  it("renders single-server direct Quick Console CTA and navigates cleanly", () => {
+  it("shows Activity cleared earlier and restores persisted history via Show History", async () => {
+    mockApi.listOperations.mockResolvedValue([
+      {
+        id: "op-history-1",
+        type: "safe_upgrade",
+        target_type: "server",
+        target_id: "srv-1",
+        status: "COMPLETED",
+        current_step_id: null,
+        last_event_seq: 1,
+        failure_code: null,
+        error_message: null,
+        created_at: new Date().toISOString(),
+        started_at: new Date().toISOString(),
+        finished_at: new Date().toISOString(),
+        elapsed_ms: 1000,
+      },
+    ]);
+
     renderPanel();
-    const btn = screen.getByRole("button", { name: /Open Alpha SMP Console/i });
-    fireEvent.click(btn);
-    expect(screen.getByTestId("quick-console-dest")).toBeInTheDocument();
+
+    expect(await screen.findByText("Safe Upgrade")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+
+    expect(screen.queryByText("Safe Upgrade")).not.toBeInTheDocument();
+    expect(screen.getByText("Activity cleared earlier")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show History" }));
+
+    expect(await screen.findByText("Safe Upgrade")).toBeInTheDocument();
+    expect(screen.queryByText("Activity cleared earlier")).not.toBeInTheDocument();
+    expect(screen.queryByText("Quick Console")).not.toBeInTheDocument();
+  });
+
+  it("renders Host Storage only when disk capacity is available and omits it for viewers", () => {
+    const { unmount } = renderPanel(sampleServers, sampleHostBudget);
+
+    expect(screen.getByText("Host Storage")).toBeInTheDocument();
+    expect(screen.getByText("80% used")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Disk Free: 20\.0 GB free of 100\.0 GB/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText("No public tunnels active")).toBeInTheDocument();
+    expect(screen.queryByText("Quick Console")).not.toBeInTheDocument();
+
+    unmount();
+    renderPanel(sampleServers, null);
+    expect(screen.queryByText("Host Storage")).not.toBeInTheDocument();
+    expect(screen.getByText("No public tunnels active")).toBeInTheDocument();
+  });
+
+  it("lists active public endpoints and copies them with a toast", () => {
+    const endpointServers: ServerResponse[] = [
+      {
+        ...sampleServers[0],
+        public_address: "tissues-diablo.tun.ply.gg",
+      },
+    ];
+
+    renderPanel(endpointServers, sampleHostBudget);
+
+    expect(screen.getByText("Active Endpoints")).toBeInTheDocument();
+    expect(screen.getByText("tissues-diablo.tun.ply.gg")).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Copy public address tissues-diablo.tun.ply.gg",
+      }),
+    );
+
+    expect(
+      useToastStore
+        .getState()
+        .toasts.some((t) => t.title === "Address copied"),
+    ).toBe(true);
   });
 
   it("formats uppercase operation enums in Title Case, filters deleted-server operations, and resolves plugin hex IDs", async () => {

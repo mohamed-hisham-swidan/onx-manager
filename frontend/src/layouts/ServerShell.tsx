@@ -1,4 +1,12 @@
-import { useEffect, useState, Suspense, useContext, useMemo, useCallback } from "react";
+import {
+  useEffect,
+  useState,
+  Suspense,
+  useContext,
+  useMemo,
+  useCallback,
+  useRef,
+} from "react";
 import { Outlet, useLocation, useParams, Link, useNavigate } from "react-router-dom";
 import { QueryClientContext, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { TopBar } from "@/components/layout/TopBar";
@@ -65,6 +73,196 @@ function useSafeServersList() {
       mode?: ServerMode;
     }>;
   })();
+}
+
+type SwitcherServer = {
+  server_id: string;
+  name: string;
+  status: string;
+  server_type?: string;
+  mode?: ServerMode;
+};
+
+const SUCCESS_SERVER_STATUSES = new Set(["running", "online"]);
+const DANGER_SERVER_STATUSES = new Set([
+  "crashed",
+  "broken",
+  "error",
+  "provisioning_failed",
+]);
+const WARNING_SERVER_STATUSES = new Set([
+  "starting",
+  "stopping",
+  "provisioning",
+]);
+
+function serverStatusDotClass(status: string): string {
+  const normalized = status.toLowerCase();
+  if (SUCCESS_SERVER_STATUSES.has(normalized)) return "bg-status-success";
+  if (DANGER_SERVER_STATUSES.has(normalized)) return "bg-status-danger";
+  if (WARNING_SERVER_STATUSES.has(normalized)) return "bg-status-warning";
+  return "bg-text-muted/35 ring-1 ring-inset ring-border-strong";
+}
+
+function getSwitcherItemTextClass(itemName: string, activeName: string): string {
+  if (itemName.length <= Math.max(activeName.length, 8)) {
+    return "text-sm leading-5";
+  }
+  if (itemName.length <= Math.max(activeName.length + 5, 14)) {
+    return "text-xs leading-4";
+  }
+  return "text-[11px] leading-4";
+}
+
+function ServerSwitcher({
+  serverId,
+  serverName,
+  servers,
+  currentSubPath,
+  search,
+}: {
+  serverId: string;
+  serverName: string;
+  servers: SwitcherServer[];
+  currentSubPath: string;
+  search: string;
+}) {
+  const navigate = useNavigate();
+  const [isOpen, setIsOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const otherServers = useMemo(
+    () => servers.filter((s) => s.server_id !== serverId),
+    [servers, serverId],
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    function handleMouseDown(event: MouseEvent) {
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(event.target as Node)
+      ) {
+        setIsOpen(false);
+      }
+    }
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        setIsOpen(false);
+      }
+    }
+
+    document.addEventListener("mousedown", handleMouseDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleMouseDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isOpen]);
+
+  function handleSwitch(targetId: string) {
+    if (!targetId || targetId === serverId) {
+      setIsOpen(false);
+      return;
+    }
+
+    const targetServer = servers.find((s) => s.server_id === targetId);
+    const targetCaps = targetServer?.server_type
+      ? getServerCapabilities(targetServer.server_type)
+      : null;
+    const targetMode = targetServer ? resolveServerMode(targetServer.mode) : null;
+    const baseSegment = currentSubPath.split("/")[0];
+    const restSegment = currentSubPath.includes("/")
+      ? currentSubPath.slice(currentSubPath.indexOf("/"))
+      : "";
+    let nextSubPath = currentSubPath;
+    if (baseSegment === "mods" && targetCaps && !targetCaps.supportsMods) {
+      nextSubPath = targetCaps.supportsPlugins
+        ? `plugins${restSegment}`
+        : "console";
+    } else if (
+      baseSegment === "plugins" &&
+      targetCaps &&
+      !targetCaps.supportsPlugins
+    ) {
+      nextSubPath = targetCaps.supportsMods
+        ? `mods${restSegment}`
+        : "console";
+    } else if (baseSegment === "versioning" && targetMode === "simple") {
+      nextSubPath = "console";
+    }
+
+    const nextParams = new URLSearchParams(search);
+    nextParams.delete("branch");
+    const nextSearch = nextParams.toString();
+    setIsOpen(false);
+    navigate(
+      `/servers/${targetId}/${nextSubPath}${
+        nextSearch ? `?${nextSearch}` : ""
+      }`,
+    );
+  }
+
+  return (
+    <div
+      ref={containerRef}
+      data-testid="server-switcher-anchor"
+      className={`relative inline-flex min-w-0 items-center gap-1.5 px-2 py-0.5 transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-border-focus ${
+        isOpen
+          ? "rounded-t-md rounded-b-none border border-border-subtle bg-surface-card"
+          : "rounded-md border border-transparent hover:border-border-subtle hover:bg-surface-hover"
+      }`}
+    >
+      <h1 className="truncate text-lg sm:text-xl font-bold tracking-tight text-text-primary">
+        {serverName}
+      </h1>
+
+      <button
+        type="button"
+        data-testid="server-switcher-trigger"
+        aria-haspopup="menu"
+        aria-expanded={isOpen}
+        aria-label="Switch server"
+        onClick={() => setIsOpen((open) => !open)}
+        className="inline-flex h-5 w-5 shrink-0 items-center justify-center text-text-muted transition-colors hover:text-text-primary focus-visible:outline-hidden after:absolute after:inset-0 after:content-['']"
+      >
+        <Icon
+          name="chevron-down"
+          size={14}
+          className={`transition-transform ${isOpen ? "rotate-180" : ""}`}
+        />
+      </button>
+
+      {isOpen && (
+        <div
+          role="menu"
+          data-testid="server-switcher-menu"
+          className="absolute left-0 right-0 top-full -mt-px z-40 w-full overflow-hidden rounded-b-md rounded-t-none border border-border-subtle bg-surface-card shadow-lg divide-y divide-border-subtle"
+        >
+          {otherServers.map((s) => {
+            const statusLabel = STATUS_MAP[s.status]?.label ?? s.status;
+            return (
+              <button
+                key={s.server_id}
+                type="button"
+                role="menuitem"
+                title={`${s.name} — ${statusLabel}`}
+                onClick={() => handleSwitch(s.server_id)}
+                className={`flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left font-semibold tracking-tight text-text-primary transition-colors hover:bg-surface-hover focus-visible:bg-surface-hover focus-visible:outline-hidden ${getSwitcherItemTextClass(s.name, serverName)}`}
+              >
+                <span className="min-w-0 flex-1 truncate">{s.name}</span>
+                <span
+                  aria-hidden="true"
+                  className={`h-2 w-2 shrink-0 rounded-full ${serverStatusDotClass(s.status)}`}
+                />
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function ServerShell() {
@@ -445,9 +643,9 @@ export function ServerShell() {
       <main
         id="main-content"
         tabIndex={-1}
-        className={`min-h-[calc(100vh-3.5rem)] pt-14 overflow-y-auto pb-12 transition-all duration-200 outline-hidden flex flex-col flex-1 min-h-0 ${
+        className={`min-h-[calc(100vh-3.5rem)] pt-14 overflow-y-auto pb-12 transition-all duration-200 outline-hidden flex flex-col flex-1 min-h-0 min-w-0 ${
           sidebarOpen ? "lg:pl-56" : "lg:pl-0"
-        } ${rightPanelOpen ? "lg:pr-[488px] xl:pr-[528px]" : ""}`}
+        } ${rightPanelOpen ? "lg:pr-[508px] xl:pr-[568px]" : ""}`}
       >
         <div className="mx-auto w-full max-w-[1880px] p-4 sm:p-5 lg:px-7 lg:py-5 space-y-3.5 pb-12 flex flex-col flex-1 min-h-0">
           {/* Breadcrumb Navigation */}
@@ -539,76 +737,20 @@ export function ServerShell() {
 
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <h1 className="truncate text-lg sm:text-xl font-bold tracking-tight text-text-primary">
-                      {serverName}
-                    </h1>
-
                     {/* Quick Server-Switcher Dropdown (strips ?branch= when changing server) */}
-                    {availableServers.length > 1 && (
-                      <div
-                        className="relative inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-border-subtle bg-surface-muted text-text-secondary transition-colors hover:border-border-hover hover:bg-surface-hover hover:text-text-primary has-[:focus-visible]:ring-1 has-[:focus-visible]:ring-border-focus"
-                        title="Switch server"
-                      >
-                        <Icon name="chevron-down" size={14} className="pointer-events-none" />
-                        <select
-                          aria-label="Switch server"
-                          data-testid="server-switcher-select"
-                          value={serverId}
-                          onChange={(e) => {
-                            const targetId = e.target.value;
-                            if (targetId && targetId !== serverId) {
-                              const targetServer = availableServers.find(
-                                (s) => s.server_id === targetId,
-                              );
-                              const targetCaps = targetServer?.server_type
-                                ? getServerCapabilities(targetServer.server_type)
-                                : null;
-                              const targetMode = targetServer
-                                ? resolveServerMode(targetServer.mode)
-                                : null;
-                              const baseSegment = currentSubPath.split("/")[0];
-                              const restSegment = currentSubPath.includes("/")
-                                ? currentSubPath.slice(currentSubPath.indexOf("/"))
-                                : "";
-                              let nextSubPath = currentSubPath;
-                              if (baseSegment === "mods" && targetCaps && !targetCaps.supportsMods) {
-                                nextSubPath = targetCaps.supportsPlugins
-                                  ? `plugins${restSegment}`
-                                  : "console";
-                              } else if (
-                                baseSegment === "plugins" &&
-                                targetCaps &&
-                                !targetCaps.supportsPlugins
-                              ) {
-                                nextSubPath = targetCaps.supportsMods
-                                  ? `mods${restSegment}`
-                                  : "console";
-                              } else if (baseSegment === "versioning" && targetMode === "simple") {
-                                nextSubPath = "console";
-                              }
-
-                              const nextParams = new URLSearchParams(location.search);
-                              nextParams.delete("branch");
-                              const nextSearch = nextParams.toString();
-                              navigate(
-                                `/servers/${targetId}/${nextSubPath}${
-                                  nextSearch ? `?${nextSearch}` : ""
-                                }`,
-                              );
-                            }
-                          }}
-                          className="absolute inset-0 h-full w-full cursor-pointer opacity-0 focus:outline-hidden"
-                        >
-                          {availableServers.map((s) => {
-                            const statusLabel = STATUS_MAP[s.status]?.label ?? s.status;
-                            return (
-                              <option key={s.server_id} value={s.server_id}>
-                                {s.name} ({statusLabel})
-                              </option>
-                            );
-                          })}
-                        </select>
-                      </div>
+                    {availableServers.length > 1 ? (
+                      <ServerSwitcher
+                        key={effectiveServerId}
+                        serverId={effectiveServerId}
+                        serverName={serverName}
+                        servers={availableServers}
+                        currentSubPath={currentSubPath}
+                        search={location.search}
+                      />
+                    ) : (
+                      <h1 className="truncate text-lg sm:text-xl font-bold tracking-tight text-text-primary">
+                        {serverName}
+                      </h1>
                     )}
 
                     {gitBacked && (
@@ -628,7 +770,11 @@ export function ServerShell() {
                           className="appearance-none bg-surface-muted hover:bg-surface-hover text-text-secondary hover:text-text-primary text-xs font-medium py-1 pl-2.5 pr-7 rounded-lg border border-border-subtle hover:border-border-hover cursor-pointer transition-colors focus:outline-hidden focus-visible:ring-1 focus-visible:ring-border-focus"
                         >
                           {branches.map((branch) => (
-                            <option key={branch.name} value={branch.name}>
+                            <option
+                              key={branch.name}
+                              value={branch.name}
+                              className="bg-surface-muted text-text-primary"
+                            >
                               {branch.name}
                             </option>
                           ))}

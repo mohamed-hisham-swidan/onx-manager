@@ -4,7 +4,8 @@ import { StatusBadge } from "@/components/ui/StatusBadge";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { ServerIcon } from "@/server_manager/components/ServerIcon";
 import { ProvisioningProgress } from "@/server_manager/components/ProvisioningProgress";
-import { stripMinecraftFormatting } from "@/server_manager/utils/motd";
+import { formatDisplayMotd } from "@/server_manager/utils/motd";
+import { formatRamGb } from "@/server_manager/utils/telemetryAdapter";
 import { resolveServerMode, serverModeLabel } from "@/server_manager/utils/serverMode";
 import type { ServerResponse } from "@/server_manager/types";
 import {
@@ -66,7 +67,7 @@ export function ServerCard({
     (isBroken && s.provisioning_retryable !== false);
 
   const serverMode = resolveServerMode(s.mode);
-  const cleanMotd = s.motd ? stripMinecraftFormatting(s.motd) : "";
+  const cleanMotd = formatDisplayMotd(s.motd);
   const { address, isPublic } = resolveJoinAddress(s);
   const isCopied = copiedAddressId === s.server_id;
   const uptimeText = isRunning ? formatUptime(s.uptime_seconds) : null;
@@ -158,24 +159,30 @@ export function ServerCard({
 
         {/* Zone 2: MOTD & 1-Click Copyable Join Address */}
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-subtle bg-surface-muted/60 px-3 py-2">
-          <p
-            className="min-w-0 flex-1 truncate text-xs text-text-secondary"
-            title={cleanMotd || "No MOTD configured"}
-          >
-            {cleanMotd || "Ready for players"}
-          </p>
+          {cleanMotd && (
+            <p
+              className="min-w-0 flex-1 truncate text-xs text-text-secondary"
+              title={cleanMotd}
+            >
+              {cleanMotd}
+            </p>
+          )}
 
           <button
             type="button"
             onClick={(e) => onCopyAddress(address, s.server_id, e)}
             aria-label={`Copy join address ${address}`}
             title={`Copy join address: ${address}`}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-2 py-1 font-mono text-[11px] font-medium text-text-primary transition-colors hover:border-border-default hover:bg-surface-hover cursor-pointer"
+            className={`inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-2 py-1 font-mono text-[11px] font-medium text-text-primary transition-colors hover:border-border-default hover:bg-surface-hover cursor-pointer ${
+              cleanMotd ? "shrink-0" : "w-full"
+            }`}
           >
             {isPublic && (
               <Icon name="globe" size={11} className="text-status-success shrink-0" />
             )}
-            <span className="max-w-[165px] truncate">{address}</span>
+            <span className={`truncate ${cleanMotd ? "max-w-[165px]" : "min-w-0 flex-1 text-left"}`}>
+              {address}
+            </span>
             <Icon
               name={isCopied ? "check" : "copy"}
               size={11}
@@ -215,8 +222,8 @@ export function ServerCard({
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-text-muted">Memory</span>
                   <span className="font-mono tabular-nums text-text-secondary">
-                    {ramUsedMb != null ? formatMemoryMb(ramUsedMb) : "0 MB"}
-                    {ramLimitMb ? ` / ${formatMemoryMb(ramLimitMb)}` : ""}
+                    {ramUsedMb != null ? formatRamGb(ramUsedMb) : "0.0 GB"}
+                    {ramLimitMb ? ` / ${formatRamGb(ramLimitMb)}` : ""}
                   </span>
                 </div>
                 <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-surface-muted">
@@ -378,10 +385,10 @@ export function ServerCard({
               disabled={isBusy || isStartCooldown}
               aria-label={`Start ${s.name}`}
               title="Start"
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold text-status-success transition-colors hover:bg-status-success-bg disabled:opacity-40 disabled:hover:bg-transparent cursor-pointer"
+              className="inline-flex h-8 items-center gap-1 rounded-lg bg-accent-primary px-3 text-xs font-semibold text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-50 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
             >
-              <Icon name="play" size={14} />
-              <span>Start</span>
+              <Icon name="play" size={12} />
+              <span>{isBusy || isStartCooldown ? "Starting..." : "Start"}</span>
             </button>
           )}
 

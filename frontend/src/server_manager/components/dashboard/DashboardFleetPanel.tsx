@@ -6,7 +6,7 @@ import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { ServerIcon } from "@/server_manager/components/ServerIcon";
 import { ProvisioningProgress } from "@/server_manager/components/ProvisioningProgress";
-import { stripMinecraftFormatting } from "@/server_manager/utils/motd";
+import { formatDisplayMotd } from "@/server_manager/utils/motd";
 import { resolveServerMode, serverModeLabel } from "@/server_manager/utils/serverMode";
 import {
   formatMemoryMb,
@@ -271,7 +271,7 @@ export function DashboardFleetPanel({
                 ? Math.min(100, Math.max(0, (ramUsedMb / ramLimitMb) * 100))
                 : 0;
             const modeLabel = serverModeLabel(resolveServerMode(s.mode));
-            const cleanMotd = s.motd ? stripMinecraftFormatting(s.motd).trim() : "";
+            const cleanMotd = formatDisplayMotd(s.motd);
 
             return (
               <article

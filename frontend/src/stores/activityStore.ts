@@ -43,6 +43,7 @@ interface ActivityState {
   addEvent: (event: Omit<ActivityEvent, "id">) => void;
   setEvents: (events: Omit<ActivityEvent, "id">[]) => void;
   dismissBefore: (timestampMs: number) => void;
+  resetClearedHistory: () => void;
   clear: () => void;
 }
 
@@ -69,6 +70,10 @@ export const useActivityStore = create<ActivityState>((set) => ({
   dismissBefore: (timestampMs) => {
     writeStoredClearedBeforeMs(timestampMs);
     set({ events: [], clearedBeforeMs: timestampMs });
+  },
+  resetClearedHistory: () => {
+    writeStoredClearedBeforeMs(null);
+    set({ clearedBeforeMs: null });
   },
   clear: () => {
     writeStoredClearedBeforeMs(null);
