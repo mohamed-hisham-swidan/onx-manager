@@ -669,6 +669,7 @@ def create_app(static_dir: str | Path | None = None) -> FastAPI:
         openapi_url="/openapi.json",
         license_info={
             "name": "AGPL-3.0-only",
+            "identifier": "AGPL-3.0-only",
         },
     )
 

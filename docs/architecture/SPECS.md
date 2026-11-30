@@ -16,7 +16,7 @@ repository shape, code statistics, structure, specs, and features.**
 | Name | ONX Manager (Development & Self-Hosted Environment) |
 | Version | `0.1.0` (single source: `backend/pyproject.toml:3` via `app/core/version.py`) |
 | Status | `v0.1.0` Ready — P1–P7 Complete (`SPEC-2026-11-09-SIMPLE-ADVANCED-MODES-02` v8.7: Simple/Advanced Modes, Docker-only Runtime, Two-Tier Envelope-Encrypted Backups, Mode Conversion, Enterprise Branch Runtime, Native Git + Vaults, Branch Runtimes, GitHub Sync, Modpacks + LEC + 1-Click Safe Upgrades) — Public Roadmap: `docs/roadmap/ROADMAP.md` |
-| License | AGPL-3.0 (`LICENSE`) |
+| License | GNU AGPL-3.0-only (`LICENSE`) |
 | Primary docs | `docs/architecture/ARCHITECTURE.md`, `docs/API.md`, `docs/architecture/DATABASE.md` |
 
 ---
