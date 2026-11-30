@@ -2,6 +2,13 @@
 
 Get ONX Manager up and running in under 5 minutes.
 
+## Prerequisites
+
+- **Docker Engine** (Docker CE on Linux, or Docker Desktop on macOS/Windows) — all Minecraft servers run in containers.
+- **Python 3.12** — provisioned automatically via `uv` when using `install.sh` / `install.ps1`.
+- **Node.js 20+** (Node.js 22 LTS recommended) — only needed during installation/builds or development.
+- **Git** — required for Advanced Mode branching and GitHub sync on Linux/macOS.
+
 ---
 
 ## Choose Your Installation Path
@@ -30,6 +37,9 @@ The standard installers provision an isolated **Python 3.12** runtime via `uv`, 
 **Linux / macOS (interactive VPS vs Local choice):**
 
 ```bash
+git clone https://github.com/mohamed-hisham-swidan/onx-manager.git
+cd onx-manager
+
 ./install.sh
 # Or non-interactively:
 ./install.sh --mode=vps --port=8000 --yes      # Full server panel + systemd service + onx CLI
@@ -39,32 +49,40 @@ The standard installers provision an isolated **Python 3.12** runtime via `uv`, 
 **Windows (PowerShell — Local Mode):**
 
 ```powershell
+git clone https://github.com/mohamed-hisham-swidan/onx-manager.git
+cd onx-manager
 Set-ExecutionPolicy -Scope Process Bypass
 .\install.ps1
 ```
 
-Once installed, launch or manage ONX Manager using:
+Once installed, launch or manage ONX Manager using the `onx` CLI:
 
 ```bash
-onx open      # Start (if stopped) and open the browser UI
-onx status    # View status
-onx logs      # Tail service logs
+onx start     # Start ONX Manager
 onx stop      # Stop cleanly
+onx restart   # Restart service
+onx status    # Show live status and port
+onx logs      # Follow service logs
+onx open      # Ensure running and open browser UI
+onx update    # Pull updates and re-run migrations
 ```
 
 ---
 
 ### Option C: Desktop App (`desktop/`)
 
-Run ONX Manager as a native desktop window on **Windows** or **Linux** with a system tray icon and built-in switcher (`Ctrl+Shift+K`) between your **Local backend** and any **Remote VPS / friend's panel URL**:
+Run ONX Manager as a native desktop window on **Linux**, **macOS**, or **Windows** with a system tray icon and built-in switcher (`Ctrl+Shift+K`) between your **Local backend** and any **Remote VPS / friend's panel URL**:
 
 ```bash
 cd desktop
 npm install
 npm start
+
+# Or from the repository root:
+npm run desktop
 ```
 
-See [`desktop/README.md`](../desktop/README.md) for packaging instructions (`AppImage` / Windows `.exe`).
+Build native installers (`desktop/dist/`) with `npm run build:linux` (`AppImage`) or `npm run build:win` (Windows NSIS `.exe`). See [`desktop/README.md`](../desktop/README.md).
 
 ---
 
@@ -110,7 +128,13 @@ A fresh instance starts **uninitialized** — no terminal registration step is n
    - **`LOCAL`**: Home-lab / LAN.
    - **`GLOBAL`**: Public VPS. Registration is invite-only via `/invite/:token` links created by the Owner under **Settings → Invitations**.
 3. **Create a server** — go to **Servers → Create Server**, pick software (Vanilla, Paper, Purpur, Fabric, Forge, NeoForge, Quilt, or Modpack), and click **Create**.
-4. **Start & share** — start the server from the dashboard, open the live console, or configure **Playit.gg** / **Cloudflare Tunnel** under **Network & Exposure**.
+4. **Install plugins or mods** — open the **Plugins** or **Mods** tab to search Modrinth, pick a version, and install dependencies in one click.
+
+<!-- TODO(MEDIA:4): Modrinth Plugin/Mod Install GIF
+![Modrinth plugin and mod install](assets/media/demo-modrinth-install.gif)
+-->
+
+5. **Start & share** — start the server from the dashboard, open the live console, or configure **Playit.gg** / **Cloudflare Tunnel** under **Network & Exposure**.
 
 ---
 

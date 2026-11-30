@@ -256,7 +256,8 @@ python3 scripts/check-stray-db
 
 # Full Test Suites
 (cd backend && pytest -v)
-(cd frontend && npm run typecheck && npm run lint && npm test)
+(cd frontend && npm run typecheck && npm run lint && npm test && npm run build)
+(cd desktop && npm test)
 ```
 
 ## Module Structure

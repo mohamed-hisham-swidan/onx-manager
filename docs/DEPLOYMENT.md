@@ -68,7 +68,11 @@ What this configures automatically:
 - Database schema migrated to head (`alembic upgrade head`)
 - Enabled `systemd` unit (`onx-manager.service`) + `onx` CLI (`onx start|stop|restart|status|logs|update`)
 
-Put Nginx, Caddy, or a Cloudflare Tunnel in front of port `8000` for HTTPS in production.
+Put Nginx, Caddy, or a Cloudflare Tunnel in front of port `8000` for HTTPS in production, or configure **Playit.gg**, **Cloudflare Tunnels**, or **UPnP** for Minecraft servers directly from the panel's **Network & Exposure** tab.
+
+<!-- TODO(MEDIA:5): Playit.gg / Exposure Setup Screenshot or GIF
+![Playit.gg and network exposure setup](assets/media/demo-exposure-setup.png)
+-->
 
 ---
 
@@ -151,10 +155,18 @@ alembic current
 ## Docker-outside-of-Docker (DooD) Details
 
 ```bash
-export ONX_HOST_DATA_DIR=$(pwd)/backend/data/servers
-export ONX_HOST_STATE_HOST_DIR=$(pwd)/backend/data/host-state
+git clone https://github.com/mohamed-hisham-swidan/onx-manager.git
+cd onx-manager
+cp .env.example .env
+
+# Export absolute host paths for sibling Minecraft container mounts:
+export ONX_HOST_DATA_DIR="$(pwd)/backend/data/servers"
+export ONX_HOST_STATE_HOST_DIR="$(pwd)/backend/data/host-state"
+
 docker compose -f docker-compose.yml -f docker-compose.dood.yml up -d
 ```
+
+Open `http://<your-server-ip>/` (or `http://localhost/`) to complete the `/setup` Owner wizard.
 
 > [!CAUTION]
 > **Host Privilege Escalation Risk:** Mounting `/var/run/docker.sock` grants the backend container root-equivalent access to the host Docker daemon. Never expose a DooD instance directly to untrusted networks without TLS, strong auth, and strict firewall rules. For native VPS installations, `./install.sh --mode=vps` avoids Docker socket forwarding altogether.
