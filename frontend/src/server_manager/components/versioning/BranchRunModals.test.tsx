@@ -521,10 +521,12 @@ describe("BranchRunModals", () => {
         />,
       );
 
-      expect(await screen.findByTestId("branch-console-output")).toHaveTextContent(
-        "[INFO] Server started",
-      );
-      expect(mockApi.getBranchConsole).toHaveBeenCalledWith("s1", "feat-trial", 200);
+      await waitFor(() => {
+        expect(screen.getByTestId("branch-console-output")).toHaveTextContent(
+          "[INFO] Server started",
+        );
+        expect(mockApi.getBranchConsole).toHaveBeenCalledWith("s1", "feat-trial", 200);
+      });
 
       const commandInput = screen.getByLabelText("Branch RCON command");
       fireEvent.change(commandInput, { target: { value: "list" } });
@@ -535,10 +537,12 @@ describe("BranchRunModals", () => {
           command: "list",
         });
       });
-      expect(await screen.findByTestId("branch-command-output")).toHaveTextContent(
-        "There are 2 of 20 players online.",
-      );
-      expect(commandInput).toHaveValue("");
+      await waitFor(() => {
+        expect(screen.getByTestId("branch-command-output")).toHaveTextContent(
+          "There are 2 of 20 players online.",
+        );
+        expect(commandInput).toHaveValue("");
+      });
     });
 
     it("loads branch-scoped activity from the activity tab", async () => {

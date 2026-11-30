@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.api.deps import require_exposure_grant, require_server_permission
@@ -241,6 +243,92 @@ async def test_last_active_owner_cannot_be_deleted_or_deactivated(mem_db) -> Non
         await UpdateUserHandler(bus).handle(
             UpdateUserCommand(user_id="u-sole-owner", is_active=False)
         )
+
+
+@pytest.mark.asyncio
+async def test_local_zero_login_owner_can_search_marketplace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fresh-install LOCAL zero-login must grant the local owner marketplace access.
+
+    Alembic seeds canonical roles as JSON text while the domain role parser
+    expects comma-separated text. The synthetic local principal must therefore
+    be canonicalized by role name, exactly like password/JWT auth contexts.
+    """
+    from app.core import config as config_mod
+    from app.core.local_auth import ensure_local_admin_provisioned, resolve_local_auto_auth
+    from app.main import create_app
+    from app.modules.auth.infrastructure.models import SystemStateModel
+    from app.modules.plugin.infrastructure.providers.base import (
+        PluginSearchPage,
+        PluginSearchResult,
+    )
+
+    monkeypatch.setenv("ONX_DEPLOYMENT_PROFILE", "local")
+    monkeypatch.delenv("ONX_PANEL_BIND_HOST", raising=False)
+    monkeypatch.delenv("MCS_PANEL_BIND_HOST", raising=False)
+    monkeypatch.setattr(config_mod, "_ACTIVE_PANEL_BIND_HOST", None)
+
+    assert database._session_factory is not None
+    async with database._session_factory() as session:
+        # Mimic the Alembic b1e2100000035 canonical role seed on a fresh install.
+        session.add(
+            RoleModel(
+                id="role-owner-json",
+                name="owner",
+                description="Instance owner",
+                permissions=json.dumps(["admin:full", "global:*"]),
+            )
+        )
+        await session.commit()
+        assert await ensure_local_admin_provisioned(session) is True
+        await session.commit()
+        claims = await resolve_local_auto_auth(
+            "127.0.0.1", {"host": "127.0.0.1:8000"}, session
+        )
+        assert claims is not None
+        assert {"admin:full", "global:*", "plugin:manage"}.issubset(claims["permissions"])
+
+    class _FakeMarketplaceProvider:
+        async def search(self, _query: str, **_kwargs: object) -> PluginSearchPage:
+            return PluginSearchPage(
+                items=[
+                    PluginSearchResult(
+                        project_id="proj-lithium",
+                        slug="lithium",
+                        title="Lithium",
+                    )
+                ],
+                total_hits=1,
+            )
+
+    app = create_app(static_dir="off")
+    with patch(
+        "app.api.v1.routers.marketplace.build_plugin_catalog_provider",
+        return_value=_FakeMarketplaceProvider(),
+    ):
+        async with AsyncClient(
+            transport=ASGITransport(app=app, client=("127.0.0.1", 50123)),
+            base_url="http://127.0.0.1:8000",
+        ) as client:
+            allowed = await client.get(
+                "/api/v1/marketplace/search", params={"query": "lithium"}
+            )
+            assert allowed.status_code == 200, allowed.text
+            assert allowed.json()["total_hits"] == 1
+
+            # Fail closed once the instance leaves passwordless LOCAL mode.
+            async with database._session_factory() as session:
+                state = await session.get(SystemStateModel, "default")
+                assert state is not None
+                state.password_configured = True
+                state.access_mode = "GLOBAL"
+                await session.commit()
+
+            denied = await client.get(
+                "/api/v1/marketplace/search", params={"query": "lithium"}
+            )
+            assert denied.status_code in (401, 403)
 
 
 def test_rate_limit_exceeded_accepts_message_and_details() -> None:

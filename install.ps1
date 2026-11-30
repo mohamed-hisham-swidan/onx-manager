@@ -78,21 +78,79 @@ function Wait-ForDockerEngine([int]$TimeoutSeconds = 45) {
     return $false
 }
 
-function Install-DockerDesktop {
-    if (Get-Command winget -ErrorAction SilentlyContinue) {
-        Write-Step "Installing Docker Desktop via winget..."
-        & winget install -e --id Docker.DockerDesktop --accept-package-agreements --accept-source-agreements
-        return ($LASTEXITCODE -eq 0)
-    }
-    $installer = Join-Path $env:TEMP 'DockerDesktopInstaller.exe'
-    Write-Step "Downloading Docker Desktop installer..."
-    if (-not (Get-RemoteFile 'https://desktop.docker.com/win/main/amd64/Docker%20Desktop%20Installer.exe' $installer)) {
-        Write-WarnLine "Failed to download the Docker Desktop installer."
+function Test-DockerDesktopPrerequisites {
+    $osBuild = [System.Environment]::OSVersion.Version.Build
+    if ($osBuild -lt 19044) {
+        Write-WarnLine "Windows build $osBuild is too old for Docker Desktop (requires Windows 10 build 19044 or newer)."
+        Write-WarnLine "Update Windows, reboot, then re-run install.ps1 to finish Docker Desktop setup."
         return $false
     }
-    Write-Step "Installing Docker Desktop (this may take several minutes)..."
-    $proc = Start-Process -Wait -FilePath $installer -ArgumentList 'install','--quiet','--accept-license' -PassThru
-    return ($proc.ExitCode -eq 0)
+
+    $wslReady = $false
+    if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
+        & wsl.exe --status *> $null
+        if ($LASTEXITCODE -eq 0) { $wslReady = $true }
+    }
+    if (-not $wslReady) {
+        Write-WarnLine "WSL2 is not enabled on this Windows machine (required by Docker Desktop)."
+        Write-WarnLine "Open PowerShell as Administrator, run: wsl --install"
+        Write-WarnLine "Reboot Windows, then re-run install.ps1 to finish Docker Desktop setup."
+        if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+            $answer = Read-Host "Continue installing Docker Desktop anyway? [y/N]"
+            if ($answer -match '^(y|yes)$') { return $true }
+        }
+        Write-WarnLine "Skipping Docker Desktop installation until WSL2 is enabled."
+        return $false
+    }
+
+    return $true
+}
+
+function Install-DockerDesktop {
+    if (-not (Test-DockerDesktopPrerequisites)) { return $false }
+
+    $installer = Join-Path $env:TEMP 'DockerDesktopInstaller.exe'
+    $code = $null
+    try {
+        Write-Step "Downloading Docker Desktop installer..."
+        if (-not (Get-RemoteFile 'https://desktop.docker.com/win/main/amd64/Docker%20Desktop%20Installer.exe' $installer)) {
+            Write-WarnLine "Failed to download the Docker Desktop installer."
+            if (Get-Command winget -ErrorAction SilentlyContinue) {
+                Write-Step "Retrying Docker Desktop installation via winget..."
+                & winget install -e --id Docker.DockerDesktop --accept-package-agreements --accept-source-agreements
+                if ($LASTEXITCODE -eq 0) {
+                    Write-Ok "Docker Desktop installed."
+                    Write-WarnLine "Sign out or reboot Windows (and ensure virtualization is enabled) before starting Minecraft servers."
+                    return $true
+                }
+                Write-WarnLine "winget installation failed with exit code ${LASTEXITCODE}."
+            }
+            Write-WarnLine "Install Docker Desktop manually with: winget install -e --id Docker.DockerDesktop"
+            return $false
+        }
+
+        Write-Step "Installing Docker Desktop (this may take several minutes)..."
+        $proc = Start-Process -FilePath $installer -ArgumentList 'install','--quiet','--accept-license' -Verb RunAs -Wait -PassThru
+        $code = $proc.ExitCode
+    } catch {
+        Write-WarnLine "Docker Desktop installer could not be launched: $($_.Exception.Message)"
+        return $false
+    } finally {
+        if (Test-Path -LiteralPath $installer) {
+            Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($code -eq 0 -or $code -eq 3010) {
+        Write-Ok "Docker Desktop installed."
+        Write-WarnLine "Sign out or reboot Windows (and ensure virtualization is enabled) before starting Minecraft servers."
+        return $true
+    }
+
+    Write-WarnLine "Docker Desktop installer failed with exit code $code."
+    Write-WarnLine "Enable WSL2 as Administrator with: wsl --install"
+    Write-WarnLine "Reboot Windows, then re-run install.ps1, or install manually with: winget install -e --id Docker.DockerDesktop"
+    return $false
 }
 
 function Ensure-RuntimeGitignored([string]$RepoRoot) {
@@ -466,14 +524,7 @@ if ($DockerRunning) {
     }
 
     if ($InstallDockerNow) {
-        if (Install-DockerDesktop) {
-            Write-Ok "Docker Desktop installed"
-            Write-WarnLine "Docker Desktop requires WSL2 and hardware virtualization to be enabled."
-            Write-WarnLine "Sign out of Windows (or reboot), start Docker Desktop, then create Minecraft servers."
-        } else {
-            Write-WarnLine "Docker Desktop installation did not complete successfully."
-            Write-WarnLine "Install it manually with: winget install -e --id Docker.DockerDesktop"
-        }
+        $null = Install-DockerDesktop
     } else {
         Write-WarnLine "Docker is required to run Minecraft servers, but it is not installed."
         Write-WarnLine "Install Docker Desktop manually: winget install -e --id Docker.DockerDesktop"

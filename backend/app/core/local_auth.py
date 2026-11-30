@@ -13,10 +13,13 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import config as config_mod
+from app.core.authorization import (
+    compute_effective_global_permissions,
+    resolve_primary_role,
+)
 from app.core.config import AppSettings, ConfigFactory, get_panel_bind
 from app.core.exceptions import NotFoundError, PasswordRequiredForExposureError
 from app.modules.auth.domain.aggregate import AccessMode, Role, User
-from app.modules.auth.infrastructure.permissions import PermissionEvaluator
 from app.modules.auth.infrastructure.repository import (
     SQLSystemStateRepository,
     SQLUserRepository,
@@ -288,7 +291,19 @@ async def resolve_local_auto_auth(
         return None
 
     roles = [r.name for r in user.roles]
-    permissions = await PermissionEvaluator().get_effective_permissions(user)
+    # Local zero-login is a synthetic principal, so derive permissions from the
+    # canonical role names exactly like DB-backed contexts do. Alembic seeds
+    # canonical roles with JSON-encoded permission text, which the domain Role
+    # parser does not decode; trusting the raw text here would omit `admin:full`
+    # (and every permission it grants, e.g. `plugin:manage`) for a freshly
+    # provisioned local owner even though password/JWT contexts canonicalize
+    # the same role names correctly.
+    primary_role = resolve_primary_role(roles)
+    permissions = compute_effective_global_permissions(primary_role)
+    if "admin:full" in permissions and "plugin:manage" not in permissions:
+        # `admin:full` already authorizes the marketplace gate, but surface the
+        # action explicitly for consumers that read the permission list directly.
+        permissions = sorted({*permissions, "plugin:manage"})
     return {
         "user_id": str(user.user_id),
         "roles": roles,

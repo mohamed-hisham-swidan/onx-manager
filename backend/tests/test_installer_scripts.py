@@ -167,6 +167,40 @@ def test_install_ps1_provisions_portable_node_22_when_npm_missing() -> None:
     assert "$env:PATH" in text
 
 
+def test_install_ps1_checks_wsl2_and_windows_build_before_docker_install() -> None:
+    raw = INSTALL_PS1.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf"), "install.ps1 must have UTF-8 BOM"
+    text = raw.decode("utf-8-sig")
+
+    assert "[System.Environment]::OSVersion.Version.Build" in text
+    assert "19044" in text
+    assert "wsl.exe --status" in text
+    assert "$LASTEXITCODE -eq 0" in text
+    assert "WSL2 is not enabled on this Windows machine (required by Docker Desktop)." in text
+    assert "Open PowerShell as Administrator, run: wsl --install" in text
+    assert "Reboot Windows, then re-run install.ps1 to finish Docker Desktop setup." in text
+    assert "Skipping Docker Desktop installation until WSL2 is enabled." in text
+
+
+def test_install_ps1_handles_uac_exit_codes_and_cleans_docker_installer() -> None:
+    raw = INSTALL_PS1.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf"), "install.ps1 must have UTF-8 BOM"
+    text = raw.decode("utf-8-sig")
+
+    assert "Start-Process -FilePath $installer" in text
+    assert "-ArgumentList 'install','--quiet','--accept-license'" in text
+    assert "-Verb RunAs" in text
+    assert "-Wait" in text
+    assert "-PassThru" in text
+    assert "$code -eq 0 -or $code -eq 3010" in text
+    assert "Docker Desktop installed." in text
+    assert "Sign out or reboot Windows (and ensure virtualization is enabled) before starting Minecraft servers." in text
+    assert "Docker Desktop installer failed with exit code $code." in text
+    assert "winget install -e --id Docker.DockerDesktop" in text
+    assert "finally" in text
+    assert "Remove-Item -LiteralPath $installer -Force" in text
+
+
 def test_scripts_bootstrap_matches_install_sh_contract() -> None:
     assert BOOTSTRAP_SH.is_file()
     boot_text = _read_text(BOOTSTRAP_SH)
