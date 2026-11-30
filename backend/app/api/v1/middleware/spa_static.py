@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from urllib.parse import unquote
 
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.config import ConfigFactory
@@ -87,6 +87,33 @@ def _is_reserved_backend_path(path: str) -> bool:
     return path in _RESERVED_EXACT_PATHS or any(path.startswith(p) for p in _RESERVED_PREFIXES)
 
 
+_MISSING_BUNDLE_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ONX Manager UI is not built</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
+    main { max-width: 42rem; margin: 12vh auto; padding: 0 1.5rem; }
+    code { background: #1e293b; border-radius: 0.25rem; padding: 0.15rem 0.35rem; }
+    a { color: #7dd3fc; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>ONX Manager UI is not built</h1>
+    <p>The backend is running, but <code>frontend/dist/index.html</code> is missing.</p>
+    <p>Install Node.js 22 LTS, then run:</p>
+    <p><code>npm --prefix frontend ci &amp;&amp; npm --prefix frontend run build</code></p>
+    <p>After the build completes, reload this page. The API remains available under
+      <a href="/docs">/docs</a> when enabled.</p>
+  </main>
+</body>
+</html>
+"""
+
+
 class SpaStaticMiddleware:
     """Serve static SPA files and HTML fallback when a built bundle is present."""
 
@@ -95,7 +122,7 @@ class SpaStaticMiddleware:
         self._root = resolve_static_dir(static_dir)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if self._root is None or scope.get("type") != "http":
+        if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
 
@@ -107,6 +134,15 @@ class SpaStaticMiddleware:
         raw_path = str(scope.get("path", "/"))
         if _is_reserved_backend_path(raw_path):
             await self.app(scope, receive, send)
+            return
+
+        if self._root is None:
+            resp = HTMLResponse(
+                _MISSING_BUNDLE_HTML,
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+            await resp(scope, receive, send)
             return
 
         raw_wire_bytes = scope.get("raw_path") or b""

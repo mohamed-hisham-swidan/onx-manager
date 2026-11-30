@@ -70,6 +70,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if path == "/metrics" and is_direct_loopback:
             return await call_next(request)
 
+        # Bearer authentication applies only to the API surface. Frontend SPA
+        # routes, static assets, and the root page must never be blocked here;
+        # /metrics keeps its own admin check below.
+        if path != "/metrics" and not path.startswith("/api/"):
+            return await call_next(request)
+
         if path in self._public_routes:
             return await call_next(request)
         if request.method == "POST" and path in self._public_post_only:

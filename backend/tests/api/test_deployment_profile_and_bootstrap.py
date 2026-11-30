@@ -271,4 +271,7 @@ class TestSpaStaticMiddleware:
             base_url="http://test",
         ) as client:
             resp = await client.get("/")
-            assert resp.status_code == 401
+            assert resp.status_code == 503
+            assert resp.status_code != 401
+            assert "AUTHENTICATION_ERROR" not in resp.text
+            assert "not built" in resp.text.lower()

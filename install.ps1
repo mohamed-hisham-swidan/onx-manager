@@ -161,6 +161,9 @@ if (-not (Test-Path $DistIndex)) {
             if ($LASTEXITCODE -ne 0) { throw "npm ci failed." }
             & npm run build
             if ($LASTEXITCODE -ne 0) { throw "npm run build failed." }
+            if (-not (Test-Path $DistIndex)) {
+                throw "npm run build completed but frontend\dist\index.html was not created."
+            }
             Write-Ok "Frontend SPA bundle built"
         } finally {
             Pop-Location
@@ -170,6 +173,10 @@ if (-not (Test-Path $DistIndex)) {
     }
 } else {
     Write-Ok "Static frontend bundle present"
+}
+
+if (-not (Test-Path $DistIndex)) {
+    Write-WarnLine "Frontend UI bundle is missing: the backend will start, but / will show build instructions instead of the app."
 }
 
 # 4. Write .env and run database migrations
