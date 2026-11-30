@@ -229,11 +229,12 @@ async def test_simple_to_advanced_success_is_in_place_and_persists_safety_triad(
     assert row.mode == "advanced"
     assert row.port == 25567
 
-    # Pinned Tier-1 job row, completed, backed by a real snapshot directory.
+    # Tier-1 job row: completed, backed by a real snapshot directory, and
+    # unpinned once conversion commits so the operator can delete it.
     async with database.session_factory() as session:
         backup = await SQLBackupRepository(session).get_job(BackupJobId(result.backup_id))
     assert backup.status is BackupStatus.COMPLETED
-    assert backup.pinned is True
+    assert backup.pinned is False
     assert backup.tier is BackupTier.TIER_1
     assert backup.storage_path
     assert Path(backup.storage_path).is_dir()
