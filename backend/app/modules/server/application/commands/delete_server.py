@@ -470,10 +470,11 @@ async def _cleanup_server_scoped_records(session: Any, server_id: str) -> None:
     Historical backups (``backup_jobs`` / ``class_c_snapshots``) are intentionally
     preserved so backup retention continues to expose ``server_deleted=True``.
     """
-    from sqlalchemy import delete, select
+    from sqlalchemy import delete, select, update
     from sqlalchemy.exc import OperationalError
 
     from app.modules.backup.infrastructure.models import (
+        BackupJobModel,
         BackupPolicyModel,
         PendingRestoreModel,
     )
@@ -486,6 +487,7 @@ async def _cleanup_server_scoped_records(session: Any, server_id: str) -> None:
     from app.modules.health.infrastructure.repository import SQLHealthRepository
     from app.modules.monitoring.infrastructure.models import AlertRuleModel, MetricPointModel
     from app.modules.versioning.infrastructure.models import (
+        ClassCSnapshotModel,
         ServerBranchModel,
         ServerRuntimeModel,
         ServerTestRunModel,
@@ -527,6 +529,22 @@ async def _cleanup_server_scoped_records(session: Any, server_id: str) -> None:
                 await asyncio.wait_for(proc.wait(), timeout=10.0)
 
     await _run_nested(_release_versioning_ports)
+
+    # Historical safety artifacts are preserved, but their pins must not
+    # outlive the server: a deleted server can never actively lock them.
+    async def _unpin_orphaned_safety_artifacts() -> None:
+        await session.execute(
+            update(BackupJobModel)
+            .where(BackupJobModel.server_id == server_id)
+            .values(pinned=False)
+        )
+        await session.execute(
+            update(ClassCSnapshotModel)
+            .where(ClassCSnapshotModel.server_id == server_id)
+            .values(pinned=False)
+        )
+
+    await _run_nested(_unpin_orphaned_safety_artifacts)
 
     for stmt in (
         delete(MetricPointModel).where(MetricPointModel.server_id == server_id),

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, within, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, useNavigate } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BackupListPage } from "./BackupListPage";
 import * as toastStore from "@/stores/toastStore";
@@ -38,6 +38,8 @@ const mockBackups: BackupResponse[] = [
     completed_at: "2024-01-02T00:05:00Z",
     tier: "tier_2",
     pinned: true,
+    origin: "system",
+    can_unpin: true,
   },
   {
     backup_id: "bkp-3333333",
@@ -186,6 +188,35 @@ function renderPage(initialEntry = "/backups") {
   );
 }
 
+function renderScopedPage(serverId: string) {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  qc.setQueryData(["currentUser"], {
+    user_id: "u-owner",
+    roles: ["owner"],
+    permissions: [
+      "admin:full",
+      "backup:create",
+      "backup:restore",
+      "backup:delete",
+      "global.settings",
+    ],
+  });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={[`/servers/${serverId}/backups`]}>
+        <Routes>
+          <Route
+            path="/servers/:serverId/backups"
+            element={<BackupListPage />}
+          />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
 function getTable() {
   return screen.getByRole("table");
 }
@@ -292,20 +323,122 @@ describe("BackupListPage", () => {
     expect(within(getTable()).getByText("Beta")).toBeInTheDocument();
   });
 
-  it("shows Verify and Restore only for completed backups and disables Delete for pinned backups", () => {
+  it("shows Verify and Restore only for completed backups", () => {
     renderPage();
     expect(screen.getAllByLabelText("Restore bkp-1111111").length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByLabelText("Restore bkp-2222222")).not.toBeInTheDocument();
     expect(screen.getAllByLabelText("Verify bkp-1111111").length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByLabelText("Verify bkp-2222222")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Verify bkp-3333333")).not.toBeInTheDocument();
+  });
 
-    const table = getTable();
-    const deleteButtons = within(table).getAllByLabelText("Delete backup");
-    // Row 1 (bkp-1111111) unpinned, Row 2 (bkp-2222222) pinned, Row 3 unpinned
-    expect(deleteButtons[0]).not.toBeDisabled();
-    expect(deleteButtons[1]).toBeDisabled();
-    expect(deleteButtons[1]).toHaveAttribute("title", "Pinned for upgrade rollback. Confirm the upgrade or release pins to unlock deletion.");
+  it("shows accurate origin counts and filters user backups vs system safety snapshots", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    const group = screen.getByRole("group", { name: "Filter by backup origin" });
+    expect(within(group).getByRole("button", { name: "All (3)" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(within(group).getByRole("button", { name: "User Backups (2)" })).toBeInTheDocument();
+    expect(within(group).getByRole("button", { name: "System Safety (1)" })).toBeInTheDocument();
+
+    await user.click(within(group).getByRole("button", { name: "User Backups (2)" }));
+    expect(within(getTable()).getByText("Alpha")).toBeInTheDocument();
+    expect(within(getTable()).getByText("Deleted Server")).toBeInTheDocument();
+    expect(within(getTable()).queryByText("Beta")).not.toBeInTheDocument();
+
+    await user.click(within(group).getByRole("button", { name: "System Safety (1)" }));
+    expect(within(getTable()).getByText("Beta")).toBeInTheDocument();
+    expect(within(getTable()).queryByText("Alpha")).not.toBeInTheDocument();
+    expect(screen.getAllByText("Upgrade Safety").length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("unpins stale pinned backups and force-deletes them after confirmation", async () => {
+    const user = userEvent.setup();
+    const toastSpy = vi.spyOn(toastStore, "toast");
+    renderPage();
+
+    const unpinButtons = screen.getAllByTestId("unpin-backup-bkp-2222222");
+    expect(unpinButtons.length).toBeGreaterThanOrEqual(1);
+    expect(unpinButtons[0]).toBeEnabled();
+
+    await user.click(unpinButtons[0]);
+    expect(mockDeleteMutate).toHaveBeenCalledWith(
+      { backupId: "bkp-2222222", unpinOnly: true },
+      expect.any(Object),
+    );
+    const unpinOptions =
+      mockDeleteMutate.mock.calls[mockDeleteMutate.mock.calls.length - 1][1];
+    unpinOptions?.onSuccess?.();
+    expect(toastSpy).toHaveBeenCalledWith(
+      "success",
+      "Backup unpinned",
+      expect.any(String),
+    );
+
+    const deleteButtons = within(getTable()).getAllByLabelText("Delete backup");
+    // Row 1 (bkp-1111111) unpinned, Row 2 (bkp-2222222) stale pinned, Row 3 unpinned
+    expect(deleteButtons[1]).toBeEnabled();
+    await user.click(deleteButtons[1]);
+
+    const dialog = screen.getByRole("dialog", { name: "Delete backup?" });
+    expect(
+      within(dialog).getByText(/will be unlocked and permanently deleted/i),
+    ).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Delete" }));
+
+    expect(mockDeleteMutate).toHaveBeenCalledWith(
+      { backupId: "bkp-2222222", force: true },
+      expect.any(Object),
+    );
+  });
+
+  it("allows unpin and force-delete for pinned backups of deleted servers", async () => {
+    mockData = [
+      {
+        ...mockBackups[0],
+        backup_id: "bkp-deleted-pinned",
+        server_id: "srv-gone",
+        server_name: null,
+        server_deleted: true,
+        pinned: true,
+        origin: "system",
+        can_unpin: true,
+      },
+    ];
+    renderPage();
+
+    expect(
+      screen.getAllByTestId("unpin-backup-bkp-deleted-pinned").length,
+    ).toBeGreaterThanOrEqual(1);
+    const deleteButton = within(getTable()).getByLabelText("Delete backup");
+    expect(deleteButton).toBeEnabled();
+    expect(deleteButton).toHaveAttribute("title", "Delete backup");
+  });
+
+  it("keeps Delete disabled and hides Unpin while a pinned backup is actively locked", () => {
+    mockData = [
+      {
+        ...mockBackups[0],
+        backup_id: "bkp-locked",
+        pinned: true,
+        origin: "system",
+        can_unpin: false,
+        server_deleted: false,
+      },
+    ];
+    renderPage();
+
+    expect(screen.queryByTestId("unpin-backup-bkp-locked")).not.toBeInTheDocument();
+    const deleteButton = within(getTable()).getByLabelText("Delete backup");
+    expect(deleteButton).toBeDisabled();
+    expect(deleteButton).toHaveAttribute(
+      "title",
+      "Locked while an upgrade or refresh is active. Confirm or discard the upgrade first.",
+    );
+    expect(screen.getAllByText("Upgrade Safety").length).toBeGreaterThanOrEqual(1);
   });
 
   it("wires ErrorState Retry button to refetch backups and servers", async () => {
@@ -318,7 +451,7 @@ describe("BackupListPage", () => {
     expect(mockRefetchServers).toHaveBeenCalled();
   });
 
-  it("opens BackupDetailsDrawer showing error_message and checksum", async () => {
+  it("opens BackupDetailsDrawer showing error_message, checksum, and enabled Delete for stale pinned backups", async () => {
     const user = userEvent.setup();
     renderPage();
 
@@ -326,6 +459,42 @@ describe("BackupListPage", () => {
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getByText("Disk quota exceeded while writing snapshot")).toBeInTheDocument();
     expect(within(dialog).getByText("sha256-beta-abcdef")).toBeInTheDocument();
+    expect(within(dialog).getByText("Upgrade Safety")).toBeInTheDocument();
+
+    const drawerDelete = within(dialog).getByRole("button", { name: "Delete" });
+    expect(drawerDelete).toBeEnabled();
+    await user.click(drawerDelete);
+
+    const confirm = screen.getByRole("dialog", { name: "Delete backup?" });
+    await user.click(within(confirm).getByRole("button", { name: "Delete" }));
+    expect(mockDeleteMutate).toHaveBeenCalledWith(
+      { backupId: "bkp-2222222", force: true },
+      expect.any(Object),
+    );
+  });
+
+  it("keeps drawer Delete disabled while a pinned backup is actively locked", async () => {
+    const user = userEvent.setup();
+    mockData = [
+      {
+        ...mockBackups[0],
+        backup_id: "bkp-locked-drawer",
+        pinned: true,
+        origin: "system",
+        can_unpin: false,
+        server_deleted: false,
+      },
+    ];
+    renderPage();
+
+    await user.click(within(getTable()).getByLabelText("Details bkp-locked-drawer"));
+    const dialog = screen.getByRole("dialog");
+    const drawerDelete = within(dialog).getByRole("button", { name: "Delete" });
+    expect(drawerDelete).toBeDisabled();
+    expect(drawerDelete).toHaveAttribute(
+      "title",
+      "Locked while an upgrade or refresh is active. Confirm or discard the upgrade first.",
+    );
   });
 
   it("opens CreateBackupModal, submits backup, and shows toast", async () => {
@@ -347,6 +516,55 @@ describe("BackupListPage", () => {
       tier: "tier_1",
     });
     expect(toastSpy).toHaveBeenCalledWith("success", "Backup started", "Backup started for Alpha");
+  });
+
+  it("disables the placeholder server option and Start Backup until a server is chosen", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(screen.getByRole("button", { name: /New Backup/i }));
+    const dialog = screen.getByRole("dialog", { name: "New Backup" });
+    const select = within(dialog).getByLabelText("Select server") as HTMLSelectElement;
+
+    const placeholder = within(select).getByRole("option", {
+      name: "Select a server...",
+    }) as HTMLOptionElement;
+    expect(placeholder).toBeDisabled();
+    expect(select.value).toBe("");
+    expect(
+      within(dialog).getByRole("button", { name: "Start Backup" }),
+    ).toBeDisabled();
+
+    fireEvent.change(select, { target: { value: "srv-1" } });
+    expect(select.value).toBe("srv-1");
+    expect(
+      within(dialog).getByRole("button", { name: "Start Backup" }),
+    ).toBeEnabled();
+  });
+
+  it("locks the server field when opened from a per-server Backups page", async () => {
+    const user = userEvent.setup();
+    renderScopedPage("srv-1");
+
+    await user.click(screen.getByRole("button", { name: /New Backup/i }));
+    const dialog = screen.getByRole("dialog", { name: "New Backup" });
+    const select = within(dialog).getByLabelText("Select server") as HTMLSelectElement;
+
+    expect(select).toBeDisabled();
+    expect(select.value).toBe("srv-1");
+    expect(
+      within(select).queryByRole("option", { name: "Select a server..." }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "Start Backup" }),
+    ).toBeEnabled();
+
+    await user.click(within(dialog).getByRole("button", { name: "Start Backup" }));
+    expect(mockCreateBackupMutateAsync).toHaveBeenCalledWith({
+      server_id: "srv-1",
+      backup_type: "full",
+      tier: "tier_1",
+    });
   });
 
   it("opens SecretVaultBridgeModal linking Advanced servers or showing empty message", async () => {
@@ -408,7 +626,7 @@ describe("BackupListPage", () => {
     await user.click(within(createDialog).getByRole("button", { name: "Save Schedule" }));
     expect(mockCreateScheduleMutateAsync).toHaveBeenCalledWith(
       expect.objectContaining({
-        cron_expression: "0 3 * * *",
+        cron_expression: "0 4 * * *",
         task_name: "run_backup_task",
         params: { server_id: "srv-1", backup_type: "full", tier: "tier_1" },
       }),

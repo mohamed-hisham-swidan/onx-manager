@@ -1,3 +1,5 @@
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 
@@ -33,10 +35,10 @@ __all__ = ["router"]
 
 @router.get("", response_model=list[BackupResponse])
 async def list_backups(
+    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
+    current_user: Annotated[dict, Depends(get_current_user)],
     server_id: str | None = Query(None),
     tier: str | None = Query(None),
-    query_bus: QueryBus = Depends(get_query_bus),
-    current_user: dict = Depends(get_current_user),
 ) -> list[BackupResponse]:
     if (
         server_id
@@ -58,8 +60,10 @@ async def list_backups(
 @router.post("", response_model=dict, status_code=201)
 async def create_backup(
     body: CreateBackupRequest,
-    command_bus: CommandBus = Depends(get_command_bus),
-    _current_user: dict = Depends(require_server_permission("server.{id}.backups")),
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    _current_user: Annotated[
+        dict, Depends(require_server_permission("server.{id}.backups"))
+    ],
 ) -> dict:
     cmd = CreateBackupCommand(
         server_id=body.server_id,
@@ -75,8 +79,8 @@ async def create_backup(
 @router.get("/{backup_id}", response_model=BackupResponse)
 async def get_backup(
     backup_id: str,
-    query_bus: QueryBus = Depends(get_query_bus),
-    _current_user: dict = Depends(require_backup_permission("backup:read")),
+    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
+    _current_user: Annotated[dict, Depends(require_backup_permission("backup:read"))],
 ) -> BackupResponse:
     result = await query_bus.ask(GetBackupQuery(backup_id=backup_id))
     return BackupResponse(**result.__dict__)
@@ -85,10 +89,16 @@ async def get_backup(
 @router.delete("/{backup_id}", status_code=204)
 async def delete_backup(
     backup_id: str,
-    command_bus: CommandBus = Depends(get_command_bus),
-    _current_user: dict = Depends(require_backup_permission("backup:delete")),
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    _current_user: Annotated[dict, Depends(require_backup_permission("backup:delete"))],
+    force: bool = Query(False),
+    unpin_only: bool = Query(False),
 ) -> None:
-    cmd = DeleteBackupCommand(backup_id=backup_id)
+    cmd = DeleteBackupCommand(
+        backup_id=backup_id,
+        force=force,
+        unpin_only=unpin_only,
+    )
     result = await command_bus.send(cmd)
     check_command_result(result)
 
@@ -96,8 +106,10 @@ async def delete_backup(
 @router.post("/{backup_id}/restore", response_model=dict)
 async def restore_backup(
     backup_id: str,
-    command_bus: CommandBus = Depends(get_command_bus),
-    _current_user: dict = Depends(require_backup_permission("backup:restore")),
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    _current_user: Annotated[
+        dict, Depends(require_backup_permission("backup:restore"))
+    ],
 ) -> JSONResponse:
     cmd = RestoreBackupCommand(backup_id=backup_id)
     result = await command_bus.send(cmd)
@@ -109,8 +121,8 @@ async def restore_backup(
 @router.post("/{backup_id}/verify", response_model=VerifyBackupResponse)
 async def verify_backup(
     backup_id: str,
-    command_bus: CommandBus = Depends(get_command_bus),
-    _current_user: dict = Depends(require_backup_permission("backup:read")),
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    _current_user: Annotated[dict, Depends(require_backup_permission("backup:read"))],
 ) -> VerifyBackupResponse:
     cmd = VerifyBackupCommand(backup_id=backup_id)
     result = await command_bus.send(cmd)

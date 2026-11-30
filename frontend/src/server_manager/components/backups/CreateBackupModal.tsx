@@ -12,6 +12,8 @@ export interface CreateBackupModalProps {
   open: boolean;
   onClose: () => void;
   defaultServerId?: string;
+  /** When set, the Server field is locked to this server (per-server Backups view). */
+  lockedServerId?: string;
 }
 
 function resolveInitialServerId(
@@ -31,6 +33,7 @@ export function CreateBackupModal({
   open,
   onClose,
   defaultServerId,
+  lockedServerId,
 }: CreateBackupModalProps) {
   const { data: servers } = useServersList();
   const createBackup = useCreateBackup();
@@ -48,9 +51,10 @@ export function CreateBackupModal({
     >
       {open && (
         <CreateBackupModalForm
-          key={defaultServerId ?? "__none__"}
+          key={lockedServerId ?? defaultServerId ?? "__none__"}
           onClose={onClose}
           defaultServerId={defaultServerId}
+          lockedServerId={lockedServerId}
           servers={servers}
           serverList={serverList}
           createBackup={createBackup}
@@ -63,6 +67,7 @@ export function CreateBackupModal({
 interface CreateBackupModalFormProps {
   onClose: () => void;
   defaultServerId?: string;
+  lockedServerId?: string;
   servers: ServerResponse[] | undefined;
   serverList: ServerResponse[];
   createBackup: ReturnType<typeof useCreateBackup>;
@@ -71,6 +76,7 @@ interface CreateBackupModalFormProps {
 function CreateBackupModalForm({
   onClose,
   defaultServerId,
+  lockedServerId,
   servers,
   serverList,
   createBackup,
@@ -82,10 +88,14 @@ function CreateBackupModalForm({
   const [includeCasJars, setIncludeCasJars] = useState(false);
   const [selectedServerId, setSelectedServerId] = useState<string | null>(null);
 
-  const effectiveServerId =
-    selectedServerId !== null
+  const isServerLocked = Boolean(lockedServerId);
+  const effectiveServerId = isServerLocked
+    ? lockedServerId!
+    : selectedServerId !== null
       ? selectedServerId
       : resolveInitialServerId(defaultServerId, serverList);
+  const lockedServerName =
+    serverList.find((s) => s.server_id === lockedServerId)?.name ?? lockedServerId;
   const hasNoServers = servers !== undefined && serverList.length === 0;
   const isTier2 = tier === "tier_2";
 
@@ -141,16 +151,31 @@ function CreateBackupModalForm({
             aria-label="Select server"
             value={effectiveServerId}
             onChange={(e) => setSelectedServerId(e.target.value)}
-            disabled={createBackup.isPending || hasNoServers}
+            disabled={isServerLocked || createBackup.isPending || hasNoServers}
+            aria-readonly={isServerLocked || undefined}
             className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:border-border-focus focus:outline-hidden focus:ring-2 focus:ring-border-focus disabled:opacity-50"
           >
-            <option value="">Select a server...</option>
-            {serverList.map((s) => (
-              <option key={s.server_id} value={s.server_id}>
-                {s.name}
-              </option>
-            ))}
+            {isServerLocked ? (
+              <option value={lockedServerId}>{lockedServerName}</option>
+            ) : (
+              <>
+                <option value="" disabled hidden={effectiveServerId !== ""}>
+                  Select a server...
+                </option>
+                {serverList.map((s) => (
+                  <option key={s.server_id} value={s.server_id}>
+                    {s.name}
+                  </option>
+                ))}
+              </>
+            )}
           </select>
+          {isServerLocked && (
+            <p className="mt-1 flex items-center gap-1 text-[11px] text-text-muted">
+              <Icon name="lock" size={11} className="shrink-0" />
+              <span>Locked to this server.</span>
+            </p>
+          )}
         </div>
 
         <div>
@@ -295,7 +320,7 @@ function CreateBackupModalForm({
         </button>
         <button
           type="submit"
-          disabled={createBackup.isPending || hasNoServers}
+          disabled={createBackup.isPending || hasNoServers || !effectiveServerId}
           className="inline-flex items-center gap-2 rounded-lg bg-accent-primary px-4 py-2 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer shadow-xs"
         >
           {createBackup.isPending && (

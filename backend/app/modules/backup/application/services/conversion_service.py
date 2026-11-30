@@ -22,6 +22,7 @@ from app.core.exceptions import (
 from app.core.host_state import HostStateLayout, ensure_host_state_layout, validate_server_segment
 from app.core.persistence.unit_of_work import UnitOfWork
 from app.modules.backup.domain.aggregate import BackupJob, BackupJobId, BackupType
+from app.modules.backup.infrastructure.models import BackupJobModel
 from app.modules.backup.infrastructure.repository import SQLBackupRepository
 from app.modules.backup.infrastructure.tier1_snapshot import create_tier1_snapshot
 from app.modules.server.domain.aggregate import ServerMode
@@ -389,6 +390,14 @@ class ConversionService:
                     )
                 cast(Any, flipped).mode = ServerMode.ADVANCED.value
                 await flip_session.commit()
+
+            # The conversion is committed: the Tier-1 safety backup is no longer
+            # needed as a permanent pin and must remain deletable by the operator.
+            async with self._factory()() as unpin_session:
+                backup_row = await unpin_session.get(BackupJobModel, backup_id)
+                if backup_row is not None and bool(backup_row.pinned):
+                    backup_row.pinned = False
+                    await unpin_session.commit()
 
             if bus is not None:
                 try:

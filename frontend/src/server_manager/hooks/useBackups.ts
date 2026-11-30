@@ -54,12 +54,28 @@ export function useVerifyBackup() {
   });
 }
 
+export type DeleteBackupInput =
+  | string
+  | { backupId: string; force?: boolean; unpinOnly?: boolean };
+
 export function useDeleteBackup() {
   const api = useApi();
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (backupId: string) => api.deleteBackup(backupId),
-    onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.backups.all }),
+    mutationFn: (input: DeleteBackupInput) => {
+      if (typeof input === "string") {
+        return api.deleteBackup(input);
+      }
+      return api.deleteBackup(input.backupId, {
+        force: input.force,
+        unpinOnly: input.unpinOnly,
+      });
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: queryKeys.backups.all });
+      qc.invalidateQueries({ queryKey: queryKeys.servers.all });
+      qc.invalidateQueries({ queryKey: queryKeys.schedules.all });
+    },
   });
 }
 

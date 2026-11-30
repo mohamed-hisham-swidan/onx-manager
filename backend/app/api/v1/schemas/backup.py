@@ -36,6 +36,8 @@ class BackupResponse(BaseResponse):
     completed_at: datetime | None = None
     tier: str = "tier_1"
     pinned: bool = False
+    origin: Literal["user", "system"] = "user"
+    can_unpin: bool = False
 
 
 class VerifyBackupResponse(BaseResponse):

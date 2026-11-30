@@ -51,6 +51,9 @@ export function BackupDetailsDrawer({
   const scopeMeta = getScopeMeta(backup.backup_type);
   const statusMeta = getStatusMeta(backup.status);
   const isCompleted = backup.status === "completed";
+  const isActivelyLocked = Boolean(
+    backup.pinned && backup.can_unpin === false && !backup.server_deleted,
+  );
 
   const handleCopyChecksum = () => {
     if (!backup.checksum) return;
@@ -85,7 +88,11 @@ export function BackupDetailsDrawer({
       footer={
         <div className="flex items-center justify-between gap-2">
           <div className="text-[11px] text-text-muted">
-            {backup.pinned ? "Pinned for upgrade rollback. Confirm the upgrade or release pins to unlock deletion." : null}
+            {backup.pinned
+              ? isActivelyLocked
+                ? "Locked while an upgrade or refresh is active. Confirm or discard the upgrade first."
+                : "System safety snapshot — no active upgrade requires this lock. You can delete it to free disk space."
+              : null}
           </div>
           <div className="flex items-center gap-2 shrink-0">
             {isCompleted && canRestore && (
@@ -102,10 +109,10 @@ export function BackupDetailsDrawer({
               <button
                 type="button"
                 onClick={() => onDelete(backup)}
-                disabled={backup.pinned}
+                disabled={!canDelete || isActivelyLocked}
                 title={
-                  backup.pinned
-                    ? "Pinned for upgrade rollback. Confirm the upgrade or release pins to unlock deletion."
+                  isActivelyLocked
+                    ? "Locked while an upgrade or refresh is active. Confirm or discard the upgrade first."
                     : "Delete backup"
                 }
                 className="inline-flex items-center gap-1.5 rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-1.5 text-xs font-semibold text-status-danger hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
@@ -224,7 +231,11 @@ export function BackupDetailsDrawer({
             <div>
               <dt className="text-text-muted">Protection</dt>
               <dd className="mt-0.5 font-medium text-text-primary">
-                {backup.pinned ? "Pinned (Protected)" : "Standard"}
+                {backup.pinned
+                  ? backup.origin === "system"
+                    ? "Upgrade Safety"
+                    : "Pinned"
+                  : "Standard"}
               </dd>
             </div>
             <div>

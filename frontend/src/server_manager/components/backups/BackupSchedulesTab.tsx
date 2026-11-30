@@ -14,12 +14,13 @@ import { ApiError } from "@/services/api";
 import { formatDateTime, formatRelativeTime } from "@/server_manager/utils/format";
 import {
   BACKUP_SCOPES,
-  SCHEDULE_PRESETS,
   describeCronExpression,
   getScopeMeta,
   getTierMeta,
   isBackupSchedule,
+  isValidCronExpression,
 } from "./backupUtils";
+import { SchedulePicker } from "./SchedulePicker";
 import type { ServerResponse } from "@/server_manager/types";
 import type { ScheduleResponse } from "@/types";
 
@@ -52,8 +53,7 @@ export function BackupSchedulesTab({
   const [selectedServerId, setSelectedServerId] = useState("");
   const [scheduleName, setScheduleName] = useState("");
   const [nameEdited, setNameEdited] = useState(false);
-  const [presetId, setPresetId] = useState("daily_3am");
-  const [customCron, setCustomCron] = useState("0 3 * * *");
+  const [cronExpression, setCronExpression] = useState("0 4 * * *");
   const [tier, setTier] = useState<"tier_1" | "tier_2">("tier_1");
   const [backupType, setBackupType] = useState("full");
   const [formError, setFormError] = useState<string | null>(null);
@@ -79,8 +79,7 @@ export function BackupSchedulesTab({
     setSelectedServerId(defaultSrv);
     setScheduleName(defaultName);
     setNameEdited(false);
-    setPresetId("daily_3am");
-    setCustomCron("0 3 * * *");
+    setCronExpression("0 4 * * *");
     setTier("tier_1");
     setBackupType("full");
     setFormError(null);
@@ -95,10 +94,7 @@ export function BackupSchedulesTab({
     }
   };
 
-  const activeCron =
-    presetId === "custom"
-      ? customCron.trim()
-      : SCHEDULE_PRESETS.find((p) => p.id === presetId)?.cron ?? "0 3 * * *";
+  const activeCron = cronExpression.trim();
 
   const handleCreateSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -107,7 +103,7 @@ export function BackupSchedulesTab({
       setFormError("Please select a target server.");
       return;
     }
-    if (!activeCron) {
+    if (!isValidCronExpression(activeCron)) {
       setFormError("Please enter a valid 5-field cron expression.");
       return;
     }
@@ -402,48 +398,11 @@ export function BackupSchedulesTab({
             </div>
           </div>
 
-          <div className="space-y-2">
-            <span className="block text-xs font-medium text-text-secondary">
-              Frequency
-            </span>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-              {SCHEDULE_PRESETS.map((preset) => {
-                const selected = presetId === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => setPresetId(preset.id)}
-                    className={`rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors cursor-pointer ${
-                      selected
-                        ? "border-accent-primary bg-accent-primary/10 text-text-primary"
-                        : "border-border-subtle bg-surface-page text-text-secondary hover:bg-surface-hover"
-                    }`}
-                  >
-                    {preset.label}
-                  </button>
-                );
-              })}
-            </div>
-            {presetId === "custom" && (
-              <div className="pt-1">
-                <label
-                  htmlFor="schedule-custom-cron"
-                  className="block text-xs font-medium text-text-secondary mb-1"
-                >
-                  5-Field Cron Expression (minute hour day month weekday)
-                </label>
-                <input
-                  id="schedule-custom-cron"
-                  type="text"
-                  value={customCron}
-                  onChange={(e) => setCustomCron(e.target.value)}
-                  placeholder="0 3 * * *"
-                  className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 font-mono text-xs text-text-primary focus:border-border-focus focus:outline-hidden"
-                />
-              </div>
-            )}
-          </div>
+          <SchedulePicker
+            value={cronExpression}
+            onChange={setCronExpression}
+            disabled={createSchedule.isPending}
+          />
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>

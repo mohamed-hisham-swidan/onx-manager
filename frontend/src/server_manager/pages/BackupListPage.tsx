@@ -54,6 +54,10 @@ function restoreDescription(): string {
   return "Replaces current server files with this verified backup.";
 }
 
+function getBackupOrigin(b: BackupResponse): "user" | "system" {
+  return b.origin ?? (b.pinned ? "system" : "user");
+}
+
 function useSafeSchedulesCount(scopedServerId?: string): number {
   const fn = (backupHooks as Record<string, unknown>).useSchedulesList;
   const hook =
@@ -104,6 +108,7 @@ export function BackupListPage() {
   const activeSchedulesCount = useSafeSchedulesCount(scopedFilterServerId);
   const [statusFilter, setStatusFilter] = useState("all");
   const [tierFilter, setTierFilter] = useState("all");
+  const [originFilter, setOriginFilter] = useState<"all" | "user" | "system">("all");
   const [deleteTarget, setDeleteTarget] = useState<BackupResponse | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<BackupResponse | null>(null);
   const [drawerBackup, setDrawerBackup] = useState<BackupResponse | null>(null);
@@ -131,7 +136,8 @@ export function BackupListPage() {
     searchQuery.trim() ||
       (!isServerScoped && serverFilter !== "all") ||
       statusFilter !== "all" ||
-      tierFilter !== "all",
+      tierFilter !== "all" ||
+      originFilter !== "all",
   );
 
   const serverScopedBackups = useMemo(() => {
@@ -145,10 +151,28 @@ export function BackupListPage() {
     return backups.filter((b) => b.server_id === serverFilter);
   }, [backups, serverFilter, serverMap, serversResolved]);
 
+  const originCounts = useMemo(() => {
+    const list = serverScopedBackups ?? [];
+    let userCount = 0;
+    let systemCount = 0;
+    for (const b of list) {
+      if (getBackupOrigin(b) === "system") {
+        systemCount += 1;
+      } else {
+        userCount += 1;
+      }
+    }
+    return { totalCount: list.length, userCount, systemCount };
+  }, [serverScopedBackups]);
+
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return (serverScopedBackups ?? []).filter((b) => {
       const resolved = resolveBackupServer(b, serverMap, serversResolved);
+
+      if (originFilter !== "all" && getBackupOrigin(b) !== originFilter) {
+        return false;
+      }
 
       if (statusFilter !== "all") {
         if (statusFilter === "in_progress") {
@@ -178,7 +202,15 @@ export function BackupListPage() {
 
       return true;
     });
-  }, [serverScopedBackups, statusFilter, tierFilter, searchQuery, serverMap, serversResolved]);
+  }, [
+    serverScopedBackups,
+    originFilter,
+    statusFilter,
+    tierFilter,
+    searchQuery,
+    serverMap,
+    serversResolved,
+  ]);
 
   function handleTabChange(nextTab: "list" | "schedules") {
     setSearchParams(
@@ -215,6 +247,7 @@ export function BackupListPage() {
     setSearchQuery("");
     setStatusFilter("all");
     setTierFilter("all");
+    setOriginFilter("all");
     if (!isServerScoped) {
       handleServerFilterChange("all");
     }
@@ -262,18 +295,38 @@ export function BackupListPage() {
     }
   }
 
+  function handleUnpin(backup: BackupResponse) {
+    deleteBackup.mutate(
+      { backupId: backup.backup_id, unpinOnly: true },
+      {
+        onSuccess: () => {
+          toast(
+            "success",
+            "Backup unpinned",
+            "The safety lock was released. The backup was kept.",
+          );
+        },
+        onError: (err) => toast("error", "Unpin failed", errorMessage(err)),
+      },
+    );
+  }
+
   function handleConfirmDelete() {
     if (!deleteTarget) return;
-    deleteBackup.mutate(deleteTarget.backup_id, {
-      onSuccess: () => {
-        toast("success", "Backup deleted", "The backup was removed.");
-        if (drawerBackup?.backup_id === deleteTarget.backup_id) {
-          setDrawerBackup(null);
-        }
+    const force = Boolean(deleteTarget.pinned);
+    deleteBackup.mutate(
+      { backupId: deleteTarget.backup_id, force },
+      {
+        onSuccess: () => {
+          toast("success", "Backup deleted", "The backup was removed.");
+          if (drawerBackup?.backup_id === deleteTarget.backup_id) {
+            setDrawerBackup(null);
+          }
+        },
+        onError: (err) => toast("error", "Delete failed", errorMessage(err)),
+        onSettled: () => setDeleteTarget(null),
       },
-      onError: (err) => toast("error", "Delete failed", errorMessage(err)),
-      onSettled: () => setDeleteTarget(null),
-    });
+    );
   }
 
   const restoreTargetServer = restoreTarget
@@ -465,6 +518,37 @@ export function BackupListPage() {
                 )}
               </div>
 
+              <div
+                role="group"
+                aria-label="Filter by backup origin"
+                className="inline-flex items-center rounded-lg border border-border-default bg-surface-card p-0.5 shadow-2xs"
+              >
+                {(
+                  [
+                    { value: "all", label: "All", count: originCounts.totalCount },
+                    { value: "user", label: "User Backups", count: originCounts.userCount },
+                    { value: "system", label: "System Safety", count: originCounts.systemCount },
+                  ] as const
+                ).map((opt) => {
+                  const active = originFilter === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setOriginFilter(opt.value)}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                        active
+                          ? "bg-accent-primary text-accent-contrast-text"
+                          : "text-text-secondary hover:bg-surface-hover hover:text-text-primary"
+                      }`}
+                    >
+                      {opt.label} ({opt.count})
+                    </button>
+                  );
+                })}
+              </div>
+
               {!isServerScoped && (
                 <select
                   id="backup-server-filter"
@@ -570,6 +654,12 @@ export function BackupListPage() {
                       const statusMeta = getStatusMeta(b.status);
                       const verification = verifyResults[b.backup_id];
                       const isRowVerifying = verifyingId === b.backup_id;
+                      const isActivelyLocked = Boolean(
+                        b.pinned && b.can_unpin === false && !b.server_deleted,
+                      );
+                      const canUnlockOrForceDelete = Boolean(
+                        b.pinned && !isActivelyLocked && canDelete,
+                      );
 
                       return (
                         <tr
@@ -610,10 +700,18 @@ export function BackupListPage() {
                               {b.pinned && (
                                 <span
                                   className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-elevated px-2 py-0.5 text-[11px] font-medium text-text-muted"
-                                  title="Pinned backup — exempt from automated retention pruning"
+                                  title={
+                                    isActivelyLocked
+                                      ? "Locked while an upgrade or refresh is active. Confirm or discard the upgrade first."
+                                      : "System safety snapshot — no active upgrade requires this lock. You can unpin or delete it to free disk space."
+                                  }
                                 >
                                   <Icon name="lock" size={10} />
-                                  <span>Pinned</span>
+                                  <span>
+                                    {getBackupOrigin(b) === "system"
+                                      ? "Upgrade Safety"
+                                      : "Pinned"}
+                                  </span>
                                 </span>
                               )}
                             </div>
@@ -733,15 +831,32 @@ export function BackupListPage() {
                                 <Icon name="info" size={15} />
                               </button>
 
+                              {canUnlockOrForceDelete && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleUnpin(b)}
+                                  disabled={deleteBackup.isPending}
+                                  aria-label="Unpin backup"
+                                  title="Unpin backup"
+                                  data-testid={`unpin-backup-${b.backup_id}`}
+                                  className="inline-flex items-center gap-1 rounded-md border border-border-default bg-surface-elevated px-2 py-1 text-xs font-medium text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                                >
+                                  <Icon name="lock" size={12} />
+                                  <span>Unpin</span>
+                                </button>
+                              )}
+
                               {canDelete && (
                                 <button
                                   type="button"
                                   onClick={() => setDeleteTarget(b)}
-                                  disabled={b.pinned || deleteBackup.isPending}
+                                  disabled={
+                                    !canDelete || isActivelyLocked || deleteBackup.isPending
+                                  }
                                   aria-label="Delete backup"
                                   title={
-                                    b.pinned
-                                      ? "Pinned for upgrade rollback. Confirm the upgrade or release pins to unlock deletion."
+                                    isActivelyLocked
+                                      ? "Locked while an upgrade or refresh is active. Confirm or discard the upgrade first."
                                       : "Delete backup"
                                   }
                                   className="rounded-md p-1.5 text-text-muted transition-colors hover:bg-status-danger-bg hover:text-status-danger disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
@@ -767,6 +882,12 @@ export function BackupListPage() {
                   const statusMeta = getStatusMeta(b.status);
                   const verification = verifyResults[b.backup_id];
                   const isRowVerifying = verifyingId === b.backup_id;
+                  const isActivelyLocked = Boolean(
+                    b.pinned && b.can_unpin === false && !b.server_deleted,
+                  );
+                  const canUnlockOrForceDelete = Boolean(
+                    b.pinned && !isActivelyLocked && canDelete,
+                  );
 
                   return (
                     <div
@@ -806,9 +927,20 @@ export function BackupListPage() {
                         </span>
                         <span>{scopeMeta.shortLabel}</span>
                         {b.pinned && (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-elevated px-2 py-0.5 text-[11px] text-text-muted">
+                          <span
+                            className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-elevated px-2 py-0.5 text-[11px] text-text-muted"
+                            title={
+                              isActivelyLocked
+                                ? "Locked while an upgrade or refresh is active. Confirm or discard the upgrade first."
+                                : "System safety snapshot — no active upgrade requires this lock. You can unpin or delete it to free disk space."
+                            }
+                          >
                             <Icon name="lock" size={10} />
-                            <span>Pinned</span>
+                            <span>
+                              {getBackupOrigin(b) === "system"
+                                ? "Upgrade Safety"
+                                : "Pinned"}
+                            </span>
                           </span>
                         )}
                         <span>·</span>
@@ -867,14 +999,30 @@ export function BackupListPage() {
                           <Icon name="info" size={12} />
                           <span>Details</span>
                         </button>
+                        {canUnlockOrForceDelete && (
+                          <button
+                            type="button"
+                            onClick={() => handleUnpin(b)}
+                            disabled={deleteBackup.isPending}
+                            aria-label="Unpin backup"
+                            title="Unpin backup"
+                            data-testid={`unpin-backup-${b.backup_id}`}
+                            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-text-secondary hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                          >
+                            <Icon name="lock" size={12} />
+                            <span>Unpin</span>
+                          </button>
+                        )}
                         {canDelete && (
                           <button
                             type="button"
                             onClick={() => setDeleteTarget(b)}
-                            disabled={b.pinned || deleteBackup.isPending}
+                            disabled={
+                              !canDelete || isActivelyLocked || deleteBackup.isPending
+                            }
                             title={
-                              b.pinned
-                                ? "Pinned for upgrade rollback. Confirm the upgrade or release pins to unlock deletion."
+                              isActivelyLocked
+                                ? "Locked while an upgrade or refresh is active. Confirm or discard the upgrade first."
                                 : "Delete backup"
                             }
                             className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-status-danger hover:bg-status-danger-bg disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
@@ -898,6 +1046,7 @@ export function BackupListPage() {
         open={showCreate}
         onClose={() => setShowCreate(false)}
         defaultServerId={serverFilter !== "all" ? serverFilter : undefined}
+        lockedServerId={routeServerId}
       />
 
       {/* Slide-Over Details Drawer */}
@@ -929,7 +1078,9 @@ export function BackupListPage() {
         title="Delete backup?"
         description={
           deleteTarget
-            ? `Are you sure you want to delete this backup from ${formatDateTime(deleteTarget.created_at)}? This action cannot be undone.`
+            ? deleteTarget.pinned
+              ? `This pinned safety snapshot from ${formatDateTime(deleteTarget.created_at)} will be unlocked and permanently deleted to free disk space. This action cannot be undone.`
+              : `Are you sure you want to delete this backup from ${formatDateTime(deleteTarget.created_at)}? This action cannot be undone.`
             : undefined
         }
         confirmLabel="Delete"
