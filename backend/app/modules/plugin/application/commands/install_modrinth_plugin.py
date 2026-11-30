@@ -178,6 +178,31 @@ class InstallModrinthPluginHandler(CommandHandler[InstallModrinthPluginCommand])
                     error_code="FILE_CONFLICT",
                 )
 
+            project_info = None
+            try:
+                project_info = await provider.get_project(command.project_id)
+            except Exception as e:
+                logger.warning("Failed to fetch project info: %s", e)
+
+            if (
+                project_info is not None
+                and str(getattr(project_info, "server_side", "") or "").strip().lower()
+                == "unsupported"
+            ):
+                mod_title = (
+                    (getattr(project_info, "title", None) or "").strip()
+                    or version.name
+                    or command.project_id
+                )
+                return CommandResult(
+                    success=False,
+                    error=(
+                        f"{mod_title} is a client-only mod and cannot be installed "
+                        "on a dedicated server"
+                    ),
+                    error_code="CLIENT_ONLY_MOD",
+                )
+
             try:
                 if not plugin_file.sha1 and not plugin_file.sha512:
                     raise CorruptedDownloadError(
@@ -229,6 +254,22 @@ class InstallModrinthPluginHandler(CommandHandler[InstallModrinthPluginCommand])
                     error_code="NO_COMPATIBLE_VERSION",
                 )
 
+            if meta.is_client_only:
+                mod_title = (
+                    (getattr(project_info, "title", None) or "").strip()
+                    or meta.name
+                    or meta.mod_id
+                    or safe_filename
+                )
+                return CommandResult(
+                    success=False,
+                    error=(
+                        f"{mod_title} is a client-only mod and cannot be installed "
+                        "on a dedicated server"
+                    ),
+                    error_code="CLIENT_ONLY_MOD",
+                )
+
             try:
                 self._fs.ensure_dir(plugin_dir)
                 self._fs.write_binary_atomic(dest, content)
@@ -246,13 +287,7 @@ class InstallModrinthPluginHandler(CommandHandler[InstallModrinthPluginCommand])
                 parsed_version = PluginVersion(0, 0, 0)
                 version_raw = version.version_number
 
-            project_info = None
-            icon_url = None
-            try:
-                project_info = await provider.get_project(command.project_id)
-                icon_url = getattr(project_info, "icon_url", None) or None
-            except Exception as e:
-                logger.warning("Failed to fetch project info: %s", e)
+            icon_url = getattr(project_info, "icon_url", None) or None
 
             raw_title = getattr(project_info, "title", None) if project_info else None
             raw_author = getattr(project_info, "author", None) if project_info else None

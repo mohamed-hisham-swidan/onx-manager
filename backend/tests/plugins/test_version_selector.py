@@ -177,3 +177,37 @@ def test_is_version_loader_compatible_rejects_empty() -> None:
     assert is_version_loader_compatible("fabric", [""]) is False
     assert is_version_loader_compatible("paper", ["spigot"]) is True
     assert is_version_loader_compatible("paper", ["fabric"]) is False
+
+
+def test_neoforge_1211_strictly_prefers_exact_1211_over_bare_121() -> None:
+    # Reproduces JEI [1.21, 1.21.1) vs 1.21.1 on NeoForge 1.21.1
+    jei_versions = [
+        _ver(
+            "19.25.0.99",
+            loaders=["neoforge"],
+            game_versions=["1.21"],
+            version_type="release",
+            date_published="2025-02-01T00:00:00Z",
+        ),
+        _ver(
+            "19.21.0.247",
+            loaders=["neoforge"],
+            game_versions=["1.21.1"],
+            version_type="release",
+            date_published="2025-01-01T00:00:00Z",
+        ),
+    ]
+    res = select_best_version("neoforge", "1.21.1", jei_versions)
+    assert res.selected is not None
+    assert res.selected.version_number == "19.21.0.247"
+    assert res.notice_kind == ""
+
+    # Even if the exact 1.21.1 build is beta and the 1.21-only build is release,
+    # exact 1.21.1 still wins on modded loaders so FML doesn't crash on [1.21, 1.21.1).
+    beta_exact = [
+        _ver("19.25.0.99", loaders=["neoforge"], game_versions=["1.21"], version_type="release"),
+        _ver("19.21.0.250-beta", loaders=["neoforge"], game_versions=["1.21.1"], version_type="beta"),
+    ]
+    res_beta = select_best_version("neoforge", "1.21.1", beta_exact)
+    assert res_beta.selected is not None
+    assert res_beta.selected.version_number == "19.21.0.250-beta"

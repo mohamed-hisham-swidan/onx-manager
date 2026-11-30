@@ -193,6 +193,47 @@ class Plugin(AggregateRoot):
         self._is_disabled_on_disk = disabled
         self._updated_at = datetime.now(UTC)
 
+    def apply_catalog_metadata(
+        self,
+        *,
+        source: str | None = None,
+        external_project_id: str | None = None,
+        external_version_id: str | None = None,
+        icon_url: str | None = None,
+        name: str | None = None,
+        description: str | None = None,
+        author: str | None = None,
+        raw_filename_stem: str | None = None,
+    ) -> bool:
+        """Apply missing catalog metadata (icon, project/version IDs, title) safely."""
+        changed = False
+        if source and self._source == "detected":
+            self._source = source
+            changed = True
+        if external_project_id and not self._external_project_id:
+            self._external_project_id = external_project_id
+            changed = True
+        if external_version_id and not self._external_version_id:
+            self._external_version_id = external_version_id
+            changed = True
+        if icon_url and not self._icon_url:
+            self._icon_url = icon_url
+            changed = True
+        if name and name.strip():
+            generic_names = {"", self._mod_id or "", raw_filename_stem or ""}
+            if self._name in generic_names:
+                self._name = name.strip()
+                changed = True
+        if description and description.strip() and not self._description.strip():
+            self._description = description.strip()
+            changed = True
+        if author and author.strip() and not self._author.strip():
+            self._author = author.strip()
+            changed = True
+        if changed:
+            self._updated_at = datetime.now(UTC)
+        return changed
+
     @classmethod
     def install(
         cls,

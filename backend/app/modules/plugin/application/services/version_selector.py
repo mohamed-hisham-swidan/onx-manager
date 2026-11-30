@@ -50,6 +50,8 @@ _VERSION_TYPE_RANK: dict[str, int] = {
     "alpha": 0,
 }
 
+_MOD_FAMILY_LOADERS = frozenset({"neoforge", "forge", "fabric", "quilt"})
+
 _LOADER_PREFIX_RE = re.compile(
     r"^(?:(?:purpur|paper|spigot|bukkit|folia|fabric|quilt|forge|neoforge|velocity|bungeecord|bungee|waterfall|minestom)[-_+ ]+)+",
     re.IGNORECASE,
@@ -160,6 +162,36 @@ def _mc_distance(a: str, b: str) -> int:
     return abs(pa[0] - pb[0]) * 10000 + abs(pa[1] - pb[1]) * 100 + abs(pa[2] - pb[2])
 
 
+def _is_safe_numeric_version(segments: list[str]) -> bool:
+    # Safe to run through _parse_mc's tuple comparison ONLY when:
+    #   (a) every segment is a plain non-negative integer string
+    #       (isdigit() — excludes suffixes like "11-rc3", "3-snapshot-9",
+    #       excludes empty segments from "1..21" or "1.21.", excludes
+    #       negative-looking segments), AND
+    #   (b) there are exactly 2 or 3 segments — _parse_mc silently
+    #       truncates anything longer (e.g. "1.21.11.2" -> (1,21,11)).
+    return len(segments) in (2, 3) and all(seg.isdigit() for seg in segments)
+
+
+def _exact_game_version_matches(server_version: str, listed_version: str) -> bool:
+    """True only when ``listed_version`` exactly matches ``server_version``.
+
+    Unlike ``_game_version_matches``, a bare major.minor like ``"1.21"`` does
+    NOT count as an exact match for ``"1.21.1"`` (though ``"1.21"`` and
+    ``"1.21.0"`` match each other).
+    """
+    server_stripped = server_version.strip()
+    listed_stripped = listed_version.strip()
+    server_raw_segments = server_stripped.split(".")
+    listed_raw_segments = listed_stripped.split(".")
+    if not (
+        _is_safe_numeric_version(server_raw_segments)
+        and _is_safe_numeric_version(listed_raw_segments)
+    ):
+        return server_stripped == listed_stripped
+    return _parse_mc(server_stripped) == _parse_mc(listed_stripped)
+
+
 def _game_version_matches(server_version: str, listed_version: str) -> bool:
     """True when the plugin's listed game version covers the server's version.
 
@@ -169,16 +201,6 @@ def _game_version_matches(server_version: str, listed_version: str) -> bool:
     """
     server_raw_segments = server_version.strip().split(".")
     listed_raw_segments = listed_version.strip().split(".")
-
-    def _is_safe_numeric_version(segments: list[str]) -> bool:
-        # Safe to run through _parse_mc's tuple comparison ONLY when:
-        #   (a) every segment is a plain non-negative integer string
-        #       (isdigit() — excludes suffixes like "11-rc3", "3-snapshot-9",
-        #       excludes empty segments from "1..21" or "1.21.", excludes
-        #       negative-looking segments), AND
-        #   (b) there are exactly 2 or 3 segments — _parse_mc silently
-        #       truncates anything longer (e.g. "1.21.11.2" → (1,21,11)).
-        return len(segments) in (2, 3) and all(seg.isdigit() for seg in segments)
 
     if not (
         _is_safe_numeric_version(server_raw_segments)
@@ -238,27 +260,58 @@ def _version_sort_key(
     version: PluginVersionInfo,
     *,
     server_type: str = "",
-) -> tuple[int, int, tuple[int, ...], str, int]:
-    """Rank higher = better: version_type > loader_tier > semver > date_published > exact_loader."""
+    minecraft_version: str = "",
+) -> tuple[int, int, int, tuple[int, ...], str, int]:
+    """Rank higher = better.
+
+    For modded loaders (neoforge/forge/fabric/quilt), exact MC version match
+    strictly outranks bare major.minor coverage so e.g. a ``1.21.1`` build always
+    beats a ``1.21``-only build on a ``1.21.1`` server.
+    """
     vt_rank = _effective_version_type_rank(version)
     tier_score = -loader_tier_index(server_type, version.loaders) if server_type else 0
+    exact_mc = (
+        1
+        if minecraft_version
+        and any(_exact_game_version_matches(minecraft_version, gv) for gv in version.game_versions)
+        else 0
+    )
+    st = server_type.strip().lower() if server_type else ""
     exact_tiebreak = 0
-    if server_type:
-        st = server_type.strip().lower()
+    if st:
         normalized = {str(ldr).strip().lower() for ldr in (version.loaders or ())}
         exact_tiebreak = 1 if st in normalized else 0
+    if st in _MOD_FAMILY_LOADERS:
+        return (
+            exact_mc,
+            vt_rank,
+            tier_score,
+            _normalize_semver_tuple(version.version_number),
+            _published_at(version),
+            exact_tiebreak,
+        )
     return (
         vt_rank,
         tier_score,
+        exact_mc,
         _normalize_semver_tuple(version.version_number),
         _published_at(version),
         exact_tiebreak,
     )
 
 
-def _best_in(group: list[PluginVersionInfo], server_type: str = "") -> PluginVersionInfo:
-    """Pick the highest-ranked version (release > beta > alpha, newest date, highest semver)."""
-    return max(group, key=lambda v: _version_sort_key(v, server_type=server_type))
+def _best_in(
+    group: list[PluginVersionInfo],
+    server_type: str = "",
+    minecraft_version: str = "",
+) -> PluginVersionInfo:
+    """Pick the highest-ranked version (exact MC, release > beta > alpha, newest date, highest semver)."""
+    return max(
+        group,
+        key=lambda v: _version_sort_key(
+            v, server_type=server_type, minecraft_version=minecraft_version
+        ),
+    )
 
 
 def select_best_version(
@@ -296,7 +349,9 @@ def select_best_version(
     available = tuple(
         sorted(
             versions,
-            key=lambda v: _version_sort_key(v, server_type=server_type),
+            key=lambda v: _version_sort_key(
+                v, server_type=server_type, minecraft_version=server_version
+            ),
             reverse=True,
         )
     )
@@ -320,7 +375,16 @@ def select_best_version(
             ]
             if not group:
                 continue
-            selected = _best_in(group, server_type=server_type)
+            exact_group = [
+                v
+                for v in group
+                if any(_exact_game_version_matches(server_version, gv) for gv in v.game_versions)
+            ]
+            selected = _best_in(
+                exact_group or group,
+                server_type=server_type,
+                minecraft_version=server_version,
+            )
             notice = ""
             kind = ""
             if tier_idx > 0:

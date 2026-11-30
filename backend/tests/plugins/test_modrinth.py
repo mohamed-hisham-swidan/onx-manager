@@ -234,6 +234,8 @@ class TestModrinthProvider:
         mod_page = await provider.search("sodium", project_type="mod", loader="NeoForge")
         assert [item.project_id for item in mod_page.items] == ["proj-2", "luckperms"]
         assert '["categories:neoforge"]' in captured_params["facets"]
+        mod_facets = json.loads(captured_params["facets"])
+        assert ["server_side:required", "server_side:optional"] in mod_facets
 
         # Sort & game_version facets, and invalid loader/game_version ignored safely
         await provider.search(
@@ -1106,3 +1108,61 @@ class TestInstallModrinthPlugin:
         assert res.success is True
         assert res.data["loader"] in ("paper", "spigot", "bukkit")
         assert res.data["loader"] != "fabric"
+
+    async def test_install_rejects_client_only_mod_by_project_and_jar_without_writing_disk(
+        self, event_bus: EventBus, tmp_path: Path
+    ) -> None:
+        srv_dir = tmp_path / "srv-mr-client-reject"
+        await _create_server("srv-mr-client-reject", str(srv_dir), ServerType.FABRIC)
+
+        class _ClientOnlyProjectProvider(_FakeInstallProvider):
+            async def get_project(self, _project_id: str) -> object:
+                class _Proj:
+                    title = "Zoomify"
+                    icon_url = None
+                    server_side = "unsupported"
+
+                return _Proj()
+
+        res_proj = await InstallModrinthPluginHandler(
+            event_bus,
+            provider=_ClientOnlyProjectProvider(
+                _version(filename="zoomify.jar", loaders=["fabric"]),
+            ),
+        ).handle(
+            InstallModrinthPluginCommand(
+                server_id="srv-mr-client-reject", project_id="zoomify"
+            )
+        )
+        assert res_proj.success is False
+        assert res_proj.error_code == "CLIENT_ONLY_MOD"
+        assert "client-only mod" in (res_proj.error or "")
+        assert not (srv_dir / "mods" / "zoomify.jar").exists()
+
+        # Fallback when get_project raises / omits server_side: JAR metadata still blocks
+        sodium_bytes = _make_jar_bytes(
+            {
+                "fabric.mod.json": json.dumps(
+                    {
+                        "id": "sodium",
+                        "name": "Sodium",
+                        "version": "0.6.0",
+                        "environment": "client",
+                    }
+                )
+            }
+        )
+        res_jar = await InstallModrinthPluginHandler(
+            event_bus,
+            provider=_FakeInstallProvider(
+                _version(filename="sodium.jar", loaders=["fabric"]),
+                jar_bytes=sodium_bytes,
+            ),
+        ).handle(
+            InstallModrinthPluginCommand(
+                server_id="srv-mr-client-reject", project_id="sodium"
+            )
+        )
+        assert res_jar.success is False
+        assert res_jar.error_code == "CLIENT_ONLY_MOD"
+        assert not (srv_dir / "mods" / "sodium.jar").exists()

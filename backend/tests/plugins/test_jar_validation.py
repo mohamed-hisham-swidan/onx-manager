@@ -250,6 +250,58 @@ class TestJarMetadataParser:
             "PaperPlugin.jar", paper_bytes, server_type="paper"
         ).dependencies == ["Vault"]
 
+    def test_library_mods_with_client_only_entrypoints_are_not_flagged_client_only(
+        self,
+    ) -> None:
+        # cloth-config omits "environment" and declares client/modmenu entrypoints
+        cloth_jar = _make_jar_bytes(
+            {
+                "fabric.mod.json": json.dumps(
+                    {
+                        "id": "cloth-config",
+                        "name": "Cloth Config v20",
+                        "version": "26.2.155",
+                        "entrypoints": {
+                            "client": ["me.shedaniel.cloth.Client"],
+                            "modmenu": ["me.shedaniel.cloth.MM"],
+                        },
+                    }
+                )
+            }
+        )
+        cloth_meta = parse_jar_metadata(cloth_jar, preferred_server_type="fabric")
+        assert cloth_meta.mod_id == "cloth-config"
+        assert cloth_meta.is_client_only is False
+
+        # yet_another_config_lib_v3 declares environment "*" and only a client entrypoint
+        yacl_jar = _make_jar_bytes(
+            {
+                "fabric.mod.json": json.dumps(
+                    {
+                        "id": "yet_another_config_lib_v3",
+                        "name": "YetAnotherConfigLib",
+                        "version": "3.9.7",
+                        "environment": "*",
+                        "entrypoints": {"client": ["dev.isxander.yacl3.Client"]},
+                    }
+                )
+            }
+        )
+        yacl_meta = parse_jar_metadata(yacl_jar, preferred_server_type="fabric")
+        assert yacl_meta.mod_id == "yet_another_config_lib_v3"
+        assert yacl_meta.is_client_only is False
+
+        # Offline fallback catches known client-only / LAN-sharing mods
+        for mod_id in ("e4mc", "zoomify", "controlify", "essential", "essential-container"):
+            jar = _make_jar_bytes(
+                {
+                    "fabric.mod.json": json.dumps(
+                        {"id": mod_id, "name": mod_id, "version": "1.0.0", "environment": "*"}
+                    )
+                }
+            )
+            assert parse_jar_metadata(jar, preferred_server_type="fabric").is_client_only is True
+
 
 async def _seed_admin_header() -> dict[str, str]:
     raw_key = generate_api_key()

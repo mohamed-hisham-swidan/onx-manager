@@ -109,6 +109,8 @@ class ModrinthProjectMeta:
     server_side: str | None
     loaders: tuple[str, ...]
     game_versions: tuple[str, ...]
+    icon_url: str = ""
+    description: str = ""
 
 _PLUGIN_CATEGORIES = (
     "bukkit",
@@ -202,6 +204,8 @@ class ModrinthProvider(PluginCatalogProvider):
             )
 
         facet_groups = [facet_type, facet_loaders]
+        if target_type == "mod":
+            facet_groups.append('["server_side:required","server_side:optional"]')
         gv_token = (game_version or "").strip()
         if gv_token and _GAME_VERSION_RE.fullmatch(gv_token):
             facet_groups.append(f'["versions:{gv_token}"]')
@@ -789,6 +793,8 @@ class ModrinthProvider(PluginCatalogProvider):
         params: dict | None = None,
         json_body: dict | None = None,
         max_retries: int = MODRINTH_BATCH_MAX_RETRIES,
+        timeout_seconds: float | None = None,
+        wait_for_ratelimit: bool = True,
     ) -> object:
         """Rate-limit-aware JSON request helper for batch endpoints."""
         global _SHARED_RATELIMIT_NOT_BEFORE
@@ -803,15 +809,26 @@ class ModrinthProvider(PluginCatalogProvider):
                     not_before = max(self._ratelimit_not_before, _SHARED_RATELIMIT_NOT_BEFORE)
                 cooldown = not_before - time.monotonic()
                 if cooldown > 0:
+                    if not wait_for_ratelimit:
+                        raise DownloadError(url, 429, "Modrinth rate limit cooldown active")
                     await asyncio.sleep(min(cooldown, MODRINTH_MAX_RATELIMIT_SLEEP_SECONDS))
 
             try:
+                req_kwargs: dict[str, Any] = {
+                    "params": params,
+                    "json": json_body,
+                    "headers": headers,
+                }
+                if (
+                    timeout_seconds is not None
+                    and aiohttp is not None
+                    and isinstance(client, aiohttp.ClientSession)
+                ):
+                    req_kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout_seconds)
                 async with client.request(
                     method,
                     url,
-                    params=params,
-                    json=json_body,
-                    headers=headers,
+                    **req_kwargs,
                 ) as resp:
                     status = int(resp.status)
                     remaining = self._int_header(resp.headers, "X-Ratelimit-Remaining")
@@ -958,6 +975,8 @@ class ModrinthProvider(PluginCatalogProvider):
             server_side=data.get("server_side"),
             loaders=tuple(data.get("loaders") or ()),
             game_versions=tuple(data.get("game_versions") or ()),
+            icon_url=str(data.get("icon_url") or ""),
+            description=str(data.get("description") or ""),
         )
 
     async def lookup_version_files_by_hashes(
@@ -965,6 +984,9 @@ class ModrinthProvider(PluginCatalogProvider):
         hashes: Sequence[str],
         *,
         algorithm: str = "sha512",
+        max_retries: int = MODRINTH_BATCH_MAX_RETRIES,
+        timeout_seconds: float | None = None,
+        wait_for_ratelimit: bool = True,
     ) -> dict[str, ModrinthVersionRecord]:
         cleaned = self._validate_hashes(hashes, algorithm)
         result: dict[str, ModrinthVersionRecord] = {}
@@ -973,6 +995,9 @@ class ModrinthProvider(PluginCatalogProvider):
                 "POST",
                 "/version_files",
                 json_body={"hashes": chunk, "algorithm": algorithm},
+                max_retries=max_retries,
+                timeout_seconds=timeout_seconds,
+                wait_for_ratelimit=wait_for_ratelimit,
             )
             if not isinstance(payload, dict):
                 continue
@@ -1043,6 +1068,10 @@ class ModrinthProvider(PluginCatalogProvider):
     async def get_projects_by_ids(
         self,
         project_ids: Sequence[str],
+        *,
+        max_retries: int = MODRINTH_BATCH_MAX_RETRIES,
+        timeout_seconds: float | None = None,
+        wait_for_ratelimit: bool = True,
     ) -> dict[str, ModrinthProjectMeta]:
         cleaned = list(dict.fromkeys(str(value) for value in project_ids if value))
         result: dict[str, ModrinthProjectMeta] = {}
@@ -1051,6 +1080,9 @@ class ModrinthProvider(PluginCatalogProvider):
                 "GET",
                 "/projects",
                 params={"ids": json.dumps(chunk)},
+                max_retries=max_retries,
+                timeout_seconds=timeout_seconds,
+                wait_for_ratelimit=wait_for_ratelimit,
             )
             if not isinstance(payload, list):
                 continue

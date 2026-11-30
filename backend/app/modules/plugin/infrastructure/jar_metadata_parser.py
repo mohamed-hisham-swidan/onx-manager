@@ -34,6 +34,11 @@ CLIENT_ONLY_MOD_IDS = {
     "entityculling",
     "reeses-sodium-options",
     "sodium-extra",
+    "e4mc",
+    "zoomify",
+    "controlify",
+    "essential",
+    "essential-container",
 }
 
 ZIP_MAGIC_HEADERS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")

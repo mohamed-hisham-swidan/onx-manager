@@ -123,11 +123,6 @@ class _FakeModrinth:
         return (self.client_only & set(hashes), {}, {})
 
 
-class _ExplodingModrinth:
-    async def classify_client_only_jars_by_sha512(self, _hashes: object) -> tuple:
-        raise AssertionError("Modrinth must not be queried for index files")
-
-
 def _downloaded_map(cas: ArtifactCas, contents: dict[str, bytes]) -> dict:
     results = {}
     for path, data in contents.items():
@@ -298,23 +293,91 @@ async def test_index_dedicated_filter_and_environment_authority(
         ]
     )
     archive = _write_mrpack(tmp_path / "filter.mrpack", index)
+    fake_no_opt = _FakeModrinth()
     plan, _ = await parse_mrpack(
         archive,
         install_optional_server_files=False,
-        modrinth_client=_ExplodingModrinth(),
+        modrinth_client=fake_no_opt,
     )
     assert plan.skipped_client_files == ("mods/client.jar",)
     assert plan.skipped_optional_files == ("mods/optional.jar",)
     assert [f.path for f in plan.files] == ["mods/required.jar"]
+    assert fake_no_opt.calls == [[_sha512(b"required")]]
 
+    fake_with_opt = _FakeModrinth()
     plan_with_optional, _ = await parse_mrpack(
         archive,
         install_optional_server_files=True,
-        modrinth_client=_ExplodingModrinth(),
+        modrinth_client=fake_with_opt,
     )
     optional = next(f for f in plan_with_optional.files if f.path == "mods/optional.jar")
     assert optional.optional is True
     assert optional.env_server == "optional"
+    assert set(fake_with_opt.calls[0]) == {_sha512(b"optional"), _sha512(b"required")}
+
+
+@pytest.mark.asyncio
+async def test_mrpack_filters_client_only_index_jars_even_when_env_server_required(
+    tmp_path: Path,
+) -> None:
+    """Fabulously Optimized scenario: env.server='required' on all entries."""
+    e4mc = b"e4mc-jar"
+    controlify = b"controlify-jar"
+    entityculling = b"entityculling-jar"
+    zoomify = b"zoomify-jar"
+    sodium = b"sodium-jar"
+    lithium = b"lithium-server-jar"
+
+    both_env = {"client": "required", "server": "required"}
+    index = _index(
+        name="Fabulously Optimized",
+        files=[
+            {**_entry("mods/e4mc.jar", e4mc), "env": both_env},
+            {**_entry("mods/controlify.jar", controlify), "env": both_env},
+            {**_entry("mods/entityculling.jar", entityculling), "env": both_env},
+            {**_entry("mods/zoomify.jar", zoomify), "env": both_env},
+            {**_entry("mods/sodium.jar", sodium), "env": both_env},
+            {**_entry("mods/lithium.jar", lithium), "env": both_env},
+        ],
+    )
+    archive = _write_mrpack(tmp_path / "fo.mrpack", index)
+    fake = _FakeModrinth(
+        {
+            _sha512(e4mc),
+            _sha512(controlify),
+            _sha512(entityculling),
+            _sha512(zoomify),
+            _sha512(sodium),
+        }
+    )
+    plan, _ = await parse_mrpack(archive, modrinth_client=fake)
+    assert len(fake.calls) == 1
+    assert [f.path for f in plan.files] == ["mods/lithium.jar"]
+    assert list(plan.skipped_client_files) == [
+        "mods/controlify.jar",
+        "mods/e4mc.jar",
+        "mods/entityculling.jar",
+        "mods/sodium.jar",
+        "mods/zoomify.jar",
+    ]
+    assert "client_heavy_modpack_detected:5/6" in plan.warnings
+
+
+@pytest.mark.asyncio
+async def test_mrpack_transient_modrinth_error_warns_without_crashing_inspect(
+    tmp_path: Path,
+) -> None:
+    from app.core.exceptions import DownloadError
+
+    class _TransientFailingModrinth:
+        async def classify_client_only_jars_by_sha512(self, _hashes: list[str]) -> tuple:
+            raise DownloadError("https://api.modrinth.com/v2/version_files", 503)
+
+    index = _index(files=[_entry("mods/some-mod.jar", b"jar-bytes")])
+    archive = _write_mrpack(tmp_path / "transient.mrpack", index)
+    plan, _ = await parse_mrpack(archive, modrinth_client=_TransientFailingModrinth())
+    assert [f.path for f in plan.files] == ["mods/some-mod.jar"]
+    assert "modrinth_client_check_unavailable" in plan.warnings
 
 
 @pytest.mark.asyncio
@@ -682,7 +745,7 @@ async def test_index_discard_and_skip_paths_omitted_from_plan_files(
         ]
     )
     archive = _write_mrpack(tmp_path / "discard-skip.mrpack", index)
-    plan, _ = await parse_mrpack(archive, modrinth_client=_ExplodingModrinth())
+    plan, _ = await parse_mrpack(archive, modrinth_client=_FakeModrinth())
     assert [f.path for f in plan.files] == ["mods/kept.jar"]
     assert plan.discarded_paths == ("eula.txt", "run.sh", "world/level.dat")
     assert "skipped_path:world/level.dat" in plan.warnings

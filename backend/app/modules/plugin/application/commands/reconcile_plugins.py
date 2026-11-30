@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
+from typing import Any
 
 from pydantic import Field
 
@@ -10,6 +11,11 @@ from app.core.command_bus import Command, CommandHandler, CommandResult
 from app.core.event_bus import EventBus
 from app.core.idempotency import IdempotencyKey
 from app.core.persistence.unit_of_work import UnitOfWork
+from app.modules.plugin.application.services.modrinth_enrichment import (
+    AddonEnrichmentInput,
+    batch_enrich_modrinth_metadata,
+    compute_file_hashes_sha512_sha1,
+)
 from app.modules.plugin.domain.aggregate import Plugin, PluginStatus
 from app.modules.plugin.domain.repository import PluginRepository
 from app.modules.plugin.infrastructure.jar_metadata_parser import (
@@ -47,9 +53,15 @@ class ReconcilePluginsHandler(CommandHandler[ReconcilePluginsCommand]):
     plugins/mods exist. The DB is a metadata cache layered on top of it.
     """
 
-    def __init__(self, event_bus: EventBus, fs: FileSystem | None = None) -> None:
+    def __init__(
+        self,
+        event_bus: EventBus,
+        fs: FileSystem | None = None,
+        modrinth_client: Any | None = None,
+    ) -> None:
         self._event_bus = event_bus
         self._fs = fs or local_fs
+        self._modrinth_client = modrinth_client
 
     async def handle(self, command: ReconcilePluginsCommand) -> CommandResult:
         server_id = ServerId(command.server_id)
@@ -132,10 +144,12 @@ class ReconcilePluginsHandler(CommandHandler[ReconcilePluginsCommand]):
                     else:
                         duplicate_rows.append(p)
 
+            tracked_plugins: dict[str, Plugin] = {}
             added: list[str] = []
             for base_name, disk_addon in sorted(disk_addons.items()):
                 if base_name in existing_by_filename:
                     existing_plugin = existing_by_filename[base_name]
+                    tracked_plugins[base_name] = existing_plugin
                     # Check disk disabled state drift
                     if disk_addon.is_disabled and not existing_plugin.is_disabled_on_disk:
                         existing_plugin.set_disabled_on_disk(True)
@@ -225,9 +239,60 @@ class ReconcilePluginsHandler(CommandHandler[ReconcilePluginsCommand]):
                     plugin._status = PluginStatus.DISABLED
 
                 await repo.save(plugin)
+                tracked_plugins[base_name] = plugin
                 for event in plugin.collect_events():
                     uow.add_event(event)
                 added.append(base_name)
+
+            # Best-effort batch icon/metadata enrichment for addons missing icon_url
+            enrichment_inputs: list[AddonEnrichmentInput] = []
+            for base_name, plugin in tracked_plugins.items():
+                if plugin.icon_url or plugin.pending_deletion:
+                    continue
+                disk_addon = disk_addons.get(base_name)
+                if disk_addon is None:
+                    continue
+                if plugin.external_project_id:
+                    enrichment_inputs.append(
+                        AddonEnrichmentInput(
+                            key=base_name,
+                            project_id=plugin.external_project_id,
+                        )
+                    )
+                    continue
+                digests = compute_file_hashes_sha512_sha1(disk_addon.full_path, fs=self._fs)
+                if digests is not None:
+                    sha512_hex, sha1_hex = digests
+                    enrichment_inputs.append(
+                        AddonEnrichmentInput(
+                            key=base_name,
+                            sha512=sha512_hex,
+                            sha1=sha1_hex,
+                        )
+                    )
+
+            if enrichment_inputs:
+                enriched_map = await batch_enrich_modrinth_metadata(
+                    enrichment_inputs,
+                    modrinth_client=self._modrinth_client,
+                    use_cache=(self._modrinth_client is None),
+                )
+                for base_name, meta_info in enriched_map.items():
+                    plugin_row = tracked_plugins.get(base_name)
+                    if plugin_row is None:
+                        continue
+                    stem = base_name.rsplit(".", 1)[0]
+                    changed = plugin_row.apply_catalog_metadata(
+                        source="modrinth",
+                        external_project_id=meta_info.project_id,
+                        external_version_id=meta_info.version_id,
+                        icon_url=meta_info.icon_url,
+                        name=meta_info.title,
+                        description=meta_info.description,
+                        raw_filename_stem=stem,
+                    )
+                    if changed:
+                        await repo.save(plugin_row)
 
             removed: list[str] = []
             for dup in duplicate_rows:

@@ -886,3 +886,78 @@ async def test_b8_branch_modrinth_install_rejects_fabric_jar_on_paper(
     )
     assert resp.status_code == 422, resp.text
     assert resp.json()["code"] == "NO_COMPATIBLE_VERSION"
+
+
+@pytest.mark.asyncio
+async def test_b9_branch_modrinth_install_rejects_client_only_mod(
+    trackb_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.modules.plugin.application import branch_plugins
+    from app.modules.plugin.infrastructure.providers.base import (
+        PluginFile,
+        PluginProject,
+        PluginVersionInfo,
+    )
+    from app.modules.server.domain.value_objects import ServerType
+    from app.modules.server.infrastructure.models import ServerModel
+    from app.modules.versioning.domain.lockfile import parse_lockfile
+
+    api = trackb_api
+    async with database.session_factory() as session:
+        srv = await session.get(ServerModel, SERVER_ID)
+        assert srv is not None
+        srv.server_type = ServerType.FABRIC.value
+        await session.commit()
+
+    class _FakeClientOnlyProjectProvider:
+        name = "modrinth"
+
+        async def get_project(self, project_id: str) -> PluginProject:
+            return PluginProject(
+                project_id=project_id,
+                slug="e4mc",
+                title="e4mc",
+                server_side="unsupported",
+                client_side="required",
+            )
+
+        async def get_version(self, version_id: str) -> PluginVersionInfo:
+            return PluginVersionInfo(
+                version_id=version_id,
+                project_id="qANg5Jrr",
+                name="e4mc 6.2.3",
+                version_number="6.2.3",
+                game_versions=["1.21"],
+                loaders=["fabric"],
+                files=[
+                    PluginFile(
+                        url="https://cdn.modrinth.com/data/qANg5Jrr/6.2.3/e4mc.jar",
+                        filename="e4mc.jar",
+                        size_bytes=128,
+                        sha1="b" * 40,
+                        primary=True,
+                    )
+                ],
+                dependencies=[],
+            )
+
+        async def download(self, _url: str, **_kwargs: Any) -> bytes:
+            raise AssertionError("Should reject before downloading when server_side=unsupported")
+
+    monkeypatch.setattr(
+        branch_plugins,
+        "build_plugin_catalog_provider",
+        lambda *_args, **_kwargs: _FakeClientOnlyProjectProvider(),
+    )
+
+    resp = await api.client.post(
+        f"/api/v1/servers/{SERVER_ID}/plugins/marketplace/install?branch=feat-a",
+        json={"project_id": "qANg5Jrr", "version_id": "v-e4mc"},
+        headers=api.header,
+    )
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "CLIENT_ONLY_MOD"
+    dev_lock_path = api.root / ".onx" / "worktrees" / "feat-a" / "onx-jars.lock.json"
+    assert all(
+        f.path != "mods/e4mc.jar" for f in parse_lockfile(dev_lock_path.read_bytes()).files
+    )

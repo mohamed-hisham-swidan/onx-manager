@@ -706,3 +706,134 @@ class TestCustomModSupport:
             assert p_map["disabled.jar"].is_disabled_on_disk is True
             assert p_map["disabled.jar"].status == PluginStatus.DISABLED
             assert p_map["disabled.jar"].project_type == "mod"
+
+
+class TestModIconBatchEnrichment:
+    async def test_reconcile_enriches_icon_url_and_metadata_in_batch(
+        self, event_bus: EventBus, tmp_path: Path
+    ) -> None:
+        import hashlib
+        from unittest.mock import AsyncMock
+
+        from app.modules.plugin.application.services.modrinth_enrichment import (
+            clear_enrichment_cache,
+        )
+        from app.modules.plugin.infrastructure.providers.modrinth import (
+            ModrinthProjectMeta,
+            ModrinthVersionRecord,
+        )
+
+        clear_enrichment_cache()
+        srv_dir = tmp_path / "srv-icon-batch"
+        mods_dir = srv_dir / "mods"
+        mods_dir.mkdir(parents=True)
+        await _create_server("srv-icon-batch", str(srv_dir), ServerType.NEOFORGE)
+
+        jar_bytes = _create_jar_bytes(
+            {
+                "META-INF/neoforge.mods.toml": (
+                    'modLoader="javafml"\n[[mods]]\nmodId="jei"\nversion="19.21.0.247"\n'
+                )
+            }
+        )
+        (mods_dir / "jei-1.21.1-neoforge.jar").write_bytes(jar_bytes)
+        sha512 = hashlib.sha512(jar_bytes).hexdigest()
+
+        fake_client = AsyncMock()
+        fake_client.lookup_version_files_by_hashes = AsyncMock(
+            return_value={
+                sha512: ModrinthVersionRecord(
+                    version_id="ver-jei-1",
+                    project_id="u6dRKJwZ",
+                    name="JEI 19.21.0.247",
+                    version_number="19.21.0.247",
+                    version_type="release",
+                    game_versions=("1.21.1",),
+                    loaders=("neoforge",),
+                    environment=None,
+                    files=(),
+                    dependencies=(),
+                )
+            }
+        )
+        fake_client.get_projects_by_ids = AsyncMock(
+            return_value={
+                "u6dRKJwZ": ModrinthProjectMeta(
+                    project_id="u6dRKJwZ",
+                    slug="jei",
+                    title="Just Enough Items",
+                    project_type="mod",
+                    client_side="optional",
+                    server_side="optional",
+                    loaders=("neoforge",),
+                    game_versions=("1.21.1",),
+                    icon_url="https://cdn.modrinth.com/data/u6dRKJwZ/icon.png",
+                    description="View Items and Recipes",
+                )
+            }
+        )
+
+        res = await ReconcilePluginsHandler(
+            event_bus, modrinth_client=fake_client
+        ).handle(ReconcilePluginsCommand(server_id="srv-icon-batch"))
+        assert res.success is True
+        fake_client.lookup_version_files_by_hashes.assert_awaited_once()
+        fake_client.get_projects_by_ids.assert_awaited_once_with(
+            ["u6dRKJwZ"], max_retries=0, timeout_seconds=4.0, wait_for_ratelimit=False
+        )
+
+        async with database.session_factory() as session:
+            plugins = await SQLPluginRepository(session).list_all_by_server(
+                ServerId("srv-icon-batch")
+            )
+            assert len(plugins) == 1
+            mod = plugins[0]
+            assert mod.icon_url == "https://cdn.modrinth.com/data/u6dRKJwZ/icon.png"
+            assert mod.external_project_id == "u6dRKJwZ"
+            assert mod.external_version_id == "ver-jei-1"
+            assert mod.source == "modrinth"
+            assert mod.name == "Just Enough Items"
+
+    async def test_reconcile_gracefully_degrades_when_modrinth_unreachable(
+        self, event_bus: EventBus, tmp_path: Path
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        from app.modules.plugin.application.services.modrinth_enrichment import (
+            clear_enrichment_cache,
+        )
+
+        clear_enrichment_cache()
+        srv_dir = tmp_path / "srv-icon-offline"
+        mods_dir = srv_dir / "mods"
+        mods_dir.mkdir(parents=True)
+        await _create_server("srv-icon-offline", str(srv_dir), ServerType.NEOFORGE)
+
+        (mods_dir / "offline-mod.jar").write_bytes(
+            _create_jar_bytes(
+                {
+                    "META-INF/neoforge.mods.toml": (
+                        'modLoader="javafml"\n[[mods]]\nmodId="offline"\ndisplayName="Offline Mod"\nversion="1.0.0"\n'
+                    )
+                }
+            )
+        )
+
+        failing_client = AsyncMock()
+        failing_client.lookup_version_files_by_hashes = AsyncMock(
+            side_effect=TimeoutError("Modrinth unreachable")
+        )
+
+        res = await ReconcilePluginsHandler(
+            event_bus, modrinth_client=failing_client
+        ).handle(ReconcilePluginsCommand(server_id="srv-icon-offline"))
+        assert res.success is True
+        assert res.data["added"] == ["offline-mod.jar"]
+
+        async with database.session_factory() as session:
+            plugins = await SQLPluginRepository(session).list_all_by_server(
+                ServerId("srv-icon-offline")
+            )
+            assert len(plugins) == 1
+            assert plugins[0].icon_url is None
+            assert plugins[0].name == "Offline Mod"

@@ -50,6 +50,10 @@ from app.modules.plugin.application.branch_plugins import (
     toggle_branch_plugin,
     upload_branch_addon,
 )
+from app.modules.plugin.application.services.modrinth_enrichment import (
+    AddonEnrichmentInput,
+    batch_enrich_modrinth_metadata,
+)
 from app.modules.plugin.application.services.version_selector import select_best_version
 from app.modules.plugin.infrastructure.providers import build_plugin_catalog_provider
 from app.modules.plugin.infrastructure.providers.base import PluginVersionInfo
@@ -116,6 +120,20 @@ async def list_plugins(
     if server is not None and server.mode == ServerMode.ADVANCED:
         effective_branch = (branch or "main").strip() or "main"
         items, has_uncommitted = list_branch_plugins(server, effective_branch)
+        enrich_inputs = [
+            AddonEnrichmentInput(
+                key=item["plugin_id"],
+                project_id=item.get("external_project_id"),
+            )
+            for item in items
+            if not item.get("icon_url") and item.get("external_project_id")
+        ]
+        if enrich_inputs:
+            enriched = await batch_enrich_modrinth_metadata(enrich_inputs)
+            for item in items:
+                meta_info = enriched.get(item["plugin_id"])
+                if meta_info is not None and meta_info.icon_url:
+                    item["icon_url"] = meta_info.icon_url
         if has_uncommitted:
             response.headers["X-ONX-Has-Uncommitted"] = "true"
         return [PluginResponse(**item) for item in items]

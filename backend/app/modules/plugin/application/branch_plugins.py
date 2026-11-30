@@ -638,6 +638,30 @@ async def install_branch_modrinth_plugin(
             f"A file named '{safe_filename}' already exists on branch '{branch_name}'"
         )
 
+    project_info = None
+    if hasattr(eff_provider, "get_project"):
+        with contextlib.suppress(Exception):
+            project_info = await eff_provider.get_project(project_id)
+
+    if (
+        project_info is not None
+        and str(getattr(project_info, "server_side", "") or "").strip().lower()
+        == "unsupported"
+    ):
+        mod_title = (
+            (getattr(project_info, "title", None) or "").strip()
+            or ver.name
+            or project_id
+        )
+        raise MCSError(
+            message=(
+                f"{mod_title} is a client-only mod and cannot be installed "
+                "on a dedicated server"
+            ),
+            code="CLIENT_ONLY_MOD",
+            http_status=422,
+        )
+
     if not plugin_file.sha1 and not plugin_file.sha512:
         raise CorruptedDownloadError(
             plugin_file.url,
@@ -679,6 +703,22 @@ async def install_branch_modrinth_plugin(
                 f"which is incompatible with '{server_type}'."
             ),
             code="NO_COMPATIBLE_VERSION",
+            http_status=422,
+        )
+
+    if meta.is_client_only:
+        mod_title = (
+            (getattr(project_info, "title", None) or "").strip()
+            or meta.name
+            or meta.mod_id
+            or safe_filename
+        )
+        raise MCSError(
+            message=(
+                f"{mod_title} is a client-only mod and cannot be installed "
+                "on a dedicated server"
+            ),
+            code="CLIENT_ONLY_MOD",
             http_status=422,
         )
 

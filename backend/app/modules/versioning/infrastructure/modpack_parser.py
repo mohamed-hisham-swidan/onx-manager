@@ -30,6 +30,8 @@ from app.core.allowlist import (
 )
 from app.core.exceptions import (
     CaseCollisionError,
+    DownloadError,
+    DownloadTimeoutError,
     HostileExecutableError,
     ModpackFormatError,
     OversizedGitTrackedFileError,
@@ -805,21 +807,6 @@ async def parse_mrpack(
         for removed in sorted(removed_index_paths):
             warnings.append(f"override_supersedes_index_file:{removed}")
 
-        plan_files = [
-            InstallPlanFile(
-                path=f.path,
-                sha1=f.sha1,
-                sha512=f.sha512,
-                size=f.size,
-                downloads=f.downloads,
-                env_server=f.env_server,
-                optional=f.optional,
-                origin=Origin.MODRINTH,
-                source_layer="index",
-            )
-            for f in surviving_index_files
-        ]
-
         override_members: list[tuple[str, zipfile.ZipInfo, str, str, bytes]] = []
         discarded_paths: list[str] = list(index_discarded_paths)
         override_jar_digests: dict[str, str] = {}
@@ -846,15 +833,45 @@ async def parse_mrpack(
             if _is_override_filter_jar(relpath):
                 override_jar_digests[digest] = relpath
 
+        index_jar_digests = {
+            f.sha512 for f in surviving_index_files if _is_override_filter_jar(f.path)
+        }
+        combined_digests = sorted(index_jar_digests | set(override_jar_digests))
+
         client_only_hashes: set[str] = set()
-        if override_jar_digests:
+        if combined_digests:
             client = modrinth_client or ModrinthProvider()
-            (
-                client_only_hashes,
-                _matched_versions,
-                _matched_projects,
-            ) = await client.classify_client_only_jars_by_sha512(
-                sorted(override_jar_digests)
+            try:
+                (
+                    client_only_hashes,
+                    _matched_versions,
+                    _matched_projects,
+                ) = await client.classify_client_only_jars_by_sha512(combined_digests)
+            except (DownloadError, DownloadTimeoutError) as exc:
+                logger.warning(
+                    "modrinth_client_check_unavailable error=%s",
+                    str(exc)[:200],
+                )
+                warnings.append("modrinth_client_check_unavailable")
+
+        plan_files: list[InstallPlanFile] = []
+        for f in surviving_index_files:
+            if _is_override_filter_jar(f.path) and f.sha512 in client_only_hashes:
+                skipped_client.append(f.path)
+                logger.info("skipped_client_index_jar path=%s", f.path)
+                continue
+            plan_files.append(
+                InstallPlanFile(
+                    path=f.path,
+                    sha1=f.sha1,
+                    sha512=f.sha512,
+                    size=f.size,
+                    downloads=f.downloads,
+                    env_server=f.env_server,
+                    optional=f.optional,
+                    origin=Origin.MODRINTH,
+                    source_layer="index",
+                )
             )
 
         overrides: list[InstallPlanOverride] = []
@@ -879,6 +896,22 @@ async def parse_mrpack(
                 )
             )
             override_blobs[relpath] = data
+
+        remaining_mod_jars = sum(
+            1 for f in plan_files if _is_override_filter_jar(f.path)
+        ) + sum(1 for o in overrides if _is_override_filter_jar(o.path))
+        skipped_client_mod_jars = sum(
+            1 for p in skipped_client if _is_override_filter_jar(p)
+        ) + sum(
+            1 for p in skipped_client_override_jars if _is_override_filter_jar(p)
+        )
+        total_mod_jars = remaining_mod_jars + skipped_client_mod_jars
+        if total_mod_jars > 0 and (
+            skipped_client_mod_jars * 2 >= total_mod_jars or remaining_mod_jars == 0
+        ):
+            warnings.append(
+                f"client_heavy_modpack_detected:{skipped_client_mod_jars}/{total_mod_jars}"
+            )
 
         name = payload.get("name")
         if not isinstance(name, str) or not name.strip():
