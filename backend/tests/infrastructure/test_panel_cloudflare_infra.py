@@ -384,7 +384,7 @@ class TestCloudflaredSupervisor:
         try:
             assert captured, "create_subprocess_exec must be invoked"
             argv = list(captured[0])
-            assert argv[0] == "cloudflared"
+            assert Path(argv[0]).name in ("cloudflared", "cloudflared.exe")
             assert argv[1] == "tunnel"
             assert argv[2] == "run"
             assert "--token-file" in argv
@@ -494,7 +494,12 @@ class TestCloudflaredSupervisor:
         try:
             assert captured_cmds
             argv = list(captured_cmds[0])
-            assert argv == ["cloudflared", "tunnel", "--no-autoupdate", "run"]
+            assert [Path(argv[0]).name, *argv[1:]] == [
+                "cloudflared",
+                "tunnel",
+                "--no-autoupdate",
+                "run",
+            ]
             assert "--token" not in argv
             assert "--token-file" not in argv
             assert token.decode("utf-8") not in " ".join(argv)
@@ -531,7 +536,8 @@ class TestCloudflaredSupervisor:
             await supervisor.start_quick("http://127.0.0.1:8000", on_url=_on_url)
             await asyncio.sleep(0.05)
         try:
-            assert list(captured_cmds[0]) == [
+            argv = list(captured_cmds[0])
+            assert [Path(argv[0]).name, *argv[1:]] == [
                 "cloudflared",
                 "tunnel",
                 "--no-autoupdate",

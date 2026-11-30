@@ -275,6 +275,51 @@ function Install-PortableNode {
     return $nodeDir
 }
 
+function Install-PortableCloudflared {
+    $binDir = Join-Path $InstallDir '.runtime\bin'
+    $dest = Join-Path $binDir 'cloudflared.exe'
+    if (Get-Command cloudflared -ErrorAction SilentlyContinue) {
+        Write-Ok "Using system cloudflared ($((Get-Command cloudflared).Source))"
+        return $true
+    }
+    if (Test-Path -LiteralPath $dest) {
+        Write-Ok "Portable cloudflared ready at $dest"
+        return $true
+    }
+
+    if ([Environment]::Is64BitOperatingSystem) {
+        $asset = 'cloudflared-windows-amd64.exe'
+    } else {
+        $asset = 'cloudflared-windows-386.exe'
+    }
+    $url = "https://github.com/cloudflare/cloudflared/releases/latest/download/$asset"
+    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    Write-Step "Downloading portable cloudflared ($asset)..."
+
+    try {
+        if (-not (Get-RemoteFile $url $dest)) {
+            throw "Could not download $url"
+        }
+        if (-not (Test-Path -LiteralPath $dest) -or (Get-Item -LiteralPath $dest).Length -le 0) {
+            throw "Downloaded cloudflared binary is missing or empty."
+        }
+        & $dest --version *> $null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Downloaded cloudflared failed --version verification."
+        }
+    } catch {
+        if (Test-Path -LiteralPath $dest) {
+            Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+        }
+        Write-WarnLine "Portable cloudflared provisioning skipped: $($_.Exception.Message)"
+        Write-WarnLine "Cloudflare tunnels will require a manual cloudflared install."
+        return $false
+    }
+
+    Write-Ok "Portable cloudflared ready"
+    return $true
+}
+
 function Resolve-LocalRepoRoot {
     if ($PSScriptRoot) {
         $pyProj = Join-Path $PSScriptRoot 'backend\pyproject.toml'
@@ -332,6 +377,7 @@ if ($DryRun) {
     Write-Host "    ONX_PANEL_BIND_PORT=$Port"
     Write-Host "    PYTHON_PIN=3.12 (exact via uv)"
     Write-Host "    NODE_PIN=22 LTS (portable, auto-provisioned when npm is missing)"
+    Write-Host "    CLOUDFLARED=portable (auto-provisioned into .runtime\bin when missing)"
     Write-Host "    SHORTCUTS=$DesktopShortcut | $StartMenuShortcut"
     exit 0
 }
@@ -387,6 +433,15 @@ if (Get-Command uv -ErrorAction SilentlyContinue) {
     Write-Ok "Python 3.12 backend environment ready"
 } else {
     throw "uv could not be installed automatically. Install uv from https://docs.astral.sh/uv/ or Python 3.12 and re-run install.ps1."
+}
+
+# 2b. Provision standalone cloudflared for Cloudflare tunnels (never fatal)
+Write-Step "Provisioning portable cloudflared for Cloudflare tunnels..."
+try {
+    $null = Install-PortableCloudflared
+} catch {
+    Write-WarnLine "Portable cloudflared provisioning skipped: $($_.Exception.Message)"
+    Write-WarnLine "Cloudflare tunnels will require a manual cloudflared install."
 }
 
 # 3. Build static frontend SPA bundle if missing (zero Node.js runtime dependency afterward)

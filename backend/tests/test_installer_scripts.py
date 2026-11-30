@@ -357,6 +357,41 @@ def test_bootstrap_existing_venv_valid_preserved(tmp_path: Path) -> None:
     assert "RESOLVED" not in res.stdout
 
 
+def test_gitignore_covers_installer_runtime_directory() -> None:
+    lines = {line.strip() for line in _read_text(REPO_ROOT / ".gitignore").splitlines()}
+    assert ".runtime/" in lines
+
+
+def test_install_sh_provisions_portable_cloudflared() -> None:
+    text = _read_text(INSTALL_SH)
+    assert 'CLOUDFLARED_BIN_DIR="${RUNTIME_DIR}/bin"' in text
+    assert "cloudflared-linux-amd64" in text
+    assert "cloudflared-linux-arm64" in text
+    assert "cloudflared-darwin-amd64.tgz" in text
+    assert "cloudflared-darwin-arm64.tgz" in text
+    assert "https://github.com/cloudflare/cloudflared/releases/latest/download/" in text
+    assert "provision_portable_cloudflared || true" in text
+    assert 'chmod +x "$CLOUDFLARED_BIN"' in text
+    assert '"$CLOUDFLARED_BIN" --version' in text
+    assert "Cloudflare tunnels will require a manual cloudflared install." in text
+    assert "[OK]" in text and "Portable cloudflared ready" in text
+
+
+def test_install_ps1_provisions_portable_cloudflared() -> None:
+    raw = INSTALL_PS1.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf"), "install.ps1 must have UTF-8 BOM"
+    text = raw.decode("utf-8-sig")
+    assert "function Install-PortableCloudflared" in text
+    assert "Join-Path $InstallDir '.runtime\\bin'" in text
+    assert "cloudflared-windows-amd64.exe" in text
+    assert "cloudflared-windows-386.exe" in text
+    assert "https://github.com/cloudflare/cloudflared/releases/latest/download/" in text
+    assert "& $dest --version" in text
+    assert "Remove-Item -LiteralPath $dest -Force" in text
+    assert "Cloudflare tunnels will require a manual cloudflared install." in text
+    assert "Portable cloudflared ready" in text
+
+
 @_SKIP_NON_BASH
 def test_bootstrap_dangling_venv_symlink_rejected(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"

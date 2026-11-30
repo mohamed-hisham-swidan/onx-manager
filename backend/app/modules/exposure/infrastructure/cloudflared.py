@@ -1,9 +1,11 @@
 """Orchestrated ``cloudflared`` child-subprocess supervision.
 
 Design & security invariants:
-  - Orchestrate-only: ONX Manager never bundles the ``cloudflared`` binary; it
-    detects ``cloudflared`` on PATH via :meth:`CloudflaredSupervisor.is_installed`
-    and surfaces a clear actionable error if missing.
+  - Orchestrate-only: ONX Manager supervises an external ``cloudflared`` binary.
+    Resolution order is an explicit configured path (``ONX_CLOUDFLARED_PATH`` or
+    constructor override), the installer-provisioned portable binary in
+    ``<repo>/.runtime/bin/``, then ``cloudflared`` on PATH. A missing binary
+    surfaces a clear actionable error.
   - Permanent Mode (``start_token``): runs ``cloudflared tunnel --no-autoupdate run``
     passing the Tunnel Token strictly via the ``TUNNEL_TOKEN`` environment
     variable, NEVER as a plaintext ``--token`` CLI argument (VULN-118896).
@@ -79,6 +81,59 @@ def is_windows() -> bool:
     return sys.platform == "win32"
 
 
+_ENV_CLOUDFLARED_PATH = "ONX_CLOUDFLARED_PATH"
+
+
+def _repo_root() -> Path:
+    """Return the repository root containing ``backend/`` and ``.runtime/``."""
+    # .../backend/app/modules/exposure/infrastructure/cloudflared.py
+    return Path(__file__).resolve().parents[5]
+
+
+def _bundled_cloudflared_path(repo_root: Path | None = None) -> Path:
+    root = Path(repo_root) if repo_root is not None else _repo_root()
+    name = "cloudflared.exe" if is_windows() else "cloudflared"
+    return root / ".runtime" / "bin" / name
+
+
+def _is_executable_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    if is_windows():
+        return True
+    return os.access(path, os.X_OK)
+
+
+def resolve_cloudflared_binary(
+    configured_path: str | os.PathLike[str] | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> str | None:
+    """Resolve the ``cloudflared`` binary in deterministic priority order.
+
+    1. Explicit configured path (argument or ``ONX_CLOUDFLARED_PATH``).
+    2. Installer-provisioned ``<repo>/.runtime/bin/cloudflared[.exe]``.
+    3. System ``PATH`` lookup via :func:`shutil.which`.
+
+    Returns ``None`` when no executable candidate is available.
+    """
+    candidate = configured_path
+    if candidate is None:
+        env_value = os.environ.get(_ENV_CLOUDFLARED_PATH, "").strip()
+        candidate = env_value or None
+    if candidate is not None:
+        override = Path(candidate).expanduser()
+        if _is_executable_file(override):
+            return str(override)
+        logger.warning("Configured cloudflared path is not executable: %s", override)
+
+    bundled = _bundled_cloudflared_path(repo_root)
+    if _is_executable_file(bundled):
+        return str(bundled)
+
+    return shutil.which("cloudflared")
+
+
 class CloudflaredSupervisor:
     """Owns the ``cloudflared`` child process lifecycle for panel or server tunnels.
 
@@ -91,12 +146,14 @@ class CloudflaredSupervisor:
         self,
         *,
         server_id: str | None = None,
+        cloudflared_path: str | os.PathLike[str] | None = None,
         health_interval: float = HEALTH_INTERVAL_SECONDS,
         stale_after: float = STALE_AFTER_SECONDS,
         max_restarts: int = MAX_RESTARTS,
         backoff_base: float = BACKOFF_BASE_SECONDS,
     ) -> None:
         self._server_id = server_id
+        self._cloudflared_path = cloudflared_path
         self._health_interval = health_interval
         self._stale_after = stale_after
         self._max_restarts = max_restarts
@@ -127,10 +184,12 @@ class CloudflaredSupervisor:
         self._on_status: Callable[[ExposureStatus], Awaitable[None]] | None = None
         self._on_url: Callable[[str], Awaitable[None]] | None = None
 
-    @staticmethod
-    def is_installed() -> bool:
-        """Return True if ``cloudflared`` binary is discoverable on PATH."""
-        return shutil.which("cloudflared") is not None
+    def _resolve_binary(self) -> str | None:
+        return resolve_cloudflared_binary(self._cloudflared_path)
+
+    def is_installed(self) -> bool:
+        """Return True when cloudflared is configured, bundled, or on PATH."""
+        return self._resolve_binary() is not None
 
     @property
     def server_id(self) -> str | None:
@@ -380,7 +439,8 @@ class CloudflaredSupervisor:
         self._token_file = token_file
         token_str = token.decode("utf-8", errors="ignore").strip()
 
-        cmd = ["cloudflared", "tunnel", "run", "--token-file", str(token_file)]
+        binary = self._resolve_binary() or "cloudflared"
+        cmd = [binary, "tunnel", "run", "--token-file", str(token_file)]
         logger.info("spawning cloudflared (pid via subprocess), token via --token-file")
         extra_env = {"TUNNEL_TOKEN": token_str} if token_str else None
         return await self._spawn_cmd(cmd, extra_env=extra_env, generation=generation)
@@ -388,7 +448,8 @@ class CloudflaredSupervisor:
     async def _spawn_token_env(self, token: bytes, *, generation: int | None = None) -> bool:
         await self._delete_token_file()
         token_str = token.decode("utf-8", errors="ignore").strip()
-        cmd = ["cloudflared", "tunnel", "--no-autoupdate", "run"]
+        binary = self._resolve_binary() or "cloudflared"
+        cmd = [binary, "tunnel", "--no-autoupdate", "run"]
         logger.info("spawning cloudflared permanent tunnel (token via TUNNEL_TOKEN env)")
         return await self._spawn_cmd(
             cmd,
@@ -399,7 +460,8 @@ class CloudflaredSupervisor:
 
     async def _spawn_quick(self, local_url: str, *, generation: int | None = None) -> bool:
         await self._delete_token_file()
-        cmd = ["cloudflared", "tunnel", "--no-autoupdate", "--url", local_url]
+        binary = self._resolve_binary() or "cloudflared"
+        cmd = [binary, "tunnel", "--no-autoupdate", "--url", local_url]
         logger.info("spawning cloudflared quick preview tunnel -> %s", local_url)
         return await self._spawn_cmd(cmd, use_drain_on_windows=False, generation=generation)
 

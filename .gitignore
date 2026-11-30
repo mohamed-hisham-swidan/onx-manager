@@ -25,6 +25,9 @@ desktop/out/
 .vite/
 *.local
 
+# Isolated installer runtime (portable Node.js / cloudflared)
+.runtime/
+
 # ──────────────────────────────────────────────
 # Databases
 # ──────────────────────────────────────────────

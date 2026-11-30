@@ -346,6 +346,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "    ONX_PANEL_BIND_PORT=${PORT}"
     echo "    PYTHON_PIN=3.12 (exact via uv)"
     echo "    NODE_PIN=22 LTS (portable, auto-provisioned when npm is missing)"
+    echo "    CLOUDFLARED=portable (auto-provisioned into .runtime/bin when missing)"
     if [ "$MODE" = "vps" ]; then
         echo "    SERVICE=systemd (onx-manager.service)"
         echo "    CLI=onx (start|stop|restart|status|logs|update|open)"
@@ -590,6 +591,8 @@ fi
 # 3. Build static frontend SPA bundle if missing (zero Node.js runtime dependency afterward)
 RUNTIME_DIR="${INSTALL_DIR}/.runtime"
 NODE_RUNTIME_DIR="${RUNTIME_DIR}/node"
+CLOUDFLARED_BIN_DIR="${RUNTIME_DIR}/bin"
+CLOUDFLARED_BIN="${CLOUDFLARED_BIN_DIR}/cloudflared"
 NODE_VERSION_FALLBACK="v22.14.0"
 
 ensure_runtime_gitignored() {
@@ -632,6 +635,89 @@ download_file() {
     else
         return 1
     fi
+}
+
+cloudflared_asset_name() {
+    local os_name arch_name
+    os_name="$(uname -s)"
+    arch_name="$(uname -m)"
+    case "$os_name" in
+        Linux)
+            case "$arch_name" in
+                x86_64|amd64) printf '%s' 'cloudflared-linux-amd64' ;;
+                aarch64|arm64) printf '%s' 'cloudflared-linux-arm64' ;;
+                *) return 1 ;;
+            esac
+            ;;
+        Darwin)
+            case "$arch_name" in
+                x86_64|amd64) printf '%s' 'cloudflared-darwin-amd64.tgz' ;;
+                arm64|aarch64) printf '%s' 'cloudflared-darwin-arm64.tgz' ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+provision_portable_cloudflared() {
+    local asset_name asset_url tmp_path
+    if command -v cloudflared >/dev/null 2>&1; then
+        log_ok "Using system cloudflared ($(command -v cloudflared))"
+        return 0
+    fi
+    if [ -x "$CLOUDFLARED_BIN" ]; then
+        log_ok "Portable cloudflared ready at ${CLOUDFLARED_BIN}"
+        return 0
+    fi
+    if ! asset_name="$(cloudflared_asset_name)"; then
+        log_warn "Unsupported OS/architecture for portable cloudflared."
+        log_warn "Install it manually from https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/"
+        return 1
+    fi
+
+    mkdir -p "$CLOUDFLARED_BIN_DIR"
+    asset_url="https://github.com/cloudflare/cloudflared/releases/latest/download/${asset_name}"
+    tmp_path="${CLOUDFLARED_BIN}.download"
+    rm -f "$tmp_path"
+    log_info "Downloading portable cloudflared (${asset_name})..."
+    if ! download_file "$asset_url" "$tmp_path"; then
+        rm -f "$tmp_path"
+        log_warn "Failed to download ${asset_url}."
+        log_warn "Cloudflare tunnels will require a manual cloudflared install."
+        return 1
+    fi
+
+    case "$asset_name" in
+        *.tgz)
+            if ! tar -xzf "$tmp_path" -C "$CLOUDFLARED_BIN_DIR" cloudflared; then
+                rm -f "$tmp_path"
+                log_warn "Failed to extract ${asset_name}."
+                log_warn "Cloudflare tunnels will require a manual cloudflared install."
+                return 1
+            fi
+            rm -f "$tmp_path"
+            ;;
+        *)
+            mv -f "$tmp_path" "$CLOUDFLARED_BIN"
+            ;;
+    esac
+
+    if [ ! -s "$CLOUDFLARED_BIN" ]; then
+        rm -f "$CLOUDFLARED_BIN"
+        log_warn "Downloaded cloudflared binary is missing or empty."
+        log_warn "Cloudflare tunnels will require a manual cloudflared install."
+        return 1
+    fi
+    chmod +x "$CLOUDFLARED_BIN" 2>/dev/null || true
+    if ! "$CLOUDFLARED_BIN" --version >/dev/null 2>&1; then
+        rm -f "$CLOUDFLARED_BIN"
+        log_warn "Downloaded cloudflared failed --version verification."
+        log_warn "Cloudflare tunnels will require a manual cloudflared install."
+        return 1
+    fi
+    printf "  %s[OK]%s Portable cloudflared ready\n" "${GREEN}" "${RESET}"
+    return 0
 }
 
 resolve_node_version() {
@@ -730,6 +816,10 @@ provision_portable_node() {
     log_ok "Portable Node.js $("${NODE_RUNTIME_DIR}/bin/node" -v) ready at ${NODE_RUNTIME_DIR}"
     return 0
 }
+
+# Portable cloudflared powers Cloudflare tunnels without requiring system PATH edits.
+ensure_runtime_gitignored
+provision_portable_cloudflared || true
 
 build_frontend() {
     local dist_index="${FRONTEND_DIR}/dist/index.html"
