@@ -56,7 +56,13 @@ git clone https://github.com/mohamed-hisham-swidan/onx-manager.git && cd onx-man
 
 ```powershell
 git clone https://github.com/mohamed-hisham-swidan/onx-manager.git; cd onx-manager
-Set-ExecutionPolicy -Scope Process Bypass; .\install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+To install Docker Desktop automatically when it is missing, append `-InstallDocker`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallDocker
 ```
 
 ### Which install method?

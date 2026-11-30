@@ -19,10 +19,15 @@ param(
     [switch]$DryRun,
     [switch]$Uninstall,
     [switch]$VerboseOutput,
-    [switch]$RebuildUI
+    [switch]$RebuildUI,
+    [switch]$InstallDocker
 )
 
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 throttles every progress update on downloads/extractions,
+# which can stall portable Node.js provisioning for many minutes. Disable it.
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $PythonExactProbe = 'import sys; sys.exit(0 if sys.version_info[:2] == (3,12) else 1)'
 $RepoUrl = if ($env:ONX_REPO_URL) { $env:ONX_REPO_URL } else { 'https://github.com/mohamed-hisham-swidan/onx-manager.git' }
 
@@ -36,6 +41,58 @@ function Write-Ok([string]$Msg) {
 
 function Write-WarnLine([string]$Msg) {
     Write-Host "  [!] $Msg" -ForegroundColor Yellow
+}
+
+function Get-RemoteFile([string]$Url, [string]$Dest) {
+    # curl.exe is bundled with Windows 10 1803+ and is dramatically faster than
+    # Invoke-WebRequest in Windows PowerShell 5.1.
+    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+        & curl.exe -fsSL --retry 2 --connect-timeout 20 -o $Dest $Url
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $Dest) -and ((Get-Item -LiteralPath $Dest).Length -gt 0)) {
+            return $true
+        }
+        if (Test-Path $Dest) { Remove-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue }
+    }
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $Url -OutFile $Dest -UseBasicParsing
+        if ((Test-Path $Dest) -and ((Get-Item -LiteralPath $Dest).Length -gt 0)) { return $true }
+    } catch {
+        try {
+            (New-Object System.Net.WebClient).DownloadFile($Url, $Dest)
+            if ((Test-Path $Dest) -and ((Get-Item -LiteralPath $Dest).Length -gt 0)) { return $true }
+        } catch {
+            return $false
+        }
+    }
+    return $false
+}
+
+function Wait-ForDockerEngine([int]$TimeoutSeconds = 45) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        & docker info *> $null
+        if ($LASTEXITCODE -eq 0) { return $true }
+        Start-Sleep -Seconds 3
+    }
+    return $false
+}
+
+function Install-DockerDesktop {
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Write-Step "Installing Docker Desktop via winget..."
+        & winget install -e --id Docker.DockerDesktop --accept-package-agreements --accept-source-agreements
+        return ($LASTEXITCODE -eq 0)
+    }
+    $installer = Join-Path $env:TEMP 'DockerDesktopInstaller.exe'
+    Write-Step "Downloading Docker Desktop installer..."
+    if (-not (Get-RemoteFile 'https://desktop.docker.com/win/main/amd64/Docker%20Desktop%20Installer.exe' $installer)) {
+        Write-WarnLine "Failed to download the Docker Desktop installer."
+        return $false
+    }
+    Write-Step "Installing Docker Desktop (this may take several minutes)..."
+    $proc = Start-Process -Wait -FilePath $installer -ArgumentList 'install','--quiet','--accept-license' -PassThru
+    return ($proc.ExitCode -eq 0)
 }
 
 function Ensure-RuntimeGitignored([string]$RepoRoot) {
@@ -99,8 +156,12 @@ function Install-PortableNode {
     Write-Step "Downloading portable Node.js $version (win-$arch)..."
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -Uri $archiveUrl -OutFile $archivePath -UseBasicParsing
-        Invoke-WebRequest -Uri $shasumsUrl -OutFile $shasumsPath -UseBasicParsing
+        if (-not (Get-RemoteFile $archiveUrl $archivePath)) {
+            throw "Could not download $archiveUrl"
+        }
+        if (-not (Get-RemoteFile $shasumsUrl $shasumsPath)) {
+            throw "Could not download $shasumsUrl"
+        }
     } catch {
         Write-WarnLine "Failed to download portable Node.js: $($_.Exception.Message)"
         return $null
@@ -127,7 +188,17 @@ function Install-PortableNode {
 
     try {
         if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
-        Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
+        $extracted = $false
+        try {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $extractDir)
+            $extracted = $true
+        } catch {
+            Write-WarnLine "Fast zip extraction failed; falling back to Expand-Archive..."
+        }
+        if (-not $extracted) {
+            Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
+        }
         if (Test-Path $nodeDir) { Remove-Item -Recurse -Force $nodeDir }
         $inner = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
         if (-not $inner) { throw "Archive did not contain a Node.js folder." }
@@ -293,10 +364,10 @@ if ($BuildNeeded) {
         $FrontendBuilt = $false
         try {
             Write-Step "Installing frontend build dependencies (npm ci)..."
-            & npm --prefix $FrontendDir ci
+            & npm --prefix $FrontendDir ci --no-audit --no-fund
             if ($LASTEXITCODE -ne 0) {
                 Write-WarnLine "npm ci failed; falling back to npm install..."
-                & npm --prefix $FrontendDir install
+                & npm --prefix $FrontendDir install --no-audit --no-fund
                 if ($LASTEXITCODE -ne 0) { throw "npm install failed." }
             }
             Write-Step "Building production frontend SPA bundle..."
@@ -315,14 +386,14 @@ if ($BuildNeeded) {
         } else {
             Write-WarnLine "Frontend UI could not be built automatically (offline or npm failure)."
             Write-WarnLine "Install Node.js 22 LTS manually from https://nodejs.org/, then run these commands from the repo root:"
-            Write-WarnLine "  npm --prefix frontend ci"
+            Write-WarnLine "  npm --prefix frontend ci --no-audit --no-fund"
             Write-WarnLine "  npm --prefix frontend run build"
             Write-WarnLine "The backend will still start, but / will show build instructions instead of the app."
         }
     } else {
         Write-WarnLine "Node.js 22 LTS is not available and could not be provisioned automatically."
         Write-WarnLine "Install Node.js 22 LTS manually from https://nodejs.org/, then run these commands from the repo root:"
-        Write-WarnLine "  npm --prefix frontend ci"
+        Write-WarnLine "  npm --prefix frontend ci --no-audit --no-fund"
         Write-WarnLine "  npm --prefix frontend run build"
         Write-WarnLine "The backend will still start, but / will show build instructions instead of the app."
     }
@@ -362,14 +433,51 @@ ONX_BACKUP_ENCRYPTION_KEY_PATH=$BackupKeyPath
     Write-Ok "Preserved existing $EnvFile"
 }
 
-if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
-    Write-WarnLine "Docker CLI not found. Install and start Docker Desktop before creating Minecraft servers."
-} else {
+$DockerDesktopExe = Join-Path ${env:ProgramFiles} 'Docker\Docker\Docker Desktop.exe'
+$DockerCli = Get-Command docker -ErrorAction SilentlyContinue
+$DockerDesktopInstalled = Test-Path -LiteralPath $DockerDesktopExe
+$DockerRunning = $false
+if ($DockerCli) {
     & docker info *> $null
-    if ($LASTEXITCODE -ne 0) {
-        Write-WarnLine "Docker is installed but the Docker daemon is not reachable. Start Docker Desktop before creating servers."
+    if ($LASTEXITCODE -eq 0) { $DockerRunning = $true }
+}
+
+if ($DockerRunning) {
+    Write-Ok "Docker engine is running"
+} elseif ($DockerCli -or $DockerDesktopInstalled) {
+    Write-Step "Starting Docker Desktop..."
+    $desktopProcess = Get-Process -Name 'Docker Desktop' -ErrorAction SilentlyContinue
+    if (-not $desktopProcess -and $DockerDesktopInstalled) {
+        Start-Process -FilePath $DockerDesktopExe | Out-Null
+    }
+    if (Wait-ForDockerEngine -TimeoutSeconds 45) {
+        Write-Ok "Docker engine is running"
     } else {
-        Write-Ok "Docker daemon reachable"
+        Write-WarnLine "Docker engine did not become ready within 45 seconds."
+        Write-WarnLine "Start Docker Desktop manually (and wait for it to finish booting) before creating Minecraft servers."
+    }
+} else {
+    $InstallDockerNow = [bool]$InstallDocker
+    if (-not $InstallDockerNow -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+        $answer = Read-Host "Docker is required to run Minecraft servers. Install Docker Desktop now? [Y/n]"
+        if ([string]::IsNullOrWhiteSpace($answer) -or $answer -match '^(y|yes)$') {
+            $InstallDockerNow = $true
+        }
+    }
+
+    if ($InstallDockerNow) {
+        if (Install-DockerDesktop) {
+            Write-Ok "Docker Desktop installed"
+            Write-WarnLine "Docker Desktop requires WSL2 and hardware virtualization to be enabled."
+            Write-WarnLine "Sign out of Windows (or reboot), start Docker Desktop, then create Minecraft servers."
+        } else {
+            Write-WarnLine "Docker Desktop installation did not complete successfully."
+            Write-WarnLine "Install it manually with: winget install -e --id Docker.DockerDesktop"
+        }
+    } else {
+        Write-WarnLine "Docker is required to run Minecraft servers, but it is not installed."
+        Write-WarnLine "Install Docker Desktop manually: winget install -e --id Docker.DockerDesktop"
+        Write-WarnLine "Or re-run the installer with: powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallDocker"
     }
 }
 

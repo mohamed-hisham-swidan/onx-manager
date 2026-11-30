@@ -32,8 +32,7 @@ function loadTheme(): Theme {
     const raw = localStorage.getItem(THEME_KEY);
     if (raw === "dark" || raw === "light") return raw;
   } catch { /* ignore parse errors */ }
-  if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches) return "dark";
-  return "light";
+  return DEFAULT_THEME;
 }
 
 function loadSkin(): Skin {

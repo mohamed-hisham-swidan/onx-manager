@@ -16,11 +16,13 @@ describe("uiStore", () => {
     vi.resetModules();
   });
 
-  it("defaults to light theme when no preference stored", async () => {
+  it("defaults to dark theme when no preference stored (even when OS prefers light)", async () => {
+    vi.stubGlobal("matchMedia", vi.fn().mockReturnValue({ matches: false }));
     const { useUIStore } = await import("./uiStore");
-    expect(useUIStore.getState().theme).toBe("light");
-    expect(document.documentElement.getAttribute("data-mode")).toBe("light");
-    expect(document.documentElement.classList.contains("dark")).toBe(false);
+    expect(useUIStore.getState().theme).toBe("dark");
+    expect(document.documentElement.getAttribute("data-mode")).toBe("dark");
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+    vi.unstubAllGlobals();
   });
 
   it("defaults to dark when system prefers dark", async () => {
@@ -42,6 +44,7 @@ describe("uiStore", () => {
   });
 
   it("toggleTheme switches to dark", async () => {
+    localStorage.setItem(THEME_KEY, "light");
     const { useUIStore } = await import("./uiStore");
     useUIStore.getState().toggleTheme();
     expect(useUIStore.getState().theme).toBe("dark");

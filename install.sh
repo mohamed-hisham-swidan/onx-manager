@@ -17,6 +17,7 @@
 #   --yes, -y            Accept defaults without interactive prompts
 #   --verbose            Show full installer command output
 #   --rebuild-ui         Rebuild frontend/dist even if it already exists
+#   --install-docker     Install Docker automatically when it is missing
 #   --dry-run            Validate arguments and print planned actions without modifying system
 #   --uninstall          Remove ONX Manager service, CLI wrapper, and desktop launcher
 #   --help, -h           Show this help message
@@ -35,6 +36,7 @@ BIND_HOST=""
 AUTO_YES=0
 VERBOSE=0
 REBUILD_UI=0
+INSTALL_DOCKER=0
 DRY_RUN=0
 UNINSTALL=0
 
@@ -78,6 +80,7 @@ Options:
   --yes, -y            Non-interactive mode (accept defaults)
   --verbose            Stream full uv/npm/alembic output
   --rebuild-ui         Rebuild frontend/dist even if it already exists
+  --install-docker     Install Docker automatically when it is missing
   --dry-run            Validate arguments and print planned steps without making changes
   --uninstall          Stop service and remove onx CLI / desktop entry (preserves data)
   --help, -h           Show this help message
@@ -134,6 +137,9 @@ while [ $# -gt 0 ]; do
             ;;
         --rebuild-ui)
             REBUILD_UI=1
+            ;;
+        --install-docker)
+            INSTALL_DOCKER=1
             ;;
         --dry-run)
             DRY_RUN=1
@@ -350,22 +356,156 @@ if [ "$DRY_RUN" -eq 1 ]; then
     exit 0
 fi
 
-# 1. Preflight Docker availability & daemon permissions (honest warning)
-check_docker_preflight() {
-    if ! command -v docker >/dev/null 2>&1; then
-        log_warn "Docker CLI not found in PATH."
-        log_warn "Minecraft servers run inside Docker containers; panel startup will succeed,"
-        log_warn "but creating/starting servers requires Docker Engine (https://docs.docker.com/engine/install/)."
+# 1. Preflight Docker availability, auto-start, and optional auto-install
+docker_engine_ready() {
+    command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1
+}
+
+wait_for_docker() {
+    local timeout_seconds="${1:-45}"
+    local waited=0
+    while [ "$waited" -lt "$timeout_seconds" ]; do
+        if docker_engine_ready; then
+            return 0
+        fi
+        sleep 3
+        waited=$((waited + 3))
+    done
+    return 1
+}
+
+docker_should_install() {
+    [ "$INSTALL_DOCKER" -eq 1 ] && return 0
+    local reply=""
+    if [ -t 0 ]; then
+        read -r -p "  Docker is required to run Minecraft servers. Install Docker now? [Y/n]: " reply || true
+    elif [ -r /dev/tty ]; then
+        read -r -p "  Docker is required to run Minecraft servers. Install Docker now? [Y/n]: " reply </dev/tty || true
+    else
+        return 1
+    fi
+    case "$reply" in
+        ""|y|Y|yes|YES) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+start_docker_linux() {
+    if command -v systemctl >/dev/null 2>&1; then
+        if [ "$(id -u)" -eq 0 ]; then
+            systemctl start docker >/dev/null 2>&1 || true
+            return 0
+        elif sudo -n true >/dev/null 2>&1; then
+            sudo systemctl start docker >/dev/null 2>&1 || true
+            return 0
+        fi
+    fi
+    log_warn "Could not start Docker automatically."
+    log_warn "Run: sudo systemctl start docker"
+    log_warn "Then grant socket access: sudo usermod -aG docker \$USER"
+    return 1
+}
+
+install_docker_linux() {
+    if ! command -v curl >/dev/null 2>&1; then
+        log_warn "curl is required to install Docker automatically."
+        return 1
+    fi
+    log_info "Installing Docker Engine via get.docker.com..."
+    if [ "$(id -u)" -eq 0 ]; then
+        if ! curl -fsSL https://get.docker.com | sh; then
+            return 1
+        fi
+    else
+        if ! curl -fsSL https://get.docker.com | sudo sh; then
+            return 1
+        fi
+        if command -v sudo >/dev/null 2>&1; then
+            sudo usermod -aG docker "$USER" || true
+        fi
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        run_as_root_cmd systemctl enable --now docker >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
+install_docker_darwin() {
+    if command -v brew >/dev/null 2>&1; then
+        log_info "Installing Docker Desktop via Homebrew..."
+        brew install --cask docker
         return 0
     fi
-    if docker info >/dev/null 2>&1; then
-        log_ok "Docker daemon reachable"
-    else
-        log_warn "Docker is installed, but the current user ($(id -un)) cannot access the Docker daemon."
-        log_warn "Ensure Docker is running and grant socket permissions before creating servers:"
-        log_warn "  sudo systemctl enable --now docker"
-        log_warn "  sudo usermod -aG docker \$USER && newgrp docker"
+    log_warn "Homebrew is not installed. Install Docker Desktop for Mac from:"
+    log_warn "  https://docs.docker.com/desktop/install/mac-install/"
+    return 1
+}
+
+check_docker_preflight() {
+    local os_name
+    os_name="$(uname -s)"
+
+    if docker_engine_ready; then
+        log_ok "Docker engine is running"
+        return 0
     fi
+
+    if command -v docker >/dev/null 2>&1 || { [ "$os_name" = "Darwin" ] && [ -d "/Applications/Docker.app" ]; }; then
+        if [ "$os_name" = "Darwin" ]; then
+            if [ -d "/Applications/Docker.app" ]; then
+                log_info "Starting Docker Desktop..."
+                open -a Docker >/dev/null 2>&1 || true
+            fi
+            if wait_for_docker 45; then
+                log_ok "Docker engine is running"
+            else
+                log_warn "Docker Desktop did not become ready within 45 seconds."
+                log_warn "Open Docker Desktop manually before creating Minecraft servers."
+            fi
+        else
+            log_info "Starting the Docker daemon..."
+            if start_docker_linux; then
+                if wait_for_docker 45; then
+                    log_ok "Docker engine is running"
+                else
+                    log_warn "Docker daemon did not become ready within 45 seconds."
+                    log_warn "Verify Docker health with: sudo systemctl status docker"
+                fi
+            fi
+        fi
+        return 0
+    fi
+
+    if docker_should_install; then
+        local installed=1
+        if [ "$os_name" = "Darwin" ]; then
+            install_docker_darwin || installed=0
+        else
+            install_docker_linux || installed=0
+        fi
+        if [ "$installed" -eq 1 ]; then
+            if wait_for_docker 45; then
+                log_ok "Docker engine is running"
+            else
+                log_warn "Docker was installed but is not running yet."
+                if [ "$os_name" = "Darwin" ]; then
+                    log_warn "Open Docker Desktop before creating Minecraft servers."
+                else
+                    log_warn "Log out and back in (for docker group access), then start Docker."
+                fi
+            fi
+        fi
+        return 0
+    fi
+
+    log_warn "Docker is required to run Minecraft servers, but it is not installed."
+    if [ "$os_name" = "Darwin" ]; then
+        log_warn "Re-run with --install-docker, or run: brew install --cask docker"
+    else
+        log_warn "Re-run with --install-docker, or run: curl -fsSL https://get.docker.com | sh"
+        log_warn "Then grant socket access: sudo usermod -aG docker \$USER"
+    fi
+    return 0
 }
 
 check_docker_preflight
@@ -593,9 +733,9 @@ provision_portable_node() {
 
 build_frontend() {
     local dist_index="${FRONTEND_DIR}/dist/index.html"
-    if ! run_step "Installing frontend build dependencies" npm --prefix "$FRONTEND_DIR" ci; then
+    if ! run_step "Installing frontend build dependencies" npm --prefix "$FRONTEND_DIR" ci --no-audit --no-fund; then
         log_warn "npm ci failed; falling back to npm install."
-        if ! run_step "Installing frontend build dependencies (fallback)" npm --prefix "$FRONTEND_DIR" install; then
+        if ! run_step "Installing frontend build dependencies (fallback)" npm --prefix "$FRONTEND_DIR" install --no-audit --no-fund; then
             return 1
         fi
     fi
@@ -640,14 +780,14 @@ if [ "$build_needed" -eq 1 ]; then
             printf "  %s[OK]%s Frontend UI built\n" "${GREEN}" "${RESET}"
         else
             log_warn "Frontend build failed. Install Node.js 22 LTS manually, then run:"
-            log_warn "  npm --prefix \"${FRONTEND_DIR}\" ci"
+            log_warn "  npm --prefix \"${FRONTEND_DIR}\" ci --no-audit --no-fund"
             log_warn "  npm --prefix \"${FRONTEND_DIR}\" run build"
             log_warn "The backend will still start, but / will show build instructions."
         fi
     else
         log_warn "Node.js 22 LTS is not available and could not be provisioned automatically."
         log_warn "Install Node.js 22 LTS from https://nodejs.org/ and run:"
-        log_warn "  npm --prefix \"${FRONTEND_DIR}\" ci"
+        log_warn "  npm --prefix \"${FRONTEND_DIR}\" ci --no-audit --no-fund"
         log_warn "  npm --prefix \"${FRONTEND_DIR}\" run build"
         log_warn "The backend will still start, but / will show build instructions."
     fi

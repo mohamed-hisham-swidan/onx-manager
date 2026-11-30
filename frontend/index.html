@@ -12,7 +12,11 @@
     <script>
       (function() {
         try {
-          var mode = localStorage.getItem('onx_theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+          var storedTheme = localStorage.getItem('onx_theme');
+          var mode = (storedTheme === 'light' || storedTheme === 'dark') ? storedTheme : 'dark';
+          if (storedTheme !== 'light' && storedTheme !== 'dark') {
+            localStorage.setItem('onx_theme', 'dark');
+          }
           var skin = localStorage.getItem('onx_skin') || 'graphite';
           var corners = localStorage.getItem('onx_corner_style') || 'rounded';
           var doc = document.documentElement;
