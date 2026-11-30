@@ -12,6 +12,8 @@ export interface BackupResponse {
   completed_at: string | null;
   tier: "tier_1" | "tier_2" | string;
   pinned: boolean;
+  origin?: "user" | "system";
+  can_unpin?: boolean;
 }
 
 export interface CreateBackupRequest {
@@ -408,6 +410,12 @@ export interface HostResourceBudget {
   ram_reserve_override_mb: number;
   cpu_reserve_override: number;
   allocations: HostResourceAllocation[];
+  disk_path?: string | null;
+  disk_total_bytes?: number | null;
+  disk_used_bytes?: number | null;
+  disk_free_bytes?: number | null;
+  host_cpu_percent?: number | null;
+  host_ram_used_mb?: number | null;
 }
 
 export interface SettingsUpdateRequest {

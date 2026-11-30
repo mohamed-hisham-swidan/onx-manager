@@ -962,8 +962,18 @@ export function createApiClient(
       request<Record<string, unknown>>("/api/v1/backups", { method: "POST", body }),
     getBackup: (backupId: string) =>
       request<BackupResponse>(`/api/v1/backups/${backupId}`),
-    deleteBackup: (backupId: string) =>
-      request<void>(`/api/v1/backups/${backupId}`, { method: "DELETE" }),
+    deleteBackup: (
+      backupId: string,
+      opts?: { force?: boolean; unpinOnly?: boolean },
+    ) => {
+      const params: Record<string, string> = {};
+      if (opts?.force) params.force = "true";
+      if (opts?.unpinOnly) params.unpin_only = "true";
+      return request<void>(`/api/v1/backups/${backupId}`, {
+        method: "DELETE",
+        params: Object.keys(params).length > 0 ? params : undefined,
+      });
+    },
     restoreBackup: (backupId: string) =>
       request<Record<string, unknown>>(`/api/v1/backups/${backupId}/restore`, { method: "POST" }),
     verifyBackup: (backupId: string) =>

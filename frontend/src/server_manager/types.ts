@@ -97,6 +97,7 @@ export interface ServerResponse {
   public_address?: string | null;
   active_branch?: string | null;
   icon_data_url?: string | null;
+  has_pending_upgrade?: boolean;
 }
 
 export interface PendingSettingsBranchInfo {
