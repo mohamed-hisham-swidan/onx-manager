@@ -298,8 +298,9 @@ def scan_server_directory(path: str, fs: FileSystem | None = None) -> dict[str, 
     version = _detect_version(props, jar_name, server_dir=server_dir, fs=fs) or ""
 
     raw_server_name = (props.get("server-name") or "").strip()
-    server_name_declared = bool(raw_server_name)
-    name = raw_server_name or Path(server_dir).name
+    is_placeholder_name = raw_server_name.lower() in {"unknown server"}
+    server_name_declared = bool(raw_server_name) and not is_placeholder_name
+    name = (raw_server_name if server_name_declared else "") or Path(server_dir).name
     effective_jar = jar_name or run_script or (f"@{argfile_rel}" if argfile_rel else None)
     jar_full_path = str(Path(server_dir) / jar_name) if jar_name else None
 

@@ -71,6 +71,7 @@ class ServerRuntimeState:
     tmux_pid: int | None = None
     pid_alive: bool = False
     port_listening: bool = False
+    boot_ready: bool = False
     port: int = 25565
     runtime_pid: int | None = None
     external_id: str = ""
@@ -251,7 +252,8 @@ async def _get_server_state(
     session_name = external_id or f"{IDENTITY.temp_prefix_new}{sid}"
 
     port = server.properties.port.value if hasattr(server.properties, "port") else 25565
-    port_listening = _port_is_listening(port) if isinstance(port, int) else False
+    port_listening = False
+    boot_ready = False
 
     if provider is not None:
         provider_name = (
@@ -259,16 +261,28 @@ async def _get_server_state(
             if server.runtime and server.runtime.provider
             else default_provider_for_platform()
         )
+        is_docker = (
+            getattr(provider, "provider_type", "") == "docker"
+            or getattr(provider, "name", "") == "docker"
+        )
+        server_dir = (
+            server.deployment.server_directory()
+            if getattr(server, "deployment", None) is not None
+            else None
+        )
+        handle_meta: dict[str, object] = {
+            "pid": server.runtime.pid if server.runtime else None,
+            "start_time": server.runtime.start_time if server.runtime else None,
+            "port": port,
+            "server_name": str(server.name) if hasattr(server, "name") else "",
+        }
+        if server_dir:
+            handle_meta["server_dir"] = server_dir
         handle = ServerHandle(
             provider=provider_name,
             server_id=sid,
             external_id=session_name,
-            metadata={
-                "pid": server.runtime.pid if server.runtime else None,
-                "start_time": server.runtime.start_time if server.runtime else None,
-                "port": port,
-                "server_name": str(server.name) if hasattr(server, "name") else "",
-            },
+            metadata=handle_meta,
         )
         try:
             has_tmux = await provider.verify_process(handle)
@@ -276,12 +290,53 @@ async def _get_server_state(
                 tmux_pid = await provider.get_runtime_pid(handle)
         except Exception as exc:
             logger.debug("State check failed for %s: %s", sid, exc)
-        if getattr(provider, "name", "") == "docker":
+        if is_docker:
             # Docker container PIDs live in the host/VM PID namespace, not the backend's
             # PID namespace (DooD / Docker Desktop). Container liveness is authoritative.
             pid_alive = has_tmux
         elif tmux_pid:
             pid_alive = platform_pid_alive(tmux_pid)
+
+        if not is_docker:
+            port_listening = _port_is_listening(port) if isinstance(port, int) else False
+
+        if server.status == ServerStatus.STARTING and has_tmux and pid_alive:
+            from app.modules.server.infrastructure.signal_detection import (
+                check_runtime_boot_readiness,
+                resolve_boot_cutoff,
+            )
+
+            probe_host = (server.runtime.host if server.runtime else "") or "127.0.0.1"
+            if is_docker:
+                try:
+                    live_addr = await provider.get_address(handle)
+                    if isinstance(live_addr, str) and live_addr.strip():
+                        probe_host = live_addr.strip()
+                except Exception:
+                    pass
+                # For Docker, never trust bare TCP connect_ex (docker-proxy opens the host
+                # port before Minecraft binds inside the container); require genuine Done!
+                # log marker or live SLP response.
+                boot_ready = await check_runtime_boot_readiness(
+                    provider=provider,
+                    handle=handle,
+                    server_dir=server_dir,
+                    host=probe_host,
+                    port=port if isinstance(port, int) else None,
+                    since=resolve_boot_cutoff(server),
+                )
+                port_listening = boot_ready
+            else:
+                boot_ready = port_listening or await check_runtime_boot_readiness(
+                    provider=provider,
+                    handle=handle,
+                    server_dir=server_dir,
+                    host=probe_host,
+                    port=port if isinstance(port, int) else None,
+                    since=resolve_boot_cutoff(server),
+                )
+    else:
+        port_listening = _port_is_listening(port) if isinstance(port, int) else False
 
     start_age_seconds: float | None = None
     if server.status == ServerStatus.STARTING:
@@ -314,6 +369,7 @@ async def _get_server_state(
         tmux_pid=tmux_pid,
         pid_alive=pid_alive,
         port_listening=port_listening,
+        boot_ready=boot_ready,
         port=port if isinstance(port, int) else 25565,
         runtime_pid=server.runtime.pid if server.runtime else None,
         external_id=external_id,
@@ -380,14 +436,17 @@ def _detect_mismatches(state: ServerRuntimeState) -> list[MismatchReport]:
 
     if state.db_status == ServerStatus.STARTING and not state.supervisor_running:
         if state.has_tmux and state.pid_alive:
-            mismatches.append(
-                MismatchReport(
-                    server_id=state.server_id,
-                    mismatch_type=MismatchType.DB_STARTING_ALIVE,
-                    detail="DB marks STARTING with no active supervisor but process is alive",
-                    auto_repairable=True,
+            if state.boot_ready or state.port_listening:
+                mismatches.append(
+                    MismatchReport(
+                        server_id=state.server_id,
+                        mismatch_type=MismatchType.DB_STARTING_ALIVE,
+                        detail=(
+                            "DB marks STARTING with no active supervisor and server is boot-ready"
+                        ),
+                        auto_repairable=True,
+                    )
                 )
-            )
         else:
             # Do not falsely crash servers that just started (within 60s grace window)
             is_fresh = state.start_age_seconds is not None and state.start_age_seconds < 60.0

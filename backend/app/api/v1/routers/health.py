@@ -86,13 +86,30 @@ async def get_health_timeline(
 async def get_health_dashboard(
     current_user: dict = Depends(get_current_user),
 ) -> HealthDashboardResponse:
+    from datetime import UTC
+
+    from sqlalchemy import select
+
     from app.core.persistence.db import database
     from app.modules.health.infrastructure.repository import SQLHealthRepository
+    from app.modules.server.infrastructure.models import ServerModel
+
+    def _as_utc(dt):
+        if dt is None:
+            return None
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
     allowed = accessible_server_ids_for_user(current_user)
     async with database.session_factory() as session:
         repo = SQLHealthRepository(session)
         all_statuses = await repo.list_active()
+        server_rows = await session.execute(
+            select(ServerModel.id, ServerModel.status, ServerModel.updated_at)
+        )
+        server_state_by_id = {
+            str(row.id): (str(row.status or "").lower(), _as_utc(row.updated_at))
+            for row in server_rows.all()
+        }
 
     if allowed is not None:
         all_statuses = [s for s in all_statuses if str(s.server_id) in allowed]
@@ -108,14 +125,35 @@ async def get_health_dashboard(
     servers: list[ServerHealthSummaryResponse] = []
     for s in all_statuses:
         key = s.classification.value
+        trend_val = s.trend.value
+        factors = s.contributing_factors
+
+        srv_state = server_state_by_id.get(str(s.server_id))
+        if srv_state is not None and key in ("warning", "critical", "broken"):
+            srv_status, srv_updated_at = srv_state
+            health_updated_at = _as_utc(s.last_updated)
+            if srv_status in ("stopped", "created", "stopping"):
+                key = "pending"
+                trend_val = "stable"
+                factors = []
+            elif (
+                srv_status in ("running", "starting")
+                and srv_updated_at is not None
+                and health_updated_at is not None
+                and srv_updated_at > health_updated_at
+            ):
+                key = "healthy"
+                trend_val = "stable"
+                factors = []
+
         if key in counts:
             counts[key] += 1
         servers.append(
             ServerHealthSummaryResponse(
                 server_id=s.server_id,
-                status=s.classification.value,
-                trend=s.trend.value,
-                contributing_factors=s.contributing_factors,
+                status=key,
+                trend=trend_val,
+                contributing_factors=factors,
                 last_updated=s.last_updated,
             ),
         )

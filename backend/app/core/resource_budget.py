@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,13 @@ class HostResourceBudget:
     ram_reserve_override_mb: int = 0
     cpu_reserve_override: float = 0.0
     allocations: list[ServerAllocationItem] = field(default_factory=list)
+    # Additive, fail-safe host telemetry.  These never influence admission.
+    disk_path: str | None = None
+    disk_total_bytes: int | None = None
+    disk_used_bytes: int | None = None
+    disk_free_bytes: int | None = None
+    host_cpu_percent: float | None = None
+    host_ram_used_mb: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +76,12 @@ class HostResourceBudget:
             "ram_reserve_override_mb": self.ram_reserve_override_mb,
             "cpu_reserve_override": self.cpu_reserve_override,
             "allocations": [asdict(item) for item in self.allocations],
+            "disk_path": self.disk_path,
+            "disk_total_bytes": self.disk_total_bytes,
+            "disk_used_bytes": self.disk_used_bytes,
+            "disk_free_bytes": self.disk_free_bytes,
+            "host_cpu_percent": self.host_cpu_percent,
+            "host_ram_used_mb": self.host_ram_used_mb,
         }
 
 
@@ -345,6 +359,40 @@ class ResourceBudgetService:
         available_ram_mb = max(0, allocatable_ram_mb - allocated_ram_mb)
         available_cpus = round(max(0.0, allocatable_cpus - allocated_cpus), 2)
 
+        # Additive host telemetry probes.  Each is isolated so a probe failure can
+        # never break ``GET /api/v1/monitoring/host-resources``.
+        disk_path: str | None = None
+        disk_total_bytes: int | None = None
+        disk_used_bytes: int | None = None
+        disk_free_bytes: int | None = None
+        try:
+            candidate = Path(
+                getattr(cfg, "servers_data_dir", None)
+                or getattr(cfg, "backup_storage_path", None)
+                or "."
+            )
+            target = candidate if candidate.exists() else Path(".")
+            usage = shutil.disk_usage(str(target))
+            disk_path = str(target)
+            disk_total_bytes = int(usage.total)
+            disk_used_bytes = int(usage.used)
+            disk_free_bytes = int(usage.free)
+        except Exception:
+            logger.debug("Host disk probe failed", exc_info=True)
+
+        host_cpu_percent: float | None = None
+        try:
+            # interval=None is non-blocking: never sample over a positive window here.
+            host_cpu_percent = round(float(psutil.cpu_percent(interval=None)), 1)
+        except Exception:
+            logger.debug("Host CPU probe failed", exc_info=True)
+
+        host_ram_used_mb: int | None = None
+        try:
+            host_ram_used_mb = int(psutil.virtual_memory().used // (1024 * 1024))
+        except Exception:
+            logger.debug("Host RAM probe failed", exc_info=True)
+
         return HostResourceBudget(
             total_ram_mb=total_ram_mb,
             os_reserve_ram_mb=os_reserve_ram_mb,
@@ -360,6 +408,12 @@ class ResourceBudgetService:
             ram_reserve_override_mb=ram_override_mb,
             cpu_reserve_override=cpu_override,
             allocations=allocations,
+            disk_path=disk_path,
+            disk_total_bytes=disk_total_bytes,
+            disk_used_bytes=disk_used_bytes,
+            disk_free_bytes=disk_free_bytes,
+            host_cpu_percent=host_cpu_percent,
+            host_ram_used_mb=host_ram_used_mb,
         )
 
     @classmethod

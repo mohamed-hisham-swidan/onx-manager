@@ -892,7 +892,8 @@ class TestReconcileOrphans:
 
 class TestRuntimeReconciliationGraceWindow:
     def test_scenario_1_fresh_posix_start_no_crash_mismatch(self):
-        # 1. Fresh POSIX start (<60s, STARTING): has_tmux=True, pid_alive=True -> no crash mismatch
+        # 1. Fresh POSIX start (<60s, STARTING): has_tmux=True, pid_alive=True, not ready yet
+        # -> neither crash mismatch nor premature DB_STARTING_ALIVE promotion
         state = ServerRuntimeState(
             server_id="s1",
             server_name="S1",
@@ -902,11 +903,87 @@ class TestRuntimeReconciliationGraceWindow:
             has_tmux=True,
             tmux_pid=1001,
             pid_alive=True,
+            port_listening=False,
+            boot_ready=False,
             start_age_seconds=15.0,
         )
         mismatches = _detect_mismatches(state)
-        assert len(mismatches) == 1
-        assert mismatches[0].mismatch_type == MismatchType.DB_STARTING_ALIVE
+        assert mismatches == []
+
+        # Once port is listening or boot_ready is True, DB_STARTING_ALIVE is emitted
+        ready_state = ServerRuntimeState(
+            server_id="s1",
+            server_name="S1",
+            db_status=ServerStatus.STARTING,
+            has_supervisor=False,
+            supervisor_running=False,
+            has_tmux=True,
+            tmux_pid=1001,
+            pid_alive=True,
+            port_listening=True,
+            boot_ready=True,
+            start_age_seconds=15.0,
+        )
+        ready_mismatches = _detect_mismatches(ready_state)
+        assert len(ready_mismatches) == 1
+        assert ready_mismatches[0].mismatch_type == MismatchType.DB_STARTING_ALIVE
+
+    @pytest.mark.asyncio
+    async def test_starting_docker_container_loading_mods_not_promoted_to_running(self):
+        from app.modules.versioning.infrastructure.mc_slp import SlpProbeResult
+
+        server = _make_server("s-docker-boot", ServerStatus.STARTING, pid=None)
+        server._runtime = RuntimeInfo(
+            status="starting",
+            provider="docker",
+            port=25565,
+            external_id="onx-s-docker-boot",
+        )
+        repo = MagicMock(spec_set=["get", "list", "save", "delete"])
+        repo.save = AsyncMock()
+
+        docker_provider = MagicMock()
+        docker_provider.name = "docker"
+        docker_provider.provider_type = "docker"
+        docker_provider.verify_process = AsyncMock(return_value=True)
+        docker_provider.get_runtime_pid = AsyncMock(return_value=4242)
+        docker_provider.get_address = AsyncMock(return_value="172.17.0.9")
+        docker_provider.console = AsyncMock(
+            return_value=[
+                (
+                    "[07:11:05] [modloading-worker-0/INFO] [de.ke.ko.Konkrete/]: "
+                    "[KONKRETE] Server-side modules initialized and ready to use!"
+                ),
+                (
+                    "[07:11:38] [modloading-worker-0/INFO] [co.pi.pi.Pixelmon/]: "
+                    "Started the async storage scheduler."
+                ),
+            ]
+        )
+
+        with (
+            patch(
+                "app.modules.server.application.runtime_reconciliation.provider_factory.get",
+                return_value=docker_provider,
+            ),
+            patch(
+                "app.modules.server.application.runtime_reconciliation._port_is_listening",
+                return_value=True,  # Simulate docker-proxy opening host TCP port early
+            ),
+            patch(
+                "app.modules.server.application.runtime_reconciliation.RuntimeSupervisor.get_for",
+                return_value=None,
+            ),
+            patch(
+                "app.modules.versioning.infrastructure.mc_slp.probe_minecraft_slp",
+                AsyncMock(return_value=SlpProbeResult(reachable=False, error="EOF")),
+            ),
+        ):
+            outcome = await reconcile_server_runtime(server, repo)
+
+        assert outcome.repaired is False
+        assert server.status == ServerStatus.STARTING
+        repo.save.assert_not_called()
 
     def test_scenario_2_healthy_running_no_mismatches(self):
         # 2. Healthy RUNNING: has_tmux=True, pid_alive=True -> no crash mismatch

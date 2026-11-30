@@ -371,14 +371,14 @@ class TestSupervisorVerifyStartup:
         assert any(s.status == ServerStatus.RUNNING for s in saved_server_holder)
 
     @pytest.mark.asyncio
-    async def test_supervisor_verify_startup_transitions_to_running_on_deadline_passed_process_alive(
+    async def test_supervisor_verify_startup_keeps_starting_on_deadline_passed_until_ready(
         self,
     ) -> None:
         server = await _create_server("srv-sup-2", status=ServerStatus.STARTING)
 
         mock_provider = MagicMock(spec=ServerProvider)
         mock_provider.provider_type = "local"
-        # wait_ready returns False (deadline elapsed), but process is alive
+        # wait_ready returns False (deadline elapsed), but process is alive and still booting
         mock_provider.wait_ready = AsyncMock(return_value=False)
         mock_provider.verify_process = AsyncMock(return_value=True)
         mock_provider.status = AsyncMock(return_value=ServerRuntimeStatus.RUNNING)
@@ -406,10 +406,23 @@ class TestSupervisorVerifyStartup:
             startup_timeout=0.01,
         )
 
-        # Execute _verify_startup directly
+        # Execute _verify_startup directly — deadline passes while still booting
         await supervisor._verify_startup()
 
-        # OQ-2 fallback: process alive after startup deadline transitions to RUNNING best-effort
+        # Must NOT falsely promote STARTING -> RUNNING on boot-gate timeout
+        assert server.status == ServerStatus.STARTING
+        assert not any(s.status == ServerStatus.RUNNING for s in saved_server_holder)
+        assert supervisor._startup_verified is False
+
+        # Health check while still not ready keeps server STARTING
+        await supervisor._health_check()
+        assert server.status == ServerStatus.STARTING
+        assert not any(s.status == ServerStatus.RUNNING for s in saved_server_holder)
+
+        # Once Done! arrives during delayed boot monitoring, health check promotes to RUNNING
+        mock_provider.wait_ready = AsyncMock(return_value=True)
+        await supervisor._health_check()
+        assert server.status == ServerStatus.RUNNING
         assert any(s.status == ServerStatus.RUNNING for s in saved_server_holder)
 
     @pytest.mark.asyncio
@@ -538,7 +551,8 @@ class TestRuntimeReconciliationStarting:
             has_tmux=True,
             tmux_pid=5555,
             pid_alive=True,
-            port_listening=False,  # Dropped port requirement for alive transition
+            port_listening=True,
+            boot_ready=True,
             port=25565,
             external_id="onx-srv-alive-1",
         )
@@ -552,6 +566,27 @@ class TestRuntimeReconciliationStarting:
             repaired, actions = await _auto_repair(server, state, mismatches, repo)
             assert repaired is True
             assert server.status == ServerStatus.RUNNING
+
+    @pytest.mark.asyncio
+    async def test_starting_alive_but_not_ready_is_not_promoted_to_running(self) -> None:
+        state = ServerRuntimeState(
+            server_id="srv-alive-booting",
+            server_name="Server-srv-alive-booting",
+            db_status=ServerStatus.STARTING,
+            has_supervisor=False,
+            supervisor_running=False,
+            has_tmux=True,
+            tmux_pid=5556,
+            pid_alive=True,
+            port_listening=False,
+            boot_ready=False,
+            port=25565,
+            external_id="onx-srv-alive-booting",
+        )
+
+        mismatches = _detect_mismatches(state)
+        assert not any(m.mismatch_type == MismatchType.DB_STARTING_ALIVE for m in mismatches)
+        assert not any(m.mismatch_type == MismatchType.DB_STARTING_DEAD for m in mismatches)
 
     @pytest.mark.asyncio
     async def test_fresh_starting_server_is_not_falsely_crashed(self) -> None:

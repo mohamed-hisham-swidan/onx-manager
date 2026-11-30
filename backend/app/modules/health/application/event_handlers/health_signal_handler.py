@@ -14,11 +14,13 @@ from app.modules.health.domain.events import (
 )
 from app.modules.health.domain.value_objects import (
     HealthSignal,
+    HealthStatusEnum,
     HealthTrend,
     SignalSeverity,
 )
 from app.modules.health.infrastructure.health_calculator import SignalHealthCalculator
 from app.modules.health.infrastructure.repository import SQLHealthRepository
+from app.modules.server.domain.events import ServerStartedEvent, ServerStoppedEvent
 
 logger = logging.getLogger(f"{IDENTITY.logger_prefix_new}.health.signal_handler")
 
@@ -35,6 +37,69 @@ class HealthSignalHandler(EventHandler):
             await self._handle_integrity_failure(event)
         elif isinstance(event, CrashClassifiedEvent):
             await self._handle_crash_classified(event)
+        elif isinstance(event, ServerStartedEvent):
+            await self._handle_server_started(event)
+        elif isinstance(event, ServerStoppedEvent):
+            await self._handle_server_stopped(event)
+
+    async def _handle_server_started(self, event: ServerStartedEvent) -> None:
+        async with UnitOfWork(self._event_bus) as uow:
+            repo = SQLHealthRepository(uow.session)
+            if not await repo.exists_server(event.server_id):
+                return
+
+            status = await repo.get(event.server_id)
+            if status is None:
+                status = HealthStatus.create(event.server_id)
+
+            was_unhealthy = status.classification in (
+                HealthStatusEnum.WARNING,
+                HealthStatusEnum.CRITICAL,
+                HealthStatusEnum.BROKEN,
+            )
+            status.update(
+                new_classification=HealthStatusEnum.HEALTHY,
+                contributing_factors=["Server started cleanly"],
+                trend=HealthTrend.IMPROVING if was_unhealthy else HealthTrend.STABLE,
+                confidence=1.0,
+            )
+
+            await repo.save(status)
+            if status.classification != status.previous_classification:
+                await repo.append_timeline(status.to_timeline_entry())
+            for domain_event in status.collect_events():
+                uow.add_event(domain_event)
+            await uow.commit()
+
+    async def _handle_server_stopped(self, event: ServerStoppedEvent) -> None:
+        async with UnitOfWork(self._event_bus) as uow:
+            repo = SQLHealthRepository(uow.session)
+            if not await repo.exists_server(event.server_id):
+                return
+
+            status = await repo.get(event.server_id)
+            if status is None:
+                return
+            if status.classification not in (
+                HealthStatusEnum.WARNING,
+                HealthStatusEnum.CRITICAL,
+                HealthStatusEnum.BROKEN,
+            ):
+                return
+
+            status.update(
+                new_classification=HealthStatusEnum.PENDING,
+                contributing_factors=["Server stopped cleanly"],
+                trend=HealthTrend.STABLE,
+                confidence=0.0,
+            )
+
+            await repo.save(status)
+            if status.classification != status.previous_classification:
+                await repo.append_timeline(status.to_timeline_entry())
+            for domain_event in status.collect_events():
+                uow.add_event(domain_event)
+            await uow.commit()
 
     async def _handle_signal(self, event: RuntimeHealthSignalEvent) -> None:
         signal = HealthSignal(

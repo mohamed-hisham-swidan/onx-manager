@@ -1674,7 +1674,7 @@ class DockerProvider(ServerProvider):
             if not container_name:
                 return []
             try:
-                return await self.console(handle, tail=50)
+                return await self.console(handle, tail=200)
             except Exception:
                 return []
 
@@ -1693,6 +1693,7 @@ class DockerProvider(ServerProvider):
             get_logs=_get_docker_logs,
             log_since=boot_cutoff,
             get_logs_since=_get_docker_logs,
+            use_strict_done_regex=True,
         )
         return result.passed
 

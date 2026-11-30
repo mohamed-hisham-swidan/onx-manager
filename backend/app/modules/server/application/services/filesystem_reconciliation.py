@@ -738,7 +738,7 @@ class FilesystemReconciliationService:
         current_jar = scanned.get("server_jar") or "server.jar"
         if scanned.get("server_name_declared"):
             disk_name = (scanned.get("name") or "").strip()
-            if disk_name and disk_name != server.name:
+            if disk_name and disk_name.lower() != "unknown server" and disk_name != server.name:
                 return True
         return self._deployment_differs(server.deployment, entry, current_jar)
 
@@ -968,7 +968,7 @@ class FilesystemReconciliationService:
         scanned = scan.scanned or {}
         if scanned.get("server_name_declared"):
             disk_name = (scanned.get("name") or "").strip()
-            if disk_name and disk_name != server.name:
+            if disk_name and disk_name.lower() != "unknown server" and disk_name != server.name:
                 server.rename(disk_name)
 
         server.update_deployment(

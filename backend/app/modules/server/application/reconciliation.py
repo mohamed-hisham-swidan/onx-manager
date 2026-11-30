@@ -190,25 +190,84 @@ async def reconcile_servers(repo: ServerRepository) -> list[dict]:
 
             elif server.status == ServerStatus.STARTING:
                 if status == ServerRuntimeStatus.RUNNING:
-                    logger.info(
-                        "Server %s was STARTING but found RUNNING — updating",
-                        label,
+                    from app.core.settings_store import get_live_settings
+                    from app.modules.server.application.supervisor import RuntimeSupervisor
+                    from app.modules.server.infrastructure.signal_detection import (
+                        check_runtime_boot_readiness,
+                        resolve_boot_cutoff,
                     )
-                    server.mark_running(
-                        pid=server.runtime.pid or 0,
-                        port=server.runtime.port,
-                        host=server.runtime.host,
-                        external_id=server.runtime.external_id,
+
+                    probe_host = (server.runtime.host if server.runtime else "") or "127.0.0.1"
+                    probe_port = (
+                        server.runtime.port
+                        if (server.runtime and server.runtime.port)
+                        else server.properties.port.value
                     )
-                    await repo.save(server)
-                    results.append(
-                        {
-                            "server_id": sid,
-                            "old_status": old_status,
-                            "new_status": "running",
-                            "action": "corrected",
-                        }
+                    boot_ready = await check_runtime_boot_readiness(
+                        provider=provider,
+                        handle=handle,
+                        server_dir=server_dir,
+                        host=probe_host,
+                        port=probe_port,
+                        since=resolve_boot_cutoff(server),
                     )
+                    if boot_ready:
+                        logger.info(
+                            "Server %s was STARTING and confirmed boot-ready — marking RUNNING",
+                            label,
+                        )
+                        server.mark_running(
+                            pid=server.runtime.pid or 0,
+                            port=server.runtime.port,
+                            host=server.runtime.host,
+                            external_id=server.runtime.external_id,
+                        )
+                        await repo.save(server)
+                        results.append(
+                            {
+                                "server_id": sid,
+                                "old_status": old_status,
+                                "new_status": "running",
+                                "action": "corrected",
+                            }
+                        )
+                    else:
+                        logger.info(
+                            "Server %s is STARTING and runtime is alive but not boot-ready yet "
+                            "— keeping STARTING",
+                            label,
+                        )
+                        active_sup = RuntimeSupervisor.get_for(sid)
+                        if not active_sup or not active_sup.is_running:
+                            try:
+                                startup_timeout = float(
+                                    server.startup_timeout_seconds
+                                    or get_live_settings().server_startup_timeout_seconds
+                                )
+                                RuntimeSupervisor.start_for(
+                                    server=server,
+                                    provider=provider,
+                                    handle=handle,
+                                    repo_get=lambda s_id: sql_get_server(s_id),
+                                    repo_save=lambda s: sql_save_server(s),
+                                    startup_timeout=startup_timeout,
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "Failed to attach supervisor for STARTING server %s "
+                                    "in reconciliation: %s",
+                                    sid,
+                                    exc,
+                                )
+                        results.append(
+                            {
+                                "server_id": sid,
+                                "old_status": old_status,
+                                "new_status": "starting",
+                                "action": "kept_starting",
+                                "reason": "runtime alive but still booting",
+                            }
+                        )
                 else:
                     logger.info(
                         "Server %s was STARTING but no runtime — marking CRASHED",

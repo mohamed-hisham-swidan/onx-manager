@@ -67,6 +67,8 @@ class RuntimeSupervisor:
             )
             else None
         )
+        self._initial_running: bool = server.status == ServerStatus.RUNNING
+        self._startup_verified: bool = self._initial_running
         self._initial_ready_at_wall: float | None = persisted_running_start
         self._ready_at_wall: float | None = persisted_running_start
         self._running_persisted: bool = False
@@ -109,6 +111,7 @@ class RuntimeSupervisor:
         self._stop_event.clear()
         self._started_at = time.monotonic()
         self._start_duration = None
+        self._startup_verified = self._initial_running
         self._ready_at_wall = self._initial_ready_at_wall
         self._last_heartbeat = time.time()
         self._active = True
@@ -213,6 +216,7 @@ class RuntimeSupervisor:
             )
 
     async def _persist_running_transition(self, ready_reason: str = "") -> bool:
+        self._startup_verified = True
         backoffs = [0.5, 1.0, 2.0]
         for attempt in range(len(backoffs)):
             try:
@@ -300,6 +304,17 @@ class RuntimeSupervisor:
         return False
 
     async def _verify_startup(self) -> None:
+        if self._startup_verified:
+            alive = await self._provider.verify_process(self._handle)
+            if not alive and not self._stop_event.is_set():
+                diag = await self._provider.collect_diagnostics(self._handle)
+                if not diag.failure_code:
+                    diag.failure_code = FailureCode.RUNTIME_PROCESS_LOST
+                if not diag.failure_reason:
+                    diag.failure_reason = "Process died during startup verification"
+                await self._handle_crash(diag)
+            return
+
         deadline = self._started_at + self._startup_timeout
         iteration = 0
         while time.monotonic() < deadline:
@@ -313,6 +328,7 @@ class RuntimeSupervisor:
             )
             if ready:
                 elapsed = time.monotonic() - self._started_at
+                self._startup_verified = True
                 self._start_duration = elapsed
                 self._ready_at_wall = self._initial_ready_at_wall or time.time()
                 self._last_heartbeat = time.time()
@@ -362,13 +378,23 @@ class RuntimeSupervisor:
         elapsed = time.monotonic() - self._started_at
         alive = await self._provider.verify_process(self._handle)
         if alive:
+            # Never falsely promote a slow-booting server to RUNNING just because the
+            # container/process is alive. Keep it STARTING while _health_check monitors
+            # for genuine boot readiness (Done! marker or live SLP response).
             logger.info(
-                'Server "%s" startup deadline elapsed=%.1fs but process still alive — continuing sid=%s',
+                'Server "%s" still starting after %.1fs (taking longer than usual) '
+                "— keeping STARTING while monitoring for readiness sid=%s",
                 self._server_name,
                 elapsed,
                 self._server_id,
             )
-            await self._persist_running_transition(ready_reason="deadline continue")
+            add_timeline_milestone(
+                None,
+                f"Still starting after {elapsed:.0f}s (taking longer than usual) "
+                "— awaiting readiness",
+                self._server_name,
+                self._server_id,
+            )
             return
         diag = await self._provider.collect_diagnostics(self._handle)
         log_crash_diagnostics(
@@ -387,6 +413,41 @@ class RuntimeSupervisor:
         )
         diag.startup_duration = elapsed
         await self._handle_crash(diag)
+
+    async def _check_delayed_slp_readiness(self) -> bool:
+        meta = (
+            self._handle.metadata
+            if hasattr(self._handle, "metadata") and self._handle.metadata
+            else {}
+        )
+        port = meta.get("port")
+        if not isinstance(port, int) or isinstance(port, bool) or port <= 0:
+            return False
+        prov_type = getattr(self._provider, "provider_type", "")
+        meta_host = meta.get("host") if isinstance(meta.get("host"), str) else None
+        if prov_type != "docker" and not meta_host:
+            return False
+        probe_host = meta_host or "127.0.0.1"
+        if prov_type == "docker":
+            try:
+                live_addr = await self._provider.get_address(self._handle)
+                if isinstance(live_addr, str) and live_addr.strip():
+                    probe_host = live_addr.strip()
+            except Exception:
+                pass
+        from app.modules.server.infrastructure.signal_detection import (
+            check_runtime_boot_readiness,
+        )
+
+        return await check_runtime_boot_readiness(
+            provider=None,
+            handle=None,
+            server_dir=None,
+            host=probe_host,
+            port=port,
+            since=None,
+            slp_timeout=1.0,
+        )
 
     async def _health_check(self) -> None:
         try:
@@ -454,6 +515,37 @@ class RuntimeSupervisor:
                     self._active = False
                     self._stop_event.set()
                 return
+            if not self._startup_verified:
+                ready = await self._provider.wait_ready(
+                    server_id=self._server_id,
+                    handle=self._handle,
+                    timeout=0.1,
+                )
+                if not ready:
+                    ready = await self._check_delayed_slp_readiness()
+                if ready:
+                    elapsed = time.monotonic() - self._started_at
+                    self._startup_verified = True
+                    self._start_duration = elapsed
+                    self._ready_at_wall = self._initial_ready_at_wall or time.time()
+                    logger.info(
+                        'Server "%s" ready after %.1fs (delayed boot) — sid=%s',
+                        self._server_name,
+                        elapsed,
+                        self._server_id,
+                    )
+                    add_timeline_milestone(
+                        None,
+                        "Delayed startup verification passed",
+                        self._server_name,
+                        self._server_id,
+                    )
+                    await self._persist_running_transition(
+                        ready_reason="delayed startup verified"
+                    )
+                self._last_heartbeat = time.time()
+                return
+
             if not self._running_persisted:
                 await self._persist_running_transition(ready_reason="health_check_self_heal")
             self._last_heartbeat = time.time()

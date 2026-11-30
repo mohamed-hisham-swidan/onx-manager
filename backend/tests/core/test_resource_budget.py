@@ -72,7 +72,7 @@ class TestOsReserveAndCgroupDetection:
         assert ovr_ram == 6144
         assert ovr_cpu == 3.0
 
-    def test_cgroup_limits_cap_host_capacity(self, tmp_path: Path, monkeypatch) -> None:
+    def test_cgroup_limits_cap_host_capacity(self, monkeypatch) -> None:
         mem = SimpleNamespace(total=64 * 1024 * 1024 * 1024)
         monkeypatch.setattr("psutil.virtual_memory", lambda: mem)
         monkeypatch.setattr("os.cpu_count", lambda: 16)
@@ -117,7 +117,7 @@ class TestHostBudgetAdmissionAndApi:
             database._engine = None
             database._session_factory = None
 
-    async def test_endpoint_counts_servers_and_branch_runtimes(self, isolated_budget_env) -> None:
+    async def test_endpoint_counts_servers_and_branch_runtimes(self, isolated_budget_env) -> None:  # noqa: ARG002
         async with database._session_factory() as session:
             session.add_all(
                 [
@@ -216,8 +216,51 @@ class TestHostBudgetAdmissionAndApi:
             assert res2.json()["available_ram_mb"] == 0
             update_settings({"host_ram_reserve_mb": 0, "host_cpu_reserve": 0.0})
 
+    async def test_get_budget_exposes_fail_safe_host_telemetry(
+        self, isolated_budget_env  # noqa: ARG002
+    ) -> None:
+        fake_usage = SimpleNamespace(total=1000, used=400, free=600)
+        fake_vm = SimpleNamespace(total=10240 * 1024 * 1024, used=2048 * 1024 * 1024)
+        async with database._session_factory() as session:
+            with (
+                patch.object(rb_mod.shutil, "disk_usage", return_value=fake_usage),
+                patch.object(rb_mod.psutil, "cpu_percent", return_value=12.34),
+                patch.object(rb_mod.psutil, "virtual_memory", return_value=fake_vm),
+            ):
+                budget = await ResourceBudgetService.get_budget(session)
+
+        data = budget.to_dict()
+        for key in (
+            "disk_path",
+            "disk_total_bytes",
+            "disk_used_bytes",
+            "disk_free_bytes",
+            "host_cpu_percent",
+            "host_ram_used_mb",
+        ):
+            assert key in data
+        assert data["disk_path"] is not None
+        assert data["disk_total_bytes"] == 1000
+        assert data["disk_used_bytes"] == 400
+        assert data["disk_free_bytes"] == 600
+        assert data["host_cpu_percent"] == 12.3
+        assert data["host_ram_used_mb"] == 2048
+
+    async def test_get_budget_disk_probe_failure_is_fail_safe(
+        self, isolated_budget_env  # noqa: ARG002
+    ) -> None:
+        async with database._session_factory() as session:
+            with patch.object(rb_mod.shutil, "disk_usage", side_effect=OSError("boom")):
+                budget = await ResourceBudgetService.get_budget(session)
+
+        assert budget.disk_path is None
+        assert budget.disk_total_bytes is None
+        assert budget.disk_used_bytes is None
+        assert budget.disk_free_bytes is None
+        assert budget.to_dict()["disk_total_bytes"] is None
+
     async def test_create_and_start_server_enforce_budget_and_release_on_stop(
-        self, isolated_budget_env, tmp_path: Path
+        self, isolated_budget_env, tmp_path: Path  # noqa: ARG002
     ) -> None:
         bus = EventBus()
         create_handler = CreateServerHandler(bus)

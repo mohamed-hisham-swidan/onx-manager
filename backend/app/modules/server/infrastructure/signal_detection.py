@@ -9,13 +9,16 @@ Pure DB-free functions and async polling loop unifying:
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import logging
 import re
 import subprocess
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from app.modules.health.infrastructure.crash_analyzer import PatternCrashAnalyzer
 
@@ -24,7 +27,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_BOOT_MARKERS: tuple[str, ...] = ("Done (",)
 ANSI_ESCAPE_RE: re.Pattern[str] = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 DONE_BOOT_LINE_PATTERN = (
-    r"^.*?\bINFO\b.*?: (?:Done \([0-9.,]+s\)!(?: For help, type [\"']help[\"'])?|Listening on /)"
+    r"^(?!.*\[modloading-worker\b).*?\bINFO\b\]?(?:\s*\[[^\]]*\])*[^\S\r\n]*:?[^\S\r\n]+"
+    r"(?:Done \([0-9.,]+s\)!(?:[^\S\r\n]+For help, type [\"']?help[\"']?)?|Listening on /)"
 )
 DONE_BOOT_LINE_RE: re.Pattern[str] = re.compile(
     DONE_BOOT_LINE_PATTERN, re.MULTILINE
@@ -319,3 +323,78 @@ async def poll_boot_signals(
             )
 
         await asyncio.sleep(poll_interval)
+
+
+def resolve_boot_cutoff(server: Any) -> datetime | None:
+    """Resolve a conservative UTC cutoff timestamp for the current boot attempt."""
+    runtime = getattr(server, "runtime", None)
+    raw_start = getattr(runtime, "start_time", None) if runtime is not None else None
+    if isinstance(raw_start, (int, float)) and raw_start > 0:
+        with contextlib.suppress(OSError, OverflowError, ValueError):
+            return datetime.fromtimestamp(float(raw_start), tz=UTC) - timedelta(seconds=5)
+
+    updated_at = getattr(server, "updated_at", None)
+    if isinstance(updated_at, datetime):
+        dt = updated_at if updated_at.tzinfo is not None else updated_at.replace(tzinfo=UTC)
+        return dt - timedelta(seconds=5)
+    return None
+
+
+async def check_runtime_boot_readiness(
+    *,
+    provider: Any = None,
+    handle: Any = None,
+    server_dir: str | Path | None = None,
+    host: str = "127.0.0.1",
+    port: int | None = None,
+    since: datetime | None = None,
+    slp_timeout: float = 1.5,
+) -> bool:
+    """Return True only when genuine boot-ready evidence exists.
+
+    Checks:
+    1. Provider console logs against ``DONE_BOOT_LINE_RE``.
+    2. Fresh ``<server_dir>/logs/latest.log`` (only when *since* is given) against
+       ``DONE_BOOT_LINE_RE``.
+    3. Live Minecraft Server List Ping (SLP) probe on ``host:port``.
+    """
+    if provider is not None and handle is not None:
+        console_fn = getattr(provider, "console", None)
+        if callable(console_fn):
+            try:
+                raw_logs = console_fn(handle, tail=200)
+                if inspect.isawaitable(raw_logs):
+                    raw_logs = await raw_logs
+                if isinstance(raw_logs, (str, list)) and matches_boot_done_regex(raw_logs):
+                    return True
+            except Exception as exc:
+                logger.debug("Boot readiness console check failed: %s", exc)
+
+    if server_dir and since is not None:
+        log_path = Path(server_dir) / "logs" / "latest.log"
+        if log_path.is_file() and _mtime_at_or_after(log_path, since):
+            try:
+                content = log_path.read_text(encoding="utf-8", errors="replace")
+                if matches_boot_done_regex(content):
+                    return True
+            except Exception as exc:
+                logger.debug("Boot readiness latest.log check failed: %s", exc)
+
+    if port is not None and isinstance(port, int) and not isinstance(port, bool) and port > 0:
+        from app.modules.versioning.infrastructure.mc_slp import probe_minecraft_slp
+
+        probe_host = (host or "").strip()
+        if not probe_host or probe_host in ("0.0.0.0", "::", "*"):
+            probe_host = "127.0.0.1"
+        try:
+            slp_res = await probe_minecraft_slp(
+                probe_host,
+                port,
+                timeout_seconds=slp_timeout,
+            )
+            if slp_res.reachable:
+                return True
+        except Exception as exc:
+            logger.debug("Boot readiness SLP probe failed on %s:%s: %s", probe_host, port, exc)
+
+    return False

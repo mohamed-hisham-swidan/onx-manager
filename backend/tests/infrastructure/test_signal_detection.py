@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -270,3 +270,96 @@ async def test_poll_boot_signals_timeout() -> None:
     assert result.passed is False
     assert result.failure_reason is not None
     assert "Server did not complete boot within" in result.failure_reason
+
+
+def test_mod_loading_lines_do_not_trigger_boot_done_detection() -> None:
+    from app.modules.server.infrastructure.signal_detection import matches_boot_done_regex
+
+    false_positive_candidates = [
+        (
+            "[07:11:05] [modloading-worker-0/INFO] [de.ke.ko.Konkrete/]: "
+            "[KONKRETE] Server-side modules initialized and ready to use!"
+        ),
+        (
+            "[07:11:38] [modloading-worker-0/INFO] [co.pi.pi.Pixelmon/]: "
+            "Started the async storage scheduler."
+        ),
+        (
+            "[07:10:01] [main/INFO] [LaunchServiceHandler/MODLAUNCHER]: "
+            "Launching target 'forgeserver' with arguments [nogui]"
+        ),
+        "[07:11:20] [modloading-worker-0/INFO] [SomeMod/]: Done (1.2s)!",
+        "[07:11:21] [Server thread/INFO]: Done (loading 42 recipes)",
+        "[07:11:22] [Server thread/INFO]: [SomeMod] Done (1.2s)!",
+    ]
+    for line in false_positive_candidates:
+        assert matches_boot_done_regex(line) is False, f"False positive on: {line}"
+        assert check_log_markers(line, use_strict_done_regex=True) is False
+
+
+def test_genuine_server_ready_lines_trigger_boot_done_detection() -> None:
+    from app.modules.server.infrastructure.signal_detection import matches_boot_done_regex
+
+    genuine_lines = [
+        (
+            "[07:13:45] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: "
+            'Done (142.345s)! For help, type "help"'
+        ),
+        '[12:34:56 INFO]: Done (42.123s)! For help, type "help"',
+        "[12:34:56] [Server thread/INFO]: Done (42.123s)! For help, type 'help'",
+        "[00:00:01 INFO]: Done (1.23s)!",
+        "12:34:56 [INFO] Listening on /0.0.0.0:25577",
+    ]
+    for line in genuine_lines:
+        assert matches_boot_done_regex(line) is True, f"Missed genuine ready line: {line}"
+        assert check_log_markers(line, use_strict_done_regex=True) is True
+
+
+@pytest.mark.asyncio
+async def test_docker_wait_ready_ignores_modloading_false_positives(tmp_path: Path) -> None:
+    from app.modules.server.infrastructure.providers.base import ServerHandle
+    from app.modules.server.infrastructure.providers.docker import DockerProvider
+
+    provider = DockerProvider()
+    srv_dir = tmp_path / "srv-neoforge"
+    srv_dir.mkdir()
+    handle = ServerHandle(
+        provider="docker",
+        server_id="test-neoforge",
+        external_id="onx-test-neoforge",
+        metadata={"root_path": str(srv_dir)},
+    )
+
+    mod_logs = "\n".join(
+        [
+            (
+                "[07:10:01] [main/INFO] [LaunchServiceHandler/MODLAUNCHER]: "
+                "Launching target 'forgeserver' with arguments [nogui]"
+            ),
+            (
+                "[07:11:05] [modloading-worker-0/INFO] [de.ke.ko.Konkrete/]: "
+                "[KONKRETE] Server-side modules initialized and ready to use!"
+            ),
+            "[07:11:20] [modloading-worker-0/INFO] [SomeMod/]: Done (loading 42 recipes)",
+            (
+                "[07:11:38] [modloading-worker-0/INFO] [co.pi.pi.Pixelmon/]: "
+                "Started the async storage scheduler."
+            ),
+        ]
+    )
+
+    with patch.object(provider, "_docker_command", AsyncMock()) as mock_cmd:
+        async def _docker_cmd(*args: object) -> tuple[int, str]:
+            if "logs" in args:
+                return (0, mod_logs)
+            if "inspect" in args:
+                return (0, "running 0 false\n")
+            return (0, "")
+
+        mock_cmd.side_effect = _docker_cmd
+        ready = await provider.wait_ready(
+            server_id="test-neoforge",
+            handle=handle,
+            timeout=0.05,
+        )
+        assert ready is False

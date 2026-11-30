@@ -128,12 +128,12 @@ class TestStaleStartupDeadline:
                 startup_timeout=0.3,
             )
 
-            # Run #1
+            # Run #1: deadline expires while still booting -> remains STARTING (not falsely RUNNING)
             t1_start = current_time
             await supervisor._verify_startup()
             t1_duration = current_time - t1_start
             assert t1_duration >= 0.3
-            assert mock_server.status == ServerStatus.RUNNING
+            assert mock_server.status == ServerStatus.STARTING
 
             # Advance simulated time between runs (e.g. server offline for 15s)
             current_time += 15.0
@@ -153,7 +153,7 @@ class TestStaleStartupDeadline:
             await supervisor._verify_startup()
             t2_duration = current_time - t2_start
 
-            assert mock_server.status == ServerStatus.RUNNING
+            assert mock_server.status == ServerStatus.STARTING
             # On HEAD: _started_at was NOT updated in start(), so deadline is still
             # 1000.0 + 0.3 = 1000.3, which expired at 1015.0. _verify_startup exits
             # immediately with t2_duration = 0.0s.
@@ -162,6 +162,11 @@ class TestStaleStartupDeadline:
                 f"t1_duration={t1_duration:.2f}s (expected fresh ~0.3s window)"
             )
             assert abs(t2_duration - t1_duration) < 0.15
+
+            # Once wait_ready reports True during delayed health check, it promotes to RUNNING
+            provider.wait_ready = AsyncMock(return_value=True)
+            await supervisor._health_check()
+            assert mock_server.status == ServerStatus.RUNNING
 
     async def test_start_for_reuse_does_not_keep_old_handle(
         self, mock_server: Server, handle_run1: ServerHandle, handle_run2: ServerHandle

@@ -134,6 +134,81 @@ class TestReconciliation:
         assert results[0]["action"] == "repaired"
         assert results[0]["new_status"] == "crashed"
 
+    async def test_starting_server_alive_without_done_or_slp_stays_starting(self):
+        from app.modules.server.application.supervisor import RuntimeSupervisor
+        from app.modules.versioning.infrastructure.mc_slp import SlpProbeResult
+
+        server = _make_server("s1", ServerStatus.STARTING)
+        repo = MagicMock()
+        repo.list = AsyncMock(return_value=[server])
+        repo.save = AsyncMock()
+
+        mock_provider = MagicMock()
+        mock_provider.status = AsyncMock(return_value=ServerRuntimeStatus.RUNNING)
+        mock_provider.console = AsyncMock(
+            return_value=[
+                (
+                    "[07:11:05] [modloading-worker-0/INFO] [de.ke.ko.Konkrete/]: "
+                    "[KONKRETE] Server-side modules initialized and ready to use!"
+                ),
+                (
+                    "[07:11:38] [modloading-worker-0/INFO] [co.pi.pi.Pixelmon/]: "
+                    "Started the async storage scheduler."
+                ),
+            ]
+        )
+
+        with (
+            patch(
+                "app.modules.server.application.reconciliation.provider_factory.get",
+                return_value=mock_provider,
+            ),
+            patch(
+                "app.modules.versioning.infrastructure.mc_slp.probe_minecraft_slp",
+                AsyncMock(return_value=SlpProbeResult(reachable=False, error="Connection refused")),
+            ),
+            patch.object(RuntimeSupervisor, "get_for", return_value=None),
+            patch.object(RuntimeSupervisor, "start_for") as mock_start_for,
+        ):
+            results = await reconcile_servers(repo)
+
+        assert len(results) == 1
+        assert results[0]["action"] == "kept_starting"
+        assert results[0]["new_status"] == "starting"
+        assert server.status == ServerStatus.STARTING
+        repo.save.assert_not_called()
+        mock_start_for.assert_called_once()
+
+    async def test_starting_server_with_done_log_corrected_to_running(self):
+        server = _make_server("s1", ServerStatus.STARTING)
+        repo = MagicMock()
+        repo.list = AsyncMock(return_value=[server])
+        repo.save = AsyncMock()
+
+        mock_provider = MagicMock()
+        mock_provider.status = AsyncMock(return_value=ServerRuntimeStatus.RUNNING)
+        mock_provider.console = AsyncMock(
+            return_value=[
+                (
+                    "[07:13:45] [Server thread/INFO] "
+                    "[net.minecraft.server.dedicated.DedicatedServer/]: "
+                    'Done (142.345s)! For help, type "help"'
+                )
+            ]
+        )
+
+        with patch(
+            "app.modules.server.application.reconciliation.provider_factory.get",
+            return_value=mock_provider,
+        ):
+            results = await reconcile_servers(repo)
+
+        assert len(results) == 1
+        assert results[0]["action"] == "corrected"
+        assert results[0]["new_status"] == "running"
+        assert server.status == ServerStatus.RUNNING
+        repo.save.assert_called_once()
+
     async def test_stopping_server_marked_stopped(self):
         server = _make_server("s1", ServerStatus.STOPPING)
         repo = MagicMock()
@@ -475,6 +550,62 @@ class TestFilesystemReconciliationNameDrift:
         assert result.total_updated == 0
         assert result.total_unchanged == 1
         assert server.name == "Custom DB Server Name"
+        repo.save.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_reconciliation_ignores_unknown_server_placeholder_in_properties(
+        self, tmp_path
+    ) -> None:
+        from app.modules.server.application.services.filesystem_reconciliation import (
+            FilesystemReconciliationService,
+        )
+
+        data_dir = tmp_path / "servers"
+        data_dir.mkdir(parents=True, exist_ok=True)
+
+        sid = "b2c3d4e5f60718293a4b5c6d7e8f9011"
+        server_dir = data_dir / sid
+        server_dir.mkdir(parents=True, exist_ok=True)
+        # Purpur/Paper/Bukkit writes server-name=Unknown Server by default
+        (server_dir / "server.properties").write_text(
+            "server-name=Unknown Server\nserver-port=25565\nmotd=A Minecraft Server\n",
+            encoding="utf-8",
+        )
+        (server_dir / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+        (server_dir / "server.jar").write_bytes(b"fake jar content")
+
+        identity_dir = server_dir / ".mcsmanager"
+        identity_dir.mkdir(parents=True, exist_ok=True)
+        (identity_dir / "server.json").write_text(
+            f'{{"version": 1, "uid": "{sid}", "created_at": "2026-08-19T00:00:00Z", "manager": "mcs", "schema_version": 1}}',
+            encoding="utf-8",
+        )
+
+        server = _make_server(sid, ServerStatus.STOPPED, name="my smp")
+        server._deployment = ServerDeployment(
+            location_type=LocationType.LOCAL,
+            root_path=str(server_dir),
+            working_directory=".",
+            startup_jar="server.jar",
+        )
+
+        repo = MagicMock()
+        repo.list = AsyncMock(return_value=[server])
+        repo.save = AsyncMock()
+
+        mock_settings = MagicMock()
+        mock_settings.servers_data_dir = str(data_dir)
+
+        service = FilesystemReconciliationService(repo=repo)
+        with patch(
+            "app.modules.server.application.services.filesystem_reconciliation.AppSettings",
+            return_value=mock_settings,
+        ):
+            result = await service.reconcile()
+
+        assert result.total_updated == 0
+        assert result.total_unchanged == 1
+        assert server.name == "my smp"
         repo.save.assert_not_called()
 
 

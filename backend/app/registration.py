@@ -409,11 +409,13 @@ def _register_event_handlers(event_bus: EventBus) -> None:
     crash_handler = HandleServerCrashHandler(event_bus)
     event_bus.subscribe("ServerCrashedEvent", crash_handler, timeout=60.0)
 
-    # Health signal handler — three subscriptions, global 10 s timeout.
+    # Health signal handler — failure signals + clean lifecycle recovery.
     health_handler = HealthSignalHandler(event_bus)
     event_bus.subscribe("RuntimeHealthSignalEvent", health_handler)
     event_bus.subscribe("IntegrityCheckFailedEvent", health_handler)
     event_bus.subscribe("CrashClassifiedEvent", health_handler)
+    event_bus.subscribe("ServerStartedEvent", health_handler)
+    event_bus.subscribe("ServerStoppedEvent", health_handler)
 
     # Activity log subscriber (Feature 4 - Change History Log)
     activity_subscriber = ActivityEventSubscriber(SQLActivityRepository())
