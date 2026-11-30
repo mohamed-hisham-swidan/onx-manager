@@ -6,6 +6,7 @@ const { pathToFileURL } = require("node:url");
 const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell } = require("electron");
 
 const { LocalBackendManager, probePanelEndpoint } = require("./backendManager");
+const { buildContextMenuTemplate } = require("./contextMenu");
 const {
   loadStore,
   removeRemote,
@@ -78,6 +79,13 @@ function createWindow() {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.show();
     }
+  });
+
+  mainWindow.webContents.on("context-menu", (_event, params) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const template = buildContextMenuTemplate(params);
+    if (template.length === 0) return;
+    Menu.buildFromTemplate(template).popup({ window: mainWindow });
   });
 
   mainWindow.webContents.on("before-input-event", (event, input) => {
