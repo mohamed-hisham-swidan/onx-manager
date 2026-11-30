@@ -12,7 +12,7 @@ import re
 import shutil
 import uuid
 import zipfile
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
@@ -54,6 +54,7 @@ from app.core.exceptions import (
     CurseForgeApiKeyMissingError,
     DownloadError,
     InfrastructureError,
+    InvalidJarError,
     ManualDownloadRequiredError,
     ModpackFormatError,
     NotFoundError,
@@ -70,6 +71,7 @@ from app.modules.operations.application.services.operation_service import (
     get_operation_service,
 )
 from app.modules.operations.domain.enums import OperationType
+from app.modules.plugin.infrastructure.jar_metadata_parser import parse_jar_metadata
 from app.modules.server.infrastructure.models import ServerModel
 from app.modules.versioning.application.lockfile_service import LockfileService
 from app.modules.versioning.application.modpack_lockfile_builder import (
@@ -125,11 +127,19 @@ from app.modules.versioning.infrastructure.git_merge import GitMergeService
 from app.modules.versioning.infrastructure.git_repository import GitRepositoryService
 from app.modules.versioning.infrastructure.git_save_commit import GitSaveCommitService
 from app.modules.versioning.infrastructure.lec_builder import LecBuilder
-from app.modules.versioning.infrastructure.lec_store import LecStore
+from app.modules.versioning.infrastructure.lec_store import (
+    LecStore,
+    _remove_tree,
+)
+from app.modules.versioning.infrastructure.lec_store import (
+    _unix_args_relpath as lec_unix_args_relpath,
+)
 from app.modules.versioning.infrastructure.models import LoaderEnvCacheEntryModel
 from app.modules.versioning.infrastructure.modpack_parser import (
     InstallPlan,
+    InstallPlanFile,
     parse_mrpack,
+    replace_plan,
 )
 from app.modules.versioning.infrastructure.panel_secret_store import resolve_curseforge_api_key
 from app.modules.versioning.infrastructure.refresh_journal import RefreshJournalRepository
@@ -799,6 +809,76 @@ async def _download_modrinth_plan_files(
     return downloaded
 
 
+def _is_addon_jar_path(relpath: str) -> bool:
+    lower = relpath.lower()
+    return lower.endswith(".jar") and (
+        lower.startswith("mods/") or lower.startswith("plugins/")
+    )
+
+
+def _filter_downloaded_client_only_jars(
+    plan: InstallPlan,
+    cas: ArtifactCas,
+    downloaded: Mapping[str, VerifiedDownloadResult],
+) -> tuple[InstallPlan, list[str]]:
+    """Drop downloaded mod/plugin JARs whose JAR descriptor declares client-only."""
+    kept_files: list[InstallPlanFile] = []
+    dropped_paths: list[str] = []
+    skipped_client = list(plan.skipped_client_files)
+
+    for plan_file in plan.files:
+        if not _is_addon_jar_path(plan_file.path):
+            kept_files.append(plan_file)
+            continue
+        verified = downloaded.get(plan_file.path)
+        sha256 = verified.sha256 if verified is not None else plan_file.sha256
+        if not sha256 or not cas.has(sha256):
+            kept_files.append(plan_file)
+            continue
+        try:
+            with cas.open_blob(sha256) as fh:
+                jar_bytes = fh.read()
+            meta = parse_jar_metadata(
+                jar_bytes, preferred_server_type=plan.loader_id
+            )
+        except InvalidJarError:
+            kept_files.append(plan_file)
+            continue
+        except Exception as exc:
+            logger.debug(
+                "JAR metadata inspection skipped for %s (%s: %s)",
+                plan_file.path,
+                type(exc).__name__,
+                exc,
+            )
+            kept_files.append(plan_file)
+            continue
+
+        if meta.is_client_only:
+            dropped_paths.append(plan_file.path)
+            if plan_file.path not in skipped_client:
+                skipped_client.append(plan_file.path)
+            logger.warning(
+                "skipped_client_jar_on_install path=%s mod_id=%s",
+                plan_file.path,
+                meta.mod_id,
+            )
+            continue
+        kept_files.append(plan_file)
+
+    if not dropped_paths:
+        return plan, []
+
+    return (
+        replace_plan(
+            plan,
+            files=kept_files,
+            skipped_client_files=skipped_client,
+        ),
+        dropped_paths,
+    )
+
+
 def _commit_advanced_modpack_install(
     layout: HostStateLayout,
     *,
@@ -1272,6 +1352,8 @@ async def install_modpack(
         extra_hosts = _server_allowlist(server)
         server_mode = str(getattr(server, "mode", "simple") or "simple").lower()
         raw_root = getattr(server, "root_path", None)
+        initial_server_mc = str(getattr(server, "minecraft_version", "") or "")
+        initial_server_loader = str(getattr(server, "server_type", "") or "").lower()
 
     _require_posix("Modpack install is only supported on POSIX hosts in this release")
     if not raw_root:
@@ -1401,11 +1483,72 @@ async def install_modpack(
                     on_progress=_on_file,
                 )
 
+            current_plan, dropped_client_jars = _filter_downloaded_client_only_jars(
+                current_plan,
+                cas,
+                downloaded,
+            )
+            for dropped_path in dropped_client_jars:
+                await _emit_progress(
+                    82.0,
+                    f"Skipped client-only mod JAR: {dropped_path}",
+                    level="warning",
+                    context={"stage": "filtering", "skipped_file": dropped_path},
+                )
+
             candidate_lec_key = _default_lec_key(
                 current_plan,
                 explicit_lec_key=body.lec_key,
                 fabric_installer_version=body.fabric_installer_version,
             )
+            target_unix_args_rel: str | None = None
+            if current_plan.loader_id in ("forge", "neoforge", "quilt"):
+                with contextlib.suppress(Exception):
+                    target_unix_args_rel = lec_unix_args_relpath(
+                        parse_lec_key(candidate_lec_key)
+                    )
+
+            def _has_stale_loader_dirs(root: Path, expected_unix: str | None) -> bool:
+                for base_rel in (
+                    "libraries/net/neoforged/neoforge",
+                    "libraries/net/minecraftforge/forge",
+                    "libraries/org/quiltmc/quilt-loader",
+                ):
+                    base_dir = root / base_rel
+                    if base_dir.is_symlink() or not base_dir.is_dir():
+                        continue
+                    for child in base_dir.iterdir():
+                        if f"{base_rel}/{child.name}/unix_args.txt" != expected_unix:
+                            return True
+                return False
+
+            def _prune_stale_loader_dirs(root: Path, expected_unix: str | None) -> None:
+                for base_rel in (
+                    "libraries/net/neoforged/neoforge",
+                    "libraries/net/minecraftforge/forge",
+                    "libraries/org/quiltmc/quilt-loader",
+                ):
+                    base_dir = root / base_rel
+                    if base_dir.is_symlink() or not base_dir.is_dir():
+                        continue
+                    for child in list(base_dir.iterdir()):
+                        if f"{base_rel}/{child.name}/unix_args.txt" != expected_unix:
+                            _remove_tree(child)
+
+            loader_or_mc_changed = (
+                initial_server_mc != current_plan.mc_version
+                or initial_server_loader != current_plan.loader_id
+            )
+            has_target_unix = bool(
+                target_unix_args_rel and (server_root / target_unix_args_rel).is_file()
+            )
+            needs_argfile_loader = (
+                current_plan.loader_id in ("forge", "neoforge", "quilt")
+                and not lec_store.is_ready(candidate_lec_key)
+                and not has_target_unix
+                and (loader_or_mc_changed or _has_stale_loader_dirs(server_root, target_unix_args_rel))
+            )
+
             if body.build_lec and not lec_store.is_ready(candidate_lec_key):
                 await _emit_progress(
                     80.0,
@@ -1413,6 +1556,21 @@ async def install_modpack(
                     context={"stage": "lec", "lec_key": candidate_lec_key},
                 )
                 await lec_builder.ensure_lec(candidate_lec_key)
+            elif needs_argfile_loader:
+                await _emit_progress(
+                    80.0,
+                    f"Preparing {current_plan.loader_id} {current_plan.mc_version} loader runtime ({candidate_lec_key})...",
+                    context={"stage": "lec", "lec_key": candidate_lec_key},
+                )
+                try:
+                    await lec_builder.ensure_lec(candidate_lec_key)
+                except Exception as exc:
+                    logger.warning(
+                        "Best-effort LEC build for %s failed during modpack install (%s: %s)",
+                        candidate_lec_key,
+                        type(exc).__name__,
+                        exc,
+                    )
             effective_lec_key = (
                 candidate_lec_key if lec_store.is_ready(candidate_lec_key) else None
             )
@@ -1448,6 +1606,8 @@ async def install_modpack(
             )
             if lockfile.lec is not None:
                 lec_store.attach_to_target(lockfile.lec.key, server_root)
+            elif loader_or_mc_changed:
+                _prune_stale_loader_dirs(server_root, target_unix_args_rel)
             _write_safe_file(
                 server_root,
                 ".onx-manager/onx-jars.lock.json",
@@ -1472,14 +1632,72 @@ async def install_modpack(
                 writable_srv = cast(Any, srv)
                 writable_srv.minecraft_version = current_plan.mc_version
                 writable_srv.server_type = current_plan.loader_id
+                if server_mode == "simple":
+                    existing_lc: dict[str, Any] = {}
+                    raw_lc = getattr(writable_srv, "launch_config_json", None)
+                    if isinstance(raw_lc, str) and raw_lc.strip():
+                        with contextlib.suppress(ValueError, TypeError):
+                            parsed_lc = json.loads(raw_lc)
+                            if isinstance(parsed_lc, dict):
+                                existing_lc = parsed_lc
+                    if (
+                        target_unix_args_rel
+                        and (server_root / target_unix_args_rel).is_file()
+                    ):
+                        existing_lc["java_executable"] = existing_lc.get(
+                            "java_executable", "java"
+                        )
+                        existing_lc["startup_command"] = [
+                            "java",
+                            "@user_jvm_args.txt",
+                            f"@{target_unix_args_rel}",
+                            "nogui",
+                        ]
+                        existing_lc.setdefault("startup_jar", "server.jar")
+                        existing_lc.setdefault("jvm_flags", [])
+                        existing_lc.setdefault("environment", {})
+                        existing_lc.setdefault("working_directory", "")
+                        writable_srv.launch_config_json = json.dumps(existing_lc)
+                    elif current_plan.loader_id not in ("forge", "neoforge", "quilt") and existing_lc:
+                        existing_lc.pop("startup_command", None)
+                        writable_srv.launch_config_json = json.dumps(existing_lc)
+                    elif loader_or_mc_changed and existing_lc:
+                        # Avoid booting a stale wrong-version unix_args.txt from an earlier loader
+                        existing_lc["startup_command"] = None
+                        writable_srv.launch_config_json = json.dumps(existing_lc)
                 await session.commit()
 
+            if server_mode == "simple":
+                try:
+                    from app.modules.plugin.application.commands.reconcile_plugins import (
+                        ReconcilePluginsCommand,
+                        ReconcilePluginsHandler,
+                    )
+
+                    await ReconcilePluginsHandler(
+                        event_bus,
+                        modrinth_client=upgrade_service._modrinth_client,
+                    ).handle(ReconcilePluginsCommand(server_id=server_id))
+                except Exception as exc:
+                    logger.debug(
+                        "Post-modpack plugin reconciliation skipped (%s: %s)",
+                        type(exc).__name__,
+                        exc,
+                    )
+
+            update_fields: dict[str, Any] = {
+                "target_lec_key": effective_lec_key,
+                "target_main_sha": commit_sha,
+                "confirmed_at": _utcnow(),
+            }
+            if dropped_client_jars:
+                update_fields["plan_json"] = cast(
+                    dict[str, Any], current_plan.to_dict()
+                )
             await upgrade_service._upgrade_repo.update_status(
                 body.staged_pack_id,
                 "confirmed",
-                target_lec_key=effective_lec_key,
-                target_main_sha=commit_sha,
-                confirmed_at=_utcnow(),
+                **update_fields,
             )
             shutil.rmtree(staged_dir, ignore_errors=True)
 

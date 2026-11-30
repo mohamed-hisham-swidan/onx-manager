@@ -687,6 +687,85 @@ async def test_mrpack_inspect_and_install_simple_and_advanced_modes(p55_api: Any
 
 
 @pytest.mark.asyncio
+async def test_mrpack_install_layer2_drops_client_only_jars_when_modrinth_unavailable(
+    p55_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.core.exceptions import DownloadError
+
+    api = p55_api
+
+    def _jar(fmj: dict[str, Any]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("fabric.mod.json", json.dumps(fmj))
+        return buf.getvalue()
+
+    server_jar = _jar(
+        {"id": "lithium", "name": "Lithium", "version": "1.0.0", "environment": "*"}
+    )
+    client_env_jar = _jar(
+        {"id": "sodium", "name": "Sodium", "version": "0.6.0", "environment": "client"}
+    )
+    e4mc_jar = _jar(
+        {"id": "e4mc", "name": "e4mc", "version": "6.2.3", "environment": "*"}
+    )
+
+    files_spec = []
+    for fname, raw in (
+        ("mods/lithium.jar", server_jar),
+        ("mods/sodium.jar", client_env_jar),
+        ("mods/e4mc.jar", e4mc_jar),
+    ):
+        _, sha512, sha1 = _hashes(raw)
+        url = f"https://cdn.modrinth.com/data/{fname}/1.0/mod.jar"
+        api.download_map[url] = raw
+        files_spec.append(
+            {
+                "path": fname,
+                "hashes": {"sha1": sha1, "sha512": sha512},
+                "fileSize": len(raw),
+                "downloads": [url],
+                "env": {"server": "required", "client": "required"},
+            }
+        )
+
+    async def _failing_classify(_hashes_arg: list[str]) -> tuple:
+        raise DownloadError("https://api.modrinth.com/v2/version_files", 503)
+
+    monkeypatch.setattr(
+        "app.modules.plugin.infrastructure.providers.modrinth.ModrinthProvider.classify_client_only_jars_by_sha512",
+        lambda _self, h: _failing_classify(h),
+    )
+
+    mrpack = _make_mrpack_bytes(files=files_spec)
+    inspect_res = await api.client.post(
+        f"/api/v1/servers/{SIMPLE_SERVER_ID}/modpacks/inspect",
+        files={"file": ("fo.mrpack", mrpack, "application/zip")},
+        headers=api.headers,
+    )
+    assert inspect_res.status_code == 200, inspect_res.text
+    inspected = inspect_res.json()
+    assert "modrinth_client_check_unavailable" in inspected["plan"]["warnings"]
+    assert len(inspected["plan"]["files"]) == 3
+
+    install_res = await api.client.post(
+        f"/api/v1/servers/{SIMPLE_SERVER_ID}/modpacks/install",
+        json={"staged_pack_id": inspected["staged_pack_id"]},
+        headers=api.headers,
+    )
+    assert install_res.status_code == 200, install_res.text
+    inst = install_res.json()
+    assert inst["files_installed"] == 1
+    assert (api.simple_root / "mods" / "lithium.jar").is_file()
+    assert not (api.simple_root / "mods" / "sodium.jar").exists()
+    assert not (api.simple_root / "mods" / "e4mc.jar").exists()
+
+    lf = LockfileService(api.layout).read(SIMPLE_SERVER_ID)
+    assert lf is not None
+    assert [f.path for f in lf.files] == ["mods/lithium.jar"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("loader_type", ["paper", "vanilla"])
 async def test_modpack_inspect_and_install_reject_non_modded_loaders(
     p55_api: Any, loader_type: str

@@ -38,6 +38,8 @@ from app.core.allowlist import (
 )
 from app.core.exceptions import (
     ConflictError,
+    DownloadError,
+    DownloadTimeoutError,
     LecMissingError,
     MergeConflictError,
     NotFoundError,
@@ -45,8 +47,11 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.host_state import HostStateLayout, validate_server_segment
+from app.modules.backup.infrastructure.models import BackupJobModel
 from app.modules.plugin.infrastructure.providers.modrinth import ModrinthProvider
 from app.modules.server.application.services.jar_service import (
+    FABRIC_META_BASE_URLS,
+    get_fabric_meta_bases,
     resolve_paper_build,
 )
 from app.modules.server.infrastructure.models import ServerModel
@@ -554,6 +559,17 @@ class ModpackUpgradeService:
         if upgrade is None:
             raise NotFoundError(f"Server upgrade '{upgrade_id}' not found")
         return cast(Any, upgrade)
+
+    async def _unpin_pre_upgrade_backup(self, backup_id: str | None) -> None:
+        """Release a rollback safety pin so the backup does not stay locked forever."""
+
+        if not backup_id:
+            return
+        async with self._session_factory() as session:
+            row = await session.get(BackupJobModel, str(backup_id))
+            if row is not None and bool(row.pinned):
+                row.pinned = False
+                await session.commit()
 
     def _pre_upgrade_lockfile_backup_path(self, server_id: str, upgrade_id: str) -> Path:
         return (
@@ -1175,39 +1191,74 @@ class ModpackUpgradeService:
             )
 
             if loader_ver == "latest":
-                url = await _resolve_download_url_async("fabric", target_mc)
+                candidate_urls = [await _resolve_download_url_async("fabric", target_mc)]
             else:
                 installer_ver = "1.0.1"
-                url = (
-                    f"https://meta.fabricmc.net/v2/versions/loader/"
-                    f"{target_mc}/{loader_ver}/{installer_ver}/server/jar"
-                )
+                candidate_urls = [
+                    f"{base_url}/v2/versions/loader/{target_mc}/{loader_ver}/{installer_ver}/server/jar"
+                    for base_url in get_fabric_meta_bases(include_community_mirror=False)
+                ]
         elif loader_id == "vanilla":
             from app.modules.server.application.services.jar_service import (
                 _resolve_download_url_async,
             )
 
             url = await _resolve_download_url_async("vanilla", target_mc)
+            candidate_urls = [url]
         else:
             return None
 
-        try:
-            verified = await self._download_to_cas(
-                url,
-                self._cas,
-                expected_sha256=expected_sha256,
-                expected_size=expected_size,
-                extra_allowed_hosts=extra_allowed_hosts,
-                on_progress=on_progress,
+        if loader_id not in ("fabric", "vanilla"):
+            candidate_urls = [url]
+
+        effective_extra_hosts = tuple(
+            dict.fromkeys(
+                [
+                    *extra_allowed_hosts,
+                    *(
+                        host
+                        for host in (
+                            url.split("//", 1)[-1].split("/", 1)[0]
+                            for url in candidate_urls
+                        )
+                        if any(
+                            base.endswith(f"//{host}")
+                            for base in FABRIC_META_BASE_URLS
+                        )
+                        and host != "meta.fabricmc.net"
+                    ),
+                ]
             )
-        except TypeError:
-            verified = await self._download_to_cas(
-                url,
-                self._cas,
-                expected_sha256=expected_sha256,
-                expected_size=expected_size,
-                extra_allowed_hosts=extra_allowed_hosts,
-            )
+        )
+
+        verified = None
+        last_dl_err: Exception | None = None
+        for idx, candidate_url in enumerate(candidate_urls):
+            try:
+                try:
+                    verified = await self._download_to_cas(
+                        candidate_url,
+                        self._cas,
+                        expected_sha256=expected_sha256,
+                        expected_size=expected_size,
+                        extra_allowed_hosts=effective_extra_hosts,
+                        on_progress=on_progress,
+                    )
+                except TypeError:
+                    verified = await self._download_to_cas(
+                        candidate_url,
+                        self._cas,
+                        expected_sha256=expected_sha256,
+                        expected_size=expected_size,
+                        extra_allowed_hosts=effective_extra_hosts,
+                    )
+                break
+            except (DownloadError, DownloadTimeoutError, TimeoutError, OSError) as exc:
+                last_dl_err = exc
+                if idx + 1 >= len(candidate_urls):
+                    raise
+        if verified is None and last_dl_err is not None:
+            raise last_dl_err
         return LockfileFile(
             path="server.jar",
             sha256=verified.sha256,
@@ -1994,6 +2045,7 @@ class ModpackUpgradeService:
                     error_code=None,
                     error_message=reason[:512],
                 )
+                await self._unpin_pre_upgrade_backup(upgrade.pre_upgrade_backup_id)
                 return None
             raise ValidationError("Upgrade has no refresh journal id", field="journal_id")
 
@@ -2013,9 +2065,11 @@ class ModpackUpgradeService:
         await self._upgrade_repo.update_status(
             upgrade_id,
             "rolled_back",
+            pinned_until_confirm=False,
             rolled_back_at=_utcnow(),
             error_message=reason[:512],
         )
+        await self._unpin_pre_upgrade_backup(upgrade.pre_upgrade_backup_id)
         return res
 
 

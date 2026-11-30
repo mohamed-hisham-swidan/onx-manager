@@ -70,6 +70,7 @@ JAR_DOWNLOAD_SOCK_READ_TIMEOUT: int = 30
 JAR_DOWNLOAD_CONNECT_TIMEOUT: int = 15
 JAR_DOWNLOAD_TIMEOUT: int = 120  # backward-compatibility alias
 JAR_MIN_SIZE_BYTES: int = 1_048_576
+FABRIC_MIN_JAR_SIZE_BYTES: int = 64 * 1024
 JAR_MAX_RETRIES: int = 2
 JAR_MAGIC_BYTES: bytes = b"PK\x03\x04"
 
@@ -78,6 +79,20 @@ VANILLA_MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_
 PAPER_PROJECT_URL = "https://fill.papermc.io/v3/projects/paper"
 PAPER_BUILDS_URL = "https://fill.papermc.io/v3/projects/paper/versions/{version}/builds"
 
+FABRIC_META_BASE_URLS: tuple[str, ...] = (
+    "https://meta.fabricmc.net",
+    "https://meta2.fabricmc.net",
+    "https://meta3.fabricmc.net",
+)
+FABRIC_METADATA_FALLBACK_URLS: tuple[str, ...] = (
+    *FABRIC_META_BASE_URLS,
+    "https://bmclapi2.bangbang93.com/fabric-meta",
+)
+FABRIC_MAVEN_BASE_URLS: tuple[str, ...] = (
+    "https://maven.fabricmc.net",
+    "https://maven2.fabricmc.net",
+    "https://maven3.fabricmc.net",
+)
 FABRIC_LOADER_URL = "https://meta.fabricmc.net/v2/versions/loader/{version}"
 
 QUILT_GAME_VERSIONS_URL = "https://meta.quiltmc.org/v3/versions/game"
@@ -91,6 +106,9 @@ FORGE_MAVEN_METADATA_URL = (
 )
 
 FORGE_MAVEN_BASE_URL = "https://maven.minecraftforge.net/net/minecraftforge/forge"
+FORGE_PROMOTIONS_URL = (
+    "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json"
+)
 
 NEOFORGE_MAVEN_METADATA_URL = (
     "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml"
@@ -264,21 +282,58 @@ async def fetch_purpur_versions() -> list[str]:
         return []
 
 
+def get_fabric_meta_bases(*, include_community_mirror: bool = False) -> list[str]:
+    """Return Fabric Meta base URLs ordered with the most recently working host first."""
+    candidates = list(
+        FABRIC_METADATA_FALLBACK_URLS if include_community_mirror else FABRIC_META_BASE_URLS
+    )
+    cached = _get_cached_metadata("fabric_meta_base")
+    if cached:
+        preferred = str(cached[0])
+        if preferred in candidates:
+            candidates.remove(preferred)
+            candidates.insert(0, preferred)
+    return candidates
+
+
+def _remember_fabric_meta_base(base_url: str) -> None:
+    if base_url in FABRIC_META_BASE_URLS:
+        _set_cached_metadata("fabric_meta_base", [base_url])
+
+
 async def fetch_fabric_versions() -> list[str]:
-    try:
-        async with (
-            aiohttp.ClientSession() as session,
-            session.get(
-                "https://meta.fabricmc.net/v2/versions/game",
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as resp,
-        ):
-            if resp.status != 200:
-                return []
-            data = await resp.json()
-            return [v["version"] for v in data if v.get("stable")]
-    except (TimeoutError, aiohttp.ClientError, ValueError):
-        return []
+    timeout = aiohttp.ClientTimeout(total=10, connect=3, sock_connect=3, sock_read=8)
+    for base_url in get_fabric_meta_bases(include_community_mirror=True):
+        url = f"{base_url}/v2/versions/game"
+        try:
+            async with (
+                aiohttp.ClientSession() as session,
+                session.get(url, timeout=timeout) as resp,
+            ):
+                if resp.status != 200:
+                    logger.debug(
+                        "Fabric versions fetch failed from %s (HTTP %s)", base_url, resp.status
+                    )
+                    continue
+                data = await resp.json()
+                if not isinstance(data, list):
+                    continue
+                versions = [
+                    v["version"]
+                    for v in data
+                    if isinstance(v, Mapping) and v.get("stable") and v.get("version")
+                ]
+                _remember_fabric_meta_base(base_url)
+                return versions
+        except (TimeoutError, aiohttp.ClientError, ValueError, TypeError, KeyError) as exc:
+            logger.debug(
+                "Fabric versions fetch failed from %s (%s: %s)",
+                base_url,
+                type(exc).__name__,
+                exc,
+            )
+            continue
+    return []
 
 
 @dataclass(frozen=True)
@@ -421,6 +476,31 @@ def forge_requires_installer(minecraft_version: str) -> bool:
         return True
 
 
+def resolve_forge_promotion(
+    minecraft_version: str,
+    promotions: Mapping[str, Any],
+) -> str | None:
+    """Resolve a Forge build from ``promotions_slim.json`` using exact dict key lookup.
+
+    Checks ``{mc_version}-recommended`` first, then ``{mc_version}-latest``.
+    Never uses prefix matching (e.g. ``1.21`` will never match ``1.21.1-latest``).
+    """
+    mc = (minecraft_version or "").strip()
+    if not mc:
+        return None
+    promos = promotions.get("promos", promotions)
+    if not isinstance(promos, Mapping):
+        return None
+    for suffix in ("recommended", "latest"):
+        key = f"{mc}-{suffix}"
+        if key in promos:
+            raw = promos[key]
+            if isinstance(raw, str) and raw.strip():
+                val = raw.strip()
+                return val if val.startswith(f"{mc}-") else f"{mc}-{val}"
+    return None
+
+
 async def resolve_forge_build(
     minecraft_version: str,
     *,
@@ -430,10 +510,13 @@ async def resolve_forge_build(
     highest numeric-tuple build matching ``minecraft_version``, or ``None``.
 
     Build numbers are compared as numeric tuples, never lexically (e.g.
-    ``58.0.10`` must sort above ``58.0.2``). The returned string is the version
-    exactly as it appeared in the metadata, not a reconstructed ``{mc}-{build}``
-    concatenation — this preserves anomalies such as ``1.9-12.16.1.1938-1.9.0``.
+    ``58.0.10`` must sort above ``58.0.2``). Matching enforces an exact
+    ``{mc_version}-`` boundary (``ver.split("-", 1)[0] == mc_version``), never
+    prefix matching.
     """
+    mc_target = (minecraft_version or "").strip()
+    if not mc_target:
+        return None
     if entries is None:
         cached = _get_cached_metadata("forge")
         if cached is not None:
@@ -451,10 +534,11 @@ async def resolve_forge_build(
                     underlying_fetch_failed=True,
                 ) from exc
     best: ForgeVersionEntry | None = None
+    expected_prefix = f"{mc_target}-"
     for entry in entries:
         if not _is_real_forge_minecraft(entry.minecraft):
             continue
-        if entry.minecraft != minecraft_version:
+        if entry.minecraft != mc_target or not entry.version.startswith(expected_prefix):
             continue
         if best is None or entry.build > best.build:
             best = entry
@@ -469,11 +553,65 @@ def forge_installer_url(full_version: str) -> str:
     return f"{FORGE_MAVEN_BASE_URL}/{full_version}/forge-{full_version}-installer.jar"
 
 
+def _neoforge_is_stable(full_version: str) -> bool:
+    """Return True when a NeoForge version string has no prerelease tag."""
+    low = (full_version or "").strip().lower()
+    if "-" in low:
+        return False
+    return not any(tok in low for tok in ("alpha", "beta", "rc", "snapshot", "pre"))
+
+
+def _neoforge_core_tuple(full_version: str) -> tuple[int, ...]:
+    """Numeric tuple of the core version before any ``-`` or ``+`` suffix."""
+    core = (full_version or "").strip().split("-", 1)[0].split("+", 1)[0]
+    nums = [int(d) for d in re.findall(r"\d+", core)]
+    return tuple(nums)
+
+
+def _neoforge_expected_prefix(minecraft_version: str) -> tuple[str | None, tuple[str, ...]]:
+    """Compute strict NeoForge artifact prefix (with trailing dot) and MC aliases.
+
+    Examples:
+    - ``"1.21.1"`` -> ``("21.1.", ("1.21.1",))``
+    - ``"1.21"`` / ``"1.21.0"`` -> ``("21.0.", ("1.21.0", "1.21"))``
+    - ``"1.20.4"`` -> ``("20.4.", ("1.20.4",))``
+    - ``"26.1"`` / ``"26.1.0"`` -> ``("26.1.", ("26.1", "26.1.0"))``
+    """
+    mc = (minecraft_version or "").strip()
+    if not mc:
+        return None, ()
+    try:
+        parsed = MinecraftVersion.parse(mc)
+    except ValueError:
+        return None, (mc,)
+    if parsed.major == 1:
+        prefix = f"{parsed.minor}.{parsed.patch}."
+        canonical = f"1.{parsed.minor}.{parsed.patch}"
+        aliases = (canonical, f"1.{parsed.minor}") if parsed.patch == 0 else (canonical,)
+        return prefix, aliases
+    if parsed.major >= 20:
+        if parsed.patch == 0:
+            prefix = f"{parsed.major}.{parsed.minor}."
+            aliases = (f"{parsed.major}.{parsed.minor}", f"{parsed.major}.{parsed.minor}.0")
+        else:
+            prefix = f"{parsed.major}.{parsed.minor}.{parsed.patch}."
+            aliases = (f"{parsed.major}.{parsed.minor}.{parsed.patch}",)
+        return prefix, aliases
+    return None, (mc,)
+
+
 @dataclass(frozen=True)
 class NeoForgeVersionEntry:
     minecraft: str
     build: tuple[int, ...]
     version: str
+    is_stable: bool = True
+
+
+def _neoforge_sort_key(entry: NeoForgeVersionEntry) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
+    """Prefer stable releases over prereleases, then sort by numeric version tuple."""
+    is_stable = entry.is_stable and _neoforge_is_stable(entry.version)
+    return (1 if is_stable else 0, _neoforge_core_tuple(entry.version), entry.build)
 
 
 def _parse_neoforge_metadata(
@@ -490,6 +628,7 @@ def _parse_neoforge_metadata(
                     minecraft=mc,
                     build=tuple(int(d) for d in re.findall(r"\d+", build_part)),
                     version=full,
+                    is_stable=_neoforge_is_stable(build_part),
                 ),
             )
         else:
@@ -510,6 +649,7 @@ def _parse_neoforge_metadata(
                     minecraft=mc,
                     build=tuple(int(d) for d in re.findall(r"\d+", full)),
                     version=full,
+                    is_stable=_neoforge_is_stable(full),
                 ),
             )
     return entries
@@ -576,6 +716,23 @@ def neoforge_requires_installer(minecraft_version: str) -> bool:
         return True
 
 
+def _neoforge_entry_matches_mc(entry: NeoForgeVersionEntry, minecraft_version: str) -> bool:
+    """Strict boundary match for NeoForge versions against ``minecraft_version``."""
+    if not _is_real_neoforge_minecraft(entry.minecraft):
+        return False
+    expected_prefix, mc_aliases = _neoforge_expected_prefix(minecraft_version)
+    if entry.minecraft not in mc_aliases and entry.minecraft != minecraft_version:
+        return False
+    ver = entry.version.strip()
+    if ver.startswith("1.20.1-"):
+        return minecraft_version.strip() == "1.20.1"
+    if expected_prefix is None:
+        return False
+    # Enforce trailing-dot boundary: e.g. "21.1." never matches "21.11.48" or "21.10.x",
+    # and "26.1." never matches "26.10.x" or "26.11.x".
+    return ver.startswith(expected_prefix)
+
+
 async def resolve_neoforge_build(
     minecraft_version: str,
     *,
@@ -584,7 +741,9 @@ async def resolve_neoforge_build(
     """Return the full raw artifact version string for the highest numeric-tuple build
     matching ``minecraft_version``, or ``None``.
 
-    Build numbers are compared as numeric tuples, never lexically.
+    Build numbers are compared as numeric tuples, never lexically, preferring
+    stable releases over ``-beta``/prereleases unless only prereleases exist.
+    Enforces strict dot-boundary matching so e.g. ``1.21.1`` never matches ``21.11.48``.
     """
     if entries is None:
         cached = _get_cached_metadata("neoforge")
@@ -603,14 +762,14 @@ async def resolve_neoforge_build(
                     underlying_fetch_failed=True,
                 ) from exc
     best: NeoForgeVersionEntry | None = None
-    target = "1.21.0" if minecraft_version == "1.21" else minecraft_version
+    best_key: tuple[int, tuple[int, ...], tuple[int, ...]] | None = None
     for entry in entries:
-        if not _is_real_neoforge_minecraft(entry.minecraft):
+        if not _neoforge_entry_matches_mc(entry, minecraft_version):
             continue
-        if entry.minecraft != target and entry.minecraft != minecraft_version:
-            continue
-        if best is None or entry.build > best.build:
+        key = _neoforge_sort_key(entry)
+        if best is None or best_key is None or key > best_key:
             best = entry
+            best_key = key
     return best.version if best is not None else None
 
 
@@ -741,14 +900,19 @@ _JAR_MAGIC = b"PK\x03\x04"
 _MIN_JAR_SIZE = 1_048_576
 
 
-def validate_jar(path: str, fs: FileSystem | None = None) -> None:
+def validate_jar(
+    path: str,
+    fs: FileSystem | None = None,
+    *,
+    min_size: int = _MIN_JAR_SIZE,
+) -> None:
     fs = fs or local_fs
     if not fs.exists(path):
         raise CorruptedDownloadError(path, "file not found")
     size = fs.size(path)
-    if size < _MIN_JAR_SIZE:
+    if size < min_size:
         raise CorruptedDownloadError(
-            path, f"file too small: {size} bytes (minimum {_MIN_JAR_SIZE})"
+            path, f"file too small: {size} bytes (minimum {min_size})"
         )
     try:
         header = fs.read_binary(path)[:4]
@@ -957,7 +1121,8 @@ async def download_server_jar(
     if content is not None:
         fs.write_binary_atomic(dest, content)
     fs.chmod(dest, 0o755)
-    validate_jar(dest, fs)
+    min_jar_size = FABRIC_MIN_JAR_SIZE_BYTES if server_type == "fabric" else _MIN_JAR_SIZE
+    validate_jar(dest, fs, min_size=min_jar_size)
     return dest
 
 
@@ -1407,28 +1572,56 @@ async def _resolve_purpur_url(version: str) -> str:
 
 
 async def _resolve_fabric_url(version: str) -> str:
-    url = FABRIC_LOADER_URL.format(version=version)
-    try:
-        async with (
-            aiohttp.ClientSession() as session,
-            session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp,
-        ):
-            if resp.status != 200:
-                raise DownloadError(url, resp.status, "cannot fetch Fabric loaders")
-            loaders = await resp.json()
-            if not loaders:
-                raise VersionNotFoundError(version, "fabric")
-            loader = loaders[0]
-            loader_ver = loader["loader"]["version"]
-            installer_ver = loader.get("launcher", {}).get("version", "1.0.1")
-            return (
-                f"https://meta.fabricmc.net/v2/versions/loader/{version}"
-                f"/{loader_ver}/{installer_ver}/server/jar"
-            )
-    except TimeoutError as e:
-        raise DownloadTimeoutError(url, 15) from e
-    except (aiohttp.ClientError, ValueError) as e:
-        raise DownloadError(url, 0, str(e) or type(e).__name__) from e
+    timeout = aiohttp.ClientTimeout(total=10, connect=3, sock_connect=3, sock_read=8)
+    last_exc: Exception | None = None
+    for base_url in get_fabric_meta_bases(include_community_mirror=False):
+        url = f"{base_url}/v2/versions/loader/{version}"
+        try:
+            async with (
+                aiohttp.ClientSession() as session,
+                session.get(url, timeout=timeout) as resp,
+            ):
+                if resp.status != 200:
+                    last_exc = DownloadError(url, resp.status, "cannot fetch Fabric loaders")
+                    continue
+                loaders = await resp.json()
+                if not loaders:
+                    raise VersionNotFoundError(version, "fabric")
+                loader = next(
+                    (
+                        item
+                        for item in loaders
+                        if isinstance(item, Mapping)
+                        and isinstance(item.get("loader"), Mapping)
+                        and item["loader"].get("stable")
+                    ),
+                    loaders[0],
+                )
+                loader_ver = loader["loader"]["version"]
+                launcher_info = loader.get("launcher")
+                installer_ver = (
+                    launcher_info.get("version")
+                    if isinstance(launcher_info, Mapping) and launcher_info.get("version")
+                    else "1.0.1"
+                )
+                _remember_fabric_meta_base(base_url)
+                return (
+                    f"{base_url}/v2/versions/loader/{version}"
+                    f"/{loader_ver}/{installer_ver}/server/jar"
+                )
+        except VersionNotFoundError:
+            raise
+        except TimeoutError as e:
+            last_exc = DownloadTimeoutError(url, 15)
+            last_exc.__cause__ = e
+            continue
+        except (aiohttp.ClientError, ValueError, KeyError, TypeError) as e:
+            last_exc = DownloadError(url, 0, str(e) or type(e).__name__)
+            last_exc.__cause__ = e
+            continue
+    if last_exc is not None:
+        raise last_exc
+    raise DownloadError(FABRIC_LOADER_URL.format(version=version), 0, "cannot fetch Fabric loaders")
 
 
 async def _resolve_quilt_url(version: str) -> str:

@@ -595,6 +595,19 @@ class LecStore:
                 raise InsufficientStorageError(
                     details={"required_bytes": int(required * _COPY_HEADROOM), "free_bytes": free}
                 )
+            if parts.loader in {"neoforge", "forge", "quilt"}:
+                expected_unix = _unix_args_relpath(parts)
+                for base_rel in (
+                    "libraries/net/neoforged/neoforge",
+                    "libraries/net/minecraftforge/forge",
+                    "libraries/org/quiltmc/quilt-loader",
+                ):
+                    base_dir = target / base_rel
+                    if base_dir.is_symlink() or not base_dir.is_dir():
+                        continue
+                    for child in list(base_dir.iterdir()):
+                        if f"{base_rel}/{child.name}/unix_args.txt" != expected_unix:
+                            _remove_tree(child)
             for rel, source in sources:
                 dest = target / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)

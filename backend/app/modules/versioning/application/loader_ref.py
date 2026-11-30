@@ -152,7 +152,17 @@ def derive_loader_ref_from_parts(
                         ]
                     )
                     if candidates:
-                        version = candidates[0]
+                        from app.modules.server.application.services.jar_service import (
+                            _neoforge_expected_prefix,
+                        )
+
+                        prefix, _ = _neoforge_expected_prefix(mc_str)
+                        matched = (
+                            [c for c in candidates if prefix and c.startswith(prefix)]
+                            if prefix
+                            else []
+                        )
+                        version = matched[0] if matched else candidates[0]
             except OSError:
                 pass
 

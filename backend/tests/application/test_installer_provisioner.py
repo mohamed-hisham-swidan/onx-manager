@@ -450,3 +450,60 @@ class TestSubclassContractParity:
                 "nogui",
             )
             assert "bash" not in server.launch_config.startup_command
+
+    @pytest.mark.asyncio
+    async def test_neoforge_provisioner_cleans_stale_loader_libraries(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.server.infrastructure.fs import LocalFileSystem
+
+        sid = "srv-neo-clean"
+        srv_dir = tmp_path / sid
+        stale_dir = srv_dir / "libraries" / "net" / "neoforged" / "neoforge" / "21.11.48"
+        stale_dir.mkdir(parents=True)
+        (stale_dir / "unix_args.txt").write_text("-cp old.jar\n", encoding="utf-8")
+
+        new_dir = srv_dir / "libraries" / "net" / "neoforged" / "neoforge" / "21.1.268"
+        new_dir.mkdir(parents=True)
+        (new_dir / "unix_args.txt").write_text("-cp new.jar\n", encoding="utf-8")
+
+        server = _create_test_server(sid, ServerType.NEOFORGE, str(srv_dir))
+        fs = LocalFileSystem()
+
+        with (
+            patch(
+                "app.modules.server.application.services.installer_provisioner._load_server",
+                AsyncMock(return_value=server),
+            ),
+            patch(
+                "app.modules.server.application.services.installer_provisioner._save_server",
+                AsyncMock(),
+            ),
+            patch(
+                "app.modules.server.application.services.neoforge_provisioner.resolve_neoforge_build",
+                AsyncMock(return_value="21.1.268"),
+            ),
+            patch(
+                "app.modules.server.application.services.installer_provisioner.download_installer_jar",
+                AsyncMock(return_value=str(srv_dir / "neoforge-installer.jar")),
+            ),
+            patch(
+                "app.modules.server.application.services.installer_provisioner.shutil.disk_usage",
+                return_value=SimpleNamespace(free=64 * 1024 * 1024 * 1024),
+            ),
+        ):
+            provisioner = NeoForgeProvisioner(
+                runner=_make_runner(InstallerResult(exit_code=0, output="Success")),
+                fs=fs,
+            )
+            await provisioner.provision(sid, "1.21.1")
+
+            assert not stale_dir.exists()
+            assert (new_dir / "unix_args.txt").is_file()
+            assert server.launch_config is not None
+            assert server.launch_config.startup_command == (
+                "java",
+                "@user_jvm_args.txt",
+                "@libraries/net/neoforged/neoforge/21.1.268/unix_args.txt",
+                "nogui",
+            )

@@ -19,10 +19,13 @@ from typing import Any
 
 from app.core.allowlist import open_safe_path_fd, validate_canonical_relpath
 from app.core.config import AppSettings
-from app.core.exceptions import ValidationError
+from app.core.exceptions import DownloadError, DownloadTimeoutError, ValidationError
 from app.core.host_state import HostStateLayout, ensure_host_state_layout
 from app.modules.server.application.services.jar_service import (
+    FABRIC_MAVEN_BASE_URLS,
+    FABRIC_META_BASE_URLS,
     QUILT_SERVER_JSON_URL,
+    get_fabric_meta_bases,
     neoforge_installer_url,
     resolve_paper_build,
     validate_forge_supported_version,
@@ -340,6 +343,33 @@ class LecBuilder:
             )
         return entries
 
+    async def _fetch_quilt_library(self, base: str, entry: QuiltLibraryEntry) -> bytes:
+        normalized_base = base.rstrip("/")
+        candidate_bases = (
+            list(FABRIC_MAVEN_BASE_URLS)
+            if normalized_base == FABRIC_MAVEN_BASE_URLS[0]
+            else [base]
+        )
+        for idx, candidate in enumerate(candidate_bases):
+            extra_hosts = (
+                tuple(h.split("//", 1)[-1] for h in FABRIC_MAVEN_BASE_URLS[1:])
+                if idx > 0
+                else ()
+            )
+            kwargs: dict[str, Any] = {
+                "expected_sha1": entry.sha1,
+                "expected_sha256": entry.sha256,
+                "expected_size": entry.size,
+            }
+            if extra_hosts:
+                kwargs["extra_allowed_hosts"] = extra_hosts
+            try:
+                return await self._fetch_bytes(_join_url(candidate, entry.relpath), **kwargs)
+            except (DownloadError, DownloadTimeoutError, TimeoutError, OSError):
+                if idx + 1 >= len(candidate_bases):
+                    raise
+        raise ValidationError("Failed to fetch Quilt library", field="lec")
+
     async def _mojang_server_jar(self, minecraft_version: str) -> tuple[str, bytes]:
         manifest_raw = await self._fetch_bytes(VANILLA_MANIFEST_URL)
         manifest = json.loads(manifest_raw)
@@ -398,12 +428,7 @@ class LecBuilder:
                     if entry.relpath.startswith("libraries/net/minecraft/")
                     else QUILT_DEFAULT_MAVEN
                 )
-                data = await self._fetch_bytes(
-                    _join_url(base, entry.relpath),
-                    expected_sha1=entry.sha1,
-                    expected_sha256=entry.sha256,
-                    expected_size=entry.size,
-                )
+                data = await self._fetch_quilt_library(base, entry)
                 _write_bytes(staging, entry.relpath, data)
                 classpath.append(entry.relpath)
 
@@ -489,10 +514,29 @@ class LecBuilder:
         lec_key = f"fabric/{minecraft_version}/{loader_version}/{installer_version}"
         staging = self._store.create_staging_dir(lec_key)
         try:
-            url = FABRIC_SERVER_JAR_URL.format(
-                mc=minecraft_version, loader=loader_version, installer=installer_version
-            )
-            digest = await self._fetch_to_cas(url)
+            bases = get_fabric_meta_bases(include_community_mirror=False)
+            digest: str | None = None
+            for idx, base in enumerate(bases):
+                url = (
+                    f"{base}/v2/versions/loader/{minecraft_version}"
+                    f"/{loader_version}/{installer_version}/server/jar"
+                )
+                extra_hosts = (
+                    tuple(h.split("//", 1)[-1] for h in FABRIC_META_BASE_URLS[1:])
+                    if base != FABRIC_META_BASE_URLS[0]
+                    else ()
+                )
+                try:
+                    if extra_hosts:
+                        digest = await self._fetch_to_cas(url, extra_allowed_hosts=extra_hosts)
+                    else:
+                        digest = await self._fetch_to_cas(url)
+                    break
+                except (DownloadError, DownloadTimeoutError, TimeoutError, OSError):
+                    if idx + 1 >= len(bases):
+                        raise
+            if digest is None:
+                raise ValidationError("Failed to fetch Fabric server launcher", field="lec")
             launcher_bytes = self._cas.blob_path(digest).read_bytes()
             launcher_name = (
                 f"fabric-server-mc.{minecraft_version}-loader.{loader_version}"

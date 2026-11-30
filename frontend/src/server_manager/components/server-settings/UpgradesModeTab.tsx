@@ -108,7 +108,7 @@ export function UpgradesModeTab({
           )}
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(150px,1fr))] gap-3">
           <div className="rounded-lg border border-border-subtle bg-surface-muted p-3">
             <p className="text-[11px] font-medium uppercase tracking-wider text-text-muted">
               Minecraft Version

@@ -185,3 +185,50 @@ async def test_list_servers_returns_additive_live_and_icon_fields(
         item for item in list_resp_big.json() if item["server_id"] == server_id
     )
     assert match_big["icon_data_url"] is None
+
+
+@pytest.mark.asyncio
+async def test_list_servers_reports_has_pending_upgrade(
+    client: AsyncClient,
+    privileged_header: dict[str, str],
+    created_server: dict,
+) -> None:
+    import uuid
+
+    from app.core.persistence.db import database
+    from app.modules.versioning.infrastructure.models import ServerUpgradeModel
+
+    server_id = created_server["server_id"]
+
+    async def _flag() -> bool:
+        resp = await client.get("/api/v1/servers", headers=privileged_header)
+        assert resp.status_code == 200
+        item = next(i for i in resp.json() if i["server_id"] == server_id)
+        return item["has_pending_upgrade"]
+
+    def _upgrade(status: str) -> ServerUpgradeModel:
+        return ServerUpgradeModel(
+            id=str(uuid.uuid4()),
+            server_id=server_id,
+            kind="upgrade",
+            mode="simple",
+            status=status,
+            target_mc="1.21.4",
+            target_loader_id="paper",
+            target_loader_version="latest",
+        )
+
+    # No upgrade rows -> no pending upgrade.
+    assert await _flag() is False
+
+    # Only terminal rows -> still no pending upgrade.
+    async with database.session_factory() as session:
+        session.add_all([_upgrade("rolled_back"), _upgrade("confirmed")])
+        await session.commit()
+    assert await _flag() is False
+
+    # A single in-flight (planned) row flips the flag on.
+    async with database.session_factory() as session:
+        session.add(_upgrade("planned"))
+        await session.commit()
+    assert await _flag() is True

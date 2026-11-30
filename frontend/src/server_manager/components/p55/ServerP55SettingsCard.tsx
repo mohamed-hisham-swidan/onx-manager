@@ -294,7 +294,7 @@ export function ServerP55SettingsCard({
       data-testid="server-p55-settings-card"
       className="rounded-xl border border-border-subtle bg-surface-card overflow-hidden"
     >
-      <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 border-b border-border-subtle bg-surface-muted/40">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4 border-b border-border-subtle bg-surface-muted/40">
         <div className="space-y-0.5">
           <div className="flex items-center gap-2">
             <h3 className="text-sm font-semibold text-text-primary">
@@ -342,7 +342,7 @@ export function ServerP55SettingsCard({
       </div>
 
       <div className="px-5 py-4 border-b border-border-subtle space-y-2.5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex flex-col flex-wrap sm:flex-row sm:items-center justify-between gap-2">
           <div className="space-y-0.5">
             <label
               htmlFor="p55-health-timeout"

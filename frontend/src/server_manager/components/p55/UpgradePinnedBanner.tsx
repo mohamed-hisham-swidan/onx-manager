@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/Button";
@@ -30,20 +30,77 @@ const STEP_TITLES: Record<string, string> = {
   FINALIZE: "Finalizing",
 };
 
-function readDismissedOutcomeId(serverId: string): string | null {
+const DISMISSED_OUTCOMES_STORAGE_KEY = "onx_dismissed_upgrade_outcomes_v1";
+const TERMINAL_OUTCOME_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const OPERATOR_DISCARD_RE =
+  /operator\s+discarded|discarded\s+upgrade\s+plan|cancelled\s+by\s+operator/i;
+
+type TerminalOutcomeUpgrade = {
+  updated_at?: string | null;
+  completed_at?: string | null;
+  created_at?: string | null;
+};
+
+function readDismissedOutcomeIds(): Set<string> {
   try {
-    return window.sessionStorage.getItem(`onx.dismissedUpgradeOutcome.${serverId}`);
+    if (typeof window === "undefined" || !window.localStorage) {
+      return new Set();
+    }
+    const raw = window.localStorage.getItem(DISMISSED_OUTCOMES_STORAGE_KEY);
+    if (!raw) {
+      return new Set();
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return new Set();
+    }
+    return new Set(parsed.filter((id): id is string => typeof id === "string"));
   } catch {
-    return null;
+    return new Set();
   }
 }
 
-function writeDismissedOutcomeId(serverId: string, upgradeId: string): void {
+function writeDismissedOutcomeId(upgradeId: string): void {
   try {
-    window.sessionStorage.setItem(`onx.dismissedUpgradeOutcome.${serverId}`, upgradeId);
+    if (typeof window === "undefined" || !window.localStorage) {
+      return;
+    }
+    const ids = readDismissedOutcomeIds();
+    ids.add(upgradeId);
+    // Keep only the most recent entries so the stored list cannot grow forever.
+    const trimmed = Array.from(ids).slice(-100);
+    window.localStorage.setItem(
+      DISMISSED_OUTCOMES_STORAGE_KEY,
+      JSON.stringify(trimmed),
+    );
   } catch {
     // ignore storage errors
   }
+}
+
+function isOperatorDiscardedOutcome(upgrade: {
+  error_message?: string | null;
+  error_code?: string | null;
+}): boolean {
+  const reason = [upgrade.error_message, upgrade.error_code]
+    .filter(Boolean)
+    .join(" ");
+  return OPERATOR_DISCARD_RE.test(reason);
+}
+
+function isTerminalOutcomeExpired(
+  upgrade: TerminalOutcomeUpgrade,
+  now: number = Date.now(),
+): boolean {
+  const raw = upgrade.updated_at ?? upgrade.completed_at ?? upgrade.created_at ?? null;
+  if (!raw) {
+    return false;
+  }
+  const timestamp = Date.parse(raw);
+  if (!Number.isFinite(timestamp)) {
+    return false;
+  }
+  return now - timestamp > TERMINAL_OUTCOME_MAX_AGE_MS;
 }
 
 function describeNonPinnedStatus(status: string, upgradeBranch: string | null): string {
@@ -75,6 +132,58 @@ function errorMessage(error: unknown): string {
       : "Action failed";
 }
 
+function DiscardActionSlot({
+  isDiscarding,
+  onConfirmDiscard,
+  children,
+}: {
+  isDiscarding: boolean;
+  onConfirmDiscard: () => Promise<void>;
+  children: (requestDiscard: () => void) => ReactNode;
+}) {
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
+
+  async function handleConfirmDiscard() {
+    await onConfirmDiscard();
+    setConfirmingDiscard(false);
+  }
+
+  return (
+    <div className="flex flex-wrap items-center gap-2 shrink-0">
+      {confirmingDiscard ? (
+        <>
+          <span className="hidden text-xs text-text-muted whitespace-nowrap sm:inline">
+            Discard plan?
+          </span>
+          <Button
+            type="button"
+            data-testid="confirm-discard-upgrade-btn"
+            size="sm"
+            variant="danger"
+            icon="x"
+            loading={isDiscarding}
+            disabled={isDiscarding}
+            onClick={() => void handleConfirmDiscard()}
+          >
+            Confirm Discard
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={isDiscarding}
+            onClick={() => setConfirmingDiscard(false)}
+          >
+            Cancel
+          </Button>
+        </>
+      ) : (
+        children(() => setConfirmingDiscard(true))
+      )}
+    </div>
+  );
+}
+
 export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
   const navigate = useNavigate();
@@ -92,7 +201,6 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
   });
 
   const [showRollbackConfirm, setShowRollbackConfirm] = useState(false);
-  const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
   const [showApplyConfirm, setShowApplyConfirm] = useState(false);
   const [rollbackReason, setRollbackReason] = useState("operator emergency rollback");
   const [isConfirming, setIsConfirming] = useState(false);
@@ -100,8 +208,8 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
   const [isApplyingLive, setIsApplyingLive] = useState(false);
   const [isDiscarding, setIsDiscarding] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [dismissedOutcomeId, setDismissedOutcomeId] = useState<string | null>(() =>
-    readDismissedOutcomeId(serverId),
+  const [dismissedOutcomeIds, setDismissedOutcomeIds] = useState<Set<string>>(() =>
+    readDismissedOutcomeIds(),
   );
 
   const data = upgradesQuery.data ?? null;
@@ -138,11 +246,16 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
   }, [applyingOpId, liveOpStatus, queryClient, serverId]);
 
   const latestItem = data?.items?.[0] ?? null;
+  const isTerminalOutcome =
+    latestItem !== null &&
+    (latestItem.status === "rolled_back" || latestItem.status === "failed");
   const recentOutcome =
     !active &&
     latestItem &&
-    (latestItem.status === "rolled_back" || latestItem.status === "failed") &&
-    dismissedOutcomeId !== latestItem.id
+    isTerminalOutcome &&
+    !dismissedOutcomeIds.has(latestItem.id) &&
+    !isOperatorDiscardedOutcome(latestItem) &&
+    !isTerminalOutcomeExpired(latestItem)
       ? latestItem
       : null;
 
@@ -198,8 +311,12 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
               size="sm"
               variant="ghost"
               onClick={() => {
-                writeDismissedOutcomeId(serverId, recentOutcome.id);
-                setDismissedOutcomeId(recentOutcome.id);
+                writeDismissedOutcomeId(recentOutcome.id);
+                setDismissedOutcomeIds((prev) => {
+                  const next = new Set(prev);
+                  next.add(recentOutcome.id);
+                  return next;
+                });
               }}
             >
               Dismiss
@@ -319,7 +436,6 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
             queryKey: queryKeys.versioning.branches(serverId),
           }),
         ]);
-        setShowDiscardConfirm(false);
         toast(
           "success",
           "Upgrade plan discarded",
@@ -362,7 +478,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
             : "border-status-info-border bg-status-info-bg"
         }`}
       >
-        <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-start gap-3 min-w-0">
             <span
               className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${
@@ -431,131 +547,103 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                 </div>
               )}
 
-              {showDiscardConfirm && (
-                <div className="mt-2 rounded-lg border border-status-danger-border bg-surface-card p-3 space-y-2">
-                  <p className="text-xs text-text-secondary">
-                    Abandon this version change plan
-                    {active.upgrade_branch
-                      ? ` and remove isolated branch "${active.upgrade_branch}"`
-                      : ""}
-                    ? Live <span className="font-mono">main</span> will not be modified.
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      type="button"
-                      data-testid="confirm-discard-upgrade-btn"
-                      size="sm"
-                      variant="danger"
-                      icon="x"
-                      loading={isDiscarding}
-                      onClick={() => void handleBannerDiscard()}
-                    >
-                      Confirm Discard
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      disabled={isDiscarding}
-                      onClick={() => setShowDiscardConfirm(false)}
-                    >
-                      Cancel
-                    </Button>
-                  </div>
-                </div>
-              )}
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {active.status === "applying" && active.operation_id && (
-              <Button
-                type="button"
-                data-testid="banner-view-progress-btn"
-                size="sm"
-                variant="secondary"
-                icon="activity"
-                onClick={() =>
-                  useOperationStore.getState().openDrawer(active.operation_id!)
-                }
-              >
-                View Progress
-              </Button>
+          <DiscardActionSlot
+            key={`${active.id}:${active.status === "applying" ? "applying" : "active"}`}
+            isDiscarding={isDiscarding}
+            onConfirmDiscard={handleBannerDiscard}
+          >
+            {(requestDiscard) => (
+              <>
+                {active.status === "applying" && active.operation_id && (
+                  <Button
+                    type="button"
+                    data-testid="banner-view-progress-btn"
+                    size="sm"
+                    variant="secondary"
+                    icon="activity"
+                    onClick={() =>
+                      useOperationStore.getState().openDrawer(active.operation_id!)
+                    }
+                  >
+                    View Progress
+                  </Button>
+                )}
+                {active.upgrade_branch && branchCtx && (
+                  onUpgradeBranch ? (
+                    <Button
+                      type="button"
+                      data-testid="banner-back-to-main-btn"
+                      size="sm"
+                      variant="secondary"
+                      icon="chevron-left"
+                      onClick={() => branchCtx.setBranch("main")}
+                    >
+                      Back to main
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      data-testid="banner-switch-branch-btn"
+                      size="sm"
+                      variant="secondary"
+                      icon="server"
+                      onClick={() => branchCtx.setBranch(active.upgrade_branch!)}
+                    >
+                      Switch to {active.upgrade_branch}
+                    </Button>
+                  )
+                )}
+                {canApplyDirect && (
+                  <Button
+                    type="button"
+                    data-testid="banner-apply-live-btn"
+                    size="sm"
+                    variant="primary"
+                    icon="download"
+                    disabled={isApplyingLive || isDiscarding}
+                    onClick={() => setShowApplyConfirm(true)}
+                  >
+                    Apply to Live
+                  </Button>
+                )}
+                {!changeVersionOpen && (
+                  <Button
+                    type="button"
+                    data-testid="banner-resume-upgrade-btn"
+                    size="sm"
+                    variant={canApplyDirect ? "secondary" : "primary"}
+                    icon="restart"
+                    onClick={() =>
+                      navigate(
+                        `/servers/${serverId}/settings?tab=lifecycle&action=change-version`,
+                      )
+                    }
+                  >
+                    Resume
+                  </Button>
+                )}
+                {active.status !== "applying" && (
+                  <Button
+                    type="button"
+                    data-testid="banner-discard-upgrade-btn"
+                    size="sm"
+                    variant="danger"
+                    icon="x"
+                    disabled={isApplyingLive || isDiscarding}
+                    onClick={() => {
+                      setShowApplyConfirm(false);
+                      requestDiscard();
+                    }}
+                  >
+                    Discard
+                  </Button>
+                )}
+              </>
             )}
-            {active.upgrade_branch && branchCtx && (
-              onUpgradeBranch ? (
-                <Button
-                  type="button"
-                  data-testid="banner-back-to-main-btn"
-                  size="sm"
-                  variant="secondary"
-                  icon="chevron-left"
-                  onClick={() => branchCtx.setBranch("main")}
-                >
-                  Back to main
-                </Button>
-              ) : (
-                <Button
-                  type="button"
-                  data-testid="banner-switch-branch-btn"
-                  size="sm"
-                  variant="secondary"
-                  icon="server"
-                  onClick={() => branchCtx.setBranch(active.upgrade_branch!)}
-                >
-                  Switch to {active.upgrade_branch}
-                </Button>
-              )
-            )}
-            {canApplyDirect && (
-              <Button
-                type="button"
-                data-testid="banner-apply-live-btn"
-                size="sm"
-                variant="primary"
-                icon="download"
-                disabled={isApplyingLive || isDiscarding}
-                onClick={() => {
-                  setShowDiscardConfirm(false);
-                  setShowApplyConfirm(true);
-                }}
-              >
-                Apply to Live
-              </Button>
-            )}
-            {!changeVersionOpen && (
-            <Button
-              type="button"
-              data-testid="banner-resume-upgrade-btn"
-              size="sm"
-              variant={canApplyDirect ? "secondary" : "primary"}
-              icon="restart"
-              onClick={() =>
-                navigate(
-                  `/servers/${serverId}/settings?tab=lifecycle&action=change-version`,
-                )
-              }
-            >
-              Resume
-            </Button>
-            )}
-            {active.status !== "applying" && (
-            <Button
-              type="button"
-              data-testid="banner-discard-upgrade-btn"
-              size="sm"
-              variant="danger"
-              icon="x"
-              disabled={isApplyingLive || isDiscarding}
-              onClick={() => {
-                setShowApplyConfirm(false);
-                setShowDiscardConfirm(true);
-              }}
-            >
-              Discard
-            </Button>
-            )}
-          </div>
+          </DiscardActionSlot>
         </div>
       </div>
     );

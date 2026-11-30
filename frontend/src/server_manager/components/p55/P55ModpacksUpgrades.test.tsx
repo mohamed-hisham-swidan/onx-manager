@@ -199,6 +199,31 @@ const UPGRADE_BASE: ServerUpgradeResponse = {
   updated_at: "2026-01-01T00:00:00Z",
 };
 
+function rolledBackOutcome(
+  overrides: Partial<ServerUpgradeResponse> = {},
+): ServerUpgradeResponse {
+  const now = new Date().toISOString();
+  return {
+    ...UPGRADE_BASE,
+    id: "upg-rb-outcome",
+    status: "rolled_back",
+    error_message: "Health Gate failed; automatically rolled back.",
+    created_at: now,
+    updated_at: now,
+    ...overrides,
+  };
+}
+
+function outcomeList(item: ServerUpgradeResponse): ServerUpgradeListResponse {
+  return {
+    server_id: "srv-p55",
+    items: [item],
+    active_upgrade: null,
+    banner_active: false,
+    reminder_72h_overdue: false,
+  };
+}
+
 const WARNING_ENTRY: MatrixEntryItem = {
   path: "mods/UnresolvedLib.jar",
   status: "warning: unresolved_carried",
@@ -1163,7 +1188,11 @@ describe("SafeUpgradeWizardModal", () => {
 });
 
 describe("UpgradePinnedBanner", () => {
-  beforeEach(resetApi);
+  beforeEach(() => {
+    resetApi();
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+  });
 
   const activeUpgrade: ServerUpgradeResponse = {
     ...UPGRADE_BASE,
@@ -1374,7 +1403,32 @@ describe("UpgradePinnedBanner", () => {
     );
     expect(setBranch).toHaveBeenCalledWith("main");
 
-    // Direct Discard confirmation flow (cleans up branch + abandons upgrade row)
+    // Discard swaps the right-side action slot in place with no expanded box.
+    await user.click(screen.getByTestId("banner-discard-upgrade-btn"));
+    expect(screen.getByText("Discard plan?")).toBeInTheDocument();
+    expect(screen.getByTestId("confirm-discard-upgrade-btn")).toHaveTextContent(
+      "Confirm Discard",
+    );
+    expect(
+      screen.queryByTestId("banner-discard-upgrade-btn"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Discard" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Abandon this version change plan/i),
+    ).not.toBeInTheDocument();
+
+    // Cancel restores the original actions in place.
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(
+      screen.queryByTestId("confirm-discard-upgrade-btn"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("banner-discard-upgrade-btn")).toHaveTextContent(
+      "Discard",
+    );
+
+    // Confirm performs the cleanup and abandons the upgrade row.
     await user.click(screen.getByTestId("banner-discard-upgrade-btn"));
     await user.click(screen.getByTestId("confirm-discard-upgrade-btn"));
     await waitFor(() =>
@@ -1620,7 +1674,8 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     );
 
     const panel = await screen.findByTestId("change-version-side-panel");
-    expect(panel.className).toContain("lg:w-[600px]");
+    expect(panel.className).toContain("lg:w-[480px]");
+    expect(panel.className).toContain("xl:w-[540px]");
     expect(panel.className).toContain("lg:right-4");
     expect(panel.className).toContain("lg:h-fit");
 
@@ -1767,6 +1822,8 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       error_code: "nbt_data_version",
       error_message:
         "Health Gate (nbt_data_version) failed: expected >= 4671 for MC 1.21.11. Automatically rolled back to purpur 1.21.4.",
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
     };
 
     mockApi.listServerUpgrades.mockResolvedValue({
@@ -1803,6 +1860,101 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     expect(alertCard).toHaveTextContent(/nbt_data_version/);
     expect(screen.getByTestId("outcome-dismiss-btn")).toBeInTheDocument();
     expect(screen.getByTestId("outcome-try-again-btn")).toBeInTheDocument();
+  });
+
+  it("does not render the red rollback banner for an operator-discarded plan", async () => {
+    mockApi.listServerUpgrades.mockResolvedValue(
+      outcomeList(
+        rolledBackOutcome({
+          id: "upg-operator-discarded",
+          error_message: "operator discarded upgrade plan",
+        }),
+      ),
+    );
+
+    renderWithProviders(<UpgradePinnedBanner serverId="srv-p55" />);
+
+    await waitFor(() =>
+      expect(mockApi.listServerUpgrades).toHaveBeenCalledWith("srv-p55"),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("upgrade-outcome-banner"),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      screen.queryByText(/Rolled Back Automatically/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("persists Dismiss for a genuine rollback across remounts via localStorage", async () => {
+    const user = userEvent.setup();
+    mockApi.listServerUpgrades.mockResolvedValue(
+      outcomeList(rolledBackOutcome({ id: "upg-dismiss-persist" })),
+    );
+
+    const first = renderWithProviders(<UpgradePinnedBanner serverId="srv-p55" />);
+    await screen.findByTestId("upgrade-outcome-banner");
+    await user.click(screen.getByTestId("outcome-banner-dismiss-btn"));
+
+    expect(
+      screen.queryByTestId("upgrade-outcome-banner"),
+    ).not.toBeInTheDocument();
+    expect(
+      JSON.parse(
+        window.localStorage.getItem("onx_dismissed_upgrade_outcomes_v1") ?? "[]",
+      ),
+    ).toContain("upg-dismiss-persist");
+
+    first.unmount();
+
+    renderWithProviders(<UpgradePinnedBanner serverId="srv-p55" />);
+    await waitFor(() =>
+      expect(mockApi.listServerUpgrades).toHaveBeenCalledTimes(2),
+    );
+    expect(
+      screen.queryByTestId("upgrade-outcome-banner"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("auto-hides terminal outcome banners older than 24h while keeping recent ones visible", async () => {
+    mockApi.listServerUpgrades.mockResolvedValue(
+      outcomeList(
+        rolledBackOutcome({
+          id: "upg-stale-outcome",
+          updated_at: new Date(
+            Date.now() - 25 * 60 * 60 * 1000,
+          ).toISOString(),
+        }),
+      ),
+    );
+
+    const stale = renderWithProviders(<UpgradePinnedBanner serverId="srv-p55" />);
+    await waitFor(() =>
+      expect(mockApi.listServerUpgrades).toHaveBeenCalledTimes(1),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("upgrade-outcome-banner"),
+      ).not.toBeInTheDocument();
+    });
+    stale.unmount();
+
+    mockApi.listServerUpgrades.mockResolvedValue(
+      outcomeList(
+        rolledBackOutcome({
+          id: "upg-recent-outcome",
+          updated_at: new Date(
+            Date.now() - 60 * 60 * 1000,
+          ).toISOString(),
+        }),
+      ),
+    );
+
+    renderWithProviders(<UpgradePinnedBanner serverId="srv-p55" />);
+    expect(await screen.findByTestId("upgrade-outcome-banner")).toHaveTextContent(
+      "Rolled Back Automatically",
+    );
   });
 
   it("invalidates upgrades, server detail, and branches when applying operation finishes in UpgradePinnedBanner", async () => {

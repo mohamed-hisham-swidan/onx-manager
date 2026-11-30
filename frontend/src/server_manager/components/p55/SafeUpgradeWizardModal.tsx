@@ -254,7 +254,7 @@ function resolveActionBadge(entry: MatrixEntryItem): {
   }
   if (entry.status === "unchanged" || labelKey === "compatible") {
     return {
-      label: "Compatible (No Change)",
+      label: "Compatible",
       tone: "border-status-success-border bg-status-success-bg text-status-success",
     };
   }
@@ -1215,7 +1215,6 @@ function SafeUpgradeWizardModalInner({
   return (
     <SidePanel
       open
-      size="wide"
       onClose={onClose}
       title="Change Version"
       description="Plan version, review addons, test or apply in the background without blocking the workspace."
@@ -1613,10 +1612,10 @@ function SafeUpgradeWizardModalInner({
                   <table className="w-full table-fixed text-xs">
                     <thead>
                       <tr className="border-b border-border-subtle bg-surface-muted text-left text-[11px] text-text-muted">
-                        <th className="w-[26%] px-2.5 py-2 font-medium">Path</th>
+                        <th className="w-[25%] px-2.5 py-2 font-medium">Path</th>
                         <th className="w-[22%] px-2 py-2 font-medium">Status</th>
                         <th className="w-[20%] px-2 py-2 font-medium">Detail</th>
-                        <th className="w-[32%] px-2 py-2 font-medium">Action</th>
+                        <th className="w-[33%] px-2 py-2 font-medium">Action</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1666,6 +1665,11 @@ function SafeUpgradeWizardModalInner({
                               </td>
                               <td className="px-2 py-2 whitespace-nowrap">
                                 <span
+                                  title={
+                                    badge.label === "Compatible"
+                                      ? "Compatible (No Change)"
+                                      : badge.label
+                                  }
                                   className={`inline-flex shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badge.tone}`}
                                 >
                                   {badge.label}
@@ -1747,6 +1751,8 @@ function SafeUpgradeWizardModalInner({
                                     <button
                                       type="button"
                                       data-testid={`keep-entry-${entry.path}`}
+                                      title="Keep Current"
+                                      aria-label="Keep Current"
                                       onClick={() =>
                                         setEntryMode(entry.path, "keep")
                                       }
@@ -1756,7 +1762,7 @@ function SafeUpgradeWizardModalInner({
                                           : "text-text-muted hover:text-text-primary"
                                       }`}
                                     >
-                                      Keep Current
+                                      Keep
                                     </button>
                                     <button
                                       type="button"

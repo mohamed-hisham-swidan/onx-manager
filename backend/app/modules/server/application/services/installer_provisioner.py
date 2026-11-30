@@ -472,6 +472,9 @@ class InstallerProvisioner(ABC):
             activity_message=f"Running {self.provider_name} installer...",
         )
 
+        expected_unix_args_rel = self._unix_args_relpath(minecraft_version, full_version)
+        self._cleanup_stale_loader_dirs(server_dir, expected_unix_args_rel)
+
         result: InstallerResult | None = None
         installer_stream = cast(
             AsyncGenerator[RunnerOutput, None],
@@ -524,13 +527,14 @@ class InstallerProvisioner(ABC):
                     ),
                 )
         else:
-            unix_args_rel = self._unix_args_relpath(minecraft_version, full_version)
+            unix_args_rel = expected_unix_args_rel
             unix_args_path = os.path.join(server_dir, unix_args_rel)
             if not self._fs.exists(unix_args_path):
                 raise InstallerExecutionError(
                     server_id=str(sid),
                     detail=f"installer finished but {unix_args_rel} was not produced",
                 )
+            self._cleanup_stale_loader_dirs(server_dir, unix_args_rel)
             startup_command = [
                 "java",
                 "@user_jvm_args.txt",
@@ -640,6 +644,39 @@ class InstallerProvisioner(ABC):
                 free_mb=free_mb,
                 required_mb=self._min_free_disk_mb,
             )
+
+    def _cleanup_stale_loader_dirs(self, server_dir: str, unix_args_rel: str) -> None:
+        """Remove stale Forge/NeoForge loader version dirs so only ``unix_args_rel`` boots."""
+        normalized_target = unix_args_rel.replace("\\", "/").lstrip("./")
+        for base_rel in (
+            "libraries/net/neoforged/neoforge",
+            "libraries/net/minecraftforge/forge",
+        ):
+            base_dir = os.path.join(server_dir, base_rel)
+            try:
+                if self._fs.is_dir(base_dir) is not True:
+                    continue
+                entries = self._fs.list_dir(base_dir)
+            except OSError:
+                continue
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                name = getattr(entry, "name", "")
+                if not name:
+                    continue
+                candidate_unix = f"{base_rel}/{name}/unix_args.txt"
+                if candidate_unix == normalized_target:
+                    continue
+                try:
+                    self._fs.delete_dir(str(entry), root=server_dir)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not remove stale loader dir %s (%s: %s)",
+                        entry,
+                        type(exc).__name__,
+                        exc,
+                    )
 
     def _write_user_jvm_args(self, server: Server, server_dir: str) -> None:
         content = f"-Xms{server.memory.min_mb}M\n-Xmx{server.memory.max_mb}M\n"

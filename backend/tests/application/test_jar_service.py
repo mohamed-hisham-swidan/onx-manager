@@ -1161,3 +1161,230 @@ class TestMetadataCacheAndRetries:
 
             assert not Path(str(dest_file) + ".part").exists()
             assert not dest_file.exists()
+
+
+class TestStrictForgeAndNeoForgeBoundaries:
+    @pytest.mark.asyncio
+    async def test_neoforge_strict_version_boundary_and_stable_preference(self) -> None:
+        xml = """
+        <metadata>
+          <versioning>
+            <versions>
+              <version>21.1.9</version>
+              <version>21.1.90</version>
+              <version>21.1.119</version>
+              <version>21.1.200-beta</version>
+              <version>21.10.2</version>
+              <version>21.11.48</version>
+            </versions>
+          </versioning>
+        </metadata>
+        """
+        entries = _parse_neoforge_metadata(xml, is_forge_artifact=False)
+        assert await resolve_neoforge_build("1.21.1", entries=entries) == "21.1.119"
+
+        # If only -beta exists for 1.21.1, still returns -beta (never 21.11.48)
+        only_beta = _parse_neoforge_metadata(
+            "<metadata><versioning><versions>"
+            "<version>21.1.200-beta</version>"
+            "<version>21.11.48</version>"
+            "</versions></versioning></metadata>",
+            is_forge_artifact=False,
+        )
+        assert await resolve_neoforge_build("1.21.1", entries=only_beta) == "21.1.200-beta"
+
+        # Numeric sort without -beta: 21.1.90 beats 21.1.9
+        num_entries = _parse_neoforge_metadata(
+            "<metadata><versioning><versions>"
+            "<version>21.1.90</version>"
+            "<version>21.1.9</version>"
+            "</versions></versioning></metadata>",
+            is_forge_artifact=False,
+        )
+        assert await resolve_neoforge_build("1.21.1", entries=num_entries) == "21.1.90"
+
+        # When 21.11.48 is the only version, 1.21.1 MUST NOT match it
+        mismatch_only = _parse_neoforge_metadata(
+            "<metadata><versioning><versions>"
+            "<version>21.11.48</version>"
+            "</versions></versioning></metadata>",
+            is_forge_artifact=False,
+        )
+        assert await resolve_neoforge_build("1.21.1", entries=mismatch_only) is None
+
+    @pytest.mark.asyncio
+    async def test_neoforge_121_and_121_0_never_match_21_1_or_21_11(self) -> None:
+        xml = """
+        <metadata>
+          <versioning>
+            <versions>
+              <version>21.0.167</version>
+              <version>21.1.248</version>
+              <version>21.11.48</version>
+            </versions>
+          </versioning>
+        </metadata>
+        """
+        entries = _parse_neoforge_metadata(xml, is_forge_artifact=False)
+        assert await resolve_neoforge_build("1.21", entries=entries) == "21.0.167"
+        assert await resolve_neoforge_build("1.21.0", entries=entries) == "21.0.167"
+
+        without_21_0 = _parse_neoforge_metadata(
+            "<metadata><versioning><versions>"
+            "<version>21.1.248</version>"
+            "<version>21.11.48</version>"
+            "</versions></versioning></metadata>",
+            is_forge_artifact=False,
+        )
+        assert await resolve_neoforge_build("1.21", entries=without_21_0) is None
+        assert await resolve_neoforge_build("1.21.0", entries=without_21_0) is None
+
+    @pytest.mark.asyncio
+    async def test_neoforge_mc26_exact_dot_boundary_and_alpha_demotion(self) -> None:
+        xml = """
+        <metadata>
+          <versioning>
+            <versions>
+              <version>26.1.0.0-alpha.1+snapshot-1</version>
+              <version>26.1.2.10</version>
+              <version>26.10.0.99</version>
+              <version>26.11.0.1</version>
+            </versions>
+          </versioning>
+        </metadata>
+        """
+        entries = _parse_neoforge_metadata(xml, is_forge_artifact=False)
+        assert await resolve_neoforge_build("26.1", entries=entries) == "26.1.2.10"
+        assert await resolve_neoforge_build("26.1.0", entries=entries) == "26.1.2.10"
+        assert await resolve_neoforge_build("26.10", entries=entries) == "26.10.0.99"
+
+    @pytest.mark.asyncio
+    async def test_forge_strict_hyphen_boundary_and_promotions_exact_lookup(self) -> None:
+        from app.modules.server.application.services.jar_service import (
+            resolve_forge_promotion,
+        )
+
+        xml = """
+        <metadata>
+          <versioning>
+            <versions>
+              <version>1.21-51.0.33</version>
+              <version>1.21.1-52.0.28</version>
+              <version>1.21.11-55.0.1</version>
+            </versions>
+          </versioning>
+        </metadata>
+        """
+        entries = _parse_forge_metadata(xml)
+        assert await resolve_forge_build("1.21.1", entries=entries) == "1.21.1-52.0.28"
+        assert await resolve_forge_build("1.21", entries=entries) == "1.21-51.0.33"
+        assert await resolve_forge_build("1.21.11", entries=entries) == "1.21.11-55.0.1"
+
+        promos = {
+            "promos": {
+                "1.21-latest": "51.0.33",
+                "1.21.1-recommended": "52.0.28",
+                "1.21.1-latest": "52.0.30",
+                "1.21.11-recommended": "55.0.1",
+            }
+        }
+        assert resolve_forge_promotion("1.21.1", promos) == "1.21.1-52.0.28"
+        assert resolve_forge_promotion("1.21", promos) == "1.21-51.0.33"
+        assert resolve_forge_promotion("1.21.2", promos) is None
+
+
+class TestFabricMirrorFallbacksAndJarValidation:
+    @pytest.mark.asyncio
+    async def test_fabric_versions_falls_back_to_mirror_and_caches_preferred_host(self) -> None:
+        from app.modules.server.application.services.jar_service import get_fabric_meta_bases
+
+        called_urls: list[str] = []
+
+        def fake_get(url: str, **_kwargs: object) -> MagicMock:
+            called_urls.append(url)
+            if url.startswith("https://meta.fabricmc.net"):
+                raise TimeoutError("connect timed out")
+            return _mock_aresponse(
+                200,
+                [
+                    {"version": "1.21.1", "stable": True},
+                    {"version": "26.1-snapshot-1", "stable": False},
+                    {"version": "1.20.4", "stable": True},
+                ],
+            )
+
+        with patch("aiohttp.ClientSession.get", side_effect=fake_get):
+            versions = await fetch_fabric_versions()
+
+        assert versions == ["1.21.1", "1.20.4"]
+        assert called_urls == [
+            "https://meta.fabricmc.net/v2/versions/game",
+            "https://meta2.fabricmc.net/v2/versions/game",
+        ]
+        assert get_fabric_meta_bases()[0] == "https://meta2.fabricmc.net"
+
+    @pytest.mark.asyncio
+    async def test_fabric_url_resolver_falls_back_and_handles_missing_launcher_key(self) -> None:
+        called_urls: list[str] = []
+
+        def fake_get(url: str, **_kwargs: object) -> MagicMock:
+            called_urls.append(url)
+            if url.startswith("https://meta.fabricmc.net"):
+                raise TimeoutError("connect timed out")
+            return _mock_aresponse(
+                200,
+                [
+                    {"loader": {"version": "0.19.5", "stable": False}},
+                    {"loader": {"version": "0.20.1", "stable": True}},
+                ],
+            )
+
+        with patch("aiohttp.ClientSession.get", side_effect=fake_get):
+            resolved = await _resolve_fabric_url("1.21.1")
+
+        assert (
+            resolved
+            == "https://meta2.fabricmc.net/v2/versions/loader/1.21.1/0.20.1/1.0.1/server/jar"
+        )
+        assert called_urls == [
+            "https://meta.fabricmc.net/v2/versions/loader/1.21.1",
+            "https://meta2.fabricmc.net/v2/versions/loader/1.21.1",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_download_server_jar_accepts_compact_fabric_launcher_jar(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.server.domain.value_objects import LocationType, ServerDeployment
+
+        fabric_jar_bytes = b"PK\x03\x04" + b"\x00" * (165 * 1024)
+        deployment = ServerDeployment(
+            location_type=LocationType.DOCKER,
+            root_path=str(tmp_path),
+            working_directory=".",
+            startup_jar="server.jar",
+        )
+        with (
+            patch(
+                "app.modules.server.application.services.jar_service._resolve_download_url_async",
+                AsyncMock(
+                    return_value=(
+                        "https://meta2.fabricmc.net/v2/versions/loader/"
+                        "1.21.1/0.20.1/1.0.1/server/jar"
+                    )
+                ),
+            ),
+            patch(
+                "app.modules.server.application.services.jar_service._do_download",
+                AsyncMock(return_value=fabric_jar_bytes),
+            ),
+        ):
+            dest = await download_server_jar(
+                server_id="srv-fab-1",
+                server_type="fabric",
+                minecraft_version="1.21.1",
+                deployment=deployment,
+            )
+
+        assert Path(dest).exists()
+        assert Path(dest).stat().st_size == len(fabric_jar_bytes)

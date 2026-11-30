@@ -91,10 +91,33 @@ class ListServersHandler(QueryHandler[ListServersQuery]):
                         if branch_name and sid not in active_branches:
                             active_branches[sid] = branch_name
 
+            # Batch lookup of servers with a non-terminal (in-flight) upgrade
+            pending_upgrade_server_ids: set[str] = set()
+            with contextlib.suppress(Exception):
+                from app.modules.backup.application.active_lock import (
+                    TERMINAL_UPGRADE_STATUSES,
+                )
+                from app.modules.versioning.infrastructure.models import ServerUpgradeModel
+
+                upg_stmt = (
+                    select(ServerUpgradeModel.server_id)
+                    .where(
+                        ServerUpgradeModel.server_id.in_(server_ids),
+                        ~ServerUpgradeModel.status.in_(tuple(TERMINAL_UPGRADE_STATUSES)),
+                    )
+                    .distinct()
+                )
+                pending_upgrade_server_ids = {
+                    str(sid)
+                    for sid in (await session.execute(upg_stmt)).scalars().all()
+                    if sid is not None
+                }
+
             for m in models:
                 if m.server_id in public_addresses:
                     m.public_address = public_addresses[m.server_id]
                 if m.mode == "advanced":
                     m.active_branch = active_branches.get(m.server_id, "main")
+                m.has_pending_upgrade = m.server_id in pending_upgrade_server_ids
 
             return models

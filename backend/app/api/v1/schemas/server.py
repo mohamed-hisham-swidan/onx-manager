@@ -120,6 +120,7 @@ class ServerResponse(BaseResponse):
     active_branch: str | None = None
     icon_data_url: str | None = None
     provisioning_progress: dict[str, Any] | None = None
+    has_pending_upgrade: bool = False
 
 
 class ServerDetailResponse(ServerResponse):

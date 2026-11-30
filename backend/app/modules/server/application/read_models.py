@@ -186,6 +186,7 @@ class ServerReadModel:
         active_branch: str | None = None,
         icon_data_url: str | None = None,
         provisioning_progress: dict[str, Any] | None = None,
+        has_pending_upgrade: bool = False,
     ) -> None:
         self.server_id = server_id
         self.name = name
@@ -214,6 +215,7 @@ class ServerReadModel:
         self.active_branch = active_branch
         self.icon_data_url = icon_data_url
         self.provisioning_progress = provisioning_progress
+        self.has_pending_upgrade = has_pending_upgrade
 
     @classmethod
     def from_domain(cls, server: Server) -> ServerReadModel:
