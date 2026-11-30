@@ -141,6 +141,32 @@ def test_install_ps1_exists_with_bom_and_pins_python_312() -> None:
     assert "ONX_DEPLOYMENT_PROFILE" in text
 
 
+def test_install_sh_provisions_portable_node_22_when_npm_missing() -> None:
+    text = _read_text(INSTALL_SH)
+    assert ".runtime" in text
+    assert "SHASUMS256.txt" in text
+    assert "sha256sum" in text
+    assert "shasum -a 256" in text
+    assert "v22.14.0" in text
+    assert "npm --prefix" in text
+    assert "--rebuild-ui" in text
+    assert "[OK]" in text and "Frontend UI built" in text
+
+
+def test_install_ps1_provisions_portable_node_22_when_npm_missing() -> None:
+    raw = INSTALL_PS1.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf"), "install.ps1 must have UTF-8 BOM"
+    text = raw.decode("utf-8-sig")
+    assert ".runtime" in text
+    assert "SHASUMS256.txt" in text
+    assert "Expand-Archive" in text
+    assert "Get-FileHash" in text
+    assert "v22.14.0" in text
+    assert "npm --prefix" in text
+    assert "[switch]$RebuildUI" in text
+    assert "$env:PATH" in text
+
+
 def test_scripts_bootstrap_matches_install_sh_contract() -> None:
     assert BOOTSTRAP_SH.is_file()
     boot_text = _read_text(BOOTSTRAP_SH)

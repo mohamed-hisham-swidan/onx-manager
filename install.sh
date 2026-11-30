@@ -16,6 +16,7 @@
 #   --host=<bind_host>   Bind address (default: 0.0.0.0 for vps, 127.0.0.1 for local)
 #   --yes, -y            Accept defaults without interactive prompts
 #   --verbose            Show full installer command output
+#   --rebuild-ui         Rebuild frontend/dist even if it already exists
 #   --dry-run            Validate arguments and print planned actions without modifying system
 #   --uninstall          Remove ONX Manager service, CLI wrapper, and desktop launcher
 #   --help, -h           Show this help message
@@ -33,6 +34,7 @@ PORT="8000"
 BIND_HOST=""
 AUTO_YES=0
 VERBOSE=0
+REBUILD_UI=0
 DRY_RUN=0
 UNINSTALL=0
 
@@ -75,6 +77,7 @@ Options:
   --host=<bind_host>   Bind IP (default: 0.0.0.0 for vps, 127.0.0.1 for local)
   --yes, -y            Non-interactive mode (accept defaults)
   --verbose            Stream full uv/npm/alembic output
+  --rebuild-ui         Rebuild frontend/dist even if it already exists
   --dry-run            Validate arguments and print planned steps without making changes
   --uninstall          Stop service and remove onx CLI / desktop entry (preserves data)
   --help, -h           Show this help message
@@ -128,6 +131,9 @@ while [ $# -gt 0 ]; do
             ;;
         --verbose)
             VERBOSE=1
+            ;;
+        --rebuild-ui)
+            REBUILD_UI=1
             ;;
         --dry-run)
             DRY_RUN=1
@@ -333,6 +339,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "    ONX_PANEL_BIND_HOST=${BIND_HOST}"
     echo "    ONX_PANEL_BIND_PORT=${PORT}"
     echo "    PYTHON_PIN=3.12 (exact via uv)"
+    echo "    NODE_PIN=22 LTS (portable, auto-provisioned when npm is missing)"
     if [ "$MODE" = "vps" ]; then
         echo "    SERVICE=systemd (onx-manager.service)"
         echo "    CLI=onx (start|stop|restart|status|logs|update|open)"
@@ -441,15 +448,213 @@ else
 fi
 
 # 3. Build static frontend SPA bundle if missing (zero Node.js runtime dependency afterward)
-if [ ! -f "${FRONTEND_DIR}/dist/index.html" ]; then
-    if command -v npm >/dev/null 2>&1; then
-        run_step "Installing frontend build dependencies" npm --prefix "$FRONTEND_DIR" ci
-        run_step "Building production frontend SPA bundle" npm --prefix "$FRONTEND_DIR" run build
+RUNTIME_DIR="${INSTALL_DIR}/.runtime"
+NODE_RUNTIME_DIR="${RUNTIME_DIR}/node"
+NODE_VERSION_FALLBACK="v22.14.0"
+
+ensure_runtime_gitignored() {
+    local gitignore="${INSTALL_DIR}/.gitignore"
+    [ -f "$gitignore" ] || return 0
+    if grep -qxF '.runtime/' "$gitignore" 2>/dev/null; then
+        return 0
+    fi
+    {
+        printf '\n'
+        printf '# Isolated installer runtime (portable Node.js)\n'
+        printf '.runtime/\n'
+    } >> "$gitignore"
+    log_info "Added .runtime/ to ${gitignore}"
+}
+
+node_version_supported() {
+    command -v node >/dev/null 2>&1 || return 1
+    local ver major
+    ver="$(node -v 2>/dev/null || true)"
+    ver="${ver#v}"
+    major="${ver%%.*}"
+    case "$major" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$major" -ge 18 ]
+}
+
+system_node_ready() {
+    command -v npm >/dev/null 2>&1 && node_version_supported
+}
+
+download_file() {
+    local url="$1"
+    local dest="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$url" -o "$dest"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$dest" "$url"
     else
-        log_warn "npm not found and frontend/dist/index.html is missing — backend will start API-only until frontend/dist is built."
+        return 1
+    fi
+}
+
+resolve_node_version() {
+    if [ -n "${ONX_NODE_VERSION:-}" ]; then
+        printf '%s' "$ONX_NODE_VERSION"
+        return 0
+    fi
+    local latest=""
+    if command -v curl >/dev/null 2>&1; then
+        latest="$(curl -fsSL https://nodejs.org/dist/index.json 2>/dev/null \
+            | grep -oE '"version"[[:space:]]*:[[:space:]]*"v22\.[0-9]+\.[0-9]+"' \
+            | head -n 1 \
+            | sed -E 's/.*"(v22[0-9.]+)"/\1/' || true)"
+    fi
+    if [ -z "$latest" ]; then
+        latest="$NODE_VERSION_FALLBACK"
+    fi
+    printf '%s' "$latest"
+}
+
+provision_portable_node() {
+    local os_name arch_name node_os node_arch version archive_name archive_url shasums_url
+    local archive_path shasums_path expected actual
+    os_name="$(uname -s | tr '[:upper:]' '[:lower:]')"
+    case "$os_name" in
+        linux) node_os="linux" ;;
+        darwin) node_os="darwin" ;;
+        *)
+            log_warn "Unsupported OS '$os_name'; cannot auto-provision portable Node.js."
+            return 1
+            ;;
+    esac
+    arch_name="$(uname -m)"
+    case "$arch_name" in
+        x86_64|amd64) node_arch="x64" ;;
+        arm64|aarch64) node_arch="arm64" ;;
+        *)
+            log_warn "Unsupported architecture '$arch_name'; cannot auto-provision portable Node.js."
+            return 1
+            ;;
+    esac
+
+    version="$(resolve_node_version)"
+    archive_name="node-${version}-${node_os}-${node_arch}.tar.xz"
+    archive_url="https://nodejs.org/dist/${version}/${archive_name}"
+    shasums_url="https://nodejs.org/dist/${version}/SHASUMS256.txt"
+    archive_path="${RUNTIME_DIR}/${archive_name}"
+    shasums_path="${RUNTIME_DIR}/SHASUMS256.txt"
+    mkdir -p "$NODE_RUNTIME_DIR"
+
+    log_info "Downloading portable Node.js ${version} (${node_os}-${node_arch})..."
+    if ! download_file "$archive_url" "$archive_path"; then
+        log_warn "Failed to download ${archive_url}"
+        return 1
+    fi
+    if ! download_file "$shasums_url" "$shasums_path"; then
+        log_warn "Failed to download ${shasums_url}"
+        rm -f "$archive_path"
+        return 1
+    fi
+
+    expected="$(awk -v name="$archive_name" '$2 == name { print $1; exit }' "$shasums_path" 2>/dev/null || true)"
+    if [ -z "$expected" ]; then
+        log_warn "Checksum entry for ${archive_name} not found in SHASUMS256.txt."
+        rm -f "$archive_path" "$shasums_path"
+        return 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "$archive_path" | awk '{ print $1 }')"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 "$archive_path" | awk '{ print $1 }')"
+    else
+        log_warn "No SHA-256 checksum tool (sha256sum or shasum) found."
+        rm -f "$archive_path" "$shasums_path"
+        return 1
+    fi
+    if [ "$actual" != "$expected" ]; then
+        log_warn "SHA-256 checksum mismatch for ${archive_name} (expected ${expected}, got ${actual})."
+        rm -f "$archive_path" "$shasums_path"
+        return 1
+    fi
+
+    log_info "Extracting portable Node.js into ${NODE_RUNTIME_DIR}..."
+    if ! tar -xJf "$archive_path" -C "$NODE_RUNTIME_DIR" --strip-components=1; then
+        log_warn "Failed to extract ${archive_name}."
+        rm -f "$archive_path" "$shasums_path"
+        return 1
+    fi
+    rm -f "$archive_path" "$shasums_path"
+
+    if [ ! -x "${NODE_RUNTIME_DIR}/bin/node" ]; then
+        log_warn "Portable Node.js extraction did not produce bin/node."
+        return 1
+    fi
+    export PATH="${NODE_RUNTIME_DIR}/bin:${PATH}"
+    log_ok "Portable Node.js $("${NODE_RUNTIME_DIR}/bin/node" -v) ready at ${NODE_RUNTIME_DIR}"
+    return 0
+}
+
+build_frontend() {
+    local dist_index="${FRONTEND_DIR}/dist/index.html"
+    if ! run_step "Installing frontend build dependencies" npm --prefix "$FRONTEND_DIR" ci; then
+        log_warn "npm ci failed; falling back to npm install."
+        if ! run_step "Installing frontend build dependencies (fallback)" npm --prefix "$FRONTEND_DIR" install; then
+            return 1
+        fi
+    fi
+    if ! run_step "Building production frontend SPA bundle" npm --prefix "$FRONTEND_DIR" run build; then
+        return 1
+    fi
+    [ -f "$dist_index" ]
+}
+
+dist_index="${FRONTEND_DIR}/dist/index.html"
+build_needed=0
+if [ ! -f "$dist_index" ]; then
+    build_needed=1
+elif [ "$REBUILD_UI" -eq 1 ]; then
+    if command -v npm >/dev/null 2>&1; then
+        build_needed=1
+    else
+        log_ok "Static frontend bundle present (rebuild skipped: npm unavailable)"
     fi
 else
     log_ok "Static frontend bundle present (${FRONTEND_DIR}/dist)"
+fi
+
+if [ "$build_needed" -eq 1 ]; then
+    ensure_runtime_gitignored
+
+    if ! system_node_ready; then
+        if command -v npm >/dev/null 2>&1; then
+            log_warn "System Node.js is missing or older than 18; provisioning portable Node.js 22 LTS."
+        else
+            log_info "npm not found; provisioning portable Node.js 22 LTS."
+        fi
+        if ! provision_portable_node; then
+            log_warn "Could not provision portable Node.js 22 LTS."
+        fi
+    else
+        log_ok "Using system Node.js $(node -v) and npm"
+    fi
+
+    if system_node_ready; then
+        if build_frontend; then
+            printf "  %s[OK]%s Frontend UI built\n" "${GREEN}" "${RESET}"
+        else
+            log_warn "Frontend build failed. Install Node.js 22 LTS manually, then run:"
+            log_warn "  npm --prefix \"${FRONTEND_DIR}\" ci"
+            log_warn "  npm --prefix \"${FRONTEND_DIR}\" run build"
+            log_warn "The backend will still start, but / will show build instructions."
+        fi
+    else
+        log_warn "Node.js 22 LTS is not available and could not be provisioned automatically."
+        log_warn "Install Node.js 22 LTS from https://nodejs.org/ and run:"
+        log_warn "  npm --prefix \"${FRONTEND_DIR}\" ci"
+        log_warn "  npm --prefix \"${FRONTEND_DIR}\" run build"
+        log_warn "The backend will still start, but / will show build instructions."
+    fi
+fi
+
+if [ ! -f "$dist_index" ]; then
+    log_warn "Frontend UI bundle is missing: the backend will start, but / will show build instructions instead of the app."
 fi
 
 # 4. Generate missing 0600 secrets (never overwrite existing keys) & write .env

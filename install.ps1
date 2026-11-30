@@ -4,9 +4,9 @@
     ONX Manager — Windows Installer (Local Desktop Mode by default)
 .DESCRIPTION
     Installs an isolated Python 3.12 runtime via uv, installs ONX Manager backend
-    dependencies, builds the static SPA bundle if Node/npm is present, runs
-    Alembic migrations, creates an `onx` CLI shim, and installs Desktop & Start
-    Menu shortcuts.
+    dependencies, builds the static SPA bundle with system Node/npm or an isolated
+    portable Node.js 22 LTS runtime, runs Alembic migrations, creates an `onx` CLI
+    shim, and installs Desktop & Start Menu shortcuts.
 #>
 [CmdletBinding()]
 param(
@@ -18,7 +18,8 @@ param(
     [switch]$Yes,
     [switch]$DryRun,
     [switch]$Uninstall,
-    [switch]$VerboseOutput
+    [switch]$VerboseOutput,
+    [switch]$RebuildUI
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,6 +36,114 @@ function Write-Ok([string]$Msg) {
 
 function Write-WarnLine([string]$Msg) {
     Write-Host "  [!] $Msg" -ForegroundColor Yellow
+}
+
+function Ensure-RuntimeGitignored([string]$RepoRoot) {
+    $gitignore = Join-Path $RepoRoot '.gitignore'
+    if (-not (Test-Path $gitignore)) { return }
+    $hasRuntime = Get-Content -Path $gitignore -ErrorAction SilentlyContinue |
+        Where-Object { $_.Trim() -eq '.runtime/' }
+    if ($hasRuntime) { return }
+    Add-Content -Path $gitignore -Value "`r`n# Isolated installer runtime (portable Node.js)`r`n.runtime/" -Encoding ASCII
+    Write-Step "Added .runtime/ to $gitignore"
+}
+
+function Test-NodeVersion {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { return $false }
+    $nodeVer = (& node -v) 2>$null
+    if ($nodeVer -match '^v(\d+)') {
+        return ([int]$Matches[1] -ge 18)
+    }
+    return $false
+}
+
+function Test-NodeReady {
+    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { return $false }
+    return (Test-NodeVersion)
+}
+
+function Get-Node22Version {
+    if ($env:ONX_NODE_VERSION) { return $env:ONX_NODE_VERSION }
+    try {
+        $index = Invoke-RestMethod -Uri 'https://nodejs.org/dist/index.json' -UseBasicParsing -TimeoutSec 20
+        $latest = $index |
+            Where-Object { $_.version -match '^v22\.\d+\.\d+$' } |
+            Select-Object -First 1 -ExpandProperty version
+        if ($latest) { return $latest }
+    } catch {
+        # Offline or index unavailable: fall back to the pinned LTS release.
+    }
+    return 'v22.14.0'
+}
+
+function Get-NodeArch {
+    $arch = $env:PROCESSOR_ARCHITECTURE
+    if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
+    if ($arch -eq 'ARM64') { return 'arm64' }
+    return 'x64'
+}
+
+function Install-PortableNode {
+    $version = Get-Node22Version
+    $arch = Get-NodeArch
+    $runtimeDir = Join-Path $InstallDir '.runtime'
+    $nodeDir = Join-Path $runtimeDir 'node'
+    $archiveName = "node-$version-win-$arch.zip"
+    $archiveUrl = "https://nodejs.org/dist/$version/$archiveName"
+    $shasumsUrl = "https://nodejs.org/dist/$version/SHASUMS256.txt"
+    $archivePath = Join-Path $runtimeDir $archiveName
+    $shasumsPath = Join-Path $runtimeDir 'SHASUMS256.txt'
+    $extractDir = Join-Path $runtimeDir 'node-extract'
+
+    New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
+    Write-Step "Downloading portable Node.js $version (win-$arch)..."
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $archiveUrl -OutFile $archivePath -UseBasicParsing
+        Invoke-WebRequest -Uri $shasumsUrl -OutFile $shasumsPath -UseBasicParsing
+    } catch {
+        Write-WarnLine "Failed to download portable Node.js: $($_.Exception.Message)"
+        return $null
+    }
+
+    $expected = $null
+    foreach ($line in Get-Content -Path $shasumsPath) {
+        $parts = $line -split '\s+'
+        if ($parts.Length -ge 2 -and $parts[1] -eq $archiveName) {
+            $expected = $parts[0].Trim().ToLowerInvariant()
+            break
+        }
+    }
+    if (-not $expected) {
+        Write-WarnLine "Checksum entry for $archiveName not found in SHASUMS256.txt."
+        return $null
+    }
+    $actual = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+        Write-WarnLine "SHA-256 checksum verification failed for $archiveName."
+        return $null
+    }
+    Write-Ok "Node.js archive checksum verified"
+
+    try {
+        if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+        Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
+        if (Test-Path $nodeDir) { Remove-Item -Recurse -Force $nodeDir }
+        $inner = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
+        if (-not $inner) { throw "Archive did not contain a Node.js folder." }
+        Move-Item -Path $inner.FullName -Destination $nodeDir
+        Remove-Item -Recurse -Force $extractDir
+    } catch {
+        Write-WarnLine "Failed to extract portable Node.js: $($_.Exception.Message)"
+        return $null
+    } finally {
+        if (Test-Path $archivePath) { Remove-Item -Force $archivePath }
+        if (Test-Path $shasumsPath) { Remove-Item -Force $shasumsPath }
+    }
+
+    $env:PATH = "$nodeDir;$env:PATH"
+    Write-Ok "Portable Node.js 22 LTS ready at $nodeDir"
+    return $nodeDir
 }
 
 function Resolve-LocalRepoRoot {
@@ -93,6 +202,7 @@ if ($DryRun) {
     Write-Host "    ONX_PANEL_BIND_HOST=$BindHost"
     Write-Host "    ONX_PANEL_BIND_PORT=$Port"
     Write-Host "    PYTHON_PIN=3.12 (exact via uv)"
+    Write-Host "    NODE_PIN=22 LTS (portable, auto-provisioned when npm is missing)"
     Write-Host "    SHORTCUTS=$DesktopShortcut | $StartMenuShortcut"
     exit 0
 }
@@ -150,29 +260,72 @@ if (Get-Command uv -ErrorAction SilentlyContinue) {
     throw "uv could not be installed automatically. Install uv from https://docs.astral.sh/uv/ or Python 3.12 and re-run install.ps1."
 }
 
-# 3. Build static frontend SPA bundle if missing
+# 3. Build static frontend SPA bundle if missing (zero Node.js runtime dependency afterward)
 $DistIndex = Join-Path $FrontendDir 'dist\index.html'
+$BuildNeeded = $false
 if (-not (Test-Path $DistIndex)) {
+    $BuildNeeded = $true
+} elseif ($RebuildUI) {
     if (Get-Command npm -ErrorAction SilentlyContinue) {
-        Write-Step "Building production frontend SPA bundle..."
-        Push-Location $FrontendDir
+        $BuildNeeded = $true
+    } else {
+        Write-Ok "Static frontend bundle present (rebuild skipped: npm unavailable)"
+    }
+} else {
+    Write-Ok "Static frontend bundle present"
+}
+
+if ($BuildNeeded) {
+    Ensure-RuntimeGitignored $InstallDir
+
+    if (-not (Test-NodeReady)) {
+        if (Get-Command npm -ErrorAction SilentlyContinue) {
+            Write-WarnLine "System Node.js is missing or older than 18; provisioning portable Node.js 22 LTS."
+        } else {
+            Write-Step "npm not found; provisioning portable Node.js 22 LTS..."
+        }
+        $null = Install-PortableNode
+    } else {
+        Write-Ok "Using system Node.js $(& node -v) and npm"
+    }
+
+    if (Test-NodeReady) {
+        $FrontendBuilt = $false
         try {
-            & npm ci
-            if ($LASTEXITCODE -ne 0) { throw "npm ci failed." }
-            & npm run build
+            Write-Step "Installing frontend build dependencies (npm ci)..."
+            & npm --prefix $FrontendDir ci
+            if ($LASTEXITCODE -ne 0) {
+                Write-WarnLine "npm ci failed; falling back to npm install..."
+                & npm --prefix $FrontendDir install
+                if ($LASTEXITCODE -ne 0) { throw "npm install failed." }
+            }
+            Write-Step "Building production frontend SPA bundle..."
+            & npm --prefix $FrontendDir run build
             if ($LASTEXITCODE -ne 0) { throw "npm run build failed." }
             if (-not (Test-Path $DistIndex)) {
                 throw "npm run build completed but frontend\dist\index.html was not created."
             }
-            Write-Ok "Frontend SPA bundle built"
-        } finally {
-            Pop-Location
+            $FrontendBuilt = $true
+        } catch {
+            Write-WarnLine "Frontend build failed: $($_.Exception.Message)"
+        }
+
+        if ($FrontendBuilt) {
+            Write-Ok "Frontend UI built"
+        } else {
+            Write-WarnLine "Frontend UI could not be built automatically (offline or npm failure)."
+            Write-WarnLine "Install Node.js 22 LTS manually from https://nodejs.org/, then run these commands from the repo root:"
+            Write-WarnLine "  npm --prefix frontend ci"
+            Write-WarnLine "  npm --prefix frontend run build"
+            Write-WarnLine "The backend will still start, but / will show build instructions instead of the app."
         }
     } else {
-        Write-WarnLine "npm not found and frontend\dist\index.html is missing. Install Node.js 22 LTS and run 'npm --prefix frontend run build' to enable single-process UI serving."
+        Write-WarnLine "Node.js 22 LTS is not available and could not be provisioned automatically."
+        Write-WarnLine "Install Node.js 22 LTS manually from https://nodejs.org/, then run these commands from the repo root:"
+        Write-WarnLine "  npm --prefix frontend ci"
+        Write-WarnLine "  npm --prefix frontend run build"
+        Write-WarnLine "The backend will still start, but / will show build instructions instead of the app."
     }
-} else {
-    Write-Ok "Static frontend bundle present"
 }
 
 if (-not (Test-Path $DistIndex)) {
