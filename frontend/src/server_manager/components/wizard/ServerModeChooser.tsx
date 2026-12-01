@@ -44,7 +44,7 @@ export function ServerModeChooser({
             )}
           </div>
           <div className="text-xs text-text-muted mt-0.5">
-            Git-free server. Recommended for most servers.
+            Standard server folders with no extra setup. Recommended for most servers.
           </div>
         </button>
 
@@ -65,11 +65,11 @@ export function ServerModeChooser({
                 Advanced
               </span>
               <span className="text-[10px] bg-accent-primary/15 text-accent-primary px-1.5 py-0.5 rounded font-medium border border-accent-primary/30">
-                POSIX Advanced
+                Git &amp; Versioning
               </span>
             </div>
             <div className="text-xs text-text-muted mt-0.5">
-              Git-backed server with branches, safe upgrades, and commit history.
+              Save server snapshots, test changes safely, and roll back anytime.
             </div>
           </button>
         )}

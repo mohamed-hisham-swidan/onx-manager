@@ -378,7 +378,7 @@ function ServerVersioningPageInner() {
           </div>
           <div className="space-y-1.5">
             <h1 className="text-xl font-bold text-text-primary">
-              Versions &amp; Sandboxes Requires Advanced Mode
+              Git &amp; Versioning Requires Advanced Mode
             </h1>
             <p className="text-sm text-text-muted max-w-lg mx-auto">
               This server is currently running in Simple Mode. Switch to Git-backed Advanced Mode in Server Settings to unlock branches, isolated test sandboxes, snapshots, and instant rollback.
@@ -542,9 +542,9 @@ function ServerVersioningPageInner() {
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-border-default pb-4">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2.5">
-            <Icon name="backup" size={22} className="text-accent-primary" />
+            <Icon name="version-branch" size={22} className="text-accent-primary" />
             <h1 className="text-2xl font-bold text-text-primary">
-              Versions &amp; Sandboxes
+              Git &amp; Versioning
             </h1>
             {(liveCommitSha || mainBranchObj?.head_commit_id) && (
               <span
@@ -812,7 +812,7 @@ function ServerVersioningPageInner() {
       {/* 3-Tab Workspace Navigation */}
       <div
         role="tablist"
-        aria-label="Versions and Sandboxes sections"
+        aria-label="Git and Versioning sections"
         className="flex flex-wrap items-center justify-between gap-2 border-b border-border-default pb-2"
       >
         <div className="flex flex-wrap items-center gap-1.5">

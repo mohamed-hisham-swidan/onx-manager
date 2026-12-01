@@ -55,9 +55,9 @@ The repository owner made the following binding architectural decisions on 2026-
 - **D5 (Server Contextual Sidebar)**: Navigation in `ServerShell.tsx` is structured into 3 non-collapsible group headings:
   1. *Core Workspace*: Console & Telemetry, Files & Editor, Settings
   2. *Add-ons & Content*: Mods & Plugins (unified view)
-  3. *Operations & DevOps*: Network & Tunnels, Versions & Testing, Change History
+  3. *Operations & DevOps*: Network & Tunnels, Git & Versioning, Change History
 - **D6 (Mobile Navigation)**: On mobile viewports (<1024px), server navigation collapses into a dedicated vertical slide-out drawer, avoiding overflowing horizontal pill bars.
-- **D7 (Versioning & Audit Placement)**: "Versions & Testing" remains a primary signature item in the `ServerShell` sidebar. "Audit History" remains strictly scoped inside the server workspace (`/servers/:serverId/activity`); no global audit route is added.
+- **D7 (Versioning & Audit Placement)**: "Git & Versioning" remains a primary signature item in the `ServerShell` sidebar. "Audit History" remains strictly scoped inside the server workspace (`/servers/:serverId/activity`); no global audit route is added.
 - **D8 (UI Density Contract)**: Density is defined per-template rather than globally: compact (32px row height) for index and table pages (Servers, Files, Activity), and comfortable for forms and wizards (Settings, Create Server). Density is never mixed within a single action surface.
 - **D9 (Marketplace IA)**: Retain the global `/marketplace` route for general catalog browsing, and add a contextual "Browse for [server]" deep link inside `ServerShell` to initiate targeted server installations.
 - **D10 (Roadmap placement)**: No new phase is created. This work is recorded under Phase 7 (Visual / Brand Polish) of ROADMAP_v1.1 as a controlled scope amendment (D2) that adds structural UX/layout and the token architecture.

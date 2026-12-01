@@ -1,7 +1,12 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
-import type { ServerCreateRequest } from "@/server_manager/types";
+import type {
+  ServerCreateRequest,
+  ServerDetailResponse,
+  ServerResponse,
+  ServerUpdateRequest,
+} from "@/server_manager/types";
 
 function useApi() {
   return createAuthenticatedApi();
@@ -123,10 +128,33 @@ export function useUpdateServer() {
       branch,
     }: {
       serverId: string;
-      body: import("@/server_manager/types").ServerUpdateRequest;
+      body: ServerUpdateRequest;
       branch?: string;
     }) => api.updateServer(serverId, body, branch),
-    onSuccess: (_data, { serverId, branch }) => {
+    onSuccess: (data, { serverId, body, branch }) => {
+      const updatedServer = data as { name?: unknown } | undefined;
+      const nextName =
+        typeof updatedServer?.name === "string" && updatedServer.name.trim()
+          ? updatedServer.name.trim()
+          : typeof body.name === "string" && body.name.trim()
+            ? body.name.trim()
+            : undefined;
+      if (nextName) {
+        qc.setQueryData<Array<ServerResponse> | undefined>(
+          queryKeys.servers.list(),
+          (old) =>
+            Array.isArray(old)
+              ? old.map((s) => (s.server_id === serverId ? { ...s, name: nextName } : s))
+              : old,
+        );
+        qc.setQueriesData<ServerDetailResponse | undefined>(
+          { queryKey: ["servers", "detail", serverId] },
+          (old) =>
+            old && typeof old === "object" && "name" in old
+              ? { ...old, name: nextName }
+              : old,
+        );
+      }
       qc.invalidateQueries({ queryKey: queryKeys.servers.all });
       qc.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId, branch) });
       qc.invalidateQueries({ queryKey: queryKeys.versioning.branches(serverId) });

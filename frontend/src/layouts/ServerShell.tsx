@@ -454,7 +454,7 @@ export function ServerShell() {
     if (path.includes("/plugins/marketplace")) return "Plugin Marketplace";
     if (path.includes("/mods")) return "Mods";
     if (path.includes("/plugins")) return "Plugins";
-    if (path.includes("/versioning")) return "Versions & Sandboxes";
+    if (path.includes("/versioning")) return "Git & Versioning";
     if (path.includes("/activity")) return "Change History";
     if (path.includes("/settings")) return "Settings";
     return "Console";
@@ -582,7 +582,7 @@ export function ServerShell() {
     ...(supportsPlugins ? [{ id: "plugins", label: "Plugins", path: withBranch(`/servers/${effectiveServerId}/plugins`), icon: "plugin" as const }] : []),
     ...(supportsMods ? [{ id: "mods", label: "Mods", path: withBranch(`/servers/${effectiveServerId}/mods`), icon: "plugin" as const }] : []),
     ...(serverMode === "advanced"
-      ? [{ id: "versioning", label: "Versions", path: withBranch(`/servers/${effectiveServerId}/versioning`), icon: "backup" as const }]
+      ? [{ id: "versioning", label: "Git & Versioning", path: withBranch(`/servers/${effectiveServerId}/versioning`), icon: "version-branch" as const }]
       : []),
     { id: "network", label: "Network & Exposure", path: withBranch(`/servers/${effectiveServerId}/network`), icon: "activity" as const },
     { id: "backups", label: "Backups", path: withBranch(`/servers/${effectiveServerId}/backups`), icon: "backup" as const },
@@ -758,7 +758,7 @@ export function ServerShell() {
                         className="relative inline-flex items-center gap-1.5"
                         data-testid="branch-selector"
                       >
-                        <Icon name="backup" size={12} className="text-text-muted" />
+                        <Icon name="version-branch" size={12} className="text-text-muted" />
                         <span className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
                           Branch
                         </span>

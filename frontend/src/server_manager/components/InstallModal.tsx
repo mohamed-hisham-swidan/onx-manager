@@ -974,7 +974,7 @@ export function InstallModal({
                 </select>
                 {isMainBlocked && (
                   <p className="mt-1.5 text-xs text-status-warning">
-                    &ldquo;main&rdquo; is protected. Create or choose a working branch under Versioning before installing {effectiveType}s.
+                    &ldquo;main&rdquo; is protected. Create or choose a working branch under Git &amp; Versioning before installing {effectiveType}s.
                   </p>
                 )}
               </div>

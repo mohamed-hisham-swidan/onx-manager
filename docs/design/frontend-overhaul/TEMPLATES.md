@@ -48,7 +48,7 @@ Real-time monitoring, telemetry, and live interactive control of an individual M
    - Server name, active status badge, software/version chip, connection address chip.
    - Power action bar: Start, Stop, Restart buttons with loading spinners during state transitions.
    - Essential facts summary: Port, uptime, memory, CPU load.
-2. **Unified Navigation**: Left-hand sidebar categorizing server operations (Overview, Console, Files, Add-ons, Versioning, Settings).
+2. **Unified Navigation**: Left-hand sidebar categorizing server operations (Overview, Console, Files, Add-ons, Git & Versioning, Settings).
 3. **Console Terminal**:
    - Full-height ANSI terminal container (`bg-[#0c0d0e]` canvas).
    - WebSocket streaming logs with automatic reconnect and auto-scroll locking.

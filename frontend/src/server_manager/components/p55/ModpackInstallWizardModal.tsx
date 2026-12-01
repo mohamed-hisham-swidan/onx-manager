@@ -418,7 +418,7 @@ function ModpackInstallWizardModalInner({
       open
       onClose={onClose}
       title="Install Modpack (.mrpack / CurseForge)"
-      description="Inspect the archive and resolve manual downloads before anything is written to this server."
+      description="Check the modpack file and upload any manual downloads before changing this server."
       panelTestId="modpack-install-side-panel"
       closeButtonTestId="hide-modpack-panel-btn"
       closeButtonAriaLabel="Hide Install Modpack panel"
@@ -441,7 +441,7 @@ function ModpackInstallWizardModalInner({
                   ? "Modpack installed successfully"
                   : `Modpack installation ${installResult.status}`
               }
-              description={`${installResult.files_installed} server files installed, ${installResult.base_overrides_count} base overrides committed.`}
+              description={`${installResult.files_installed} server files installed, ${installResult.base_overrides_count} extra files added.`}
             />
             <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
               <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
@@ -462,7 +462,7 @@ function ModpackInstallWizardModalInner({
               {installResult.lec_key && (
                 <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
                   <dt className="text-[11px] uppercase tracking-wider text-text-muted">
-                    Loader Cache
+                    Prepared Loader
                   </dt>
                   <dd className="mt-1 font-mono text-xs text-text-primary break-all">
                     {installResult.lec_key}
@@ -472,7 +472,7 @@ function ModpackInstallWizardModalInner({
               {installResult.commit_sha && (
                 <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
                   <dt className="text-[11px] uppercase tracking-wider text-text-muted">
-                    Commit SHA
+                    Snapshot ID
                   </dt>
                   <dd className="mt-1 font-mono text-xs text-text-primary break-all">
                     {installResult.commit_sha}
@@ -482,7 +482,7 @@ function ModpackInstallWizardModalInner({
               {installResult.operation_id && (
                 <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
                   <dt className="text-[11px] uppercase tracking-wider text-text-muted">
-                    Operation
+                    Task ID
                   </dt>
                   <dd className="mt-1 font-mono text-xs text-text-primary break-all">
                     {installResult.operation_id}
@@ -551,7 +551,7 @@ function ModpackInstallWizardModalInner({
                     }}
                     className="h-4 w-4 rounded border-border-default"
                   />
-                  Include Optional Server Mods (env.server = optional)
+                  Include optional server mods
                 </label>
               </div>
             </div>
@@ -562,8 +562,7 @@ function ModpackInstallWizardModalInner({
 
             <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-text-muted">
-                Inspection stages the archive and computes a hash-only plan; the live
-                server is untouched.
+                Checks the modpack file and previews what will be installed without changing your live server.
               </p>
               <Button
                 type="button"
@@ -581,7 +580,7 @@ function ModpackInstallWizardModalInner({
         ) : (
           <>
             <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden pr-1 space-y-4">
-            <StepHeader step={2} title="Inspect Plan Preview & Manual Download Unblock" />
+            <StepHeader step={2} title="Review Modpack & Manual Downloads" />
 
             {clientHeavyInfo && (
               <div data-testid="client-heavy-modpack-banner">
@@ -626,7 +625,7 @@ function ModpackInstallWizardModalInner({
                 </p>
               </div>
               <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
-                <p className="text-[10px] uppercase tracking-wider text-text-muted">Overrides</p>
+                <p className="text-[10px] uppercase tracking-wider text-text-muted">Extra Files</p>
                 <p className="mt-1 text-sm font-semibold text-text-primary">
                   {plan?.overrides.length ?? 0}
                 </p>
@@ -695,7 +694,7 @@ function ModpackInstallWizardModalInner({
 
             <details className="rounded-xl border border-border-subtle bg-surface-card">
               <summary className="cursor-pointer px-4 py-3 text-xs font-semibold text-text-secondary">
-                Classified overrides ({plan?.overrides.length ?? 0})
+                Extra files &amp; configs ({plan?.overrides.length ?? 0})
               </summary>
               <ul className="max-h-44 overflow-y-auto border-t border-border-subtle divide-y divide-border-subtle/60">
                 {plan?.overrides.map((item) => (
@@ -704,7 +703,7 @@ function ModpackInstallWizardModalInner({
                       {item.path}
                     </span>
                     <span className="rounded bg-surface-elevated px-1.5 py-0.5 text-[10px] font-semibold text-text-secondary">
-                      {item.classification === "routed_cas" ? "Cached Binary" : "B"}
+                      {item.classification === "routed_cas" ? "Cached File" : "Config / Extra"}
                     </span>
                     <span className="text-text-muted">{formatBytes(item.size)}</span>
                   </li>
@@ -731,7 +730,7 @@ function ModpackInstallWizardModalInner({
                 className="rounded-xl border border-border-subtle bg-surface-card"
               >
                 <summary className="cursor-pointer px-4 py-3 text-xs font-semibold text-text-secondary">
-                  Filtered client-only override JARs ({plan.skipped_client_override_jars.length})
+                  Skipped client-only mod files ({plan.skipped_client_override_jars.length})
                 </summary>
                 <ul className="max-h-32 overflow-y-auto border-t border-border-subtle divide-y divide-border-subtle/60">
                   {plan.skipped_client_override_jars.map((path) => (
@@ -779,9 +778,8 @@ function ModpackInstallWizardModalInner({
                   </h4>
                 </div>
                 <p className="text-xs text-text-secondary">
-                  These files cannot be fetched automatically. Download them from the
-                  project page and drop them here; each upload is verified against the
-                  expected hash before installation is enabled.
+                  These files cannot be downloaded automatically. Download them from their
+                  project page and upload them here; each file is verified before installing.
                 </p>
                 {manualError && (
                   <p className="text-xs font-medium text-status-danger">{manualError}</p>
@@ -867,7 +865,7 @@ function ModpackInstallWizardModalInner({
                   onChange={(event) => setBuildLec(event.target.checked)}
                   className="mt-0.5 h-4 w-4 rounded border-border-default"
                 />
-                Pre-build loader files during install
+                Prepare server loader now (faster first start)
               </label>
               <label className="flex items-start gap-2 text-xs text-text-secondary">
                 <input
@@ -878,7 +876,7 @@ function ModpackInstallWizardModalInner({
                   onChange={(event) => setAsyncMode(event.target.checked)}
                   className="mt-0.5 h-4 w-4 rounded border-border-default"
                 />
-                Run installation in background operation drawer
+                Install in background (keep using the panel)
               </label>
             </div>
 
@@ -909,7 +907,7 @@ function ModpackInstallWizardModalInner({
                       data-testid="open-modpack-op-drawer-btn"
                       onClick={() => openOperationDrawer(activeOperationId)}
                     >
-                      Open Progress Drawer
+                      View Progress
                     </Button>
                   </div>
                 </div>
@@ -950,7 +948,7 @@ function ModpackInstallWizardModalInner({
               >
                 <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-accent-primary animate-pulse" />
                 <span>
-                  Downloading and verifying server mods &amp; overrides from CDN… This may take a
+                  Downloading and verifying server mods &amp; files… This may take a
                   moment for large packs.
                 </span>
               </div>
@@ -979,7 +977,7 @@ function ModpackInstallWizardModalInner({
               <div className="flex flex-wrap items-center gap-2">
                 {hasUnresolvedBlockers && (
                   <span className="text-xs text-text-muted">
-                    Resolve all manual download blockers above to enable installation
+                    Upload all required files above to enable installation
                   </span>
                 )}
                 {activeOperationId && (

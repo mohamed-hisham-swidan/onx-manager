@@ -248,8 +248,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ serverContext }) => {
                   {showVersioning && serverContext.canVersioningView !== false && (
                     <ServerNavLink
                       to={withBranch(`/servers/${serverContext.serverId}/versioning`)}
-                      label="Versions & Sandboxes"
-                      icon="backup"
+                      label="Git & Versioning"
+                      icon="version-branch"
                       onNavigate={handleNavigate}
                     />
                   )}

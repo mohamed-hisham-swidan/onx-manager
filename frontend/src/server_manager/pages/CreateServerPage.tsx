@@ -224,13 +224,13 @@ export function CreateServerPage() {
         let branchReady = !useBranchWorkflow;
 
         if (useBranchWorkflow) {
-          setAddonInstallStatus("Creating staging branch for add-ons...");
+          setAddonInstallStatus("Preparing add-ons workspace...");
           try {
             await api.createServerBranch(newServerId, { name: setupBranch });
             branchReady = true;
           } catch (branchErr) {
             const msg =
-              branchErr instanceof Error ? branchErr.message : "Failed to create staging branch";
+              branchErr instanceof Error ? branchErr.message : "Failed to prepare add-ons workspace";
             for (const addon of data.selectedAddons) {
               failed.push({ title: addon.title, error: msg });
             }
@@ -269,7 +269,7 @@ export function CreateServerPage() {
           }
 
           if (useBranchWorkflow && installed.length > 0) {
-            setAddonInstallStatus("Committing add-ons and merging into main...");
+            setAddonInstallStatus("Saving add-ons to your server...");
             try {
               await api.createServerCommit(newServerId, {
                 branch_name: setupBranch,
@@ -288,7 +288,7 @@ export function CreateServerPage() {
               const mergeMsg =
                 mergeErr instanceof Error
                   ? mergeErr.message
-                  : "Failed to merge staging add-ons branch into main";
+                  : "Failed to save add-ons to your server";
               for (const title of installed) {
                 failed.push({ title, error: mergeMsg });
               }
@@ -331,7 +331,7 @@ export function CreateServerPage() {
             );
           } else {
             setError(
-              `Server creation failed due to an infrastructure error ` +
+              `Server creation failed due to a system error ` +
                 `(${data.serverType} ${data.minecraftVersion}). Please check logs and try again.`
             );
           }
@@ -463,7 +463,7 @@ export function CreateServerPage() {
                 <span>Install Modpack</span>
               </div>
               <p className="mt-1 text-xs text-text-muted">
-                Provision a compatible modded server, then upload and install a .mrpack or zip archive automatically.
+                Create a modded server, then upload and install a .mrpack or .zip modpack.
               </p>
             </button>
           </div>
@@ -568,10 +568,10 @@ export function CreateServerPage() {
                   {creationMode === "modpack"
                     ? modpackInstalled
                       ? `${data.name} is set up and your modpack has been installed.`
-                      : `${data.name} has been provisioned. Install your .mrpack or CurseForge modpack below.`
+                      : `${data.name} is ready. Upload and install your .mrpack or CurseForge modpack below.`
                     : installedAddonTitles.length > 0
                       ? `${data.name} is ready with ${installedAddonTitles.length} installed (${installedAddonTitles.join(", ")}).`
-                      : `${data.name} provisioning summary and live setup status.`}
+                      : `${data.name} setup summary and live progress.`}
                 </p>
               </div>
             </div>

@@ -159,7 +159,7 @@ export function AddonsStep({
                   Install a Modpack (.mrpack / CurseForge)
                 </div>
                 <div className="text-xs text-text-muted">
-                  Opens the modpack upload &amp; installer wizard right after server creation.
+                  Opens the modpack installer right after your server is created.
                 </div>
               </div>
             </div>

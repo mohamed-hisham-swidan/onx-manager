@@ -57,7 +57,7 @@ The following 9 core domain concepts have dedicated, themed icons integrated int
 | Live Terminal | `console` | Command-line chevron prompt (`>`) with active cursor line |
 | File Explorer | `files` | Overlapping document leaves with folded corner geometry |
 | Network & Exposure | `network` | Distributed 3-node topology connected by bidirectional data links |
-| Git Versioning | `version-branch` | Source commit timeline forking into an active feature branch |
+| Git & Versioning | `version-branch` | Source commit timeline forking into an active feature branch |
 
 ---
 

@@ -156,7 +156,7 @@ export function BranchToolbar({
           onClick={onManageBranches}
           className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-surface-hover transition-colors cursor-pointer"
         >
-          <Icon name="backup" size={12} />
+          <Icon name="version-branch" size={12} />
           Manage Branches
         </button>
 

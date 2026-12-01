@@ -67,12 +67,12 @@ function buildCreationSummaryNote(
   const lower = (data.serverType || "").toLowerCase();
   const usesInstaller = lower === "forge" || lower === "neoforge";
   const coreAction = usesInstaller
-    ? `Downloads ${software} ${version} installer, runs loader setup & library verification`
-    : `Downloads ${software} ${version}, verifies checksum`;
+    ? `Downloads ${software} ${version} and sets up mod loader files`
+    : `Downloads ${software} ${version} and verifies the file`;
 
   const extras: string[] = ["writes server.properties & EULA"];
   if (data.mode === "advanced") {
-    extras.push("initializes Git workspace on main");
+    extras.push("sets up version history");
   }
   if (data.selectedAddons.length > 0) {
     extras.push(`installs ${data.selectedAddons.length} selected add-on${data.selectedAddons.length > 1 ? "s" : ""}`);
@@ -80,7 +80,7 @@ function buildCreationSummaryNote(
   if (installModpack) {
     extras.push("opens the modpack installer");
   }
-  extras.push("and prepares the container.");
+  extras.push("and prepares your server.");
   return `${coreAction}, ${extras.join(", ")}`;
 }
 
@@ -114,7 +114,7 @@ export function ReviewStep({
         <div>
           <h3 className="text-lg font-semibold text-text-primary">Review &amp; Create</h3>
           <p className="text-xs text-text-muted">
-            Review &amp; Confirm your server configuration before provisioning begins.
+            Review your server settings before setup begins.
           </p>
         </div>
       </div>
@@ -139,17 +139,17 @@ export function ReviewStep({
                 <span>{serverModeLabel(data.mode)}</span>
                 {data.mode === "advanced" && (
                   <span className="rounded-full border border-accent-primary/30 bg-accent-primary/10 px-2 py-0.5 text-[10px] font-semibold text-accent-primary">
-                    Git Versioned
+                    Git &amp; Versioning
                   </span>
                 )}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-text-muted">Runtime Provider</span>
+              <span className="text-text-muted">Server Runtime</span>
               <span className="font-medium text-text-primary">Docker Container</span>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-text-muted">Target Port</span>
+              <span className="text-text-muted">Server Port</span>
               <span className="font-mono font-medium text-text-primary tabular-nums">{port}</span>
             </div>
           </div>
@@ -180,7 +180,7 @@ export function ReviewStep({
               </div>
             )}
             <div className="flex items-center justify-between gap-2">
-              <span className="text-text-muted">Java Runtime</span>
+              <span className="text-text-muted">Java Version</span>
               <span className="font-mono font-medium text-text-primary">Java {javaMajor}</span>
             </div>
           </div>
@@ -328,7 +328,7 @@ export function ReviewStep({
             <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-accent-primary/30 border-t-accent-primary" />
             <span className="truncate">
               {statusMessage ||
-                `Provisioning ${formatSoftwareDisplay(data.serverType)} ${data.minecraftVersion}...`}
+                `Setting up ${formatSoftwareDisplay(data.serverType)} ${data.minecraftVersion}...`}
             </span>
           </div>
           {creating && <CreatingStopwatch />}

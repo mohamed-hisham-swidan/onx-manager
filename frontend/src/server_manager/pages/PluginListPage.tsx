@@ -546,7 +546,7 @@ export function PluginListPage() {
               Branch &ldquo;main&rdquo; is protected
             </p>
             <p className="text-text-secondary">
-              Plugin installs, toggles, and removals cannot mutate main directly. Switch to or create a working branch to edit plugins, then merge via Versioning.
+              Plugin installs, toggles, and removals cannot mutate main directly. Switch to or create a working branch to edit plugins, then merge via Git &amp; Versioning.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
