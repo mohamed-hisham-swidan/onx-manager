@@ -104,6 +104,15 @@ class GetServerRuntimeDiagnosticsHandler(QueryHandler[GetServerRuntimeDiagnostic
                 mgr = RuntimeOwnershipManager(diag_repo)
                 snapshot = await mgr.discover_all()
                 for conflict in snapshot.conflicts:
+                    affected = getattr(conflict, "affected_servers", None) or []
+                    resource_sid = getattr(getattr(conflict, "resource", None), "server_id", None)
+                    conflict_sid = getattr(conflict, "server_id", None)
+                    if (
+                        query.server_id not in affected
+                        and conflict_sid != query.server_id
+                        and resource_sid != query.server_id
+                    ):
+                        continue
                     owner_conflicts.append(
                         {
                             "reason": conflict.reason.value,

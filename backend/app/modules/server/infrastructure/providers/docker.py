@@ -59,7 +59,8 @@ from app.modules.versioning.infrastructure.java_floor import (
 logger = logging.getLogger(__name__)
 
 RCON_DISABLED_MESSAGE = (
-    "RCON is disabled in server.properties. Enable RCON in Settings to run console commands."
+    "RCON is disabled in server.properties. ONX enables RCON automatically on "
+    "server start -- restart the server to restore console access."
 )
 
 _SECRET_VALUE_PATTERN = re.compile(
@@ -820,7 +821,7 @@ class DockerProvider(ServerProvider):
         else:
             create_args.extend(["-p", game_port_spec])
 
-        # Companion UDP/TCP ports (e.g., Simple Voice Chat 24454/udp, Geyser 19132/udp, Dynmap 8123/tcp)
+        # Companion UDP/TCP ports (e.g. Simple Voice Chat 24454/udp, Geyser 19132/udp, Dynmap 8123)
         companion_port_specs: list[str] = []
         companion_reserved_ports: set[int] = set()
         for cp in cfg.get("companion_ports") or ():
@@ -2018,7 +2019,11 @@ class DockerProvider(ServerProvider):
             with contextlib.suppress(Exception):
                 await proc.wait()
             redacted_cmd = _redact_docker_args(cmd)
-            logger.warning("Docker command timed out after %.1fs: %s", timeout or 0, " ".join(redacted_cmd))
+            logger.warning(
+                "Docker command timed out after %.1fs: %s",
+                timeout or 0,
+                " ".join(redacted_cmd),
+            )
             return 124, f"Docker command timed out after {timeout:.0f}s"
 
         out_msg = stdout.decode("utf-8", errors="replace") if stdout else ""

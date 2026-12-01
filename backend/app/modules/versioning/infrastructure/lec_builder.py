@@ -12,6 +12,7 @@ import contextlib
 import json
 import logging
 import os
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,11 +23,14 @@ from app.core.config import AppSettings
 from app.core.exceptions import DownloadError, DownloadTimeoutError, ValidationError
 from app.core.host_state import HostStateLayout, ensure_host_state_layout
 from app.modules.server.application.services.jar_service import (
+    DEFAULT_FABRIC_INSTALLER_VERSION,
     FABRIC_MAVEN_BASE_URLS,
     FABRIC_META_BASE_URLS,
     QUILT_SERVER_JSON_URL,
     get_fabric_meta_bases,
+    is_invalid_fabric_installer_version,
     neoforge_installer_url,
+    resolve_fabric_installer_version,
     resolve_paper_build,
     validate_forge_supported_version,
 )
@@ -115,6 +119,41 @@ def _join_url(base: str, relpath: str) -> str:
 
 
 LEC_COMMAND_TIMEOUT_SECONDS = 300.0
+_PREWARM_TAIL_MAX_LINES = 25
+_PREWARM_TAIL_MAX_CHARS = 2000
+
+
+async def _drain_stream_tail(
+    stream: asyncio.StreamReader | None,
+    tail_lines: deque[str],
+) -> None:
+    if stream is None:
+        return
+    partial = ""
+    while True:
+        chunk = await stream.read(4096)
+        if not chunk:
+            break
+        text = partial + chunk.decode("utf-8", errors="replace")
+        parts = text.splitlines(keepends=True)
+        partial = (
+            parts.pop()[-400:] if parts and not parts[-1].endswith(("\n", "\r")) else ""
+        )
+        for line in parts:
+            cleaned = line.rstrip("\r\n")
+            if cleaned:
+                tail_lines.append(cleaned[-400:])
+    if partial.strip():
+        tail_lines.append(partial.strip()[-400:])
+
+
+def _format_output_tail(tail_lines: deque[str]) -> str:
+    if not tail_lines:
+        return ""
+    joined = " | ".join(tail_lines)
+    if len(joined) > _PREWARM_TAIL_MAX_CHARS:
+        joined = "..." + joined[-(_PREWARM_TAIL_MAX_CHARS - 3) :]
+    return f" (output tail: {joined})"
 
 
 async def _default_runner(
@@ -126,27 +165,57 @@ async def _default_runner(
     process = await asyncio.create_subprocess_exec(
         *argv,
         cwd=cwd,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
     )
+    tail_lines: deque[str] = deque(maxlen=_PREWARM_TAIL_MAX_LINES)
+    drain_task = asyncio.create_task(_drain_stream_tail(process.stdout, tail_lines))
     try:
-        return await asyncio.wait_for(process.wait(), timeout=timeout)
+        exit_code = await asyncio.wait_for(process.wait(), timeout=timeout)
     except TimeoutError:
         with contextlib.suppress(ProcessLookupError):
             process.kill()
         with contextlib.suppress(Exception):
             await process.wait()
+        with contextlib.suppress(TimeoutError, Exception):
+            await asyncio.wait_for(drain_task, timeout=1.0)
+        if not drain_task.done():
+            drain_task.cancel()
         raise InstallerExecutionError(
             server_id=cwd,
-            detail=f"pre-warm command timed out after {int(timeout)}s",
+            detail=(
+                f"pre-warm command timed out after {int(timeout)}s"
+                f"{_format_output_tail(tail_lines)}"
+            ),
             exit_code=-1,
+            timed_out=True,
         ) from None
     except asyncio.CancelledError:
         with contextlib.suppress(ProcessLookupError):
             process.kill()
+        drain_task.cancel()
         with contextlib.suppress(Exception):
             await process.wait()
+        with contextlib.suppress(BaseException):
+            await drain_task
         raise
+
+    with contextlib.suppress(TimeoutError, Exception):
+        await asyncio.wait_for(drain_task, timeout=1.0)
+    if not drain_task.done():
+        drain_task.cancel()
+
+    if exit_code != 0:
+        raise InstallerExecutionError(
+            server_id=cwd,
+            detail=(
+                f"pre-warm command exited with code {exit_code}"
+                f"{_format_output_tail(tail_lines)}"
+            ),
+            exit_code=exit_code,
+        )
+    return exit_code
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -511,7 +580,15 @@ class LecBuilder:
     async def build_fabric_lec(
         self, minecraft_version: str, loader_version: str, installer_version: str
     ) -> LecBuildResult:
-        lec_key = f"fabric/{minecraft_version}/{loader_version}/{installer_version}"
+        effective_installer = (installer_version or "").strip()
+        if is_invalid_fabric_installer_version(effective_installer, loader_version):
+            resolved = await resolve_fabric_installer_version()
+            effective_installer = (
+                DEFAULT_FABRIC_INSTALLER_VERSION
+                if is_invalid_fabric_installer_version(resolved, loader_version)
+                else resolved
+            )
+        lec_key = f"fabric/{minecraft_version}/{loader_version}/{effective_installer}"
         staging = self._store.create_staging_dir(lec_key)
         try:
             bases = get_fabric_meta_bases(include_community_mirror=False)
@@ -519,7 +596,7 @@ class LecBuilder:
             for idx, base in enumerate(bases):
                 url = (
                     f"{base}/v2/versions/loader/{minecraft_version}"
-                    f"/{loader_version}/{installer_version}/server/jar"
+                    f"/{loader_version}/{effective_installer}/server/jar"
                 )
                 extra_hosts = (
                     tuple(h.split("//", 1)[-1] for h in FABRIC_META_BASE_URLS[1:])
@@ -532,7 +609,9 @@ class LecBuilder:
                     else:
                         digest = await self._fetch_to_cas(url)
                     break
-                except (DownloadError, DownloadTimeoutError, TimeoutError, OSError):
+                except (DownloadError, DownloadTimeoutError, TimeoutError, OSError) as exc:
+                    if isinstance(exc, DownloadError) and exc.status in (400, 404):
+                        raise
                     if idx + 1 >= len(bases):
                         raise
             if digest is None:
@@ -540,16 +619,23 @@ class LecBuilder:
             launcher_bytes = self._cas.blob_path(digest).read_bytes()
             launcher_name = (
                 f"fabric-server-mc.{minecraft_version}-loader.{loader_version}"
-                f"-launcher.{installer_version}.jar"
+                f"-launcher.{effective_installer}.jar"
             )
             _write_bytes(staging, launcher_name, launcher_bytes)
-            _write_bytes(staging, "eula.txt", b"eula=true\n")
+            # Keep eula=false so Fabric downloads/remaps vanilla + libraries into
+            # .fabric/server and libraries/, then exits cleanly at the EULA gate
+            # instead of booting the full interactive Minecraft server indefinitely.
+            _write_bytes(staging, "eula.txt", b"eula=false\n")
             _write_bytes(
                 staging,
                 f".fabric/server/{launcher_name}",
                 launcher_bytes,
             )
             await self._run(["java", "-jar", launcher_name, "nogui"], staging)
+            if not _files_under(staging, "libraries"):
+                raise ValidationError(
+                    "Fabric pre-warm produced no libraries files", field="lec"
+                )
             _fsync_tree(staging)
             java_major = resolve_java_floor_from_mc_version(minecraft_version)
             return await self._publish(staging, lec_key, java_major=java_major)

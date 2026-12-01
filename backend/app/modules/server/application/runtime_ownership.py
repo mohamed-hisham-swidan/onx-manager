@@ -79,6 +79,7 @@ class ConflictInfo:
     detail: str
     auto_resolvable: bool = False
     resource: RuntimeResource | None = None
+    affected_servers: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -246,6 +247,90 @@ def _find_minecraft_child_pids(tmux_pane_pid: int) -> list[int]:
     return [pid for pid in all_children if _is_pid_alive(pid)]
 
 
+def _find_docker_container_pids() -> set[int]:
+    """Collect host PIDs belonging to currently running ONX Docker containers."""
+    pids: set[int] = set()
+    try:
+        ps_proc = subprocess.run(
+            [
+                "docker",
+                "ps",
+                "--filter",
+                "status=running",
+                "--format",
+                "{{.ID}}\t{{.Names}}\t{{.Labels}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if ps_proc.returncode != 0 or not ps_proc.stdout.strip():
+            return pids
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return pids
+    except Exception:
+        return pids
+
+    managed_label = f"{IDENTITY.docker_label_prefix_new}.managed=true"
+    container_ids: list[str] = []
+    for line in ps_proc.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        cid = parts[0].strip()
+        name = parts[1].strip()
+        labels = parts[2] if len(parts) > 2 else ""
+        if cid and (
+            name.startswith(IDENTITY.temp_prefix_new)
+            or name.startswith(IDENTITY.temp_prefix_legacy)
+            or managed_label in labels
+            or "com.onx-manager.managed=true" in labels
+        ):
+            container_ids.append(cid)
+
+    for cid in container_ids:
+        collected_for_cid = False
+        try:
+            top_proc = subprocess.run(
+                ["docker", "top", cid, "-eo", "pid"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if top_proc.returncode == 0 and top_proc.stdout.strip():
+                for raw_line in top_proc.stdout.splitlines():
+                    token = raw_line.strip()
+                    if token.isdigit():
+                        pids.add(int(token))
+                        collected_for_cid = True
+        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+            continue
+        except Exception:
+            continue
+
+        if not collected_for_cid:
+            try:
+                insp_proc = subprocess.run(
+                    ["docker", "inspect", "--format", "{{.State.Pid}}", cid],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if insp_proc.returncode == 0:
+                    token = insp_proc.stdout.strip()
+                    if token.isdigit() and int(token) > 0:
+                        pids.add(int(token))
+            except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+                continue
+            except Exception:
+                continue
+
+    return pids
+
+
 def _wait_for_port_free(port: int, timeout: float = 5.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -340,9 +425,11 @@ class RuntimeOwnershipManager:
 
         all_java_pids = _find_all_java_pids()
         java_pid_set = set(all_java_pids)
+        docker_pids = _find_docker_container_pids()
+        java_pid_set -= docker_pids
 
         checked_tmux_names: set[str] = set()
-        seen_pids: set[int] = set()
+        seen_pids: dict[int, str] = {}
         port_to_server: dict[int, str] = {}
 
         for sid, server in server_map.items():
@@ -377,10 +464,11 @@ class RuntimeOwnershipManager:
                                 f"(conflict with {sid})"
                             ),
                             auto_resolvable=True,
+                            affected_servers=[seen_pids[actual_pid], sid],
                         )
                     )
-                if actual_pid:
-                    seen_pids.add(actual_pid)
+                if actual_pid and actual_pid not in seen_pids:
+                    seen_pids[actual_pid] = sid
 
                 owned_server_ids.add(sid)
                 if port not in port_to_server:
@@ -397,6 +485,7 @@ class RuntimeOwnershipManager:
                             resource=RuntimeResource(
                                 resource_type="port", identifier=str(port), port=port
                             ),
+                            affected_servers=[port_to_server[port], sid],
                         )
                     )
 
@@ -488,6 +577,7 @@ class RuntimeOwnershipManager:
                     reason=ConflictReason.MULTIPLE_SERVERS_ACTIVE,
                     detail=f"{active_count} servers are actively running: {active_names}",
                     auto_resolvable=True,
+                    affected_servers=[a["server_id"] for a in active_servers_list],
                 )
             )
 

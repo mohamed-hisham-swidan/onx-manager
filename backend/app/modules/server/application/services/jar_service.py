@@ -94,6 +94,7 @@ FABRIC_MAVEN_BASE_URLS: tuple[str, ...] = (
     "https://maven3.fabricmc.net",
 )
 FABRIC_LOADER_URL = "https://meta.fabricmc.net/v2/versions/loader/{version}"
+DEFAULT_FABRIC_INSTALLER_VERSION = "1.0.1"
 
 QUILT_GAME_VERSIONS_URL = "https://meta.quiltmc.org/v3/versions/game"
 QUILT_LOADER_VERSIONS_URL = "https://meta.quiltmc.org/v3/versions/loader/{version}"
@@ -299,6 +300,83 @@ def get_fabric_meta_bases(*, include_community_mirror: bool = False) -> list[str
 def _remember_fabric_meta_base(base_url: str) -> None:
     if base_url in FABRIC_META_BASE_URLS:
         _set_cached_metadata("fabric_meta_base", [base_url])
+
+
+def is_invalid_fabric_installer_version(
+    installer_version: str | None,
+    loader_version: str | None = None,
+) -> bool:
+    """Return True when *installer_version* is missing or looks like a loader version."""
+    inst = (installer_version or "").strip()
+    if not inst or inst.lower() == "latest":
+        return True
+    loader = (loader_version or "").strip()
+    return bool(loader and inst == loader and loader.startswith("0."))
+
+
+async def resolve_fabric_installer_version(
+    *,
+    fallback: str = DEFAULT_FABRIC_INSTALLER_VERSION,
+) -> str:
+    """Resolve the latest stable Fabric installer version (1.x), falling back safely."""
+    cached = _get_cached_metadata("fabric_installer_version")
+    if cached:
+        candidate = str(cached[0]).strip()
+        if candidate and not candidate.startswith("0."):
+            return candidate
+
+    timeout = aiohttp.ClientTimeout(total=8, connect=3, sock_connect=3, sock_read=5)
+    for base_url in get_fabric_meta_bases(include_community_mirror=True):
+        url = f"{base_url}/v2/versions/installer"
+        try:
+            async with (
+                aiohttp.ClientSession() as session,
+                session.get(url, timeout=timeout) as resp,
+            ):
+                if resp.status == 400:
+                    break
+                if resp.status != 200:
+                    continue
+                data = await resp.json()
+                if not isinstance(data, list) or not data:
+                    continue
+                chosen = next(
+                    (
+                        str(item["version"]).strip()
+                        for item in data
+                        if isinstance(item, Mapping)
+                        and item.get("stable")
+                        and isinstance(item.get("version"), str)
+                        and str(item["version"]).strip()
+                        and not str(item["version"]).strip().startswith("0.")
+                    ),
+                    None,
+                )
+                if chosen is None:
+                    chosen = next(
+                        (
+                            str(item["version"]).strip()
+                            for item in data
+                            if isinstance(item, Mapping)
+                            and isinstance(item.get("version"), str)
+                            and str(item["version"]).strip()
+                            and not str(item["version"]).strip().startswith("0.")
+                        ),
+                        None,
+                    )
+                if chosen:
+                    _remember_fabric_meta_base(base_url)
+                    _set_cached_metadata("fabric_installer_version", [chosen])
+                    return chosen
+        except (TimeoutError, aiohttp.ClientError, ValueError, TypeError, KeyError) as exc:
+            logger.debug(
+                "Fabric installer version fetch failed from %s (%s: %s)",
+                base_url,
+                type(exc).__name__,
+                exc,
+            )
+            continue
+    return fallback
 
 
 async def fetch_fabric_versions() -> list[str]:
@@ -1581,6 +1659,8 @@ async def _resolve_fabric_url(version: str) -> str:
                 aiohttp.ClientSession() as session,
                 session.get(url, timeout=timeout) as resp,
             ):
+                if resp.status in (400, 404):
+                    raise DownloadError(url, resp.status, "cannot fetch Fabric loaders")
                 if resp.status != 200:
                     last_exc = DownloadError(url, resp.status, "cannot fetch Fabric loaders")
                     continue
@@ -1758,3 +1838,44 @@ def generate_rcon_password() -> str:
 
 
 _generate_rcon_password = generate_rcon_password
+
+
+def ensure_rcon_enabled(server_dir: str | Path) -> bool:
+    """Ensure RCON is enabled with a non-empty password in server.properties.
+
+    Idempotent: returns ``False`` without modifying the file if
+    ``server.properties`` does not exist or already has ``enable-rcon``
+    truthy (``true``/``yes``/``1``) and a non-blank ``rcon.password``.
+    Otherwise updates the missing/invalid RCON keys (preserving any existing
+    non-empty ``rcon.port`` or defaulting to ``"25575"``, and preserving any
+    existing non-empty ``rcon.password`` or generating a fresh 32-char
+    password) and returns ``True``.
+    """
+    props_path = Path(server_dir) / "server.properties"
+    if not props_path.is_file():
+        return False
+
+    props: dict[str, str] = {}
+    for raw_line in props_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        props[k.strip()] = v.strip()
+
+    rcon_enabled = props.get("enable-rcon", "").strip().lower() in ("true", "yes", "1")
+    rcon_password = props.get("rcon.password", "").strip()
+    if rcon_enabled and rcon_password:
+        return False
+
+    rcon_port = props.get("rcon.port", "").strip() or "25575"
+    final_password = rcon_password or generate_rcon_password()
+
+    props_str = str(props_path)
+    if not rcon_enabled:
+        update_server_properties_key(props_str, "enable-rcon", "true")
+    if not props.get("rcon.port", "").strip():
+        update_server_properties_key(props_str, "rcon.port", rcon_port)
+    if not rcon_password:
+        update_server_properties_key(props_str, "rcon.password", final_password)
+    return True

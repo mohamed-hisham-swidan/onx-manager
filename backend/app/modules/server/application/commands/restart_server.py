@@ -39,6 +39,7 @@ from app.modules.server.application.runtime_ownership import (
     _wait_for_port_free,
     resolve_docker_host_rcon_port,
 )
+from app.modules.server.application.services.jar_service import ensure_rcon_enabled
 from app.modules.server.application.supervisor import RuntimeSupervisor
 from app.modules.server.domain.aggregate import Server, ServerStatus
 from app.modules.server.domain.repository import ServerRepository
@@ -424,6 +425,8 @@ class RestartServerHandler(CommandHandler[RestartServerCommand]):
                     "server_type": server.server_type.value,
                     "companion_ports": companion_ports,
                 }
+                if server_dir:
+                    ensure_rcon_enabled(server_dir)
                 if provider_type == "docker":
                     host_rcon_port = await resolve_docker_host_rcon_port(
                         server=server,

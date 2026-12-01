@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import hashlib
 import json
@@ -13,6 +14,7 @@ import shutil
 import uuid
 import zipfile
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
@@ -46,7 +48,7 @@ from app.api.v1.schemas.modpacks_upgrades import (
     ServerUpgradeResponse,
 )
 from app.api.v1.schemas.versioning import PortSetSchema, StartBranchRunResponse
-from app.core.allowlist import open_safe_path_fd, validate_canonical_relpath
+from app.core.allowlist import classify, open_safe_path_fd, validate_canonical_relpath
 from app.core.config import AppSettings
 from app.core.event_bus import EventBus
 from app.core.exceptions import (
@@ -138,6 +140,7 @@ from app.modules.versioning.infrastructure.models import LoaderEnvCacheEntryMode
 from app.modules.versioning.infrastructure.modpack_parser import (
     InstallPlan,
     InstallPlanFile,
+    InstallPlanOverride,
     parse_mrpack,
     replace_plan,
 )
@@ -879,6 +882,180 @@ def _filter_downloaded_client_only_jars(
     )
 
 
+_MAX_NON_PRINTABLE_RATIO = 0.05
+
+
+def _is_predominantly_text(text: str) -> bool:
+    if not text:
+        return True
+    control_count = sum(
+        1
+        for ch in text
+        if not ch.isprintable() and ch not in ("\t", "\n", "\r", "\ufeff")
+    )
+    return (control_count / len(text)) <= _MAX_NON_PRINTABLE_RATIO
+
+
+def _sanitize_modpack_class_b_bytes(
+    rel_path: str, raw: bytes
+) -> tuple[bytes | None, str | None]:
+    """Sanitize UTF-16 BOM or stray NUL bytes in modpack Class-B text configs.
+
+    Returns ``(sanitized_bytes, warning_message)``. ``sanitized_bytes`` is
+    ``None`` when the file is genuinely binary/corrupt and should be skipped
+    rather than aborting the modpack installation.
+    """
+    if rel_path.lower().endswith(".png"):
+        return raw, None
+    if b"\x00" not in raw:
+        return raw, None
+
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        try:
+            decoded = raw.decode("utf-16")
+        except UnicodeDecodeError:
+            decoded = None
+        if decoded is not None:
+            cleaned_text = decoded.replace("\x00", "")
+            if _is_predominantly_text(cleaned_text):
+                return (
+                    cleaned_text.encode("utf-8"),
+                    f"Converted UTF-16 config override '{rel_path}' to UTF-8",
+                )
+
+    stripped = raw.replace(b"\x00", b"")
+    if not stripped:
+        return (
+            None,
+            f"Skipped corrupt binary modpack config '{rel_path}' (contains only NUL bytes)",
+        )
+    try:
+        text = stripped.decode("utf-8")
+    except UnicodeDecodeError:
+        return (
+            None,
+            f"Skipped corrupt binary modpack config '{rel_path}' (invalid UTF-8 with NUL bytes)",
+        )
+    if not _is_predominantly_text(text):
+        return (
+            None,
+            f"Skipped corrupt binary modpack config '{rel_path}' (non-printable binary content)",
+        )
+    return (
+        stripped,
+        f"Stripped stray NUL byte(s) from modpack config '{rel_path}'",
+    )
+
+
+def _sanitize_install_plan_class_b(
+    plan: InstallPlan,
+    *,
+    cas: ArtifactCas,
+    override_blobs: Mapping[str, bytes],
+    downloaded: Mapping[str, VerifiedDownloadResult],
+) -> tuple[
+    InstallPlan,
+    dict[str, bytes],
+    dict[str, VerifiedDownloadResult],
+    list[tuple[str, str]],
+    bool,
+]:
+    """Sanitize Class-B text files in both overrides and downloaded ``files[]``."""
+    sanitized_override_blobs = dict(override_blobs)
+    sanitized_downloaded = dict(downloaded)
+    warnings: list[tuple[str, str]] = []
+    mutated = False
+
+    kept_overrides: list[InstallPlanOverride] = []
+    for override in plan.overrides:
+        if override.classification != "B":
+            kept_overrides.append(override)
+            continue
+        raw = sanitized_override_blobs.get(override.path)
+        if raw is None:
+            kept_overrides.append(override)
+            continue
+        sanitized, warn_msg = _sanitize_modpack_class_b_bytes(override.path, raw)
+        if warn_msg is not None:
+            warnings.append((override.path, warn_msg))
+        if sanitized is None:
+            sanitized_override_blobs.pop(override.path, None)
+            mutated = True
+            continue
+        if sanitized != raw:
+            sanitized_override_blobs[override.path] = sanitized
+            kept_overrides.append(
+                dataclass_replace(
+                    override,
+                    sha256=hashlib.sha256(sanitized).hexdigest(),
+                    sha512=hashlib.sha512(sanitized).hexdigest(),
+                    sha1=hashlib.sha1(sanitized).hexdigest(),
+                    size=len(sanitized),
+                )
+            )
+            mutated = True
+            continue
+        kept_overrides.append(override)
+
+    kept_files: list[InstallPlanFile] = []
+    for plan_file in plan.files:
+        if (
+            plan_file.path.lower().endswith(".png")
+            or classify(plan_file.path) != "B"
+        ):
+            kept_files.append(plan_file)
+            continue
+        verified = sanitized_downloaded.get(plan_file.path)
+        sha256 = verified.sha256 if verified is not None else plan_file.sha256
+        if not sha256 or not cas.has(sha256):
+            kept_files.append(plan_file)
+            continue
+        with cas.open_blob(sha256) as fh:
+            raw = fh.read()
+        sanitized, warn_msg = _sanitize_modpack_class_b_bytes(plan_file.path, raw)
+        if warn_msg is not None:
+            warnings.append((plan_file.path, warn_msg))
+        if sanitized is None:
+            sanitized_downloaded.pop(plan_file.path, None)
+            mutated = True
+            continue
+        if sanitized != raw:
+            new_sha256 = cas.put_bytes(sanitized)
+            new_sha512 = hashlib.sha512(sanitized).hexdigest()
+            new_sha1 = hashlib.sha1(sanitized).hexdigest()
+            new_size = len(sanitized)
+            if verified is not None:
+                sanitized_downloaded[plan_file.path] = dataclass_replace(
+                    verified,
+                    sha256=new_sha256,
+                    sha512=new_sha512,
+                    sha1=new_sha1,
+                    size=new_size,
+                )
+            kept_files.append(
+                dataclass_replace(
+                    plan_file,
+                    sha256=new_sha256,
+                    sha512=new_sha512,
+                    sha1=new_sha1,
+                    size=new_size,
+                )
+            )
+            mutated = True
+            continue
+        kept_files.append(plan_file)
+
+    if not mutated:
+        return plan, sanitized_override_blobs, sanitized_downloaded, warnings, False
+
+    updated_plan = replace_plan(
+        plan,
+        files=kept_files,
+        overrides=kept_overrides,
+    )
+    return updated_plan, sanitized_override_blobs, sanitized_downloaded, warnings, True
+
+
 def _commit_advanced_modpack_install(
     layout: HostStateLayout,
     *,
@@ -1575,6 +1752,31 @@ async def install_modpack(
                 candidate_lec_key if lec_store.is_ready(candidate_lec_key) else None
             )
 
+            (
+                current_plan,
+                override_blobs,
+                downloaded,
+                sanitize_warnings,
+                sanitized_plan_mutated,
+            ) = _sanitize_install_plan_class_b(
+                current_plan,
+                cas=cas,
+                override_blobs=override_blobs,
+                downloaded=downloaded,
+            )
+            for sanitized_path, warn_msg in sanitize_warnings:
+                logger.warning(
+                    "modpack_class_b_sanitized path=%s detail=%s",
+                    sanitized_path,
+                    warn_msg,
+                )
+                await _emit_progress(
+                    84.0,
+                    warn_msg,
+                    level="warning",
+                    context={"stage": "sanitizing", "path": sanitized_path},
+                )
+
             await _emit_progress(
                 85.0,
                 "Writing verified mods and overrides to server directory...",
@@ -1690,7 +1892,7 @@ async def install_modpack(
                 "target_main_sha": commit_sha,
                 "confirmed_at": _utcnow(),
             }
-            if dropped_client_jars:
+            if dropped_client_jars or sanitized_plan_mutated:
                 update_fields["plan_json"] = cast(
                     dict[str, Any], current_plan.to_dict()
                 )

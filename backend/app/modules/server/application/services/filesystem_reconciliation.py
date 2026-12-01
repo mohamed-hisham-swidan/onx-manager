@@ -736,10 +736,6 @@ class FilesystemReconciliationService:
             return True
         scanned = scan.scanned or {}
         current_jar = scanned.get("server_jar") or "server.jar"
-        if scanned.get("server_name_declared"):
-            disk_name = (scanned.get("name") or "").strip()
-            if disk_name and disk_name.lower() != "unknown server" and disk_name != server.name:
-                return True
         return self._deployment_differs(server.deployment, entry, current_jar)
 
     def _is_outside_data_dir(self, server: Server, data_dir: str) -> bool:
@@ -964,12 +960,6 @@ class FilesystemReconciliationService:
         server = pa.db_server
         entry = pa.fs_entry
         scan = pa.scan
-
-        scanned = scan.scanned or {}
-        if scanned.get("server_name_declared"):
-            disk_name = (scanned.get("name") or "").strip()
-            if disk_name and disk_name.lower() != "unknown server" and disk_name != server.name:
-                server.rename(disk_name)
 
         server.update_deployment(
             self._build_deployment(entry, scan, existing_deployment=server.deployment)

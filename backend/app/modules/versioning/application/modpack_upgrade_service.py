@@ -50,8 +50,11 @@ from app.core.host_state import HostStateLayout, validate_server_segment
 from app.modules.backup.infrastructure.models import BackupJobModel
 from app.modules.plugin.infrastructure.providers.modrinth import ModrinthProvider
 from app.modules.server.application.services.jar_service import (
+    DEFAULT_FABRIC_INSTALLER_VERSION,
     FABRIC_META_BASE_URLS,
     get_fabric_meta_bases,
+    is_invalid_fabric_installer_version,
+    resolve_fabric_installer_version,
     resolve_paper_build,
 )
 from app.modules.server.infrastructure.models import ServerModel
@@ -82,6 +85,7 @@ from app.modules.versioning.domain.lockfile import (
     ModpackRef,
     Origin,
     dump_lockfile,
+    parse_lec_key,
     parse_lockfile,
 )
 from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
@@ -472,7 +476,7 @@ def _default_target_lec_key(
     target_mc: str,
     target_loader: LoaderRef,
     *,
-    fabric_installer_version: str = "0.16.10",
+    fabric_installer_version: str = DEFAULT_FABRIC_INSTALLER_VERSION,
 ) -> str | None:
     loader_id = (target_loader.id or "").strip().lower()
     loader_ver = (target_loader.version or "latest").strip() or "latest"
@@ -480,10 +484,46 @@ def _default_target_lec_key(
     if not mc_ver or not loader_id:
         return None
     if loader_id == "fabric":
-        return f"fabric/{mc_ver}/{loader_ver}/{fabric_installer_version}"
+        effective_installer = (fabric_installer_version or "").strip()
+        if is_invalid_fabric_installer_version(effective_installer, loader_ver):
+            effective_installer = DEFAULT_FABRIC_INSTALLER_VERSION
+        return f"fabric/{mc_ver}/{loader_ver}/{effective_installer}"
     if loader_id in ("purpur", "paper", "forge", "neoforge", "quilt"):
         return f"{loader_id}/{mc_ver}/{loader_ver}"
     return None
+
+
+async def _normalize_target_lec_key(
+    target_lec_key: str | None,
+    *,
+    target_mc: str | None = None,
+    target_loader: LoaderRef | None = None,
+) -> str | None:
+    if target_lec_key:
+        if target_lec_key.startswith("fabric/"):
+            with contextlib.suppress(Exception):
+                parts = parse_lec_key(target_lec_key)
+                if parts.loader == "fabric" and is_invalid_fabric_installer_version(
+                    parts.installer, parts.version
+                ):
+                    installer_ver = await resolve_fabric_installer_version()
+                    if is_invalid_fabric_installer_version(installer_ver, parts.version):
+                        installer_ver = DEFAULT_FABRIC_INSTALLER_VERSION
+                    return f"fabric/{parts.mc}/{parts.version}/{installer_ver}"
+        return target_lec_key
+
+    if target_mc is None or target_loader is None:
+        return None
+
+    loader_id = (target_loader.id or "").strip().lower()
+    if loader_id == "fabric":
+        installer_ver = await resolve_fabric_installer_version()
+        return _default_target_lec_key(
+            target_mc,
+            target_loader,
+            fabric_installer_version=installer_ver,
+        )
+    return _default_target_lec_key(target_mc, target_loader)
 
 
 def _is_root_jar_path(relpath: str) -> bool:
@@ -692,8 +732,10 @@ class ModpackUpgradeService:
             else []
         )
 
-        effective_lec_key = target_lec_key or _default_target_lec_key(
-            target_mc, target_loader
+        effective_lec_key = await _normalize_target_lec_key(
+            target_lec_key,
+            target_mc=target_mc,
+            target_loader=target_loader,
         )
 
         row = await self._upgrade_repo.create(
@@ -1093,6 +1135,7 @@ class ModpackUpgradeService:
                 )
             )
 
+        target_lec_key = await _normalize_target_lec_key(target_lec_key)
         lec_item = artifact_by_key.get("lec")
         if target_lec_key and not self._lec_store.is_ready(target_lec_key):
             if self._lec_builder is not None:
@@ -1193,7 +1236,9 @@ class ModpackUpgradeService:
             if loader_ver == "latest":
                 candidate_urls = [await _resolve_download_url_async("fabric", target_mc)]
             else:
-                installer_ver = "1.0.1"
+                installer_ver = await resolve_fabric_installer_version()
+                if is_invalid_fabric_installer_version(installer_ver, loader_ver):
+                    installer_ver = DEFAULT_FABRIC_INSTALLER_VERSION
                 candidate_urls = [
                     f"{base_url}/v2/versions/loader/{target_mc}/{loader_ver}/{installer_ver}/server/jar"
                     for base_url in get_fabric_meta_bases(include_community_mirror=False)
@@ -1255,6 +1300,8 @@ class ModpackUpgradeService:
                 break
             except (DownloadError, DownloadTimeoutError, TimeoutError, OSError) as exc:
                 last_dl_err = exc
+                if isinstance(exc, DownloadError) and exc.status in (400, 404):
+                    raise
                 if idx + 1 >= len(candidate_urls):
                     raise
         if verified is None and last_dl_err is not None:
@@ -1868,6 +1915,18 @@ class ModpackUpgradeService:
             )
 
             panel_properties = _read_panel_properties(Path(server_root))
+
+        # Enforce Class-D RCON keys so upgrades never propagate enable-rcon=false
+        panel_properties = dict(panel_properties or {})
+        panel_properties["enable-rcon"] = "true"
+        if not str(panel_properties.get("rcon.port", "")).strip():
+            panel_properties["rcon.port"] = "25575"
+        if not str(panel_properties.get("rcon.password", "")).strip():
+            from app.modules.server.application.services.jar_service import (
+                generate_rcon_password,
+            )
+
+            panel_properties["rcon.password"] = generate_rcon_password()
 
         plan = _install_plan_from_dict(upgrade.plan_json) if upgrade.plan_json else None
         target_files = await self._ensure_cas_and_lec(

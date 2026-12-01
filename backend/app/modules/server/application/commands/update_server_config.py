@@ -135,9 +135,25 @@ class UpdateServerConfigHandler(CommandHandler[UpdateServerConfigCommand]):
             server = await repo.get(server_id)
 
             # Server-wide fields apply across all branches immediately in DB.
+            # Top-level command.name always wins over any echoed properties["server-name"].
+            raw_props = command.properties or {}
+            fallback_prop_name = (
+                raw_props.get("server-name")
+                or raw_props.get("server_name")
+                or raw_props.get("name")
+            )
+            resolved_name = (
+                command.name
+                if command.name is not None and command.name.strip()
+                else (
+                    fallback_prop_name
+                    if isinstance(fallback_prop_name, str) and fallback_prop_name.strip()
+                    else None
+                )
+            )
             name_changed = False
-            if command.name is not None and command.name.strip():
-                server.rename(command.name)
+            if resolved_name is not None:
+                server.rename(resolved_name)
                 name_changed = True
             if command.update_startup_timeout or command.startup_timeout_seconds is not None:
                 server.update_startup_timeout(command.startup_timeout_seconds)
@@ -217,17 +233,10 @@ class UpdateServerConfigHandler(CommandHandler[UpdateServerConfigCommand]):
             else:
                 filtered_props: dict[str, Any] = {}
                 if command.properties:
-                    pname = (
-                        command.properties.get("server-name")
-                        or command.properties.get("server_name")
-                        or command.properties.get("name")
-                    )
-                    if isinstance(pname, str) and pname.strip() and not name_changed:
-                        server.rename(pname)
-                        name_changed = True
-
                     for k, v in command.properties.items():
                         file_key = _PROP_KEY_MAP.get(k, k.replace("_", "-"))
+                        if file_key == "server-name":
+                            continue
                         if is_secret_property_key(file_key) or _is_non_port_class_d_key(file_key):
                             logger.warning(
                                 "Dropped attempt to write protected property key '%s' "
@@ -289,19 +298,33 @@ class UpdateServerConfigHandler(CommandHandler[UpdateServerConfigCommand]):
                 if command.java_args is not None:
                     server.update_java_args(JavaArguments(command.java_args))
 
-                if server.deployment and server.deployment.root_path:
+                if filtered_props and server.deployment and server.deployment.root_path:
                     props_path = server.deployment.properties_path()
                     try:
-                        if name_changed:
-                            update_server_properties_key(props_path, "server-name", server.name)
-                        if filtered_props:
-                            for k, v in filtered_props.items():
-                                file_key = _PROP_KEY_MAP.get(k, k.replace("_", "-"))
-                                if file_key != "server-name":
-                                    str_val = str(v).lower() if isinstance(v, bool) else str(v)
-                                    update_server_properties_key(props_path, file_key, str_val)
-                    except Exception:
-                        pass
+                        for k, v in filtered_props.items():
+                            file_key = _PROP_KEY_MAP.get(k, k.replace("_", "-"))
+                            if file_key != "server-name":
+                                str_val = str(v).lower() if isinstance(v, bool) else str(v)
+                                update_server_properties_key(props_path, file_key, str_val)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to sync server.properties (%s) for server %s: %s",
+                            props_path,
+                            command.server_id,
+                            exc,
+                        )
+
+            if name_changed and server.deployment and server.deployment.root_path:
+                props_path = server.deployment.properties_path()
+                try:
+                    update_server_properties_key(props_path, "server-name", server.name)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to sync server-name to %s for server %s: %s",
+                        props_path,
+                        command.server_id,
+                        exc,
+                    )
 
             await repo.save(server)
             for event in server.collect_events():
