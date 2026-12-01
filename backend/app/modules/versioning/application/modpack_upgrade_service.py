@@ -1484,6 +1484,7 @@ class ModpackUpgradeService:
                 server_root,
                 branch_name,
                 f"Prepare upgrade to {upgrade.target_mc}",
+                strict_config_parse=False,
             )
             head_commit_id: str | None = commit_res.commit_id
         except ConflictError as exc:

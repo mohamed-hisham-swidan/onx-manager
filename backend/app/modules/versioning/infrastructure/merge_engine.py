@@ -14,6 +14,7 @@ from app.modules.versioning.domain.lockfile import (
     dump_lockfile,
     parse_lockfile,
 )
+from app.modules.versioning.infrastructure.jsonc import loads_jsonc
 from app.modules.versioning.infrastructure.secret_scanner import redact_conflict_value
 
 SET_MERGEABLE_ARRAY_KEYS: frozenset[tuple[str, str]] = frozenset(
@@ -182,8 +183,8 @@ def _parse_structured(relpath: str, data: bytes) -> tuple[Any, str] | None:
         return doc, "toml"
     if lowered.endswith(".json"):
         try:
-            doc = json.loads(text)
-        except json.JSONDecodeError:
+            doc = loads_jsonc(text)
+        except ValueError:
             return None
         return doc, "json"
     if lowered.endswith(".properties"):

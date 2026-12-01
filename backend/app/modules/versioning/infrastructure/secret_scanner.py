@@ -8,7 +8,6 @@ finding metadata; detected secret values are never included in errors or logs.
 
 from __future__ import annotations
 
-import json
 import re
 import tomllib
 from dataclasses import dataclass
@@ -17,6 +16,7 @@ from typing import Any
 import yaml
 
 from app.core.exceptions import SecretFileInGitForbiddenError
+from app.modules.versioning.infrastructure.jsonc import loads_jsonc
 
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*KEY-----", re.ASCII)
 _DISCORD_BOT_TOKEN_RE = re.compile(
@@ -210,8 +210,8 @@ def _parse_structured(path: str, text: str) -> list[tuple[str, Any]]:
             pass
         return leaves
     try:
-        if lowered.endswith(".json"):
-            return _flatten(json.loads(text), ())
+        if lowered.endswith((".json", ".json5")):
+            return _flatten(loads_jsonc(text), ())
         if lowered.endswith(".toml"):
             return _flatten(tomllib.loads(text), ())
         if lowered.endswith(".properties"):
@@ -265,8 +265,7 @@ REDACTED_LITERAL = "[REDACTED]"
 
 def _try_json(text: str):
     try:
-        import json as _j
-        return _j.loads(text)
+        return loads_jsonc(text)
     except Exception:
         return None
 

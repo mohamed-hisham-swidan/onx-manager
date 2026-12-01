@@ -6010,6 +6010,332 @@ class TestModpackUpgradeApi:
             _normalize_text("config/adventurez.json5", b'{"a": 1}\x00')
 
     @pytest.mark.asyncio
+    async def test_modpack_install_accepts_jsonc_and_falls_back_on_quirky_configs(
+        self, p55_api: Any
+    ) -> None:
+        api = p55_api
+        mod_bytes = b"fabric-mod-payload-jsonc"
+        _, sha512, sha1 = _hashes(mod_bytes)
+        url = "https://cdn.modrinth.com/data/jsonc-pack/versions/1.0/mod.jar"
+        api.download_map[url] = mod_bytes
+
+        # Initialize the Advanced server's Git repo beforehand so INSTALL_MODPACK
+        # exercises the full branch -> GitSaveCommitService.save -> GitMergeService.merge path.
+        init_lockfile = LockfileV21(
+            format=2,
+            mc="1.20.4",
+            loader=LoaderRef(id="fabric", version="0.16.0"),
+            base_overrides={},
+            files=(),
+        )
+        GitRepositoryService(api.layout).initialize(ADV_SERVER_ID, api.adv_root, init_lockfile)
+
+        lithostitched_json = (
+            "\ufeff{\n"
+            "  // If disabled, some mod compat features will be turned off.\n"
+            "  /* Block comment\n"
+            "     spanning multiple lines */\n"
+            '  "homepage": "https://example.com//keep-this-url",\n'
+            '  "breaks_seed_parity": true,\n'
+            "}\n"
+        ).encode("utf-8")
+        quirky_json = b"{ unquoted_key: 'single-quoted', broken: }\n"
+        quirky_toml = b"[section\nbroken = [1, 2\n"
+        latin1_cfg = b"# Comment with Latin-1 caf\xe9\nenabled=true\n"
+
+        mrpack = _make_mrpack_bytes(
+            mc_version="1.21.1",
+            loader_key="fabric-loader",
+            loader_version="0.16.14",
+            files=[
+                {
+                    "path": "mods/mod.jar",
+                    "hashes": {"sha1": sha1, "sha512": sha512},
+                    "env": {"client": "required", "server": "required"},
+                    "downloads": [url],
+                    "fileSize": len(mod_bytes),
+                },
+            ],
+            overrides={
+                "config/lithostitched.json": lithostitched_json,
+                "config/quirky.json": quirky_json,
+                "config/quirky.toml": quirky_toml,
+                "config/latin1.cfg": latin1_cfg,
+            },
+        )
+        await api.lec_builder.ensure_lec("fabric/1.21.1/0.16.14/1.0.1")
+
+        adv_inspect = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/inspect",
+            files={"file": ("bettermc-jsonc.mrpack", mrpack, "application/zip")},
+            headers=api.headers,
+        )
+        assert adv_inspect.status_code == 200, adv_inspect.text
+        adv_install = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/install",
+            json={"staged_pack_id": adv_inspect.json()["staged_pack_id"], "async_mode": True},
+            headers=api.headers,
+        )
+        assert adv_install.status_code == 202, adv_install.text
+        adv_op = await _wait_for_operation(adv_install.json()["operation_id"])
+        assert str(adv_op.status) == "COMPLETED", adv_op.error_message
+
+        main_wt = api.adv_root / ".onx" / "worktrees" / "main"
+        assert (main_wt / "config" / "lithostitched.json").read_bytes() == lithostitched_json
+        assert (main_wt / "config" / "quirky.json").read_bytes() == quirky_json
+        assert (main_wt / "config" / "quirky.toml").read_bytes() == quirky_toml
+        assert (
+            main_wt / "config" / "latin1.cfg"
+        ).read_bytes() == "# Comment with Latin-1 café\nenabled=true\n".encode()
+
+        adv_logs = (adv_op.metadata_json or {}).get("logs") or []
+        adv_warnings = [entry["line"] for entry in adv_logs if entry.get("level") == "warning"]
+        # Lenient JSONC parsed cleanly without needing a raw-text fallback warning
+        assert not any("config/lithostitched.json" in line for line in adv_warnings)
+        # Genuinely unparseable third-party configs fell back to raw text with warnings
+        assert any(
+            "config/quirky.json" in line and "stored as raw text" in line
+            for line in adv_warnings
+        )
+        assert any(
+            "config/quirky.toml" in line and "stored as raw text" in line
+            for line in adv_warnings
+        )
+        assert any(
+            "config/latin1.cfg" in line and "UTF-8" in line for line in adv_warnings
+        )
+
+    def test_jsonc_parser_secret_scan_and_strict_vs_modpack_save_commit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.core.exceptions import SecretFileInGitForbiddenError
+        from app.modules.versioning.infrastructure.git_branches import GitBranchService
+        from app.modules.versioning.infrastructure.git_save_commit import (
+            GitSaveCommitService,
+            _validate_structured,
+        )
+        from app.modules.versioning.infrastructure.jsonc import loads_jsonc
+        from app.modules.versioning.infrastructure.secret_scanner import assert_no_secrets
+
+        # 1. Lenient JSONC parses BOM, //, /* */, trailing commas, and preserves strings
+        parsed = loads_jsonc(
+            '\ufeff{\n'
+            '  // line comment\n'
+            '  "url": "https://example.com//not-a-comment",\n'
+            '  "escaped": "quote \\" // still in string",\n'
+            '  /* block /* comment */\n'
+            '  "items": [1, 2,],\n'
+            '}\n'
+        )
+        assert parsed == {
+            "url": "https://example.com//not-a-comment",
+            "escaped": 'quote " // still in string',
+            "items": [1, 2],
+        }
+        with pytest.raises(ValueError):
+            loads_jsonc('{"key": }')
+        with pytest.raises(ValueError, match="Unterminated block comment"):
+            loads_jsonc('{"a": 1 /* unterminated')
+
+        # 2. Secret scanner detects structured secrets inside JSONC and raw-text secrets
+        #    inside unparseable configs
+        with pytest.raises(SecretFileInGitForbiddenError):
+            assert_no_secrets(
+                "config/db.json",
+                b'{\n  // creds\n  "database": { "password": "real-db-password", },\n}\n',
+            )
+        with pytest.raises(SecretFileInGitForbiddenError):
+            assert_no_secrets(
+                "config/broken.json",
+                b"{ unparseable\nghp_0123456789abcdef0123456789abcdef0123\n",
+            )
+
+        # 3. Direct-edit strict validation remains enforced, while modpack fallback
+        #    commits unparseable files with warnings and still enforces security guards.
+        with pytest.raises(ValidationError, match="failed to parse"):
+            _validate_structured("config/broken.json", b'{"key": }\n')
+
+        monkeypatch.setenv("ONX_HOST_STATE_DIR", str(tmp_path / "host-state"))
+        monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(tmp_path / "servers"))
+        layout = ensure_host_state_layout()
+        server_root = tmp_path / "servers" / "srv-jsonc-save"
+        _write_basic_server_tree(server_root)
+        server_id = "srv-jsonc-save"
+        lf = LockfileV21(
+            format=2,
+            mc="1.21.1",
+            loader=LoaderRef(id="fabric", version="0.16.14"),
+            base_overrides={},
+            files=(),
+        )
+        GitRepositoryService(layout).initialize(server_id, server_root, lf)
+        branch = GitBranchService(layout).create_branch(server_id, server_root, "dev")
+        assert branch.worktree_path is not None
+        wt = branch.worktree_path
+        (wt / "config").mkdir(parents=True, exist_ok=True)
+
+        # Strict mode rejects unparseable JSON
+        (wt / "config" / "broken.json").write_bytes(b'{"key": }\n')
+        save_svc = GitSaveCommitService(layout)
+        with pytest.raises(ValidationError, match="failed to parse"):
+            save_svc.save(server_id, server_root, "dev", "Strict save")
+
+        # Non-strict modpack mode commits with a warning
+        res = save_svc.save(
+            server_id,
+            server_root,
+            "dev",
+            "Modpack install save",
+            strict_config_parse=False,
+        )
+        assert "config/broken.json" in res.files
+        assert any(
+            "config/broken.json" in w and "stored as raw text" in w for w in res.warnings
+        )
+
+        # Non-strict mode MUST still reject raw-text secrets
+        (wt / "config" / "leaky.json").write_bytes(
+            b"{ broken json\nghp_0123456789abcdef0123456789abcdef0123\n"
+        )
+        with pytest.raises(SecretFileInGitForbiddenError):
+            save_svc.save(
+                server_id,
+                server_root,
+                "dev",
+                "Leaky modpack save",
+                strict_config_parse=False,
+            )
+        (wt / "config" / "leaky.json").unlink()
+
+        # Non-strict mode MUST still reject conflict markers
+        (wt / "config" / "conflict.json").write_bytes(
+            b"<<<<<<< HEAD\n{a: 1}\n=======\n{a: 2}\n>>>>>>> theirs\n"
+        )
+        with pytest.raises(ValidationError, match="conflict markers"):
+            save_svc.save(
+                server_id,
+                server_root,
+                "dev",
+                "Conflict modpack save",
+                strict_config_parse=False,
+            )
+
+    @pytest.mark.asyncio
+    async def test_modpack_install_skips_secret_override_without_weakening_direct_commit(
+        self, p55_api: Any
+    ) -> None:
+        from app.core.exceptions import SecretFileInGitForbiddenError
+        from app.modules.versioning.infrastructure.git_branches import GitBranchService
+        from app.modules.versioning.infrastructure.git_runner import GitRunner
+        from app.modules.versioning.infrastructure.git_save_commit import GitSaveCommitService
+
+        api = p55_api
+        mod_bytes = b"fabric-mod-payload-secret-skip"
+        _, sha512, sha1 = _hashes(mod_bytes)
+        url = "https://cdn.modrinth.com/data/secret-skip/versions/1.0/mod.jar"
+        api.download_map[url] = mod_bytes
+
+        init_lockfile = LockfileV21(
+            format=2,
+            mc="1.20.4",
+            loader=LoaderRef(id="fabric", version="0.16.0"),
+            base_overrides={},
+            files=(),
+        )
+        GitRepositoryService(api.layout).initialize(ADV_SERVER_ID, api.adv_root, init_lockfile)
+
+        secret_uuid = "f23f6395-b207-4bb9-a382-6e2a658fe89e"
+        resourceful_web_json = (
+            "{\n"
+            '  "enabled": false,\n'
+            '  "port": 7903,\n'
+            '  "validator": {\n'
+            '    "uuids": [],\n'
+            '    "if": {\n'
+            f'      "password": "{secret_uuid}",\n'
+            '      "type": "password"\n'
+            "    },\n"
+            '    "type": "if"\n'
+            "  }\n"
+            "}\n"
+        ).encode()
+        clean_override = b'{\n  "breaks_seed_parity": true\n}\n'
+
+        mrpack = _make_mrpack_bytes(
+            mc_version="1.21.1",
+            loader_key="fabric-loader",
+            loader_version="0.16.14",
+            files=[
+                {
+                    "path": "mods/mod.jar",
+                    "hashes": {"sha1": sha1, "sha512": sha512},
+                    "env": {"client": "required", "server": "required"},
+                    "downloads": [url],
+                    "fileSize": len(mod_bytes),
+                },
+            ],
+            overrides={
+                "config/resourceful-config-web.json": resourceful_web_json,
+                "config/lithostitched.json": clean_override,
+            },
+        )
+        await api.lec_builder.ensure_lec("fabric/1.21.1/0.16.14/1.0.1")
+
+        adv_inspect = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/inspect",
+            files={"file": ("bettermc-secret.mrpack", mrpack, "application/zip")},
+            headers=api.headers,
+        )
+        assert adv_inspect.status_code == 200, adv_inspect.text
+        adv_install = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/install",
+            json={"staged_pack_id": adv_inspect.json()["staged_pack_id"], "async_mode": True},
+            headers=api.headers,
+        )
+        assert adv_install.status_code == 202, adv_install.text
+        adv_op = await _wait_for_operation(adv_install.json()["operation_id"])
+        assert str(adv_op.status) == "COMPLETED", adv_op.error_message
+
+        main_wt = api.adv_root / ".onx" / "worktrees" / "main"
+        assert (main_wt / "config" / "lithostitched.json").read_bytes() == clean_override
+        assert not (main_wt / "config" / "resourceful-config-web.json").exists()
+        assert not (api.adv_root / "config" / "resourceful-config-web.json").exists()
+
+        # Verify the secret file is NOT in the committed Git tree and secret never entered Git
+        repo_dir = api.layout.repo_dir(ADV_SERVER_ID)
+        runner = GitRunner(repo_path=repo_dir / "repo.git", config_path=repo_dir / "gitconfig")
+        tracked = runner.run("ls-tree", "-r", "--name-only", "main").stdout.splitlines()
+        assert "config/lithostitched.json" in tracked
+        assert "config/resourceful-config-web.json" not in tracked
+        log_grep = runner.run("log", "--all", "-S", secret_uuid, "--oneline").stdout.strip()
+        assert log_grep == ""
+
+        # Verify WARNING was emitted in Operation Output
+        adv_logs = (adv_op.metadata_json or {}).get("logs") or []
+        adv_warnings = [entry["line"] for entry in adv_logs if entry.get("level") == "warning"]
+        assert any(
+            "config/resourceful-config-web.json" in line and "excluded from Git" in line
+            for line in adv_warnings
+        )
+
+        # Direct GitSaveCommitService.save() (non-modpack path) MUST STILL reject the same file
+        branch = GitBranchService(api.layout).create_branch(
+            ADV_SERVER_ID, api.adv_root, "dev-secret-check"
+        )
+        assert branch.worktree_path is not None
+        (branch.worktree_path / "config").mkdir(parents=True, exist_ok=True)
+        (branch.worktree_path / "config" / "resourceful-config-web.json").write_bytes(
+            resourceful_web_json
+        )
+        with pytest.raises(SecretFileInGitForbiddenError):
+            GitSaveCommitService(api.layout).save(
+                ADV_SERVER_ID,
+                api.adv_root,
+                "dev-secret-check",
+                "Attempt direct commit of secret file",
+            )
+
+    @pytest.mark.asyncio
     async def test_one_click_upgrade_simple_and_advanced_e2e_confirm_and_rollback(
         self, p55_api: Any
     ) -> None:

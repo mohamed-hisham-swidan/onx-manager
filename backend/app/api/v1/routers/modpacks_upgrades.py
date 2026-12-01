@@ -126,7 +126,10 @@ from app.modules.versioning.infrastructure.download_allowlist import (
 from app.modules.versioning.infrastructure.fs_atomic import atomic_write_private
 from app.modules.versioning.infrastructure.git_branches import GitBranchService
 from app.modules.versioning.infrastructure.git_merge import GitMergeService
-from app.modules.versioning.infrastructure.git_repository import GitRepositoryService
+from app.modules.versioning.infrastructure.git_repository import (
+    GitRepositoryService,
+    _normalize_server_properties,
+)
 from app.modules.versioning.infrastructure.git_save_commit import GitSaveCommitService
 from app.modules.versioning.infrastructure.lec_builder import LecBuilder
 from app.modules.versioning.infrastructure.lec_store import (
@@ -146,6 +149,7 @@ from app.modules.versioning.infrastructure.modpack_parser import (
 )
 from app.modules.versioning.infrastructure.panel_secret_store import resolve_curseforge_api_key
 from app.modules.versioning.infrastructure.refresh_journal import RefreshJournalRepository
+from app.modules.versioning.infrastructure.secret_scanner import scan_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -899,52 +903,82 @@ def _is_predominantly_text(text: str) -> bool:
 def _sanitize_modpack_class_b_bytes(
     rel_path: str, raw: bytes
 ) -> tuple[bytes | None, str | None]:
-    """Sanitize UTF-16 BOM or stray NUL bytes in modpack Class-B text configs.
+    """Sanitize encoding/NUL bytes and pre-screen secrets in modpack Class-B configs.
 
     Returns ``(sanitized_bytes, warning_message)``. ``sanitized_bytes`` is
-    ``None`` when the file is genuinely binary/corrupt and should be skipped
-    rather than aborting the modpack installation.
+    ``None`` when the file is genuinely binary/corrupt or triggers the Git
+    secret scanner and should be skipped rather than aborting installation.
     """
     if rel_path.lower().endswith(".png"):
         return raw, None
+
+    sanitized: bytes | None = None
+    warn_msg: str | None = None
+
     if b"\x00" not in raw:
-        return raw, None
-
-    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
         try:
-            decoded = raw.decode("utf-16")
+            raw.decode("utf-8")
+            sanitized = raw
         except UnicodeDecodeError:
-            decoded = None
-        if decoded is not None:
-            cleaned_text = decoded.replace("\x00", "")
-            if _is_predominantly_text(cleaned_text):
+            decoded = raw.decode("cp1252", errors="replace")
+            if _is_predominantly_text(decoded):
+                sanitized = decoded.encode("utf-8")
+                warn_msg = f"Transcoded non-UTF-8 modpack config '{rel_path}' to UTF-8"
+            else:
                 return (
-                    cleaned_text.encode("utf-8"),
-                    f"Converted UTF-16 config override '{rel_path}' to UTF-8",
+                    None,
+                    f"Skipped corrupt binary modpack config '{rel_path}' "
+                    "(non-UTF-8 binary content)",
                 )
+    else:
+        if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            try:
+                decoded = raw.decode("utf-16")
+            except UnicodeDecodeError:
+                decoded = None
+            if decoded is not None:
+                cleaned_text = decoded.replace("\x00", "")
+                if _is_predominantly_text(cleaned_text):
+                    sanitized = cleaned_text.encode("utf-8")
+                    warn_msg = f"Converted UTF-16 config override '{rel_path}' to UTF-8"
 
-    stripped = raw.replace(b"\x00", b"")
-    if not stripped:
+        if sanitized is None:
+            stripped = raw.replace(b"\x00", b"")
+            if not stripped:
+                return (
+                    None,
+                    f"Skipped corrupt binary modpack config '{rel_path}' "
+                    "(contains only NUL bytes)",
+                )
+            try:
+                text = stripped.decode("utf-8")
+            except UnicodeDecodeError:
+                return (
+                    None,
+                    f"Skipped corrupt binary modpack config '{rel_path}' "
+                    "(invalid UTF-8 with NUL bytes)",
+                )
+            if not _is_predominantly_text(text):
+                return (
+                    None,
+                    f"Skipped corrupt binary modpack config '{rel_path}' "
+                    "(non-printable binary content)",
+                )
+            sanitized = stripped
+            warn_msg = f"Stripped stray NUL byte(s) from modpack config '{rel_path}'"
+
+    scan_payload = sanitized
+    if rel_path == "server.properties":
+        with contextlib.suppress(ValidationError):
+            scan_payload = _normalize_server_properties(sanitized)
+    if scan_bytes(rel_path, scan_payload):
         return (
             None,
-            f"Skipped corrupt binary modpack config '{rel_path}' (contains only NUL bytes)",
+            f"Skipped modpack config '{rel_path}' "
+            "(contains secret-like field; excluded from Git so the mod generates a fresh config)",
         )
-    try:
-        text = stripped.decode("utf-8")
-    except UnicodeDecodeError:
-        return (
-            None,
-            f"Skipped corrupt binary modpack config '{rel_path}' (invalid UTF-8 with NUL bytes)",
-        )
-    if not _is_predominantly_text(text):
-        return (
-            None,
-            f"Skipped corrupt binary modpack config '{rel_path}' (non-printable binary content)",
-        )
-    return (
-        stripped,
-        f"Stripped stray NUL byte(s) from modpack config '{rel_path}'",
-    )
+
+    return sanitized, warn_msg
 
 
 def _sanitize_install_plan_class_b(
@@ -1065,13 +1099,13 @@ def _commit_advanced_modpack_install(
     lockfile: LockfileV21,
     class_b_blobs: dict[str, bytes],
     version_label: str,
-) -> str:
+) -> tuple[str, list[str]]:
     repo_git = layout.repo_dir(server_id) / "repo.git"
     if not (repo_git.exists() or repo_git.is_symlink()):
         init_res = GitRepositoryService(layout).initialize(
             server_id, server_root, lockfile
         )
-        return init_res.main_sha
+        return init_res.main_sha, []
 
     branch_service = GitBranchService(layout)
     save_service = GitSaveCommitService(layout)
@@ -1083,12 +1117,12 @@ def _commit_advanced_modpack_install(
 
     install_branch = f"modpack-install-{staged_pack_id[:8]}"
     existing = branch_service.get_branch(server_id, server_root, install_branch)
-    if existing is None:
-        branch_info = branch_service.create_branch(
-            server_id, server_root, install_branch, start_point="main"
-        )
-    else:
-        branch_info = existing
+    if existing is not None:
+        with contextlib.suppress(Exception):
+            branch_service.delete_branch(server_id, server_root, install_branch)
+    branch_info = branch_service.create_branch(
+        server_id, server_root, install_branch, start_point="main"
+    )
     if branch_info.worktree_path is None:
         raise InfrastructureError(
             f"Modpack install branch '{install_branch}' has no active worktree"
@@ -1099,11 +1133,12 @@ def _commit_advanced_modpack_install(
         _write_safe_file(worktree, relpath, data)
     _write_safe_file(worktree, "onx-jars.lock.json", dump_lockfile(lockfile))
 
-    save_service.save(
+    save_res = save_service.save(
         server_id,
         server_root,
         install_branch,
         f"Install modpack {version_label[:120]}",
+        strict_config_parse=False,
     )
     merge_res = merge_service.merge(
         server_id,
@@ -1114,7 +1149,8 @@ def _commit_advanced_modpack_install(
     )
     with contextlib.suppress(Exception):
         branch_service.delete_branch(server_id, server_root, install_branch)
-    return merge_res.commit_id
+    warnings = [*save_res.warnings, *merge_res.warnings]
+    return merge_res.commit_id, warnings
 
 
 # ── Host LEC endpoints ──────────────────────────────────────────────────────
@@ -1723,7 +1759,10 @@ async def install_modpack(
                 current_plan.loader_id in ("forge", "neoforge", "quilt")
                 and not lec_store.is_ready(candidate_lec_key)
                 and not has_target_unix
-                and (loader_or_mc_changed or _has_stale_loader_dirs(server_root, target_unix_args_rel))
+                and (
+                    loader_or_mc_changed
+                    or _has_stale_loader_dirs(server_root, target_unix_args_rel)
+                )
             )
 
             if body.build_lec and not lec_store.is_ready(candidate_lec_key):
@@ -1736,7 +1775,10 @@ async def install_modpack(
             elif needs_argfile_loader:
                 await _emit_progress(
                     80.0,
-                    f"Preparing {current_plan.loader_id} {current_plan.mc_version} loader runtime ({candidate_lec_key})...",
+                    (
+                        f"Preparing {current_plan.loader_id} {current_plan.mc_version} "
+                        f"loader runtime ({candidate_lec_key})..."
+                    ),
                     context={"stage": "lec", "lec_key": candidate_lec_key},
                 )
                 try:
@@ -1818,7 +1860,7 @@ async def install_modpack(
 
             commit_sha: str | None = None
             if server_mode == "advanced":
-                commit_sha = await asyncio.to_thread(
+                commit_sha, commit_warnings = await asyncio.to_thread(
                     _commit_advanced_modpack_install,
                     layout,
                     server_id=server_id,
@@ -1828,6 +1870,18 @@ async def install_modpack(
                     class_b_blobs=class_b_blobs,
                     version_label=current_plan.version_label,
                 )
+                for warn_msg in commit_warnings:
+                    logger.warning(
+                        "modpack_install_commit_warning server_id=%s detail=%s",
+                        server_id,
+                        warn_msg,
+                    )
+                    await _emit_progress(
+                        92.0,
+                        warn_msg,
+                        level="warning",
+                        context={"stage": "committing"},
+                    )
 
             async with database.session_factory() as session:
                 srv = await _load_server(session, server_id)
@@ -1860,7 +1914,10 @@ async def install_modpack(
                         existing_lc.setdefault("environment", {})
                         existing_lc.setdefault("working_directory", "")
                         writable_srv.launch_config_json = json.dumps(existing_lc)
-                    elif current_plan.loader_id not in ("forge", "neoforge", "quilt") and existing_lc:
+                    elif (
+                        current_plan.loader_id not in ("forge", "neoforge", "quilt")
+                        and existing_lc
+                    ):
                         existing_lc.pop("startup_command", None)
                         writable_srv.launch_config_json = json.dumps(existing_lc)
                     elif loader_or_mc_changed and existing_lc:

@@ -12,7 +12,6 @@ and never staged. Class-C/Class-E changes are intentionally left untracked.
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import stat
@@ -54,6 +53,7 @@ from app.modules.versioning.infrastructure.git_repository import (
     scrub_gitattributes,
     validate_server_root,
 )
+from app.modules.versioning.infrastructure.jsonc import loads_jsonc
 from app.modules.versioning.infrastructure.secret_scanner import assert_no_secrets
 
 MAX_CLASS_B_FILE_BYTES = 1024 * 1024
@@ -258,7 +258,7 @@ def _validate_structured(path: str, data: bytes) -> None:
     lowered = path.lower()
     try:
         if lowered.endswith(".json"):
-            json.loads(text)
+            loads_jsonc(text)
         elif lowered.endswith((".yml", ".yaml")):
             # A YAML stream may hold several documents; consume all of them so
             # valid multi-document files save while malformed ones fail closed.
@@ -383,6 +383,8 @@ class GitSaveCommitService:
         server_root: str | os.PathLike[str],
         branch_name: str,
         message: str,
+        *,
+        strict_config_parse: bool = True,
     ) -> GitSaveCommitResult:
         if branch_name == MAIN_BRANCH:
             raise BranchProtectedError(
@@ -544,7 +546,17 @@ class GitSaveCommitService:
             elif not relpath.lower().endswith(".png"):
                 data = _normalize_text(relpath, data)
 
-            _validate_structured(relpath, data)
+            try:
+                _validate_structured(relpath, data)
+            except ValidationError as exc:
+                if (
+                    strict_config_parse
+                    or (exc.details or {}).get("reason") == "conflict-marker"
+                ):
+                    raise
+                warnings.append(
+                    f"Config file '{relpath}' uses non-standard syntax; stored as raw text"
+                )
             assert_no_secrets(relpath, data)
             _write_worktree_file(worktree, relpath, data)
             changed.append(relpath)
