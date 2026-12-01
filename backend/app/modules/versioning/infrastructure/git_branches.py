@@ -491,9 +491,17 @@ class GitBranchService:
         server_root: str | os.PathLike[str],
         name: str,
         *,
+        force: bool = False,
+        force_worktree: bool = False,
         fencing_verifier: Callable[[], None] | None = None,
     ) -> GitBranchRemovalResult:
-        """Delete a fully merged branch after removing its clean worktree."""
+        """Delete a branch after removing its worktree.
+
+        When ``force`` is False (default), requires the branch to be fully
+        merged into ``main``. When ``force_worktree`` (or ``force``) is True,
+        removes dirty worktrees with ``--force`` while still honoring ``main``
+        and worktree-lock protections.
+        """
         _validate_branch_path_name(name)
         root = validate_server_root(server_root)
         if name == MAIN_BRANCH:
@@ -508,23 +516,24 @@ class GitBranchService:
         if sha is None:
             raise NotFoundError(f"Branch '{name}' not found")
 
-        merged = runner.run(
-            "merge-base",
-            "--is-ancestor",
-            ref,
-            f"refs/heads/{MAIN_BRANCH}",
-            check=False,
-        )
-        if merged.returncode == 1:
-            raise GitRepositoryStateError(
-                f"Branch '{name}' has commits that are not merged into main",
-                details={"branch": name[:128]},
+        if not force:
+            merged = runner.run(
+                "merge-base",
+                "--is-ancestor",
+                ref,
+                f"refs/heads/{MAIN_BRANCH}",
+                check=False,
             )
-        if merged.returncode != 0:
-            raise GitRepositoryStateError(
-                f"Unable to verify that branch '{name}' is merged into main",
-                details={"branch": name[:128], "stderr": merged.stderr[:500]},
-            )
+            if merged.returncode == 1:
+                raise GitRepositoryStateError(
+                    f"Branch '{name}' has commits that are not merged into main",
+                    details={"branch": name[:128]},
+                )
+            if merged.returncode != 0:
+                raise GitRepositoryStateError(
+                    f"Unable to verify that branch '{name}' is merged into main",
+                    details={"branch": name[:128], "stderr": merged.stderr[:500]},
+                )
 
         target = self._worktree_path(root, _validate_branch_path_name(name))
         worktrees = self._worktrees_by_ref(runner)
@@ -537,7 +546,12 @@ class GitBranchService:
                     details={"path": str(worktree.path)[:256]},
                 )
             removed = self._remove_worktree(
-                runner, ref, worktree, target, root / ".onx" / "worktrees"
+                runner,
+                ref,
+                worktree,
+                target,
+                root / ".onx" / "worktrees",
+                force=force or force_worktree,
             )
 
         if self._resolve_ref(runner, ref) != sha:
@@ -743,6 +757,8 @@ class GitBranchService:
         worktree: _WorktreeRecord,
         target: Path,
         worktree_root: Path,
+        *,
+        force: bool = False,
     ) -> bool:
         if worktree.locked:
             raise GitRepositoryStateError(
@@ -773,26 +789,30 @@ class GitBranchService:
                 details={"path": str(worktree.path)[:256]},
             )
 
-        status = runner.run(
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=normal",
-            "--ignored=matching",
-            cwd=target,
-            check=False,
-        )
-        if status.returncode != 0:
-            raise GitRepositoryStateError(
-                "Unable to inspect the branch worktree",
-                details={"path": str(target)[:256], "stderr": status.stderr[:500]},
+        if not force:
+            status = runner.run(
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=normal",
+                "--ignored=matching",
+                cwd=target,
+                check=False,
             )
-        if status.stdout.strip():
-            raise GitRepositoryStateError(
-                "Branch worktree has uncommitted changes; commit or discard them first",
-                details={"path": str(target)[:256], "status": status.stdout[:500]},
-            )
+            if status.returncode != 0:
+                raise GitRepositoryStateError(
+                    "Unable to inspect the branch worktree",
+                    details={"path": str(target)[:256], "stderr": status.stderr[:500]},
+                )
+            if status.stdout.strip():
+                raise GitRepositoryStateError(
+                    "Branch worktree has uncommitted changes; commit or discard them first",
+                    details={"path": str(target)[:256], "status": status.stdout[:500]},
+                )
 
-        runner.run("worktree", "remove", str(target))
+        if force:
+            runner.run("worktree", "remove", "--force", str(target))
+        else:
+            runner.run("worktree", "remove", str(target))
         if target.exists() or target.is_symlink():
             raise GitRepositoryStateError(
                 "Git did not remove the branch worktree",

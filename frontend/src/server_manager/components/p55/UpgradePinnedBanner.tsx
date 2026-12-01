@@ -396,6 +396,9 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
       setIsDiscarding(true);
       setActionError(null);
       try {
+        if (typeof api.rollbackServerUpgrade !== "function") {
+          throw new Error("Upgrade discard endpoint is unavailable.");
+        }
         const targetBranch = active.upgrade_branch;
         if (targetBranch) {
           if (branchCtx?.branch === targetBranch) {
@@ -423,11 +426,29 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
             }
           }
         }
-        if (typeof api.rollbackServerUpgrade === "function") {
-          await api.rollbackServerUpgrade(serverId, active.id, {
-            reason: "operator discarded upgrade plan",
-          });
-        }
+        await api.rollbackServerUpgrade(serverId, active.id, {
+          reason: "operator discarded upgrade plan",
+        });
+        queryClient.setQueryData<typeof data>(
+          queryKeys.p55.upgrades(serverId),
+          (prev) => {
+            if (!prev) return prev;
+            return {
+              ...prev,
+              active_upgrade: null,
+              banner_active: false,
+              items: prev.items.map((item) =>
+                item.id === active.id
+                  ? {
+                      ...item,
+                      status: "rolled_back",
+                      error_message: "operator discarded upgrade plan",
+                    }
+                  : item,
+              ),
+            };
+          },
+        );
         await Promise.all([
           queryClient.invalidateQueries({
             queryKey: queryKeys.p55.upgrades(serverId),
@@ -444,7 +465,9 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
             : "Abandoned the pending version change plan.",
         );
       } catch (error) {
-        setActionError(errorMessage(error));
+        const msg = errorMessage(error);
+        setActionError(msg);
+        toast("error", "Failed to discard upgrade plan", msg);
       } finally {
         setIsDiscarding(false);
       }

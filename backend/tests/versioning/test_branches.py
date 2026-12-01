@@ -2704,6 +2704,63 @@ class TestGitBranchCommandsAndActiveGuards:
         del_unmerged = await cb.send(DeleteBranchCommand(server_id=sid, name="feature"))
         assert del_unmerged.success is False and "not merged" in (del_unmerged.error or "")
 
+    @POSIX_ONLY
+    @pytest.mark.asyncio
+    async def test_delete_git_only_dirty_branch_and_stale_db_only_branch_reconcile_cleanly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        layout = _configure_host_env(tmp_path, monkeypatch)
+        cb, qb, _ = _fresh_buses()
+        sid = "srv-git-reconcile"
+        root = tmp_path / "servers" / sid
+        await self._seed_git_server(sid, root)
+
+        git_svc = GitBranchService(layout)
+
+        # 1. Create a Git-only branch (no ServerBranchModel row in SQLite) with dirty files
+        git_only_name = "modpack-install-17447c87"
+        info = git_svc.create_branch(sid, root, git_only_name, start_point="main")
+        assert info.worktree_path is not None
+        _write_file(info.worktree_path, "config/unsaved.toml", "dirty = true\n")
+
+        # GET /branches synthesizes the Git-only branch into the UI list
+        listed_before = [b["name"] for b in await qb.ask(GetServerBranchesQuery(server_id=sid))]
+        assert git_only_name in listed_before
+
+        # DELETE removes the dirty worktree + Git ref cleanly instead of raising 404
+        del_git_only = await cb.send(DeleteBranchCommand(server_id=sid, name=git_only_name))
+        assert del_git_only.success is True, del_git_only.error
+        assert not (root / ".onx" / "worktrees" / git_only_name).exists()
+        assert [b.name for b in git_svc.list_branches(sid, root)] == ["main"]
+        listed_after = [b["name"] for b in await qb.ask(GetServerBranchesQuery(server_id=sid))]
+        assert listed_after == ["main"]
+
+        # 2. Stale DB-only branch (Git ref already gone) is cleaned up idempotently
+        stale_name = "stale-ghost-branch"
+        async with database.session_factory() as session:
+            await SQLVersioningRepository(session).save_branch(
+                ServerBranch(
+                    id="branch-stale-ghost-1",
+                    server_id=sid,
+                    name=stale_name,
+                    status=BranchStatus.ACTIVE,
+                )
+            )
+            await session.commit()
+
+        del_stale = await cb.send(DeleteBranchCommand(server_id=sid, name=stale_name))
+        assert del_stale.success is True, del_stale.error
+        async with database.session_factory() as session:
+            assert (
+                await SQLVersioningRepository(session).get_branch_by_name(sid, stale_name)
+                is None
+            )
+
+        # 3. Missing in both DB and Git still returns NotFound
+        del_missing = await cb.send(DeleteBranchCommand(server_id=sid, name="does-not-exist"))
+        assert del_missing.success is False
+        assert "not found" in (del_missing.error or "").lower()
+
     @pytest.mark.asyncio
     async def test_db_only_advanced_server_keeps_legacy_branch_lifecycle(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

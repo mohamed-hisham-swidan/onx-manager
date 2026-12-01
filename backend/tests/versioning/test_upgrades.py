@@ -7263,3 +7263,176 @@ class TestFabricInstallerVersionAndFailFast:
         assert "fatal-fabric-error" in str(fail_exc.value)
 
 
+class TestZombiePlannedDiscardAndModpackInstallCleanup:
+    @pytest.mark.asyncio
+    async def test_stacked_planned_upgrades_superseded_and_discard_clears_active_upgrade(
+        self, p55_api: Any
+    ) -> None:
+        from app.modules.versioning.application.modpack_upgrade_service import (
+            SQLServerUpgradeRepository,
+        )
+
+        api = p55_api
+        sid = SIMPLE_SERVER_ID
+        repo = SQLServerUpgradeRepository(database.session_factory)
+
+        # Seed two stacked stale draft rows (simulating legacy zombie rows in onx.db)
+        old_planned = await repo.create(
+            server_id=sid,
+            mode="simple",
+            status="planned",
+            source_mc="1.21.1",
+            target_mc="1.21.4",
+            source_loader_id="fabric",
+            source_loader_version="0.16.10",
+            target_loader_id="fabric",
+            target_loader_version="0.16.10",
+        )
+        old_blocked = await repo.create(
+            server_id=sid,
+            mode="simple",
+            status="blocked",
+            source_mc="1.21.1",
+            target_mc="1.21.4",
+            source_loader_id="fabric",
+            source_loader_version="0.16.10",
+            target_loader_id="fabric",
+            target_loader_version="0.16.10",
+        )
+        latest_planned = await repo.create(
+            server_id=sid,
+            mode="simple",
+            status="planned",
+            source_mc="1.21.1",
+            target_mc="1.21.4",
+            source_loader_id="fabric",
+            source_loader_version="0.16.10",
+            target_loader_id="fabric",
+            target_loader_version="0.16.10",
+        )
+
+        # Discard the latest planned row via the rollback endpoint (no journal_id / no .prev)
+        res = await api.client.post(
+            f"/api/v1/servers/{sid}/upgrades/{latest_planned.id}/rollback",
+            json={"reason": "operator discarded upgrade plan"},
+            headers=api.headers,
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["status"] == "rolled_back"
+        assert "operator discarded" in (body.get("error_message") or "").lower()
+
+        # Verify ALL stacked draft rows were closed and GET /upgrades has no active_upgrade
+        list_res = await api.client.get(
+            f"/api/v1/servers/{sid}/upgrades",
+            headers=api.headers,
+        )
+        assert list_res.status_code == 200, list_res.text
+        list_body = list_res.json()
+        assert list_body["active_upgrade"] is None
+        assert list_body["banner_active"] is False
+
+        by_id = {item["id"]: item for item in list_body["items"]}
+        for uid in (old_planned.id, old_blocked.id, latest_planned.id):
+            assert by_id[uid]["status"] == "rolled_back"
+            assert "operator discarded" in (by_id[uid]["error_message"] or "").lower()
+
+        # Planning a new upgrade also supersedes any older stale draft rows automatically
+        stale_before_plan = await repo.create(
+            server_id=sid,
+            mode="simple",
+            status="planned",
+            source_mc="1.21.1",
+            target_mc="1.21.4",
+            source_loader_id="fabric",
+            source_loader_version="0.16.10",
+            target_loader_id="fabric",
+            target_loader_version="0.16.10",
+        )
+        plan_res = await api.client.post(
+            f"/api/v1/servers/{sid}/upgrades/plan",
+            json={
+                "target_mc": "1.21.4",
+                "target_loader_id": "paper",
+                "target_loader_version": "1.21.4-100",
+            },
+            headers=api.headers,
+        )
+        assert plan_res.status_code == 201, plan_res.text
+        new_plan_id = plan_res.json()["id"]
+        stale_after = await repo.get(stale_before_plan.id)
+        assert stale_after is not None
+        assert str(stale_after.status) == "rolled_back"
+        assert new_plan_id != stale_before_plan.id
+
+    @pytest.mark.asyncio
+    async def test_commit_advanced_modpack_install_removes_temp_branch_after_merge_and_on_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.api.v1.routers.modpacks_upgrades import _commit_advanced_modpack_install
+        from app.core.host_state import ensure_host_state_layout
+        from app.modules.versioning.infrastructure.git_branches import GitBranchService
+        from app.modules.versioning.infrastructure.git_merge import GitMergeService
+        from app.modules.versioning.infrastructure.git_repository import GitRepositoryService
+
+        monkeypatch.setenv("ONX_HOST_STATE_DIR", str(tmp_path / "host-state"))
+        layout = ensure_host_state_layout()
+        server_id = "srv-mp-clean"
+        server_root = tmp_path / "servers" / server_id
+        server_root.mkdir(parents=True, exist_ok=True)
+
+        initial_lock = LockfileV21(
+            format=2,
+            mc="1.21.1",
+            loader=LoaderRef(id="fabric", version="0.16.10"),
+            base_overrides={},
+            files=(),
+            lec=LecRef(key="fabric/1.21.1/0.16.10/1.1.2"),
+        )
+        GitRepositoryService(layout).initialize(server_id, server_root, initial_lock)
+
+        # 1. Successful install merges into main and deletes modpack-install-<id>
+        updated_lock = LockfileV21(
+            format=2,
+            mc="1.21.1",
+            loader=LoaderRef(id="fabric", version="0.16.10"),
+            base_overrides={},
+            files=(),
+            lec=LecRef(key="fabric/1.21.1/0.16.10/1.1.2"),
+        )
+        sha, _warnings = _commit_advanced_modpack_install(
+            layout,
+            server_id=server_id,
+            server_root=server_root,
+            staged_pack_id="17447c87-bc7f-4e59-ab12-1608dce1d544",
+            lockfile=updated_lock,
+            class_b_blobs={"config/example.txt": b"hello=world\n"},
+            version_label="BetterMC v1",
+        )
+        assert len(sha) == 40
+        branch_svc = GitBranchService(layout)
+        names_after_ok = [b.name for b in branch_svc.list_branches(server_id, server_root)]
+        assert names_after_ok == ["main"]
+        assert not (server_root / ".onx" / "worktrees" / "modpack-install-17447c87").exists()
+
+        # 2. Failed merge still cleans up the temporary modpack-install-<id> branch & worktree
+        def _boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("simulated merge failure")
+
+        monkeypatch.setattr(GitMergeService, "merge", _boom)
+        with pytest.raises(RuntimeError, match="simulated merge failure"):
+            _commit_advanced_modpack_install(
+                layout,
+                server_id=server_id,
+                server_root=server_root,
+                staged_pack_id="91878c76-3b6f-4d9b-887b-766a619f4820",
+                lockfile=updated_lock,
+                class_b_blobs={"config/dirty.txt": b"dirty=true\n"},
+                version_label="BetterMC v2",
+            )
+        names_after_err = [b.name for b in branch_svc.list_branches(server_id, server_root)]
+        assert names_after_err == ["main"]
+        assert not (server_root / ".onx" / "worktrees" / "modpack-install-91878c76").exists()
+
+
+

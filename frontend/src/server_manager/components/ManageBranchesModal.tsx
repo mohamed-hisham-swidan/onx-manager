@@ -14,6 +14,7 @@ interface ManageBranchesModalProps {
   currentBranchName: string;
   canEdit?: boolean;
   onBranchesChanged: () => void;
+  onBranchDeleted?: (branchName: string) => void;
   onOpenProtectionModal: (branch: ServerBranch) => void;
 }
 
@@ -25,6 +26,7 @@ export function ManageBranchesModal({
   currentBranchName,
   canEdit = true,
   onBranchesChanged,
+  onBranchDeleted,
   onOpenProtectionModal,
 }: ManageBranchesModalProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
@@ -72,7 +74,11 @@ export function ManageBranchesModal({
       await api.deleteServerBranch(serverId, branchName);
       toast("success", "Branch Deleted", `Branch '${branchName}' has been deleted.`);
       setConfirmDeleteName(null);
-      onBranchesChanged();
+      if (onBranchDeleted) {
+        onBranchDeleted(branchName);
+      } else {
+        onBranchesChanged();
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to delete branch.";
       setError(msg);

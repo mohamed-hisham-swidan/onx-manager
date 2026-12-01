@@ -648,4 +648,143 @@ describe("ServerVersioningPage", () => {
       });
     });
   });
+
+  it("switches active context back to main and refreshes branches when deleting the active branch", async () => {
+    const user = userEvent.setup();
+    let currentBranches = [
+      {
+        id: "b-alpha",
+        server_id: "srv-vers-1",
+        name: "add_modback",
+        head_commit_id: "abc12345",
+        created_at: "2026-04-01T00:00:00Z",
+        status: "active",
+        is_protected: false,
+        protection_policy: null,
+        runtime_status: "stopped",
+        container_provisioned: false,
+      },
+      {
+        id: "b-main",
+        server_id: "srv-vers-1",
+        name: "main",
+        head_commit_id: "abc12345",
+        created_at: "2026-04-01T00:00:00Z",
+        status: "active",
+        is_protected: true,
+        protection_policy: {
+          require_test_pass: false,
+          allow_direct_commit: true,
+          allow_force_bypass: true,
+          prevent_deletion: true,
+        },
+        runtime_status: "stopped",
+        container_provisioned: false,
+      },
+      {
+        id: "b-mp",
+        server_id: "srv-vers-1",
+        name: "modpack-install-17447c87",
+        head_commit_id: "abc12345",
+        created_at: "2026-04-01T00:00:00Z",
+        status: "active",
+        is_protected: false,
+        protection_policy: null,
+        runtime_status: "stopped",
+        container_provisioned: false,
+      },
+    ];
+    mockApi.getServerBranches.mockImplementation(() =>
+      Promise.resolve([...currentBranches]),
+    );
+    mockApi.deleteServerBranch.mockImplementation(
+      async (_sid: string, name: string) => {
+        currentBranches = currentBranches.filter((b) => b.name !== name);
+        return { status: "deleted", name };
+      },
+    );
+
+    mockApi.getLiveChanges.mockResolvedValue({
+      has_changes: true,
+      configs: { added: [], modified: ["onx-jars.lock.json"], removed: [] },
+      mods: { added: [], modified: [], removed: [] },
+      env_vars: { added: {}, modified: {}, removed: {} },
+      server_type: null,
+      minecraft_version: null,
+      java_args: null,
+    });
+
+    const setBranchSpy = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-vers-1/versioning?branch=modpack-install-17447c87"]}>
+          <ServerBranchContext.Provider
+            value={{
+              branch: "modpack-install-17447c87",
+              setBranch: setBranchSpy,
+              gitBacked: true,
+              serverMode: "advanced",
+            }}
+          >
+            <Routes>
+              <Route
+                path="/servers/:serverId/versioning"
+                element={<ServerVersioningPage />}
+              />
+            </Routes>
+          </ServerBranchContext.Provider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole("button", {
+        name: /Save Snapshot \(modpack-install-17447c87\)/i,
+      }),
+    ).toBeInTheDocument();
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "More actions for modpack-install-17447c87",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Delete Branch" }));
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: 'Delete branch "modpack-install-17447c87"?',
+    });
+    await user.click(
+      within(confirmDialog).getByRole("button", { name: "Delete Branch" }),
+    );
+
+    await waitFor(() => {
+      expect(mockApi.deleteServerBranch).toHaveBeenCalledWith(
+        "srv-vers-1",
+        "modpack-install-17447c87",
+      );
+    });
+    // Context switches back to main (NOT add_modback, and NOT stuck on modpack-install-17447c87)
+    await waitFor(() => {
+      expect(setBranchSpy).toHaveBeenCalledWith("main");
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", {
+          name: /Save Snapshot \(modpack-install-17447c87\)/i,
+        }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", {
+          name: /Save Snapshot \(add_modback\)/i,
+        }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", {
+          name: "More actions for modpack-install-17447c87",
+        }),
+      ).not.toBeInTheDocument();
+    });
+  });
 });

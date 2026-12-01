@@ -133,6 +133,10 @@ from app.modules.versioning.infrastructure.upgrade_matrix import (
 )
 
 _TERMINAL_UPGRADE_STATUSES = frozenset({"confirmed", "rolled_back", "failed", "cancelled"})
+PRE_APPLY_DRAFT_STATUSES = frozenset(
+    {"planned", "blocked", "awaiting_manual_uploads", "needs_resolution"}
+)
+DISCARDABLE_PRE_APPLY_STATUSES = PRE_APPLY_DRAFT_STATUSES | frozenset({"staging", "testing"})
 _SKIP_TREE_DIRS = frozenset({".git", ".onx", ".onx-manager", ".mcsmanager"})
 
 
@@ -736,6 +740,11 @@ class ModpackUpgradeService:
             target_lec_key,
             target_mc=target_mc,
             target_loader=target_loader,
+        )
+
+        await self.supersede_draft_upgrades(
+            segment,
+            reason="operator discarded upgrade plan (superseded by newer plan)",
         )
 
         row = await self._upgrade_repo.create(
@@ -2086,17 +2095,76 @@ class ModpackUpgradeService:
             confirmed_at=_utcnow(),
         )
 
+    async def supersede_draft_upgrades(
+        self,
+        server_id: str,
+        *,
+        exclude_upgrade_id: str | None = None,
+        reason: str = "operator discarded upgrade plan",
+    ) -> int:
+        """Close any stale pre-apply draft rows for ``server_id``.
+
+        Never touches ``active_pinned`` or ``applying`` rows.
+        """
+        list_fn = getattr(self._upgrade_repo, "list_for_server", None)
+        if not callable(list_fn):
+            return 0
+        existing_rows = await list_fn(server_id)
+        closed = 0
+        now = _utcnow()
+        for row in existing_rows:
+            row_id = str(getattr(row, "id", ""))
+            if exclude_upgrade_id and row_id == exclude_upgrade_id:
+                continue
+            row_status = str(getattr(row, "status", ""))
+            if row_status not in PRE_APPLY_DRAFT_STATUSES:
+                continue
+            await self._upgrade_repo.update_status(
+                row_id,
+                "rolled_back",
+                pinned_until_confirm=False,
+                rolled_back_at=now,
+                error_code=None,
+                error_message=reason[:512],
+            )
+            await self._unpin_pre_upgrade_backup(getattr(row, "pre_upgrade_backup_id", None))
+            closed += 1
+        return closed
+
     async def emergency_rollback_upgrade(
         self,
         upgrade_id: str,
         *,
-        refresh_service: LiveRefreshService,
+        refresh_service: LiveRefreshService | None = None,
         reason: str = "operator emergency rollback",
     ) -> RollbackResult | None:
         """Roll back the full atomic triad, or discard a pre-apply non-terminal upgrade plan."""
         upgrade = await self._require_upgrade(upgrade_id)
+        upgrade_status = str(getattr(upgrade, "status", ""))
+        if upgrade_status in DISCARDABLE_PRE_APPLY_STATUSES:
+            discard_reason = (
+                reason[:512]
+                if reason and "discard" in reason.lower()
+                else "operator discarded upgrade plan"
+            )
+            await self._upgrade_repo.update_status(
+                upgrade_id,
+                "rolled_back",
+                pinned_until_confirm=False,
+                rolled_back_at=_utcnow(),
+                error_code=None,
+                error_message=discard_reason,
+            )
+            await self._unpin_pre_upgrade_backup(upgrade.pre_upgrade_backup_id)
+            await self.supersede_draft_upgrades(
+                str(upgrade.server_id),
+                exclude_upgrade_id=upgrade_id,
+                reason=discard_reason,
+            )
+            return None
+
         if not upgrade.journal_id:
-            if upgrade.status not in ("active_pinned", "confirmed", "rolled_back"):
+            if upgrade_status not in ("active_pinned", "confirmed", "rolled_back"):
                 await self._upgrade_repo.update_status(
                     upgrade_id,
                     "rolled_back",
@@ -2106,8 +2174,19 @@ class ModpackUpgradeService:
                     error_message=reason[:512],
                 )
                 await self._unpin_pre_upgrade_backup(upgrade.pre_upgrade_backup_id)
+                await self.supersede_draft_upgrades(
+                    str(upgrade.server_id),
+                    exclude_upgrade_id=upgrade_id,
+                    reason="operator discarded upgrade plan",
+                )
                 return None
             raise ValidationError("Upgrade has no refresh journal id", field="journal_id")
+
+        if refresh_service is None:
+            raise ValidationError(
+                "Refresh service is required for journal rollback",
+                field="journal_id",
+            )
 
         res = await refresh_service.rollback(
             upgrade.server_id,

@@ -2141,4 +2141,76 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       screen.getByTestId("banner-emergency-rollback-btn"),
     ).toBeInTheDocument();
   });
+
+  it("discards a planned banner, clears cache on success, and surfaces API errors on failure", async () => {
+    const user = userEvent.setup();
+    const plannedUpgrade: ServerUpgradeResponse = {
+      ...UPGRADE_BASE,
+      id: "upg-planned-discard-1",
+      status: "planned",
+      pinned_until_confirm: false,
+      upgrade_branch: null,
+    };
+
+    // 1. Failure path: API error is surfaced and banner remains visible
+    mockApi.listServerUpgrades.mockResolvedValue({
+      server_id: "srv-p55",
+      items: [plannedUpgrade],
+      active_upgrade: plannedUpgrade,
+      banner_active: false,
+      reminder_72h_overdue: false,
+    });
+    mockApi.rollbackServerUpgrade.mockRejectedValueOnce(
+      new Error("Upgrade discard failed on server"),
+    );
+
+    renderWithProviders(<UpgradePinnedBanner serverId="srv-p55" />);
+
+    await user.click(await screen.findByTestId("banner-discard-upgrade-btn"));
+    await user.click(await screen.findByTestId("confirm-discard-upgrade-btn"));
+
+    expect(await screen.findByTestId("banner-action-error")).toHaveTextContent(
+      "Upgrade discard failed on server",
+    );
+    expect(screen.getByTestId("upgrade-pinned-banner")).toBeInTheDocument();
+
+    // 2. Success path: rollbackServerUpgrade resolves, cache clears & refetches, banner disappears
+    mockApi.rollbackServerUpgrade.mockResolvedValueOnce({
+      ...plannedUpgrade,
+      status: "rolled_back",
+      error_message: "operator discarded upgrade plan",
+    });
+    mockApi.listServerUpgrades.mockResolvedValue({
+      server_id: "srv-p55",
+      items: [
+        {
+          ...plannedUpgrade,
+          status: "rolled_back",
+          error_message: "operator discarded upgrade plan",
+        },
+      ],
+      active_upgrade: null,
+      banner_active: false,
+      reminder_72h_overdue: false,
+    });
+
+    await user.click(await screen.findByTestId("banner-discard-upgrade-btn"));
+    await user.click(await screen.findByTestId("confirm-discard-upgrade-btn"));
+
+    await waitFor(() =>
+      expect(mockApi.rollbackServerUpgrade).toHaveBeenLastCalledWith(
+        "srv-p55",
+        "upg-planned-discard-1",
+        { reason: "operator discarded upgrade plan" },
+      ),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("upgrade-pinned-banner"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("upgrade-outcome-banner"),
+      ).not.toBeInTheDocument();
+    });
+  });
 });

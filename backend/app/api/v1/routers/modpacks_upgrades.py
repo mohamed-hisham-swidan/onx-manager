@@ -80,6 +80,7 @@ from app.modules.versioning.application.modpack_lockfile_builder import (
     build_lockfile_from_install_plan,
 )
 from app.modules.versioning.application.modpack_upgrade_service import (
+    DISCARDABLE_PRE_APPLY_STATUSES,
     ModpackUpgradeService,
     _install_plan_from_dict,
     _write_safe_file,
@@ -1119,36 +1120,46 @@ def _commit_advanced_modpack_install(
     existing = branch_service.get_branch(server_id, server_root, install_branch)
     if existing is not None:
         with contextlib.suppress(Exception):
-            branch_service.delete_branch(server_id, server_root, install_branch)
+            branch_service.delete_branch(
+                server_id, server_root, install_branch, force=True
+            )
     branch_info = branch_service.create_branch(
         server_id, server_root, install_branch, start_point="main"
     )
     if branch_info.worktree_path is None:
+        with contextlib.suppress(Exception):
+            branch_service.delete_branch(
+                server_id, server_root, install_branch, force=True
+            )
         raise InfrastructureError(
             f"Modpack install branch '{install_branch}' has no active worktree"
         )
 
-    worktree = branch_info.worktree_path
-    for relpath, data in sorted(class_b_blobs.items()):
-        _write_safe_file(worktree, relpath, data)
-    _write_safe_file(worktree, "onx-jars.lock.json", dump_lockfile(lockfile))
+    try:
+        worktree = branch_info.worktree_path
+        for relpath, data in sorted(class_b_blobs.items()):
+            _write_safe_file(worktree, relpath, data)
+        _write_safe_file(worktree, "onx-jars.lock.json", dump_lockfile(lockfile))
 
-    save_res = save_service.save(
-        server_id,
-        server_root,
-        install_branch,
-        f"Install modpack {version_label[:120]}",
-        strict_config_parse=False,
-    )
-    merge_res = merge_service.merge(
-        server_id,
-        server_root,
-        "main",
-        [main_branch.sha, install_branch],
-        f"Install modpack {version_label[:120]}",
-    )
-    with contextlib.suppress(Exception):
-        branch_service.delete_branch(server_id, server_root, install_branch)
+        save_res = save_service.save(
+            server_id,
+            server_root,
+            install_branch,
+            f"Install modpack {version_label[:120]}",
+            strict_config_parse=False,
+        )
+        merge_res = merge_service.merge(
+            server_id,
+            server_root,
+            "main",
+            [main_branch.sha, install_branch],
+            f"Install modpack {version_label[:120]}",
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            branch_service.delete_branch(
+                server_id, server_root, install_branch, force=True
+            )
     warnings = [*save_res.warnings, *merge_res.warnings]
     return merge_res.commit_id, warnings
 
@@ -1957,6 +1968,11 @@ async def install_modpack(
                 body.staged_pack_id,
                 "confirmed",
                 **update_fields,
+            )
+            await upgrade_service.supersede_draft_upgrades(
+                server_id,
+                exclude_upgrade_id=body.staged_pack_id,
+                reason="operator discarded upgrade plan (superseded by modpack install)",
             )
             shutil.rmtree(staged_dir, ignore_errors=True)
 
@@ -2908,11 +2924,13 @@ async def rollback_server_upgrade(
     if row is None or str(row.server_id) != server_id:
         raise NotFoundError(f"Server upgrade '{upgrade_id}' not found")
 
-    had_journal = bool(row.journal_id)
-    if str(row.status) == "applying" and row.operation_id:
+    row_status = str(row.status)
+    is_pre_apply_draft = row_status in DISCARDABLE_PRE_APPLY_STATUSES
+    had_journal = bool(row.journal_id) and not is_pre_apply_draft
+    if row_status == "applying" and row.operation_id:
         with contextlib.suppress(Exception):
             await get_operation_service(event_bus).request_cancellation(str(row.operation_id))
-    refresh_service = await refresh_factory(server_id)
+    refresh_service = None if is_pre_apply_draft else await refresh_factory(server_id)
     await upgrade_service.emergency_rollback_upgrade(
         upgrade_id,
         refresh_service=refresh_service,
@@ -2936,7 +2954,7 @@ async def rollback_server_upgrade(
             upgrade_id=upgrade_id,
             target_mc=str(updated.target_mc),
             journal_id=str(updated.journal_id) if updated.journal_id else None,
-            reason=req.reason,
+            reason=str(updated.error_message or req.reason),
             automatic=False,
             actor_type="user",
             actor_id=_actor_id_from_user(current_user),

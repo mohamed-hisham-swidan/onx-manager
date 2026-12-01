@@ -175,8 +175,21 @@ function ServerVersioningPageInner() {
   );
   const selectedBranch =
     branches.length > 0 && !branches.some((b) => b.name === candidateBranch)
-      ? branches[0].name
+      ? (branches.find((b) => b.name === "main")?.name ?? branches[0].name)
       : candidateBranch;
+
+  useEffect(() => {
+    if (
+      branchesQuery.isSuccess &&
+      branches.length > 0 &&
+      branchCtx &&
+      branchCtx.branch !== "main" &&
+      !branches.some((b) => b.name === branchCtx.branch)
+    ) {
+      const fallback = branches.find((b) => b.name === "main")?.name ?? branches[0].name;
+      branchCtx.setBranch(fallback);
+    }
+  }, [branchesQuery.isSuccess, branches, branchCtx]);
 
   const commitsQuery = useVersioningCommits(
     serverId,
@@ -1121,10 +1134,14 @@ function ServerVersioningPageInner() {
         onConfirm={async () => {
           const target = deleteConfirmBranch;
           if (!target) return;
+          const wasActiveBranch =
+            selectedBranch === target.name ||
+            candidateBranch === target.name ||
+            branchCtx?.branch === target.name;
           try {
             await mutations.deleteBranch.mutateAsync(target.name);
             setDeleteConfirmBranch(null);
-            if (selectedBranch === target.name) {
+            if (wasActiveBranch) {
               selectBranch("main");
             }
             setActionSuccess(`Branch '${target.name}' deleted.`);
@@ -1216,6 +1233,16 @@ function ServerVersioningPageInner() {
           currentBranchName={selectedBranch}
           canEdit={canEdit}
           onBranchesChanged={refreshAll}
+          onBranchDeleted={(deletedName) => {
+            if (
+              selectedBranch === deletedName ||
+              candidateBranch === deletedName ||
+              branchCtx?.branch === deletedName
+            ) {
+              selectBranch("main");
+            }
+            void refreshAll();
+          }}
           onOpenProtectionModal={(b) => setProtectionModalBranch(b)}
         />
       )}
