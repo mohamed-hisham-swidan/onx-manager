@@ -5,7 +5,7 @@ import uuid
 from pathlib import Path
 
 from app.core.command_bus import Command, CommandHandler, CommandResult
-from app.core.event_bus import EventBus
+from app.core.event_bus import DomainEvent, EventBus
 from app.core.exceptions import BranchProtectedError, NotFoundError
 from app.modules.server.domain.repository import ServerRepository
 from app.modules.versioning.application.commands.create_commit import (
@@ -47,17 +47,30 @@ class AutoCommitLiveChangesHandler(CommandHandler[AutoCommitLiveChangesCommand])
             await ensure_versioning_allowed(command.server_id, server_repo=self._server_repo)
 
         if self._server_repo is not None and self._versioning_repo is not None:
-            return await self._execute(command, self._server_repo, self._versioning_repo)
+            events: list[DomainEvent] = []
+            res = await self._execute(
+                command, self._server_repo, self._versioning_repo, out_events=events
+            )
+            if self._event_bus is not None and res.success:
+                for ev in events:
+                    await self._event_bus.publish(ev)
+            return res
 
         max_retries = 3
         for attempt in range(max_retries):
             try:
+                events = []
                 async with database.session_factory() as session:
                     await ensure_versioning_allowed(command.server_id, session=session)
                     server_repo = self._server_repo or SQLServerRepository(session)
                     versioning_repo = self._versioning_repo or SQLVersioningRepository(session)
-                    res = await self._execute(command, server_repo, versioning_repo)
+                    res = await self._execute(
+                        command, server_repo, versioning_repo, out_events=events
+                    )
                     await session.commit()
+                if self._event_bus is not None and res.success:
+                    for ev in events:
+                        await self._event_bus.publish(ev)
                 return res
             except Exception as exc:
                 is_lock = "locked" in str(exc).lower() or "busy" in str(exc).lower()
@@ -73,6 +86,8 @@ class AutoCommitLiveChangesHandler(CommandHandler[AutoCommitLiveChangesCommand])
         command: AutoCommitLiveChangesCommand,
         server_repo: ServerRepository,
         versioning_repo: VersioningRepository,
+        *,
+        out_events: list[DomainEvent] | None = None,
     ) -> CommandResult:
         from app.modules.shared.value_objects import ServerId
 
@@ -131,11 +146,11 @@ class AutoCommitLiveChangesHandler(CommandHandler[AutoCommitLiveChangesCommand])
                 data={"commit_id": None, "review_id": None, "changes": []},
             )
 
-        # Execute CreateCommitCommand
+        # Execute CreateCommitCommand (defer events until caller commits DB session)
         create_commit_handler = CreateCommitHandler(
             server_repo=server_repo,
             versioning_repo=versioning_repo,
-            event_bus=self._event_bus,
+            event_bus=None if out_events is not None else self._event_bus,
         )
         commit_res = await create_commit_handler.handle(
             CreateCommitCommand(
@@ -143,7 +158,8 @@ class AutoCommitLiveChangesHandler(CommandHandler[AutoCommitLiveChangesCommand])
                 branch_name=command.branch,
                 message=f"[auto-import] {len(changes)} live change(s) imported",
                 author_id="onx-auto-import",
-            )
+            ),
+            out_events=out_events,
         )
         if not commit_res.success:
             return commit_res

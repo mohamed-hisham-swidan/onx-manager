@@ -107,6 +107,8 @@ class ServerLifecycleLeaseManager:
                     dialect_name = conn.dialect.name
 
                     if dialect_name == "sqlite":
+                        now_param: Any = now.isoformat()
+                        exp_param: Any = expires_at.isoformat()
                         with contextlib.suppress(Exception):
                             await conn.exec_driver_sql("BEGIN IMMEDIATE")
                         await session.execute(
@@ -114,7 +116,7 @@ class ServerLifecycleLeaseManager:
                                 "INSERT OR IGNORE INTO server_lifecycle_leases "
                                 "(server_id, updated_at) VALUES (:sid, :now)"
                             ),
-                            {"sid": server_id, "now": now},
+                            {"sid": server_id, "now": now_param},
                         )
                         res = await session.execute(
                             text(
@@ -124,12 +126,14 @@ class ServerLifecycleLeaseManager:
                             {"sid": server_id},
                         )
                     else:
+                        now_param = now
+                        exp_param = expires_at
                         await session.execute(
                             text(
                                 "INSERT INTO server_lifecycle_leases (server_id, updated_at) "
                                 "VALUES (:sid, :now) ON CONFLICT (server_id) DO NOTHING"
                             ),
-                            {"sid": server_id, "now": now},
+                            {"sid": server_id, "now": now_param},
                         )
                         res = await session.execute(
                             text(
@@ -175,8 +179,8 @@ class ServerLifecycleLeaseManager:
                             {
                                 "holder": holder,
                                 "token": token_val,
-                                "now": now,
-                                "exp": expires_at,
+                                "now": now_param,
+                                "exp": exp_param,
                                 "sid": server_id,
                             },
                         )
@@ -211,6 +215,8 @@ class ServerLifecycleLeaseManager:
         expires_at = now + timedelta(seconds=ttl_seconds)
         async with factory() as session:
             try:
+                conn = await session.connection()
+                is_sqlite = conn.dialect.name == "sqlite"
                 res = await session.execute(
                     text(
                         "UPDATE server_lifecycle_leases "
@@ -218,8 +224,8 @@ class ServerLifecycleLeaseManager:
                         "WHERE server_id = :sid AND owner_token = :tok"
                     ),
                     {
-                        "exp": expires_at,
-                        "now": now,
+                        "exp": expires_at.isoformat() if is_sqlite else expires_at,
+                        "now": now.isoformat() if is_sqlite else now,
                         "sid": token.server_id,
                         "tok": token.owner_token,
                     },
@@ -239,6 +245,8 @@ class ServerLifecycleLeaseManager:
         now = datetime.now(UTC)
         async with factory() as session:
             try:
+                conn = await session.connection()
+                is_sqlite = conn.dialect.name == "sqlite"
                 res = await session.execute(
                     text(
                         "UPDATE server_lifecycle_leases "
@@ -246,7 +254,11 @@ class ServerLifecycleLeaseManager:
                         "expires_at = NULL, updated_at = :now "
                         "WHERE server_id = :sid AND owner_token = :tok"
                     ),
-                    {"now": now, "sid": token.server_id, "tok": token.owner_token},
+                    {
+                        "now": now.isoformat() if is_sqlite else now,
+                        "sid": token.server_id,
+                        "tok": token.owner_token,
+                    },
                 )
                 await session.commit()
                 return (cast(CursorResult[Any], res).rowcount or 0) > 0

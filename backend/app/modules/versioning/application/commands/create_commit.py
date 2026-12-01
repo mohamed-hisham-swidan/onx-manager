@@ -58,7 +58,12 @@ class CreateCommitHandler(CommandHandler[CreateCommitCommand]):
         self._event_bus = event_bus
         self._activity_repo = activity_repo
 
-    async def handle(self, command: CreateCommitCommand) -> CommandResult:
+    async def handle(
+        self,
+        command: CreateCommitCommand,
+        *,
+        out_events: list[DomainEvent] | None = None,
+    ) -> CommandResult:
         from app.core.persistence.db import database
         from app.modules.activity.infrastructure.repository import SQLActivityRepository
         from app.modules.server.infrastructure.repository import SQLServerRepository
@@ -101,7 +106,10 @@ class CreateCommitHandler(CommandHandler[CreateCommitCommand]):
                         continue
                     raise
 
-        if self._event_bus is not None and res.success:
+        if out_events is not None:
+            if res.success:
+                out_events.extend(events)
+        elif self._event_bus is not None and res.success:
             for ev in events:
                 await self._event_bus.publish(ev)
 
