@@ -775,6 +775,53 @@ def _default_lec_key(
     return f"{plan.loader_id}/{plan.mc_version}/{plan.loader_version}"
 
 
+_DEFAULT_DOWNLOAD_CONCURRENCY = 8
+
+
+async def _lookup_cas_hit(
+    cas: ArtifactCas,
+    plan_file: InstallPlanFile,
+) -> VerifiedDownloadResult | None:
+    """Resolve an existing CAS blob for ``plan_file`` by sha256, sha512, or sha1."""
+    if hasattr(cas, "lookup_by_hash"):
+        hit = await asyncio.to_thread(
+            cas.lookup_by_hash,
+            sha256=plan_file.sha256,
+            sha512=plan_file.sha512,
+            sha1=plan_file.sha1,
+            expected_size=plan_file.size,
+        )
+        if hit is None:
+            return None
+        hit_sha256, hit_size = hit
+        sha512 = plan_file.sha512
+        sha1 = plan_file.sha1
+        if (not sha512 or not sha1) and hasattr(cas, "compute_blob_hashes"):
+            calc_512, calc_1, hit_size = await asyncio.to_thread(
+                cas.compute_blob_hashes, hit_sha256
+            )
+            sha512 = sha512 or calc_512
+            sha1 = sha1 or calc_1
+        return VerifiedDownloadResult(
+            sha256=hit_sha256,
+            sha512=sha512 or "",
+            sha1=sha1 or "",
+            size=hit_size,
+            final_url=f"cas://sha256/{hit_sha256}",
+            redirect_count=0,
+        )
+    if plan_file.sha256 and cas.has(plan_file.sha256):
+        return VerifiedDownloadResult(
+            sha256=plan_file.sha256,
+            sha512=plan_file.sha512 or "",
+            sha1=plan_file.sha1 or "",
+            size=plan_file.size,
+            final_url=f"cas://sha256/{plan_file.sha256}",
+            redirect_count=0,
+        )
+    return None
+
+
 async def _download_modrinth_plan_files(
     plan: InstallPlan,
     cas: ArtifactCas,
@@ -782,38 +829,78 @@ async def _download_modrinth_plan_files(
     extra_allowed_hosts: Iterable[str],
     downloader: Callable[..., Awaitable[VerifiedDownloadResult]],
     on_progress: Callable[[int, int, str, bool], Awaitable[None]] | None = None,
+    max_concurrency: int = _DEFAULT_DOWNLOAD_CONCURRENCY,
 ) -> dict[str, VerifiedDownloadResult]:
     downloaded: dict[str, VerifiedDownloadResult] = {}
     total = len(plan.files)
-    for idx, f in enumerate(plan.files, start=1):
-        if f.sha256 and cas.has(f.sha256):
+    if total == 0:
+        return downloaded
+
+    completed = 0
+    uncached: list[InstallPlanFile] = []
+    for f in plan.files:
+        cached_result = await _lookup_cas_hit(cas, f)
+        if cached_result is not None:
+            downloaded[f.path] = cached_result
+            completed += 1
             if on_progress is not None:
-                await on_progress(idx, total, f.path, True)
+                await on_progress(completed, total, f.path, True)
             continue
         if not f.downloads:
             raise ValidationError(
                 f"Modpack file '{f.path}' has no download URLs", field="files"
             )
+        uncached.append(f)
+
+    if not uncached:
+        return downloaded
+
+    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+    progress_lock = asyncio.Lock()
+
+    async def _fetch_one(f: InstallPlanFile) -> tuple[str, VerifiedDownloadResult]:
+        nonlocal completed
+        async with sem:
+            last_exc: Exception | None = None
+            result: VerifiedDownloadResult | None = None
+            for url in f.downloads:
+                try:
+                    result = await downloader(
+                        url,
+                        cas,
+                        expected_size=f.size,
+                        expected_sha512=f.sha512,
+                        expected_sha1=f.sha1,
+                        extra_allowed_hosts=extra_allowed_hosts,
+                    )
+                    last_exc = None
+                    break
+                except DownloadError as exc:
+                    last_exc = exc
+            if last_exc is not None:
+                raise last_exc
+            assert result is not None
+        async with progress_lock:
+            downloaded[f.path] = result
+            completed += 1
+            cur = completed
         if on_progress is not None:
-            await on_progress(idx, total, f.path, False)
-        last_exc: Exception | None = None
-        for url in f.downloads:
-            try:
-                result = await downloader(
-                    url,
-                    cas,
-                    expected_size=f.size,
-                    expected_sha512=f.sha512,
-                    expected_sha1=f.sha1,
-                    extra_allowed_hosts=extra_allowed_hosts,
-                )
-                downloaded[f.path] = result
-                last_exc = None
-                break
-            except DownloadError as exc:
-                last_exc = exc
-        if last_exc is not None:
-            raise last_exc
+            await on_progress(cur, total, f.path, False)
+        return f.path, result
+
+    tasks: list[asyncio.Task[tuple[str, VerifiedDownloadResult]]] = [
+        asyncio.create_task(_fetch_one(f)) for f in uncached
+    ]
+    try:
+        for done_fut in asyncio.as_completed(tasks):
+            await done_fut
+    except BaseException:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
     return downloaded
 
 
@@ -1684,20 +1771,46 @@ async def install_modpack(
                     _raise_for_unresolved_blocker(updated_plan)
                 current_plan = updated_plan
             else:
+                emit_lock = asyncio.Lock()
+                last_emit_at = 0.0
+                last_emit_idx = 0
+                cached_hits = 0
+
                 async def _on_file(idx: int, total: int, fpath: str, cached: bool) -> None:
-                    ratio = idx / max(1, total)
-                    pct = round(10.0 + ratio * 65.0, 1)
-                    action = "Cached" if cached else "Downloading"
-                    await _emit_progress(
-                        pct,
-                        f"{action} ({idx}/{total}): {fpath}",
-                        context={
-                            "stage": "downloading",
-                            "current": idx,
-                            "total": total,
-                            "current_file": fpath,
-                        },
-                    )
+                    nonlocal last_emit_at, last_emit_idx, cached_hits
+                    async with emit_lock:
+                        if cached:
+                            cached_hits += 1
+                        now_mono = asyncio.get_running_loop().time()
+                        should_emit = (
+                            idx == 1
+                            or idx == total
+                            or (idx - last_emit_idx) >= 5
+                            or (now_mono - last_emit_at) >= 0.5
+                        )
+                        if not should_emit:
+                            return
+                        last_emit_at = now_mono
+                        last_emit_idx = idx
+                        ratio = idx / max(1, total)
+                        pct = round(10.0 + ratio * 65.0, 1)
+                        if cached and idx == total and cached_hits == total:
+                            msg = f"Reused {cached_hits}/{total} cached artifacts from CAS"
+                        elif cached:
+                            msg = f"Cached ({idx}/{total}, {cached_hits} reused): {fpath}"
+                        else:
+                            msg = f"Downloaded ({idx}/{total}): {fpath}"
+                        await _emit_progress(
+                            pct,
+                            msg,
+                            context={
+                                "stage": "downloading",
+                                "current": idx,
+                                "total": total,
+                                "cached": cached_hits,
+                                "current_file": fpath,
+                            },
+                        )
 
                 downloaded = await _download_modrinth_plan_files(
                     current_plan,

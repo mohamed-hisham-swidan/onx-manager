@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import json
 import os
 import re
 import stat
+import threading
 import time
 import uuid
 from datetime import UTC, datetime
@@ -28,7 +30,11 @@ from app.core.exceptions import (
 )
 
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_SHA512_RE = re.compile(r"^[0-9a-f]{128}\Z")
+_SHA1_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _CHUNK_SIZE = 1024 * 1024  # 1 MiB streaming chunk size
+_INDEX_DIR_NAME = ".index"
+_INDEX_FILE_NAME = "hash_index.json"
 
 
 def _validate_digest(digest: str) -> str:
@@ -75,6 +81,11 @@ class ArtifactCas:
         if not root_path.is_absolute():
             raise CasContainmentError("CAS root must be an absolute path", root=str(root)[:128])
         self._root = root_path
+        self._index_lock = threading.Lock()
+        self._index_loaded = False
+        self._index_seeded = False
+        self._sha512_index: dict[str, str] = {}
+        self._sha1_index: dict[str, str] = {}
 
     @property
     def root(self) -> Path:
@@ -698,3 +709,276 @@ class ArtifactCas:
                 os.close(tmp_fd)
         finally:
             os.close(root_fd)
+
+    # ── Secondary hash index (sha512 / sha1 -> sha256) ─────────────────────
+
+    @staticmethod
+    def _normalize_optional_hex(value: str | None, pattern: re.Pattern[str]) -> str | None:
+        if not isinstance(value, str):
+            return None
+        norm = value.strip().lower()
+        return norm if pattern.match(norm) else None
+
+    def _load_index_locked(self) -> None:
+        if self._index_loaded:
+            return
+        self._index_loaded = True
+        if os.name != "posix" or not self._root.exists(follow_symlinks=False):
+            return
+        _check_ancestors_no_symlinks(self._root)
+        rel = f"{_INDEX_DIR_NAME}/{_INDEX_FILE_NAME}"
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = open_safe_path_fd(str(self._root), rel, flags=os.O_RDONLY | nonblock)
+        except (FileNotFoundError, SymlinkEscapeError, OSError):
+            return
+        try:
+            with os.fdopen(fd, "rb") as handle:
+                raw = json.loads(handle.read().decode("utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        raw_512 = raw.get("sha512")
+        if isinstance(raw_512, dict):
+            for k, v in raw_512.items():
+                nk = self._normalize_optional_hex(k, _SHA512_RE)
+                nv = self._normalize_optional_hex(v, _DIGEST_RE)
+                if nk and nv:
+                    self._sha512_index[nk] = nv
+        raw_1 = raw.get("sha1")
+        if isinstance(raw_1, dict):
+            for k, v in raw_1.items():
+                nk = self._normalize_optional_hex(k, _SHA1_RE)
+                nv = self._normalize_optional_hex(v, _DIGEST_RE)
+                if nk and nv:
+                    self._sha1_index[nk] = nv
+
+    def _save_index_locked(self) -> None:
+        if os.name != "posix":
+            return
+        payload = json.dumps(
+            {
+                "version": 1,
+                "sha512": self._sha512_index,
+                "sha1": self._sha1_index,
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        root_fd = self._open_root_fd(create=True)
+        try:
+            index_fd = self._ensure_subdir_fd(root_fd, _INDEX_DIR_NAME)
+            try:
+                temp_name = f"{_INDEX_FILE_NAME}.{uuid.uuid4().hex}.tmp"
+                nofollow = getattr(os, "O_NOFOLLOW", 0)
+                temp_fd = os.open(
+                    temp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow,
+                    0o600,
+                    dir_fd=index_fd,
+                )
+                committed = False
+                try:
+                    try:
+                        offset = 0
+                        view = memoryview(payload)
+                        while offset < len(payload):
+                            written = os.write(temp_fd, view[offset:])
+                            if written <= 0:
+                                raise CasWriteError("os.write returned 0 bytes")
+                            offset += written
+                        os.fsync(temp_fd)
+                    finally:
+                        os.close(temp_fd)
+                    os.replace(
+                        temp_name,
+                        _INDEX_FILE_NAME,
+                        src_dir_fd=index_fd,
+                        dst_dir_fd=index_fd,
+                    )
+                    os.fsync(index_fd)
+                    committed = True
+                finally:
+                    if not committed:
+                        with contextlib.suppress(OSError):
+                            os.unlink(temp_name, dir_fd=index_fd)
+            finally:
+                os.close(index_fd)
+        finally:
+            os.close(root_fd)
+
+    def _seed_index_from_disk_locked(self) -> bool:
+        """Lazily index pre-existing CAS blobs under <root>/sha256/ into the secondary map."""
+        if self._index_seeded:
+            return False
+        self._index_seeded = True
+        if os.name != "posix":
+            return False
+        sha_root = self._root / "sha256"
+        if not sha_root.exists(follow_symlinks=False) or not sha_root.is_dir():
+            return False
+        _check_ancestors_no_symlinks(self._root)
+        known_sha256 = set(self._sha512_index.values()) & set(self._sha1_index.values())
+        added = False
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        try:
+            prefix_entries = list(os.scandir(sha_root))
+        except OSError:
+            return False
+        for prefix_entry in prefix_entries:
+            if not prefix_entry.is_dir(follow_symlinks=False) or len(prefix_entry.name) != 2:
+                continue
+            try:
+                blob_entries = list(os.scandir(prefix_entry.path))
+            except OSError:
+                continue
+            for blob_entry in blob_entries:
+                digest = blob_entry.name
+                if not _DIGEST_RE.match(digest) or digest in known_sha256:
+                    continue
+                if not blob_entry.is_file(follow_symlinks=False):
+                    continue
+                try:
+                    fd = os.open(blob_entry.path, os.O_RDONLY | nofollow | nonblock)
+                except OSError:
+                    continue
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    h512 = hashlib.sha512()
+                    h1 = hashlib.sha1()
+                    while True:
+                        chunk = os.read(fd, _CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        h512.update(chunk)
+                        h1.update(chunk)
+                except OSError:
+                    continue
+                finally:
+                    os.close(fd)
+                self._sha512_index[h512.hexdigest()] = digest
+                self._sha1_index[h1.hexdigest()] = digest
+                known_sha256.add(digest)
+                added = True
+        if added:
+            with contextlib.suppress(OSError, CasError):
+                self._save_index_locked()
+        return added
+
+    def _verify_blob_for_lookup(
+        self,
+        digest: str,
+        *,
+        expected_size: int | None = None,
+    ) -> tuple[str, int] | None:
+        norm = self._normalize_optional_hex(digest, _DIGEST_RE)
+        if norm is None or os.name != "posix":
+            return None
+        if not self._root.exists(follow_symlinks=False):
+            return None
+        _check_ancestors_no_symlinks(self._root)
+        rel = f"sha256/{norm[:2]}/{norm}"
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = open_safe_path_fd(str(self._root), rel, flags=os.O_RDONLY | nonblock)
+        except (FileNotFoundError, SymlinkEscapeError, OSError):
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            actual_size = int(st.st_size)
+            if expected_size is not None and actual_size != expected_size:
+                return None
+            return norm, actual_size
+        finally:
+            os.close(fd)
+
+    def record_secondary_hashes(
+        self,
+        sha256: str,
+        *,
+        sha512: str | None = None,
+        sha1: str | None = None,
+    ) -> None:
+        """Record sha512/sha1 -> sha256 mappings in the atomic secondary CAS index."""
+        digest = _validate_digest(sha256.lower())
+        norm_512 = self._normalize_optional_hex(sha512, _SHA512_RE)
+        norm_1 = self._normalize_optional_hex(sha1, _SHA1_RE)
+        if norm_512 is None and norm_1 is None:
+            return
+        with self._index_lock:
+            self._load_index_locked()
+            changed = False
+            if norm_512 is not None and self._sha512_index.get(norm_512) != digest:
+                self._sha512_index[norm_512] = digest
+                changed = True
+            if norm_1 is not None and self._sha1_index.get(norm_1) != digest:
+                self._sha1_index[norm_1] = digest
+                changed = True
+            if changed:
+                self._save_index_locked()
+
+    def lookup_by_hash(
+        self,
+        *,
+        sha256: str | None = None,
+        sha512: str | None = None,
+        sha1: str | None = None,
+        expected_size: int | None = None,
+    ) -> tuple[str, int] | None:
+        """Look up an existing CAS blob by sha256, sha512, or sha1.
+
+        Verifies the blob exists on disk (and matches ``expected_size`` if given).
+        Lazily seeds the secondary index from pre-existing CAS blobs on first miss.
+        """
+        self._check_platform()
+        if sha256:
+            hit = self._verify_blob_for_lookup(sha256, expected_size=expected_size)
+            if hit is not None:
+                return hit
+
+        norm_512 = self._normalize_optional_hex(sha512, _SHA512_RE)
+        norm_1 = self._normalize_optional_hex(sha1, _SHA1_RE)
+        if norm_512 is None and norm_1 is None:
+            return None
+
+        with self._index_lock:
+            self._load_index_locked()
+            cand = (
+                self._sha512_index.get(norm_512) if norm_512 is not None else None
+            ) or (self._sha1_index.get(norm_1) if norm_1 is not None else None)
+            if cand is not None:
+                hit = self._verify_blob_for_lookup(cand, expected_size=expected_size)
+                if hit is not None:
+                    return hit
+
+            if not self._index_seeded:
+                self._seed_index_from_disk_locked()
+                cand = (
+                    self._sha512_index.get(norm_512) if norm_512 is not None else None
+                ) or (self._sha1_index.get(norm_1) if norm_1 is not None else None)
+                if cand is not None:
+                    hit = self._verify_blob_for_lookup(cand, expected_size=expected_size)
+                    if hit is not None:
+                        return hit
+        return None
+
+    def compute_blob_hashes(self, digest: str) -> tuple[str, str, int]:
+        """Return ``(sha512, sha1, size)`` for an existing verified CAS blob."""
+        with self.open_blob(digest) as fh:
+            h512 = hashlib.sha512()
+            h1 = hashlib.sha1()
+            size = 0
+            while True:
+                chunk = fh.read(_CHUNK_SIZE)
+                if not chunk:
+                    break
+                h512.update(chunk)
+                h1.update(chunk)
+                size += len(chunk)
+        return h512.hexdigest(), h1.hexdigest(), size

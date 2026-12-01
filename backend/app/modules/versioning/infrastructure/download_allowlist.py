@@ -325,6 +325,30 @@ async def _stream_download(
         )
 
 
+def _flush_and_fsync(handle: Any) -> None:
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
+def _commit_download_to_cas(
+    cas: ArtifactCas,
+    tmp_path: Path,
+    result: VerifiedDownloadResult,
+    url: str,
+) -> str:
+    digest = cas.put_file(tmp_path)
+    if digest != result.sha256:
+        raise CorruptedDownloadError(url, "CAS digest mismatch")
+    if hasattr(cas, "record_secondary_hashes"):
+        with contextlib.suppress(Exception):
+            cas.record_secondary_hashes(
+                digest,
+                sha512=result.sha512,
+                sha1=result.sha1,
+            )
+    return digest
+
+
 async def download_verified_to_cas(
     url: str,
     cas: ArtifactCas,
@@ -373,11 +397,8 @@ async def download_verified_to_cas(
                         raise
                     await asyncio.sleep(1.0 * (2**attempt))
             assert result is not None
-            handle.flush()
-            os.fsync(handle.fileno())
-        digest = cas.put_file(tmp_path)
-        if digest != result.sha256:
-            raise CorruptedDownloadError(url, "CAS digest mismatch")
+            await asyncio.to_thread(_flush_and_fsync, handle)
+        await asyncio.to_thread(_commit_download_to_cas, cas, tmp_path, result, url)
         return result
     finally:
         with contextlib.suppress(FileNotFoundError):

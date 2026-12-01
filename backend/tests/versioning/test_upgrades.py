@@ -7435,4 +7435,285 @@ class TestZombiePlannedDiscardAndModpackInstallCleanup:
         assert not (server_root / ".onx" / "worktrees" / "modpack-install-91878c76").exists()
 
 
+@_POSIX_ONLY
+class TestModpackCasIndexAndConcurrentDownloads:
+    @pytest.mark.asyncio
+    async def test_modpack_warm_cas_reuse_with_sha256_none(self, tmp_path: Path) -> None:
+        from app.api.v1.routers.modpacks_upgrades import _download_modrinth_plan_files
+        from app.modules.versioning.application.modpack_lockfile_builder import (
+            build_lockfile_from_install_plan,
+        )
+
+        cas = ArtifactCas(tmp_path / "cas")
+        blobs = {
+            "mods/alpha.jar": b"alpha-mod-jar-bytes-v1",
+            "mods/beta.jar": b"beta-mod-jar-bytes-v1",
+            "mods/gamma.jar": b"gamma-mod-jar-bytes-v1",
+        }
+        expected_sha256: dict[str, str] = {}
+        plan_files: list[InstallPlanFile] = []
+        for relpath, raw in blobs.items():
+            # Pre-populate CAS directly (no secondary index yet, simulating pre-existing blobs)
+            expected_sha256[relpath] = cas.put_bytes(raw)
+            plan_files.append(
+                InstallPlanFile(
+                    path=relpath,
+                    sha1=hashlib.sha1(raw).hexdigest(),
+                    sha512=hashlib.sha512(raw).hexdigest(),
+                    sha256=None,  # Modrinth .mrpack never provides sha256
+                    size=len(raw),
+                    downloads=(f"https://cdn.modrinth.com/data/test/{relpath}",),
+                )
+            )
+
+        plan = InstallPlan(
+            source="modrinth",
+            project_id="bettermc",
+            version_id="v1",
+            version_label="BetterMC",
+            index_sha256="a" * 64,
+            mc_version="1.21.1",
+            loader_id="fabric",
+            loader_version="0.16.10",
+            files=tuple(plan_files),
+            overrides=(),
+        )
+
+        downloader_calls = 0
+
+        async def _should_not_download(*_args: Any, **_kwargs: Any) -> VerifiedDownloadResult:
+            nonlocal downloader_calls
+            downloader_calls += 1
+            raise AssertionError("Downloader should not be called on warm CAS hit")
+
+        progress_events: list[tuple[int, int, str, bool]] = []
+
+        async def _on_progress(idx: int, total: int, fpath: str, cached: bool) -> None:
+            progress_events.append((idx, total, fpath, cached))
+
+        downloaded = await _download_modrinth_plan_files(
+            plan,
+            cas,
+            extra_allowed_hosts=(),
+            downloader=_should_not_download,
+            on_progress=_on_progress,
+        )
+
+        assert downloader_calls == 0
+        assert len(downloaded) == 3
+        for relpath, digest in expected_sha256.items():
+            assert downloaded[relpath].sha256 == digest
+            assert downloaded[relpath].final_url == f"cas://sha256/{digest}"
+        assert [ev[0] for ev in progress_events] == [1, 2, 3]
+        assert all(ev[3] is True for ev in progress_events)
+
+        # Lockfile builds cleanly using the CAS-resolved sha256 digests
+        lockfile = build_lockfile_from_install_plan(
+            plan,
+            cas=cas,
+            downloaded_files=downloaded,
+            override_blobs={},
+        )
+        assert {f.path: f.sha256 for f in lockfile.files} == expected_sha256
+
+        # Persisted secondary index works on a fresh ArtifactCas instance without re-scanning
+        assert (tmp_path / "cas" / ".index" / "hash_index.json").is_file()
+        cas2 = ArtifactCas(tmp_path / "cas")
+        hit = cas2.lookup_by_hash(
+            sha512=hashlib.sha512(blobs["mods/alpha.jar"]).hexdigest(),
+            expected_size=len(blobs["mods/alpha.jar"]),
+        )
+        assert hit == (expected_sha256["mods/alpha.jar"], len(blobs["mods/alpha.jar"]))
+
+    @pytest.mark.asyncio
+    async def test_modpack_download_bounded_concurrency(self, tmp_path: Path) -> None:
+        from app.api.v1.routers.modpacks_upgrades import _download_modrinth_plan_files
+
+        cas = ArtifactCas(tmp_path / "cas")
+        file_count = 10
+        max_conc = 4
+        plan_files = []
+        raw_by_url: dict[str, bytes] = {}
+        for i in range(file_count):
+            raw = f"mod-payload-{i:02d}".encode()
+            url = f"https://cdn.modrinth.com/data/test/mod-{i:02d}.jar"
+            raw_by_url[url] = raw
+            plan_files.append(
+                InstallPlanFile(
+                    path=f"mods/mod-{i:02d}.jar",
+                    sha1=hashlib.sha1(raw).hexdigest(),
+                    sha512=hashlib.sha512(raw).hexdigest(),
+                    sha256=None,
+                    size=len(raw),
+                    downloads=(url,),
+                )
+            )
+
+        plan = InstallPlan(
+            source="modrinth",
+            project_id="pack",
+            version_id="v1",
+            version_label="Pack",
+            index_sha256="b" * 64,
+            mc_version="1.21.1",
+            loader_id="fabric",
+            loader_version="0.16.10",
+            files=tuple(plan_files),
+            overrides=(),
+        )
+
+        in_flight = 0
+        peak_in_flight = 0
+
+        async def _fake_downloader(
+            url: str,
+            target_cas: ArtifactCas,
+            **_kwargs: Any,
+        ) -> VerifiedDownloadResult:
+            nonlocal in_flight, peak_in_flight
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                await asyncio.sleep(0.03)
+                raw = raw_by_url[url]
+                sha256 = target_cas.put_bytes(raw)
+                return VerifiedDownloadResult(
+                    sha256=sha256,
+                    sha512=hashlib.sha512(raw).hexdigest(),
+                    sha1=hashlib.sha1(raw).hexdigest(),
+                    size=len(raw),
+                    final_url=url,
+                    redirect_count=0,
+                )
+            finally:
+                in_flight -= 1
+
+        progress_indices: list[int] = []
+
+        async def _on_progress(idx: int, _total: int, _fpath: str, cached: bool) -> None:
+            assert cached is False
+            progress_indices.append(idx)
+
+        downloaded = await _download_modrinth_plan_files(
+            plan,
+            cas,
+            extra_allowed_hosts=(),
+            downloader=_fake_downloader,
+            on_progress=_on_progress,
+            max_concurrency=max_conc,
+        )
+
+        assert len(downloaded) == file_count
+        assert 1 < peak_in_flight <= max_conc
+        assert progress_indices == list(range(1, file_count + 1))
+
+    @pytest.mark.asyncio
+    async def test_modpack_download_cancellation_and_integrity(self, tmp_path: Path) -> None:
+        from app.api.v1.routers.modpacks_upgrades import _download_modrinth_plan_files
+        from app.core.exceptions import CorruptedDownloadError, UntrustedDownloadHostError
+        from app.modules.versioning.infrastructure.download_allowlist import (
+            download_verified_to_cas,
+        )
+
+        cas = ArtifactCas(tmp_path / "cas")
+        plan_files = tuple(
+            InstallPlanFile(
+                path=f"mods/slow-{i}.jar",
+                sha1=hashlib.sha1(f"slow-{i}".encode()).hexdigest(),
+                sha512=hashlib.sha512(f"slow-{i}".encode()).hexdigest(),
+                sha256=None,
+                size=6,
+                downloads=(f"https://cdn.modrinth.com/data/test/slow-{i}.jar",),
+            )
+            for i in range(6)
+        )
+        plan = InstallPlan(
+            source="modrinth",
+            project_id="pack",
+            version_id="v1",
+            version_label="Pack",
+            index_sha256="c" * 64,
+            mc_version="1.21.1",
+            loader_id="fabric",
+            loader_version="0.16.10",
+            files=plan_files,
+            overrides=(),
+        )
+
+        started = asyncio.Event()
+        cancelled_count = 0
+
+        async def _blocking_downloader(*_args: Any, **_kwargs: Any) -> VerifiedDownloadResult:
+            nonlocal cancelled_count
+            started.set()
+            try:
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                cancelled_count += 1
+                raise
+            raise AssertionError("unreachable")
+
+        task = asyncio.create_task(
+            _download_modrinth_plan_files(
+                plan,
+                cas,
+                extra_allowed_hosts=(),
+                downloader=_blocking_downloader,
+                max_concurrency=4,
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+        assert cancelled_count >= 1
+
+        # Integrity: disallowed host is still rejected
+        with pytest.raises(UntrustedDownloadHostError):
+            await download_verified_to_cas(
+                "https://evil.example.invalid/mod.jar",
+                cas,
+            )
+
+        # Integrity: SHA-512 mismatch is still rejected
+        class _FakeContent:
+            def __init__(self, payload: bytes) -> None:
+                self._buf = payload
+                self._pos = 0
+
+            async def read(self, n: int = -1) -> bytes:
+                if self._pos >= len(self._buf):
+                    return b""
+                chunk = self._buf[self._pos : self._pos + (n if n > 0 else len(self._buf))]
+                self._pos += len(chunk)
+                return chunk
+
+        class _FakeResp:
+            status = 200
+            headers = {"Content-Length": "7"}
+
+            def __init__(self, payload: bytes) -> None:
+                self.content = _FakeContent(payload)
+
+            async def __aenter__(self) -> _FakeResp:
+                return self
+
+            async def __aexit__(self, *_exc: object) -> None:
+                return None
+
+        class _FakeSession:
+            def get(self, _url: str, **_kwargs: Any) -> _FakeResp:
+                return _FakeResp(b"corrupt")
+
+        with pytest.raises(CorruptedDownloadError, match="sha512 mismatch"):
+            await download_verified_to_cas(
+                "https://cdn.modrinth.com/data/test/bad.jar",
+                cas,
+                expected_sha512="0" * 128,
+                client=_FakeSession(),  # type: ignore[arg-type]
+            )
+
+
+
 

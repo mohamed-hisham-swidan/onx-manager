@@ -8,6 +8,7 @@ silent skips.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -583,6 +584,61 @@ async def parse_curseforge_zip(
         return plan, override_blobs
 
 
+_DEFAULT_CF_DOWNLOAD_CONCURRENCY = 8
+
+
+async def _lookup_cf_cas_hit(
+    cas: ArtifactCas,
+    plan_file: InstallPlanFile,
+) -> VerifiedDownloadResult | None:
+    if hasattr(cas, "lookup_by_hash"):
+        hit = await asyncio.to_thread(
+            cas.lookup_by_hash,
+            sha256=plan_file.sha256,
+            sha512=plan_file.sha512,
+            sha1=plan_file.sha1,
+            expected_size=plan_file.size,
+        )
+        if hit is None:
+            return None
+        hit_sha256, hit_size = hit
+        sha512 = plan_file.sha512
+        sha1 = plan_file.sha1
+        if (not sha512 or not sha1) and hasattr(cas, "compute_blob_hashes"):
+            calc_512, calc_1, hit_size = await asyncio.to_thread(
+                cas.compute_blob_hashes, hit_sha256
+            )
+            sha512 = sha512 or calc_512
+            sha1 = sha1 or calc_1
+        return VerifiedDownloadResult(
+            sha256=hit_sha256,
+            sha512=sha512 or "",
+            sha1=sha1 or "",
+            size=hit_size,
+            final_url=f"cas://sha256/{hit_sha256}",
+            redirect_count=0,
+        )
+    if plan_file.sha256 and cas.has(plan_file.sha256):
+        sha512 = plan_file.sha512 or ""
+        sha1 = plan_file.sha1 or ""
+        size = plan_file.size
+        if (not sha512 or not sha1) and hasattr(cas, "compute_blob_hashes"):
+            calc_512, calc_1, size = await asyncio.to_thread(
+                cas.compute_blob_hashes, plan_file.sha256
+            )
+            sha512 = sha512 or calc_512
+            sha1 = sha1 or calc_1
+        return VerifiedDownloadResult(
+            sha256=plan_file.sha256,
+            sha512=sha512,
+            sha1=sha1,
+            size=size,
+            final_url=f"cas://sha256/{plan_file.sha256}",
+            redirect_count=0,
+        )
+    return None
+
+
 async def download_curseforge_plan_files(
     plan: InstallPlan,
     cas: ArtifactCas,
@@ -590,6 +646,7 @@ async def download_curseforge_plan_files(
     extra_allowed_hosts: Iterable[str] = (),
     modrinth_client: ModrinthProvider | None = None,
     http_client: aiohttp.ClientSession | None = None,
+    max_concurrency: int = _DEFAULT_CF_DOWNLOAD_CONCURRENCY,
 ) -> tuple[InstallPlan, dict[str, VerifiedDownloadResult]]:
     """Download every plan file, converting CDN 401/403 into manual blockers."""
     downloaded: dict[str, VerifiedDownloadResult] = {}
@@ -597,47 +654,85 @@ async def download_curseforge_plan_files(
     new_blockers: list[ManualDownloadBlocker] = []
     warnings = list(plan.warnings)
 
+    results_by_path: dict[str, VerifiedDownloadResult] = {}
+    blockers_by_path: dict[str, tuple[ManualDownloadBlocker, str]] = {}
+    uncached: list[InstallPlanFile] = []
+
+    for plan_file in plan.files:
+        if not plan_file.downloads:
+            continue
+        cached_result = await _lookup_cf_cas_hit(cas, plan_file)
+        if cached_result is not None:
+            results_by_path[plan_file.path] = cached_result
+        else:
+            uncached.append(plan_file)
+
+    if uncached:
+        sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+        async def _fetch_cf_one(plan_file: InstallPlanFile) -> None:
+            async with sem:
+                try:
+                    result = await download_verified_to_cas(
+                        plan_file.downloads[0],
+                        cas,
+                        expected_size=plan_file.size,
+                        expected_sha1=plan_file.sha1,
+                        extra_allowed_hosts=extra_allowed_hosts,
+                        client=http_client,
+                    )
+                except DownloadError as exc:
+                    if exc.status in (401, 403):
+                        blocker = ManualDownloadBlocker(
+                            path=plan_file.path,
+                            filename=plan_file.path.rsplit("/", 1)[-1],
+                            project_id=plan_file.curseforge_project_id,
+                            file_id=plan_file.curseforge_file_id,
+                            webpage_url=(
+                                f"https://www.curseforge.com/projects/"
+                                f"{plan_file.curseforge_project_id}/files/"
+                                f"{plan_file.curseforge_file_id}"
+                                if plan_file.curseforge_project_id is not None
+                                and plan_file.curseforge_file_id is not None
+                                else ""
+                            ),
+                            expected_size=plan_file.size,
+                            expected_sha1=plan_file.sha1,
+                            expected_sha512=plan_file.sha512,
+                            required=not plan_file.optional,
+                            reason=f"cdn_http_{exc.status}",
+                        )
+                        blockers_by_path[plan_file.path] = (
+                            blocker,
+                            f"manual_download_required:{plan_file.path}:cdn_http_{exc.status}",
+                        )
+                        return
+                    raise
+                results_by_path[plan_file.path] = result
+
+        tasks: list[asyncio.Task[None]] = [
+            asyncio.create_task(_fetch_cf_one(pf)) for pf in uncached
+        ]
+        try:
+            for done_fut in asyncio.as_completed(tasks):
+                await done_fut
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
     for plan_file in plan.files:
         if not plan_file.downloads:
             kept_files.append(plan_file)
             continue
-        try:
-            result = await download_verified_to_cas(
-                plan_file.downloads[0],
-                cas,
-                expected_size=plan_file.size,
-                expected_sha1=plan_file.sha1,
-                extra_allowed_hosts=extra_allowed_hosts,
-                client=http_client,
-            )
-        except DownloadError as exc:
-            if exc.status in (401, 403):
-                new_blockers.append(
-                    ManualDownloadBlocker(
-                        path=plan_file.path,
-                        filename=plan_file.path.rsplit("/", 1)[-1],
-                        project_id=plan_file.curseforge_project_id,
-                        file_id=plan_file.curseforge_file_id,
-                        webpage_url=(
-                            f"https://www.curseforge.com/projects/"
-                            f"{plan_file.curseforge_project_id}/files/"
-                            f"{plan_file.curseforge_file_id}"
-                            if plan_file.curseforge_project_id is not None
-                            and plan_file.curseforge_file_id is not None
-                            else ""
-                        ),
-                        expected_size=plan_file.size,
-                        expected_sha1=plan_file.sha1,
-                        expected_sha512=plan_file.sha512,
-                        required=not plan_file.optional,
-                        reason=f"cdn_http_{exc.status}",
-                    )
-                )
-                warnings.append(
-                    f"manual_download_required:{plan_file.path}:cdn_http_{exc.status}"
-                )
-                continue
-            raise
+        if plan_file.path in blockers_by_path:
+            blocker, warn = blockers_by_path[plan_file.path]
+            new_blockers.append(blocker)
+            warnings.append(warn)
+            continue
+        result = results_by_path[plan_file.path]
         downloaded[plan_file.path] = result
         kept_files.append(
             replace(
