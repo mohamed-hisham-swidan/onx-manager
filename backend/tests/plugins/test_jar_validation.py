@@ -106,7 +106,9 @@ class TestJarMetadataParser:
                     "META-INF/mods.toml": (
                         '[[mods]]\nmodId = "testmod"\nversion = "${file.jarVersion}"\n'
                     ),
-                    "META-INF/MANIFEST.MF": "Manifest-Version: 1.0\nImplementation-Version: 3.4.5\n",
+                    "META-INF/MANIFEST.MF": (
+                        "Manifest-Version: 1.0\nImplementation-Version: 3.4.5\n"
+                    ),
                 },
                 "3.4.5",
             ),
@@ -189,7 +191,9 @@ class TestJarMetadataParser:
             univ,
             {
                 "fabric.mod.json": '{"id": "chunky", "name": "Chunky", "version": "1.4.0"}',
-                "plugin.yml": "name: Chunky\nversion: 1.4.0\nmain: org.popcraft.chunky.ChunkyBukkit\n",
+                "plugin.yml": (
+                    "name: Chunky\nversion: 1.4.0\nmain: org.popcraft.chunky.ChunkyBukkit\n"
+                ),
             },
         )
         assert parse_jar_metadata(str(univ)).loader == "fabric"
@@ -413,7 +417,9 @@ class TestPluginJarUploadAPI:
                 (
                     "paper-plugin.jar",
                     {
-                        "paper-plugin.yml": "name: PaperTest\nversion: 2.0.0\nmain: com.example.Paper\n"
+                        "paper-plugin.yml": (
+                            "name: PaperTest\nversion: 2.0.0\nmain: com.example.Paper\n"
+                        )
                     },
                     "paper",
                 ),

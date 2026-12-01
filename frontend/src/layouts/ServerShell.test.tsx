@@ -473,7 +473,7 @@ describe("ServerShell", () => {
   });
 
   describe("mode-based navigation gating in ServerShell", () => {
-    it("hides both Versions quick nav pill and sidebar Versions & Sandboxes when server mode is simple", () => {
+    it("hides both Git & Versioning quick nav pill and sidebar Git & Versioning when server mode is simple", () => {
       vi.mocked(useServerDetail).mockReturnValue({
         data: { ...mockServer, mode: "simple" },
         isLoading: false,
@@ -483,14 +483,14 @@ describe("ServerShell", () => {
       renderServerShell("/servers/srv-123/console");
 
       // Sidebar link
-      expect(screen.queryByRole("link", { name: /Versions & Sandboxes/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: /Git & Versioning/i })).not.toBeInTheDocument();
 
       // Quick nav pill
       const quickNav = screen.getByRole("navigation", { name: "Server quick navigation" });
-      expect(within(quickNav).queryByRole("link", { name: /Quick Versions/i })).not.toBeInTheDocument();
+      expect(within(quickNav).queryByRole("link", { name: /Quick Git & Versioning/i })).not.toBeInTheDocument();
     });
 
-    it("renders both Versions quick nav pill and sidebar Versions & Sandboxes when server mode is advanced", () => {
+    it("renders both Git & Versioning quick nav pill and sidebar Git & Versioning when server mode is advanced", () => {
       vi.mocked(useServerDetail).mockReturnValue({
         data: { ...mockServer, mode: "advanced" },
         isLoading: false,
@@ -500,14 +500,15 @@ describe("ServerShell", () => {
       renderServerShell("/servers/srv-123/console");
 
       // Sidebar link
-      expect(screen.getByRole("link", { name: /Versions & Sandboxes/i })).toBeInTheDocument();
+      const sidebarNav = screen.getByRole("navigation", { name: "Server sections" });
+      expect(within(sidebarNav).getByRole("link", { name: /Git & Versioning/i })).toBeInTheDocument();
 
       // Quick nav pill
       const quickNav = screen.getByRole("navigation", { name: "Server quick navigation" });
-      expect(within(quickNav).getByRole("link", { name: /Quick Versions/i })).toBeInTheDocument();
+      expect(within(quickNav).getByRole("link", { name: /Quick Git & Versioning/i })).toBeInTheDocument();
     });
 
-    it("treats missing mode or invalid mode as simple and hides both versions navigation elements", () => {
+    it("treats missing mode or invalid mode as simple and hides both versioning navigation elements", () => {
       vi.mocked(useServerDetail).mockReturnValue({
         data: { ...mockServer, mode: undefined },
         isLoading: false,
@@ -516,9 +517,9 @@ describe("ServerShell", () => {
 
       renderServerShell("/servers/srv-123/console");
 
-      expect(screen.queryByRole("link", { name: /Versions & Sandboxes/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: /Git & Versioning/i })).not.toBeInTheDocument();
       const quickNav = screen.getByRole("navigation", { name: "Server quick navigation" });
-      expect(within(quickNav).queryByRole("link", { name: /Quick Versions/i })).not.toBeInTheDocument();
+      expect(within(quickNav).queryByRole("link", { name: /Quick Git & Versioning/i })).not.toBeInTheDocument();
     });
   });
 

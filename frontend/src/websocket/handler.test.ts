@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { WSHandler } from "./handler";
+import { toActivityEvent } from "@/stores/activityStore";
 
 describe("WSHandler", () => {
   it("handles state_sync messages", () => {
@@ -231,6 +232,79 @@ describe("WSHandler", () => {
     expect(handler.reconnectBuffer).toHaveLength(1);
     handler.clearReconnectBuffer();
     expect(handler.reconnectBuffer).toEqual([]);
+  });
+
+  it("invalidates cache keys per event type during state_sync drain", () => {
+    const onCacheUpdate = vi.fn();
+    const handler = new WSHandler({ onCacheUpdate });
+
+    handler["_route"]({
+      type: "state_sync",
+      events: [
+        { event_type: "ServerStartedEvent", server_id: "srv-1" },
+        { event_type: "BackupCompletedEvent" },
+        { event_type: "PluginInstalledEvent" },
+        { event_type: "ServerCreatedEvent" },
+      ],
+    });
+
+    const keys = onCacheUpdate.mock.calls.map((c) => c[0].key);
+    expect(keys).toContain("server:srv-1");
+    expect(keys).toContain("backups:list");
+    expect(keys).toContain("plugins:list");
+    expect(keys).toContain("servers:list");
+  });
+
+  it("populates reconnectBuffer and fires onStateSync before cache updates", () => {
+    const callOrder: string[] = [];
+    const onStateSync = vi.fn(() => callOrder.push("onStateSync"));
+    const onCacheUpdate = vi.fn(() => callOrder.push("onCacheUpdate"));
+    const handler = new WSHandler({ onStateSync, onCacheUpdate });
+
+    handler["_route"]({
+      type: "state_sync",
+      events: [{ event_type: "ServerStartedEvent", server_id: "srv-x" }],
+    });
+
+    expect(onStateSync).toHaveBeenCalledTimes(1);
+    expect(handler.reconnectBuffer).toHaveLength(1);
+    expect(callOrder.indexOf("onStateSync")).toBeLessThan(
+      callOrder.indexOf("onCacheUpdate"),
+    );
+  });
+
+  it("delivers crash-chain events via onEvent, state_sync reconnectBuffer, and toActivityEvent", () => {
+    const onEvent = vi.fn();
+    const handler = new WSHandler({ onEvent });
+
+    const crashEvent = {
+      event_type: "ServerCrashedEvent",
+      server_id: "srv-1",
+      timestamp: 1_700_000_000,
+    };
+
+    handler["_route"]({ type: "event", event: crashEvent });
+    expect(onEvent).toHaveBeenCalledWith(crashEvent);
+
+    const normalized = toActivityEvent(crashEvent);
+    expect(normalized.event_type).toBe("ServerCrashedEvent");
+    expect(normalized.server_id).toBe("srv-1");
+    expect(normalized.timestamp).toBe(1_700_000_000);
+
+    handler["_route"]({
+      type: "state_sync",
+      events: [
+        crashEvent,
+        { event_type: "CrashClassifiedEvent", server_id: "srv-1", failure_code: "OOM" },
+        { event_type: "HealthStatusChangedEvent", server_id: "srv-1" },
+      ],
+    });
+
+    expect(handler.reconnectBuffer.map((e) => e.event_type)).toEqual([
+      "ServerCrashedEvent",
+      "CrashClassifiedEvent",
+      "HealthStatusChangedEvent",
+    ]);
   });
 
   it("handles console messages", () => {

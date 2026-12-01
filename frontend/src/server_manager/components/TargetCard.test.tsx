@@ -17,7 +17,7 @@ const mockTarget: TargetResponse = {
   setup_instructions: null,
 };
 
-describe("TargetCard modal behavior (FIX-3)", () => {
+describe("TargetCard removal modal", () => {
   it("renders dialog with accessible title, focuses inside, and supports Escape", async () => {
     render(<TargetCard target={mockTarget} onEditAddress={vi.fn()} onRemoveTarget={vi.fn()} />);
     const removeBtn = screen.getByRole("button", { name: /remove.*target/i });

@@ -1,4 +1,4 @@
-"""Consolidated tests for backup jobs, commands, queries, saga, tiers, crypto, and Class-C snapshots."""
+"""Tests for backup jobs, commands, queries, pinning, saga, tiers, crypto, and Class-C snapshots."""
 
 from __future__ import annotations
 
@@ -2131,3 +2131,92 @@ class TestBackupTaskAndBaselineHook:
         )
         assert act1 == "backup.started" and "Tier-1" in msg1
         assert act2 == "backup.completed" and "Tier-2" in msg2
+
+
+class TestPinnedBackupDeleteAndUnpinApi:
+    @pytest.mark.asyncio
+    async def test_pinned_delete_unpin_only_and_force_rules(self, tmp_path: Path) -> None:
+        from app.modules.storage.local import LocalStorage
+        from app.modules.versioning.infrastructure.models import ServerUpgradeModel
+        from tests.helpers import open_test_client, seed_admin_header
+
+        storage = LocalStorage(str(tmp_path / "backups"))
+
+        async def _seed_case(bid: str, sid: str, upgrade_status: str | None) -> str:
+            path = f"{bid}.tar.gz.enc"
+            await storage.write(path, b"payload")
+            assert database._session_factory is not None
+            async with database._session_factory() as sess:
+                if upgrade_status is not None:
+                    sess.add(ServerModel(id=sid, name=sid, minecraft_version="1.21"))
+                    sess.add(
+                        ServerUpgradeModel(
+                            id=f"upg-{bid}",
+                            server_id=sid,
+                            kind="server_upgrade",
+                            mode="simple",
+                            status=upgrade_status,
+                            source_mc="1.21",
+                            target_mc="1.21.4",
+                            source_loader_id="paper",
+                            target_loader_id="paper",
+                            target_loader_version="latest",
+                            pre_upgrade_backup_id=bid,
+                        )
+                    )
+                sess.add(
+                    BackupJobModel(
+                        id=bid,
+                        server_id=sid,
+                        backup_type="full",
+                        status="completed",
+                        size_bytes=1,
+                        checksum="0" * 64,
+                        storage_path=path,
+                        pinned=True,
+                        completed_at=datetime.now(UTC),
+                    )
+                )
+                await sess.commit()
+            return path
+
+        admin_h = await seed_admin_header()
+        patch_target = "app.modules.backup.application.commands.delete_backup.build_storage_backend"
+        async with open_test_client() as client:
+            # 1. Pinned without force returns 409 and retains artifact
+            p1 = await _seed_case("pin-keep", "srv-deleted", None)
+            with patch(patch_target, return_value=storage):
+                r1 = await client.delete("/api/v1/backups/pin-keep", headers=admin_h)
+            assert r1.status_code == 409 and r1.json()["code"] == "BACKUP_PINNED"
+            assert await storage.exists(p1)
+
+            # 2. unpin_only releases non-active pin without deleting artifact
+            p2 = await _seed_case("pin-unpin", "srv-unpin", "confirmed")
+            with patch(patch_target, return_value=storage):
+                r2 = await client.delete(
+                    "/api/v1/backups/pin-unpin?unpin_only=true", headers=admin_h
+                )
+            assert r2.status_code == 204 and await storage.exists(p2)
+            assert database._session_factory is not None
+            async with database._session_factory() as sess:
+                row2 = await sess.get(BackupJobModel, "pin-unpin")
+                assert row2 is not None and row2.pinned is False
+
+            # 3. Active upgrade blocks both unpin_only and force delete
+            p3 = await _seed_case("pin-active", "srv-active", "active_pinned")
+            with patch(patch_target, return_value=storage):
+                assert (
+                    await client.delete(
+                        "/api/v1/backups/pin-active?unpin_only=true", headers=admin_h
+                    )
+                ).status_code == 409
+                assert (
+                    await client.delete("/api/v1/backups/pin-active?force=true", headers=admin_h)
+                ).status_code == 409
+            assert await storage.exists(p3)
+
+            # 4. Force deletes stale pinned backup (confirmed/rolled_back/deleted server)
+            p4 = await _seed_case("pin-force", "srv-force", "rolled_back")
+            with patch(patch_target, return_value=storage):
+                r4 = await client.delete("/api/v1/backups/pin-force?force=true", headers=admin_h)
+            assert r4.status_code == 204 and not await storage.exists(p4)

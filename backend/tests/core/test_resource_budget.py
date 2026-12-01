@@ -1,28 +1,36 @@
-"""Tests for profile-aware ResourceBudgetService, admission enforcement, and Docker caps."""
+"""Host resource budget, preflight probe, process utils, and signal safety guard tests."""
 
 from __future__ import annotations
 
+import ast
+import json
 import os
+import signal
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core import resource_budget as rb_mod
-from app.core.command_bus import CommandBus
 from app.core.config import AppSettings
 from app.core.event_bus import EventBus
-from app.core.exceptions import InsufficientHostResourcesError
-from app.core.persistence.base import Base
+from app.core.exceptions import (
+    BotRunInsufficientResourcesError,
+    InsufficientHostResourcesError,
+)
 from app.core.persistence.db import database
-from app.core.query_bus import QueryBus
+from app.core.process_utils import (
+    PROCESS_QUERY_LIMITED_INFORMATION,
+    STILL_ACTIVE,
+    _windows_pid_alive,
+    platform_kill_process_tree_sync,
+    platform_pid_alive,
+)
 from app.core.resource_budget import ResourceBudgetService
-from app.core.settings_store import init_settings_store, update_settings
-from app.main import create_app
-from app.modules.auth.infrastructure.jwt import create_access_token
+from app.core.settings_store import update_settings
 from app.modules.server.application.commands.create_server import (
     CreateServerCommand,
     CreateServerHandler,
@@ -31,10 +39,7 @@ from app.modules.server.application.commands.start_server import (
     StartServerCommand,
     StartServerHandler,
 )
-from app.modules.server.domain.value_objects import (
-    LocationType,
-    ServerDeployment,
-)
+from app.modules.server.domain.value_objects import LocationType, ServerDeployment
 from app.modules.server.infrastructure.models import ServerModel
 from app.modules.server.infrastructure.providers.docker import DockerProvider
 from app.modules.versioning.application.scheduling.admission import admit_branch_runtime
@@ -46,78 +51,60 @@ from app.modules.versioning.infrastructure.models import (
     ServerRuntimeModel,
 )
 from app.modules.versioning.infrastructure.port_allocator import HostPortSet
-from app.registration import register_handlers
+from app.modules.versioning.infrastructure.resource_probe import ResourcePreflightProbe
+from tests.conftest import _ORIGINAL_OS_KILL
+from tests.helpers import BACKEND_DIR, bearer_header, open_test_client
+
+# ── ResourceBudgetService, admission, and Docker resource caps ──────────────
 
 
 class TestOsReserveAndCgroupDetection:
-    def test_local_vs_vps_reserve_policies(self) -> None:
-        # 16 GB, 8 cores host
+    def test_local_vs_vps_reserve_policies_and_overrides(self) -> None:
         local_ram, local_cpu = ResourceBudgetService.compute_os_reserve(16384, 8.0, "local")
         vps_ram, vps_cpu = ResourceBudgetService.compute_os_reserve(16384, 8.0, "vps")
-        assert local_ram == 4096
-        assert local_cpu == 2.0
-        assert vps_ram == 2457
-        assert vps_cpu == 0.8
+        assert (local_ram, local_cpu) == (4096, 2.0)
+        assert (vps_ram, vps_cpu) == (2457, 0.8)
 
-        # Small 4 GB desktop should cap reserve cleanly at 60% instead of starving
+        # Small 4 GB host caps reserve cleanly at 60% instead of starving
         small_local_ram, _ = ResourceBudgetService.compute_os_reserve(4096, 4.0, "local")
         small_vps_ram, _ = ResourceBudgetService.compute_os_reserve(4096, 4.0, "vps")
-        assert small_local_ram == 2457
-        assert small_vps_ram == 1024
+        assert (small_local_ram, small_vps_ram) == (2457, 1024)
 
-        # Explicit overrides take priority
         ovr_ram, ovr_cpu = ResourceBudgetService.compute_os_reserve(
             16384, 8.0, "local", ram_override_mb=6144, cpu_override=3.0
         )
-        assert ovr_ram == 6144
-        assert ovr_cpu == 3.0
+        assert (ovr_ram, ovr_cpu) == (6144, 3.0)
 
-    def test_cgroup_limits_cap_host_capacity(self, monkeypatch) -> None:
-        mem = SimpleNamespace(total=64 * 1024 * 1024 * 1024)
-        monkeypatch.setattr("psutil.virtual_memory", lambda: mem)
+    def test_cgroup_limits_cap_host_capacity(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            "psutil.virtual_memory", lambda: SimpleNamespace(total=64 * 1024 * 1024 * 1024)
+        )
         monkeypatch.setattr("os.cpu_count", lambda: 16)
         monkeypatch.setattr("os.name", "posix")
         monkeypatch.setattr(rb_mod, "_read_cgroup_memory_limit_mb", lambda: 8192)
         monkeypatch.setattr(rb_mod, "_read_cgroup_cpu_limit", lambda: 4.0)
 
-        ram_mb, cpus = ResourceBudgetService.detect_host_capacity()
-        assert ram_mb == 8192
-        assert cpus == 4.0
+        assert ResourceBudgetService.detect_host_capacity() == (8192, 4.0)
 
 
 @pytest.mark.asyncio
 class TestHostBudgetAdmissionAndApi:
     @pytest.fixture
-    async def isolated_budget_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        settings_yaml = tmp_path / "settings.yaml"
-        monkeypatch.setattr("app.core.settings_store._SETTINGS_FILE", settings_yaml)
-        init_settings_store(settings_yaml)
+    def host_10gb_local(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(tmp_path / "servers"))
         monkeypatch.setenv("ONX_DEPLOYMENT_PROFILE", "local")
         monkeypatch.setattr(
             "psutil.virtual_memory",
-            lambda: SimpleNamespace(total=10240 * 1024 * 1024),  # 10 GB host -> 4096 reserve
+            lambda: SimpleNamespace(total=10240 * 1024 * 1024),  # 10 GB -> 4096 reserve
         )
         monkeypatch.setattr("os.cpu_count", lambda: 8)
         monkeypatch.setattr(rb_mod, "_read_cgroup_memory_limit_mb", lambda: None)
         monkeypatch.setattr(rb_mod, "_read_cgroup_cpu_limit", lambda: None)
 
-        engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-
-        database._engine = engine
-        database._session_factory = async_sessionmaker(
-            bind=engine, class_=AsyncSession, expire_on_commit=False
-        )
-        try:
-            yield engine
-        finally:
-            await engine.dispose()
-            database._engine = None
-            database._session_factory = None
-
-    async def test_endpoint_counts_servers_and_branch_runtimes(self, isolated_budget_env) -> None:  # noqa: ARG002
+    async def test_endpoint_counts_servers_and_branch_runtimes(
+        self,
+        host_10gb_local: None,  # noqa: ARG002
+    ) -> None:
         async with database._session_factory() as session:
             session.add_all(
                 [
@@ -156,12 +143,7 @@ class TestHostBudgetAdmissionAndApi:
             )
             await session.flush()
             session.add(
-                ServerCommitModel(
-                    id="c-1",
-                    server_id="srv-adv",
-                    message="init",
-                    manifest_json={},
-                )
+                ServerCommitModel(id="c-1", server_id="srv-adv", message="init", manifest_json={})
             )
             await session.flush()
             session.add(
@@ -175,49 +157,34 @@ class TestHostBudgetAdmissionAndApi:
             )
             await session.commit()
 
-        app = create_app(static_dir="off")
-        deps_cb, deps_qb, deps_eb = CommandBus(), QueryBus(), EventBus()
-        register_handlers(deps_cb, deps_qb, deps_eb)
-        token = create_access_token(user_id="owner-1", roles=["owner"], permissions=["admin:full"])
-
-        async with AsyncClient(
-            transport=ASGITransport(app=app, client=("127.0.0.1", 50020)),
-            base_url="http://127.0.0.1:8000",
-        ) as client:
-            res = await client.get(
-                "/api/v1/monitoring/host-resources",
-                headers={"Authorization": f"Bearer {token}"},
-            )
+        headers = bearer_header("owner-1")
+        async with open_test_client() as client:
+            res = await client.get("/api/v1/monitoring/host-resources", headers=headers)
             assert res.status_code == 200
             data = res.json()
             assert data["total_ram_mb"] == 10240
             assert data["os_reserve_ram_mb"] == 4096
             assert data["allocatable_ram_mb"] == 6144
-            # Running server (3072) + branch runtime on Modded Dev (2048) = 5120
             assert data["allocated_ram_mb"] == 5120
             assert data["available_ram_mb"] == 1024
             assert data["allocated_cpus"] == 4.0
             assert data["profile"] == "local"
-            kinds = {item["kind"] for item in data["allocations"]}
-            assert kinds == {"server", "branch_runtime"}
+            assert {item["kind"] for item in data["allocations"]} == {"server", "branch_runtime"}
 
-            # Custom settings override shrinks allocatable pool cleanly
             patch_res = await client.patch(
                 "/api/v1/settings",
                 json={"host_ram_reserve_mb": 5120, "host_cpu_reserve": 3.0},
-                headers={"Authorization": f"Bearer {token}"},
+                headers=headers,
             )
             assert patch_res.status_code == 200
-            res2 = await client.get(
-                "/api/v1/monitoring/host-resources",
-                headers={"Authorization": f"Bearer {token}"},
-            )
+            res2 = await client.get("/api/v1/monitoring/host-resources", headers=headers)
             assert res2.json()["os_reserve_ram_mb"] == 5120
             assert res2.json()["available_ram_mb"] == 0
             update_settings({"host_ram_reserve_mb": 0, "host_cpu_reserve": 0.0})
 
-    async def test_get_budget_exposes_fail_safe_host_telemetry(
-        self, isolated_budget_env  # noqa: ARG002
+    async def test_get_budget_telemetry_and_disk_probe_fail_safe(
+        self,
+        host_10gb_local: None,  # noqa: ARG002
     ) -> None:
         fake_usage = SimpleNamespace(total=1000, used=400, free=600)
         fake_vm = SimpleNamespace(total=10240 * 1024 * 1024, used=2048 * 1024 * 1024)
@@ -227,47 +194,30 @@ class TestHostBudgetAdmissionAndApi:
                 patch.object(rb_mod.psutil, "cpu_percent", return_value=12.34),
                 patch.object(rb_mod.psutil, "virtual_memory", return_value=fake_vm),
             ):
-                budget = await ResourceBudgetService.get_budget(session)
+                data = (await ResourceBudgetService.get_budget(session)).to_dict()
 
-        data = budget.to_dict()
-        for key in (
-            "disk_path",
-            "disk_total_bytes",
-            "disk_used_bytes",
-            "disk_free_bytes",
-            "host_cpu_percent",
-            "host_ram_used_mb",
-        ):
-            assert key in data
         assert data["disk_path"] is not None
-        assert data["disk_total_bytes"] == 1000
-        assert data["disk_used_bytes"] == 400
-        assert data["disk_free_bytes"] == 600
+        assert (data["disk_total_bytes"], data["disk_used_bytes"], data["disk_free_bytes"]) == (
+            1000,
+            400,
+            600,
+        )
         assert data["host_cpu_percent"] == 12.3
         assert data["host_ram_used_mb"] == 2048
 
-    async def test_get_budget_disk_probe_failure_is_fail_safe(
-        self, isolated_budget_env  # noqa: ARG002
-    ) -> None:
         async with database._session_factory() as session:
             with patch.object(rb_mod.shutil, "disk_usage", side_effect=OSError("boom")):
                 budget = await ResourceBudgetService.get_budget(session)
+        assert budget.disk_path is None and budget.disk_total_bytes is None
 
-        assert budget.disk_path is None
-        assert budget.disk_total_bytes is None
-        assert budget.disk_used_bytes is None
-        assert budget.disk_free_bytes is None
-        assert budget.to_dict()["disk_total_bytes"] is None
-
-    async def test_create_and_start_server_enforce_budget_and_release_on_stop(
-        self, isolated_budget_env, tmp_path: Path  # noqa: ARG002
+    @pytest.mark.usefixtures("host_10gb_local")
+    async def test_create_start_and_branch_admission_enforce_budget(
+        self,
+        tmp_path: Path,  # noqa: ARG002
     ) -> None:
         bus = EventBus()
-        create_handler = CreateServerHandler(bus)
-
-        # 10 GB local host -> 4096 reserve -> 6144 allocatable. Requesting 8192 must fail.
         with pytest.raises(InsufficientHostResourcesError) as exc_info:
-            await create_handler.handle(
+            await CreateServerHandler(bus).handle(
                 CreateServerCommand(
                     name="TooBig",
                     server_type="vanilla",
@@ -278,9 +228,7 @@ class TestHostBudgetAdmissionAndApi:
             )
         assert exc_info.value.code == "INSUFFICIENT_HOST_RESOURCES"
 
-        # Seed two 4096 MB servers; starting both sequentially fails on the second
-        s1_dir = tmp_path / "servers" / "s1"
-        s2_dir = tmp_path / "servers" / "s2"
+        s1_dir, s2_dir = tmp_path / "servers" / "s1", tmp_path / "servers" / "s2"
         for d in (s1_dir, s2_dir):
             d.mkdir(parents=True, exist_ok=True)
             (d / "eula.txt").write_text("eula=true\n")
@@ -321,52 +269,6 @@ class TestHostBudgetAdmissionAndApi:
                         startup_jar="server.jar",
                         status="stopped",
                     ),
-                ]
-            )
-            await session.commit()
-
-        start_handler = StartServerHandler(bus)
-        with (
-            patch(
-                "app.modules.server.application.commands.start_server.check_startup_readiness",
-                AsyncMock(return_value=SimpleNamespace(allowed=True, reasons=[], warnings=[])),
-            ),
-            pytest.raises(InsufficientHostResourcesError) as start_exc,
-        ):
-            await start_handler.handle(StartServerCommand(server_id="s2"))
-        assert start_exc.value.code == "INSUFFICIENT_HOST_RESOURCES"
-
-        # Stopping s1 releases the 4096 MB budget immediately
-        async with database._session_factory() as session:
-            srv1 = await session.get(ServerModel, "s1")
-            assert srv1 is not None
-            srv1.status = "stopped"
-            await session.commit()
-
-        async with database._session_factory() as session:
-            budget_after_stop = await ResourceBudgetService.get_budget(session)
-            assert budget_after_stop.allocated_ram_mb == 0
-            assert budget_after_stop.available_ram_mb == 6144
-
-    @pytest.mark.skipif(
-        Path("/").anchor != "/", reason="Branch runtime admission requires POSIX paths"
-    )
-    async def test_branch_runtime_admission_checks_host_reserve_budget(
-        self, isolated_budget_env, tmp_path: Path
-    ) -> None:
-        async with database._session_factory() as session:
-            session.add_all(
-                [
-                    ServerModel(
-                        id="srv-busy",
-                        name="Busy",
-                        server_type="vanilla",
-                        minecraft_version="1.21",
-                        memory_min_mb=1024,
-                        memory_max_mb=4096,
-                        cpu_cores=4,
-                        status="running",
-                    ),
                     ServerModel(
                         id="srv-adv",
                         name="Adv",
@@ -383,25 +285,50 @@ class TestHostBudgetAdmissionAndApi:
             )
             await session.commit()
 
-        # 6144 allocatable - 4096 running = 2048 free; requesting 3072 MB branch run fails closed
         with (
             patch(
-                "app.modules.versioning.infrastructure.resource_probe.ResourcePreflightProbe.check_headroom",
-                return_value=SimpleNamespace(
-                    passed=True, available_ram_mb=16384, available_cores=16, required_ram_mb=3072,
-                    required_cores=2, message="ok",
-                ),
+                "app.modules.server.application.commands.start_server.check_startup_readiness",
+                AsyncMock(return_value=SimpleNamespace(allowed=True, reasons=[], warnings=[])),
             ),
-            pytest.raises(InsufficientHostResourcesError),
+            pytest.raises(InsufficientHostResourcesError) as start_exc,
         ):
-            await admit_branch_runtime(
-                server_id="srv-adv",
-                branch_name="exp-heavy",
-                commit_sha="b" * 40,
-                requested_memory_mb=3072,
-                requested_cpu_cores=2,
-                engine=isolated_budget_env,
-            )
+            await StartServerHandler(bus).handle(StartServerCommand(server_id="s2"))
+        assert start_exc.value.code == "INSUFFICIENT_HOST_RESOURCES"
+
+        if Path("/").anchor == "/":
+            with (
+                patch(
+                    "app.modules.versioning.infrastructure.resource_probe.ResourcePreflightProbe.check_headroom",
+                    return_value=SimpleNamespace(
+                        passed=True,
+                        available_ram_mb=16384,
+                        available_cores=16,
+                        required_ram_mb=3072,
+                        required_cores=2,
+                        message="ok",
+                    ),
+                ),
+                pytest.raises(InsufficientHostResourcesError),
+            ):
+                await admit_branch_runtime(
+                    server_id="srv-adv",
+                    branch_name="exp-heavy",
+                    commit_sha="b" * 40,
+                    requested_memory_mb=3072,
+                    requested_cpu_cores=2,
+                    engine=database._engine,
+                )
+
+        # Stopping s1 releases the 4096 MB budget immediately
+        async with database._session_factory() as session:
+            srv1 = await session.get(ServerModel, "s1")
+            assert srv1 is not None
+            srv1.status = "stopped"
+            await session.commit()
+
+        async with database._session_factory() as session:
+            budget_after = await ResourceBudgetService.get_budget(session)
+            assert (budget_after.allocated_ram_mb, budget_after.available_ram_mb) == (0, 6144)
 
 
 @pytest.mark.asyncio
@@ -474,3 +401,266 @@ async def test_docker_and_branch_providers_emit_memory_swap_and_cpus(tmp_path: P
         assert branch_args[branch_args.index("--memory") + 1] == "2560m"
         assert branch_args[branch_args.index("--memory-swap") + 1] == "2560m"
         assert branch_args[branch_args.index("--cpus") + 1] == "2"
+
+
+# ── ResourcePreflightProbe ──────────────────────────────────────────────────
+
+
+class TestResourcePreflightProbe:
+    def test_scaling_and_headroom_checks(self) -> None:
+        assert ResourcePreflightProbe.calculate_required_resources(10, "vanilla") == (4096, 2)
+        assert ResourcePreflightProbe.calculate_required_resources(20, "vanilla") == (4596, 2)
+        assert ResourcePreflightProbe.calculate_required_resources(10, "forge") == (6144, 2)
+        assert ResourcePreflightProbe.calculate_required_resources(100, "forge") == (10644, 3)
+
+        # Sufficient headroom passes
+        with (
+            patch("psutil.virtual_memory", return_value=SimpleNamespace(available=8 * 1024**3)),
+            patch("os.cpu_count", return_value=8),
+        ):
+            res = ResourcePreflightProbe.assert_sufficient_resources(10, server_type="vanilla")
+            assert res.passed is True and res.available_ram_mb == 8192
+
+        # Insufficient RAM raises 422
+        with (
+            patch("psutil.virtual_memory", return_value=SimpleNamespace(available=2 * 1024**3)),
+            patch("os.cpu_count", return_value=8),
+            pytest.raises(BotRunInsufficientResourcesError) as ram_exc,
+        ):
+            ResourcePreflightProbe.assert_sufficient_resources(10, server_type="vanilla")
+        assert ram_exc.value.code == "BOT_RUN_INSUFFICIENT_RESOURCES"
+        assert ram_exc.value.http_status == 422
+        assert ram_exc.value.details["available_ram_mb"] == 2048
+
+        # Insufficient cores raises
+        with (
+            patch("psutil.virtual_memory", return_value=SimpleNamespace(available=16 * 1024**3)),
+            patch("os.cpu_count", return_value=1),
+            pytest.raises(BotRunInsufficientResourcesError) as cpu_exc,
+        ):
+            ResourcePreflightProbe.assert_sufficient_resources(10, server_type="vanilla")
+        assert cpu_exc.value.details["available_cores"] == 1
+
+
+# ── Process utilities (platform_pid_alive & kill_process_tree safety) ───────
+
+
+class TestProcessUtilsSafety:
+    @pytest.mark.allow_real_signals
+    def test_posix_pid_alive_and_error_handling(self) -> None:
+        assert platform_pid_alive(0) is False
+        assert platform_pid_alive(-1) is False
+
+        if sys.platform != "win32":
+            with patch("sys.platform", "linux"):
+                assert platform_pid_alive(os.getpid()) is True
+                assert platform_pid_alive(4194304) is False
+
+        with (
+            patch("app.core.process_utils.os.kill", return_value=None) as mk,
+            patch("sys.platform", "linux"),
+        ):
+            assert platform_pid_alive(12345) is True
+            mk.assert_called_once_with(12345, 0)
+
+        for err in (OSError("EPERM"), ProcessLookupError("ESRCH")):
+            with (
+                patch("app.core.process_utils.os.kill", side_effect=err),
+                patch("sys.platform", "linux"),
+            ):
+                assert platform_pid_alive(12345) is False
+
+    def test_windows_pid_alive_simulation(self) -> None:
+        assert PROCESS_QUERY_LIMITED_INFORMATION == 0x1000
+        assert STILL_ACTIVE == 259
+
+        def _make_win_mocks(handle: int, exit_ok: bool, exit_code: int):
+            k32 = MagicMock()
+            k32.OpenProcess.return_value = handle
+            k32.GetExitCodeProcess.return_value = exit_ok
+            wintypes = MagicMock()
+            wintypes.DWORD.return_value = SimpleNamespace(value=exit_code)
+            ctypes_mod = MagicMock(wintypes=wintypes)
+            ctypes_mod.windll.kernel32 = k32
+            return k32, ctypes_mod, wintypes
+
+        # Alive (STILL_ACTIVE)
+        k32, ct, wt = _make_win_mocks(0x1234, True, STILL_ACTIVE)
+        with (
+            patch.dict("sys.modules", {"ctypes": ct, "ctypes.wintypes": wt}),
+            patch("sys.platform", "win32"),
+        ):
+            assert platform_pid_alive(12345) is True
+        k32.CloseHandle.assert_called_once_with(0x1234)
+
+        # Dead exit code, NULL handle, GetExitCodeProcess failure, and exception fallback
+        for handle, ok, code, expect_close in (
+            (0x1234, True, 0, True),
+            (0, True, STILL_ACTIVE, False),
+            (0x1234, False, STILL_ACTIVE, True),
+        ):
+            k32, ct, wt = _make_win_mocks(handle, ok, code)
+            with (
+                patch.dict("sys.modules", {"ctypes": ct, "ctypes.wintypes": wt}),
+                patch("sys.platform", "win32"),
+            ):
+                assert platform_pid_alive(12345) is False
+            assert k32.CloseHandle.called is expect_close
+
+        with patch.dict("sys.modules", {"ctypes": None}), patch("sys.platform", "win32"):
+            assert platform_pid_alive(12345) is False
+
+        bad_ct = MagicMock()
+        bad_ct.windll.kernel32.OpenProcess.side_effect = RuntimeError("fail")
+        with patch.dict("sys.modules", {"ctypes": bad_ct, "ctypes.wintypes": MagicMock()}):
+            assert _windows_pid_alive(12345) is False
+
+    def test_kill_process_tree_guards_self_ancestor_create_time_and_pgrp(self) -> None:
+        # 1. Create time mismatch -> skip kill
+        reused = MagicMock()
+        reused.create_time.return_value = 200.0
+        with (
+            patch("os.getpid", return_value=1),
+            patch("psutil.Process", return_value=reused),
+            patch("os.killpg", create=True) as mock_kpg,
+            patch("subprocess.run") as mock_run,
+        ):
+            platform_kill_process_tree_sync(pid=5555, expected_create_time=100.0)
+        mock_kpg.assert_not_called()
+        mock_run.assert_not_called()
+
+        # 2. Refuses to kill self
+        with patch("os.killpg", create=True) as mock_kpg, patch("subprocess.run") as mock_run:
+            platform_kill_process_tree_sync(pid=os.getpid())
+        mock_kpg.assert_not_called()
+        mock_run.assert_not_called()
+
+        # 3. Refuses to kill ancestor
+        cur_proc = MagicMock()
+        cur_proc.parents.return_value = [SimpleNamespace(pid=999)]
+        with (
+            patch(
+                "psutil.Process",
+                side_effect=lambda p: cur_proc if p == os.getpid() else SimpleNamespace(pid=p),
+            ),
+            patch("os.killpg", create=True) as mock_kpg,
+            patch("subprocess.run") as mock_run,
+        ):
+            platform_kill_process_tree_sync(pid=999)
+        mock_kpg.assert_not_called()
+        mock_run.assert_not_called()
+
+        # 4. Same pgrp as backend bypasses os.killpg and signals only target PID
+        if sys.platform != "win32":
+            target = MagicMock()
+            target.create_time.return_value = 100.0
+            target.children.return_value = []
+            with (
+                patch("sys.platform", "linux"),
+                patch("os.getpid", return_value=100),
+                patch("os.getpgrp", return_value=500),
+                patch("os.getpgid", return_value=500),
+                patch("os.kill") as mock_kill,
+                patch("os.killpg", create=True) as mock_kpg,
+                patch("psutil.Process", return_value=target),
+            ):
+                platform_kill_process_tree_sync(pid=501)
+            mock_kpg.assert_not_called()
+            mock_kill.assert_called_once_with(501, signal.SIGKILL)
+
+
+# ── Hermetic signal safety guard & repo-wide AST bypass scanner ─────────────
+
+
+def _scan_banned_signal_patterns(file_path: Path) -> list[tuple[int, str, str]]:
+    violations: list[tuple[int, str, str]] = []
+    tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "os":
+            for alias in node.names:
+                if alias.name in ("kill", "killpg"):
+                    violations.append(
+                        (node.lineno, "banned_import", f"from os import {alias.name}")
+                    )
+        if isinstance(node, ast.Attribute) and node.attr in ("raise_signal", "pthread_kill"):
+            violations.append((node.lineno, "banned_signal_function", f"signal.{node.attr}"))
+        if isinstance(node, ast.ImportFrom) and node.module == "signal":
+            for alias in node.names:
+                if alias.name in ("raise_signal", "pthread_kill"):
+                    violations.append(
+                        (node.lineno, "banned_signal_function", f"from signal import {alias.name}")
+                    )
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("kill", "terminate")
+            and isinstance(node.func.value, ast.Call)
+        ):
+            tf = node.func.value.func
+            if (isinstance(tf, ast.Attribute) and tf.attr == "Process") or (
+                isinstance(tf, ast.Name) and tf.id == "Process"
+            ):
+                violations.append(
+                    (node.lineno, "banned_psutil_kill", f"psutil.Process(...).{node.func.attr}()")
+                )
+    return violations
+
+
+class TestSignalSafetyGuard:
+    def test_blocks_unrelated_pid_and_pgid(self) -> None:
+        with pytest.raises(AssertionError, match=r"real os\.kill\(999999, .*\) blocked in tests"):
+            os.kill(999999, signal.SIGTERM)
+        if sys.platform != "win32":
+            with pytest.raises(
+                AssertionError, match=r"real os\.killpg\(999999, .*\) blocked in tests"
+            ):
+                os.killpg(999999, signal.SIGTERM)
+
+    def test_allows_descendant_child_kill(self) -> None:
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+        try:
+            assert proc.poll() is None
+            os.kill(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=3.0)
+            assert proc.poll() is not None
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+    @pytest.mark.allow_real_signals
+    def test_opt_out_marker_restores_original_kill(self) -> None:
+        assert os.kill is _ORIGINAL_OS_KILL
+
+    def test_repo_wide_no_banned_signal_bypass_patterns(self, tmp_path: Path) -> None:
+        # Self-test scanner detects all 3 banned classes
+        bad = tmp_path / "bad.py"
+        bad.write_text(
+            "from os import kill\n"
+            "import signal, psutil\n"
+            "signal.raise_signal(signal.SIGTERM)\n"
+            "psutil.Process(123).kill()\n"
+        )
+        assert {p for _, p, _ in _scan_banned_signal_patterns(bad)} == {
+            "banned_import",
+            "banned_signal_function",
+            "banned_psutil_kill",
+        }
+
+        allowlist_path = BACKEND_DIR / "tests" / "signal_bypass_allowlist.json"
+        allowed: set[tuple[str, int, str] | tuple[str, str]] = set()
+        if allowlist_path.exists():
+            data = json.loads(allowlist_path.read_text(encoding="utf-8"))
+            for item in data.get("allowed_bypasses", []):
+                if "line" in item:
+                    allowed.add((item.get("file", ""), int(item["line"]), item.get("pattern", "")))
+                else:
+                    allowed.add((item.get("file", ""), item.get("pattern", "")))
+
+        violations: list[str] = []
+        for search_dir in (BACKEND_DIR / "app", BACKEND_DIR / "tests"):
+            for py_file in search_dir.rglob("*.py"):
+                rel = py_file.relative_to(BACKEND_DIR).as_posix()
+                for lineno, pattern, desc in _scan_banned_signal_patterns(py_file):
+                    if (rel, lineno, pattern) not in allowed and (rel, pattern) not in allowed:
+                        violations.append(f"{rel}:{lineno} [{pattern}] {desc}")
+        assert not violations, "\n".join(violations)

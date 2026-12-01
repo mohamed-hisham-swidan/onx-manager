@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, act } from "@testing-library/react";
 import { StartingMonitorBanner } from "./StartingMonitorBanner";
+import { formatRelativeTime } from "../utils/format";
 
 describe("StartingMonitorBanner", () => {
   beforeEach(() => {
@@ -115,5 +116,37 @@ describe("StartingMonitorBanner", () => {
     expect(
       screen.getByText(/Waiting for isolated container log-marker confirmation/i)
     ).toBeInTheDocument();
+  });
+
+  it("treats naive backend ISO timestamps as UTC without local timezone skew", () => {
+    vi.setSystemTime(new Date("2026-10-03T11:00:05Z"));
+    const naiveUtcTimestamp = "2026-10-03T11:00:00";
+
+    render(
+      <StartingMonitorBanner
+        targetName="mc-purpur"
+        startedAt={naiveUtcTimestamp}
+        timeoutSeconds={120}
+      />
+    );
+
+    expect(screen.getByTestId("starting-monitor-timer")).toHaveTextContent("0:05 / 2:00");
+    expect(screen.getByTestId("starting-monitor-banner")).toHaveAttribute("data-status", "starting");
+    expect(formatRelativeTime(naiveUtcTimestamp)).toBe("just now");
+  });
+
+  it("calculates elapsed time accurately for explicit Z-suffixed UTC timestamps", () => {
+    vi.setSystemTime(new Date("2026-10-03T11:00:05Z"));
+
+    render(
+      <StartingMonitorBanner
+        targetName="mc-purpur"
+        startedAt="2026-10-03T11:00:00Z"
+        timeoutSeconds={120}
+      />
+    );
+
+    expect(screen.getByTestId("starting-monitor-timer")).toHaveTextContent("0:05 / 2:00");
+    expect(screen.getByTestId("starting-monitor-banner")).toHaveAttribute("data-status", "starting");
   });
 });

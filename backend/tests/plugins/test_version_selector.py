@@ -206,7 +206,9 @@ def test_neoforge_1211_strictly_prefers_exact_1211_over_bare_121() -> None:
     # exact 1.21.1 still wins on modded loaders so FML doesn't crash on [1.21, 1.21.1).
     beta_exact = [
         _ver("19.25.0.99", loaders=["neoforge"], game_versions=["1.21"], version_type="release"),
-        _ver("19.21.0.250-beta", loaders=["neoforge"], game_versions=["1.21.1"], version_type="beta"),
+        _ver(
+            "19.21.0.250-beta", loaders=["neoforge"], game_versions=["1.21.1"], version_type="beta"
+        ),
     ]
     res_beta = select_best_version("neoforge", "1.21.1", beta_exact)
     assert res_beta.selected is not None

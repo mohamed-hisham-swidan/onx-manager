@@ -1,0 +1,3455 @@
+"""Consolidated refresh, stage-and-swap, crash recovery, runtime adapter, and rollback tests.
+
+Covers:
+- Runtime & clean-export adapters, Docker container resolution/cleanup, and fail-closed guards
+- Btrfs/ZFS copy-on-write snapshot driver reflink and fallback errors
+- 4-step health gate, retention policy parsing, and fencing guard checks
+- Journaled POSIX directory swap (RENAME_EXCHANGE + two-step fallback) and crash recovery
+- Disk-full policy, mountpoint/same-device/worktree-lock preflight, and ENOSPC guards
+- Complement carry, stage-and-swap orchestration, git worktree survival, and thread shielding
+- Startup crash recovery reconciler, unified refresh journal CAS, and start/restart guards
+- Seven-step live refresh orchestration and automatic/manual triad rollback
+"""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import MagicMock, patch
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.command_bus import CommandResult
+from app.core.config import AppSettings
+from app.core.event_bus import EventBus
+from app.core.exceptions import (
+    ConflictError,
+    FencingTokenMismatchError,
+    InsufficientStorageError,
+    RefreshRecoveryRequiredError,
+    ServerModeVersioningDisabledError,
+    ServerNotRunningError,
+    StorageCowUnavailableError,
+    ValidationError,
+)
+from app.core.host_state import HostStateLayout, ensure_host_state_layout
+from app.core.persistence.db import database
+from app.modules.server.application.commands import (
+    restart_server as restart_server_module,
+)
+from app.modules.server.application.commands import (
+    start_server as start_server_module,
+)
+from app.modules.server.application.commands.restart_server import (
+    RestartServerCommand,
+    RestartServerHandler,
+)
+from app.modules.server.application.commands.start_server import (
+    StartServerCommand,
+    StartServerHandler,
+)
+from app.modules.server.application.commands.stop_server import StopServerCommand
+from app.modules.server.application.services.filesystem_reconciliation import (
+    FilesystemReconciliationService,
+)
+from app.modules.versioning.application import (
+    refresh_orchestrator as refresh_orchestrator_module,
+)
+from app.modules.versioning.application.refresh_orchestrator import (
+    STEP_BOOT_LOG,
+    STEP_PROCESS_ALIVE,
+    STEP_READINESS,
+    STEP_STABILITY,
+    ConfirmUpgradeCommand,
+    ConfirmUpgradeCommandHandler,
+    FencingGuard,
+    HealthGateEvaluator,
+    LiveRefreshRequest,
+    LiveRefreshService,
+    RefreshOrchestrator,
+    RefreshServerCommand,
+    RefreshServerCommandHandler,
+    ReleaseRefreshPinsCommand,
+    ReleaseRefreshPinsCommandHandler,
+    RollbackRefreshCommand,
+    RollbackRefreshCommandHandler,
+    TriadRollbackService,
+    carry_complement_entries,
+    check_refresh_free_space,
+    check_swap_preconditions,
+    check_worktree_locks,
+    discover_complement_entries,
+    parse_retention_policy,
+    previous_tree_path,
+    required_free_bytes,
+    run_health_gate,
+    staging_enospc_guard,
+)
+from app.modules.versioning.application.refresh_recovery import RefreshStartupReconciler
+from app.modules.versioning.application.repo_lease import RepoLeaseManager, RepoLeaseToken
+from app.modules.versioning.domain.lockfile import LecRef, LoaderRef, LockfileV21
+from app.modules.versioning.infrastructure import clean_export as clean_export_module
+from app.modules.versioning.infrastructure import runtime_adapters as runtime_adapters_module
+from app.modules.versioning.infrastructure.btrfs_zfs_driver import BtrfsZfsSnapshotDriver
+from app.modules.versioning.infrastructure.clean_export import (
+    EXPORT_MARKER_NAME,
+    CleanExportRequest,
+    CleanExportResult,
+    CleanExportService,
+)
+from app.modules.versioning.infrastructure.directory_swap import (
+    PHASE_PREPARED,
+    PHASE_SWAP_COMPLETED,
+    PHASE_SWAP_ROLLED_BACK,
+    PHASE_SWAPPING_IN_STAGING,
+    PHASE_SWAPPING_OUT_LIVE,
+    DirectorySwapJournal,
+    SwapJournalRecord,
+    classify_swap_state,
+    recover_interrupted_swap,
+    rename_exchange,
+    swap_directories,
+)
+from app.modules.versioning.infrastructure.git_branches import GitBranchService
+from app.modules.versioning.infrastructure.git_repository import GitRepositoryService
+from app.modules.versioning.infrastructure.refresh_journal import (
+    JOURNAL_FILENAME,
+    RefreshJournalRecord,
+    RefreshJournalRepository,
+    assert_no_unresolved_refresh,
+)
+from app.modules.versioning.infrastructure.runtime_adapters import (
+    CleanExportStageAdapter,
+    DockerServerRuntimeAdapter,
+    require_docker_provider,
+)
+from app.registration import _build_live_refresh_service
+from tests.helpers import seed_server
+
+_POSIX_ONLY = pytest.mark.skipif(
+    os.name != "posix",
+    reason="P2 Advanced-mode refresh/swap is POSIX-only; Windows remains Simple-only",
+)
+_REQUIRES_GIT = pytest.mark.skipif(
+    shutil.which("git") is None,
+    reason="git binary is required",
+)
+
+SERVER_ID = "srv-refresh"
+STAGING_NAME = f"{SERVER_ID}.staging"
+LEC_KEY = "paper/1.20.4/499"
+BACKUP_ID = "backup-1"
+PREV_SHA = "a" * 40
+TARGET_SHA = "b" * 40
+
+EXPECTED_CARRIED = (
+    ".onx",
+    ".onx-manager",
+    "config/custom.yml",
+    "logs",
+    "ops.json",
+    "plugins/Essentials",
+    "whitelist.json",
+    "world",
+    "world_custom",
+    "world_nether",
+)
+
+
+# ----------------------------------------------------------------------
+# Shared fixtures, helpers, and fakes
+# ----------------------------------------------------------------------
+
+
+@dataclass
+class RefreshTestEnv:
+    layout: HostStateLayout
+    repository: RefreshJournalRepository
+    servers_root: Path
+    async_factory: async_sessionmaker[AsyncSession]
+    sync_factory: sessionmaker[Session]
+
+
+def _make_layout(tmp_path: Path) -> HostStateLayout:
+    return ensure_host_state_layout(
+        AppSettings(
+            host_state_dir=str(tmp_path / "host-state"),
+            servers_data_dir=str(tmp_path / "servers"),
+        )
+    )
+
+
+def _sample_lockfile(*, with_lec: bool = False) -> LockfileV21:
+    return LockfileV21(
+        format=2,
+        mc="1.20.4",
+        loader=LoaderRef(id="paper", version="499"),
+        base_overrides={},
+        files=(),
+        lec=LecRef(key=LEC_KEY) if with_lec else None,
+    )
+
+
+def _write(root: Path, relpath: str, data: str) -> None:
+    path = root / relpath
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(data, encoding="utf-8")
+
+
+def _write_marker(directory: Path, export_id: str = "exp-1", file_count: int = 4) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / EXPORT_MARKER_NAME).write_text(
+        json.dumps({"export_id": export_id, "file_count": file_count}),
+        encoding="utf-8",
+    )
+
+
+def _populate_live_full(live: Path) -> None:
+    _write(live, "server.properties", "motd=live\n")
+    _write(live, "config/app.yml", "live: true\n")
+    _write(live, "config/custom.yml", "custom: true\n")
+    _write(live, "plugins/sample/config.yml", "live: true\n")
+    _write(live, "plugins/Essentials/warps/home.yml", "world: world\n")
+    _write(live, "world/level.dat", "live-world")
+    _write(live, "world_nether/region/r.0.0.mca", "nether")
+    _write(live, "world_custom/level.dat", "custom-world")
+    _write(live, "logs/latest.log", "log")
+    _write(live, "ops.json", '["alice"]')
+    _write(live, "whitelist.json", '["alice"]')
+    _write(live, ".onx/worktrees/feature/notes.txt", "uncommitted")
+    _write(live, ".onx-manager/server.json", '{"mode": "advanced"}')
+
+
+def _populate_live_minimal(live: Path) -> None:
+    _write(live, "server.properties", "motd=live\n")
+    _write(live, "config/app.yml", "app: live\n")
+    _write(live, "ops.json", '["alice"]')
+    _write(live, "plugins/Essentials/warps/home.yml", "home: world\n")
+    _write(live, "world/level.dat", "live-world")
+    _write(live, ".onx/worktrees/feature/notes.txt", "uncommitted\n")
+
+
+def _stage_export_files(staging: Path, export_id: str = "exp-1") -> None:
+    _write(staging, "server.properties", "motd=staged\n")
+    _write(staging, "config/app.yml", "staged: true\n")
+    _write(staging, "plugins/sample/config.yml", "staged: true\n")
+    _write_marker(staging, export_id=export_id)
+
+
+@pytest.fixture
+def refresh_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[RefreshTestEnv]:
+    """Bind RefreshJournalRepository and RepoLeaseManager to the autouse isolated DB."""
+    monkeypatch.delenv("ONX_MASTER_KEK_FILE", raising=False)
+    monkeypatch.setenv("ONX_MASTER_KEK", "6c" * 32)
+    assert database._engine is not None
+    assert database._session_factory is not None
+
+    sync_engine = create_engine(
+        database._engine.url.set(drivername="sqlite"),
+        connect_args={"check_same_thread": False, "timeout": 30.0},
+    )
+    sync_factory = sessionmaker(bind=sync_engine, expire_on_commit=False)
+
+    layout = _make_layout(tmp_path)
+    servers_root = tmp_path / "servers"
+    servers_root.mkdir(parents=True, exist_ok=True)
+    repository = RefreshJournalRepository(
+        layout,
+        session_factory=database._session_factory,
+        sync_session_factory=sync_factory,
+    )
+    env = RefreshTestEnv(
+        layout=layout,
+        repository=repository,
+        servers_root=servers_root,
+        async_factory=database._session_factory,
+        sync_factory=sync_factory,
+    )
+    try:
+        yield env
+    finally:
+        repository.close()
+        sync_engine.dispose()
+
+
+@pytest.fixture
+def disk_env(
+    tmp_path: Path,
+) -> tuple[HostStateLayout, Path, CleanExportRequest]:
+    layout = _make_layout(tmp_path)
+    root = tmp_path / "servers" / SERVER_ID
+    root.mkdir(parents=True)
+    _write(root, "config/app.yml", "feature: true\n")
+    _write(root, "server.properties", "motd=Live\n")
+    lockfile = _sample_lockfile()
+    initialized = GitRepositoryService(layout).initialize(SERVER_ID, root, lockfile)
+    request = CleanExportRequest(
+        server_id=SERVER_ID,
+        server_root=root,
+        commit_sha=initialized.main_sha,
+        destination=tmp_path / "export",
+        lockfile=lockfile,
+    )
+    return layout, root, request
+
+
+class _FakeDialectRepo:
+    def __init__(self, dialect: str) -> None:
+        self.dialect_name = dialect
+
+
+class _FakeDockerCli:
+    """Minimal stateful Docker CLI for container resolution and cleanup."""
+
+    def __init__(
+        self,
+        existing: dict[str, bool] | None = None,
+        *,
+        stop_effective: bool = True,
+    ) -> None:
+        self.state = dict(existing or {})
+        self.stop_effective = stop_effective
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args: list[str], _timeout: float) -> str:
+        self.calls.append(list(args))
+        if args[:2] == ["inspect", "--format"]:
+            name = args[-1]
+            if name not in self.state:
+                raise RuntimeError(f"no such container: {name}")
+            return json.dumps({"Running": self.state[name]})
+        if args[0] in ("kill", "stop"):
+            if self.stop_effective and args[-1] in self.state:
+                self.state[args[-1]] = False
+            return ""
+        if args[:2] == ["rm", "-f"]:
+            if self.stop_effective:
+                self.state[args[-1]] = False
+            return ""
+        return ""
+
+    def commands(self, verb: str) -> list[list[str]]:
+        return [call for call in self.calls if call and call[0] == verb]
+
+    def inspected_names(self) -> list[str]:
+        return [call[-1] for call in self.calls if call[:2] == ["inspect", "--format"]]
+
+
+def _adapter_with_docker(
+    docker: _FakeDockerCli,
+    *,
+    container_name: str | None = None,
+    start_handler: Any = None,
+    stop_handler: Any = None,
+    command_timeout_seconds: float = 240.0,
+) -> DockerServerRuntimeAdapter:
+    async def default_start(_command: StartServerCommand) -> CommandResult:
+        return CommandResult(success=True)
+
+    async def default_stop(_command: StopServerCommand) -> CommandResult:
+        return CommandResult(success=True, data={"stop_confirmed": True})
+
+    return DockerServerRuntimeAdapter(
+        server_id=SERVER_ID,
+        loop=asyncio.get_running_loop(),
+        start_handler=start_handler or default_start,
+        stop_handler=stop_handler or default_stop,
+        server_dir=Path("/tmp"),
+        startup_timeout_seconds=30,
+        provider_name="docker",
+        container_name=container_name,
+        docker_command=docker,
+        command_timeout_seconds=command_timeout_seconds,
+    )
+
+
+class _RecordingExportService:
+    def __init__(self) -> None:
+        self.requests: list[Any] = []
+        self.thread_ids: list[int] = []
+
+    def export(self, request: Any, *, fencing_verifier: Any = None) -> CleanExportResult:
+        self.requests.append(request)
+        self.thread_ids.append(threading.get_ident())
+        if fencing_verifier is not None:
+            fencing_verifier()
+        destination = Path(request.destination)
+        return CleanExportResult(
+            root=destination,
+            marker_path=destination / EXPORT_MARKER_NAME,
+            file_count=0,
+            total_bytes=0,
+            export_id=request.export_id,
+        )
+
+
+class _ExplodingLeaseManager:
+    """Fails the test if a fail-closed guard lets lease acquisition through."""
+
+    def acquire(self, *_args: object, **_kwargs: object) -> None:
+        raise AssertionError("repo lease must not be acquired on a non-POSIX host")
+
+
+class _RecordingSwapJournal(DirectorySwapJournal):
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self.phases: list[str] = []
+
+    def write(self, record: SwapJournalRecord) -> None:
+        self.phases.append(record.phase)
+        super().write(record)
+
+
+@dataclass
+class _FakeRuntime:
+    running: bool = True
+    stop_confirmed: bool = True
+    start_ok: bool = True
+    alive: bool = True
+    log: str = "Done (1.234s)! For help, type help"
+    ready_ok: bool = True
+    events: list[str] = field(default_factory=list)
+    start_hooks: list[str] = field(default_factory=list)
+    refresh_start: datetime | None = None
+    prepared_journal: str | None = None
+
+    def is_running(self) -> bool:
+        return self.running
+
+    def stop(self) -> bool:
+        self.events.append("stop")
+        if not self.stop_confirmed:
+            return False
+        self.running = False
+        return True
+
+    def start(self) -> bool:
+        self.events.append("start")
+        self.start_hooks.append("start")
+        if not self.start_ok:
+            return False
+        self.running = True
+        return True
+
+    def mark_refresh_start(self, started_at: datetime) -> None:
+        self.refresh_start = started_at
+        self.start_hooks.append("mark_refresh_start")
+
+    def prepare_start(self, journal_id: str) -> None:
+        self.prepared_journal = journal_id
+        self.start_hooks.append(f"prepare:{journal_id}")
+
+    def process_alive(self) -> bool:
+        return self.alive
+
+    def boot_log(self) -> str:
+        return self.log
+
+    def ready(self) -> bool:
+        return self.ready_ok
+
+
+@dataclass
+class _StuckStopRuntime(_FakeRuntime):
+    """stop() claims success while the container remains running (B-2)."""
+
+    def stop(self) -> bool:
+        self.events.append("stop")
+        return True
+
+
+@dataclass
+class _FakeBackupService:
+    backup_id: str = BACKUP_ID
+    pinned: dict[str, bool] = field(default_factory=dict)
+    created: list[tuple[str, Path]] = field(default_factory=list)
+    restored: list[tuple[str, str, Path]] = field(default_factory=list)
+    unpinned: list[str] = field(default_factory=list)
+
+    async def create_pinned_backup(self, server_id: str, live_dir: Path) -> str:
+        self.created.append((server_id, Path(live_dir)))
+        self.pinned[self.backup_id] = True
+        return self.backup_id
+
+    async def restore_backup(self, server_id: str, backup_id: str, live_dir: Path) -> None:
+        self.restored.append((server_id, backup_id, Path(live_dir)))
+        target = Path(live_dir)
+        (target / "world").mkdir(parents=True, exist_ok=True)
+        (target / "world" / "level.dat").write_text("backup-world", encoding="utf-8")
+
+    async def set_pinned(self, _server_id: str, backup_id: str, pinned: bool) -> None:
+        self.pinned[backup_id] = pinned
+        if not pinned:
+            self.unpinned.append(backup_id)
+
+
+class _FakeExporter:
+    def __init__(self, export_id: str = "exp-1", ops: str = '["staged"]') -> None:
+        self.export_id = export_id
+        self.ops = ops
+        self.calls: list[tuple[Path, str]] = []
+        self.kwargs: list[dict[str, Any]] = []
+        self.fencing_calls = 0
+
+    async def __call__(
+        self,
+        staging: Path,
+        commit_sha: str,
+        *,
+        export_id: str = "",
+        fencing_verifier: Callable[[], None] | None = None,
+    ) -> None:
+        self.calls.append((Path(staging), commit_sha))
+        self.kwargs.append({"export_id": export_id, "fencing_verifier": fencing_verifier})
+        if fencing_verifier is not None:
+            fencing_verifier()
+            self.fencing_calls += 1
+        staging.mkdir(parents=True, exist_ok=False)
+        (staging / "server.properties").write_text(f"motd={commit_sha}\n", encoding="utf-8")
+        (staging / "config").mkdir()
+        (staging / "config" / "app.yml").write_text(f"config={commit_sha}\n", encoding="utf-8")
+        (staging / "ops.json").write_text(self.ops, encoding="utf-8")
+        (staging / "plugins" / "sample").mkdir(parents=True)
+        (staging / "plugins" / "sample" / "config.yml").write_text(
+            "sample: true\n", encoding="utf-8"
+        )
+        _write_marker(staging, export_id=self.export_id, file_count=5)
+
+
+class _FakeLeaseContext:
+    def __init__(self, log: list[str], name: str, token: int) -> None:
+        self._log = log
+        self._name = name
+        self._token = token
+
+    async def __aenter__(self) -> SimpleNamespace:
+        self._log.append(f"{self._name}:enter")
+        return SimpleNamespace(fencing_token=self._token)
+
+    async def __aexit__(self, *_exc: object) -> bool:
+        self._log.append(f"{self._name}:exit")
+        return False
+
+
+class _FakeLeaseManager:
+    def __init__(self, log: list[str], name: str, token: int) -> None:
+        self._log = log
+        self._name = name
+        self._token = token
+
+    def acquire(
+        self,
+        _server_id: str,
+        *,
+        holder: str,
+        wait_timeout: float | None = None,
+    ) -> _FakeLeaseContext:
+        del holder, wait_timeout
+        return _FakeLeaseContext(self._log, self._name, self._token)
+
+
+class _LoggingRepoLeaseManager(RepoLeaseManager):
+    """Real fenced repo lease recording acquire/exit ordering."""
+
+    def __init__(self, log: list[str], **kwargs: object) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self._log = log
+
+    @asynccontextmanager
+    async def acquire(
+        self,
+        server_id: str,
+        *,
+        holder: str,
+        wait_timeout: float | None = None,
+        ttl_seconds: float | None = None,
+    ):
+        self._log.append("repo:enter")
+        try:
+            async with super().acquire(
+                server_id,
+                holder=holder,
+                wait_timeout=wait_timeout,
+                ttl_seconds=ttl_seconds,
+            ) as token:
+                yield token
+        finally:
+            self._log.append("repo:exit")
+
+
+class _LostRepoLeaseManager:
+    def __init__(self) -> None:
+        self.acquired = 0
+
+    @asynccontextmanager
+    async def acquire(self, _server_id: str, *, holder: str, wait_timeout: float | None = None):
+        del holder, wait_timeout
+        self.acquired += 1
+        yield SimpleNamespace(fencing_token=7, is_lost=True)
+
+
+class _RejectingRepoLease:
+    def assert_fencing_token_sync(self, server_id: str, fencing_token: int) -> None:
+        raise FencingTokenMismatchError(
+            server_id=server_id,
+            expected_token=fencing_token,
+            actual_token=fencing_token + 1,
+        )
+
+
+class _StubRefreshService:
+    def __init__(self, label: str) -> None:
+        self.label = label
+        self.requests: list[LiveRefreshRequest] = []
+
+    async def refresh(self, request: LiveRefreshRequest) -> Any:
+        self.requests.append(request)
+        return SimpleNamespace(label=self.label)
+
+
+def _repo_lease(env: RefreshTestEnv) -> RepoLeaseManager:
+    return RepoLeaseManager(
+        locks_dir=env.layout.locks,
+        session_factory=env.async_factory,
+        sync_session_factory=env.sync_factory,
+        wait_timeout_seconds=5.0,
+    )
+
+
+def _orchestrator(env: RefreshTestEnv) -> RefreshOrchestrator:
+    return RefreshOrchestrator(
+        env.layout,
+        repository=env.repository,
+        servers_data_dir=env.servers_root,
+    )
+
+
+def _reconciler(env: RefreshTestEnv) -> RefreshStartupReconciler:
+    return RefreshStartupReconciler(
+        env.layout,
+        repository=env.repository,
+        servers_data_dir=env.servers_root,
+    )
+
+
+def _live_request(
+    env: RefreshTestEnv,
+    *,
+    retention: str = "until_health_gate",
+    previous_sha: str = PREV_SHA,
+    target_sha: str = TARGET_SHA,
+) -> LiveRefreshRequest:
+    return LiveRefreshRequest(
+        server_id=SERVER_ID,
+        live_dir=env.servers_root / SERVER_ID,
+        staging_dir=env.servers_root / STAGING_NAME,
+        export_bytes=0,
+        retention_policy=retention,
+        previous_main_sha=previous_sha,
+        target_main_sha=target_sha,
+        export_id="exp-1",
+    )
+
+
+def _live_service(
+    env: RefreshTestEnv,
+    *,
+    runtime: _FakeRuntime,
+    backup: _FakeBackupService,
+    exporter: _FakeExporter,
+    lifecycle: Any | None = None,
+    repo: Any | None = None,
+    reset_main_ref: Callable[[str, str], None] | None = None,
+    now: datetime | None = None,
+) -> LiveRefreshService:
+    return LiveRefreshService(
+        env.layout,
+        repository=env.repository,
+        runtime=runtime,
+        backup_service=backup,
+        stage_export=exporter,
+        lifecycle_lease=lifecycle,
+        repo_lease=repo if repo is not None else _repo_lease(env),
+        reset_main_ref=reset_main_ref,
+        servers_data_dir=env.servers_root,
+        now=(lambda: now) if now is not None else None,
+    )
+
+
+def _snapshot_manifest(env: RefreshTestEnv, snapshot_id: str) -> dict[str, object]:
+    path = env.layout.class_c_vault_dir(SERVER_ID) / snapshot_id / "manifest.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _retained_tree(journal: RefreshJournalRecord) -> Path:
+    if journal.used_exchange:
+        return Path(journal.staging_path)
+    if journal.previous_path:
+        return Path(journal.previous_path)
+    return previous_tree_path(journal.live_path)
+
+
+# ----------------------------------------------------------------------
+# 1. Runtime & export adapters and fail-closed guards (cross-platform)
+# ----------------------------------------------------------------------
+
+
+class TestRuntimeAndExportAdapters:
+    def test_require_docker_provider_fails_closed(self) -> None:
+        with pytest.raises(ServerModeVersioningDisabledError, match="Docker"):
+            require_docker_provider("podman")
+        assert require_docker_provider("docker") == "docker"
+
+    async def test_docker_runtime_adapter_rejects_non_docker_provider(self, tmp_path: Path) -> None:
+        with pytest.raises(ServerModeVersioningDisabledError, match="Docker"):
+            DockerServerRuntimeAdapter(
+                server_id=SERVER_ID,
+                loop=asyncio.get_running_loop(),
+                start_handler=cast(Any, None),
+                stop_handler=cast(Any, None),
+                server_dir=tmp_path,
+                startup_timeout_seconds=30,
+                provider_name="podman",
+            )
+
+    def test_live_refresh_rejects_non_sqlite_dialect(self, tmp_path: Path) -> None:
+        layout = _make_layout(tmp_path)
+        with pytest.raises(ServerModeVersioningDisabledError, match="SQLite"):
+            LiveRefreshService(
+                layout,
+                repository=cast(Any, _FakeDialectRepo("postgresql")),
+                repo_lease=cast(Any, object()),
+            )
+
+    def test_live_refresh_accepts_sqlite_and_uses_runtime_timeout(self, tmp_path: Path) -> None:
+        layout = _make_layout(tmp_path)
+        runtime = SimpleNamespace(
+            startup_timeout_seconds=77,
+            process_alive=lambda: True,
+            boot_log=lambda: "",
+            ready=lambda: True,
+        )
+        service = LiveRefreshService(
+            layout,
+            repository=cast(Any, _FakeDialectRepo("sqlite")),
+            runtime=cast(Any, runtime),
+            repo_lease=cast(Any, object()),
+        )
+
+        evaluator = service._evaluator(cast(Any, runtime))
+        assert evaluator.timeout == 77.0
+
+    async def test_docker_runtime_adapter_routes_start_and_stop_through_handlers(self) -> None:
+        start_commands: list[StartServerCommand] = []
+        stop_commands: list[StopServerCommand] = []
+
+        async def start_handler(command: StartServerCommand) -> CommandResult:
+            start_commands.append(command)
+            return CommandResult(success=True)
+
+        async def stop_handler(command: StopServerCommand) -> CommandResult:
+            stop_commands.append(command)
+            return CommandResult(success=True, data={"stop_confirmed": True})
+
+        docker = _FakeDockerCli({f"onx-{SERVER_ID}": False})
+        adapter = _adapter_with_docker(
+            docker,
+            start_handler=start_handler,
+            stop_handler=stop_handler,
+        )
+        adapter.mark_refresh_start(datetime.now(UTC))
+        adapter.prepare_start("journal-own")
+
+        assert await asyncio.to_thread(adapter.start) is True
+        assert await asyncio.to_thread(adapter.stop) is True
+        assert adapter.refresh_start is not None
+        assert start_commands[0].server_id == SERVER_ID
+        assert start_commands[0].allow_journal_id == "journal-own"
+        assert stop_commands[0].server_id == SERVER_ID
+
+    async def test_stop_server_not_running_forces_kill_from_fresh_inspect(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """B-1: a DB-derived ServerNotRunningError must force-stop Docker."""
+
+        async def stop_handler(_command: StopServerCommand) -> CommandResult:
+            raise ServerNotRunningError(SERVER_ID)
+
+        container = f"onx-{SERVER_ID}"
+        docker = _FakeDockerCli({container: True}, stop_effective=True)
+        adapter = _adapter_with_docker(docker, stop_handler=stop_handler)
+        monkeypatch.setattr(runtime_adapters_module, "DOCKER_STOP_VERIFY_TIMEOUT_SECONDS", 0.5)
+
+        assert await asyncio.to_thread(adapter.stop) is True
+        assert docker.commands("kill") == [["kill", container]]
+        assert docker.commands("rm") == [["rm", "-f", container]]
+        assert docker.state[container] is False
+
+    async def test_stop_returns_false_when_container_survives_force_stop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """B-1: stop() must never report success from a stale/DB value."""
+
+        async def stop_handler(_command: StopServerCommand) -> CommandResult:
+            return CommandResult(success=True, data={"stop_confirmed": True})
+
+        container = f"onx-{SERVER_ID}"
+        docker = _FakeDockerCli({container: True}, stop_effective=False)
+        adapter = _adapter_with_docker(docker, stop_handler=stop_handler)
+        monkeypatch.setattr(runtime_adapters_module, "DOCKER_STOP_VERIFY_TIMEOUT_SECONDS", 0.02)
+        monkeypatch.setattr(runtime_adapters_module, "DOCKER_STOP_POLL_INTERVAL_SECONDS", 0.001)
+
+        assert await asyncio.to_thread(adapter.stop) is False
+        assert docker.commands("kill") == [["kill", container]]
+        assert docker.commands("rm") == [["rm", "-f", container]]
+        assert docker.state[container] is True
+
+    async def test_start_failure_raises_conflict_and_removes_container(self) -> None:
+        """B-2: a failed start raises ConflictError and cleans up any spawned container."""
+
+        async def start_handler(_command: StartServerCommand) -> CommandResult:
+            return CommandResult(success=False, error="boom")
+
+        container = f"onx-{SERVER_ID}"
+        docker = _FakeDockerCli({container: True}, stop_effective=True)
+        adapter = _adapter_with_docker(docker, start_handler=start_handler)
+        adapter.prepare_start("journal-own")
+
+        with pytest.raises(ConflictError, match="boom"):
+            await asyncio.to_thread(adapter.start)
+
+        assert docker.commands("kill") == [["kill", container]]
+        assert docker.commands("rm") == [["rm", "-f", container]]
+        assert docker.state[container] is False
+
+    async def test_start_timeout_kills_and_removes_container(self) -> None:
+        """B-2: a timed-out start handler can still have created the container."""
+        never = asyncio.Event()
+
+        async def start_handler(_command: StartServerCommand) -> CommandResult:
+            await never.wait()
+            return CommandResult(success=True)
+
+        container = f"onx-{SERVER_ID}"
+        docker = _FakeDockerCli({container: True}, stop_effective=True)
+        adapter = _adapter_with_docker(
+            docker,
+            start_handler=start_handler,
+            command_timeout_seconds=0.02,
+        )
+        adapter.prepare_start("journal-own")
+
+        with pytest.raises(TimeoutError):
+            await asyncio.to_thread(adapter.start)
+
+        assert docker.commands("kill") == [["kill", container]]
+        assert docker.commands("rm") == [["rm", "-f", container]]
+        assert docker.state[container] is False
+
+    async def test_explicit_legacy_container_name_is_used(self) -> None:
+        """B-3: the DB external_id is authoritative, including legacy mcs- names."""
+        container = f"mcs-{SERVER_ID}"
+        docker = _FakeDockerCli({container: True})
+        adapter = _adapter_with_docker(docker, container_name=container)
+
+        assert await asyncio.to_thread(adapter.is_running) is True
+        inspected = docker.inspected_names()
+        assert inspected[0] == container
+        assert set(inspected) <= {container, f"onx-{SERVER_ID}"}
+
+    async def test_legacy_mcs_name_resolved_when_onx_name_missing(self) -> None:
+        """B-3: pre-rename containers stay operable via mcs-{server_id}."""
+        legacy = f"mcs-{SERVER_ID}"
+        docker = _FakeDockerCli({legacy: True})
+        adapter = _adapter_with_docker(docker)
+
+        assert await asyncio.to_thread(adapter.is_running) is True
+        inspected = docker.inspected_names()
+        assert inspected[0] == f"onx-{SERVER_ID}"
+        assert legacy in inspected
+
+    async def test_explicit_name_docker_mismatch_fails_closed(self) -> None:
+        """B-3: never act on a different container than the recorded handle."""
+        docker = _FakeDockerCli({f"onx-{SERVER_ID}": True})
+        adapter = _adapter_with_docker(docker, container_name="onx-recorded-container")
+
+        with pytest.raises(ConflictError, match="mismatched container"):
+            await asyncio.to_thread(adapter.is_running)
+
+    async def test_clean_export_adapter_runs_off_loop_and_forwards_request(
+        self, tmp_path: Path
+    ) -> None:
+        layout = _make_layout(tmp_path)
+        service = _RecordingExportService()
+        adapter = CleanExportStageAdapter(
+            layout,
+            server_id=SERVER_ID,
+            server_root=tmp_path,
+            lockfile=_sample_lockfile(with_lec=True),
+            loop=asyncio.get_running_loop(),
+            export_service=cast(Any, service),
+            panel_properties={"rcon.password": "secret"},
+            jvm_args="-Xmx2G",
+            lec_root=tmp_path / "lec",
+        )
+        fencing_calls: list[str] = []
+        loop_thread = threading.get_ident()
+
+        result = await adapter(
+            tmp_path / "staging",
+            TARGET_SHA,
+            export_id="exp-adapter",
+            fencing_verifier=lambda: fencing_calls.append("checked"),
+        )
+
+        assert result.export_id == "exp-adapter"
+        assert service.thread_ids[0] != loop_thread
+        assert fencing_calls == ["checked"]
+        request = service.requests[0]
+        assert request.export_id == "exp-adapter"
+        assert request.secrets == {}
+        assert request.panel_properties == {"rcon.password": "secret"}
+        assert request.jvm_args == "-Xmx2G"
+        assert Path(request.lec_root) == tmp_path / "lec"
+
+    async def test_clean_export_adapter_requires_authoritative_lockfile(
+        self, tmp_path: Path
+    ) -> None:
+        layout = _make_layout(tmp_path)
+        adapter = CleanExportStageAdapter(
+            layout,
+            server_id=SERVER_ID,
+            server_root=tmp_path,
+            lockfile=None,
+            loop=asyncio.get_running_loop(),
+            export_service=cast(Any, _RecordingExportService()),
+        )
+
+        with pytest.raises(ValidationError, match="lockfile"):
+            await adapter(
+                tmp_path / "staging",
+                TARGET_SHA,
+                export_id="exp-adapter",
+                fencing_verifier=lambda: None,
+            )
+
+    def test_free_bytes_uses_shutil_disk_usage(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delattr(os, "statvfs", raising=False)
+        monkeypatch.setattr(
+            refresh_orchestrator_module.shutil,
+            "disk_usage",
+            lambda _path: SimpleNamespace(free=4242),
+        )
+        assert refresh_orchestrator_module._free_bytes(tmp_path) == 4242
+
+    async def test_live_refresh_service_operations_fail_closed_on_non_posix(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        layout = _make_layout(tmp_path)
+        service = LiveRefreshService(
+            layout,
+            repository=cast(Any, _FakeDialectRepo("sqlite")),
+            repo_lease=cast(Any, _ExplodingLeaseManager()),
+        )
+        request = LiveRefreshRequest(
+            server_id=SERVER_ID,
+            live_dir=tmp_path / "live",
+            staging_dir=tmp_path / "staging",
+            export_bytes=0,
+        )
+
+        def _forbidden(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("POSIX-only refresh path reached on a non-POSIX host")
+
+        monkeypatch.setattr(os, "statvfs", _forbidden, raising=False)
+        monkeypatch.setattr(refresh_orchestrator_module, "_free_bytes", _forbidden)
+        monkeypatch.setattr(os, "name", "nt")
+
+        for call in (
+            lambda: service.refresh(request),
+            lambda: service.rollback(SERVER_ID),
+            lambda: service.confirm_upgrade_unpin(SERVER_ID),
+            lambda: service.release_pins(SERVER_ID),
+        ):
+            with pytest.raises(ServerModeVersioningDisabledError, match="POSIX hosts"):
+                await call()
+
+    async def test_build_live_refresh_service_fails_closed_on_non_posix(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _forbidden(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("layout must not be resolved on a non-POSIX host")
+
+        monkeypatch.setattr("app.core.host_state.ensure_host_state_layout", _forbidden)
+        monkeypatch.setattr(os, "name", "nt")
+
+        with pytest.raises(ServerModeVersioningDisabledError, match="POSIX hosts"):
+            await _build_live_refresh_service(SERVER_ID, event_bus=EventBus())
+
+    async def test_build_live_refresh_service_rejects_simple_mode_on_posix(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        layout = _make_layout(tmp_path)
+        monkeypatch.setattr(os, "name", "posix")
+        monkeypatch.setattr(
+            "app.core.host_state.ensure_host_state_layout",
+            lambda *_args, **_kwargs: layout,
+        )
+
+        def _forbidden(_provider: object) -> None:
+            raise AssertionError("Docker provider check must not run before the mode guard")
+
+        monkeypatch.setattr(runtime_adapters_module, "require_docker_provider", _forbidden)
+
+        await seed_server(
+            "srv-simple-build",
+            "simple-build",
+            None,
+            server_type="vanilla",
+            minecraft_version="1.20.4",
+            status="STOPPED",
+            port=25565,
+            mode="simple",
+        )
+
+        with pytest.raises(ServerModeVersioningDisabledError, match="simple mode"):
+            await _build_live_refresh_service("srv-simple-build", event_bus=EventBus())
+
+
+# ----------------------------------------------------------------------
+# 2. Btrfs/ZFS copy-on-write snapshot driver (cross-platform, mocked)
+# ----------------------------------------------------------------------
+
+
+class TestBtrfsZfsSnapshotDriver:
+    def test_clone_world_invokes_reflink(self, tmp_path: Path) -> None:
+        src = tmp_path / "src"
+        dst = tmp_path / "dst"
+        world_dir = src / "world"
+        world_dir.mkdir(parents=True)
+        (world_dir / "level.dat").write_bytes(b"worlddata")
+
+        mock_proc = MagicMock(returncode=0)
+        with patch("subprocess.run", return_value=mock_proc) as mock_run:
+            BtrfsZfsSnapshotDriver.clone_world(src, dst, world_names=["world"])
+
+            assert mock_run.called
+            args = mock_run.call_args[0][0]
+            assert args[0] == "cp"
+            assert "--reflink=always" in args
+            assert "-r" in args
+            assert str(world_dir.resolve()) in args
+            assert str((dst / "world").resolve()) in args
+
+    def test_clone_world_failure_raises_storage_cow_error(self, tmp_path: Path) -> None:
+        src = tmp_path / "src"
+        dst = tmp_path / "dst"
+        (src / "world").mkdir(parents=True)
+
+        mock_proc = MagicMock(
+            returncode=1,
+            stderr="cp: failed to clone: Operation not supported",
+        )
+        with (
+            patch("subprocess.run", return_value=mock_proc),
+            pytest.raises(StorageCowUnavailableError) as exc_info,
+        ):
+            BtrfsZfsSnapshotDriver.clone_world(src, dst, world_names=["world"])
+
+        err = exc_info.value
+        assert err.code == "STORAGE_COW_UNAVAILABLE"
+        assert "reflink" in err.message.lower() or "copy-on-write" in err.message.lower()
+
+    def test_snapshot_creation_and_restore_cycle(self, tmp_path: Path) -> None:
+        src = tmp_path / "live"
+        snapshot = tmp_path / "snapshot"
+        restored = tmp_path / "restored"
+
+        world = src / "world"
+        world.mkdir(parents=True)
+        (world / "level.dat").write_bytes(b"12345678")
+
+        def fake_cp(cmd: list[str], **_kwargs: object) -> MagicMock:
+            dst_w = Path(cmd[4])
+            dst_w.mkdir(parents=True, exist_ok=True)
+            (dst_w / "level.dat").write_bytes(b"cloned")
+            return MagicMock(returncode=0)
+
+        with patch("subprocess.run", side_effect=fake_cp) as mock_run:
+            size = BtrfsZfsSnapshotDriver.create_snapshot(src, snapshot, world_names=["world"])
+            assert isinstance(size, int)
+            assert (snapshot / "world").is_dir()
+
+            BtrfsZfsSnapshotDriver.restore_snapshot(snapshot, restored, world_names=["world"])
+            assert (restored / "world").is_dir()
+            assert mock_run.call_count == 2
+
+    def test_clone_world_timeout_raises_storage_cow_error(self, tmp_path: Path) -> None:
+        src = tmp_path / "src"
+        dst = tmp_path / "dst"
+        (src / "world").mkdir(parents=True)
+
+        with (
+            patch(
+                "subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd="cp", timeout=300),
+            ),
+            pytest.raises(StorageCowUnavailableError) as exc_info,
+        ):
+            BtrfsZfsSnapshotDriver.clone_world(src, dst, world_names=["world"])
+
+        err = exc_info.value
+        assert err.code == "STORAGE_COW_UNAVAILABLE"
+        assert "timed out" in err.message.lower()
+
+
+# ----------------------------------------------------------------------
+# 3. Health gate, retention policies, and fencing guard (cross-platform)
+# ----------------------------------------------------------------------
+
+
+class TestHealthGateAndPolicies:
+    async def test_health_gate_process_death_fails_first_step(self) -> None:
+        result = await run_health_gate(process_alive=lambda: False)
+        assert result.passed is False
+        assert result.failed_step == STEP_PROCESS_ALIVE
+
+    async def test_health_gate_crash_pattern_fails_boot_log_step(self) -> None:
+        result = await run_health_gate(
+            process_alive=lambda: True,
+            boot_log=lambda: "Encountered an unexpected exception",
+        )
+        assert result.passed is False
+        assert result.failed_step == STEP_BOOT_LOG
+        assert "unexpected exception" in (result.reason or "")
+
+    async def test_health_gate_readiness_failure(self) -> None:
+        result = await run_health_gate(
+            process_alive=lambda: True,
+            boot_log=None,
+            ready=lambda: False,
+        )
+        assert result.passed is False
+        assert result.failed_step == STEP_READINESS
+
+    async def test_health_gate_stability_window_rechecks_process(self) -> None:
+        calls = {"count": 0}
+
+        def alive() -> bool:
+            calls["count"] += 1
+            return calls["count"] == 1
+
+        async def fake_sleep(_delay: float) -> None:
+            return None
+
+        result = await run_health_gate(
+            process_alive=alive,
+            stability_window=0.01,
+            sleep=fake_sleep,
+        )
+        assert result.passed is False
+        assert result.failed_step == STEP_STABILITY
+
+    async def test_health_gate_readiness_timeout_uses_configured_bound(self) -> None:
+        release = threading.Event()
+
+        def slow_ready() -> bool:
+            release.wait(1.0)
+            return True
+
+        try:
+            result = await HealthGateEvaluator(
+                process_alive=lambda: True,
+                ready=slow_ready,
+                timeout=0.01,
+            ).evaluate()
+        finally:
+            release.set()
+
+        assert result.passed is False
+        assert result.failed_step == STEP_READINESS
+        assert "within" in (result.reason or "")
+
+    def test_health_gate_rejects_negative_window(self) -> None:
+        with pytest.raises(ValidationError):
+            HealthGateEvaluator(process_alive=lambda: True, stability_window=-1)
+
+    @pytest.mark.parametrize(
+        ("raw", "policy", "delta"),
+        [
+            ("until_health_gate", "until_health_gate", None),
+            ("until_confirm", "until_confirm", None),
+            (24, "24h", timedelta(hours=24)),
+            ("1h", "1h", timedelta(hours=1)),
+            ("168h", "168h", timedelta(hours=168)),
+            ("72", "72h", timedelta(hours=72)),
+        ],
+    )
+    def test_parse_retention_policy_accepts(
+        self, raw: str | int, policy: str, delta: timedelta | None
+    ) -> None:
+        assert parse_retention_policy(raw) == (policy, delta)
+
+    @pytest.mark.parametrize(
+        "raw",
+        [0, 169, -1, True, 3.0, "0", "0h", "-1h", "169h", "1.5h", "weekly"],
+    )
+    def test_parse_retention_policy_rejects(self, raw: object) -> None:
+        with pytest.raises(ValidationError):
+            parse_retention_policy(raw)  # type: ignore[arg-type]
+
+    def test_fencing_guard_rejects_lost_token(self) -> None:
+        guard = FencingGuard(
+            SERVER_ID,
+            cast(RepoLeaseToken, SimpleNamespace(fencing_token=3, is_lost=True)),
+            None,
+        )
+        with pytest.raises(FencingTokenMismatchError):
+            guard.check()
+
+    def test_live_refresh_request_generates_export_id(self, tmp_path: Path) -> None:
+        request = LiveRefreshRequest(
+            server_id=SERVER_ID,
+            live_dir=tmp_path / SERVER_ID,
+            staging_dir=tmp_path / STAGING_NAME,
+            export_bytes=0,
+        )
+        assert re.fullmatch(r"[0-9a-f]{32}", request.export_id)
+
+
+# ----------------------------------------------------------------------
+# 4. Journaled directory swap (POSIX-only)
+# ----------------------------------------------------------------------
+
+
+@_POSIX_ONLY
+class TestDirectorySwap:
+    @staticmethod
+    def _journal(tmp_path: Path, name: str = "swap.json") -> DirectorySwapJournal:
+        return DirectorySwapJournal(tmp_path / "journal" / name)
+
+    @staticmethod
+    def _latest_phase(journal: DirectorySwapJournal) -> str:
+        record = journal.read()
+        assert record is not None
+        return record.phase
+
+    @staticmethod
+    def _record(
+        live: Path,
+        staging: Path,
+        phase: str,
+        **overrides: object,
+    ) -> SwapJournalRecord:
+        values: dict[str, object] = {
+            "journal_id": "journal-1",
+            "server_id": SERVER_ID,
+            "phase": phase,
+            "live_path": str(live),
+            "staging_path": str(staging),
+            "previous_path": str(live.with_name(live.name + ".prev")),
+        }
+        values.update(overrides)
+        return SwapJournalRecord(**values)  # type: ignore[arg-type]
+
+    def test_fallback_swap_moves_staging_into_live_and_keeps_previous(self, tmp_path: Path) -> None:
+        live = tmp_path / "live"
+        staging = tmp_path / "staging"
+        _write(live, "old.txt", "old")
+        _write(staging, "new.txt", "new")
+        journal = _RecordingSwapJournal(tmp_path / "journal" / "swap.json")
+
+        result = swap_directories(
+            live,
+            staging,
+            journal,
+            server_id=SERVER_ID,
+            exchange_supported=False,
+        )
+
+        assert result.used_exchange is False
+        assert result.live_path == live
+        assert result.previous_tree_path == tmp_path / "live.prev"
+        assert (live / "new.txt").read_text(encoding="utf-8") == "new"
+        assert not (live / "old.txt").exists()
+        assert (tmp_path / "live.prev" / "old.txt").read_text(encoding="utf-8") == "old"
+        assert not staging.exists()
+        assert journal.phases == [
+            PHASE_PREPARED,
+            PHASE_SWAPPING_OUT_LIVE,
+            PHASE_SWAPPING_IN_STAGING,
+            PHASE_SWAP_COMPLETED,
+        ]
+        latest = journal.read()
+        assert latest is not None
+        assert latest.phase == PHASE_SWAP_COMPLETED
+        assert latest.used_exchange is False
+
+    def test_exchange_swap_when_supported(self, tmp_path: Path) -> None:
+        live = tmp_path / "live"
+        staging = tmp_path / "staging"
+        _write(live, "old.txt", "old")
+        _write(staging, "new.txt", "new")
+        journal = self._journal(tmp_path)
+
+        try:
+            result = swap_directories(
+                live,
+                staging,
+                journal,
+                server_id=SERVER_ID,
+                exchange_supported=True,
+            )
+        except ValidationError as exc:
+            if exc.details.get("field") == "exchange_supported":
+                pytest.skip("filesystem does not support RENAME_EXCHANGE")
+            raise
+
+        assert result.used_exchange is True
+        assert (live / "new.txt").read_text(encoding="utf-8") == "new"
+        assert (staging / "old.txt").read_text(encoding="utf-8") == "old"
+        assert self._latest_phase(journal) == PHASE_SWAP_COMPLETED
+
+    def test_rename_exchange_swaps_two_directories(self, tmp_path: Path) -> None:
+        left = tmp_path / "left"
+        right = tmp_path / "right"
+        _write(left, "left.txt", "left")
+        _write(right, "right.txt", "right")
+
+        if not rename_exchange(left, right):
+            pytest.skip("filesystem does not support RENAME_EXCHANGE")
+
+        assert (left / "right.txt").read_text(encoding="utf-8") == "right"
+        assert (right / "left.txt").read_text(encoding="utf-8") == "left"
+
+    def test_forced_exchange_on_unsupported_filesystem_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        live = tmp_path / "live"
+        staging = tmp_path / "staging"
+        _write(live, "old.txt", "old")
+        _write(staging, "new.txt", "new")
+        journal = self._journal(tmp_path)
+        monkeypatch.setattr(
+            "app.modules.versioning.infrastructure.directory_swap.rename_exchange",
+            lambda *_args: False,
+        )
+
+        with pytest.raises(ValidationError, match="RENAME_EXCHANGE"):
+            swap_directories(
+                live,
+                staging,
+                journal,
+                server_id=SERVER_ID,
+                exchange_supported=True,
+            )
+
+        assert (live / "old.txt").read_text(encoding="utf-8") == "old"
+        assert (staging / "new.txt").read_text(encoding="utf-8") == "new"
+        assert self._latest_phase(journal) == PHASE_SWAP_ROLLED_BACK
+
+    def test_failed_swap_in_restores_live_and_marks_rolled_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        live = tmp_path / "live"
+        staging = tmp_path / "staging"
+        _write(live, "old.txt", "old")
+        _write(staging, "new.txt", "new")
+        journal = self._journal(tmp_path)
+        real_rename = os.rename
+        calls = {"count": 0}
+
+        def flaky_rename(source: str, destination: str) -> None:
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise OSError(errno.EIO, "injected rename failure")
+            real_rename(source, destination)
+
+        monkeypatch.setattr(os, "rename", flaky_rename)
+
+        with pytest.raises(OSError, match="injected"):
+            swap_directories(
+                live,
+                staging,
+                journal,
+                server_id=SERVER_ID,
+                exchange_supported=False,
+            )
+
+        assert (live / "old.txt").read_text(encoding="utf-8") == "old"
+        assert not (tmp_path / "live.prev").exists()
+        assert self._latest_phase(journal) == PHASE_SWAP_ROLLED_BACK
+
+    def test_recover_swapping_out_live_restores_previous_tree(self, tmp_path: Path) -> None:
+        live = tmp_path / "live"
+        previous = tmp_path / "live.prev"
+        staging = tmp_path / "staging"
+        _write(previous, "old.txt", "old")
+        staging.mkdir()
+        journal = self._journal(tmp_path)
+        journal.write(self._record(live, staging, PHASE_SWAPPING_OUT_LIVE))
+
+        result = recover_interrupted_swap(journal)
+
+        assert result.status == "rolled_back"
+        assert (live / "old.txt").read_text(encoding="utf-8") == "old"
+        assert not previous.exists()
+        assert self._latest_phase(journal) == PHASE_SWAP_ROLLED_BACK
+
+    def test_recover_swapping_in_staging_restores_when_live_is_missing(
+        self, tmp_path: Path
+    ) -> None:
+        live = tmp_path / "live"
+        previous = tmp_path / "live.prev"
+        staging = tmp_path / "staging"
+        _write(previous, "old.txt", "old")
+        _write(staging, "new.txt", "new")
+        journal = self._journal(tmp_path)
+        journal.write(self._record(live, staging, PHASE_SWAPPING_IN_STAGING))
+
+        result = recover_interrupted_swap(journal)
+
+        assert result.status == "rolled_back"
+        assert (live / "old.txt").read_text(encoding="utf-8") == "old"
+        assert (staging / "new.txt").read_text(encoding="utf-8") == "new"
+        assert self._latest_phase(journal) == PHASE_SWAP_ROLLED_BACK
+
+    def test_recover_swapping_in_staging_marks_completed_when_live_exists(
+        self, tmp_path: Path
+    ) -> None:
+        live = tmp_path / "live"
+        previous = tmp_path / "live.prev"
+        staging = tmp_path / "staging"
+        _write(live, "new.txt", "new")
+        _write(previous, "old.txt", "old")
+        journal = self._journal(tmp_path)
+        journal.write(self._record(live, staging, PHASE_SWAPPING_IN_STAGING))
+
+        result = recover_interrupted_swap(journal)
+
+        assert result.status == "completed"
+        assert (live / "new.txt").read_text(encoding="utf-8") == "new"
+        assert (previous / "old.txt").read_text(encoding="utf-8") == "old"
+        assert self._latest_phase(journal) == PHASE_SWAP_COMPLETED
+
+    def test_recover_failed_rollback_write_classifies_as_rolled_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """B-1: live restored + staging still present + no .prev is a rollback."""
+        live = tmp_path / "live"
+        previous = tmp_path / "live.prev"
+        staging = tmp_path / "staging"
+        _write(live, "old.txt", "old")
+        _write(staging, "new.txt", "new")
+        journal = self._journal(tmp_path)
+
+        real_write = journal.write
+        real_rename = os.rename
+
+        def flaky_write(record: SwapJournalRecord) -> None:
+            if record.phase == PHASE_SWAP_ROLLED_BACK:
+                raise OSError(errno.EIO, "injected SWAP_ROLLED_BACK journal write failure")
+            real_write(record)
+
+        def flaky_rename(src: object, dst: object) -> None:
+            if Path(str(src)) == staging and Path(str(dst)) == live:
+                raise OSError(errno.EIO, "injected staging -> live rename failure")
+            real_rename(src, dst)
+
+        monkeypatch.setattr(journal, "write", flaky_write)
+        monkeypatch.setattr(os, "rename", flaky_rename)
+
+        with pytest.raises(OSError, match="staging -> live"):
+            swap_directories(
+                live,
+                staging,
+                journal,
+                server_id=SERVER_ID,
+                exchange_supported=False,
+            )
+
+        assert self._latest_phase(journal) == PHASE_SWAPPING_IN_STAGING
+        assert (live / "old.txt").read_text(encoding="utf-8") == "old"
+        assert (staging / "new.txt").read_text(encoding="utf-8") == "new"
+        assert not previous.exists()
+
+        monkeypatch.setattr(journal, "write", real_write)
+        monkeypatch.setattr(os, "rename", real_rename)
+
+        result = recover_interrupted_swap(journal)
+
+        assert result.status == "rolled_back"
+        assert self._latest_phase(journal) == PHASE_SWAP_ROLLED_BACK
+        assert result.record is not None
+        assert result.record.phase == PHASE_SWAP_ROLLED_BACK
+
+    def test_recover_prepared_swap_leaves_live_untouched(self, tmp_path: Path) -> None:
+        live = tmp_path / "live"
+        staging = tmp_path / "staging"
+        _write(live, "old.txt", "old")
+        _write(staging, "new.txt", "new")
+        journal = self._journal(tmp_path)
+        journal.write(self._record(live, staging, PHASE_PREPARED))
+
+        result = recover_interrupted_swap(journal)
+
+        assert result.status == "unchanged"
+        assert (live / "old.txt").read_text(encoding="utf-8") == "old"
+        assert self._latest_phase(journal) == PHASE_PREPARED
+
+    def test_missing_journal_returns_none(self, tmp_path: Path) -> None:
+        result = recover_interrupted_swap(self._journal(tmp_path))
+        assert result.status == "none"
+        assert result.record is None
+
+    def test_invalid_journal_is_rejected(self, tmp_path: Path) -> None:
+        journal = self._journal(tmp_path)
+        journal.path.parent.mkdir(parents=True, exist_ok=True)
+        journal.path.write_text("{not json", encoding="utf-8")
+        with pytest.raises(ValidationError, match="not valid JSON"):
+            journal.read()
+
+    def test_previous_path_must_not_exist(self, tmp_path: Path) -> None:
+        live = tmp_path / "live"
+        staging = tmp_path / "staging"
+        _write(live, "old.txt", "old")
+        _write(staging, "new.txt", "new")
+        _write(tmp_path / "live.prev", "stale.txt", "stale")
+        with pytest.raises(ConflictError, match="previous path"):
+            swap_directories(
+                live,
+                staging,
+                self._journal(tmp_path),
+                server_id=SERVER_ID,
+                exchange_supported=False,
+            )
+
+    def test_symlinked_live_tree_is_rejected(self, tmp_path: Path) -> None:
+        real = tmp_path / "real"
+        _write(real, "old.txt", "old")
+        live = tmp_path / "live"
+        live.symlink_to(real)
+        staging = tmp_path / "staging"
+        _write(staging, "new.txt", "new")
+        with pytest.raises(ValidationError, match="symlink"):
+            swap_directories(
+                live,
+                staging,
+                self._journal(tmp_path),
+                server_id=SERVER_ID,
+                exchange_supported=False,
+            )
+
+    def test_nested_live_and_staging_are_rejected(self, tmp_path: Path) -> None:
+        live = tmp_path / "live"
+        staging = live / "staging"
+        _write(live, "old.txt", "old")
+        _write(staging, "new.txt", "new")
+        with pytest.raises(ValidationError, match="contain each other"):
+            swap_directories(
+                live,
+                staging,
+                self._journal(tmp_path),
+                server_id=SERVER_ID,
+                exchange_supported=False,
+            )
+
+    def test_journal_is_valid_json_and_fsynced(self, tmp_path: Path) -> None:
+        journal = self._journal(tmp_path)
+        journal.write(
+            SwapJournalRecord(
+                journal_id="journal-2",
+                server_id=SERVER_ID,
+                phase=PHASE_PREPARED,
+                live_path=str(tmp_path / "live"),
+                staging_path=str(tmp_path / "staging"),
+                previous_path=str(tmp_path / "live.prev"),
+                previous_main_sha=PREV_SHA,
+                target_main_sha=TARGET_SHA,
+            )
+        )
+        payload = json.loads(journal.path.read_text(encoding="utf-8"))
+        assert payload["journal_id"] == "journal-2"
+        assert payload["phase"] == PHASE_PREPARED
+        assert payload["previous_main_sha"] == PREV_SHA
+        assert journal.path.stat().st_mode & 0o777 == 0o600
+
+
+# ----------------------------------------------------------------------
+# 5. Disk-full policy, mountpoint/same-device, worktree locks, ENOSPC
+# ----------------------------------------------------------------------
+
+
+@_POSIX_ONLY
+class TestDiskFullAndPreflightPolicy:
+    @staticmethod
+    def _live_and_staging(tmp_path: Path) -> tuple[Path, Path]:
+        live = tmp_path / "servers" / SERVER_ID
+        _write(live, "server.properties", "motd=Live\n")
+        return live, tmp_path / "servers" / STAGING_NAME
+
+    def test_required_free_bytes_applies_headroom(self) -> None:
+        assert required_free_bytes(0) == 0
+        assert required_free_bytes(1000) == 1100
+        assert required_free_bytes(1001) == 1102
+
+    def test_preflight_rejects_below_headroom(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        live, _staging = self._live_and_staging(tmp_path)
+        monkeypatch.setattr(refresh_orchestrator_module, "_free_bytes", lambda _path: 1099)
+        with pytest.raises(InsufficientStorageError) as exc:
+            check_refresh_free_space(live, export_bytes=1000)
+        assert exc.value.http_status == 507
+        assert exc.value.details["required_bytes"] == 1100
+        assert exc.value.details["free_bytes"] == 1099
+
+        monkeypatch.setattr(refresh_orchestrator_module, "_free_bytes", lambda _path: 1100)
+        assert check_refresh_free_space(live, export_bytes=1000) == 1100
+
+    def test_preflight_counts_every_budget_item(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        live, _staging = self._live_and_staging(tmp_path)
+        monkeypatch.setattr(refresh_orchestrator_module, "_free_bytes", lambda _path: 1000)
+        with pytest.raises(InsufficientStorageError) as exc:
+            check_refresh_free_space(
+                live,
+                export_bytes=500,
+                backup_bytes=200,
+                class_c_snapshot_bytes=100,
+                retained_prev_tree_bytes=100,
+                rollback_headroom=100,
+            )
+        assert exc.value.details["required_bytes"] == 1100
+
+    def test_negative_budget_is_rejected(self, tmp_path: Path) -> None:
+        live, _staging = self._live_and_staging(tmp_path)
+        with pytest.raises(ValidationError):
+            check_refresh_free_space(live, export_bytes=-1)
+
+    def test_mountpoint_live_dir_rejected_before_stop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        live, staging = self._live_and_staging(tmp_path)
+        monkeypatch.setattr(
+            refresh_orchestrator_module.os.path,
+            "ismount",
+            lambda path: Path(path) == live,
+        )
+        with pytest.raises(ConflictError) as exc:
+            check_swap_preconditions(live, staging)
+        assert exc.value.http_status == 409
+        assert "mountpoint" in str(exc.value)
+        assert str(live) in str(exc.value)
+
+    def test_cross_device_staging_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        live, staging = self._live_and_staging(tmp_path)
+        monkeypatch.setattr(
+            refresh_orchestrator_module,
+            "_st_dev",
+            lambda path: 1 if Path(path) == live else 2,
+        )
+        with pytest.raises(ValidationError, match="share one filesystem"):
+            check_swap_preconditions(live, staging)
+
+    def test_staging_must_not_be_a_symlink(self, tmp_path: Path) -> None:
+        live, staging = self._live_and_staging(tmp_path)
+        real = tmp_path / "real-staging"
+        real.mkdir()
+        staging.symlink_to(real)
+        with pytest.raises(ValidationError, match="plain directory"):
+            check_swap_preconditions(live, staging)
+
+    def test_gitdir_locked_marker_fails_closed(self, tmp_path: Path) -> None:
+        live = tmp_path / "servers" / SERVER_ID
+        worktree = live / ".onx" / "worktrees" / "feature"
+        worktree.mkdir(parents=True)
+        gitdir = tmp_path / "repo.git" / "worktrees" / "feature"
+        gitdir.mkdir(parents=True)
+        (worktree / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+        (gitdir / "locked").write_text("locked by operator\n", encoding="utf-8")
+
+        with pytest.raises(ConflictError) as exc:
+            check_worktree_locks(live)
+        assert exc.value.http_status == 409
+        assert "feature" in str(exc.value)
+
+    def test_repo_git_worktree_lock_is_detected(self, tmp_path: Path) -> None:
+        live = tmp_path / "servers" / SERVER_ID
+        live.mkdir(parents=True)
+        repo_git = tmp_path / "repos" / SERVER_ID / "repo.git"
+        locked_dir = repo_git / "worktrees" / "review"
+        locked_dir.mkdir(parents=True)
+        (locked_dir / "locked").write_text("locked\n", encoding="utf-8")
+
+        with pytest.raises(ConflictError):
+            check_worktree_locks(live, repo_git_dir=repo_git)
+
+    def test_preflight_fails_on_lock_before_space(
+        self,
+        disk_env: tuple[HostStateLayout, Path, CleanExportRequest],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        layout, root, _request = disk_env
+        worktree = root / ".onx" / "worktrees" / "feature"
+        worktree.mkdir(parents=True, exist_ok=True)
+        (worktree / "locked").write_text("locked\n", encoding="utf-8")
+        monkeypatch.setattr(refresh_orchestrator_module, "_free_bytes", lambda _path: 0)
+        orchestrator = RefreshOrchestrator(layout)
+
+        with pytest.raises(ConflictError):
+            orchestrator.preflight(
+                SERVER_ID,
+                live_dir=root,
+                staging_dir=root.with_name(root.name + ".staging"),
+                export_bytes=10,
+            )
+
+    def test_staging_guard_removes_partial_tree_and_keeps_live(self, tmp_path: Path) -> None:
+        live = tmp_path / "servers" / SERVER_ID
+        _write(live, "keep.txt", "live\n")
+        staging = tmp_path / "servers" / STAGING_NAME
+        staging.mkdir(parents=True)
+        (staging / "partial.bin").write_bytes(b"partial")
+
+        with (
+            pytest.raises(InsufficientStorageError) as exc,
+            staging_enospc_guard(staging, live_dir=live),
+        ):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        assert exc.value.http_status == 507
+        assert not staging.exists()
+        assert (live / "keep.txt").read_text(encoding="utf-8") == "live\n"
+
+    def test_carry_enospc_restores_live_entries(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        live = tmp_path / "servers" / SERVER_ID
+        staging = tmp_path / "servers" / STAGING_NAME
+        _write(live, "server.properties", "live\n")
+        _write(staging, "server.properties", "staged\n")
+        for name in ("world", "logs", ".onx-manager"):
+            _write(live, f"{name}/data.txt", name)
+
+        real_rename = os.rename
+        calls = {"count": 0}
+
+        def flaky_rename(source: str, target: str) -> None:
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real_rename(source, target)
+
+        monkeypatch.setattr(refresh_orchestrator_module.os, "rename", flaky_rename)
+        with pytest.raises(InsufficientStorageError):
+            carry_complement_entries(live, staging)
+
+        for name in ("world", "logs", ".onx-manager"):
+            assert (live / name / "data.txt").is_file()
+            assert not (staging / name).exists()
+        assert (staging / "server.properties").read_text(encoding="utf-8") == "staged\n"
+
+    def test_posix_export_no_longer_raises_cow_unavailable(
+        self, disk_env: tuple[HostStateLayout, Path, CleanExportRequest]
+    ) -> None:
+        layout, _root, request = disk_env
+        result = CleanExportService(layout).export(request)
+
+        assert result.root == Path(request.destination)
+        assert (result.root / EXPORT_MARKER_NAME).is_file()
+        assert (result.root / "server.properties").is_file()
+
+    def test_windows_export_is_simple_only(
+        self,
+        disk_env: tuple[HostStateLayout, Path, CleanExportRequest],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        layout, _root, request = disk_env
+        service = CleanExportService(layout)
+        monkeypatch.setattr(clean_export_module.os, "name", "nt")
+
+        with pytest.raises(ServerModeVersioningDisabledError) as exc:
+            service.export(request)
+
+        assert exc.value.http_status == 409
+        assert not Path(request.destination).exists()
+
+    def test_enospc_during_export_cleans_destination_and_keeps_live(
+        self,
+        disk_env: tuple[HostStateLayout, Path, CleanExportRequest],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        layout, root, request = disk_env
+        live_properties = (root / "server.properties").read_text(encoding="utf-8")
+
+        def fail_injection(
+            _self: CleanExportService,
+            _destination: Path,
+            _request: CleanExportRequest,
+        ) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(CleanExportService, "_inject_class_d", fail_injection)
+        with pytest.raises(InsufficientStorageError) as exc:
+            CleanExportService(layout).export(request)
+
+        assert exc.value.http_status == 507
+        assert exc.value.details["path"] == str(request.destination)
+        assert not Path(request.destination).exists()
+        assert (root / "server.properties").read_text(encoding="utf-8") == live_properties
+
+
+# ----------------------------------------------------------------------
+# 6. Complement carry, stage-and-swap, worktrees, and thread shielding
+# ----------------------------------------------------------------------
+
+
+@_POSIX_ONLY
+class TestStageCarryAndSwap:
+    @staticmethod
+    async def _create_journal(
+        env: RefreshTestEnv,
+        *,
+        fencing_token: int = 1,
+        export_id: str = "exp-1",
+    ) -> RefreshJournalRecord:
+        return await env.repository.create(
+            server_id=SERVER_ID,
+            fencing_token=fencing_token,
+            live_path=env.servers_root / SERVER_ID,
+            staging_path=env.servers_root / STAGING_NAME,
+            export_id=export_id,
+        )
+
+    @staticmethod
+    async def _retained_journal(
+        env: RefreshTestEnv,
+        *,
+        policy: str = "until_health_gate",
+        phase: str = "COMPLETED",
+    ) -> RefreshJournalRecord:
+        token = 3
+        live = env.servers_root / SERVER_ID
+        record = await env.repository.create(
+            server_id=SERVER_ID,
+            fencing_token=token,
+            live_path=live,
+            staging_path=env.servers_root / STAGING_NAME,
+            previous_path=previous_tree_path(live),
+            retention_policy=policy,
+        )
+        return await env.repository.transition(
+            record.journal_id,
+            fencing_token=token,
+            phase=phase,
+            previous_tree_retained=True,
+        )
+
+    @staticmethod
+    def _init_git_worktree(live: Path, env: RefreshTestEnv) -> None:
+        _write(live, "server.properties", "motd=live\n")
+        lockfile = _sample_lockfile()
+        GitRepositoryService(env.layout).initialize(SERVER_ID, live, lockfile)
+        GitBranchService(env.layout).create_branch(SERVER_ID, live, "feature")
+
+    def test_complement_carry_moves_only_unowned_entries(self, tmp_path: Path) -> None:
+        live = tmp_path / "servers" / SERVER_ID
+        staging = tmp_path / "servers" / STAGING_NAME
+        _populate_live_full(live)
+        _stage_export_files(staging)
+
+        assert discover_complement_entries(live, staging) == list(EXPECTED_CARRIED)
+        assert carry_complement_entries(live, staging) == list(EXPECTED_CARRIED)
+
+        assert (staging / "server.properties").read_text(encoding="utf-8") == "motd=staged\n"
+        assert (staging / "config" / "app.yml").read_text(encoding="utf-8") == "staged: true\n"
+        assert (staging / "config" / "custom.yml").read_text(encoding="utf-8") == "custom: true\n"
+        assert (staging / "plugins" / "Essentials" / "warps" / "home.yml").is_file()
+        assert (staging / "world" / "level.dat").read_text(encoding="utf-8") == "live-world"
+        assert (staging / ".onx" / "worktrees" / "feature" / "notes.txt").is_file()
+        assert (staging / ".onx-manager" / "server.json").is_file()
+        assert not (live / "world").exists()
+        assert not (live / ".onx").exists()
+        assert (live / "server.properties").is_file()
+
+    async def test_carry_and_swap_journals_phases_and_retains_previous(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _populate_live_full(live)
+        _stage_export_files(staging)
+        journal = await self._create_journal(env, fencing_token=7)
+
+        result = await _orchestrator(env).carry_and_swap(journal, exchange_supported=False)
+
+        assert result.journal.phase == "CARRIED"
+        assert result.journal.carried_entries == EXPECTED_CARRIED
+        assert result.journal.previous_tree_retained is True
+        assert result.journal.previous_tree_expires_at is None
+        assert result.swap.used_exchange is False
+        assert result.swap.previous_tree_path == previous_tree_path(live)
+
+        previous = previous_tree_path(live)
+        assert previous.is_dir()
+        assert (previous / "server.properties").read_text(encoding="utf-8") == "motd=live\n"
+        assert not (previous / "world").exists()
+
+        assert (live / "server.properties").read_text(encoding="utf-8") == "motd=staged\n"
+        assert (live / "world" / "level.dat").read_text(encoding="utf-8") == "live-world"
+        assert (live / ".onx" / "worktrees" / "feature" / "notes.txt").is_file()
+        assert (live / EXPORT_MARKER_NAME).is_file()
+
+        swap_journal = DirectorySwapJournal(env.layout.journal / SERVER_ID / "swap.json")
+        swap_record = swap_journal.read()
+        assert swap_record is not None
+        assert swap_record.phase == PHASE_SWAP_COMPLETED
+        assert swap_record.keep_previous is True
+
+    async def test_hour_policy_records_previous_tree_expiry(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _populate_live_full(live)
+        _stage_export_files(staging)
+        journal = await self._create_journal(env)
+        moment = datetime(2026, 11, 14, 12, 0, tzinfo=UTC)
+
+        result = await _orchestrator(env).carry_and_swap(
+            journal,
+            retention_policy="2h",
+            exchange_supported=False,
+            now=moment,
+        )
+
+        assert result.journal.retention_policy == "2h"
+        assert result.journal.previous_tree_expires_at == moment + timedelta(hours=2)
+
+    @_REQUIRES_GIT
+    async def test_git_worktree_and_uncommitted_edits_survive_swap(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        self._init_git_worktree(live, env)
+        worktree = live / ".onx" / "worktrees" / "feature"
+        (worktree / "notes.txt").write_text("uncommitted\n", encoding="utf-8")
+        _stage_export_files(staging)
+        journal = await self._create_journal(env)
+
+        result = await _orchestrator(env).carry_and_swap(journal, exchange_supported=False)
+
+        assert ".onx" in result.carried_entries
+        runner = GitBranchService(env.layout).open_runner(SERVER_ID, live)
+        listing = runner.run("worktree", "list", "--porcelain").stdout
+        assert str(worktree) in listing
+        assert "feature" in listing
+        assert (worktree / "notes.txt").read_text(encoding="utf-8") == "uncommitted\n"
+
+    @_REQUIRES_GIT
+    async def test_locked_worktree_blocks_preflight_before_stop(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        self._init_git_worktree(live, env)
+        gitdir = env.layout.repo_dir(SERVER_ID) / "repo.git" / "worktrees" / "feature"
+        (gitdir / "locked").write_text("locked\n", encoding="utf-8")
+
+        with pytest.raises(ConflictError) as exc:
+            _orchestrator(env).preflight(
+                SERVER_ID,
+                live_dir=live,
+                staging_dir=staging,
+                export_bytes=1024,
+            )
+
+        assert exc.value.http_status == 409
+        assert "feature" in str(exc.value)
+        assert not previous_tree_path(live).exists()
+        assert (live / ".onx" / "worktrees" / "feature").is_dir()
+
+    async def test_unconfirmed_until_confirm_prior_tree_blocks_refresh(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        previous = previous_tree_path(env.servers_root / SERVER_ID)
+        _write(previous, "server.properties", "old\n")
+        record = await self._retained_journal(env, policy="until_confirm")
+
+        with pytest.raises(ConflictError) as exc:
+            await _orchestrator(env).prepare_prior_previous_tree(SERVER_ID)
+
+        assert exc.value.http_status == 409
+        assert "confirmation" in str(exc.value)
+        assert previous.is_dir()
+        stored = await env.repository.get(record.journal_id)
+        assert stored is not None
+        assert stored.previous_tree_retained is True
+
+    async def test_non_until_confirm_prior_tree_is_cleaned(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        previous = previous_tree_path(env.servers_root / SERVER_ID)
+        _write(previous, "server.properties", "old\n")
+        record = await self._retained_journal(env, policy="until_health_gate")
+
+        removed = await _orchestrator(env).prepare_prior_previous_tree(SERVER_ID)
+
+        assert removed == (str(previous),)
+        assert not previous.exists()
+        stored = await env.repository.get(record.journal_id)
+        assert stored is not None
+        assert stored.previous_tree_retained is False
+
+    async def test_confirmed_until_confirm_prior_tree_is_cleaned(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        previous = previous_tree_path(env.servers_root / SERVER_ID)
+        _write(previous, "server.properties", "old\n")
+        await self._retained_journal(env, policy="until_confirm", phase="UPGRADE_CONFIRMED")
+
+        removed = await _orchestrator(env).prepare_prior_previous_tree(SERVER_ID)
+
+        assert removed == (str(previous),)
+        assert not previous.exists()
+
+    async def test_thread_shielded_swap_joins_worker_on_cancellation(
+        self, refresh_env: RefreshTestEnv, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _write(live, "server.properties", "live\n")
+        _stage_export_files(staging)
+        journal = await self._create_journal(env)
+
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        thread_box: dict[str, threading.Thread] = {}
+
+        def fake_swap(
+            _live: Path,
+            _staging: Path,
+            _journal_path: DirectorySwapJournal,
+            **_kwargs: object,
+        ) -> SimpleNamespace:
+            thread_box["thread"] = threading.current_thread()
+            started.set()
+            release.wait(5)
+            finished.set()
+            return SimpleNamespace(used_exchange=False)
+
+        monkeypatch.setattr(refresh_orchestrator_module, "swap_directories", fake_swap)
+        task = asyncio.create_task(
+            _orchestrator(env).carry_and_swap(journal, exchange_supported=False)
+        )
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+
+        assert finished.is_set()
+        worker = thread_box["thread"]
+        assert worker.name == "onx-refresh-swap"
+        assert worker.is_alive() is False
+        stored = await env.repository.get(journal.journal_id)
+        assert stored is not None
+        assert stored.phase == "CARRYING"
+
+
+# ----------------------------------------------------------------------
+# 7. Crash recovery reconciler, refresh journal CAS, and guards
+# ----------------------------------------------------------------------
+
+
+@_POSIX_ONLY
+class TestCrashRecoveryAndJournal:
+    @staticmethod
+    def _swap_record(
+        env: RefreshTestEnv,
+        server_id: str,
+        phase: str,
+        *,
+        export_id: str = "",
+        keep_previous: bool = False,
+    ) -> SwapJournalRecord:
+        live = env.servers_root / server_id
+        staging = env.servers_root / f"{server_id}.staging"
+        return SwapJournalRecord(
+            journal_id=f"swap-{server_id}",
+            server_id=server_id,
+            phase=phase,
+            live_path=str(live),
+            staging_path=str(staging),
+            previous_path=str(live.with_name(live.name + ".prev")),
+            export_id=export_id,
+            keep_previous=keep_previous,
+        )
+
+    @staticmethod
+    def _write_swap_journal(env: RefreshTestEnv, record: SwapJournalRecord) -> DirectorySwapJournal:
+        journal = DirectorySwapJournal(env.layout.journal / record.server_id / "swap.json")
+        journal.write(record)
+        return journal
+
+    def test_exchange_crash_before_journal_completion_preserves_old_live_tree(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _write(live, "old.txt", "old")
+        _write(staging, "new.txt", "new")
+        _write_marker(staging, "export-1", file_count=1)
+
+        if not rename_exchange(live, staging):
+            pytest.skip("filesystem does not support RENAME_EXCHANGE")
+
+        record = self._swap_record(
+            env, SERVER_ID, PHASE_PREPARED, export_id="export-1", keep_previous=True
+        )
+        journal = self._write_swap_journal(env, record)
+        assert classify_swap_state(record).state == "already_swapped"
+
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=7,
+            phase="SWAPPING",
+            live_path=live,
+            staging_path=staging,
+            previous_path=live.with_name(live.name + ".prev"),
+            export_id="export-1",
+        )
+
+        summary = _reconciler(env).reconcile_sync()
+
+        recovered = journal.read()
+        assert recovered is not None
+        assert recovered.phase == PHASE_SWAP_COMPLETED
+        assert recovered.used_exchange is True
+        assert (live / "new.txt").read_text(encoding="utf-8") == "new"
+        assert (staging / "old.txt").read_text(encoding="utf-8") == "old"
+
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None
+        assert stored.phase == "SWAP_COMPLETED"
+        assert stored.terminal is False
+        assert stored.used_exchange is True
+        assert stored.export_id == "export-1"
+        assert (staging / "old.txt").exists()
+        assert SERVER_ID in summary.recovered_swaps
+        assert created.journal_id in summary.transitioned_journals
+        assert not summary.errors
+
+    @pytest.mark.parametrize(
+        "phase",
+        [PHASE_SWAPPING_OUT_LIVE, PHASE_SWAPPING_IN_STAGING],
+    )
+    def test_interrupted_two_step_swap_restores_live_in_disk_and_db(
+        self, refresh_env: RefreshTestEnv, phase: str
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        previous = env.servers_root / f"{SERVER_ID}.prev"
+        staging = env.servers_root / STAGING_NAME
+        _write(previous, "old.txt", "old")
+        _write(staging, "new.txt", "new")
+        journal = self._write_swap_journal(env, self._swap_record(env, SERVER_ID, phase))
+
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=3,
+            phase="SWAPPING",
+            live_path=live,
+            staging_path=staging,
+            previous_path=previous,
+        )
+
+        summary = _reconciler(env).reconcile_sync()
+
+        assert (live / "old.txt").read_text(encoding="utf-8") == "old"
+        assert not previous.exists()
+        recovered = journal.read()
+        assert recovered is not None
+        assert recovered.phase == PHASE_SWAP_ROLLED_BACK
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None
+        assert stored.phase == "SWAP_ROLLED_BACK"
+        assert SERVER_ID in summary.recovered_swaps
+        assert created.journal_id in summary.transitioned_journals
+        assert not summary.errors
+
+    def test_startup_removes_partial_staging_and_prunes_only_expired_previous(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        now = datetime.now(UTC)
+        expired_server = "srv-expired"
+        kept_server = "srv-kept"
+
+        partial = env.servers_root / f"{expired_server}.staging"
+        _write(partial, "partial.txt", "partial")
+        expired_previous = env.servers_root / f"{expired_server}.prev"
+        _write(expired_previous, "old.txt", "old")
+        kept_previous = env.servers_root / f"{kept_server}.prev"
+        _write(kept_previous, "keep.txt", "keep")
+        _write(env.servers_root / expired_server, "server.properties", "motd=expired\n")
+        _write(env.servers_root / kept_server, "server.properties", "motd=kept\n")
+
+        expired = env.repository.create_sync(
+            server_id=expired_server,
+            fencing_token=1,
+            live_path=env.servers_root / expired_server,
+            staging_path=partial,
+            previous_path=expired_previous,
+        )
+        expired = env.repository.transition_sync(
+            expired.journal_id,
+            fencing_token=1,
+            phase="COMPLETED",
+            previous_tree_retained=True,
+            previous_tree_expires_at=now - timedelta(hours=1),
+        )
+        kept = env.repository.create_sync(
+            server_id=kept_server,
+            fencing_token=1,
+            live_path=env.servers_root / kept_server,
+            staging_path=env.servers_root / f"{kept_server}.staging",
+            previous_path=kept_previous,
+        )
+        kept = env.repository.transition_sync(
+            kept.journal_id,
+            fencing_token=1,
+            phase="COMPLETED",
+            previous_tree_retained=True,
+            previous_tree_expires_at=now + timedelta(hours=1),
+        )
+
+        summary = _reconciler(env).reconcile_sync()
+
+        assert not partial.exists()
+        assert not expired_previous.exists()
+        assert (kept_previous / "keep.txt").read_text(encoding="utf-8") == "keep"
+        assert str(partial) in summary.removed_staging
+        assert str(expired_previous) in summary.pruned_previous_trees
+        assert not summary.errors
+
+        expired_after = env.repository.get_sync(expired.journal_id)
+        assert expired_after is not None
+        assert expired_after.previous_tree_retained is False
+        assert expired_after.previous_tree_expires_at is None
+        kept_after = env.repository.get_sync(kept.journal_id)
+        assert kept_after is not None
+        assert kept_after.previous_tree_retained is True
+        assert kept_after.previous_tree_expires_at is not None
+
+    def test_scan_filesystem_ignores_internal_swap_directories(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        servers_root = tmp_path / "servers"
+        for name in (
+            "alpha",
+            "alpha.staging",
+            "alpha.prev",
+            "alpha.rollback",
+            "alpha.rollback-prev",
+            ".onx-work",
+        ):
+            (servers_root / name).mkdir(parents=True)
+        (servers_root / "readme.txt").write_text("not a server", encoding="utf-8")
+        monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(servers_root))
+
+        service = FilesystemReconciliationService(cast(Any, object()))
+        entries = service._scan_filesystem()
+        assert [entry.name for entry in entries] == ["alpha"]
+
+    def test_transition_rejects_stale_fencing_token_and_mirrors_json(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=5,
+            phase="QUIESCED",
+            live_path=live,
+            staging_path=staging,
+        )
+
+        with pytest.raises(FencingTokenMismatchError) as stale:
+            env.repository.transition_sync(created.journal_id, fencing_token=6, phase="STAGING")
+        assert stale.value.http_status == 409
+        assert stale.value.code == "FENCING_TOKEN_MISMATCH"
+        assert stale.value.details["expected_token"] == 6
+        assert stale.value.details["actual_token"] == 5
+
+        unchanged = env.repository.get_sync(created.journal_id)
+        assert unchanged is not None
+        assert unchanged.phase == "QUIESCED"
+
+        completed = env.repository.transition_sync(
+            created.journal_id, fencing_token=5, phase="COMPLETED"
+        )
+        assert completed.terminal is True
+
+        mirror = json.loads(
+            (env.layout.journal / SERVER_ID / JOURNAL_FILENAME).read_text(encoding="utf-8")
+        )
+        assert mirror["phase"] == "COMPLETED"
+        assert mirror["terminal"] is True
+        assert mirror["fencing_token"] == 5
+
+        with pytest.raises(FencingTokenMismatchError):
+            env.repository.transition_sync(
+                created.journal_id, fencing_token=5, phase="FAILED_CLEAN"
+            )
+
+    def test_retained_exchange_staging_survives_sweep_until_expiry(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        now = datetime.now(UTC)
+        kept_server = "srv-retained"
+        expired_server = "srv-retained-expired"
+
+        for server_id, expires_at in (
+            (kept_server, now + timedelta(hours=1)),
+            (expired_server, now - timedelta(hours=1)),
+        ):
+            live = env.servers_root / server_id
+            staging = env.servers_root / f"{server_id}.staging"
+            _write(live, "new.txt", "new")
+            _write_marker(live, f"export-{server_id}", file_count=1)
+            _write(staging, "old.txt", "old")
+            record = env.repository.create_sync(
+                server_id=server_id,
+                fencing_token=4,
+                phase="SWAPPING",
+                live_path=live,
+                staging_path=staging,
+                previous_path=live.with_name(live.name + ".prev"),
+                export_id=f"export-{server_id}",
+            )
+            env.repository.transition_sync(
+                record.journal_id,
+                fencing_token=4,
+                phase="COMPLETED",
+                used_exchange=True,
+                previous_tree_retained=True,
+                previous_tree_expires_at=expires_at,
+            )
+
+        summary = _reconciler(env).reconcile_sync()
+
+        kept_staging = env.servers_root / f"{kept_server}.staging"
+        expired_staging = env.servers_root / f"{expired_server}.staging"
+        assert (kept_staging / "old.txt").read_text(encoding="utf-8") == "old"
+        assert not expired_staging.exists()
+        assert str(kept_staging) not in summary.removed_staging
+        assert str(expired_staging) in summary.pruned_previous_trees
+        assert not summary.errors
+
+    def test_create_rejects_second_active_journal_for_server(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=1,
+            phase="QUIESCED",
+            live_path=live,
+            staging_path=staging,
+        )
+
+        with pytest.raises(ConflictError, match="active refresh journal"):
+            env.repository.create_sync(
+                server_id=SERVER_ID,
+                fencing_token=2,
+                phase="QUIESCED",
+                live_path=live,
+                staging_path=staging,
+            )
+
+    def test_path_safety_rejects_out_of_root_previous_tree_before_rmtree(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        outside = env.servers_root.parent / "outside-tree"
+        _write(outside, "victim.txt", "keep me")
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _write(live, "server.properties", "motd=live\n")
+
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=2,
+            phase="QUIESCED",
+            live_path=live,
+            staging_path=staging,
+            previous_path=outside,
+        )
+        created = env.repository.transition_sync(
+            created.journal_id,
+            fencing_token=2,
+            phase="COMPLETED",
+            previous_tree_retained=True,
+            previous_tree_expires_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+
+        reconciler = _reconciler(env)
+        with pytest.raises(ValidationError, match="servers_data_dir"):
+            reconciler.validate_swap_path(SERVER_ID, outside, field="previous_path")
+
+        summary = reconciler.reconcile_sync()
+
+        assert (outside / "victim.txt").read_text(encoding="utf-8") == "keep me"
+        assert summary.errors
+        assert not summary.pruned_previous_trees
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None
+        assert stored.previous_tree_retained is True
+
+    def test_interrupted_carrying_with_completed_swap_advances_to_swap_completed(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _write(live, "old.txt", "old")
+        _write(staging, "new.txt", "new")
+        _write_marker(staging, "export-carry", file_count=1)
+
+        if not rename_exchange(live, staging):
+            pytest.skip("filesystem does not support RENAME_EXCHANGE")
+
+        record = self._swap_record(
+            env, SERVER_ID, PHASE_PREPARED, export_id="export-carry", keep_previous=True
+        )
+        self._write_swap_journal(env, record)
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=5,
+            phase="CARRYING",
+            live_path=live,
+            staging_path=staging,
+            previous_path=live.with_name(live.name + ".prev"),
+            export_id="export-carry",
+        )
+
+        summary = _reconciler(env).reconcile_sync()
+
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None
+        assert stored.phase == "SWAP_COMPLETED"
+        assert stored.terminal is False
+        assert stored.used_exchange is True
+        assert (live / "new.txt").read_text(encoding="utf-8") == "new"
+        assert created.journal_id in summary.transitioned_journals
+        assert not summary.errors
+
+    def test_interrupted_carrying_without_swap_journal_fails_clean_and_unblocks(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _write(live, "server.properties", "motd=live\n")
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=6,
+            phase="CARRYING",
+            live_path=live,
+            staging_path=staging,
+            previous_path=live.with_name(live.name + ".prev"),
+        )
+
+        summary = _reconciler(env).reconcile_sync()
+
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None
+        assert stored.phase == "FAILED_CLEAN"
+        assert stored.terminal is True
+        assert "complement carry" in stored.error
+        assert (live / "server.properties").read_text(encoding="utf-8") == "motd=live\n"
+        assert created.journal_id in summary.transitioned_journals
+        assert not summary.errors
+
+        fresh = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=7,
+            phase="QUIESCED",
+            live_path=live,
+            staging_path=staging,
+            previous_path=live.with_name(live.name + ".prev"),
+        )
+        assert fresh.phase == "QUIESCED"
+
+    def test_carrying_crash_restores_journaled_entries_before_failed_clean(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        """B-2: a mid-CARRY crash never strands carried entries in .staging."""
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _write(live, "server.properties", "motd=live\n")
+        _write(staging, "world/level.dat", "carried-world")
+        _write(staging, ".onx/worktrees/feature/notes.txt", "uncommitted\n")
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=6,
+            phase="QUIESCED",
+            live_path=live,
+            staging_path=staging,
+            previous_path=live.with_name(live.name + ".prev"),
+        )
+        env.repository.transition_sync(
+            created.journal_id,
+            fencing_token=6,
+            phase="CARRYING",
+            carried_entries=["world", ".onx"],
+        )
+
+        summary = _reconciler(env).reconcile_sync()
+
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None
+        assert stored.phase == "FAILED_CLEAN"
+        assert stored.terminal is True
+        assert (live / "world" / "level.dat").read_text(encoding="utf-8") == "carried-world"
+        assert (live / ".onx" / "worktrees" / "feature" / "notes.txt").is_file()
+        assert not staging.exists()
+        assert created.journal_id in summary.transitioned_journals
+        assert not summary.errors
+
+    async def test_carrying_crash_with_missing_journaled_entry_requires_rollback(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        """B-2: unrecoverable carry plans stay unresolved and block start."""
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _write(live, "server.properties", "motd=live\n")
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=6,
+            phase="CARRYING",
+            live_path=live,
+            staging_path=staging,
+            previous_path=live.with_name(live.name + ".prev"),
+            carried_entries=["world"],
+        )
+
+        summary = await _reconciler(env).reconcile()
+
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None
+        assert stored.phase == "ROLLBACK_REQUIRED"
+        assert stored.terminal is False
+        assert summary.errors
+        with pytest.raises(RefreshRecoveryRequiredError):
+            await assert_no_unresolved_refresh(SERVER_ID, repository=env.repository)
+
+    @pytest.mark.parametrize(
+        ("phase", "expected"),
+        [
+            ("QUIESCED", "FAILED_CLEAN"),
+            ("BACKED_UP", "FAILED_CLEAN"),
+            ("STAGING", "FAILED_CLEAN"),
+            ("STARTING", "ROLLBACK_REQUIRED"),
+            ("VERIFYING_HEALTH", "ROLLBACK_REQUIRED"),
+            ("ROLLING_BACK", "ROLLBACK_REQUIRED"),
+            ("SWAP_COMPLETED", "ROLLBACK_REQUIRED"),
+            ("CARRIED", "ROLLBACK_REQUIRED"),
+        ],
+    )
+    def test_every_non_terminal_phase_gets_explicit_recovery(
+        self, refresh_env: RefreshTestEnv, phase: str, expected: str
+    ) -> None:
+        """B-7: no non-terminal phase can wedge the one-active-journal index."""
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _write(live, "server.properties", "motd=live\n")
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=8,
+            phase=phase,
+            live_path=live,
+            staging_path=env.servers_root / STAGING_NAME,
+            previous_path=live.with_name(live.name + ".prev"),
+        )
+
+        _reconciler(env).reconcile_sync()
+
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None
+        assert stored.phase == expected
+        assert stored.terminal is (expected == "FAILED_CLEAN")
+
+    def test_disk_only_non_terminal_journal_is_restored_to_db(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        """B-7: a DB-absent journal mirror must never be silently orphaned."""
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _write(live, "server.properties", "motd=live\n")
+        record = RefreshJournalRecord(
+            journal_id="disk-only-1",
+            server_id=SERVER_ID,
+            fencing_token=9,
+            phase="STAGING",
+            live_path=str(live),
+            staging_path=str(staging),
+            previous_path=str(live.with_name(live.name + ".prev")),
+        )
+        journal_dir = env.layout.journal / SERVER_ID
+        journal_dir.mkdir(parents=True, exist_ok=True)
+        (journal_dir / JOURNAL_FILENAME).write_text(json.dumps(record.to_dict()), encoding="utf-8")
+
+        summary = _reconciler(env).reconcile_sync()
+
+        stored = env.repository.get_sync("disk-only-1")
+        assert stored is not None
+        assert stored.phase == "FAILED_CLEAN"
+        assert stored.terminal is True
+        assert "disk-only-1" in summary.transitioned_journals
+        assert not summary.errors
+
+    def test_unknown_marker_export_id_is_treated_as_unfinalized_staging(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        """L-5: marker presence alone never protects an orphaned staging tree."""
+        env = refresh_env
+        unknown = env.servers_root / "srv-unknown.staging"
+        _write_marker(unknown, "exp-unknown", file_count=1)
+        _write(unknown, "partial.txt", "partial")
+
+        summary = _reconciler(env).reconcile_sync()
+
+        assert not unknown.exists()
+        assert str(unknown) in summary.removed_staging
+
+    def test_known_marker_export_id_is_not_deleted_as_unfinalized_staging(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        """L-5: only a marker whose id matches a known journal is trusted."""
+        env = refresh_env
+        kept = env.servers_root / STAGING_NAME
+        _write_marker(kept, "exp-known", file_count=1)
+        _write(kept, "staged.txt", "staged")
+        live = env.servers_root / SERVER_ID
+        _write(live, "server.properties", "motd=live\n")
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=3,
+            phase="QUIESCED",
+            live_path=live,
+            staging_path=kept,
+            previous_path=live.with_name(live.name + ".prev"),
+            export_id="exp-known",
+        )
+        env.repository.transition_sync(created.journal_id, fencing_token=3, phase="COMPLETED")
+
+        summary = _reconciler(env).reconcile_sync()
+
+        assert (kept / "staged.txt").read_text(encoding="utf-8") == "staged"
+        assert str(kept) not in summary.removed_staging
+
+    def test_expired_previous_tree_is_not_pruned_while_not_terminal(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        """M-2: re-read the journal and never race an active rollback."""
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        previous = env.servers_root / f"{SERVER_ID}.prev"
+        _write(live, "server.properties", "motd=live\n")
+        _write(previous, "old.txt", "old")
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=4,
+            phase="ROLLING_BACK",
+            live_path=live,
+            staging_path=env.servers_root / STAGING_NAME,
+            previous_path=previous,
+        )
+        env.repository.transition_sync(
+            created.journal_id,
+            fencing_token=4,
+            phase="ROLLING_BACK",
+            previous_tree_retained=True,
+            previous_tree_expires_at=datetime.now(UTC) - timedelta(hours=1),
+        )
+
+        summary = _reconciler(env).reconcile_sync()
+
+        assert (previous / "old.txt").read_text(encoding="utf-8") == "old"
+        assert not summary.pruned_previous_trees
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None
+        assert stored.phase == "ROLLBACK_REQUIRED"
+
+    async def test_assert_no_unresolved_refresh_fails_closed_until_terminal(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        """B-3: the start/restart guard reports 409 while a journal is active."""
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=1,
+            phase="QUIESCED",
+            live_path=live,
+            staging_path=env.servers_root / STAGING_NAME,
+        )
+
+        with pytest.raises(RefreshRecoveryRequiredError) as blocked:
+            await assert_no_unresolved_refresh(SERVER_ID, repository=env.repository)
+        assert blocked.value.http_status == 409
+        assert blocked.value.code == "REFRESH_RECOVERY_REQUIRED"
+
+        env.repository.transition_sync(created.journal_id, fencing_token=1, phase="FAILED_CLEAN")
+        await assert_no_unresolved_refresh(SERVER_ID, repository=env.repository)
+
+    async def test_assert_no_unresolved_refresh_allows_only_its_own_journal(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        """P2-6a2: only the active refresh/rollback journal is exempt."""
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=1,
+            phase="QUIESCED",
+            live_path=live,
+            staging_path=env.servers_root / STAGING_NAME,
+        )
+
+        await assert_no_unresolved_refresh(
+            SERVER_ID,
+            repository=env.repository,
+            allow_journal_id=created.journal_id,
+        )
+
+        with pytest.raises(RefreshRecoveryRequiredError) as blocked:
+            await assert_no_unresolved_refresh(
+                SERVER_ID,
+                repository=env.repository,
+                allow_journal_id="different-journal",
+            )
+        assert blocked.value.http_status == 409
+        assert blocked.value.code == "REFRESH_RECOVERY_REQUIRED"
+
+    async def test_start_and_restart_handlers_block_before_any_process_work(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """B-3: both handlers call the guard before touching the runtime."""
+        calls: list[tuple[str, str | None]] = []
+
+        async def blocked(server_id: str, *, allow_journal_id: str | None = None) -> None:
+            calls.append((server_id, allow_journal_id))
+            raise RefreshRecoveryRequiredError(server_id, phase="VERIFYING_HEALTH")
+
+        monkeypatch.setattr(start_server_module, "assert_no_unresolved_refresh", blocked)
+        monkeypatch.setattr(restart_server_module, "assert_no_unresolved_refresh", blocked)
+
+        with pytest.raises(RefreshRecoveryRequiredError):
+            await StartServerHandler(EventBus()).handle(
+                StartServerCommand(server_id=SERVER_ID, allow_journal_id="own-journal")
+            )
+        with pytest.raises(RefreshRecoveryRequiredError):
+            await RestartServerHandler(EventBus()).handle(
+                RestartServerCommand(server_id=SERVER_ID, allow_journal_id="own-journal")
+            )
+        assert calls == [
+            (SERVER_ID, "own-journal"),
+            (SERVER_ID, "own-journal"),
+        ]
+
+
+# ----------------------------------------------------------------------
+# 8. Seven-step live refresh & automatic/manual triad rollback
+# ----------------------------------------------------------------------
+
+
+@_POSIX_ONLY
+class TestLiveRefreshAndRollback:
+    async def test_until_health_gate_refresh_completes_and_cleans_previous(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+        runtime = _FakeRuntime()
+        backup = _FakeBackupService()
+        exporter = _FakeExporter()
+
+        result = await _live_service(
+            env, runtime=runtime, backup=backup, exporter=exporter
+        ).refresh(_live_request(env))
+
+        journal = result.journal
+        assert result.health.passed is True
+        assert result.rolled_back is False
+        assert journal.phase == "COMPLETED"
+        assert journal.terminal is True
+        assert journal.pre_upgrade_backup_id == BACKUP_ID
+        assert journal.class_c_snapshot_id
+        assert journal.previous_tree_retained is False
+        assert journal.retention_policy == "until_health_gate"
+        assert exporter.calls[0][1] == TARGET_SHA
+        assert exporter.kwargs[0]["export_id"] == "exp-1"
+        assert exporter.kwargs[0]["fencing_verifier"] is not None
+        assert exporter.fencing_calls == 1
+        assert runtime.refresh_start is not None
+        assert runtime.prepared_journal == journal.journal_id
+        assert runtime.start_hooks == [
+            "mark_refresh_start",
+            f"prepare:{journal.journal_id}",
+            "start",
+        ]
+
+        assert (live / "server.properties").read_text(encoding="utf-8") == f"motd={TARGET_SHA}\n"
+        assert (live / "world" / "level.dat").read_text(encoding="utf-8") == "live-world"
+        assert (live / ".onx" / "worktrees" / "feature" / "notes.txt").is_file()
+        assert (live / "plugins" / "Essentials" / "warps" / "home.yml").is_file()
+        assert (live / "ops.json").read_text(encoding="utf-8") == '["staged"]'
+        assert not _retained_tree(journal).exists()
+        assert runtime.events == ["stop", "start"]
+        assert backup.pinned[BACKUP_ID] is True
+        assert _snapshot_manifest(env, journal.class_c_snapshot_id)["pinned"] is True
+
+    async def test_until_confirm_retains_until_explicit_unpin(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+        backup = _FakeBackupService()
+        service = _live_service(
+            env, runtime=_FakeRuntime(), backup=backup, exporter=_FakeExporter()
+        )
+
+        result = await service.refresh(_live_request(env, retention="until_confirm"))
+
+        previous = _retained_tree(result.journal)
+        assert result.journal.phase == "COMPLETED"
+        assert result.journal.previous_tree_retained is True
+        assert previous.is_dir()
+        assert backup.pinned[BACKUP_ID] is True
+
+        confirmed = await service.confirm_upgrade_unpin(SERVER_ID)
+
+        assert confirmed.phase == "UPGRADE_CONFIRMED"
+        assert confirmed.terminal is True
+        assert not previous.exists()
+        assert confirmed.previous_tree_retained is False
+        assert backup.pinned[BACKUP_ID] is False
+        assert backup.unpinned == [BACKUP_ID]
+        assert _snapshot_manifest(env, confirmed.class_c_snapshot_id)["pinned"] is False
+
+        again = await service.confirm_upgrade_unpin(SERVER_ID)
+        assert again.phase == "UPGRADE_CONFIRMED"
+
+    async def test_hour_policy_retains_previous_tree_with_expiry(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        _populate_live_minimal(env.servers_root / SERVER_ID)
+        moment = datetime(2026, 11, 14, 9, 30, tzinfo=UTC)
+        service = _live_service(
+            env,
+            runtime=_FakeRuntime(),
+            backup=_FakeBackupService(),
+            exporter=_FakeExporter(),
+            now=moment,
+        )
+
+        result = await service.refresh(_live_request(env, retention="24h"))
+
+        assert result.journal.phase == "COMPLETED"
+        assert result.journal.previous_tree_retained is True
+        assert result.journal.previous_tree_expires_at == moment + timedelta(hours=24)
+        assert _retained_tree(result.journal).is_dir()
+
+    async def test_carry_and_swap_persists_retention_override(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        """GLM F1: the validated override must persist to DB and mirror JSON."""
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _populate_live_minimal(live)
+        _write(staging, "server.properties", "motd=staged\n")
+        _write(staging, "config/app.yml", "config=staged\n")
+        _write_marker(staging, export_id="exp-1", file_count=2)
+        journal = await env.repository.create(
+            server_id=SERVER_ID,
+            fencing_token=3,
+            live_path=live,
+            staging_path=staging,
+            previous_path=previous_tree_path(live),
+            phase="QUIESCED",
+            retention_policy="until_health_gate",
+        )
+        orchestrator = _orchestrator(env)
+
+        result = await orchestrator.carry_and_swap(
+            journal, retention_policy="until_confirm", exchange_supported=False
+        )
+
+        assert result.journal.retention_policy == "until_confirm"
+        assert result.journal.previous_tree_expires_at is None
+        stored = await env.repository.get(journal.journal_id)
+        assert stored is not None
+        assert stored.retention_policy == "until_confirm"
+        mirror = json.loads(env.repository.journal_path(SERVER_ID).read_text(encoding="utf-8"))
+        assert mirror["retention_policy"] == "until_confirm"
+
+        with pytest.raises(ConflictError, match="confirmation"):
+            await orchestrator.prepare_prior_previous_tree(SERVER_ID)
+
+    async def test_health_failure_rolls_back_from_previous_tree(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+        runtime = _FakeRuntime(log="Exception in server tick loop")
+        backup = _FakeBackupService()
+        exporter = _FakeExporter()
+        resets: list[tuple[str, str]] = []
+
+        result = await _live_service(
+            env,
+            runtime=runtime,
+            backup=backup,
+            exporter=exporter,
+            reset_main_ref=lambda sid, sha: resets.append((sid, sha)),
+        ).refresh(_live_request(env))
+
+        journal = result.journal
+        assert result.health.passed is False
+        assert result.health.failed_step == STEP_BOOT_LOG
+        assert result.rolled_back is True
+        assert journal.phase == "ROLLED_BACK"
+        assert journal.terminal is True
+        assert journal.pre_upgrade_backup_id == BACKUP_ID
+        assert journal.class_c_snapshot_id
+
+        assert (live / "server.properties").read_text(encoding="utf-8") == "motd=live\n"
+        assert (live / "config" / "app.yml").read_text(encoding="utf-8") == "app: live\n"
+        assert (live / ".onx" / "worktrees" / "feature" / "notes.txt").is_file()
+        assert (live / "ops.json").read_text(encoding="utf-8") == '["alice"]'
+        assert (live / "world" / "level.dat").read_text(encoding="utf-8") == "backup-world"
+        assert resets == [(SERVER_ID, PREV_SHA)]
+        assert backup.pinned[BACKUP_ID] is True
+        assert _snapshot_manifest(env, journal.class_c_snapshot_id)["pinned"] is True
+        assert not _retained_tree(journal).exists()
+        assert not previous_tree_path(live).exists()
+
+    async def test_rollback_reexports_previous_release_without_previous_tree(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _write(live, "server.properties", f"motd={TARGET_SHA}\n")
+        _write(live, "config/app.yml", f"config={TARGET_SHA}\n")
+        _write(live, "world/level.dat", "new-world")
+        _write(live, ".onx/worktrees/feature/notes.txt", "uncommitted\n")
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=11,
+            live_path=live,
+            staging_path=staging,
+            previous_path=previous_tree_path(live),
+            phase="CARRIED",
+            export_id="exp-1",
+            previous_main_sha=PREV_SHA,
+            target_main_sha=TARGET_SHA,
+        )
+        exporter = _FakeExporter(export_id="exp-prev")
+        resets: list[tuple[str, str]] = []
+
+        rollback = TriadRollbackService(
+            env.layout,
+            repository=env.repository,
+            runtime=_FakeRuntime(running=False),
+            stage_export=exporter,
+            reset_main_ref=lambda sid, sha: resets.append((sid, sha)),
+            servers_data_dir=env.servers_root,
+        )
+
+        result = await rollback.rollback(SERVER_ID, created.journal_id, reason="test")
+
+        assert result.used_previous_tree is False
+        assert result.restored_class_c is False
+        assert result.restored_backup is False
+        assert result.journal.phase == "ROLLED_BACK"
+        assert exporter.calls[-1][1] == PREV_SHA
+        assert (live / "server.properties").read_text(encoding="utf-8") == f"motd={PREV_SHA}\n"
+        assert (live / "config" / "app.yml").read_text(encoding="utf-8") == f"config={PREV_SHA}\n"
+        assert (live / "world" / "level.dat").read_text(encoding="utf-8") == "new-world"
+        assert (live / ".onx" / "worktrees" / "feature" / "notes.txt").is_file()
+        assert resets == [(SERVER_ID, PREV_SHA)]
+
+    async def test_session_lock_blocks_refresh_before_any_mutation(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+        (live / "session.lock").write_bytes(b"locked")
+        runtime = _FakeRuntime()
+        backup = _FakeBackupService()
+
+        with pytest.raises(ConflictError, match="session.lock"):
+            await _live_service(
+                env, runtime=runtime, backup=backup, exporter=_FakeExporter()
+            ).refresh(_live_request(env))
+
+        assert await env.repository.get_active_for_server(SERVER_ID) is None
+        assert backup.created == []
+        assert not (env.servers_root / STAGING_NAME).exists()
+        assert (live / "server.properties").read_text(encoding="utf-8") == "motd=live\n"
+        assert runtime.events == ["stop"]
+
+    async def test_lifecycle_lease_is_acquired_before_repo_lease(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        _populate_live_minimal(env.servers_root / SERVER_ID)
+        log: list[str] = []
+        lifecycle = _FakeLeaseManager(log, "lifecycle", token=1)
+        repo = _LoggingRepoLeaseManager(
+            log,
+            locks_dir=env.layout.locks,
+            session_factory=env.async_factory,
+            sync_session_factory=env.sync_factory,
+            wait_timeout_seconds=5.0,
+        )
+
+        result = await _live_service(
+            env,
+            runtime=_FakeRuntime(running=False),
+            backup=_FakeBackupService(),
+            exporter=_FakeExporter(),
+            lifecycle=lifecycle,
+            repo=repo,
+        ).refresh(_live_request(env))
+
+        assert log == ["lifecycle:enter", "repo:enter", "repo:exit", "lifecycle:exit"]
+        assert result.journal.fencing_token >= 1
+
+    async def test_refresh_command_handler_delegates(self, refresh_env: RefreshTestEnv) -> None:
+        env = refresh_env
+        _populate_live_minimal(env.servers_root / SERVER_ID)
+        service = _live_service(
+            env,
+            runtime=_FakeRuntime(),
+            backup=_FakeBackupService(),
+            exporter=_FakeExporter(),
+        )
+        handler = RefreshServerCommandHandler(service)
+        request = _live_request(env)
+
+        result = await handler(RefreshServerCommand(server_id=SERVER_ID, request=request))
+        assert result.journal.phase == "COMPLETED"
+
+        record = await ConfirmUpgradeCommandHandler(service)(
+            ConfirmUpgradeCommand(server_id=SERVER_ID)
+        )
+        assert record.phase == "UPGRADE_CONFIRMED"
+
+        mismatch = LiveRefreshRequest(
+            server_id="srv-other",
+            live_dir=request.live_dir,
+            staging_dir=request.staging_dir,
+            export_bytes=0,
+        )
+        with pytest.raises(ValidationError):
+            await handler(RefreshServerCommand(server_id=SERVER_ID, request=mismatch))
+
+    async def test_refresh_command_handler_builds_a_fresh_service_per_request(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        built: list[_StubRefreshService] = []
+
+        async def factory(server_id: str) -> Any:
+            assert server_id == SERVER_ID
+            service = _StubRefreshService(f"svc-{len(built) + 1}")
+            built.append(service)
+            return service
+
+        handler = RefreshServerCommandHandler(cast(Any, factory))
+        request = _live_request(env)
+
+        first = await handler(RefreshServerCommand(server_id=SERVER_ID, request=request))
+        second = await handler(RefreshServerCommand(server_id=SERVER_ID, request=request))
+
+        assert cast(Any, first).label == "svc-1"
+        assert cast(Any, second).label == "svc-2"
+        assert len(built) == 2
+        assert built[0] is not built[1]
+        assert built[0].requests == [request]
+        assert built[1].requests == [request]
+
+    async def test_lost_repo_lease_aborts_before_any_mutation(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+        backup = _FakeBackupService()
+        exporter = _FakeExporter()
+        lost = _LostRepoLeaseManager()
+
+        with pytest.raises(FencingTokenMismatchError):
+            await _live_service(
+                env,
+                runtime=_FakeRuntime(),
+                backup=backup,
+                exporter=exporter,
+                repo=lost,
+            ).refresh(_live_request(env))
+
+        assert lost.acquired == 1
+        assert backup.created == []
+        assert exporter.calls == []
+        assert not (env.servers_root / STAGING_NAME).exists()
+        assert await env.repository.get_active_for_server(SERVER_ID) is None
+        assert (live / "server.properties").read_text(encoding="utf-8") == "motd=live\n"
+
+    async def test_compensate_carrying_uses_orchestrator_path_guard(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        """Regression: _compensate must resolve validate_swap_path on the orchestrator."""
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _write(live, "server.properties", "motd=live\n")
+        _write(staging, "world/level.dat", "carried-world")
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=1,
+            phase="CARRYING",
+            live_path=live,
+            staging_path=staging,
+            previous_path=previous_tree_path(live),
+            carried_entries=["world"],
+        )
+        service = _live_service(
+            env,
+            runtime=_FakeRuntime(),
+            backup=_FakeBackupService(),
+            exporter=_FakeExporter(),
+        )
+
+        await service._compensate(created, 1, RuntimeError("simulated carry failure"))
+
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None
+        assert stored.phase == "FAILED_CLEAN"
+        assert (live / "world" / "level.dat").read_text(encoding="utf-8") == "carried-world"
+        assert not (staging / "world").exists()
+
+    async def test_bumped_fencing_token_aborts_rollback_before_previous_tree_swap(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        previous = previous_tree_path(live)
+        _write(live, "server.properties", "motd=broken\n")
+        _write(previous, "server.properties", "motd=previous\n")
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=11,
+            live_path=live,
+            staging_path=env.servers_root / STAGING_NAME,
+            previous_path=previous,
+            phase="CARRIED",
+        )
+        rollback = TriadRollbackService(
+            env.layout,
+            repository=env.repository,
+            runtime=_FakeRuntime(running=False),
+            servers_data_dir=env.servers_root,
+            repo_lease=cast(Any, _RejectingRepoLease()),
+        )
+
+        with pytest.raises(FencingTokenMismatchError):
+            await rollback.rollback(SERVER_ID, created.journal_id, reason="tampered")
+
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None
+        assert stored.phase == "CARRIED"
+        assert (previous / "server.properties").read_text(encoding="utf-8") == "motd=previous\n"
+        assert (live / "server.properties").read_text(encoding="utf-8") == "motd=broken\n"
+
+    async def test_crash_recovery_rollback_separates_lease_and_journal_tokens(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        """B-A1: startup recovery holds lease token 2 while the journal has token 1."""
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        previous = previous_tree_path(live)
+        _write(live, "server.properties", f"motd={TARGET_SHA}\n")
+        _write(live, "world/level.dat", "new-world")
+        _write(previous, "server.properties", "motd=previous\n")
+
+        repo_lease = _repo_lease(env)
+        async with repo_lease.acquire(SERVER_ID, holder="crashed-refresh") as token:
+            assert token.fencing_token == 1
+
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=1,
+            live_path=live,
+            staging_path=env.servers_root / STAGING_NAME,
+            previous_path=previous,
+            phase="STARTING",
+            export_id="exp-1",
+            previous_main_sha=PREV_SHA,
+            target_main_sha=TARGET_SHA,
+        )
+
+        reconciler = RefreshStartupReconciler(
+            env.layout,
+            repository=env.repository,
+            servers_data_dir=env.servers_root,
+            repo_lease=repo_lease,
+        )
+        summary = await reconciler.reconcile()
+
+        recovered = env.repository.get_sync(created.journal_id)
+        assert recovered is not None
+        assert recovered.phase == "ROLLBACK_REQUIRED"
+        assert created.journal_id in summary.transitioned_journals
+
+        service = _live_service(
+            env,
+            runtime=_FakeRuntime(running=False),
+            backup=_FakeBackupService(),
+            exporter=_FakeExporter(export_id="exp-prev"),
+            repo=repo_lease,
+        )
+        result = await RollbackRefreshCommandHandler(service)(
+            RollbackRefreshCommand(
+                server_id=SERVER_ID,
+                journal_id=created.journal_id,
+                reason="crash recovery",
+            )
+        )
+
+        assert result.journal.phase == "ROLLED_BACK"
+        assert result.journal.terminal is True
+        assert result.used_previous_tree is True
+        assert (live / "server.properties").read_text(encoding="utf-8") == "motd=previous\n"
+        assert not previous.exists()
+
+    async def test_rollback_aborts_before_swap_when_runtime_survives_stop(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        """B-2: a stop claim without a dead container must not touch the live tree."""
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        previous = previous_tree_path(live)
+        _write(live, "server.properties", "motd=broken\n")
+        _write(previous, "server.properties", "motd=previous\n")
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=3,
+            live_path=live,
+            staging_path=env.servers_root / STAGING_NAME,
+            previous_path=previous,
+            phase="STARTING",
+        )
+        runtime = _StuckStopRuntime(running=True)
+        rollback = TriadRollbackService(
+            env.layout,
+            repository=env.repository,
+            runtime=runtime,
+            servers_data_dir=env.servers_root,
+        )
+
+        with pytest.raises(ConflictError, match="still running after stop"):
+            await rollback.rollback(SERVER_ID, created.journal_id, reason="test")
+
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None
+        assert stored.phase == "ROLLING_BACK"
+        assert runtime.events == ["stop"]
+        assert (live / "server.properties").read_text(encoding="utf-8") == "motd=broken\n"
+        assert (previous / "server.properties").read_text(encoding="utf-8") == "motd=previous\n"
+
+    async def test_reexport_rollback_restores_carried_entries_when_swap_fails(
+        self, refresh_env: RefreshTestEnv, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _write(live, "server.properties", f"motd={TARGET_SHA}\n")
+        _write(live, "world/level.dat", "new-world")
+        _write(live, ".onx/worktrees/feature/notes.txt", "uncommitted\n")
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=5,
+            live_path=live,
+            staging_path=staging,
+            previous_path=previous_tree_path(live),
+            phase="CARRIED",
+            export_id="exp-1",
+            previous_main_sha=PREV_SHA,
+            target_main_sha=TARGET_SHA,
+        )
+
+        def failing_swap(*_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("simulated swap failure")
+
+        monkeypatch.setattr(refresh_orchestrator_module, "swap_directories", failing_swap)
+        rollback = TriadRollbackService(
+            env.layout,
+            repository=env.repository,
+            runtime=_FakeRuntime(running=False),
+            stage_export=_FakeExporter(export_id="exp-prev"),
+            servers_data_dir=env.servers_root,
+        )
+
+        with pytest.raises(RuntimeError, match="simulated swap failure"):
+            await rollback.rollback(SERVER_ID, created.journal_id, reason="test")
+
+        assert (live / "world" / "level.dat").read_text(encoding="utf-8") == "new-world"
+        assert (live / ".onx" / "worktrees" / "feature" / "notes.txt").is_file()
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None
+        assert stored.phase == "ROLLING_BACK"
+        assert "world" in stored.carried_entries
+
+    async def test_until_health_gate_marks_completed_before_previous_cleanup(
+        self, refresh_env: RefreshTestEnv, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = refresh_env
+        _populate_live_minimal(env.servers_root / SERVER_ID)
+        service = _live_service(
+            env,
+            runtime=_FakeRuntime(),
+            backup=_FakeBackupService(),
+            exporter=_FakeExporter(),
+        )
+        observed: list[str] = []
+        original = service._orchestrator.clean_previous_tree
+
+        def wrapper(record: RefreshJournalRecord) -> bool:
+            stored = env.repository.get_sync(record.journal_id)
+            assert stored is not None
+            observed.append(stored.phase)
+            return original(record)
+
+        monkeypatch.setattr(service._orchestrator, "clean_previous_tree", wrapper)
+
+        result = await service.refresh(_live_request(env))
+
+        assert observed == ["COMPLETED"]
+        assert result.journal.phase == "COMPLETED"
+        assert not _retained_tree(result.journal).exists()
+
+    async def test_prepare_prior_previous_tree_refuses_non_terminal_retained_tree(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        """F1: a stuck journal's rollback artifact is never deleted by a refresh."""
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        previous = env.servers_root / f"{SERVER_ID}.prev"
+        _write(live, "server.properties", "motd=live\n")
+        _write(previous, "old.txt", "old")
+        created = env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=1,
+            phase="CARRIED",
+            live_path=live,
+            staging_path=env.servers_root / STAGING_NAME,
+            previous_path=previous,
+        )
+        env.repository.transition_sync(
+            created.journal_id,
+            fencing_token=1,
+            phase="ROLLBACK_REQUIRED",
+            retention_policy="1h",
+            previous_tree_retained=True,
+            previous_tree_expires_at=datetime.now(UTC) - timedelta(hours=1),
+        )
+
+        with pytest.raises(ConflictError, match=created.journal_id) as blocked:
+            await _orchestrator(env).prepare_prior_previous_tree(SERVER_ID)
+
+        assert blocked.value.http_status == 409
+        assert (previous / "old.txt").read_text(encoding="utf-8") == "old"
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None
+        assert stored.phase == "ROLLBACK_REQUIRED"
+        assert stored.previous_tree_retained is True
+
+    async def test_release_pins_unpins_rolled_back_artifacts(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        _populate_live_minimal(env.servers_root / SERVER_ID)
+        backup = _FakeBackupService()
+        service = _live_service(
+            env,
+            runtime=_FakeRuntime(log="Exception in server tick loop"),
+            backup=backup,
+            exporter=_FakeExporter(),
+        )
+
+        result = await service.refresh(_live_request(env))
+        assert result.journal.phase == "ROLLED_BACK"
+        assert backup.pinned[BACKUP_ID] is True
+        snapshot_id = result.journal.class_c_snapshot_id
+        assert _snapshot_manifest(env, snapshot_id)["pinned"] is True
+
+        released = await ReleaseRefreshPinsCommandHandler(service)(
+            ReleaseRefreshPinsCommand(server_id=SERVER_ID, journal_id=result.journal.journal_id)
+        )
+
+        assert released.phase == "ROLLED_BACK"
+        assert backup.pinned[BACKUP_ID] is False
+        assert backup.unpinned == [BACKUP_ID]
+        assert _snapshot_manifest(env, snapshot_id)["pinned"] is False

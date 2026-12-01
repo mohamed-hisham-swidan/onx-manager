@@ -1,10 +1,15 @@
+import asyncio
+import contextlib
 import os
+import shutil
+import uuid
 from collections.abc import AsyncGenerator, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -30,8 +35,25 @@ from app.core.persistence.db import database
 from app.core.query_bus import QueryBus
 
 
+@pytest.fixture(scope="session")
+def _template_db_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Create the full SQLite schema once per pytest session for fast per-test cloning."""
+    pid = os.getpid()
+    tpl_dir = tmp_path_factory.mktemp(f"db_template_{pid}")
+    tpl_path = tpl_dir / f"template_{pid}.db"
+    sync_engine = create_engine(f"sqlite:///{tpl_path.as_posix()}", echo=False)
+    try:
+        Base.metadata.create_all(sync_engine)
+    finally:
+        sync_engine.dispose()
+    return tpl_path
+
+
 @pytest_asyncio.fixture(autouse=True)
-async def _isolate_db_autouse(request: pytest.FixtureRequest) -> AsyncGenerator[None, None]:
+async def _isolate_db_autouse(
+    request: pytest.FixtureRequest,
+    _template_db_path: Path,
+) -> AsyncGenerator[None, None]:
     old_engine = database._engine
     old_factory = database._session_factory
 
@@ -43,10 +65,9 @@ async def _isolate_db_autouse(request: pytest.FixtureRequest) -> AsyncGenerator[
             database._session_factory = old_factory
         return
 
-    engine = create_async_engine("sqlite+aiosqlite://", echo=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
+    test_db = _template_db_path.parent / f"test_{os.getpid()}_{uuid.uuid4().hex}.db"
+    shutil.copyfile(_template_db_path, test_db)
+    engine = create_async_engine(f"sqlite+aiosqlite:///{test_db.as_posix()}", echo=False)
     factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
 
     database._engine = engine
@@ -56,8 +77,14 @@ async def _isolate_db_autouse(request: pytest.FixtureRequest) -> AsyncGenerator[
         yield
     finally:
         await engine.dispose()
+        await asyncio.sleep(0)
         database._engine = old_engine
         database._session_factory = old_factory
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{test_db}{suffix}")
+            if p.exists():
+                with contextlib.suppress(OSError):
+                    p.unlink()
 
 
 @pytest_asyncio.fixture

@@ -1,0 +1,781 @@
+"""Playit API client, PlayitAgentSupervisor process lifecycle, and server playit command tests."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import os
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+import app.modules.exposure.infrastructure.playit_agent as playit_agent_module
+from app.core.config import init_active_panel_bind
+from app.core.event_bus import EventBus
+from app.core.exceptions import ValidationError
+from app.core.persistence.unit_of_work import UnitOfWork
+from app.modules.exposure.application.commands import (
+    DisableServerExposureCommand,
+    DisableServerExposureHandler,
+    EnableServerExposureCommand,
+    EnableServerExposureHandler,
+    RemoveCredentialsCommand,
+    RemoveCredentialsHandler,
+    ResetAgentCommand,
+    ResetAgentHandler,
+    SetPanelExposureCommand,
+    SetPanelExposureHandler,
+    UpdateExposureTargetCommand,
+    UpdateExposureTargetHandler,
+    _handle_playit_claimed_secret,
+    _panel_encryption,
+    _persist_playit_status,
+    _reconcile_playit_tunnels,
+)
+from app.modules.exposure.domain.value_objects import (
+    AgentProcessStatus,
+    ExposureStatus,
+    exposure_status_to_process_status,
+)
+from app.modules.exposure.infrastructure.playit_agent import (
+    FileLock,
+    PlayitAgentSupervisor,
+    _is_pid_alive_and_playit,
+    generate_playit_claim_code,
+    get_playit_supervisor,
+    reset_playit_supervisor,
+)
+from app.modules.exposure.infrastructure.playit_api import (
+    PlayitAllocationFullError,
+    PlayitApiClient,
+    PlayitAuthError,
+    PlayitRateLimitError,
+    PlayitRundataDto,
+    PlayitTunnelDto,
+)
+from app.modules.exposure.infrastructure.repository import (
+    SQLHostAgentRepository,
+    SQLServerExposureRepository,
+)
+from tests.helpers import seed_server
+
+SAFE_SENTINEL_PID = 99999
+SECRET_HEX = "a" * 64
+
+
+def _mock_subprocess(
+    pid: int = SAFE_SENTINEL_PID,
+    stdout_lines: list[bytes] | None = None,
+    stderr_lines: list[bytes] | None = None,
+) -> AsyncMock:
+    proc = AsyncMock()
+    proc.pid = pid
+    proc.returncode = None
+    proc.wait = AsyncMock(return_value=0)
+    proc.terminate = MagicMock()
+    proc.kill = MagicMock()
+
+    out_lines = list(stdout_lines or [])
+    err_lines = list(stderr_lines or [])
+
+    async def _readline_out() -> bytes:
+        return out_lines.pop(0) if out_lines else b""
+
+    async def _readline_err() -> bytes:
+        return err_lines.pop(0) if err_lines else b""
+
+    proc.stdout = AsyncMock(readline=AsyncMock(side_effect=_readline_out))
+    proc.stderr = AsyncMock(readline=AsyncMock(side_effect=_readline_err))
+    return proc
+
+
+@pytest.fixture(autouse=True)
+async def _isolate_playit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MCS_BACKUP_ENCRYPTION_KEY_PATH", str(tmp_path / "backup_key.bin"))
+    init_active_panel_bind("127.0.0.1", 8000)
+    await get_playit_supervisor().stop()
+    reset_playit_supervisor()
+
+    killed_pids: set[int] = set()
+
+    def _fake_kill(pid: int, sig: int) -> None:
+        if sig == 0:
+            if pid in killed_pids:
+                raise ProcessLookupError(pid)
+            return
+        killed_pids.add(pid)
+
+    with (
+        patch("os.kill", side_effect=_fake_kill),
+        patch("os.killpg", create=True),
+        patch("os.getpgid", return_value=SAFE_SENTINEL_PID, create=True),
+    ):
+        yield
+        await get_playit_supervisor().stop()
+
+    reset_playit_supervisor()
+
+
+async def _seed_claimed_agent() -> None:
+    ciphertext = _panel_encryption().encrypt(b"valid-agent-secret")
+    async with UnitOfWork() as uow:
+        repo = SQLHostAgentRepository(uow.session)
+        agent = await repo.get()
+        agent.store_secret(ciphertext)
+        await repo.save(agent)
+        await uow.commit()
+
+
+# ===========================================================================
+# PlayitApiClient Infrastructure
+# ===========================================================================
+
+
+class TestPlayitApiClient:
+    def _mock_http(self, status: int, body: dict | None = None) -> MagicMock:
+        mock_resp = MagicMock()
+        mock_resp.status = status
+        if body is not None:
+            mock_resp.json = AsyncMock(return_value=body)
+        mock_client = MagicMock()
+        mock_client.request.return_value.__aenter__.return_value = mock_resp
+        return mock_client
+
+    async def test_get_rundata_parses_tunnels(self) -> None:
+        http = self._mock_http(
+            200,
+            {
+                "status": "ok",
+                "data": {
+                    "agent_id": "test-agent-123",
+                    "agent_type": "self-managed",
+                    "account_status": "ready",
+                    "tunnels": [
+                        {
+                            "id": "tun-1",
+                            "name": "onx-panel",
+                            "display_address": "onx-panel.at.ply.gg:12345",
+                            "port_type": "tcp",
+                            "local_ip": "127.0.0.1",
+                            "local_port": 8000,
+                            "is_disabled": False,
+                        },
+                        {
+                            "id": "tun-2",
+                            "name": "onx-server-java",
+                            "display_address": "onx-play.at.ply.gg:25565",
+                            "port_type": "tcp",
+                            "local_ip": "127.0.0.1",
+                            "local_port": 25565,
+                            "is_disabled": False,
+                        },
+                    ],
+                },
+            },
+        )
+        with patch(
+            "app.modules.exposure.infrastructure.playit_api.get_http_client", return_value=http
+        ):
+            rundata = await PlayitApiClient().get_rundata(SECRET_HEX)
+
+        assert isinstance(rundata, PlayitRundataDto)
+        assert rundata.agent_id == "test-agent-123"
+        assert len(rundata.tunnels) == 2
+        assert rundata.tunnels[0].display_address == "onx-panel.at.ply.gg:12345"
+
+    async def test_create_and_delete_tunnel_and_404_graceful_false(self) -> None:
+        create_http = self._mock_http(
+            200,
+            {
+                "status": "ok",
+                "data": {
+                    "id": "tun-new-999",
+                    "name": "onx-server-java",
+                    "display_address": "crafted-land.ply.gg:30000",
+                    "port_type": "tcp",
+                    "local_ip": "127.0.0.1",
+                    "local_port": 25565,
+                },
+            },
+        )
+        with patch(
+            "app.modules.exposure.infrastructure.playit_api.get_http_client",
+            return_value=create_http,
+        ):
+            tunnel = await PlayitApiClient().create_tunnel(
+                secret=SECRET_HEX,
+                name="onx-server-java",
+                local_ip="127.0.0.1",
+                local_port=25565,
+                port_type="tcp",
+                tunnel_type="minecraft-java",
+            )
+            assert isinstance(tunnel, PlayitTunnelDto)
+            assert tunnel.id == "tun-new-999"
+
+        ok_del = self._mock_http(200, {"status": "ok", "data": {}})
+        with patch(
+            "app.modules.exposure.infrastructure.playit_api.get_http_client", return_value=ok_del
+        ):
+            assert await PlayitApiClient().delete_tunnel(SECRET_HEX, "tun-new-999") is True
+
+        missing_del = self._mock_http(404, {"status": "error", "data": "not found"})
+        with patch(
+            "app.modules.exposure.infrastructure.playit_api.get_http_client",
+            return_value=missing_del,
+        ):
+            assert await PlayitApiClient().delete_tunnel(SECRET_HEX, "tun-missing") is False
+
+    async def test_error_mapping_allocation_full_auth_and_rate_limit(self) -> None:
+        over_limit = self._mock_http(
+            400,
+            {
+                "status": "error",
+                "data": {"type": "over_limit", "message": "Maximum free tier allocation reached"},
+            },
+        )
+        with (
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.get_http_client",
+                return_value=over_limit,
+            ),
+            pytest.raises(PlayitAllocationFullError),
+        ):
+            await PlayitApiClient().create_tunnel(
+                secret=SECRET_HEX, name="srv", local_ip="127.0.0.1", local_port=25565
+            )
+
+        unauth = self._mock_http(401, {"status": "error", "data": "invalid secret key"})
+        with (
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.get_http_client",
+                return_value=unauth,
+            ),
+            pytest.raises(PlayitAuthError),
+        ):
+            await PlayitApiClient().get_rundata(SECRET_HEX)
+
+        rate_limited = self._mock_http(429)
+        with (
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.get_http_client",
+                return_value=rate_limited,
+            ),
+            pytest.raises(PlayitRateLimitError),
+        ):
+            await PlayitApiClient().list_tunnels(SECRET_HEX)
+
+
+# ===========================================================================
+# PlayitAgentSupervisor Process Lifecycle, Parsing & Resilience
+# ===========================================================================
+
+
+class TestPlayitSupervisorLifecycle:
+    async def test_claim_url_and_secret_extraction_labeled_and_bare_64_hex(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Claim URL extraction sets CLAIM_REQUIRED.
+        claim_ev = asyncio.Event()
+
+        async def _on_status(st: ExposureStatus) -> None:
+            if st == ExposureStatus.CLAIM_REQUIRED:
+                claim_ev.set()
+
+        sup_claim = PlayitAgentSupervisor(run_dir=tmp_path / "claim", health_interval=0.1)
+        proc = _mock_subprocess(
+            stdout_lines=[
+                b"Starting playit agent...\n",
+                b"Claim URL: https://playit.gg/claim/abc123xyz\n",
+            ]
+        )
+        try:
+            with patch("asyncio.create_subprocess_exec", return_value=proc):
+                await sup_claim.start(secret=None, on_status=_on_status)
+                await asyncio.wait_for(claim_ev.wait(), timeout=1.0)
+                assert sup_claim.claim_code == "abc123xyz"
+                assert sup_claim.claim_url == "https://playit.gg/claim/abc123xyz"
+                assert sup_claim.status == ExposureStatus.CLAIM_REQUIRED
+        finally:
+            await sup_claim.stop()
+
+        # 2. Labeled `secret:` and bare 64-hex secret extraction.
+        bare_hex = "d08c824254113c9cccb943435abd2bcb70f54bcb45b56bc8ede3809988d1d88c"
+        for idx, (line, expected) in enumerate(
+            [
+                (
+                    b"secret: my_super_secret_playit_key_1234567890\n",
+                    "my_super_secret_playit_key_1234567890",
+                ),
+                (f"{bare_hex}\n".encode(), bare_hex),
+            ]
+        ):
+            got: list[str] = []
+            sec_ev = asyncio.Event()
+
+            async def _on_secret(sec: str, _got=got, _ev=sec_ev) -> None:
+                _got.append(sec)
+                _ev.set()
+
+            sup = PlayitAgentSupervisor(run_dir=tmp_path / f"sec_{idx}", health_interval=0.1)
+            sec_proc = _mock_subprocess(
+                stdout_lines=[b"https://playit.gg/claim/6cf8d96f0f\n", line]
+            )
+            try:
+                with patch("asyncio.create_subprocess_exec", return_value=sec_proc):
+                    await sup.start(claim_code="6cf8d96f0f", on_secret=_on_secret)
+                    await asyncio.wait_for(sec_ev.wait(), timeout=1.0)
+                    assert got == [expected]
+            finally:
+                await sup.stop()
+
+    @pytest.mark.parametrize(
+        "stream_kwargs",
+        [
+            {"stdout_lines": [b"error: invalid secret or authorization revoked\n"]},
+            {"stderr_lines": [b"error: unauthorized claim expired\n"]},
+        ],
+    )
+    async def test_auth_markers_on_stdout_and_stderr_trigger_reclaim(
+        self, tmp_path: Path, stream_kwargs: dict[str, list[bytes]]
+    ) -> None:
+        reclaim_ev = asyncio.Event()
+
+        async def _on_status(st: ExposureStatus) -> None:
+            if st == ExposureStatus.RECLAIM_REQUIRED:
+                reclaim_ev.set()
+
+        sup = PlayitAgentSupervisor(run_dir=tmp_path / "auth", health_interval=0.1)
+        proc = _mock_subprocess(**stream_kwargs)
+        try:
+            with patch("asyncio.create_subprocess_exec", return_value=proc):
+                await sup.start(secret=b"bad-secret", on_status=_on_status)
+                await asyncio.wait_for(reclaim_ev.wait(), timeout=1.0)
+                assert sup.status == ExposureStatus.RECLAIM_REQUIRED
+        finally:
+            await sup.stop()
+
+    async def test_restart_claim_code_change_missing_binary_and_concurrent_start(
+        self, tmp_path: Path
+    ) -> None:
+        # Restart and claim-code change force fresh subprocess.
+        sup = PlayitAgentSupervisor(run_dir=tmp_path / "restart", health_interval=0.1)
+        p1, p2, p3 = (
+            _mock_subprocess(pid=1001),
+            _mock_subprocess(pid=1002),
+            _mock_subprocess(pid=1003),
+        )
+        try:
+            with patch("asyncio.create_subprocess_exec", side_effect=[p1, p2, p3]):
+                await sup.start(claim_code="code-1")
+                assert sup.pid == 1001
+                await sup.start(claim_code="code-2")
+                assert sup.claim_code == "code-2" and sup.pid == 1002
+                await sup.restart(secret=b"secret-2")
+                assert sup.is_running is True and sup.pid == 1003
+        finally:
+            await sup.stop()
+
+        # Concurrent start calls spawn exactly one process.
+        sup_conc = PlayitAgentSupervisor(run_dir=tmp_path / "conc", health_interval=0.1)
+        try:
+            with patch(
+                "asyncio.create_subprocess_exec", return_value=_mock_subprocess()
+            ) as mock_exec:
+                await asyncio.gather(*(sup_conc.start(secret=b"s") for _ in range(5)))
+                assert sup_conc.is_running is True
+                assert mock_exec.call_count == 1
+        finally:
+            await sup_conc.stop()
+
+        # Missing binary sets ERROR cleanly.
+        sup_missing = PlayitAgentSupervisor(run_dir=tmp_path / "missing", health_interval=0.1)
+        try:
+            with patch(
+                "asyncio.create_subprocess_exec", side_effect=FileNotFoundError("no playit")
+            ):
+                await sup_missing.start(secret=b"s")
+            assert sup_missing.is_running is False
+            assert sup_missing.status == ExposureStatus.ERROR
+            assert "playit binary" in (sup_missing.error_message or "").lower()
+        finally:
+            await sup_missing.stop()
+
+    async def test_reload_reattachment_graceful_cleanup_and_unresponsive_socket(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Reload reattachment without duplicate spawn + graceful shutdown unlinks files.
+        run_dir = tmp_path / "run" / "playit"
+        sup1 = PlayitAgentSupervisor(run_dir=run_dir, health_interval=0.1)
+        sup2 = PlayitAgentSupervisor(run_dir=run_dir, health_interval=0.1)
+        try:
+            with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess(pid=22334)):
+                await sup1.start(secret=b"test-secret-bytes")
+                assert sup1.pid_file_path.read_text().strip() == "22334"
+                assert sup1.secret_file_path.exists()
+
+            with (
+                patch(
+                    "app.modules.exposure.infrastructure.playit_agent._is_pid_alive_and_playit",
+                    return_value=True,
+                ),
+                patch(
+                    "app.modules.exposure.infrastructure.playit_agent._probe_unix_socket",
+                    AsyncMock(return_value=True),
+                ),
+                patch("asyncio.create_subprocess_exec") as mock_exec2,
+            ):
+                assert await sup2.reconcile_startup() is True
+                assert sup2.is_running is True
+                assert sup2.pid == 22334
+                assert sup2.status == ExposureStatus.ACTIVE
+                mock_exec2.assert_not_called()
+
+            await sup1.stop()
+            assert sup1.status == ExposureStatus.STOPPED
+            assert not sup1.pid_file_path.exists()
+            assert not sup1.secret_file_path.exists()
+            assert not sup1.socket_path.exists()
+        finally:
+            if sup1.is_running:
+                await sup1.stop()
+            if sup2.is_running:
+                await sup2.stop()
+
+        # 2. Alive PID with unresponsive socket triggers termination and cleanup.
+        hung_dir = tmp_path / "run" / "hung"
+        hung_dir.mkdir(parents=True)
+        (hung_dir / "agent.pid").write_text("44556", encoding="utf-8")
+        (hung_dir / "agent.sock").touch()
+        sup_hung = PlayitAgentSupervisor(run_dir=hung_dir, health_interval=0.1)
+        with (
+            patch(
+                "app.modules.exposure.infrastructure.playit_agent._is_pid_alive_and_playit",
+                return_value=True,
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_agent._probe_unix_socket",
+                AsyncMock(return_value=False),
+            ),
+            patch.object(sup_hung, "_terminate_pid_direct", new_callable=AsyncMock) as mock_term,
+        ):
+            assert await sup_hung.reconcile_startup() is False
+            mock_term.assert_awaited_once_with(44556)
+            assert not (hung_dir / "agent.pid").exists()
+            assert not (hung_dir / "agent.sock").exists()
+
+    async def test_stale_and_recycled_pid_cleanup(self, tmp_path: Path) -> None:
+        # On Linux /proc/{pid}/cmdline, current pytest PID is alive but NOT playit -> False.
+        if os.name == "posix" and Path(f"/proc/{os.getpid()}/cmdline").exists():
+            assert _is_pid_alive_and_playit(os.getpid()) is False
+
+        run_dir = tmp_path / "run" / "stale"
+        run_dir.mkdir(parents=True)
+        pid_file = run_dir / "agent.pid"
+        secret_file = run_dir / "agent.secret"
+        pid_file.write_text("99999", encoding="utf-8")
+        secret_file.write_text("stale-secret", encoding="utf-8")
+
+        sup = PlayitAgentSupervisor(run_dir=run_dir, health_interval=0.1)
+        with patch(
+            "app.modules.exposure.infrastructure.playit_agent._is_pid_alive_and_playit",
+            return_value=False,
+        ):
+            assert await sup.reconcile_startup() is False
+            assert sup.is_running is False
+            assert not pid_file.exists()
+            assert not secret_file.exists()
+
+    def test_file_lock_mutual_exclusion(self, tmp_path: Path) -> None:
+        lock_path = tmp_path / "test.lock"
+        lock1, lock2 = FileLock(lock_path), FileLock(lock_path)
+
+        assert lock1.acquire(timeout=0.5) is True
+        assert lock2.acquire(timeout=0.05) is False
+        lock1.release()
+        assert lock2.acquire(timeout=0.5) is True
+        lock2.release()
+
+    async def test_reconcile_timeout_permission_error_and_windows_taskkill(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. Bounded startup reconciliation timeout.
+        monkeypatch.setattr(playit_agent_module, "RECONCILE_TIMEOUT_SECONDS", 0.05)
+        sup_to = PlayitAgentSupervisor(run_dir=tmp_path / "to", health_interval=0.1)
+
+        async def _hang() -> bool:
+            await asyncio.sleep(5.0)
+            return True
+
+        with patch.object(sup_to, "_reconcile_startup_internal", side_effect=_hang):
+            assert await asyncio.wait_for(sup_to.reconcile_startup(), timeout=1.0) is False
+
+        # 2. Directory permission error sets ERROR status with actionable message.
+        sup_perm = PlayitAgentSupervisor(run_dir=tmp_path / "uncreatable" / "run")
+        with patch.object(Path, "mkdir", side_effect=PermissionError("Permission denied")):
+            with pytest.raises(PermissionError):
+                await sup_perm.start(secret=b"my-secret")
+            assert sup_perm.status == ExposureStatus.ERROR
+            assert "Permission denied" in (sup_perm.error_message or "")
+
+        # 3. Windows taskkill runs off-loop via asyncio.to_thread.
+        sup_win = PlayitAgentSupervisor(run_dir=tmp_path / "win")
+        with (
+            patch("app.modules.exposure.infrastructure.playit_agent.is_windows", return_value=True),
+            patch("asyncio.to_thread", new_callable=AsyncMock) as mock_to_thread,
+        ):
+            await sup_win._terminate_pid_direct(9999)
+            mock_to_thread.assert_awaited_once()
+
+    async def test_background_callback_survives_gc_and_stop_cancels_tasks(
+        self, tmp_path: Path
+    ) -> None:
+        """ISS-018: strong task refs prevent GC drop; _stop_internal cancels pending tasks."""
+        sup = PlayitAgentSupervisor(run_dir=tmp_path / "gc")
+        received = asyncio.Event()
+        gate = asyncio.Event()
+
+        async def _on_status(_st: ExposureStatus) -> None:
+            await gate.wait()
+            received.set()
+
+        sup._on_status = _on_status
+        sup._set_status(ExposureStatus.ACTIVE)
+        assert len(sup._background_tasks) == 1
+
+        gc.collect()
+        gc.collect()
+        gate.set()
+        await asyncio.wait_for(received.wait(), timeout=1.0)
+        await asyncio.gather(*list(sup._background_tasks))
+        await asyncio.sleep(0)
+        assert len(sup._background_tasks) == 0
+
+        sup._on_status = None
+
+        async def _hang() -> None:
+            await asyncio.sleep(100.0)
+
+        task = sup._spawn_background_task(_hang())
+        assert task in sup._background_tasks
+        await sup._stop_internal()
+        assert task.cancelled()
+        assert len(sup._background_tasks) == 0
+
+    async def test_generate_playit_claim_code_timeout_kills_subprocess(self) -> None:
+        proc = MagicMock(spec=asyncio.subprocess.Process)
+        proc.returncode = None
+        proc.kill = MagicMock()
+        proc.wait = AsyncMock(return_value=-9)
+
+        async def _hang() -> tuple[bytes, bytes]:
+            await asyncio.sleep(5.0)
+            return b"", b""
+
+        proc.communicate = AsyncMock(side_effect=_hang)
+
+        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
+            code, url = await generate_playit_claim_code(timeout=0.02)
+
+        proc.kill.assert_called_once()
+        proc.wait.assert_awaited_once()
+        assert len(code) == 10
+        assert url == f"https://playit.gg/claim/{code}"
+
+
+# ===========================================================================
+# Server Playit Commands, Auto-Adoption & Agent Reset/Remove Teardown
+# ===========================================================================
+
+
+class TestServerPlayitCommands:
+    async def test_multi_server_and_panel_share_single_agent_process(self, tmp_path: Path) -> None:
+        await _seed_claimed_agent()
+        await seed_server("srv-1", "Server 1", tmp_path / "s1", port=25565)
+        await seed_server("srv-2", "Server 2", tmp_path / "s2", port=25566)
+
+        bus = EventBus()
+        en = EnableServerExposureHandler(bus)
+        dis = DisableServerExposureHandler(bus)
+        panel = SetPanelExposureHandler(bus)
+
+        with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()) as mock_exec:
+            r1 = await en.handle(EnableServerExposureCommand(server_id="srv-1"))
+            r2 = await en.handle(EnableServerExposureCommand(server_id="srv-2"))
+            p_res = await panel.handle(
+                SetPanelExposureCommand(method="playit_http", desired_state="ENABLED")
+            )
+            assert r1.success and r2.success and p_res.success
+            assert mock_exec.call_count == 1
+            assert "127.0.0.1:25565" in r1.data["targets"][0]["setup_instructions"]
+            assert r1.data["targets"][0]["dashboard_url"] == "https://playit.gg/manage"
+
+            # Disabling srv-1 and panel keeps agent running while srv-2 is active.
+            await dis.handle(DisableServerExposureCommand(server_id="srv-1"))
+            await panel.handle(SetPanelExposureCommand(method="none", desired_state="DISABLED"))
+            sup = get_playit_supervisor()
+            assert sup.is_running is True
+
+            # Disabling final server stops the shared host agent.
+            await dis.handle(DisableServerExposureCommand(server_id="srv-2"))
+            assert sup.is_running is False
+            assert sup.status == ExposureStatus.STOPPED
+            async with UnitOfWork() as uow:
+                assert (
+                    await SQLHostAgentRepository(uow.session).get()
+                ).desired_agent_running is False
+
+    async def test_unclaimed_target_and_manual_public_address_validation(
+        self, tmp_path: Path
+    ) -> None:
+        await seed_server("srv-addr", "Addr", tmp_path / "a", port=25565)
+        bus = EventBus()
+
+        with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()):
+            res = await EnableServerExposureHandler(bus).handle(
+                EnableServerExposureCommand(server_id="srv-addr")
+            )
+            assert res.data["aggregate_status"] == "CLAIM_REQUIRED"
+            assert res.data["targets"][0]["error_code"] == "CLAIM_REQUIRED"
+
+        target_id = res.data["targets"][0]["id"]
+        upd = UpdateExposureTargetHandler(bus)
+        ok = await upd.handle(
+            UpdateExposureTargetCommand(
+                server_id="srv-addr", target_id=target_id, public_address="mc.playit.gg:12345"
+            )
+        )
+        assert ok.data["public_address"] == "mc.playit.gg:12345"
+
+        with pytest.raises(ValidationError):
+            await upd.handle(
+                UpdateExposureTargetCommand(
+                    server_id="srv-addr",
+                    target_id=target_id,
+                    public_address="invalid address with spaces!!!",
+                )
+            )
+
+    async def test_claimed_secret_handler_and_status_enum_persistence(self, tmp_path: Path) -> None:
+        await seed_server("srv-enum", "Enum", tmp_path / "e", port=25565)
+        secret_hex = "d08c824254113c9cccb943435abd2bcb70f54bcb45b56bc8ede3809988d1d88c"
+
+        with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()):
+            await _handle_playit_claimed_secret(secret_hex)
+            sup = get_playit_supervisor()
+            assert sup.is_running is True
+            assert sup._secret_file is not None
+            assert sup._secret_file.read_bytes() == secret_hex.encode("utf-8")
+
+        # F-04 regression: _persist_playit_status maps ExposureStatus.ACTIVE -> RUNNING cleanly.
+        assert (
+            exposure_status_to_process_status(ExposureStatus.ACTIVE) == AgentProcessStatus.RUNNING
+        )
+        assert (
+            exposure_status_to_process_status(ExposureStatus.RECLAIM_REQUIRED)
+            == AgentProcessStatus.ERROR
+        )
+        await _persist_playit_status(ExposureStatus.ACTIVE)
+        async with UnitOfWork() as uow:
+            agent = await SQLHostAgentRepository(uow.session).get()
+            assert agent.is_claimed is True
+            assert agent.process_status == AgentProcessStatus.RUNNING
+
+    async def test_server_playit_tunnel_create_delete_and_reconcile_auto_adoption(
+        self, tmp_path: Path
+    ) -> None:
+        await _seed_claimed_agent()
+        await seed_server("srv-mc", "MC", tmp_path / "mc", port=25565)
+        await seed_server("srv-adopt", "Adopt", tmp_path / "ad", port=25566)
+        bus = EventBus()
+        en = EnableServerExposureHandler(bus)
+        dis = DisableServerExposureHandler(bus)
+
+        created = PlayitTunnelDto(
+            id="tun-srv-mc",
+            name="onx-srv-mc-java",
+            display_address="mc-play.at.ply.gg:25565",
+            port_type="tcp",
+            local_ip="127.0.0.1",
+            local_port=25565,
+        )
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(return_value=PlayitRundataDto("a", "s", "r", [])),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
+                AsyncMock(return_value=created),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(return_value=True),
+            ) as mock_del,
+        ):
+            r_en = await en.handle(EnableServerExposureCommand(server_id="srv-mc"))
+            assert r_en.data["aggregate_status"] == "ACTIVE"
+            assert r_en.data["targets"][0]["public_address"] == "mc-play.at.ply.gg:25565"
+
+            r_dis = await dis.handle(DisableServerExposureCommand(server_id="srv-mc"))
+            assert r_dis.data["aggregate_status"] == "DISABLED"
+            mock_del.assert_awaited_once_with("valid-agent-secret", "tun-srv-mc")
+
+        # Auto-adoption: creation failure -> STARTING/PENDING; reconcile adopts manual tunnel.
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(return_value=PlayitRundataDto("a", "s", "r", [])),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
+                AsyncMock(side_effect=RuntimeError("API offline")),
+            ),
+        ):
+            pending = await en.handle(EnableServerExposureCommand(server_id="srv-adopt"))
+            assert pending.data["targets"][0]["status"] == "STARTING"
+            assert pending.data["targets"][0]["error_code"] == "PLAYIT_TUNNEL_CREATION_PENDING"
+
+        discovered = PlayitRundataDto(
+            agent_id="a",
+            agent_type="s",
+            account_status="ready",
+            tunnels=[
+                PlayitTunnelDto(
+                    id="tun-discovered-99",
+                    name="custom-dash-tunnel",
+                    display_address="dash-play.at.ply.gg:25566",
+                    port_type="tcp",
+                    local_ip="127.0.0.1",
+                    local_port=25566,
+                )
+            ],
+        )
+        with patch(
+            "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+            AsyncMock(return_value=discovered),
+        ):
+            await _reconcile_playit_tunnels()
+
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-adopt")
+            assert exp is not None
+            assert exp.aggregate_status == ExposureStatus.ACTIVE
+            assert exp.targets[0].playit_tunnel_id == "tun-discovered-99"
+            assert exp.targets[0].public_address == "dash-play.at.ply.gg:25566"
+
+    async def test_reset_and_remove_credentials_handlers_stop_supervisor(self) -> None:
+        bus = EventBus()
+        sup = get_playit_supervisor()
+        sup.stop = AsyncMock()  # type: ignore[method-assign]
+
+        r1 = await ResetAgentHandler(bus).handle(ResetAgentCommand())
+        assert r1.success is True
+        assert sup.stop.await_count == 1
+
+        r2 = await RemoveCredentialsHandler(bus).handle(RemoveCredentialsCommand())
+        assert r2.success is True
+        assert sup.stop.await_count == 2

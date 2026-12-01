@@ -5,7 +5,7 @@ import {
   initPrePaintAttributes,
 } from "./storageKeys";
 
-describe("Pre-paint Persistence (Task 1 Regression Test)", () => {
+describe("Pre-paint theme and skin persistence", () => {
   beforeEach(() => {
     localStorage.clear();
     document.documentElement.removeAttribute("data-mode");

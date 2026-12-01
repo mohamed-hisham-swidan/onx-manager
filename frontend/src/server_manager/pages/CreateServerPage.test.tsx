@@ -326,10 +326,10 @@ describe("CreateServerPage Configuration step", () => {
     await user.click(await screen.findByRole("button", { name: /Paper/i }));
     await user.click(await screen.findByRole("button", { name: "1.21.1" }));
 
-    expect(await screen.findByText("Runtime Provider")).toBeInTheDocument();
+    expect(await screen.findByText("Server Runtime")).toBeInTheDocument();
     const dockerBtn = screen.getByRole("button", { name: /Docker Container/i });
     expect(dockerBtn).toBeDisabled();
-    expect(screen.getByText("Docker daemon not detected")).toBeInTheDocument();
+    expect(screen.getByText("Docker not running")).toBeInTheDocument();
     expect(screen.getByTestId("docker-provider-card")).toBeDisabled();
     expect(screen.queryByRole("button", { name: /Host Process/i })).not.toBeInTheDocument();
   });
@@ -342,7 +342,7 @@ describe("CreateServerPage Configuration step", () => {
     await user.click(await screen.findByRole("button", { name: /Paper/i }));
     await user.click(await screen.findByRole("button", { name: "1.21.1" }));
 
-    expect(await screen.findByText("Runtime Provider")).toBeInTheDocument();
+    expect(await screen.findByText("Server Runtime")).toBeInTheDocument();
     const dockerBtn = screen.getByRole("button", { name: /Docker Container/i });
     expect(dockerBtn).not.toBeDisabled();
     await user.click(dockerBtn);
@@ -358,7 +358,7 @@ describe("CreateServerPage Configuration step", () => {
     // Next to Review
     await user.click(screen.getByRole("button", { name: "Next" }));
 
-    // Review step shows Runtime Provider as Docker Container
+    // Review step shows Server Runtime as Docker Container
     expect(await screen.findByText("Review & Create")).toBeInTheDocument();
     expect(screen.getByText("Docker Container")).toBeInTheDocument();
     expect(screen.getByText("Mode")).toBeInTheDocument();
@@ -384,7 +384,7 @@ describe("CreateServerPage Configuration step", () => {
     await user.click(await screen.findByRole("button", { name: /Paper/i }));
     await user.click(await screen.findByRole("button", { name: "1.21.1" }));
 
-    expect(await screen.findByText("Runtime Provider")).toBeInTheDocument();
+    expect(await screen.findByText("Server Runtime")).toBeInTheDocument();
     const dockerCard = screen.getByTestId("docker-provider-card");
     expect(dockerCard).not.toBeDisabled();
     expect(screen.queryByRole("button", { name: /Host Process/i })).not.toBeInTheDocument();
@@ -897,7 +897,7 @@ describe("CreateServerPage sequential naming, stepper, and optional add-ons step
     expect(card).toHaveTextContent("16 blocks");
 
     const note = screen.getByTestId("review-what-happens-note");
-    expect(note).toHaveTextContent(/Downloads Purpur 1\.21\.11, verifies checksum/i);
+    expect(note).toHaveTextContent(/Downloads Purpur 1\.21\.11 and verifies the file/i);
 
     expect(screen.queryAllByRole("button", { name: /^Edit$/i })).toHaveLength(0);
   });

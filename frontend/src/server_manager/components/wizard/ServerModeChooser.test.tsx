@@ -13,7 +13,7 @@ describe("ServerModeChooser", () => {
     expect(simpleCard).toBeInTheDocument();
     expect(screen.getByText("Simple")).toBeInTheDocument();
     expect(
-      screen.getByText("Git-free server. Recommended for most servers."),
+      screen.getByText("Standard server folders with no extra setup. Recommended for most servers."),
     ).toBeInTheDocument();
     expect(screen.getByText("Active")).toBeInTheDocument();
   });
@@ -77,10 +77,10 @@ describe("ServerModeChooser", () => {
     const advancedCard = screen.getByTestId("server-mode-advanced");
     expect(advancedCard).toBeInTheDocument();
     expect(screen.getByText("Advanced")).toBeInTheDocument();
-    expect(screen.getByText("POSIX Advanced")).toBeInTheDocument();
+    expect(screen.getByText("Git & Versioning")).toBeInTheDocument();
     expect(
       screen.getByText(
-        "Git-backed server with branches, safe upgrades, and commit history.",
+        "Save server snapshots, test changes safely, and roll back anytime.",
       ),
     ).toBeInTheDocument();
     // Simple card should show Active badge when value="simple"

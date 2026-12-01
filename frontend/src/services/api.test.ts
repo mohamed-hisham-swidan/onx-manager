@@ -208,7 +208,7 @@ describe("createApiClient", () => {
     expect(result).toEqual({ server_id: "s1", status: "provisioning" });
   });
 
-  it("ISS-062: listServerFiles and deleteServerFile call /files endpoint without trailing slash", async () => {
+  it("listServerFiles and deleteServerFile call /files endpoint without trailing slash", async () => {
     vi.mocked(fetch).mockImplementationOnce(mockFetch([]));
     await api.listServerFiles("s1");
     expect(fetch).toHaveBeenCalledWith(
@@ -300,13 +300,13 @@ describe("createApiClient", () => {
     );
   });
 
-  it("ISS-043: createAuthenticatedApi returns a shared singleton instance across callers", () => {
+  it("createAuthenticatedApi returns a shared singleton instance across callers", () => {
     const client1 = createAuthenticatedApi();
     const client2 = createAuthenticatedApi();
     expect(client1).toBe(client2);
   });
 
-  it("ISS-043: concurrent 401s on shared client execute only ONE refresh call and all succeed", async () => {
+  it("concurrent 401s on shared client execute only ONE refresh call and all succeed", async () => {
     let token = "expired-token";
     const onRefresh = vi.fn(async () => {
       token = "fresh-token";
@@ -347,7 +347,7 @@ describe("createApiClient", () => {
     expect(res2).toEqual({ status: "ok" });
   });
 
-  it("ISS-055: proactive refresh triggers before request when token is expired/near-expiry", async () => {
+  it("proactive refresh triggers before request when token is expired/near-expiry", async () => {
     let token: string | null = "stale-token";
     const onRefresh = vi.fn(async () => {
       token = "fresh-proactive-token";
@@ -377,7 +377,7 @@ describe("createApiClient", () => {
     expect(res).toEqual({ status: "ok" });
   });
 
-  it("ISS-054: formats FastAPI 422 validation error array into a readable message", async () => {
+  it("formats FastAPI 422 validation error array into a readable message", async () => {
     const errorBody = {
       detail: [
         { loc: ["body", "name"], msg: "Field required", type: "missing" },
@@ -583,7 +583,7 @@ describe("createApiClient", () => {
     );
   });
 
-  // P4-3 / P4-4 Branch Runs, Port Sets & Data Templates
+  // Branch Runs, Port Sets & Data Templates
   it("listDataTemplates sends GET to /versioning/data-templates", async () => {
     vi.mocked(fetch).mockImplementationOnce(mockFetch([{ id: "tpl-1", name: "seed-1" }]));
     const result = await api.listDataTemplates("s1");
@@ -699,7 +699,7 @@ describe("createApiClient", () => {
     expect(url).toContain("branch=feat-trial");
   });
 
-  // P5-3 / P5-4 GitHub Sync
+  // GitHub Sync
   it("getGitHubStatus sends GET to the encoded server github path", async () => {
     vi.mocked(fetch).mockImplementationOnce(mockFetch({ server_id: "srv/1", connected: false }));
     await api.getGitHubStatus("srv/1");
@@ -837,7 +837,7 @@ describe("createApiClient", () => {
     );
   });
 
-  // P7-3 backups tier filtering
+  // Backups tier filtering
   it("listBackups passes tier query parameter", async () => {
     vi.mocked(fetch).mockImplementationOnce(mockFetch([]));
     await api.listBackups(undefined, "tier_2");
@@ -869,7 +869,7 @@ describe("createApiClient", () => {
     );
   });
 
-  // P7-3 conversion endpoints
+  // Server mode conversion endpoints
   it("convertToAdvanced calls POST /api/v1/servers/:id/convert/to-advanced", async () => {
     const res = { server_id: "s1", mode: "advanced", main_commit_sha: "sha-1", backup_id: "bkp-1", cas_ingested: 3 };
     vi.mocked(fetch).mockImplementationOnce(mockFetch(res));

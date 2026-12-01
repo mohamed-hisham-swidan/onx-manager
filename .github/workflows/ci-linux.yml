@@ -68,10 +68,10 @@ jobs:
       fail-fast: false
       matrix:
         shard:
-          - name: app-api
-            args: "tests/api tests/application tests/auth tests/integration tests/tasks"
-          - name: core-unit-infra
-            args: "--ignore=tests/api --ignore=tests/application --ignore=tests/auth --ignore=tests/integration --ignore=tests/tasks tests"
+          - name: domains-core
+            args: "--ignore=tests/versioning tests"
+          - name: versioning
+            args: "tests/versioning"
     defaults:
       run:
         working-directory: backend

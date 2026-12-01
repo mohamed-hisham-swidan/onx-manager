@@ -47,7 +47,7 @@ const ALLOWLIST: Record<string, AllowlistEntry> = {
   "components/ui/LoaderBadge.tsx": {
     maxHex: 0,
     maxPalette: 60,
-    reason: "Vanilla loader badge style variants (teal, purple, sky) tested in LoaderBadge.test.tsx",
+    reason: "Vanilla loader badge semantic color variants (teal, purple, sky)",
   },
 
   // Brand Assets & Visual Identity

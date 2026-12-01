@@ -1,4 +1,4 @@
-"""Consolidated tests for safe archive restore, two-tier restore, pending restores, and tar safety."""
+"""Tests for safe archive restore, two-tier restore, pending restores, and tar safety."""
 
 from __future__ import annotations
 
@@ -912,3 +912,121 @@ class TestTwoTierRestore:
                 backup_id="t1-swapfail",
             )
         assert (server_dir / "world" / "level.dat").read_bytes() == b"original-world"
+
+
+@pytest.mark.asyncio
+async def test_pre_restore_rollback_copy_off_loop_and_stopped_stale_external_id(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.core.event_bus import EventBus
+    from app.core.persistence.db import database
+    from app.modules.backup.application.commands.restore_backup import (
+        RestoreBackupCommand,
+        RestoreBackupHandler,
+    )
+    from app.modules.backup.application.two_tier_restore import cleanup_pre_restore_backups
+    from app.modules.backup.domain.aggregate import BackupJob
+    from app.modules.backup.infrastructure.repository import SQLBackupRepository
+    from app.modules.server.domain.aggregate import Server
+    from app.modules.server.domain.value_objects import (
+        JavaArguments,
+        LocationType,
+        MemoryAllocation,
+        PortNumber,
+        ServerDeployment,
+        ServerProperties,
+        ServerType,
+    )
+    from app.modules.server.infrastructure.models import ServerModel
+    from app.modules.server.infrastructure.providers.base import ServerRuntimeStatus
+    from app.modules.server.infrastructure.repository import SQLServerRepository
+    from app.modules.shared.value_objects import BackupJobId, MinecraftVersion, ServerId
+
+    server_dir = tmp_path / "servers" / "srv-pre"
+    (server_dir / "world").mkdir(parents=True)
+    (server_dir / "world" / "level.dat").write_bytes(b"v1-original")
+    (server_dir / "server.properties").write_text("motd=V1\n", encoding="utf-8")
+
+    snap = await create_tier1_snapshot(
+        server_id="srv-pre",
+        server_dir=server_dir,
+        snapshots_root=tmp_path / "snaps",
+        backup_id="bak-v1",
+    )
+    (server_dir / "world" / "level.dat").write_bytes(b"v2-before-restore")
+
+    with patch(
+        "app.modules.backup.application.two_tier_restore.asyncio.to_thread",
+        wraps=asyncio.to_thread,
+    ) as spy_to_thread:
+        res = await restore_tier1_snapshot(
+            server_id="srv-pre",
+            server_dir=server_dir,
+            snapshot_dir=Path(snap.snapshot_dir),
+            backup_id="bak-v1",
+        )
+        assert spy_to_thread.await_count >= 1
+
+    assert res.restored_files >= 1
+    assert (server_dir / "world" / "level.dat").read_bytes() == b"v1-original"
+
+    retained = list((tmp_path / "servers").glob(".onx-pre-restore-srv-pre-*"))
+    assert len(retained) == 1
+    assert (retained[0] / "world" / "level.dat").read_bytes() == b"v2-before-restore"
+    assert cleanup_pre_restore_backups("srv-pre", server_dir) == 1
+    assert list((tmp_path / "servers").glob(".onx-pre-restore-srv-pre-*")) == []
+
+    # Stopped server with stale external_id restores immediately rather than deferring
+    assert database._session_factory is not None
+    async with database._session_factory() as sess:
+        srv = Server.create(
+            server_id=ServerId("srv-stale"),
+            name="Stale",
+            server_type=ServerType.PAPER,
+            minecraft_version=MinecraftVersion.parse("1.21.1"),
+            memory=MemoryAllocation(1024, 2048),
+            java_args=JavaArguments(),
+            properties=ServerProperties(port=PortNumber(25565)),
+            deployment=ServerDeployment(
+                location_type=LocationType.LOCAL,
+                root_path=str(tmp_path / "servers" / "srv-stale"),
+                working_directory=".",
+            ),
+        )
+        srv.start()
+        srv.mark_running(pid=999999, port=25565, external_id="onx-stale-container")
+        srv.stop(reason="test")
+        srv.mark_stopped()
+        srv.collect_events()
+        await SQLServerRepository(sess).save(srv)
+        row = await sess.get(ServerModel, "srv-stale")
+        assert row is not None
+        row.external_id = "onx-stale-container"
+        job = BackupJob.create(backup_id=BackupJobId("bak-stale"), server_id=ServerId("srv-stale"))
+        job.mark_completed(size_bytes=123, checksum="abc", storage_path="bak.tar.gz.enc")
+        await SQLBackupRepository(sess).save_job(job)
+        await sess.commit()
+
+    fake_provider = MagicMock()
+    fake_provider.status = AsyncMock(return_value=ServerRuntimeStatus.STOPPED)
+    with (
+        patch(
+            "app.modules.server.infrastructure.providers.provider_factory.get",
+            return_value=fake_provider,
+        ),
+        patch(
+            "app.modules.backup.application.commands.restore_backup._port_is_listening",
+            return_value=False,
+        ),
+        patch(
+            "app.modules.backup.application.commands.restore_backup.perform_safe_restore",
+            AsyncMock(return_value=["world"]),
+        ),
+    ):
+        cmd_res = await RestoreBackupHandler(EventBus()).handle(
+            RestoreBackupCommand(backup_id="bak-stale")
+        )
+    assert cmd_res.success is True and cmd_res.data["deferred"] is False

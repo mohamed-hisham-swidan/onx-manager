@@ -1,0 +1,1069 @@
+"""Server exposure tests: API & grants, derived state, SSRF probe, UoW, and multi-target ports."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from app.api.v1.routers.exposure import (
+    _is_blocked_ssrf_probe_host,
+    _parse_probe_host_port,
+    delete_server_port,
+    remove_server_exposure,
+)
+from app.core.command_bus import CommandBus, CommandResult
+from app.core.config import init_active_panel_bind
+from app.core.event_bus import EventBus
+from app.core.exceptions import InvalidValueError, MCSError, NotFoundError
+from app.core.persistence.db import database
+from app.core.persistence.unit_of_work import UnitOfWork
+from app.modules.exposure.application import commands as exposure_commands
+from app.modules.exposure.application.commands import (
+    CreateExposureTargetCommand,
+    CreateExposureTargetHandler,
+    DeleteServerPortCommand,
+    DeleteServerPortHandler,
+    DisableServerExposureCommand,
+    DisableServerExposureHandler,
+    EnableServerExposureCommand,
+    EnableServerExposureHandler,
+    ReconcileExposureCommand,
+    ReconcileExposureHandler,
+    RegisterServerPortCommand,
+    RegisterServerPortHandler,
+    SetPanelExposureCommand,
+    SetPanelExposureHandler,
+    SetServerExposureCommand,
+    SetServerExposureHandler,
+    StopAllExposuresCommand,
+    StopAllExposuresHandler,
+    _fold_aggregate,
+    compute_desired_agent_running,
+)
+from app.modules.exposure.application.queries import (
+    GetServerExposureHandler,
+    GetServerExposureQuery,
+    ListExposureTargetsHandler,
+    ListExposureTargetsQuery,
+    ListServerPortsHandler,
+    ListServerPortsQuery,
+)
+from app.modules.exposure.domain.aggregate import ServerExposure, ServerExposureTarget
+from app.modules.exposure.domain.exceptions import (
+    DuplicateTargetError,
+    InvalidServiceTypeError,
+    MethodProtocolIncompatibleError,
+    PortAlreadyRegisteredError,
+    UnregisteredPortError,
+)
+from app.modules.exposure.domain.value_objects import (
+    DesiredState,
+    ExposureMethod,
+    ExposureStatus,
+    ServiceType,
+    TargetProtocol,
+)
+from app.modules.exposure.infrastructure.cloudflare import TunnelProvisionResult
+from app.modules.exposure.infrastructure.cloudflared import (
+    get_cloudflared_supervisor,
+    reset_cloudflared_supervisor,
+    reset_server_cloudflared_supervisors,
+)
+from app.modules.exposure.infrastructure.models import ServerExposureGrantModel
+from app.modules.exposure.infrastructure.playit_agent import (
+    get_playit_supervisor,
+    reset_playit_supervisor,
+)
+from app.modules.exposure.infrastructure.repository import (
+    SQLHostAgentRepository,
+    SQLServerExposureRepository,
+)
+from app.modules.exposure.infrastructure.upnp import UPnPResult
+from tests.helpers import (
+    bearer_header,
+    open_test_client,
+    seed_api_key,
+    seed_server,
+    seed_system_state,
+    seed_user,
+)
+
+
+class _FakeCloudflareClient:
+    def __init__(self) -> None:
+        self.ingresses: list[tuple[str, list[dict[str, str]]]] = []
+        self.cnames: list[tuple[str, str]] = []
+
+    async def create_named_tunnel(self, name: str) -> TunnelProvisionResult:
+        _ = name
+        return TunnelProvisionResult(tunnel_id="tun-srv-multi", token="tun-token-xyz")
+
+    async def configure_ingress(self, tunnel_id: str, ingress: list[dict[str, str]]) -> None:
+        self.ingresses.append((tunnel_id, ingress))
+
+    async def create_cname(self, hostname: str, tunnel_id: str) -> str:
+        self.cnames.append((hostname, tunnel_id))
+        return "dns-srv-multi"
+
+
+class _FakeServerSupervisor:
+    def __init__(self) -> None:
+        self.starts: list[bytes] = []
+        self.stops = 0
+        self.is_running = False
+
+    async def start(self, token: bytes, *, on_status=None) -> None:
+        _ = on_status
+        self.starts.append(token)
+        self.is_running = True
+
+    async def stop(self) -> None:
+        self.stops += 1
+        self.is_running = False
+
+
+class _FakeUPnPService:
+    def __init__(self) -> None:
+        self.attempts: list[dict[str, object]] = []
+        self.deletions: list[dict[str, object]] = []
+
+    async def attempt_mapping(
+        self,
+        internal_port: int,
+        requested_external_port: int,
+        description: str,
+        protocol: str = "TCP",
+    ) -> UPnPResult:
+        self.attempts.append(
+            {
+                "internal_port": internal_port,
+                "requested_external_port": requested_external_port,
+                "description": description,
+                "protocol": protocol,
+            }
+        )
+        return UPnPResult(
+            success=True,
+            external_ip="198.51.100.1",
+            external_port=requested_external_port,
+            internal_port=internal_port,
+        )
+
+    async def delete_mapping(self, port: int, protocol: str = "TCP") -> bool:
+        self.deletions.append({"port": port, "protocol": protocol})
+        return True
+
+
+def _mock_subprocess(pid: int = 99999) -> AsyncMock:
+    proc = AsyncMock()
+    proc.pid = pid
+    proc.returncode = None
+    proc.wait = AsyncMock(return_value=0)
+    proc.terminate = MagicMock()
+    proc.kill = MagicMock()
+    proc.stdout = AsyncMock(readline=AsyncMock(return_value=b""))
+    proc.stderr = AsyncMock(readline=AsyncMock(return_value=b""))
+    return proc
+
+
+@pytest.fixture(autouse=True)
+async def _isolate_server_exposure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MCS_BACKUP_ENCRYPTION_KEY_PATH", str(tmp_path / "backup_key.bin"))
+    init_active_panel_bind("127.0.0.1", 8000)
+
+    await get_cloudflared_supervisor().stop()
+    await get_playit_supervisor().stop()
+    reset_cloudflared_supervisor()
+    reset_playit_supervisor()
+    reset_server_cloudflared_supervisors()
+
+    killed_pids: set[int] = set()
+
+    def _fake_kill(pid: int, sig: int) -> None:
+        if sig == 0:
+            if pid in killed_pids:
+                raise ProcessLookupError(pid)
+            return
+        killed_pids.add(pid)
+
+    with (
+        patch("os.kill", side_effect=_fake_kill),
+        patch("os.killpg", create=True),
+        patch("os.getpgid", return_value=99999, create=True),
+    ):
+        yield
+        await get_cloudflared_supervisor().stop()
+        await get_playit_supervisor().stop()
+
+    reset_cloudflared_supervisor()
+    reset_playit_supervisor()
+    reset_server_cloudflared_supervisors()
+
+
+async def _grant_exposure(
+    server_id: str, user_id: str, *, can_manage: bool, can_view: bool
+) -> None:
+    assert database._session_factory is not None
+    now = datetime.now(UTC)
+    async with database._session_factory() as session:
+        session.add(
+            ServerExposureGrantModel(
+                id=uuid.uuid4().hex,
+                server_id=server_id,
+                user_id=user_id,
+                can_manage=can_manage,
+                can_view=can_view,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        await session.commit()
+
+
+async def _seed_claimed_agent() -> None:
+    ciphertext = exposure_commands._panel_encryption().encrypt(b"valid-agent-secret")
+    assert database._session_factory is not None
+    async with database._session_factory() as session:
+        repo = SQLHostAgentRepository(session)
+        agent = await repo.get()
+        agent.store_secret(ciphertext)
+        await repo.save(agent)
+        await session.commit()
+
+
+# ===========================================================================
+# Exposure API: Host Agent Endpoints, Server Grants & RBAC, End-to-End Flows
+# ===========================================================================
+
+
+class TestExposureApiAndGrants:
+    async def test_agent_endpoints_permissions_claim_conflict_and_lifecycle(self) -> None:
+        await seed_system_state()
+        await seed_user("u-owner", "owner", role="owner")
+        await seed_user("u-admin", "admin", role="admin")
+        owner = bearer_header("u-owner")
+        cred_mgr = await seed_api_key("u-admin", ["exposure.credentials.manage"])
+
+        with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()):
+            async with open_test_client() as ac:
+                status_resp = await ac.get("/api/v1/exposure/agent", headers=cred_mgr)
+                assert status_resp.status_code == 200
+                sdata = status_resp.json()
+                assert sdata["claimed"] is False
+                assert sdata["claim_active"] is False
+                assert "secret_ciphertext" not in sdata
+
+                # Claim is owner-only.
+                assert (
+                    await ac.post("/api/v1/exposure/agent/claim", headers=cred_mgr)
+                ).status_code == 403
+
+                claim1 = await ac.post("/api/v1/exposure/agent/claim", headers=owner)
+                assert claim1.status_code == 201
+                assert claim1.json()["claim_code"]
+                assert claim1.json()["claim_url"]
+                assert "expires_at" in claim1.json()
+
+                # Second claim while active returns 409 CLAIM_ACTIVE.
+                claim2 = await ac.post("/api/v1/exposure/agent/claim", headers=owner)
+                assert claim2.status_code == 409
+                assert claim2.json()["error_code"] == "CLAIM_ACTIVE"
+
+                reset = await ac.post("/api/v1/exposure/agent/reset", headers=owner)
+                assert reset.status_code == 200
+                assert reset.json()["claimed"] is False
+
+                remove = await ac.post("/api/v1/exposure/credentials/remove", headers=owner)
+                assert remove.status_code == 200
+                assert remove.json()["success"] is True
+
+                reconcile = await ac.post("/api/v1/exposure/agent/reconcile", headers=cred_mgr)
+                assert reconcile.status_code == 200
+                assert reconcile.json()["reconciled"] is True
+
+                stop_all = await ac.post("/api/v1/exposure/stop-all", headers=owner)
+                assert stop_all.status_code == 200
+                assert stop_all.json()["disabled_count"] == 0
+
+    async def test_server_exposure_grant_enforcement_and_owner_flow(self, tmp_path: Path) -> None:
+        await seed_system_state()
+        await seed_user("u-owner", "owner", role="owner")
+        await seed_user("u-stranger", "stranger", role="member")
+        await seed_user("u-grantee", "grantee", role="server_admin")
+        await seed_server(
+            "srv-api-1", "API Server", tmp_path / "srv1", port=25565, owner_id="u-owner"
+        )
+        await seed_server(
+            "srv-deny", "Deny Server", tmp_path / "srv2", port=25575, owner_id="u-owner"
+        )
+
+        owner = bearer_header("u-owner")
+        stranger = await seed_api_key("u-stranger", ["server.{id}.exposure"])
+        grantee = await seed_api_key(
+            "u-grantee", ["server.{id}.exposure", "server.{id}.exposure.view"]
+        )
+        await _grant_exposure("srv-api-1", "u-grantee", can_manage=True, can_view=True)
+
+        with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()):
+            async with open_test_client() as ac:
+                # Stranger without grant is denied.
+                assert (
+                    await ac.get("/api/v1/servers/srv-api-1/exposure", headers=stranger)
+                ).status_code == 403
+
+                # Grant holder can create target and view exposure.
+                assert (
+                    await ac.post("/api/v1/servers/srv-api-1/exposure/targets", headers=grantee)
+                ).status_code == 201
+                assert (
+                    await ac.get("/api/v1/servers/srv-api-1/exposure", headers=grantee)
+                ).status_code == 200
+
+                # Owner lifecycle: enable -> get -> list -> patch disable -> delete -> 404.
+                en = await ac.put(
+                    "/api/v1/servers/srv-api-1/exposure",
+                    json={"method": "playit", "desired_state": "ENABLED"},
+                    headers=owner,
+                )
+                assert en.status_code == 200
+                assert en.json()["aggregate_status"] == "CLAIM_REQUIRED"
+                assert en.json()["targets"][0]["local_port"] == 25565
+
+                listed = await ac.get("/api/v1/servers/srv-api-1/exposure/targets", headers=owner)
+                assert listed.status_code == 200
+                assert len(listed.json()) == 1
+
+                patched = await ac.patch(
+                    "/api/v1/servers/srv-api-1/exposure",
+                    json={"desired_state": "DISABLED"},
+                    headers=owner,
+                )
+                assert patched.status_code == 200
+                assert patched.json()["desired_state"] == "DISABLED"
+
+                deleted = await ac.delete("/api/v1/servers/srv-api-1/exposure", headers=owner)
+                assert deleted.status_code == 204
+
+                missing = await ac.get("/api/v1/servers/nonexistent/exposure", headers=owner)
+                assert missing.status_code == 404
+
+                # Server on deny-listed RCON port 25575 is rejected with 422.
+                deny = await ac.post("/api/v1/servers/srv-deny/exposure/targets", headers=owner)
+                assert deny.status_code == 422
+
+    async def test_server_exposure_api_auto_target_port_forward_and_cloudflare_tcp(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await seed_system_state()
+        await seed_user("u-owner", "owner", role="owner")
+        await seed_server("srv-pf", "PF Server", tmp_path / "pf", port=25565, owner_id="u-owner")
+        await seed_server("srv-cf", "CF Server", tmp_path / "cf", port=25566, owner_id="u-owner")
+        owner = bearer_header("u-owner")
+
+        async with open_test_client() as ac:
+            # Port forward enable auto-creates Java target when none exist; disable deletes mapping.
+            mock_upnp = UPnPResult(
+                success=True,
+                external_ip="198.51.100.4",
+                external_port=25565,
+                internal_port=25565,
+            )
+            with patch(
+                "app.modules.exposure.application.commands.AsyncUPnPService.attempt_mapping",
+                AsyncMock(return_value=mock_upnp),
+            ):
+                resp = await ac.put(
+                    "/api/v1/servers/srv-pf/exposure",
+                    json={"method": "port_forward", "desired_state": "ENABLED"},
+                    headers=owner,
+                )
+                assert resp.status_code == 200
+                assert resp.json()["aggregate_status"] == "ACTIVE"
+                assert resp.json()["targets"][0]["public_address"] == "198.51.100.4:25565"
+
+            with patch(
+                "app.modules.exposure.application.commands.AsyncUPnPService.delete_mapping",
+                AsyncMock(return_value=True),
+            ) as mock_del:
+                dis = await ac.patch(
+                    "/api/v1/servers/srv-pf/exposure",
+                    json={"desired_state": "DISABLED"},
+                    headers=owner,
+                )
+                assert dis.status_code == 200
+                assert dis.json()["aggregate_status"] == "DISABLED"
+                mock_del.assert_awaited_once()
+
+            # Cloudflare TCP requires warning acknowledgment (422 WARNING_NOT_ACKNOWLEDGED).
+            warn_resp = await ac.put(
+                "/api/v1/servers/srv-cf/exposure",
+                json={
+                    "method": "cloudflare_tcp",
+                    "desired_state": "ENABLED",
+                    "cloudflare_token": "cf-token-123",
+                    "hostname": "play.example.com",
+                },
+                headers=owner,
+            )
+            assert warn_resp.status_code == 422
+            assert warn_resp.json()["error_code"] == "WARNING_NOT_ACKNOWLEDGED"
+            assert "Modflared" in warn_resp.json()["error"]
+
+            # Cloudflare TCP roundtrip enable/disable.
+            sup = _FakeServerSupervisor()
+            monkeypatch.setattr(
+                exposure_commands, "CloudflareClient", lambda _tok: _FakeCloudflareClient()
+            )
+            monkeypatch.setattr(
+                exposure_commands, "get_server_cloudflared_supervisor", lambda _sid: sup
+            )
+            en_cf = await ac.put(
+                "/api/v1/servers/srv-cf/exposure",
+                json={
+                    "method": "cloudflare_tcp",
+                    "desired_state": "ENABLED",
+                    "cloudflare_token": "cf-token-123",
+                    "hostname": "play.example.com",
+                    "acknowledged_warning": True,
+                },
+                headers=owner,
+            )
+            assert en_cf.status_code == 200
+            assert en_cf.json()["has_cloudflare_credentials"] is True
+            assert en_cf.json()["targets"][0]["public_address"] == "play.example.com"
+            assert sup.is_running is True
+
+            dis_cf = await ac.patch(
+                "/api/v1/servers/srv-cf/exposure",
+                json={"desired_state": "DISABLED"},
+                headers=owner,
+            )
+            assert dis_cf.status_code == 200
+            assert dis_cf.json()["aggregate_status"] == "DISABLED"
+            assert sup.is_running is False
+
+
+# ===========================================================================
+# Derived Aggregate State, Desired Agent Running, SSRF, Recovery, Router F058
+# ===========================================================================
+
+
+class TestDerivedStateAndSecurityRegressions:
+    @pytest.mark.parametrize(
+        "desired_state,target_statuses,expected",
+        [
+            (DesiredState.DISABLED, [ExposureStatus.ACTIVE], ExposureStatus.DISABLED),
+            (DesiredState.DISABLED, [ExposureStatus.ERROR], ExposureStatus.DISABLED),
+            (DesiredState.DISABLED, [ExposureStatus.CLAIM_REQUIRED], ExposureStatus.DISABLED),
+            (DesiredState.ENABLED, [ExposureStatus.ACTIVE], ExposureStatus.ACTIVE),
+            (
+                DesiredState.ENABLED,
+                [ExposureStatus.ERROR, ExposureStatus.ACTIVE],
+                ExposureStatus.ERROR,
+            ),
+            (
+                DesiredState.ENABLED,
+                [ExposureStatus.CLAIM_REQUIRED, ExposureStatus.ACTIVE],
+                ExposureStatus.CLAIM_REQUIRED,
+            ),
+        ],
+    )
+    def test_fold_aggregate_precedence(
+        self,
+        desired_state: DesiredState,
+        target_statuses: list[ExposureStatus],
+        expected: ExposureStatus,
+    ) -> None:
+        exposure = ServerExposure(
+            server_id="srv-fold",
+            method=ExposureMethod.PLAYIT,
+            id="exp-fold",
+            desired_state=desired_state,
+        )
+        for st in target_statuses:
+            exposure._targets.append(
+                ServerExposureTarget(exposure_id="exp-fold", local_port=25565, status=st)
+            )
+        _fold_aggregate(exposure)
+        assert exposure.aggregate_status == expected
+
+    @pytest.mark.parametrize(
+        "configs,expected_running",
+        [
+            ([("s1", ExposureMethod.PLAYIT, DesiredState.ENABLED)], True),
+            ([("s1", ExposureMethod.PORT_FORWARD, DesiredState.ENABLED)], False),
+            ([("s1", ExposureMethod.CLOUDFLARE_TCP, DesiredState.ENABLED)], False),
+            (
+                [
+                    ("s1", ExposureMethod.PLAYIT, DesiredState.ENABLED),
+                    ("s2", ExposureMethod.PORT_FORWARD, DesiredState.ENABLED),
+                ],
+                True,
+            ),
+            (
+                [
+                    ("s1", ExposureMethod.PLAYIT, DesiredState.DISABLED),
+                    ("s2", ExposureMethod.PORT_FORWARD, DesiredState.ENABLED),
+                ],
+                False,
+            ),
+        ],
+    )
+    async def test_reconcile_derives_desired_agent_running(
+        self,
+        configs: list[tuple[str, ExposureMethod, DesiredState]],
+        expected_running: bool,
+    ) -> None:
+        assert database._session_factory is not None
+        async with database._session_factory() as session:
+            repo = SQLServerExposureRepository(session)
+            for sid, method, desired in configs:
+                await repo.save(
+                    ServerExposure(
+                        server_id=sid, method=method, id=f"exp_{sid}", desired_state=desired
+                    )
+                )
+            agent_repo = SQLHostAgentRepository(session)
+            agent = await agent_repo.get()
+            assert agent.desired_agent_running is False
+            await agent_repo.save(agent)
+            await session.commit()
+
+        await ReconcileExposureHandler(EventBus()).handle(ReconcileExposureCommand())
+
+        async with database._session_factory() as session:
+            agent = await SQLHostAgentRepository(session).get()
+            assert agent.desired_agent_running is expected_running
+
+    async def test_compute_desired_agent_running_covers_server_and_panel(
+        self, tmp_path: Path
+    ) -> None:
+        await _seed_claimed_agent()
+        await seed_server("srv-agent", "Agent Srv", tmp_path / "ag", port=25565)
+        bus = EventBus()
+
+        with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()):
+            async with UnitOfWork() as uow:
+                assert await compute_desired_agent_running(uow.session) is False
+
+            await EnableServerExposureHandler(bus).handle(
+                EnableServerExposureCommand(server_id="srv-agent")
+            )
+            async with UnitOfWork() as uow:
+                assert await compute_desired_agent_running(uow.session) is True
+
+            await DisableServerExposureHandler(bus).handle(
+                DisableServerExposureCommand(server_id="srv-agent")
+            )
+            async with UnitOfWork() as uow:
+                assert await compute_desired_agent_running(uow.session) is False
+
+            await SetPanelExposureHandler(bus).handle(
+                SetPanelExposureCommand(method="playit_http", desired_state="ENABLED")
+            )
+            async with UnitOfWork() as uow:
+                assert await compute_desired_agent_running(uow.session) is True
+
+    def test_exposure_ssrf_probe_blocks_dns_internal_and_invalid_ports(self) -> None:
+        fake_loopback = [(2, 1, 6, "", ("127.0.0.1", 0))]
+        fake_metadata = [(2, 1, 6, "", ("169.254.169.254", 0))]
+        fake_public = [(2, 1, 6, "", ("93.184.216.34", 0))]
+
+        with patch("socket.getaddrinfo", return_value=fake_loopback):
+            assert _is_blocked_ssrf_probe_host("127.0.0.1.nip.io") is True
+        with patch("socket.getaddrinfo", return_value=fake_metadata):
+            assert _is_blocked_ssrf_probe_host("metadata.nip.io") is True
+        with patch("socket.getaddrinfo", return_value=fake_public):
+            assert _is_blocked_ssrf_probe_host("play.example.com") is False
+
+        bad_port_payload = {
+            "desired_state": "ENABLED",
+            "aggregate_status": "ACTIVE",
+            "targets": [{"service_type": "java", "public_address": "play.example.com:70000"}],
+        }
+        assert _parse_probe_host_port(bad_port_payload) is None
+
+    def test_exposure_target_allows_claim_required_from_recovery_states(self) -> None:
+        for start_status in (
+            ExposureStatus.CLAIM_REQUIRED,
+            ExposureStatus.ERROR,
+            ExposureStatus.DEGRADED,
+            ExposureStatus.RECLAIM_REQUIRED,
+            ExposureStatus.STOPPED,
+        ):
+            target = ServerExposureTarget(
+                exposure_id="exp-1",
+                id="t1",
+                service_type=ServiceType.JAVA,
+                protocol=TargetProtocol.TCP,
+                local_port=25565,
+                status=start_status,
+            )
+            target._transition_to(ExposureStatus.CLAIM_REQUIRED)
+            assert target.status == ExposureStatus.CLAIM_REQUIRED
+
+    async def test_f058_exposure_router_checks_command_results(self) -> None:
+        mock_cmd_bus = MagicMock(spec=CommandBus)
+        mock_cmd_bus.send = AsyncMock(
+            return_value=CommandResult(
+                success=False, error="Exposure not found", error_code="NOT_FOUND"
+            )
+        )
+        with pytest.raises(MCSError) as exc_not_found:
+            await remove_server_exposure(
+                server_id="s1",
+                command_bus=mock_cmd_bus,
+                current_user={"user_id": "u1"},
+            )
+        assert exc_not_found.value.http_status == 404
+
+        mock_cmd_bus.send = AsyncMock(
+            return_value=CommandResult(success=False, error="Port conflict", error_code="CONFLICT")
+        )
+        with pytest.raises(MCSError) as exc_conflict:
+            await delete_server_port(
+                server_id="s1",
+                port_id="p1",
+                command_bus=mock_cmd_bus,
+                current_user={"user_id": "u1"},
+            )
+        assert exc_conflict.value.http_status == 409
+
+
+# ===========================================================================
+# ISS-017: UnitOfWork Commits Before External Network Calls
+# ===========================================================================
+
+
+class TestUoWCommitsBeforeNetworkCalls:
+    async def test_uow_commits_before_upnp_network_call(self, tmp_path: Path) -> None:
+        await seed_server("srv-iss017-1", "ISS017-1", tmp_path / "i1", port=25565)
+        bus = EventBus()
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-iss017-1")
+        )
+
+        call_order: list[str] = []
+        orig_commit = UnitOfWork.commit
+
+        async def tracking_commit(self: UnitOfWork) -> None:
+            call_order.append("uow_commit")
+            await orig_commit(self)
+
+        async def tracking_attempt_mapping(*_args, **_kwargs) -> UPnPResult:
+            call_order.append("network_upnp_mapping")
+            return UPnPResult(
+                success=True,
+                external_ip="198.51.100.1",
+                external_port=25565,
+                internal_port=25565,
+            )
+
+        with (
+            patch.object(UnitOfWork, "commit", tracking_commit),
+            patch(
+                "app.modules.exposure.application.commands.AsyncUPnPService.attempt_mapping",
+                side_effect=tracking_attempt_mapping,
+            ),
+        ):
+            res = await SetServerExposureHandler(bus).handle(
+                SetServerExposureCommand(
+                    server_id="srv-iss017-1",
+                    method="port_forward",
+                    desired_state="ENABLED",
+                )
+            )
+            assert res.success is True
+            assert call_order.index("uow_commit") < call_order.index("network_upnp_mapping")
+
+    async def test_network_failure_does_not_fail_db_transaction(self, tmp_path: Path) -> None:
+        await seed_server("srv-iss017-2", "ISS017-2", tmp_path / "i2", port=25566)
+        bus = EventBus()
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-iss017-2")
+        )
+
+        failing = UPnPResult(
+            success=False,
+            error_code="UPNP_DISCOVERY_TIMEOUT",
+            error_message="Gateway device did not respond within timeout",
+        )
+        with patch(
+            "app.modules.exposure.application.commands.AsyncUPnPService.attempt_mapping",
+            AsyncMock(return_value=failing),
+        ):
+            res = await SetServerExposureHandler(bus).handle(
+                SetServerExposureCommand(
+                    server_id="srv-iss017-2",
+                    method="port_forward",
+                    desired_state="ENABLED",
+                )
+            )
+            assert res.success is True
+            assert res.data["desired_state"] == "ENABLED"
+            assert res.data["targets"][0]["status"] == "ERROR"
+            assert res.data["targets"][0]["error_code"] == "UPNP_DISCOVERY_TIMEOUT"
+
+
+# ===========================================================================
+# Multi-Target Companion Ports, Protocol Compatibility & Deny-List
+# ===========================================================================
+
+
+class TestMultiTargetCompanionPorts:
+    async def test_register_companion_ports_validation_and_duplicates(self, tmp_path: Path) -> None:
+        await seed_server("srv-mp-1", "Survival", tmp_path / "mp1", port=25565)
+        bus = EventBus()
+        reg = RegisterServerPortHandler(bus)
+
+        # Valid Bedrock UDP registration.
+        res = await reg.handle(
+            RegisterServerPortCommand(
+                server_id="srv-mp-1",
+                service_type="bedrock",
+                protocol="udp",
+                port=19132,
+                name="Bedrock Edition",
+            )
+        )
+        assert res.success is True
+        assert res.data["port"] == 19132
+
+        ports = await ListServerPortsHandler().handle(ListServerPortsQuery(server_id="srv-mp-1"))
+        assert len(ports) == 1 and ports[0]["service_type"] == "bedrock"
+
+        # Registering java in companion ports is rejected.
+        with pytest.raises(InvalidServiceTypeError):
+            await reg.handle(
+                RegisterServerPortCommand(
+                    server_id="srv-mp-1", service_type="java", protocol="tcp", port=25565
+                )
+            )
+
+        # Deny-listed RCON port rejected.
+        with pytest.raises(InvalidValueError) as exc:
+            await reg.handle(
+                RegisterServerPortCommand(
+                    server_id="srv-mp-1", service_type="voice", protocol="udp", port=25575
+                )
+            )
+        assert exc.value.details["field"] == "port"
+
+        # Duplicate service type rejected (409).
+        with pytest.raises(PortAlreadyRegisteredError):
+            await reg.handle(
+                RegisterServerPortCommand(
+                    server_id="srv-mp-1", service_type="bedrock", protocol="udp", port=19133
+                )
+            )
+
+        # Duplicate port/protocol rejected (409).
+        with pytest.raises(PortAlreadyRegisteredError):
+            await reg.handle(
+                RegisterServerPortCommand(
+                    server_id="srv-mp-1", service_type="voice", protocol="udp", port=19132
+                )
+            )
+
+        # Nonexistent server rejected (404).
+        with pytest.raises(NotFoundError):
+            await reg.handle(
+                RegisterServerPortCommand(
+                    server_id="srv-missing", service_type="bedrock", protocol="udp", port=19132
+                )
+            )
+        with pytest.raises(NotFoundError):
+            await GetServerExposureHandler().handle(GetServerExposureQuery(server_id="srv-missing"))
+
+    async def test_create_multi_targets_coexistence_and_rejections(self, tmp_path: Path) -> None:
+        await seed_server("srv-mp-2", "Survival", tmp_path / "mp2", port=25565)
+        bus = EventBus()
+        reg = RegisterServerPortHandler(bus)
+        create_target = CreateExposureTargetHandler(bus)
+
+        # Unregistered companion service rejected.
+        with pytest.raises(UnregisteredPortError):
+            await create_target.handle(
+                CreateExposureTargetCommand(
+                    server_id="srv-mp-2",
+                    service_type="bedrock",
+                    protocol="udp",
+                    local_port=19132,
+                )
+            )
+
+        await reg.handle(
+            RegisterServerPortCommand(
+                server_id="srv-mp-2", service_type="bedrock", protocol="udp", port=19132
+            )
+        )
+        await reg.handle(
+            RegisterServerPortCommand(
+                server_id="srv-mp-2", service_type="voice", protocol="udp", port=24454
+            )
+        )
+        await reg.handle(
+            RegisterServerPortCommand(
+                server_id="srv-mp-2", service_type="bluemap", protocol="tcp", port=8100
+            )
+        )
+
+        # Wrong protocol for bedrock rejected.
+        with pytest.raises(InvalidValueError) as exc:
+            await create_target.handle(
+                CreateExposureTargetCommand(
+                    server_id="srv-mp-2", service_type="bedrock", protocol="tcp"
+                )
+            )
+        assert exc.value.details["field"] == "protocol"
+
+        # Omitted fields auto-create Java TCP target; companion targets coexist.
+        java_res = await create_target.handle(CreateExposureTargetCommand(server_id="srv-mp-2"))
+        assert (
+            java_res.data["service_type"],
+            java_res.data["protocol"],
+            java_res.data["local_port"],
+        ) == (
+            "java",
+            "tcp",
+            25565,
+        )
+        await create_target.handle(
+            CreateExposureTargetCommand(server_id="srv-mp-2", service_type="bedrock")
+        )
+        await create_target.handle(
+            CreateExposureTargetCommand(server_id="srv-mp-2", service_type="voice")
+        )
+        await create_target.handle(
+            CreateExposureTargetCommand(server_id="srv-mp-2", service_type="bluemap")
+        )
+
+        # Duplicate service target rejected.
+        with pytest.raises(DuplicateTargetError):
+            await create_target.handle(
+                CreateExposureTargetCommand(server_id="srv-mp-2", service_type="bedrock")
+            )
+
+        targets = await ListExposureTargetsHandler().handle(
+            ListExposureTargetsQuery(server_id="srv-mp-2")
+        )
+        assert {t["service_type"] for t in targets} == {"java", "bedrock", "voice", "bluemap"}
+
+    async def test_cloudflare_tcp_rejects_udp_and_allows_bluemap_tcp(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await seed_server("srv-cf-udp1", "CF1", tmp_path / "c1", port=25565)
+        await seed_server("srv-cf-udp2", "CF2", tmp_path / "c2", port=25566)
+        await seed_server("srv-cf-bm", "CF3", tmp_path / "c3", port=25567)
+        bus = EventBus()
+
+        fake_client = _FakeCloudflareClient()
+        monkeypatch.setattr(exposure_commands, "CloudflareClient", lambda _t: fake_client)
+        monkeypatch.setattr(
+            exposure_commands,
+            "get_server_cloudflared_supervisor",
+            lambda _sid: _FakeServerSupervisor(),
+        )
+
+        # 1. Rejects adding UDP target to an active cloudflare_tcp server.
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-cf-udp1", service_type="java")
+        )
+        await SetServerExposureHandler(bus).handle(
+            SetServerExposureCommand(
+                server_id="srv-cf-udp1",
+                method="cloudflare_tcp",
+                desired_state="ENABLED",
+                cloudflare_token="tok",
+                hostname="play.example.com",
+                acknowledged_warning=True,
+            )
+        )
+        await RegisterServerPortHandler(bus).handle(
+            RegisterServerPortCommand(
+                server_id="srv-cf-udp1", service_type="bedrock", protocol="udp", port=19132
+            )
+        )
+        with pytest.raises(MethodProtocolIncompatibleError):
+            await CreateExposureTargetHandler(bus).handle(
+                CreateExposureTargetCommand(server_id="srv-cf-udp1", service_type="bedrock")
+            )
+
+        # 2. Rejects enabling cloudflare_tcp when server already has UDP target.
+        await RegisterServerPortHandler(bus).handle(
+            RegisterServerPortCommand(
+                server_id="srv-cf-udp2", service_type="bedrock", protocol="udp", port=19132
+            )
+        )
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-cf-udp2", service_type="bedrock")
+        )
+        with pytest.raises(MethodProtocolIncompatibleError):
+            await SetServerExposureHandler(bus).handle(
+                SetServerExposureCommand(
+                    server_id="srv-cf-udp2",
+                    method="cloudflare_tcp",
+                    desired_state="ENABLED",
+                    cloudflare_token="tok",
+                    hostname="play2.example.com",
+                    acknowledged_warning=True,
+                )
+            )
+
+        # 3. Allows Java TCP + BlueMap TCP with distinct ingress rules.
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(
+                server_id="srv-cf-bm", service_type="java", public_address="mc.example.com"
+            )
+        )
+        await RegisterServerPortHandler(bus).handle(
+            RegisterServerPortCommand(
+                server_id="srv-cf-bm", service_type="bluemap", protocol="tcp", port=8100
+            )
+        )
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(
+                server_id="srv-cf-bm", service_type="bluemap", public_address="map.example.com"
+            )
+        )
+        fake_client.ingresses.clear()
+        res = await SetServerExposureHandler(bus).handle(
+            SetServerExposureCommand(
+                server_id="srv-cf-bm",
+                method="cloudflare_tcp",
+                desired_state="ENABLED",
+                cloudflare_token="tok",
+                hostname="mc.example.com",
+                acknowledged_warning=True,
+            )
+        )
+        assert res.success is True
+        rules = fake_client.ingresses[0][1]
+        assert rules == [
+            {"hostname": "mc.example.com", "service": "tcp://127.0.0.1:25567"},
+            {"hostname": "map.example.com", "service": "tcp://127.0.0.1:8100"},
+            {"service": "http_status:404"},
+        ]
+
+    async def test_multi_target_upnp_playit_delete_port_and_stop_all(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await seed_server("srv-m1", "M1", tmp_path / "m1", port=25565)
+        await seed_server("srv-m2", "M2", tmp_path / "m2", port=25566)
+        bus = EventBus()
+
+        fake_upnp = _FakeUPnPService()
+        monkeypatch.setattr(exposure_commands, "AsyncUPnPService", lambda: fake_upnp)
+
+        reg = await RegisterServerPortHandler(bus).handle(
+            RegisterServerPortCommand(
+                server_id="srv-m1", service_type="bedrock", protocol="udp", port=19132
+            )
+        )
+        port_id = reg.data["id"]
+
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-m1", service_type="java")
+        )
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-m1", service_type="bedrock")
+        )
+
+        # Enable UPnP maps both TCP and UDP.
+        await SetServerExposureHandler(bus).handle(
+            SetServerExposureCommand(
+                server_id="srv-m1", method="port_forward", desired_state="ENABLED"
+            )
+        )
+        assert {a["protocol"] for a in fake_upnp.attempts} == {"TCP", "UDP"}
+
+        # Deleting registered port removes Bedrock target and deletes UDP mapping.
+        del_res = await DeleteServerPortHandler(bus).handle(
+            DeleteServerPortCommand(server_id="srv-m1", port_id=port_id)
+        )
+        assert del_res.success is True
+        remaining = await ListExposureTargetsHandler().handle(
+            ListExposureTargetsQuery(server_id="srv-m1")
+        )
+        assert [t["service_type"] for t in remaining] == ["java"]
+        assert any(d["protocol"] == "UDP" and d["port"] == 19132 for d in fake_upnp.deletions)
+
+        # Re-add Bedrock on m1 and enable m2, then StopAll cleans both servers' TCP + UDP mappings.
+        await RegisterServerPortHandler(bus).handle(
+            RegisterServerPortCommand(
+                server_id="srv-m1", service_type="bedrock", protocol="udp", port=19132
+            )
+        )
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-m1", service_type="bedrock")
+        )
+        await SetServerExposureHandler(bus).handle(
+            SetServerExposureCommand(
+                server_id="srv-m2", method="port_forward", desired_state="ENABLED"
+            )
+        )
+        fake_upnp.deletions.clear()
+        stop_res = await StopAllExposuresHandler(bus).handle(StopAllExposuresCommand())
+        assert stop_res.data["disabled_count"] == 2
+        assert {d["protocol"] for d in fake_upnp.deletions} == {"TCP", "UDP"}
+
+    async def test_multi_target_partial_error_folds_to_error_and_playit_instructions(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await _seed_claimed_agent()
+        await seed_server("srv-fold-mp", "Fold", tmp_path / "f1", port=25565)
+        bus = EventBus()
+
+        await RegisterServerPortHandler(bus).handle(
+            RegisterServerPortCommand(
+                server_id="srv-fold-mp", service_type="bedrock", protocol="udp", port=19132
+            )
+        )
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-fold-mp", service_type="java")
+        )
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-fold-mp", service_type="bedrock")
+        )
+
+        # Playit provisions Bedrock UDP setup instructions.
+        with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()):
+            await EnableServerExposureHandler(bus).handle(
+                EnableServerExposureCommand(server_id="srv-fold-mp")
+            )
+            targets = await ListExposureTargetsHandler().handle(
+                ListExposureTargetsQuery(server_id="srv-fold-mp")
+            )
+            bedrock = next(t for t in targets if t["service_type"] == "bedrock")
+            assert "Bedrock (UDP)" in bedrock["setup_instructions"]
+            assert "19132" in bedrock["setup_instructions"]
+
+        # Switch to port_forward where TCP succeeds and UDP fails -> aggregate ERROR.
+        fake_upnp = _FakeUPnPService()
+
+        async def _partial_attempt(
+            internal_port: int,
+            requested_external_port: int,
+            description: str,
+            protocol: str = "TCP",
+        ) -> UPnPResult:
+            _ = (internal_port, description)
+            if protocol == "UDP":
+                return UPnPResult(success=False, error_code="UPNP_TIMEOUT", error_message="Timeout")
+            return UPnPResult(
+                success=True, external_ip="1.2.3.4", external_port=requested_external_port
+            )
+
+        fake_upnp.attempt_mapping = _partial_attempt  # type: ignore[method-assign]
+        monkeypatch.setattr(exposure_commands, "AsyncUPnPService", lambda: fake_upnp)
+
+        res = await SetServerExposureHandler(bus).handle(
+            SetServerExposureCommand(
+                server_id="srv-fold-mp", method="port_forward", desired_state="ENABLED"
+            )
+        )
+        assert res.data["aggregate_status"] == ExposureStatus.ERROR.value

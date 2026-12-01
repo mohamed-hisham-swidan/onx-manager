@@ -28,10 +28,10 @@ jobs:
       fail-fast: false
       matrix:
         shard:
-          - name: app-api
-            args: "tests/api tests/application tests/auth tests/integration tests/tasks"
-          - name: core-unit-infra
-            args: "--ignore=tests/api --ignore=tests/application --ignore=tests/auth --ignore=tests/integration --ignore=tests/tasks tests"
+          - name: domains-core
+            args: "--ignore=tests/versioning tests"
+          - name: versioning
+            args: "tests/versioning"
     defaults:
       run:
         shell: pwsh
@@ -55,13 +55,8 @@ jobs:
         working-directory: backend
         run: python -m pytest -q --tb=short --durations=10 -o faulthandler_timeout=600 ${{ matrix.shard.args }}
 
-      - name: Run Windows Simple-mode + non-POSIX clean-export tests
-        if: matrix.shard.name == 'core-unit-infra'
-        working-directory: backend
-        run: python -m pytest -v --tb=short tests/test_windows_lifecycle_w01.py tests/infrastructure/test_clean_export.py
-
       - name: Repo contract & lint gates
-        if: matrix.shard.name == 'core-unit-infra'
+        if: matrix.shard.name == 'domains-core'
         working-directory: backend
         run: |
           python ../scripts/check-db-revision

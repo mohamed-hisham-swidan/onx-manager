@@ -73,8 +73,9 @@ jobs:
         run: |
           .venv/bin/python -m pytest -v --tb=short -m "not docker" \
             tests/core \
-            tests/auth/test_rbac_v2_matrix.py \
-            tests/api/test_red_team_remediations.py
+            tests/auth \
+            tests/realtime/test_websocket.py \
+            tests/backups/test_restore.py
 
       - name: Verify route contract and DB revision
         run: |

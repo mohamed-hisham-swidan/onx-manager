@@ -813,7 +813,8 @@ class TestModIconBatchEnrichment:
             _create_jar_bytes(
                 {
                     "META-INF/neoforge.mods.toml": (
-                        'modLoader="javafml"\n[[mods]]\nmodId="offline"\ndisplayName="Offline Mod"\nversion="1.0.0"\n'
+                        'modLoader="javafml"\n[[mods]]\nmodId="offline"\n'
+                        'displayName="Offline Mod"\nversion="1.0.0"\n'
                     )
                 }
             )

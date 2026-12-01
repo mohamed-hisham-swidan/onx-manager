@@ -413,7 +413,7 @@ describe("ServerVersioningPage", () => {
     renderPage();
 
     expect(await screen.findByTestId("production-branch-card")).toBeInTheDocument();
-    expect(screen.getByText("Versions & Sandboxes")).toBeInTheDocument();
+    expect(screen.getByText("Git & Versioning")).toBeInTheDocument();
     expect(screen.getByTestId("branch-card-feat-trial")).toBeInTheDocument();
     expect(screen.getByText("Game: 25610")).toBeInTheDocument();
     expect(screen.getByText("RCON: 25611")).toBeInTheDocument();

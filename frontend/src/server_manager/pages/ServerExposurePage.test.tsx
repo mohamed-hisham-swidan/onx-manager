@@ -179,7 +179,7 @@ function renderServerExposurePage(
   };
 }
 
-describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)", () => {
+describe("ServerExposurePage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockGetMe.mockResolvedValue({
@@ -205,7 +205,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     });
   });
 
-  it("T-75-01: renders_not_exposed_default_state_cleanly", async () => {
+  it("renders not-exposed default state cleanly", async () => {
     renderServerExposurePage();
 
     expect(await screen.findByText("Network & Public Exposure")).toBeInTheDocument();
@@ -213,7 +213,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     expect(screen.getByText("No active targets configured")).toBeInTheDocument();
   });
 
-  it("T-75-02: switching_method_cards_updates_draft_without_autosaving", async () => {
+  it("updates draft method without autosaving when switching method cards", async () => {
     renderServerExposurePage();
 
     expect(await screen.findByText("Network & Public Exposure")).toBeInTheDocument();
@@ -224,7 +224,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     expect(mockSetServerExposure).not.toHaveBeenCalled(); // No auto-save on card select
   });
 
-  it("T-75-03: cloudflare_tcp_warning_checkbox_gates_save_button", async () => {
+  it("gates Cloudflare TCP save button behind the Modflared warning checkbox", async () => {
     renderServerExposurePage();
 
     const cfCard = await screen.findByRole("button", { name: /Cloudflare TCP/i });
@@ -270,7 +270,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     });
   });
 
-  it("T-75-04: renders_multi_target_list_with_protocols_and_public_addresses", async () => {
+  it("renders multi-target list with protocols and public addresses", async () => {
     mockGetServerExposure.mockResolvedValueOnce({
       ...defaultExposureResponse,
       method: "playit",
@@ -328,7 +328,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     expect(screen.getByText("Simple Voice Chat")).toBeInTheDocument();
   });
 
-  it("T-75-05: copy_target_address_writes_to_clipboard_and_fires_toast", async () => {
+  it("copies target public address to clipboard with confirmation message", async () => {
     mockGetServerExposure.mockResolvedValueOnce({
       ...defaultExposureResponse,
       method: "playit",
@@ -361,7 +361,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     expect(mockCopy).toHaveBeenCalledWith("custom.ply.gg:25565", "Public address copied to clipboard");
   });
 
-  it("T-75-06: playit_assisted_setup_renders_numbered_scaffold_and_manual_edit_flow", async () => {
+  it("renders playit assisted setup instructions and supports manual address update", async () => {
     mockGetServerExposure.mockResolvedValueOnce({
       ...defaultExposureResponse,
       method: "playit",
@@ -417,7 +417,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     });
   });
 
-  it("T-75-07: companion_target_modal_validates_port_range_and_deny_list", async () => {
+  it("validates companion target port range and reserved port deny-list", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -471,7 +471,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     expect(createBtn).toBeDisabled();
   });
 
-  it("T-75-08: companion_target_modal_creates_new_bedrock_target", async () => {
+  it("creates a new Bedrock companion target via modal", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -524,7 +524,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     });
   });
 
-  it("T-75-09: removing_companion_target_opens_confirmation_and_deletes", async () => {
+  it("opens confirmation modal and deletes companion target while protecting primary Java target", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -580,7 +580,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     });
   });
 
-  it("T-75-10: adaptive_polling_frequency_matches_state_transitions", async () => {
+  it("updates status badge from Starting to Active when exposure state transitions", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -605,7 +605,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     expect(await screen.findByText("Active")).toBeInTheDocument();
   });
 
-  it("T-75-11: view_only_user_cannot_see_mutate_buttons_or_forms", async () => {
+  it("hides mutation buttons and forms for view-only users", async () => {
     // Set viewer role
     mockGetMe.mockResolvedValue({
       user_id: "user-viewer",
@@ -647,7 +647,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     expect(screen.queryByText("Instance Exposure Controls (Owner-Only)")).not.toBeInTheDocument();
   });
 
-  it("T-75-12: owner_actions_card_only_visible_to_instance_owner", async () => {
+  it("shows instance exposure controls only to instance owners", async () => {
     // 1. As owner -> visible
     renderServerExposurePage();
     expect(
@@ -674,7 +674,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     ).not.toBeInTheDocument();
   });
 
-  it("T-75-13: owner_stop_all_exposures_requires_typed_confirmation_and_triggers_api", async () => {
+  it("requires typed confirmation before stopping all exposures", async () => {
     renderServerExposurePage();
 
     const stopAllBtn = await screen.findByRole("button", { name: /Stop All Exposures/i });
@@ -702,7 +702,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     });
   });
 
-  it("T-75-14: owner_reset_agent_requires_typed_confirmation_and_clears_agent_credentials", async () => {
+  it("requires typed confirmation before resetting playit agent credentials", async () => {
     renderServerExposurePage();
 
     const resetBtn = await screen.findByRole("button", { name: /Reset playit Agent/i });
@@ -726,7 +726,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     });
   });
 
-  it("T-75-15: method_switch_with_active_targets_requires_typed_confirmation", async () => {
+  it("requires typed confirmation when switching methods with active targets", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -772,7 +772,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     expect(screen.queryByText("Switch Exposure Method?")).not.toBeInTheDocument();
   });
 
-  it("T-75-16: disabling_exposure_opens_modal_and_patches_disabled_state", async () => {
+  it("opens disable confirmation modal and patches DISABLED state", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -818,7 +818,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     });
   });
 
-  it("T-75-17: reclaim_required_status_renders_token_revoked_prompt", async () => {
+  it("renders token-revoked prompt on RECLAIM_REQUIRED status", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "cloudflare_tcp",
@@ -836,7 +836,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     ).toBeInTheDocument();
   });
 
-  it("T-75-18: error_status_renders_error_banner_with_fix_hint", async () => {
+  it("renders error banner with error code on ERROR status", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "port_forward",
@@ -854,7 +854,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     expect(screen.getByText("UPNP_TIMEOUT")).toBeInTheDocument();
   });
 
-  it("T-75-19: playit_claim_card_mounts_when_host_agent_unclaimed", async () => {
+  it("mounts playit claim card when host agent is unclaimed", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "none",
@@ -874,7 +874,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     expect(screen.getByRole("button", { name: "Authorize with playit.gg" })).toBeInTheDocument();
   });
 
-  it("T-75-20: playit_claim_card_unmounts_once_agent_becomes_claimed", async () => {
+  it("hides playit claim card once host agent is claimed", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -894,7 +894,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     expect(screen.queryByText("Authorize with playit.gg")).not.toBeInTheDocument();
   });
 
-  it("T-75-21: server_shell_nav_renders_network_and_exposure_link", async () => {
+  it("renders Network & Exposure link in ServerShell navigation", async () => {
     renderServerExposurePage("/servers/srv-123/console");
 
     const navLinks = await screen.findAllByRole("link", { name: /Network & Exposure/i });
@@ -902,7 +902,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     expect(navLinks[0]).toHaveAttribute("href", "/servers/srv-123/network");
   });
 
-  it("T-75-22: server_detail_page_renders_exposure_status_row_and_link", async () => {
+  it("renders Public Exposure status and Manage link in ServerDetailPage diagnostics drawer", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -937,7 +937,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     expect(manageLink).toHaveAttribute("href", "/servers/srv-123/network");
   });
 
-  it("T-75-23: non_blocking_mutation_error_leaves_inputs_editable", async () => {
+  it("leaves inputs editable after a non-blocking mutation error", async () => {
     renderServerExposurePage();
 
     const cfCard = await screen.findByRole("button", { name: /Cloudflare TCP/i });
@@ -967,7 +967,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     expect(checkbox).toBeEnabled();
   });
 
-  it("T-75-24: aggregate_status_precedence_renders_correct_top_badge", async () => {
+  it("renders top Error badge according to aggregate status precedence", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -1011,7 +1011,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     expect(errorBadges.length).toBeGreaterThan(0);
   });
 
-  describe("Modal behavior (FIX-3)", () => {
+  describe("Disable exposure modal", () => {
     async function renderActiveAndOpenModal() {
       mockGetServerExposure.mockResolvedValue({
         ...defaultExposureResponse,
@@ -1086,7 +1086,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     });
   });
 
-  describe("Phase 2 — Exposure Password-Gate Modal in Passwordless Local Mode", () => {
+  describe("Password gate in passwordless local mode", () => {
     it("shows passwordless local security notice, gates enabling exposure behind username+password setup, and retries exposure after saving credentials", async () => {
       mockGetSetupStatus.mockResolvedValue({
         initialized: true,
@@ -1202,7 +1202,7 @@ describe("Batch 7.5 — ServerExposurePage Acceptance Tests (T-75-01..T-75-24)",
     });
   });
 
-  describe("P0: Live SLP Reachability & Honest Topology Status", () => {
+  describe("Live SLP reachability and topology status", () => {
     it("runs live SLP probe via Test Reachability button and displays version/latency/players", async () => {
       mockGetServerExposure
         .mockResolvedValueOnce({

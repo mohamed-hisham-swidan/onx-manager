@@ -276,7 +276,7 @@ describe("Sidebar", () => {
   });
 
   describe("mode-based navigation gating", () => {
-    it("hides Versions & Sandboxes link when serverContext mode is simple", () => {
+    it("hides Git & Versioning link when serverContext mode is simple", () => {
       render(
         <MemoryRouter>
           <Sidebar
@@ -289,12 +289,12 @@ describe("Sidebar", () => {
         </MemoryRouter>,
       );
 
-      expect(screen.queryByRole("link", { name: /Versions & Sandboxes/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: /Git & Versioning/i })).not.toBeInTheDocument();
       expect(screen.getByRole("link", { name: /Network & Exposure/i })).toBeInTheDocument();
       expect(screen.getByRole("link", { name: /Change History/i })).toBeInTheDocument();
     });
 
-    it("renders Versions & Sandboxes link when serverContext mode is advanced", () => {
+    it("renders Git & Versioning link when serverContext mode is advanced", () => {
       render(
         <MemoryRouter>
           <Sidebar
@@ -307,12 +307,12 @@ describe("Sidebar", () => {
         </MemoryRouter>,
       );
 
-      const versioningLink = screen.getByRole("link", { name: /Versions & Sandboxes/i });
+      const versioningLink = screen.getByRole("link", { name: /Git & Versioning/i });
       expect(versioningLink).toBeInTheDocument();
       expect(versioningLink).toHaveAttribute("href", "/servers/srv-adv/versioning");
     });
 
-    it("falls back to hiding Versions & Sandboxes when mode is undefined or unknown", () => {
+    it("falls back to hiding Git & Versioning when mode is undefined or unknown", () => {
       const { rerender } = render(
         <MemoryRouter>
           <Sidebar
@@ -324,7 +324,7 @@ describe("Sidebar", () => {
         </MemoryRouter>,
       );
 
-      expect(screen.queryByRole("link", { name: /Versions & Sandboxes/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: /Git & Versioning/i })).not.toBeInTheDocument();
 
       rerender(
         <MemoryRouter>
@@ -338,7 +338,7 @@ describe("Sidebar", () => {
         </MemoryRouter>,
       );
 
-      expect(screen.queryByRole("link", { name: /Versions & Sandboxes/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: /Git & Versioning/i })).not.toBeInTheDocument();
     });
   });
 
@@ -444,7 +444,7 @@ describe("Sidebar", () => {
       expect(screen.queryByRole("link", { name: /Settings/i })).not.toBeInTheDocument();
       expect(screen.queryByRole("link", { name: /Plugins/i })).not.toBeInTheDocument();
       expect(screen.queryByRole("link", { name: /Network & Exposure/i })).not.toBeInTheDocument();
-      expect(screen.queryByRole("link", { name: /Versions & Sandboxes/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: /Git & Versioning/i })).not.toBeInTheDocument();
     });
   });
 });
