@@ -239,7 +239,7 @@ print_process() {
     local pid="$1"
     local label="${2:-}"
     local header="${label:+(process ${label}) }"
-    log_raw "       PID ${pid}  $(ps -p "${pid}" -o pid,ppid,cmd --no-headers 2>/dev/null || echo '(unreadable)')"
+    log_raw "       PID ${pid}  $(ps -p "${pid}" -o pid=,ppid=,args= 2>/dev/null || echo '(unreadable)')"
 }
 
 is_caller_or_ancestor() {
@@ -514,7 +514,7 @@ check_db_lock() {
             cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
         fi
         if [ -z "$cmd" ]; then
-            cmd="$(ps -p "${pid}" -o cmd= 2>/dev/null || true)"
+            cmd="$(ps -p "${pid}" -o args= 2>/dev/null || true)"
         fi
 
         if [[ "$cmd" == *"pytest"* ]] || [[ "$cmd" == *"xdist"* ]] || [[ "$cmd" == *"py.test"* ]]; then

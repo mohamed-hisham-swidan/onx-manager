@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import psutil
 import pytest
 
 from app.core.identity import IDENTITY
@@ -373,12 +374,18 @@ class TestOwnershipVerifierAndManager:
         )
         with patch("builtins.open", return_value=mock_file):
             assert _get_process_env(123)["MCS_MANAGED"] == "1"
-        with patch("builtins.open", side_effect=OSError):
+        with (
+            patch("builtins.open", side_effect=OSError),
+            patch("psutil.Process", side_effect=psutil.NoSuchProcess(999)),
+        ):
             assert _get_process_env(999) == {}
 
         with patch("os.readlink", return_value="/data/servers/my-server"):
             assert _get_process_cwd(123) == "/data/servers/my-server"
-        with patch("os.readlink", side_effect=OSError):
+        with (
+            patch("os.readlink", side_effect=OSError),
+            patch("psutil.Process", side_effect=psutil.NoSuchProcess(999)),
+        ):
             assert _get_process_cwd(999) is None
 
         fake_stat = (
@@ -389,7 +396,10 @@ class TestOwnershipVerifierAndManager:
         stat_file.__enter__.return_value.read.return_value = fake_stat
         with patch("builtins.open", return_value=stat_file):
             assert _get_process_start_time(12345) == 14000
-        with patch("builtins.open", side_effect=FileNotFoundError):
+        with (
+            patch("builtins.open", side_effect=FileNotFoundError),
+            patch("psutil.Process", side_effect=psutil.NoSuchProcess(99999)),
+        ):
             assert _get_process_start_time(99999) is None
 
         # verify_ownership decision matrix
