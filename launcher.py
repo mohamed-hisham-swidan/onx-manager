@@ -1483,14 +1483,14 @@ class TerminalOpener:
             esc_python = TerminalOpener.escape_cmd_path(python)
             cmd_str = (
                 f'cd /d "{esc_backend}" && "{esc_python}" -m uvicorn app.main:app '
-                f"--host {bind_host} --port {port} {reload_flags}"
+                f"--host {bind_host} --port {port} --loop asyncio {reload_flags}"
             )
         else:
             cmd_str = (
                 f"cd '{BACKEND_DIR}' && "
                 f"PYTHONPATH='{BACKEND_DIR}' "
                 f"{python} -m uvicorn app.main:app "
-                f"--host {bind_host} --port {port} {reload_flags}"
+                f"--host {bind_host} --port {port} --loop asyncio {reload_flags}"
             )
         return TerminalOpener._open("Backend", cmd_str, BACKEND_LOG, env, WINDOW_BACKEND)
 

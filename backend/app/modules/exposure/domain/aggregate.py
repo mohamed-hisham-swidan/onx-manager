@@ -311,6 +311,7 @@ class ServerExposureTarget(AggregateRoot):
         if self._status != ExposureStatus.DISABLED:
             self._transition_to(ExposureStatus.DISABLED)
         self._public_address = None
+        self._playit_tunnel_id = None
         self._error_code = None
         self._error_message = None
         self._updated_at = datetime.now(UTC)

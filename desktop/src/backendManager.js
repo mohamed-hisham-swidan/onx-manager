@@ -424,7 +424,19 @@ class LocalBackendManager {
 
     const child = spawn(
       pyBin,
-      ["-m", "uvicorn", "app.main:app", "--host", bindHost, "--port", String(port), "--workers", "1"],
+      [
+        "-m",
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        bindHost,
+        "--port",
+        String(port),
+        "--workers",
+        "1",
+        "--loop",
+        "asyncio",
+      ],
       spawnOpts,
     );
     this.child = child;
@@ -434,8 +446,17 @@ class LocalBackendManager {
     child.once("exit", (code, signal) => {
       if (this.child === child) {
         this.child = null;
+        this.port = null;
         if (this.status === "running") {
-          this._setStatus("stopped", code ? `Exited with code ${code} (${signal || "signal"})` : null);
+          const crashed = !this._aborted && (code !== 0 || Boolean(signal));
+          if (crashed) {
+            const reason = signal ? `signal ${signal}` : `code ${code}`;
+            const msg = `Backend exited unexpectedly (${reason})`;
+            this._appendLog(`[Desktop] ${msg}`);
+            this._setStatus("error", msg);
+          } else {
+            this._setStatus("stopped", null);
+          }
         }
       }
     });

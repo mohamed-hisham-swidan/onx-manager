@@ -62,5 +62,6 @@ Welcome to the ONX Manager documentation (`v0.1.0`). Every active guide, archite
 | [Domain Event Catalog](reference/event-catalog.md) | 87 domain event classes across 9 bounded contexts. |
 | [Dependency Graph](reference/dependency-graph.md) | Layering rules and hexagonal boundary constraints. |
 | [Contract Registry](reference/contract-registry.md) | Route permission contracts (`contracts/permissions.yaml`) and JSON/YAML schemas. |
-| [Architecture Decision Records](decisions/README.md) | Index of ADRs `0001`–`0023`. |
+| [Architecture Decision Records](decisions/README.md) | Index of ADRs `0001`–`0038`. |
+| [Forensic Findings Archive](findings/README.md) | Permanent root-cause records of verified live runtime incidents. |
 | [Contributing & Governance](../CONTRIBUTING.md) | Development workflow, quality gates, and project decision/PR process. |

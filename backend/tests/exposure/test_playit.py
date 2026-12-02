@@ -779,3 +779,85 @@ class TestServerPlayitCommands:
         r2 = await RemoveCredentialsHandler(bus).handle(RemoveCredentialsCommand())
         assert r2.success is True
         assert sup.stop.await_count == 2
+
+    async def test_disable_clears_playit_tunnel_id_on_targets(self, tmp_path: Path) -> None:
+        from app.modules.exposure.application.commands import (
+            DisableServerExposureCommand,
+            DisableServerExposureHandler,
+        )
+
+        await seed_server("srv-clear-tid", "ClearTid", tmp_path / "srv-clear-tid", port=25565)
+        bus = EventBus()
+
+        async with UnitOfWork() as uow:
+            agent_repo = SQLHostAgentRepository(uow.session)
+            agent = await agent_repo.get()
+            agent.store_secret(_panel_encryption().encrypt(b"a" * 64))
+            await agent_repo.save(agent)
+            await uow.commit()
+
+        tunnel = PlayitTunnelDto(
+            id="tun-stale-123",
+            name="onx-srv-java",
+            display_address="clear-tid.tun.ply.gg",
+            port_type="tcp",
+            local_ip="127.0.0.1",
+            local_port=25565,
+        )
+        sup = get_playit_supervisor()
+        sup.start = AsyncMock()  # type: ignore[method-assign]
+        sup.stop = AsyncMock()  # type: ignore[method-assign]
+
+        with (
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(return_value=PlayitRundataDto("a", "s", "r", [tunnel])),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(return_value=True),
+            ) as mock_delete,
+        ):
+            en = await EnableServerExposureHandler(bus).handle(
+                EnableServerExposureCommand(server_id="srv-clear-tid")
+            )
+            assert en.success is True
+
+            async with UnitOfWork() as uow:
+                exp = await SQLServerExposureRepository(uow.session).get("srv-clear-tid")
+                assert exp is not None
+                assert exp.targets[0].playit_tunnel_id == "tun-stale-123"
+
+            dis = await DisableServerExposureHandler(bus).handle(
+                DisableServerExposureCommand(server_id="srv-clear-tid")
+            )
+            assert dis.success is True
+            mock_delete.assert_awaited_once()
+
+            async with UnitOfWork() as uow:
+                exp_after = await SQLServerExposureRepository(uow.session).get("srv-clear-tid")
+                assert exp_after is not None
+                assert exp_after.targets[0].status == ExposureStatus.DISABLED
+                assert exp_after.targets[0].public_address is None
+                assert exp_after.targets[0].playit_tunnel_id is None
+
+    async def test_compute_desired_agent_running_ignores_orphaned_deleted_server_exposures(
+        self,
+    ) -> None:
+        from app.modules.exposure.application.commands import compute_desired_agent_running
+        from app.modules.exposure.domain.aggregate import ServerExposure
+        from app.modules.exposure.domain.value_objects import DesiredState, ExposureMethod
+
+        # Persist an orphaned playit-enabled exposure whose server_id does not exist in `servers`.
+        async with UnitOfWork() as uow:
+            exp = ServerExposure(
+                server_id="deleted-server-orphan-999",
+                method=ExposureMethod.PLAYIT,
+                desired_state=DesiredState.ENABLED,
+                aggregate_status=ExposureStatus.ACTIVE,
+            )
+            await SQLServerExposureRepository(uow.session).save(exp)
+            await uow.commit()
+
+        async with UnitOfWork() as uow:
+            assert await compute_desired_agent_running(uow.session) is False

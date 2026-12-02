@@ -97,10 +97,21 @@ logger = logging.getLogger(f"{IDENTITY.logger_prefix_new}.exposure")
 
 async def compute_desired_agent_running(session: AsyncSession) -> bool:
     """Authoritative computation of host playit agent desired running state."""
+    from sqlalchemy import select as _select
+
+    from app.modules.server.infrastructure.models import ServerModel
+
     server_repo = SQLServerExposureRepository(session)
     panel_repo = SQLPanelExposureRepository(session)
 
     playit_servers = await server_repo.list_playit_enabled()
+    if playit_servers:
+        candidate_ids = {exp.server_id for exp in playit_servers}
+        existing_rows = await session.execute(
+            _select(ServerModel.id).where(ServerModel.id.in_(candidate_ids))
+        )
+        existing_ids = set(existing_rows.scalars().all())
+        playit_servers = [exp for exp in playit_servers if exp.server_id in existing_ids]
     panel = await panel_repo.get()
 
     panel_playit_enabled = (

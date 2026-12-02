@@ -24,6 +24,7 @@ let mainWindow = null;
 let tray = null;
 let backendManager = null;
 let isQuitting = false;
+let isLoadingLauncher = false;
 let activeTarget = { mode: "launcher", url: null, label: "Connection Launcher" };
 
 function getStorePath() {
@@ -141,6 +142,25 @@ function createWindow() {
     }
   });
 
+  mainWindow.webContents.on("did-fail-load", (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3 || isQuitting) return;
+    if (activeTarget.mode !== "local") return;
+    if (!validatedURL || validatedURL === LAUNCHER_FILE_URL) return;
+    let matchesLocalOrigin = false;
+    if (activeTarget.url) {
+      try {
+        matchesLocalOrigin = new URL(validatedURL).origin === new URL(activeTarget.url).origin;
+      } catch {
+        matchesLocalOrigin = false;
+      }
+    }
+    if (matchesLocalOrigin) {
+      loadLauncherScreen().catch(() => {
+        // Best-effort fallback to launcher UI
+      });
+    }
+  });
+
   mainWindow.on("close", (event) => {
     if (!isQuitting && tray) {
       event.preventDefault();
@@ -222,8 +242,18 @@ function broadcastStatus() {
 
 async function loadLauncherScreen() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  const currentUrl = mainWindow.webContents.getURL();
   activeTarget = { mode: "launcher", url: null, label: "Connection Launcher" };
-  await mainWindow.loadFile(path.join(__dirname, "launcher.html"));
+  if (currentUrl === LAUNCHER_FILE_URL || isLoadingLauncher) {
+    broadcastStatus();
+    return;
+  }
+  isLoadingLauncher = true;
+  try {
+    await mainWindow.loadFile(path.join(__dirname, "launcher.html"));
+  } finally {
+    isLoadingLauncher = false;
+  }
   broadcastStatus();
 }
 
@@ -257,7 +287,13 @@ async function connectRemote({ id, name, url }) {
 
 async function restartLocalBackend() {
   const snap = await backendManager.restart();
-  if (activeTarget.mode === "local" && mainWindow && !mainWindow.isDestroyed() && snap.url) {
+  if (
+    (activeTarget.mode === "local" || activeTarget.mode === "launcher") &&
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    snap.url
+  ) {
+    activeTarget = { mode: "local", url: snap.url, label: "Local Panel" };
     await mainWindow.loadURL(snap.url);
   }
   broadcastStatus();
@@ -329,7 +365,20 @@ if (!gotSingleInstanceLock) {
       app.setDesktopName("onx-manager.desktop");
     }
     backendManager = new LocalBackendManager({
-      onStatusChange: () => broadcastStatus(),
+      onStatusChange: (snap) => {
+        if (
+          !isQuitting &&
+          activeTarget.mode === "local" &&
+          snap &&
+          snap.status === "error"
+        ) {
+          loadLauncherScreen().catch(() => {
+            broadcastStatus();
+          });
+          return;
+        }
+        broadcastStatus();
+      },
     });
     registerIpc();
     Menu.setApplicationMenu(null);

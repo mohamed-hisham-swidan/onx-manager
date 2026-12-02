@@ -27,3 +27,4 @@ Build a **thin Electron wrapper (`desktop/`)** around the standard React SPA wit
 - Commits `3b7f373`, `4bdc04e`, `17225f0`, `ce93fa1`, `2013d88`, `049ec62`
 - `desktop/src/main.js`, `desktop/src/backendManager.js`, `desktop/src/preload.js`, `desktop/src/contextMenu.js`, `desktop/src/connectionsStore.js`
 - `desktop/src/test/securityAndLifecycle.test.mjs`, `backendManager.test.mjs`, `contextMenu.test.mjs`
+- Amended by [ADR-0038](0038-asyncio-loop-for-uvicorn-and-electron-backend-crash-recovery.md) (`--loop asyncio` and automatic launcher recovery on unexpected local backend signal/crash exits)

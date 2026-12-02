@@ -38,7 +38,10 @@
           "Launching local ONX panel service and preparing your dashboard...";
       }
     } else if (backend.status === "error") {
-      backendStatusText.textContent = "Backend failed to start";
+      backendStatusText.textContent =
+        backend.error && backend.error.includes("exited unexpectedly")
+          ? "Backend crashed unexpectedly"
+          : "Backend failed to start";
       if (localSplash) {
         localSplash.style.display = "none";
       }

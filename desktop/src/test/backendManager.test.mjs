@@ -113,6 +113,7 @@ function createFakeInstallDir({ reconcileExit = 0, reconcileJson = null } = {}) 
   fs.writeFileSync(path.join(reconcilerDir, "reconciler.py"), "# stub\n");
 
   const orderLog = path.join(dir, "invocations.log");
+  const argsLog = path.join(dir, "uvicorn_args.json");
   const fakeScript = path.join(dir, "fake_python.mjs");
   const payloadJson = JSON.stringify(
     reconcileJson || {
@@ -130,6 +131,7 @@ import http from "node:http";
 
 const args = process.argv.slice(2);
 const orderLog = ${JSON.stringify(orderLog)};
+const argsLog = ${JSON.stringify(argsLog)};
 if (args[0] === "-m" && args[1] === "app.core.persistence.reconciler") {
   fs.appendFileSync(orderLog, "reconciler\\n");
   process.stdout.write("Alembic target DB: stub\\n");
@@ -138,6 +140,7 @@ if (args[0] === "-m" && args[1] === "app.core.persistence.reconciler") {
 }
 if (args[0] === "-m" && args[1] === "uvicorn") {
   fs.appendFileSync(orderLog, "uvicorn\\n");
+  fs.writeFileSync(argsLog, JSON.stringify(args));
   const portIdx = args.indexOf("--port");
   const hostIdx = args.indexOf("--host");
   const port = Number(portIdx >= 0 ? args[portIdx + 1] : 8000);
@@ -161,21 +164,68 @@ if (args[0] === "-m" && args[1] === "uvicorn") {
   fs.writeFileSync(wrapperPath, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeScript)} "$@"\n`);
   fs.chmodSync(wrapperPath, 0o755);
 
-  return { dir, orderLog };
+  return { dir, orderLog, argsLog };
 }
 
 test(
-  "LocalBackendManager runs database reconciler before starting uvicorn",
+  "LocalBackendManager runs database reconciler before starting uvicorn with --loop asyncio",
   { skip: process.platform === "win32" },
   async () => {
-    const { dir, orderLog } = createFakeInstallDir();
+    const { dir, orderLog, argsLog } = createFakeInstallDir();
     const mgr = new LocalBackendManager({ installDir: dir, preferredPort: 48120 });
     try {
       const snap = await mgr.start();
       assert.equal(snap.status, "running");
       const invocations = fs.readFileSync(orderLog, "utf8").trim().split(/\r?\n/);
       assert.deepEqual(invocations, ["reconciler", "uvicorn"]);
+      const uvicornArgs = JSON.parse(fs.readFileSync(argsLog, "utf8"));
+      const loopIdx = uvicornArgs.indexOf("--loop");
+      assert.ok(loopIdx >= 0, "expected --loop flag in uvicorn args");
+      assert.equal(uvicornArgs[loopIdx + 1], "asyncio");
       assert.ok(mgr.getLogs().some((line) => line.includes("RECONCILED")));
+    } finally {
+      await mgr.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "LocalBackendManager marks unexpected signal crash (SIGABRT) as error with non-null message",
+  { skip: process.platform === "win32" },
+  async () => {
+    const { dir } = createFakeInstallDir();
+    const transitions = [];
+    let resolveCrash;
+    const crashedPromise = new Promise((resolve) => {
+      resolveCrash = resolve;
+    });
+    const mgr = new LocalBackendManager({
+      installDir: dir,
+      preferredPort: 48160,
+      onStatusChange: (snap) => {
+        transitions.push(snap);
+        if (snap.status === "error") {
+          resolveCrash(snap);
+        }
+      },
+    });
+    try {
+      const snap = await mgr.start();
+      assert.equal(snap.status, "running");
+      const childPid = mgr.child.pid;
+      assert.ok(childPid > 0);
+
+      process.kill(childPid, "SIGABRT");
+      const crashSnap = await Promise.race([
+        crashedPromise,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("Timed out waiting for crash status")), 5000),
+        ),
+      ]);
+      assert.equal(crashSnap.status, "error");
+      assert.ok(crashSnap.error && crashSnap.error.includes("SIGABRT"), `got: ${crashSnap.error}`);
+      assert.ok(mgr.getLogs().some((line) => line.includes("SIGABRT")));
     } finally {
       await mgr.stop();
       fs.rmSync(dir, { recursive: true, force: true });

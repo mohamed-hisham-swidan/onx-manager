@@ -515,10 +515,13 @@ class TestDerivedStateAndSecurityRegressions:
     )
     async def test_reconcile_derives_desired_agent_running(
         self,
+        tmp_path: Path,
         configs: list[tuple[str, ExposureMethod, DesiredState]],
         expected_running: bool,
     ) -> None:
         assert database._session_factory is not None
+        for idx, (sid, _method, _desired) in enumerate(configs):
+            await seed_server(sid, f"Srv {sid}", tmp_path / sid, port=25565 + idx)
         async with database._session_factory() as session:
             repo = SQLServerExposureRepository(session)
             for sid, method, desired in configs:

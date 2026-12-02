@@ -51,4 +51,12 @@ test("LocalBackendManager configures 12s graceful shutdown window and detached P
   assert.match(bmJs, /spawnOpts\.detached\s*=\s*true/);
   assert.match(bmJs, /process\.kill\(-proc\.pid,\s*sig\)/);
   assert.match(bmJs, /12000/);
+  assert.match(bmJs, /"--loop",\s*"asyncio"/);
+});
+
+test("main.js recovers back to launcher.html on unexpected local backend crash or did-fail-load", () => {
+  const mainJs = fs.readFileSync(path.join(SRC_DIR, "main.js"), "utf8");
+  assert.match(mainJs, /webContents\.on\("did-fail-load"/);
+  assert.match(mainJs, /snap\.status === "error"/);
+  assert.match(mainJs, /loadLauncherScreen\(\)/);
 });
