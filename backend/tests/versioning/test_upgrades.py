@@ -5934,6 +5934,339 @@ class TestModpackUpgradeApi:
         assert outside.read_bytes() == old_jar
 
     @pytest.mark.asyncio
+    async def test_simple_mode_modpack_b_over_modpack_a_cleans_jars_and_configs_preserves_world(
+        self, p55_api: Any
+    ) -> None:
+        from sqlalchemy import select as _select
+
+        from app.core.persistence.db import database as _db
+        from app.modules.plugin.infrastructure.models import PluginModel
+
+        api = p55_api
+        mod_a_bytes = b"PK\x03\x04mod-a-bytes-v1"
+        mod_b_bytes = b"PK\x03\x04mod-b-bytes-v2"
+        _, a_sha512, a_sha1 = _hashes(mod_a_bytes)
+        _, b_sha512, b_sha1 = _hashes(mod_b_bytes)
+        url_a = "https://cdn.modrinth.com/data/moda/versions/1.0/mod-a.jar"
+        url_b = "https://cdn.modrinth.com/data/modb/versions/2.0/mod-b.jar"
+        api.download_map[url_a] = mod_a_bytes
+        api.download_map[url_b] = mod_b_bytes
+
+        pack_a = _make_mrpack_bytes(
+            mc_version="1.20.4",
+            loader_key="fabric-loader",
+            loader_version="0.16.10",
+            files=[
+                {
+                    "path": "mods/mod-a.jar",
+                    "hashes": {"sha1": a_sha1, "sha512": a_sha512},
+                    "fileSize": len(mod_a_bytes),
+                    "downloads": [url_a],
+                    "env": {"server": "required", "client": "required"},
+                }
+            ],
+            overrides={"config/mod-a.toml": b"enabled = true\n"},
+        )
+        pack_b = _make_mrpack_bytes(
+            mc_version="1.21.1",
+            loader_key="fabric-loader",
+            loader_version="0.16.14",
+            files=[
+                {
+                    "path": "mods/mod-b.jar",
+                    "hashes": {"sha1": b_sha1, "sha512": b_sha512},
+                    "fileSize": len(mod_b_bytes),
+                    "downloads": [url_b],
+                    "env": {"server": "required", "client": "required"},
+                }
+            ],
+            overrides={"config/mod-b.toml": b"mode = 'b'\n"},
+        )
+
+        # Fresh server inspect should emit no replacement/version/world warnings
+        insp_a = await api.client.post(
+            f"/api/v1/servers/{SIMPLE_SERVER_ID}/modpacks/inspect",
+            files={"file": ("pack-a.mrpack", pack_a, "application/zip")},
+            headers=api.headers,
+        )
+        assert insp_a.status_code == 200, insp_a.text
+        warnings_a = insp_a.json()["plan"]["warnings"]
+        assert not any(w.startswith("existing_modpack_will_be_replaced:") for w in warnings_a)
+        assert not any(w.startswith("mc_loader_version_change:") for w in warnings_a)
+        assert "existing_world_backup_recommended" not in warnings_a
+
+        inst_a = await api.client.post(
+            f"/api/v1/servers/{SIMPLE_SERVER_ID}/modpacks/install",
+            json={"staged_pack_id": insp_a.json()["staged_pack_id"]},
+            headers=api.headers,
+        )
+        assert inst_a.status_code == 200, inst_a.text
+        assert (api.simple_root / "mods" / "mod-a.jar").is_file()
+        assert (api.simple_root / "config" / "mod-a.toml").is_file()
+
+        # Seed existing world/ and Class-C ops.json
+        (api.simple_root / "world").mkdir(parents=True, exist_ok=True)
+        (api.simple_root / "world" / "level.dat").write_bytes(b"precious-world-data")
+        (api.simple_root / "ops.json").write_text("[]\n", encoding="utf-8")
+
+        # Inspect Modpack B over Modpack A -> must emit all 3 structured warnings
+        insp_b = await api.client.post(
+            f"/api/v1/servers/{SIMPLE_SERVER_ID}/modpacks/inspect",
+            files={"file": ("pack-b.mrpack", pack_b, "application/zip")},
+            headers=api.headers,
+        )
+        assert insp_b.status_code == 200, insp_b.text
+        warnings_b = insp_b.json()["plan"]["warnings"]
+        assert any(
+            w.startswith("existing_modpack_will_be_replaced:") for w in warnings_b
+        ), warnings_b
+        assert any(
+            w == "mc_loader_version_change:fabric 1.20.4 -> fabric 1.21.1" for w in warnings_b
+        ), warnings_b
+        assert "existing_world_backup_recommended" in warnings_b
+
+        # Install Modpack B -> old mod-a.jar and config/mod-a.toml must be removed
+        inst_b = await api.client.post(
+            f"/api/v1/servers/{SIMPLE_SERVER_ID}/modpacks/install",
+            json={"staged_pack_id": insp_b.json()["staged_pack_id"]},
+            headers=api.headers,
+        )
+        assert inst_b.status_code == 200, inst_b.text
+        assert not (api.simple_root / "mods" / "mod-a.jar").exists()
+        assert not (api.simple_root / "config" / "mod-a.toml").exists()
+        assert (api.simple_root / "mods" / "mod-b.jar").is_file()
+        assert (api.simple_root / "config" / "mod-b.toml").is_file()
+        assert (api.simple_root / "world" / "level.dat").read_bytes() == b"precious-world-data"
+        assert (api.simple_root / "ops.json").read_text(encoding="utf-8") == "[]\n"
+
+        # SQLite plugins table must contain only mod-b.jar
+        async with _db.session_factory() as session:
+            rows = (
+                await session.execute(
+                    _select(PluginModel).where(PluginModel.server_id == SIMPLE_SERVER_ID)
+                )
+            ).scalars().all()
+            filenames = {r.filename for r in rows}
+            assert "mod-b.jar" in filenames
+            assert "mod-a.jar" not in filenames
+
+    @pytest.mark.asyncio
+    async def test_advanced_mode_modpack_b_over_modpack_a_prunes_branch_and_live_refresh(
+        self, p55_api: Any
+    ) -> None:
+        from app.api.v1.routers import versioning as versioning_router
+        from app.api.v1.schemas.versioning import RefreshServerHttpRequest
+        from app.modules.versioning.application.refresh_orchestrator import (
+            HealthGateResult,
+            LiveRefreshService,
+        )
+        from app.modules.versioning.application.repo_lease import RepoLeaseManager
+        from app.modules.versioning.infrastructure.class_c_snapshot import ClassCSnapshotService
+        from app.modules.versioning.infrastructure.git_branches import GitBranchService
+        from app.modules.versioning.infrastructure.git_merge import GitMergeService
+        from app.modules.versioning.infrastructure.refresh_journal import RefreshJournalRepository
+        from app.modules.versioning.infrastructure.runtime_adapters import CleanExportStageAdapter
+
+        api = p55_api
+        mod_a_bytes = b"PK\x03\x04adv-mod-a-bytes"
+        mod_b_bytes = b"PK\x03\x04adv-mod-b-bytes"
+        _, a_sha512, a_sha1 = _hashes(mod_a_bytes)
+        _, b_sha512, b_sha1 = _hashes(mod_b_bytes)
+        url_a = "https://cdn.modrinth.com/data/advmoda/versions/1.0/mod-a.jar"
+        url_b = "https://cdn.modrinth.com/data/advmodb/versions/2.0/mod-b.jar"
+        api.download_map[url_a] = mod_a_bytes
+        api.download_map[url_b] = mod_b_bytes
+
+        pack_a = _make_mrpack_bytes(
+            mc_version="1.21.1",
+            loader_key="fabric-loader",
+            loader_version="0.16.10",
+            files=[
+                {
+                    "path": "mods/mod-a.jar",
+                    "hashes": {"sha1": a_sha1, "sha512": a_sha512},
+                    "fileSize": len(mod_a_bytes),
+                    "downloads": [url_a],
+                    "env": {"server": "required", "client": "required"},
+                }
+            ],
+            overrides={"config/mod-a.toml": b"a = true\n"},
+        )
+        pack_b = _make_mrpack_bytes(
+            mc_version="1.21.1",
+            loader_key="fabric-loader",
+            loader_version="0.16.10",
+            files=[
+                {
+                    "path": "mods/mod-b.jar",
+                    "hashes": {"sha1": b_sha1, "sha512": b_sha512},
+                    "fileSize": len(mod_b_bytes),
+                    "downloads": [url_b],
+                    "env": {"server": "required", "client": "required"},
+                }
+            ],
+            overrides={"config/mod-b.toml": b"b = true\n"},
+        )
+
+        # 1. Install Modpack A onto Advanced server (initializes Git main + live root)
+        insp_a = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/inspect",
+            files={"file": ("pack-a.mrpack", pack_a, "application/zip")},
+            headers=api.headers,
+        )
+        assert insp_a.status_code == 200, insp_a.text
+        inst_a = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/install",
+            json={"staged_pack_id": insp_a.json()["staged_pack_id"]},
+            headers=api.headers,
+        )
+        assert inst_a.status_code == 200, inst_a.text
+        assert (api.adv_root / "mods" / "mod-a.jar").is_file()
+        assert (api.adv_root / "config" / "mod-a.toml").is_file()
+
+        # Seed world/level.dat in live root
+        (api.adv_root / "world").mkdir(parents=True, exist_ok=True)
+        (api.adv_root / "world" / "level.dat").write_bytes(b"adv-world-state")
+
+        # 2. Create working branch and install Modpack B onto it
+        branch_svc = GitBranchService(api.layout)
+        br = branch_svc.create_branch(
+            ADV_SERVER_ID, api.adv_root, "modpack-b-test", start_point="main"
+        )
+        assert br.worktree_path is not None
+
+        insp_b = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/inspect",
+            files={"file": ("pack-b.mrpack", pack_b, "application/zip")},
+            headers=api.headers,
+        )
+        assert insp_b.status_code == 200, insp_b.text
+        inst_b = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/install",
+            json={
+                "staged_pack_id": insp_b.json()["staged_pack_id"],
+                "branch": "modpack-b-test",
+            },
+            headers=api.headers,
+        )
+        assert inst_b.status_code == 200, inst_b.text
+
+        # Assert config/mod-a.toml was deleted from the branch worktree & Git tree
+        assert not (br.worktree_path / "config" / "mod-a.toml").exists()
+        assert (br.worktree_path / "config" / "mod-b.toml").is_file()
+        runner = branch_svc.open_runner(ADV_SERVER_ID, api.adv_root)
+        tree_files = set(
+            runner.run("ls-tree", "-r", "--name-only", "modpack-b-test").stdout.splitlines()
+        )
+        assert "config/mod-a.toml" not in tree_files
+        assert "config/mod-b.toml" in tree_files
+
+        # 3. Merge working branch into main
+        main_before = branch_svc.get_branch(ADV_SERVER_ID, api.adv_root, "main")
+        assert main_before is not None
+        merge_res = GitMergeService(api.layout).merge(
+            ADV_SERVER_ID,
+            api.adv_root,
+            "main",
+            [main_before.sha, "modpack-b-test"],
+            "Merge Modpack B",
+        )
+        assert merge_res.commit_id
+
+        # 4. Invoke post_refresh and verify LiveRefreshRequest receives both lockfiles
+        # and LiveRefreshService drops mods/mod-a.jar while preserving world/level.dat
+        captured_requests: list[LiveRefreshRequest] = []
+
+        class _FakeRuntime:
+            def is_running(self) -> bool:
+                return False
+
+            def stop(self) -> None:
+                pass
+
+            def start(self) -> bool:
+                return True
+
+        class _FakeBackup:
+            async def create_pinned_backup(self, _server_id: str, _live_dir: Path) -> str:
+                return "bk-adv-1"
+
+            async def restore_backup(
+                self, _server_id: str, _backup_id: str, _live_dir: Path
+            ) -> None:
+                pass
+
+            async def unpin_backup(self, _backup_id: str) -> None:
+                pass
+
+        class _PassHealth:
+            async def evaluate(self) -> HealthGateResult:
+                return HealthGateResult(passed=True)
+
+        class _CapturingBus:
+            async def send(self, cmd: Any) -> Any:
+                req: LiveRefreshRequest = cmd.request
+                captured_requests.append(req)
+                from app.core.command_bus import CommandResult
+                from app.modules.server.application.lifecycle_lock import (
+                    ServerLifecycleLeaseManager,
+                )
+
+                loop = asyncio.get_running_loop()
+                stage_export = CleanExportStageAdapter(
+                    api.layout,
+                    server_id=ADV_SERVER_ID,
+                    server_root=api.adv_root,
+                    lockfile=req.target_lockfile,
+                    loop=loop,
+                    panel_properties={},
+                    jvm_args="",
+                    secrets={},
+                )
+                from app.core.persistence.db import database as _db
+
+                refresh_svc = LiveRefreshService(
+                    api.layout,
+                    repository=RefreshJournalRepository(
+                        api.layout, session_factory=_db.session_factory
+                    ),
+                    class_c_service=ClassCSnapshotService(
+                        api.layout, session_factory=_db.session_factory
+                    ),
+                    repo_lease=RepoLeaseManager(locks_dir=api.layout.locks),
+                    lifecycle_lease=ServerLifecycleLeaseManager(),
+                    backup_service=_FakeBackup(),
+                    runtime=_FakeRuntime(),
+                    stage_export=stage_export,
+                    live_root=api.adv_root,
+                )
+                result = await refresh_svc.refresh(req, health_gate=_PassHealth())
+                return CommandResult(success=True, data=result)
+
+        with patch(
+            "app.core.host_state.resolve_host_state_layout",
+            return_value=api.layout,
+        ):
+            refresh_resp = await versioning_router.post_refresh(
+                server_id=ADV_SERVER_ID,
+                body=RefreshServerHttpRequest(),
+                command_bus=_CapturingBus(),  # type: ignore[arg-type]
+                _current_user={"id": "tester"},
+            )
+        assert refresh_resp.status == "ok"
+        assert len(captured_requests) == 1
+        assert captured_requests[0].deployed_lockfile is not None
+        assert captured_requests[0].target_lockfile is not None
+
+        # Live root after refresh: mod-a.jar is GONE, mod-b.jar is PRESENT, world/ preserved
+        assert not (api.adv_root / "mods" / "mod-a.jar").exists()
+        assert (api.adv_root / "mods" / "mod-b.jar").is_file()
+        assert not (api.adv_root / "config" / "mod-a.toml").exists()
+        assert (api.adv_root / "config" / "mod-b.toml").is_file()
+        assert (api.adv_root / "world" / "level.dat").read_bytes() == b"adv-world-state"
+
+
+    @pytest.mark.asyncio
     async def test_modpack_install_rows_excluded_from_active_upgrade_and_marked_failed_on_error(
         self, p55_api: Any
     ) -> None:

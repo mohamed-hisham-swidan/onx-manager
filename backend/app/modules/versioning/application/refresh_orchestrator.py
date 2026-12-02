@@ -534,6 +534,13 @@ def _compute_upgrade_superseded_paths(
         for old_file in deployed.files:
             if old_file.path not in target_paths:
                 superseded.add(old_file.path)
+        target_overrides = {p.casefold() for p in target.base_overrides}
+        for old_override in deployed.base_overrides:
+            if (
+                old_override.casefold() not in target_overrides
+                and old_override.casefold() != "server.properties"
+            ):
+                superseded.add(old_override)
 
     if not request.is_full_upgrade:
         return superseded

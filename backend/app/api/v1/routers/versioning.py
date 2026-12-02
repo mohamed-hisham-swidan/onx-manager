@@ -1731,6 +1731,55 @@ async def post_refresh(
                 with contextlib.suppress(OSError):
                     export_bytes += (Path(root) / f).stat().st_size
 
+    deployed_lockfile = None
+    target_lockfile = None
+    with contextlib.suppress(Exception):
+        from app.modules.versioning.application.lockfile_service import LockfileService
+        from app.modules.versioning.domain.lockfile import parse_lockfile
+        from app.modules.versioning.infrastructure.git_repository import LOCKFILE_RELPATH
+
+        async def _git_show_lockfile(commit_sha: str) -> Any | None:
+            if not commit_sha or not repo_dir.is_dir():
+                return None
+            show_res = await asyncio.to_thread(
+                _sp.run,
+                [
+                    "git",
+                    "--git-dir",
+                    str(repo_dir),
+                    "show",
+                    f"{commit_sha}:{LOCKFILE_RELPATH}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if show_res.returncode == 0 and show_res.stdout.strip():
+                return parse_lockfile(show_res.stdout.encode("utf-8"))
+            return None
+
+        if target_main_sha:
+            with contextlib.suppress(Exception):
+                target_lockfile = await _git_show_lockfile(target_main_sha)
+
+        if _resolved_previous and previous_main_sha and previous_main_sha != target_main_sha:
+            with contextlib.suppress(Exception):
+                deployed_lockfile = await _git_show_lockfile(previous_main_sha)
+
+        if deployed_lockfile is None:
+            for rel in (f".onx-manager/{LOCKFILE_RELPATH}", LOCKFILE_RELPATH):
+                cand = live_dir / rel
+                if cand.is_file() and not cand.is_symlink():
+                    with contextlib.suppress(Exception):
+                        deployed_lockfile = parse_lockfile(cand.read_bytes())
+                        break
+
+        if deployed_lockfile is None:
+            with contextlib.suppress(Exception):
+                deployed_lockfile = await asyncio.to_thread(
+                    LockfileService(layout).read, server_id
+                )
+
     req = LiveRefreshRequest(
         server_id=server_id,
         live_dir=str(live_dir),
@@ -1740,6 +1789,8 @@ async def post_refresh(
         previous_main_sha=previous_main_sha,
         target_main_sha=target_main_sha,
         export_id="",
+        deployed_lockfile=deployed_lockfile,
+        target_lockfile=target_lockfile,
     )
 
     cmd = RefreshServerCommand(

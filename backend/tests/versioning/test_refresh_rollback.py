@@ -3510,3 +3510,77 @@ class TestLiveRefreshAndRollback:
             assert srv is not None
             assert srv.minecraft_version == "1.21.1"
             assert srv.server_type == "neoforge"
+
+    async def test_live_refresh_drops_superseded_mod_jars_when_lockfiles_supplied(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        from dataclasses import replace
+
+        from app.modules.versioning.domain.lockfile import (
+            EnvServer,
+            LoaderRef,
+            LockfileFile,
+            LockfileV21,
+            Origin,
+        )
+
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+        _write(live, "mods/mod-a.jar", "old-mod-a")
+        _write(live, "world/level.dat", "keep-world-data")
+
+        deployed_lf = LockfileV21(
+            format=2,
+            mc="1.21.1",
+            loader=LoaderRef(id="fabric", version="0.16.10"),
+            base_overrides={},
+            files=(
+                LockfileFile(
+                    path="mods/mod-a.jar",
+                    sha256="a" * 64,
+                    size=9,
+                    optional=False,
+                    env_server=EnvServer.REQUIRED,
+                    origin=Origin.MODRINTH,
+                ),
+            ),
+        )
+        target_lf = LockfileV21(
+            format=2,
+            mc="1.21.1",
+            loader=LoaderRef(id="fabric", version="0.16.10"),
+            base_overrides={},
+            files=(
+                LockfileFile(
+                    path="mods/mod-b.jar",
+                    sha256="b" * 64,
+                    size=9,
+                    optional=False,
+                    env_server=EnvServer.REQUIRED,
+                    origin=Origin.MODRINTH,
+                ),
+            ),
+        )
+
+        class _ModpackBExporter(_FakeExporter):
+            async def __call__(self, staging: Path, target_sha: str, **kwargs: Any) -> None:
+                await super().__call__(staging, target_sha, **kwargs)
+                _write(staging, "mods/mod-b.jar", "new-mod-b")
+
+        service = _live_service(
+            env,
+            runtime=_FakeRuntime(),
+            backup=_FakeBackupService(),
+            exporter=_ModpackBExporter(),
+        )
+        req = replace(
+            _live_request(env),
+            deployed_lockfile=deployed_lf,
+            target_lockfile=target_lf,
+        )
+        result = await service.refresh(req)
+        assert result.journal.phase == "COMPLETED"
+        assert not (live / "mods" / "mod-a.jar").exists()
+        assert (live / "mods" / "mod-b.jar").read_text(encoding="utf-8") == "new-mod-b"
+        assert (live / "world" / "level.dat").read_text(encoding="utf-8") == "keep-world-data"

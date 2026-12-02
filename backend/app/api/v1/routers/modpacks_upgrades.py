@@ -48,7 +48,12 @@ from app.api.v1.schemas.modpacks_upgrades import (
     ServerUpgradeResponse,
 )
 from app.api.v1.schemas.versioning import PortSetSchema, StartBranchRunResponse
-from app.core.allowlist import classify, open_safe_path_fd, validate_canonical_relpath
+from app.core.allowlist import (
+    classify,
+    open_safe_path_fd,
+    resolve_safe_disk_path,
+    validate_canonical_relpath,
+)
 from app.core.config import AppSettings
 from app.core.event_bus import EventBus
 from app.core.exceptions import (
@@ -117,6 +122,7 @@ from app.modules.versioning.domain.lockfile import (
     Origin,
     dump_lockfile,
     parse_lec_key,
+    parse_lockfile,
 )
 from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
 from app.modules.versioning.infrastructure.class_c_snapshot import ClassCSnapshotService
@@ -1241,6 +1247,140 @@ def _validate_working_branch_target(
     return branch_info
 
 
+_PRUNABLE_CLASS_B_ROOTS = frozenset({"config", "kubejs", "scripts", "defaultconfigs"})
+
+
+def _read_lockfile_at(path: Path) -> LockfileV21 | None:
+    if not path.is_file() or path.is_symlink():
+        return None
+    with contextlib.suppress(Exception):
+        return parse_lockfile(path.read_bytes())
+    return None
+
+
+def _safe_unlink_relpath(
+    root: Path,
+    relpath: str,
+    *,
+    prune_empty_under: frozenset[str] = frozenset(),
+) -> bool:
+    """Safely unlink a single regular file under ``root`` without following symlinks.
+
+    Never deletes ``server.properties``, Class-C files, or ``world*`` / dimension dirs.
+    """
+    try:
+        norm = validate_canonical_relpath(relpath)
+    except ValueError:
+        return False
+    lower = norm.casefold()
+    first_seg = lower.split("/", 1)[0]
+    if (
+        lower == "server.properties"
+        or first_seg.startswith("world")
+        or first_seg in ("dim-1", "dim1")
+        or classify(norm) == "C"
+    ):
+        return False
+    try:
+        resolved = Path(resolve_safe_disk_path(str(root), norm))
+    except (ValueError, OSError):
+        return False
+    if resolved.is_symlink() or not resolved.is_file():
+        return False
+    try:
+        resolved.unlink(missing_ok=True)
+    except OSError:
+        return False
+    if prune_empty_under and first_seg in prune_empty_under:
+        root_real = Path(os.path.realpath(root))
+        top_dir = root_real / norm.split("/", 1)[0]
+        curr = resolved.parent
+        while curr != root_real and curr != curr.parent:
+            try:
+                curr.relative_to(top_dir)
+            except ValueError:
+                break
+            try:
+                curr.rmdir()
+            except OSError:
+                break
+            curr = curr.parent
+    return True
+
+
+def _prune_previous_class_b_overrides(
+    root: Path,
+    prev_lockfile: LockfileV21 | None,
+    new_class_b_paths: set[str],
+) -> int:
+    """Delete orphan Class-B override files owned by a previous modpack."""
+    if prev_lockfile is None:
+        return 0
+    new_casefold = {p.casefold() for p in new_class_b_paths}
+    removed = 0
+    for relpath in prev_lockfile.base_overrides:
+        if relpath.casefold() in new_casefold or relpath.casefold() == "server.properties":
+            continue
+        if classify(relpath) != "B":
+            continue
+        if _safe_unlink_relpath(root, relpath, prune_empty_under=_PRUNABLE_CLASS_B_ROOTS):
+            removed += 1
+    return removed
+
+
+def _prune_previous_live_modpack_artifacts(
+    server_root: Path,
+    *,
+    prev_lockfile: LockfileV21 | None,
+    new_lockfile: LockfileV21,
+    new_class_b_paths: set[str],
+    loader_or_mc_changed: bool,
+) -> None:
+    """Clean stale Class-A JARs, previous modpack Class-B overrides, and stale loader artifacts."""
+    new_class_a_casefold = {f.path.casefold() for f in new_lockfile.files}
+
+    mods_dir = server_root / "mods"
+    if mods_dir.is_dir() and not mods_dir.is_symlink():
+        for dirpath, dirnames, filenames in os.walk(mods_dir, topdown=True, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
+            for filename in filenames:
+                lower_name = filename.lower()
+                if not (lower_name.endswith(".jar") or lower_name.endswith(".jar.disabled")):
+                    continue
+                full = Path(dirpath) / filename
+                if full.is_symlink() or not full.is_file():
+                    continue
+                relpath = full.relative_to(server_root).as_posix()
+                if relpath.casefold() not in new_class_a_casefold:
+                    _safe_unlink_relpath(server_root, relpath)
+
+    if prev_lockfile is not None:
+        for old_entry in prev_lockfile.files:
+            if old_entry.path.casefold() not in new_class_a_casefold:
+                _safe_unlink_relpath(server_root, old_entry.path)
+
+    _prune_previous_class_b_overrides(server_root, prev_lockfile, new_class_b_paths)
+
+    runtime_changed = loader_or_mc_changed or (
+        prev_lockfile is not None
+        and (
+            prev_lockfile.mc != new_lockfile.mc
+            or prev_lockfile.loader.id != new_lockfile.loader.id
+            or prev_lockfile.loader.version != new_lockfile.loader.version
+        )
+    )
+    if runtime_changed:
+        fabric_server_dir = server_root / ".fabric" / "server"
+        if fabric_server_dir.exists() and not fabric_server_dir.is_symlink():
+            _remove_tree(fabric_server_dir)
+        target_loader = (new_lockfile.loader.id or "").strip().lower()
+        if (
+            target_loader in {"forge", "neoforge", "quilt"}
+            and "server.jar" not in new_class_a_casefold
+        ):
+            _safe_unlink_relpath(server_root, "server.jar")
+
+
 def _commit_advanced_modpack_to_branch(
     layout: HostStateLayout,
     *,
@@ -1260,6 +1400,8 @@ def _commit_advanced_modpack_to_branch(
     save_service = GitSaveCommitService(layout)
     worktree = branch_info.worktree_path
     assert worktree is not None
+    prev_lockfile = _read_lockfile_at(worktree / "onx-jars.lock.json")
+    _prune_previous_class_b_overrides(worktree, prev_lockfile, set(class_b_blobs.keys()))
     for relpath, data in sorted(class_b_blobs.items()):
         _write_safe_file(worktree, relpath, data)
     _write_safe_file(worktree, "onx-jars.lock.json", dump_lockfile(lockfile))
@@ -1432,6 +1574,8 @@ def _commit_advanced_modpack_install(
 
     try:
         worktree = branch_info.worktree_path
+        prev_lockfile = _read_lockfile_at(worktree / "onx-jars.lock.json")
+        _prune_previous_class_b_overrides(worktree, prev_lockfile, set(class_b_blobs.keys()))
         for relpath, data in sorted(class_b_blobs.items()):
             _write_safe_file(worktree, relpath, data)
         _write_safe_file(worktree, "onx-jars.lock.json", dump_lockfile(lockfile))
@@ -1701,6 +1845,116 @@ async def update_server_p55_settings(
 # ── Modpack Inspect & Install ───────────────────────────────────────────────
 
 
+def _collect_modpack_inspect_warnings(
+    layout: HostStateLayout,
+    *,
+    server_id: str,
+    server_root: Path | None,
+    source_mc: str | None,
+    source_loader: str | None,
+    plan: InstallPlan,
+    primary_world: str | None = None,
+) -> list[str]:
+    """Compute structured replacement / version-change / world-backup warnings for inspect."""
+    warnings: list[str] = []
+
+    existing_lf: LockfileV21 | None = None
+    with contextlib.suppress(Exception):
+        existing_lf = LockfileService(layout).read(server_id)
+    if existing_lf is None and server_root is not None:
+        existing_lf = _read_lockfile_at(
+            server_root / ".onx-manager" / "onx-jars.lock.json"
+        )
+    if existing_lf is None:
+        repo_base = layout.repo_dir(server_id)
+        repo_git = repo_base / "repo.git"
+        if repo_git.exists():
+            with contextlib.suppress(Exception):
+                from app.modules.versioning.infrastructure.git_runner import GitRunner
+
+                runner = GitRunner(repo_path=repo_git, config_path=repo_base / "gitconfig")
+                show_res = runner.run("show", "main:onx-jars.lock.json", check=False)
+                if show_res.returncode == 0 and show_res.stdout.strip():
+                    existing_lf = parse_lockfile(show_res.stdout.encode("utf-8"))
+
+    existing_label: str | None = None
+    lockfile_mod_count = 0
+    if existing_lf is not None:
+        if existing_lf.modpack is not None:
+            raw_label = (
+                existing_lf.modpack.version_label or existing_lf.modpack.project_id or ""
+            ).strip()
+            if raw_label:
+                existing_label = raw_label
+        lockfile_mod_count = sum(
+            1
+            for entry in existing_lf.files
+            if entry.path.lower().startswith("mods/") and entry.path.lower().endswith(".jar")
+        )
+
+    disk_mod_count = 0
+    if server_root is not None:
+        mods_dir = server_root / "mods"
+        if mods_dir.is_dir() and not mods_dir.is_symlink():
+            with contextlib.suppress(OSError):
+                for dirpath, dirnames, filenames in os.walk(
+                    mods_dir, topdown=True, followlinks=False
+                ):
+                    dirnames[:] = [
+                        d for d in dirnames if not (Path(dirpath) / d).is_symlink()
+                    ]
+                    for filename in filenames:
+                        lower_name = filename.lower()
+                        if lower_name.endswith((".jar", ".jar.disabled")):
+                            full = Path(dirpath) / filename
+                            if not full.is_symlink() and full.is_file():
+                                disk_mod_count += 1
+
+    existing_mod_count = max(lockfile_mod_count, disk_mod_count)
+    has_existing_mods = existing_label is not None or existing_mod_count > 0
+    if existing_label is not None:
+        warnings.append(f"existing_modpack_will_be_replaced:{existing_label}")
+    elif existing_mod_count > 0:
+        mod_word = "mod" if existing_mod_count == 1 else "mods"
+        warnings.append(
+            f"existing_modpack_will_be_replaced:{existing_mod_count} {mod_word}"
+        )
+
+    eff_from_mc = (source_mc or (existing_lf.mc if existing_lf else "") or "").strip()
+    eff_from_loader = (
+        source_loader or (existing_lf.loader.id if existing_lf else "") or ""
+    ).strip().lower()
+    to_mc = (plan.mc_version or "").strip()
+    to_loader = (plan.loader_id or "").strip().lower()
+    mc_or_loader_changed = bool(
+        (eff_from_mc and to_mc and eff_from_mc != to_mc)
+        or (eff_from_loader and to_loader and eff_from_loader != to_loader)
+    )
+    if mc_or_loader_changed:
+        from_desc = " ".join(p for p in (eff_from_loader, eff_from_mc) if p)
+        to_desc = " ".join(p for p in (to_loader, to_mc) if p)
+        warnings.append(f"mc_loader_version_change:{from_desc} -> {to_desc}")
+
+    has_existing_world = False
+    if server_root is not None:
+        world_candidates = ["world"]
+        cleaned_world = primary_world.strip() if primary_world else ""
+        if cleaned_world and cleaned_world not in world_candidates:
+            world_candidates.append(cleaned_world)
+        for world_name in world_candidates:
+            world_dir = server_root / world_name
+            if world_dir.is_dir() and not world_dir.is_symlink():
+                with contextlib.suppress(OSError):
+                    if any(world_dir.iterdir()):
+                        has_existing_world = True
+                        break
+
+    if has_existing_world and (has_existing_mods or mc_or_loader_changed):
+        warnings.append("existing_world_backup_recommended")
+
+    return warnings
+
+
 @server_p55_router.post("/modpacks/inspect", response_model=ModpackInspectResponse)
 async def inspect_modpack(
     server_id: str,
@@ -1796,6 +2050,20 @@ async def inspect_modpack(
                     project_id=project_id,
                     version_id=version_id,
                 )
+
+            raw_root = getattr(srv, "root_path", None)
+            inspect_server_root = Path(os.path.abspath(str(raw_root))) if raw_root else None
+            extra_warnings = _collect_modpack_inspect_warnings(
+                layout,
+                server_id=server_id,
+                server_root=inspect_server_root,
+                source_mc=source_mc,
+                source_loader=source_loader,
+                plan=plan,
+                primary_world=getattr(srv, "primary_world", None),
+            )
+            if extra_warnings:
+                plan = replace_plan(plan, warnings=[*plan.warnings, *extra_warnings])
 
             plan_dict = cast(dict[str, Any], plan.to_dict())
             atomic_write_private(
@@ -2253,7 +2521,13 @@ async def install_modpack(
                     )
             else:
                 server_root.mkdir(parents=True, exist_ok=True)
-                LockfileService(layout).write(server_id, lockfile)
+                prev_lockfile: LockfileV21 | None = None
+                with contextlib.suppress(Exception):
+                    prev_lockfile = LockfileService(layout).read(server_id)
+                if prev_lockfile is None:
+                    prev_lockfile = _read_lockfile_at(
+                        server_root / ".onx-manager" / "onx-jars.lock.json"
+                    )
 
                 class_a_paths = {f.path.casefold() for f in lockfile.files}
                 shadowed = sorted(
@@ -2264,6 +2538,16 @@ async def install_modpack(
                         f"Modpack Class-B override collides with Class-A CAS entry: "
                         f"{shadowed[0][:128]}"
                     )
+
+                _prune_previous_live_modpack_artifacts(
+                    server_root,
+                    prev_lockfile=prev_lockfile,
+                    new_lockfile=lockfile,
+                    new_class_b_paths=set(class_b_blobs.keys()),
+                    loader_or_mc_changed=loader_or_mc_changed,
+                )
+
+                LockfileService(layout).write(server_id, lockfile)
 
                 for relpath, blob in class_b_blobs.items():
                     _write_safe_file(server_root, relpath, blob)

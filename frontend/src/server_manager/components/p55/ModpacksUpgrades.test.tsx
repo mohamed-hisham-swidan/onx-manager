@@ -944,6 +944,55 @@ describe("ModpackInstallWizardModal", () => {
       screen.getByTestId("skipped-optional-files-details"),
     ).toHaveTextContent("mods/opt-server.jar");
   });
+
+  it("renders human-readable modpack replacement, runtime change, and world backup warnings without raw prefixes", async () => {
+    const user = userEvent.setup();
+    mockApi.getServerP55Settings.mockResolvedValueOnce(P55_SETTINGS);
+    mockApi.inspectModpack.mockResolvedValueOnce({
+      server_id: "srv-p55",
+      staged_pack_id: "staged-replace-1",
+      source: "modrinth",
+      mc_version: "1.21.1",
+      loader_id: "neoforge",
+      loader_version: "21.1.72",
+      has_unresolved_blockers: false,
+      plan: {
+        ...PLAN,
+        mc_version: "1.21.1",
+        loader_id: "neoforge",
+        loader_version: "21.1.72",
+        warnings: [
+          "existing_modpack_will_be_replaced:Prominence II v3.0",
+          "mc_loader_version_change:fabric 1.21.1 -> neoforge 1.21.1",
+          "existing_world_backup_recommended",
+        ],
+      },
+    });
+
+    renderWithProviders(
+      <ModpackInstallWizardModal serverId="srv-p55" isOpen onClose={vi.fn()} />,
+    );
+
+    await user.upload(
+      screen.getByTestId("modpack-file-input"),
+      new File(["archive"], "pack-b.mrpack", { type: "application/zip" }),
+    );
+    await user.click(screen.getByTestId("inspect-modpack-btn"));
+
+    const banner = await screen.findByTestId("modpack-replace-warning");
+    expect(banner).toHaveTextContent("Existing mods and configs will be replaced");
+    expect(banner).toHaveTextContent("Prominence II v3.0");
+    expect(banner).toHaveTextContent("Fabric 1.21.1");
+    expect(banner).toHaveTextContent("NeoForge 1.21.1");
+    expect(banner).toHaveTextContent("world/");
+    expect(banner).toHaveTextContent("backup");
+
+    // Raw structured warning keys must not leak into the UI
+    expect(screen.queryByText(/existing_modpack_will_be_replaced:/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/mc_loader_version_change:/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/existing_world_backup_recommended/)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("modpack-skipped-paths-details")).not.toBeInTheDocument();
+  });
 });
 
 describe("SafeUpgradeWizardModal", () => {

@@ -100,6 +100,74 @@ function parseClientHeavyWarning(
   return null;
 }
 
+const LOADER_DISPLAY_NAMES: Record<string, string> = {
+  fabric: "Fabric",
+  forge: "Forge",
+  neoforge: "NeoForge",
+  quilt: "Quilt",
+  paper: "Paper",
+  purpur: "Purpur",
+  vanilla: "Vanilla",
+};
+
+function formatRuntimeLabel(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return trimmed;
+  const [loader, ...rest] = trimmed.split(/\s+/);
+  const prettyLoader = LOADER_DISPLAY_NAMES[loader.toLowerCase()] ?? loader;
+  return rest.length > 0 ? `${prettyLoader} ${rest.join(" ")}` : prettyLoader;
+}
+
+interface ModpackReplaceWarningInfo {
+  existingTarget: string | null;
+  versionChange: { from: string; to: string } | null;
+  worldBackupRecommended: boolean;
+}
+
+const STRUCTURED_WARNING_PREFIXES = [
+  "client_heavy_modpack_detected:",
+  "existing_modpack_will_be_replaced:",
+  "mc_loader_version_change:",
+  "existing_world_backup_recommended",
+];
+
+function isStructuredWarning(warning: string): boolean {
+  return STRUCTURED_WARNING_PREFIXES.some(
+    (prefix) => warning === prefix || warning.startsWith(prefix),
+  );
+}
+
+function parseReplaceModpackWarnings(
+  warnings: string[] | undefined,
+): ModpackReplaceWarningInfo | null {
+  let existingTarget: string | null = null;
+  let versionChange: { from: string; to: string } | null = null;
+  let worldBackupRecommended = false;
+
+  for (const warning of warnings ?? []) {
+    if (warning.startsWith("existing_modpack_will_be_replaced:")) {
+      const value = warning.slice("existing_modpack_will_be_replaced:".length).trim();
+      if (value) existingTarget = value;
+    } else if (warning.startsWith("mc_loader_version_change:")) {
+      const value = warning.slice("mc_loader_version_change:".length).trim();
+      const parts = value.split("->");
+      if (parts.length === 2) {
+        versionChange = {
+          from: formatRuntimeLabel(parts[0]),
+          to: formatRuntimeLabel(parts[1]),
+        };
+      }
+    } else if (warning === "existing_world_backup_recommended") {
+      worldBackupRecommended = true;
+    }
+  }
+
+  if (!existingTarget && !versionChange && !worldBackupRecommended) {
+    return null;
+  }
+  return { existingTarget, versionChange, worldBackupRecommended };
+}
+
 function StepHeader({ step, title }: { step: number; title: string }) {
   return (
     <div className="flex items-center gap-2">
@@ -242,6 +310,11 @@ function ModpackInstallWizardModalInner({
   const plan = inspection?.plan ?? null;
   const blockers = plan?.manual_blockers ?? [];
   const clientHeavyInfo = parseClientHeavyWarning(plan?.warnings);
+  const replaceWarningInfo = parseReplaceModpackWarnings(plan?.warnings);
+  const displayWarnings = useMemo(
+    () => (plan?.warnings ?? []).filter((w) => !isStructuredWarning(w)),
+    [plan?.warnings],
+  );
 
   useEffect(() => {
     if (typeof api.getServerP55Settings !== "function" || !serverId) return;
@@ -677,6 +750,43 @@ function ModpackInstallWizardModalInner({
               </div>
             )}
 
+            {replaceWarningInfo && (
+              <div data-testid="modpack-replace-warning">
+                <Banner
+                  variant="warning"
+                  title={
+                    replaceWarningInfo.existingTarget
+                      ? "Existing mods and configs will be replaced"
+                      : "Server version or loader will change"
+                  }
+                  description={
+                    <div className="space-y-1">
+                      {replaceWarningInfo.existingTarget && (
+                        <p>
+                          Installing this modpack will replace existing mods (
+                          {replaceWarningInfo.existingTarget}) and previous modpack configs.
+                        </p>
+                      )}
+                      {replaceWarningInfo.versionChange && (
+                        <p>
+                          Server runtime will change from{" "}
+                          <strong>{replaceWarningInfo.versionChange.from}</strong> →{" "}
+                          <strong>{replaceWarningInfo.versionChange.to}</strong>.
+                        </p>
+                      )}
+                      {replaceWarningInfo.worldBackupRecommended && (
+                        <p>
+                          Your existing <code>world/</code> folder is preserved untouched, but
+                          switching modpacks on an existing world can cause compatibility issues —
+                          take a backup first.
+                        </p>
+                      )}
+                    </div>
+                  }
+                />
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-2.5">
               <div className="rounded-lg border border-border-subtle bg-surface-page p-3">
                 <p className="text-[10px] uppercase tracking-wider text-text-muted">Source</p>
@@ -734,17 +844,17 @@ function ModpackInstallWizardModalInner({
               </div>
             </div>
 
-            {plan && plan.warnings.length > 0 && (
+            {displayWarnings.length > 0 && (
               <details
                 data-testid="modpack-skipped-paths-details"
                 className="rounded-xl border border-border-subtle bg-surface-card"
               >
                 <summary className="cursor-pointer px-4 py-2.5 text-xs font-medium text-text-secondary flex items-center justify-between gap-2 select-none">
-                  <span>Skipped non-server paths &amp; notes ({plan.warnings.length})</span>
+                  <span>Skipped non-server paths &amp; notes ({displayWarnings.length})</span>
                   <span className="text-[11px] text-text-muted">Click to inspect</span>
                 </summary>
                 <ul className="max-h-36 overflow-y-auto overflow-x-hidden border-t border-border-subtle divide-y divide-border-subtle/60 text-left">
-                  {plan.warnings.map((warning, idx) => (
+                  {displayWarnings.map((warning, idx) => (
                     <li
                       key={`${idx}-${warning}`}
                       className="px-4 py-1.5 font-mono text-[11px] text-text-muted break-all"
