@@ -3,6 +3,8 @@
 ## Status
 Accepted
 
+> **Amendment (v0.1.0):** For documentation and `README.md` rendering, the shipped logo asset on disk is `docs/assets/logo.png` (replacing `docs/assets/logo.svg`). Inline `BrandLogo` SVG and dynamic favicon behavior in the React SPA remain unchanged.
+
 ## Context
 The application branding required unification across the web application, browser chrome, mobile touch icons, web app manifest, and project documentation. The brand mark consists of two thematic components:
 - Mark 1: Primary structural geometry / strokes.

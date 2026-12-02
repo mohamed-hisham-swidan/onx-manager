@@ -127,8 +127,8 @@ A fresh instance starts **uninitialized** — no terminal registration step is n
 2. Choose the **Access Mode** (or keep the default **`LOCAL`** in Local Desktop profile):
    - **`LOCAL`**: Home-lab / LAN.
    - **`GLOBAL`**: Public VPS. Registration is invite-only via `/invite/:token` links created by the Owner under **Settings → Invitations**.
-3. **Create a server** — go to **Servers → Create Server**, pick software (Vanilla, Paper, Purpur, Fabric, Forge, NeoForge, Quilt, or Modpack), and click **Create**.
-4. **Install plugins or mods** — open the **Plugins** or **Mods** tab to search Modrinth, pick a version, and install dependencies in one click.
+3. **Create a server** — go to **Servers → Create Server**, pick software (Vanilla, Paper, Purpur, Fabric, Forge, NeoForge, Quilt, or Modpack `.mrpack`/CurseForge `.zip`), and click **Create**.
+4. **Install plugins, mods, or modpacks** — open the **Plugins** or **Mods** tab to search Modrinth, pick a version, install dependencies in one click, or upload a `.mrpack` / CurseForge modpack `.zip`. On Linux/macOS Advanced Mode servers, use **Git & Versioning** to test changes on isolated branches and **Change Version** to upgrade with automatic rollback.
 
 <!-- TODO(MEDIA:4): Modrinth Plugin/Mod Install GIF
 ![Modrinth plugin and mod install](assets/media/demo-modrinth-install.gif)

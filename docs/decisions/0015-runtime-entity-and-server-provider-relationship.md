@@ -1,6 +1,6 @@
 # ADR-0015: Runtime Domain Entity and ServerProvider Infrastructure Relationship
 
-**Status**: Superseded by [SPEC-2026-11-09-SIMPLE-ADVANCED-MODES-02.md](../design/SPEC-2026-11-09-SIMPLE-ADVANCED-MODES-02.md) (OD-v8.6-1, Phase P6 Docker-only consolidation)
+**Status**: Superseded by [ADR-0025](0025-docker-only-runtime-and-container-hardening.md) (`SPEC-2026-11-09-SIMPLE-ADVANCED-MODES-02`, OD-v8.6-1, Phase P6 Docker-only consolidation)
 **Date**: 2026-09-17
 **Author**: Stage A Architecture Team
 

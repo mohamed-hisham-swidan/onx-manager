@@ -11,9 +11,9 @@ Authoritative developer utilities and CI quality gates for ONX Manager.
 | Script | Purpose |
 |---|---|
 | `scripts/check-version-propagation` | Verifies `backend/pyproject.toml`, `frontend/package.json`, and runtime version match (`0.1.0`) |
-| `scripts/check-db-revision` | Verifies Alembic migration head matches release compatibility floor (`b1e2100000034`) |
+| `scripts/check-db-revision` | Verifies Alembic migration head matches release compatibility floor (`b1e2100000035`) |
 | `scripts/check-ruff-baseline` | Enforces zero-regression Ruff lint gate against `backend/ruff-baseline.json` |
-| `scripts/check-route-contract` | Validates all 217 live FastAPI routes against `contracts/permissions.yaml` |
+| `scripts/check-route-contract` | Validates all 219 live FastAPI routes against `contracts/permissions.yaml` |
 | `scripts/check-ps1-bom` | Verifies all tracked `.ps1` files contain a UTF-8 BOM (`EF BB BF`) |
 | `scripts/check-stray-db` | Verifies no stray SQLite files (`*.db`, `*.db-wal`, `*.db-shm`) exist at repo or backend root |
 | `scripts/reverify` / `reverify.ps1` | Runs the full local CI verification cadence (Linux / Windows) |

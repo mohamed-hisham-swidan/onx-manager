@@ -42,7 +42,7 @@ backend/app/
 │   ├── errors.py              # Global exception handlers
 │   └── v1/
 │       ├── middleware/        # Auth, audit, rate-limit, request-id
-│       ├── routers/           # 19 router files (217 live routes) + WebSocket
+│       ├── routers/           # 19 router files (219 live routes) + WebSocket
 │       └── schemas/           # Pydantic request/response schemas (BaseResponse UTC normalization)
 ├── core/                      # Foundation layer
 │   ├── command_bus.py         # CQRS command bus + DatabaseBusyRetryMiddleware
@@ -205,7 +205,7 @@ Guided by `SPEC-2026-11-09-SIMPLE-ADVANCED-MODES-02` (v8.7), ONX Manager separat
 - **Protected `main`, Structured Merge & Vaults**: Enforces system-level `main` branch protection and removes Promote; provides key-level 3-way merge for YAML/TOML/JSON/Properties + `diff3` (`merge_engine.py`), `DynamicClassCRegistry`, AES-256-GCM Class-C snapshots (`format_version=2`, `ONX_MASTER_KEK`), `${ONX_SECRET_*}` secret vault (`server_secrets`), and Structured & Pattern Secret Scanner (`secret_scanner.py`).
 - **Isolated Branch Runtimes & Data Templates**: Runs branch/test containers in parallel with production via `BranchRuntimeService`, atomic `HostPortSet` allocation, ephemeral Class-C overlays (`white-list=true`, `enforce-whitelist=true`), quiescent `DataTemplates` (60s-capped RCON `save-off` with startup `save-on` recovery), and live RCON branch console.
 - **GitHub Sync & Webhook Queue**: `GitHubSyncService` provides fetch-first remote sync, non-fast-forward `main` guards, plain-jar gates, credential scrubbing, and an encrypted `GitHubVault`; `github_webhook_router` validates HMAC signatures and enqueues durable `github_webhook_deliveries`.
-- **Modpacks, LEC & 1-Click Safe Upgrades**: `.mrpack` and CurseForge parsers with strict archive quarantine, loader gating (`fabric`, `forge`, `neoforge`, `quilt`), 19-host HTTPS download allow-list (`download_allowlist.py`), `LoaderEnvCache` (`lec_store.py` / `lec_builder.py`) for Paper (Fill v3 pre-warm), Forge (`1.17.1`–`1.20.1` bounds & argfile launch), NeoForge, Fabric, and Quilt, hash-only Modrinth compatibility matrix + transitive dependency BFS (`upgrade_matrix.py`), NBT `level.dat` `DataVersion` verification (`nbt_reader.py`), and a 4-step race-free `UpgradeHealthGateEvaluator` (stdout regex, TCP + RCON `save-all flush`, NBT `DataVersion`, dimension smoke).
+- **Modpacks, LEC & Change Version**: `.mrpack` and CurseForge parsers with strict archive quarantine, loader gating (`fabric`, `forge`, `neoforge`, `quilt`), 19-host HTTPS download allow-list (`download_allowlist.py`), CAS secondary hash index + 8-way concurrent downloads, clean modpack replacement, `LoaderEnvCache` (`lec_store.py` / `lec_builder.py`) for Paper (Fill v3 pre-warm), Forge (`1.17.1`–`1.20.1` bounds & argfile launch), NeoForge, Fabric, and Quilt, hash-only Modrinth compatibility matrix + transitive dependency BFS (`upgrade_matrix.py`), NBT `level.dat` `DataVersion` verification (`nbt_reader.py`), and a 4-step race-free `UpgradeHealthGateEvaluator` (stdout regex, TCP + RCON `save-all flush`, NBT `DataVersion`, dimension smoke).
 - **Docker-Only Runtime, Resource Budgeting & Two-Tier Backups**: Runs all servers inside hardened Docker containers (`DockerProvider`) with profile-aware host RAM/CPU admission budgeting (`ResourceBudgetService`), Tier-1 snapshots (`tier1_snapshot.py`), chunked AES-256-GCM envelope-encrypted Tier-2 archives (`tier2_archive.py`, `envelope_crypto.py`), and Simple ↔ Advanced conversion endpoints (`/convert/to-advanced`, `/convert/to-simple`).
 - **Container Hardening (`core/container_hardening.py`)**: All 4 Docker spawn paths (server, installer, isolated test, bot pool) enforce `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--pids-limit=2048`, non-root `--user`, and a single `/data` bind mount.
 
@@ -220,7 +220,7 @@ Guided by `SPEC-2026-11-09-SIMPLE-ADVANCED-MODES-02` (v8.7), ONX Manager separat
 | Language | Python 3.12 (installer-pinned; `requires-python = ">=3.12"`; CI runs 3.12) |
 | Framework | FastAPI |
 | ORM | SQLAlchemy 2.0 (async) |
-| Migrations | Alembic (53 revisions, head `b1e2100000034`, floor `b1e2100000034`) |
+| Migrations | Alembic (55 revisions, head `b1e2100000035`, floor `b1e2100000035`) |
 | Version source | `backend/pyproject.toml` → `backend/app/core/version.py:get_app_version()` (runtime, OpenAPI, settings, health) |
 | Validation | Pydantic v2 |
 | Logging | structlog |
@@ -485,24 +485,15 @@ Test isolation: sandbox database + sandbox server directory, set via `ONX_DATABA
 
 ### CI
 
-- **Backend CI** (`.github/workflows/backend-tests.yml`): full `pytest`, DB
-  compatibility-floor check (`scripts/check-db-revision`, minimum
-  `b1e2100000034`), PowerShell BOM check (`scripts/check-ps1-bom`), stray DB check
-  (`scripts/check-stray-db`), and Ruff baseline regression gate
-  (`scripts/check-ruff-baseline`).
-- **Version propagation CI** (`.github/workflows/backend-version-ci.yml`):
-  verifies `pyproject.toml`, runtime, and frontend package versions agree.
-- **Route contract CI** (`.github/workflows/route-permission-ci.yml`): verifies
-  217 live routes match `contracts/permissions.yaml`.
-- **Frontend CI** (`.github/workflows/frontend-ci.yml`): typecheck, lint, test, build.
-- **Docker build smoke** (`.github/workflows/docker-build-smoke.yml`): builds Docker image on backend Dockerfile/requirements changes.
-- **Verification cadence & Windows CI** (`verification-cadence.yml`, `windows-ci.yml`): weekly scheduled cadence (`verification-cadence.yml`) and manual dispatch (`windows-ci.yml`).
+- **4 Unified Platform Gates** (`.github/workflows/ci-linux.yml`, `ci-windows.yml`, `ci-macos.yml`, `ci-docker.yml`):
+  - Backend `pytest`, frontend (`typecheck`, `lint`, `test`, `build`), desktop (`lint`, `test`), and Docker build smoke.
+  - Repo quality gates: `scripts/check-version-propagation` (`0.1.0`), `scripts/check-db-revision` (minimum `b1e2100000035`), `scripts/check-route-contract` (219/219 live routes match `contracts/permissions.yaml`), `scripts/check-ruff-baseline`, `scripts/check-ps1-bom`, and `scripts/check-stray-db`.
 
 Pyright is **advisory / local only** — not a CI gate.
 
 ### DB compatibility floor
 
-`0.1.0` pins minimum Alembic revision `b1e2100000034`
+`0.1.0` pins minimum Alembic revision `b1e2100000035`
 (`backend/app/core/persistence/db_revision.py`, `RELEASE_MINIMUM_DB_REVISION`).
 Startup fails closed if the live DB is below the floor; the application never
 auto-runs migrations (see `docs/VERSIONING.md` §4.3).

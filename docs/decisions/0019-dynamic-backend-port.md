@@ -1,8 +1,10 @@
 # ADR-0019: Dynamic Backend Port Selection with Active-Port Reuse
 
-**Status**: Accepted (implemented 2026-10-20; local sequential suite + 6/6 gates passed; CI/Windows UNVERIFIED)  
-**Date**: 2026-10-20  
-**Author**: Dynamic Port Design Session  
+**Status**: Accepted (Implemented; verified across Linux and Windows CI gates)  
+**Date**: 2026-10-20
+**Author**: Dynamic Port Design Session
+
+> **Amendment (v0.1.0):** Windows CI is now live and passing (`.github/workflows/ci-windows.yml`, see [ADR-0036](0036-portable-installer-runtimes-and-unified-ci-gates.md)). Preferred backend port validation in `launcher.py` (`_validate_preferred_port`) strictly requires `1024 <= port <= 65535`: privileged ports `< 1024` or invalid values log a warning and fall through to the next precedence source (defaulting to `8000`).
 **Decision level**: D1  
 **Primary lane**: Release Improvement track (Release Improvement)  
 **Roadmap drift**: None  

@@ -14,7 +14,7 @@ This project has **two separate things** that are easy to confuse:
 | **Plugin management** | Managing the plugins already on a server — list, enable, disable, uninstall | Implemented; filesystem-reconciled |
 | **Marketplace** | Browsing/searching the Modrinth catalog and installing plugins/mods from it | Implemented (backend + `/marketplace` frontend) |
 
-They are deliberately separated in this document: plugin management operates on what's on disk; the marketplace operates on what's available to install. (Full `.mrpack` and CurseForge modpack archive installation & 1-click safe upgrades are implemented under `backend/app/modules/versioning/`.)
+They are deliberately separated in this document: plugin management operates on what's on disk; the marketplace operates on what's available to install. (Full `.mrpack` and CurseForge modpack archive installation & Change Version workflows are implemented under `backend/app/modules/versioning/`.)
 
 ---
 

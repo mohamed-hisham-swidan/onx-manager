@@ -1,8 +1,10 @@
 # ADR-0011: Orphan Reconciliation Ownership Verification
 
-**Status**: Accepted
+**Status**: Accepted (Amended for `ONX_*` env vars & Docker-only runtime)
 **Date**: 2026-07-30
 **Author**: Batch 6
+
+> **Amendment (v0.1.0):** Ownership markers and data directory overrides now use `ONX_MANAGED=1` and `ONX_SERVERS_DATA_DIR` as primary variables with legacy `MCS_*` fallback. Following the Docker-only runtime consolidation (see [ADR-0025](0025-docker-only-runtime-and-container-hardening.md)), `LocalLinuxProvider` and `LocalWindowsProvider` were removed (`109b168`), while fail-safe ownership verification remains in force for orphan cleanup.
 
 ## Context
 

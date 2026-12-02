@@ -1,6 +1,6 @@
 # ADR-0017: Branch-Head Compare-and-Swap (CAS) for Versioning
 
-**Status**: Accepted (implementation in working tree; review-fix items open)  
+**Status**: Accepted (Implemented)  
 **Date**: 2026-10-20  
 **Author**: F1-1 Build/Review Session  
 **Decision level**: D1  

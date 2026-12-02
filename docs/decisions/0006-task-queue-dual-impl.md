@@ -1,8 +1,10 @@
 # ADR-0006: Task Queue — Dual Implementation, Event Store Chain, DLQ, Metrics Retention
 
-**Status**: Accepted
+**Status**: Partially Superseded (Event Store hash chain & DLQ active; `ArqQueue`/Redis removed; `metric_points` replaces 4-table rollup)
 **Date**: 2026-07-23
 **Author**: Architecture Review Board
+
+> **Amendment (v0.1.0):** `ArqQueue` (`tasks/arq_queue.py`) and the `aredis`/Redis dependency were subsequently removed; `InProcessQueue` is the sole task queue implementation in `v0.1.0`. Metrics are persisted in `metric_points` rather than the 4-table rollup (`raw_metrics`/`metrics_1m`/`1h`/`1d`) originally proposed in Decision 4. Decisions 2 and 3 (Event Store SHA-256 hash chain and store-then-replay DLQ) remain active.
 
 ## Context
 

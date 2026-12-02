@@ -1,12 +1,12 @@
 <div align="center">
 
-<img src="docs/assets/logo.svg" alt="ONX Manager" width="64" height="64" />
+<img src="docs/assets/logo.png" alt="ONX Manager" width="64" height="64" />
 
 # ONX Manager
 
 **Self-hosted Minecraft server panel for Docker.**
 
-Run Minecraft servers in containers, manage plugins & mods from Modrinth, and test config or version upgrades safely with 1-click rollback.
+Run Minecraft servers in containers, manage plugins, mods, and modpacks, and change server versions safely with compatibility checks and automatic rollback.
 
 <p align="center">
   <a href="https://github.com/mohamed-hisham-swidan/onx-manager/releases"><img src="https://img.shields.io/badge/v0.1.0-0ea5e9?style=flat&logo=git&logoColor=white" alt="v0.1.0" /></a>&nbsp;&nbsp;<a href="https://github.com/mohamed-hisham-swidan/onx-manager/actions/workflows/ci-linux.yml"><img src="https://img.shields.io/github/actions/workflow/status/mohamed-hisham-swidan/onx-manager/ci-linux.yml?style=flat&logo=githubactions&logoColor=white&label=Tests" alt="Tests" /></a>&nbsp;&nbsp;<a href="#quick-start"><img src="https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=white" alt="Docker" /></a>&nbsp;&nbsp;<a href="LICENSE"><img src="https://img.shields.io/badge/AGPL--3.0-663399?style=flat&logo=gnu&logoColor=white" alt="AGPL-3.0" /></a>&nbsp;&nbsp;<a href="https://discord.gg/8AfQMv4CH"><img src="https://img.shields.io/badge/Discord-5865F2?style=flat&logo=discord&logoColor=white" alt="Discord" /></a>
@@ -24,19 +24,19 @@ Run Minecraft servers in containers, manage plugins & mods from Modrinth, and te
 
 ## What It Does
 
-- **Simple Mode & Git-Backed Sandboxes**: Start fast in Simple Mode, or switch to Advanced Mode on Linux/macOS to test config and plugin changes on isolated Git branches before going live.
-- **1-Click Safe Upgrades & Rollback**: Checks Modrinth compatibility, snapshots your server, verifies boot, ping, and world health, and automatically rolls back if anything breaks.
-- **Built-in Modrinth Plugins & Mods**: Strict separation between plugin servers (Paper, Purpur, Spigot, Folia) and modded servers (Fabric, Forge, NeoForge, Quilt), plus dependency installs and `.jar`/modpack uploads.
+- **Simple Mode & Git & Versioning**: Start fast in Simple Mode, or switch to Advanced Mode on Linux/macOS to test config, modpack, and plugin changes on isolated Git branches before going live.
+- **Change Version with Compatibility Checks & Automatic Rollback**: Verifies Modrinth compatibility across installed plugins and mods, snapshots your server, checks boot, ping, and world health, and automatically rolls back if anything breaks.
+- **Plugins, Mods & Modpacks**: Strict separation between plugin servers (Paper, Purpur, Spigot, Folia) and modded servers (Fabric, Forge, NeoForge, Quilt), with Modrinth search, dependency installs, `.mrpack` and CurseForge modpack `.zip` installation (with clean modpack replacement and content-addressed caching), offline-first mod icons, and fast app-wide search.
 - **Zero-Friction Network Exposure**: Expose your server with Playit.gg, Cloudflare Tunnels, or UPnP right from the panel, with companion ports (Voice Chat, Geyser, Dynmap) and reachability checks.
-- **Encrypted Backups & Web/Desktop UI**: Scheduled local or S3 backups (AES-256-GCM) and a lightweight Electron desktop app that manages your local host or switches to a remote VPS (`Ctrl+Shift+K`).
+- **Encrypted Backups & Web/Desktop UI**: Visual backup scheduling with local or S3 storage (AES-256-GCM) and a lightweight Electron desktop app that manages your local host or switches to a remote VPS (`Ctrl+Shift+K`).
 
 > **Security:** Servers run in hardened non-root Docker containers with role-based access control and fail-closed credential checks before external exposure. See [Security Architecture](docs/architecture/SECURITY.md) and [SECURITY.md](SECURITY.md).
 
 <!-- TODO(MEDIA:2): Server Creation + Live Console & Metrics GIF
 ![Create server and live console](docs/assets/media/demo-console-metrics.gif)
 -->
-<!-- TODO(MEDIA:3): Safe Upgrade / Branch Sandbox & Rollback GIF
-![Safe upgrade and rollback](docs/assets/media/demo-safe-upgrade.gif)
+<!-- TODO(MEDIA:3): Change Version / Branch Sandbox & Rollback GIF
+![Change Version and rollback](docs/assets/media/demo-safe-upgrade.gif)
 -->
 
 ---
@@ -77,7 +77,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallDocker
 
 ## Platform Support & `v0.1.0` Limitations
 
-- **Linux / macOS:** Full feature set — Simple Mode + Advanced Git Mode, branch sandboxes, `.mrpack` import, and 1-click Safe Upgrades (Docker Desktop required on macOS).
+- **Linux / macOS:** Full feature set — Simple Mode + Advanced Mode (**Git & Versioning**), branch sandboxes, `.mrpack` and CurseForge modpack installs, and **Change Version** with automatic rollback (Docker Desktop required on macOS).
 - **Windows:** Runs Simple Mode natively (Docker Desktop required), or use the Desktop App as a remote client to manage a Linux VPS with full Advanced Mode.
 - **Planned for `v0.2.0`:** In-panel Modrinth modpack browsing (uploading `.mrpack` and CurseForge `.zip` works today) and first-class automated proxy provisioning (Velocity, BungeeCord, Waterfall).
 

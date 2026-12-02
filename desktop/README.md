@@ -2,7 +2,7 @@
 
 Lightweight Electron wrapper around ONX Manager (`v0.1.0`) designed with strict resource hygiene:
 
-- **Single window + system tray** (`Open`, `Switch Connection`, `Restart Local Backend`, `Quit`)
+- **Single window + system tray** (`Open`, `Switch Connection`, `Restart Local Backend`, `Quit`) and native edit context menu
 - **Zero duplicated frontend code** — serves the standard ONX React SPA directly
 - **Dual connection modes**:
   1. **Local Mode (Default)**: Silently starts and supervises your local Python 3.12 ONX backend in the background (no console popups), waits for `/health`, and loads the GUI directly (`ONX_DEPLOYMENT_PROFILE=local`).

@@ -7,7 +7,7 @@
 > Cross-references: [Architecture](architecture/ARCHITECTURE.md), [Security](architecture/SECURITY.md), [Frontend](architecture/FRONTEND.md)
 >
 > This document is maintained against the router code (`backend/app/api/v1/routers/`).
-> Verified across the 19 router files (217 live routes via `./scripts/check-route-contract`):
+> Verified across the 19 router files (219 live routes via `./scripts/check-route-contract`):
 > `activity, auth, backups, exposure, files, health, invites, marketplace, modpacks_upgrades,
 > monitoring, operations, plugins, schedules, servers, settings, setup, software, users, versioning`.
 
@@ -1313,7 +1313,7 @@ Discard an unverified or failed test run.
 - `GET /api/v1/servers/{server_id}/versioning/github/webhooks/deliveries` & `POST .../redeliver`
 - `POST /api/v1/webhooks/github/{server_id}` (public HMAC-verified GitHub webhook ingress)
 
-### Modpacks, Safe Upgrades & Loader Environment Cache
+### Modpacks, Change Version & Loader Environment Cache
 
 Routes defined in `backend/app/api/v1/routers/modpacks_upgrades.py` (and `settings.py` for CurseForge credentials):
 

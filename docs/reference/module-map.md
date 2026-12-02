@@ -11,7 +11,7 @@
 | Module Name | Domain Responsibilities | Key Aggregates & Value Objects | Physical Path |
 |---|---|---|---|
 | **`server`** | Server aggregate root, lifecycle transitions, provisioning engine, launch config, process supervision, import scanner, filesystem reconciliation | `Server`, `ServerId`, `ServerStatus`, `ServerProperties`, `LaunchConfiguration` | `backend/app/modules/server/` |
-| **`versioning`** | Git-native server version control, commit DAG, tags, materializations, import reviews, test definitions, admission-scheduled test runs, branch protection, AES-256-GCM Class-C/secret vaults, structured merge, branch runtimes, GitHub sync, modpacks, LEC & 1-click safe upgrades | `ServerBranch`, `ServerCommit`, `ServerTag`, `Materialization`, `ImportReview`, `TestDefinition`, `Runtime`, `TestRun`, `BranchProtectionPolicy`, `LockfileV21`, `RefreshJournalRecord`, `HostPortSet` | `backend/app/modules/versioning/` |
+| **`versioning`** | Git-native server version control, commit DAG, tags, materializations, import reviews, test definitions, admission-scheduled test runs, branch protection, AES-256-GCM Class-C/secret vaults, structured merge, branch runtimes, GitHub sync, modpacks, LEC & Change Version | `ServerBranch`, `ServerCommit`, `ServerTag`, `Materialization`, `ImportReview`, `TestDefinition`, `Runtime`, `TestRun`, `BranchProtectionPolicy`, `LockfileV21`, `RefreshJournalRecord`, `HostPortSet` | `backend/app/modules/versioning/` |
 | **`operations`** | Multi-step operation state machine, step execution tracking, cooperative cancellation, idempotency, WebSocket projection | `Operation`, `OperationStep`, `OperationStatus` | `backend/app/modules/operations/` |
 | **`activity`** | Persistent per-server activity and audit logs | `ServerActivityLog` | `backend/app/modules/activity/` |
 | **`auth`** | User entity, password hashing (Argon2id/bcrypt), RS256 JWT tokens, RBAC/ABAC permissions, invite codes, API keys | `User`, `UserId`, `Role`, `Permission`, `ApiKey`, `InviteCode` | `backend/app/modules/auth/` |
@@ -39,7 +39,7 @@
 | `software.py` | `/api/v1/software` | Minecraft server software list, version discovery, download metadata |
 | `plugins.py` | `/api/v1/servers/{id}/plugins` & `/api/v1/plugins` | Installed plugin management, enable/disable, local JAR install/uninstall |
 | `marketplace.py` | `/api/v1/marketplace` | Global & server-scoped plugin search, project details, version listing, Modrinth install |
-| `modpacks_upgrades.py` | `/api/v1/servers/{id}/{modpacks,upgrades,p55-settings}` & `/api/v1/lec` | Modpack inspect/install (`.mrpack`/CurseForge), 1-click safe upgrade workflow, P5.5 settings, and host LEC management |
+| `modpacks_upgrades.py` | `/api/v1/servers/{id}/{modpacks,upgrades,p55-settings}` & `/api/v1/lec` | Modpack inspect/install (`.mrpack`/CurseForge), Change Version workflow, upgrade settings, and host LEC management |
 | `backups.py` | `/api/v1/backups` | Backup creation, listing, restoration, deletion, verification |
 | `exposure.py` | `/api/v1/exposure` & `/servers/{id}/exposure` | Cloudflare/Playit panel access, server tunnel mapping, UPnP forwarding, agent claim |
 | `files.py` | `/api/v1/servers/{id}/files` | Server filesystem browser, live-state inspection, file read/write, directory listing, upload/delete |
@@ -50,7 +50,7 @@
 | `settings.py` | `/api/v1/settings` | Live application settings inspection, runtime config updates, encrypted panel integration secrets |
 | `versioning.py` | `/api/v1/servers/{id}/versioning`, `/api/v1/servers/{id}/convert/*` & `/api/v1/webhooks/github` | Branches, protection, commits, merge, diff, tags, refresh/rollback, vaults, branch runtimes, data templates, Simple ↔ Advanced conversion, GitHub sync & webhook ingress, tests |
 
-*Total live routes: 215 across all routers + system/app routes (`/ws`, `/health`, `/metrics`, `/.well-known/jwks.json`, OpenAPI). Verified by `./scripts/check-route-contract` (217/215 PASS).*
+*Total live routes: 219 across all routers + system/app routes (`/ws`, `/health`, `/metrics`, `/.well-known/jwks.json`, OpenAPI). Verified by `./scripts/check-route-contract` (219/219 PASS).*
 
 ---
 

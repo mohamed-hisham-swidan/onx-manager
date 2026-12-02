@@ -139,7 +139,7 @@ curl -X POST http://localhost:8000/api/v1/setup/bootstrap \
 
 ## Database Migrations & Compatibility Floor
 
-**ONX Manager 0.1.0 requires Alembic revision `b1e2100000034`** (enforced fail-closed at startup via `app.core.persistence.db_revision`).
+**ONX Manager 0.1.0 requires Alembic revision `b1e2100000035`** (enforced fail-closed at startup via `app.core.persistence.db_revision`).
 
 - Docker entrypoint and `./install.sh` run `alembic upgrade head` automatically.
 - For manual upgrades:

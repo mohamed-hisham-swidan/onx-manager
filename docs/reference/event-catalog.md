@@ -158,11 +158,11 @@ Location: `backend/app/modules/versioning/domain/events.py`
 | `GitHubPushedEvent` | `github.pushed` | `server_id`, `branch_name` | Emitted when a branch is pushed to GitHub. |
 | `GitHubWebhookReceivedEvent` | `github.webhook_received` | `server_id`, `event_type`, `delivery_id` | Emitted when an HMAC-verified GitHub webhook is queued. |
 | `ModpackInstalledEvent` | `modpack.installed` | `server_id`, `modpack_name`, `loader` | Emitted when a `.mrpack` or CurseForge modpack is installed. |
-| `UpgradePlannedEvent` | `upgrade.planned` | `server_id`, `upgrade_id`, `target_version` | Emitted when a 1-click safe upgrade plan is computed. |
+| `UpgradePlannedEvent` | `upgrade.planned` | `server_id`, `upgrade_id`, `target_version` | Emitted when a Change Version plan is computed. |
 | `UpgradeManualBlockerResolvedEvent` | `upgrade.manual_blocker_resolved` | `server_id`, `upgrade_id`, `file_id` | Emitted when a manual CurseForge blocker jar is uploaded. |
 | `UpgradeBranchPreparedEvent` | `upgrade.branch_prepared` | `server_id`, `upgrade_id`, `branch_name` | Emitted when an `upgrade/*` test branch is prepared. |
 | `UpgradeTestStartedEvent` | `upgrade.test_started` | `server_id`, `upgrade_id`, `branch_name` | Emitted when an upgrade validation branch test starts. |
-| `UpgradeAppliedEvent` | `upgrade.applied` | `server_id`, `upgrade_id` | Emitted when a safe upgrade is applied to `main`. |
+| `UpgradeAppliedEvent` | `upgrade.applied` | `server_id`, `upgrade_id` | Emitted when a Change Version upgrade is applied to `main`. |
 | `UpgradeConfirmedEvent` | `upgrade.confirmed` | `server_id`, `upgrade_id` | Emitted when an upgrade passes the 4-step health gate and is confirmed. |
 | `UpgradeRolledBackEvent` | `upgrade.rolled_back` | `server_id`, `upgrade_id` | Emitted when an upgrade triggers triad rollback. |
 | `ServerP55SettingsUpdatedEvent` | `server.p55_settings_updated` | `server_id` | Emitted when P5.5 upgrade/health-gate settings are updated. |
