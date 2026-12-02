@@ -130,9 +130,7 @@ A fresh instance starts **uninitialized** — no terminal registration step is n
 3. **Create a server** — go to **Servers → Create Server**, pick software (Vanilla, Paper, Purpur, Fabric, Forge, NeoForge, Quilt, or Modpack `.mrpack`/CurseForge `.zip`), and click **Create**.
 4. **Install plugins, mods, or modpacks** — open the **Plugins** or **Mods** tab to search Modrinth, pick a version, install dependencies in one click, or upload a `.mrpack` / CurseForge modpack `.zip`. On Linux/macOS Advanced Mode servers, use **Git & Versioning** to test changes on isolated branches and **Change Version** to upgrade with automatic rollback.
 
-<!-- TODO(MEDIA:4): Modrinth Plugin/Mod Install GIF
 ![Modrinth plugin and mod install](assets/media/demo-modrinth-install.gif)
--->
 
 5. **Start & share** — start the server from the dashboard, open the live console, or configure **Playit.gg** / **Cloudflare Tunnel** under **Network & Exposure**.
 

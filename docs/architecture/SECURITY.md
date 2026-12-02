@@ -60,10 +60,10 @@ Tokens use RS256 (RSA Signature with SHA-256). The private key signs tokens; the
 
 ### Model: RBAC + ABAC Hybrid (enforced)
 
-Authorization uses Role-Based Access Control over global instance permissions
-plus Attribute-Based Access Control for server-scoped resources. Since Phase 4
-(commit `a47daa8`, 2026-08-11) authorization is enforced in the request path
-through FastAPI dependencies; it is no longer a ticket-time-only model.
+Authorization uses Role-Based Access Control (RBAC v2) over global instance
+permissions plus Attribute-Based Access Control for server-scoped resources,
+enforced directly in the request path through FastAPI dependencies and live
+database-backed authorization checks (`backend/app/core/authorization.py`).
 
 **Enforcement points** (all defined in `backend/app/api/deps.py`):
 
@@ -96,26 +96,44 @@ The live route→permission matrix is the single source of truth:
 runtime introspection of the route table and CI-enforced via
 `scripts/check-route-contract` (`.github/workflows/ci-linux.yml`).
 
-> **Remaining auth-only reads (no permission node).** The following endpoints
-> are authenticated (`get_current_user`) but still carry no permission check;
-> the contract marks them `missing` with a required permission listed:
-> `GET /servers`, `GET /servers/{server_id}`, `GET /auth/me`,
-> `GET /auth/api-keys`, `GET /users`, `GET /users/{user_id}`,
-> `GET /backups`, `GET /backups/{backup_id}`, `GET /plugins`,
-> `GET /plugins/{plugin_id}`, `GET /schedules`, `GET /health/status/{id}`,
-> `GET /health/timeline/{id}`, `GET /health/dashboard`,
-> `GET /monitoring/alerts`. These are the accepted residual gap of
-> Batch 7/7.1 — they do not expose secrets that Auth-only routes already
-> guarded (e.g. `GET /servers/{server_id}` was already auth-only pre-Phase-4),
-> but they are candidates for a future `server:read`/`user:read`/`backup:read`
-> pass.
+> **Contract-tracked `missing` routes (10 of 219 routes, in-handler RBAC v2 checks).**
+> Ten routes in `contracts/permissions.yaml` are still marked `status: missing`
+> because they use `get_current_user` with in-handler authorization or filtering
+> rather than a declarative route-level `require_*` dependency:
+>
+> - **Self-service / own-account routes (legitimately auth-only):**
+>   `POST /api/v1/auth/logout` (revokes own session), `GET /api/v1/auth/me`
+>   (own profile), `GET /api/v1/auth/api-keys` (filters strictly to the caller's
+>   own non-revoked keys), and `GET /api/v1/users/{user_id}` (in-handler check
+>   allows only `owner`/`admin` or self, returning `403` otherwise).
+> - **Server-scoped filtered collection & aggregate reads (in-handler RBAC v2 filtering):**
+>   `GET /api/v1/servers` (filtered via `accessible_server_ids_for_user`),
+>   `GET /api/v1/backups` (`backups.view` check + per-server filtering),
+>   `GET /api/v1/monitoring/alerts` (`view` check + per-server filtering),
+>   `GET /api/v1/health/dashboard` (filtered via `accessible_server_ids_for_user`),
+>   and `GET /api/v1/schedules` (global jobs restricted to `owner`/`admin`;
+>   server-scoped jobs filtered by `backups.view`).
+> - **Role-checked host read:**
+>   `GET /api/v1/monitoring/host-resources` (in-handler check restricts access to
+>   `owner`, `admin`, or `server_admin`; `viewer` receives `403`).
+>
+> Single-resource reads such as `GET /api/v1/servers/{server_id}`,
+> `GET /api/v1/users`, `GET /api/v1/backups/{backup_id}`,
+> `GET /api/v1/health/status/{server_id}`, and
+> `GET /api/v1/health/timeline/{server_id}` are enforced via explicit
+> `require_*` dependencies. Migrating the remaining non-self-service collection
+> reads to declarative dependencies remains a future hardening cleanup.
 
 ### Server-scoped files & the sensitive-file guard
 
-All 7 Files API routes gate on `server.{id}.files`; download additionally
-accepts `server.{id}.view` (so `viewer` server members can download but not
-list/read/write/mkdir/upload/delete). Application secret files (e.g. `.env`)
-are protected via `SENSITIVE_FILENAMES` / `_assert_not_sensitive` in
+Mutating Files API routes (`PUT /content`, `DELETE`, `POST /upload`, `POST /mkdir`,
+`PUT /live-state/content`) gate on `require_server_permission("server.{id}.files")`.
+Read routes (`GET` list, `GET /content`, `GET /download`, `GET /live-state`,
+`GET /live-state/content`) gate on `require_files_read_permission()`, which
+requires `server.{id}.files.read` by default and accepts `server.{id}.files.logs`
+when `?scope=logs` is requested (so `viewer` server members can inspect logs
+without reading arbitrary server files). Application secret files (`.env` and
+`.env.*`) are protected via `SENSITIVE_FILENAMES` / `_assert_not_sensitive` in
 `backend/app/api/v1/routers/files.py` (case-insensitive match returning `403`).
 Standard server configuration files (`server.properties`, `eula.txt`) are
 editable by authorized server managers.
@@ -157,14 +175,15 @@ Server-scoped permission nodes (checked by `require_server_permission`):
 
 ### Role Definitions
 
-Global instance roles (defined in `contracts/permissions.yaml`):
+Global instance roles (defined in `contracts/permissions.yaml` and
+`backend/app/core/authorization.py`):
 
 | Role | Permissions | Typical User |
 |---|---|---|
-| `viewer` | `server:read`, `backup:read`, `plugin:read` | Read-only monitoring |
-| `operator` | `server:read`, `server:write`, `server:start`, `server:stop`, `backup:read`, `backup:create`, `plugin:read`, `plugin:install`, `plugin:manage` | Day-to-day server management |
-| `admin` | `admin:full` (unrestricted) | System administration |
-| `owner` | `owner` role + `global.*` claims (granted at bootstrap) | The single instance Owner |
+| `owner` | `admin:full`, `global:*` (granted at bootstrap) | The single instance Owner |
+| `admin` | `admin:full` (unrestricted, except Owner-only guards) | System administration |
+| `server_admin` | `server:read`, `backup:read`, `plugin:read`, `server:version:read` + server-scoped management on assigned/owned servers (subject to `denied_permissions` capability toggles) | Day-to-day server management |
+| `viewer` | `server:read`, `backup:read`, `plugin:read`, `server:version:read` + read-only access on assigned/owned servers (subject to `denied_permissions` capability toggles) | Read-only monitoring |
 
 Server-scoped membership roles (granted via `server_memberships` /
 invitations; `SERVER_ROLE_PERMISSIONS` in `backend/app/api/deps.py`):
@@ -172,8 +191,9 @@ invitations; `SERVER_ROLE_PERMISSIONS` in `backend/app/api/deps.py`):
 | Role | Permission nodes |
 |---|---|
 | `admin` | `server.{id}.*` (all) |
-| `dev` | `server.{id}.view|power|console|files|backup|players|settings` |
-| `viewer` | `server.{id}.view` |
+| `server_admin` | `server.{id}.view\|write\|power\|console\|console.view\|files\|files.read\|files.logs\|backup\|backups\|backups.view\|players\|settings\|plugins\|plugins.view\|exposure\|exposure.view\|versioning\|versioning.view` |
+| `dev` *(legacy alias)* | Same as `server_admin`, with read-only `exposure.view` instead of `exposure` |
+| `viewer` | `server.{id}.view\|players\|console.view\|files.logs\|backups.view\|plugins.view\|exposure.view\|versioning.view` |
 
 Owners bypass server-scoped checks entirely (`require_server_permission`
 short-circuits for `owner_id`, `admin:full`, `global.*`,
@@ -194,8 +214,7 @@ initialized). `GET /api/v1/setup/status` reports
 
 The mode flips via `PUT /api/v1/setup/access-mode` (Owner/`global.*` only).
 Invitation tokens are stored as SHA-256 hashes (`invitations.token_hash`);
-lifecycle status is `ACTIVE` / `USED` / `REVOKED` / `EXPIRED`. See
-`docs/history/features/owner-invite-system-roadmap.md` for the original design.
+lifecycle status is `ACTIVE` / `USED` / `REVOKED` / `EXPIRED`.
 
 ### ABAC Context Rules
 
@@ -207,7 +226,7 @@ through the generic evaluator.
 
 ### WebSocket channel authorization
 
-The WebSocket handshake validates the JWT **before** `accept()` (`backend/app/websocket/endpoint.py:154-165`), and per-channel authorization is checked at subscribe time (`ChannelAuthorizer.can_subscribe`). **WebSocket channel delivery is fully functional (Phase 3 resolved):** per-channel authorization enforces singular REST permissions (`server:read`, `backup:read`, etc.) with `admin:full` bypass (fixed in commit `b98da77`). Frontend `WebSocketManager` handles active channel subscriptions on route change (commit `d096f75`), and `MetricsBridgeHandler` flushes real-time metrics push events every ~2s over WebSocket (commit `db1889d`).
+The WebSocket handshake validates the JWT **before** `accept()` (`backend/app/websocket/endpoint.py:154-165`), and per-channel authorization is checked at subscribe time (`ChannelAuthorizer.can_subscribe`). Per-channel authorization enforces singular REST permissions (`server:read`, `backup:read`, etc.) with `admin:full` bypass. Frontend `WebSocketManager` manages active channel subscriptions on route change, and `MetricsBridgeHandler` flushes real-time metrics push events every ~2s over WebSocket.
 
 ---
 
@@ -309,7 +328,7 @@ The same behavior is described (and matches the implementation) in [`docs/API.md
 
 ### Inactive Session Cleanup
 
-- Expired refresh tokens (past 7-day TTL) are **not** currently pruned: a cleanup task exists in code (`run_cleanup_task`), but it is not registered with the scheduler and never runs automatically
+- Expired and revoked refresh tokens (`expires_at < now` or `is_revoked = 1`) are pruned automatically by `run_cleanup_task` (`backend/app/tasks/definitions/cleanup_task.py`), which is registered and scheduled idempotently on startup via `ensure_cleanup_cron_job()` (`backend/app/main.py`) as the daily cron job `system_cleanup_daily` (`interval:86400s`, `cleanup_refresh_tokens: True`)
 - No active session data survives token expiry
 
 ---
@@ -327,7 +346,7 @@ in an unprivileged, isolated sandbox:
 
 ### Docker-outside-of-Docker (DooD) Opt-In Override (`docker-compose.dood.yml`)
 
-Phase 5 Decision 12 defines an opt-in profile for environments where ONX Manager runs inside
+An opt-in override profile (`docker-compose.dood.yml`) is provided for environments where ONX Manager runs inside
 Docker and must control Minecraft containers on the host Docker daemon.
 
 > [!CAUTION]

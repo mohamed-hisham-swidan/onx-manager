@@ -70,9 +70,7 @@ What this configures automatically:
 
 Put Nginx, Caddy, or a Cloudflare Tunnel in front of port `8000` for HTTPS in production, or configure **Playit.gg**, **Cloudflare Tunnels**, or **UPnP** for Minecraft servers directly from the panel's **Network & Exposure** tab.
 
-<!-- TODO(MEDIA:5): Playit.gg / Exposure Setup Screenshot or GIF
-![Playit.gg and network exposure setup](assets/media/demo-exposure-setup.png)
--->
+![Playit.gg and network exposure setup](assets/media/exposure-tunnels.png)
 
 ---
 
