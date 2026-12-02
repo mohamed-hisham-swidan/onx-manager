@@ -2277,4 +2277,62 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       ).not.toBeInTheDocument();
     });
   });
+
+  it("ignores modpack_install rows (planned or failed) in active and outcome banners", async () => {
+    const stagedModpack = {
+      id: "mp-staged-1",
+      server_id: "srv-p55",
+      kind: "modpack_install",
+      mode: "advanced",
+      status: "planned",
+      source_mc: "1.21.1",
+      target_mc: "1.21.1",
+      source_loader_id: "fabric",
+      source_loader_version: "0.16.10",
+      target_loader_id: "fabric",
+      target_loader_version: "0.16.14",
+      target_lec_key: null,
+      upgrade_branch: null,
+      operation_id: null,
+      journal_id: null,
+      previous_main_sha: null,
+      target_main_sha: null,
+      pre_upgrade_backup_id: null,
+      class_c_snapshot_id: null,
+      data_template_id: null,
+      plan: null,
+      matrix: null,
+      manual_blockers: null,
+      pinned_until_confirm: false,
+      health_gate_passed: false,
+      reminder_72h_overdue: false,
+      error_code: null,
+      error_message: null,
+      confirmed_at: null,
+      rolled_back_at: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    const failedModpack = {
+      ...stagedModpack,
+      id: "mp-failed-1",
+      status: "failed",
+      error_code: "CONFLICT",
+      error_message: "Export path collides",
+    };
+
+    mockApi.listServerUpgrades.mockResolvedValueOnce({
+      server_id: "srv-p55",
+      items: [failedModpack, stagedModpack],
+      active_upgrade: stagedModpack,
+      banner_active: false,
+      reminder_72h_overdue: false,
+    });
+
+    renderWithProviders(<UpgradePinnedBanner serverId="srv-p55" />);
+
+    await waitFor(() => expect(mockApi.listServerUpgrades).toHaveBeenCalledWith("srv-p55"));
+    expect(screen.queryByTestId("upgrade-pinned-banner")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("upgrade-outcome-banner")).not.toBeInTheDocument();
+  });
 });

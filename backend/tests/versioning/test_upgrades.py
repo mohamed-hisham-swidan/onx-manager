@@ -5796,6 +5796,239 @@ class TestModpackUpgradeApi:
         assert retry_res.json()["commit_sha"] == br_after.sha
 
     @pytest.mark.asyncio
+    async def test_live_root_modpack_install_overwrites_server_jar_and_clean_export_stays_strict(
+        self, p55_api: Any, tmp_path: Path
+    ) -> None:
+        from app.core.allowlist import SymlinkEscapeError
+        from app.modules.versioning.infrastructure.clean_export import CleanExportService
+        from app.modules.versioning.infrastructure.git_repository import GitRepositoryService
+
+        api = p55_api
+        cas = ArtifactCas(api.layout.cas)
+        old_jar = b"PK\x03\x04old-provisioned-fabric-server-jar"
+        new_jar = b"PK\x03\x04new-modpack-fabric-0.16.14-server-jar"
+        new_jar_sha256 = cas.put_bytes(new_jar)
+        _, new_jar_sha512, new_jar_sha1 = _hashes(new_jar)
+
+        # Pre-populate both Simple and Advanced live roots with older provisioned server.jar
+        (api.simple_root / "server.jar").write_bytes(old_jar)
+        (api.adv_root / "server.jar").write_bytes(old_jar)
+
+        # Seed Advanced repo with initial lockfile pointing to old server.jar
+        old_sha256 = cas.put_bytes(old_jar)
+        _, old_sha512, old_sha1 = _hashes(old_jar)
+        init_lf = LockfileV21(
+            format=2,
+            mc="1.21.1",
+            loader=LoaderRef(id="fabric", version="1.21.1"),
+            base_overrides={},
+            files=(
+                LockfileFile(
+                    path="server.jar",
+                    sha256=old_sha256,
+                    size=len(old_jar),
+                    optional=False,
+                    env_server=EnvServer.REQUIRED,
+                    origin=Origin.USER,
+                    sha512=old_sha512,
+                    sha1=old_sha1,
+                ),
+            ),
+        )
+        GitRepositoryService(api.layout).initialize(ADV_SERVER_ID, api.adv_root, init_lf)
+
+        # Register the Fabric 0.16.14 launcher jar in the fake downloader map so
+        # _resolve_server_jar_entry_for_modpack fetches new_jar deterministically.
+        lec_key = "fabric/1.21.1/0.16.14/1.0.1"
+        await api.lec_builder.ensure_lec(lec_key)
+        for base in ("https://meta.fabricmc.net", "https://meta2.fabricmc.net", "https://meta3.fabricmc.net"):
+            for inst_ver in ("1.0.1", "1.1.0", "1.1.1", "1.1.2"):
+                api.download_map[
+                    f"{base}/v2/versions/loader/1.21.1/0.16.14/{inst_ver}/server/jar"
+                ] = new_jar
+
+        mod_bytes = b"modpack-server-mod-bytes"
+        _, mod_sha512, mod_sha1 = _hashes(mod_bytes)
+        mod_url = "https://cdn.modrinth.com/data/overwrite/versions/1.0/overwrite.jar"
+        api.download_map[mod_url] = mod_bytes
+        mrpack = _make_mrpack_bytes(
+            mc_version="1.21.1",
+            loader_key="fabric-loader",
+            loader_version="0.16.14",
+            files=[
+                {
+                    "path": "mods/overwrite-mod.jar",
+                    "hashes": {"sha1": mod_sha1, "sha512": mod_sha512},
+                    "fileSize": len(mod_bytes),
+                    "downloads": [mod_url],
+                    "env": {"server": "required", "client": "required"},
+                },
+            ],
+            overrides={"config/overwrite.toml": b"ok = true\n"},
+        )
+
+        # 1. Simple mode: overwrites older server_root/server.jar cleanly
+        s_insp = await api.client.post(
+            f"/api/v1/servers/{SIMPLE_SERVER_ID}/modpacks/inspect",
+            files={"file": ("pack.mrpack", mrpack, "application/zip")},
+            headers=api.headers,
+        )
+        assert s_insp.status_code == 200, s_insp.text
+        s_inst = await api.client.post(
+            f"/api/v1/servers/{SIMPLE_SERVER_ID}/modpacks/install",
+            json={"staged_pack_id": s_insp.json()["staged_pack_id"]},
+            headers=api.headers,
+        )
+        assert s_inst.status_code == 200, s_inst.text
+        assert (api.simple_root / "server.jar").read_bytes() == new_jar
+
+        # 2. Create-Server Advanced mode (branch=None): overwrites older server.jar cleanly
+        a_insp = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/inspect",
+            files={"file": ("pack.mrpack", mrpack, "application/zip")},
+            headers=api.headers,
+        )
+        assert a_insp.status_code == 200, a_insp.text
+        a_inst = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/install",
+            json={"staged_pack_id": a_insp.json()["staged_pack_id"]},
+            headers=api.headers,
+        )
+        assert a_inst.status_code == 200, a_inst.text
+        assert (api.adv_root / "server.jar").read_bytes() == new_jar
+
+        # 3. CleanExportService._materialize_class_a default (overwrite=False) stays strict
+        ce = CleanExportService(api.layout, cas=cas)
+        strict_dest = tmp_path / "strict-export"
+        strict_dest.mkdir(parents=True)
+        (strict_dest / "server.jar").write_bytes(old_jar)
+        target_lf = LockfileV21(
+            format=2,
+            mc="1.21.1",
+            loader=LoaderRef(id="fabric", version="0.16.14"),
+            base_overrides={},
+            files=(
+                LockfileFile(
+                    path="server.jar",
+                    sha256=new_jar_sha256,
+                    size=len(new_jar),
+                    optional=False,
+                    env_server=EnvServer.REQUIRED,
+                    origin=Origin.USER,
+                    sha512=new_jar_sha512,
+                    sha1=new_jar_sha1,
+                ),
+            ),
+        )
+        with pytest.raises(ConflictError, match="Export path collides with a Class-A CAS entry"):
+            ce._materialize_class_a(strict_dest, target_lf)
+
+        # 4. overwrite=True STILL rejects symlinks unconditionally
+        sym_dest = tmp_path / "symlink-export"
+        sym_dest.mkdir(parents=True)
+        outside = tmp_path / "outside.jar"
+        outside.write_bytes(old_jar)
+        (sym_dest / "server.jar").symlink_to(outside)
+        with pytest.raises(SymlinkEscapeError):
+            ce._materialize_class_a(sym_dest, target_lf, overwrite=True)
+        assert outside.read_bytes() == old_jar
+
+    @pytest.mark.asyncio
+    async def test_modpack_install_rows_excluded_from_active_upgrade_and_marked_failed_on_error(
+        self, p55_api: Any
+    ) -> None:
+        api = p55_api
+        mod_bytes = b"modpack-banner-test-jar"
+        _, mod_sha512, mod_sha1 = _hashes(mod_bytes)
+        missing_url = "https://cdn.modrinth.com/data/banner/versions/1.0/missing.jar"
+        mrpack = _make_mrpack_bytes(
+            mc_version="1.21.1",
+            loader_key="fabric-loader",
+            loader_version="0.16.14",
+            files=[
+                {
+                    "path": "mods/missing.jar",
+                    "hashes": {"sha1": mod_sha1, "sha512": mod_sha512},
+                    "fileSize": len(mod_bytes),
+                    "downloads": [missing_url],
+                    "env": {"server": "required", "client": "required"},
+                },
+            ],
+        )
+
+        # 1. Inspect/stage a modpack -> creates kind="modpack_install", status="planned"
+        insp = await api.client.post(
+            f"/api/v1/servers/{SIMPLE_SERVER_ID}/modpacks/inspect",
+            files={"file": ("pack.mrpack", mrpack, "application/zip")},
+            headers=api.headers,
+        )
+        assert insp.status_code == 200, insp.text
+        staged_id = insp.json()["staged_pack_id"]
+
+        # GET /upgrades must NOT treat a staged modpack_install as active_upgrade
+        list_res = await api.client.get(
+            f"/api/v1/servers/{SIMPLE_SERVER_ID}/upgrades",
+            headers=api.headers,
+        )
+        assert list_res.status_code == 200, list_res.text
+        listed = list_res.json()
+        assert listed["active_upgrade"] is None
+        assert listed["banner_active"] is False
+
+        # 2. Trigger an install failure in background mode (missing_url -> KeyError)
+        fail_res = await api.client.post(
+            f"/api/v1/servers/{SIMPLE_SERVER_ID}/modpacks/install",
+            json={"staged_pack_id": staged_id, "async_mode": True},
+            headers=api.headers,
+        )
+        assert fail_res.status_code == 202, fail_res.text
+        op = await _wait_for_operation(fail_res.json()["operation_id"])
+        assert str(op.status) == "FAILED"
+
+        # The modpack_install row must transition to status="failed" with error_message
+        get_row = await api.client.get(
+            f"/api/v1/servers/{SIMPLE_SERVER_ID}/upgrades/{staged_id}",
+            headers=api.headers,
+        )
+        assert get_row.status_code == 200, get_row.text
+        row_json = get_row.json()
+        assert row_json["kind"] == "modpack_install"
+        assert row_json["status"] == "failed"
+        assert row_json["error_message"]
+
+        # GET /upgrades still reports active_upgrade=None and banner_active=False
+        list_after_fail = await api.client.get(
+            f"/api/v1/servers/{SIMPLE_SERVER_ID}/upgrades",
+            headers=api.headers,
+        )
+        assert list_after_fail.status_code == 200
+        assert list_after_fail.json()["active_upgrade"] is None
+        assert list_after_fail.json()["banner_active"] is False
+
+        # 3. Genuine kind="server_upgrade" (status="planned") still surfaces as active_upgrade
+        await api.upgrade_service._upgrade_repo.create(
+            upgrade_id="upg-genuine-1",
+            server_id=SIMPLE_SERVER_ID,
+            kind="server_upgrade",
+            mode="simple",
+            status="planned",
+            source_mc="1.21.1",
+            target_mc="1.21.4",
+            source_loader_id="fabric",
+            target_loader_id="fabric",
+            target_loader_version="0.16.14",
+        )
+        list_with_upgrade = await api.client.get(
+            f"/api/v1/servers/{SIMPLE_SERVER_ID}/upgrades",
+            headers=api.headers,
+        )
+        assert list_with_upgrade.status_code == 200
+        upg_payload = list_with_upgrade.json()
+        assert upg_payload["active_upgrade"] is not None
+        assert upg_payload["active_upgrade"]["id"] == "upg-genuine-1"
+        assert upg_payload["active_upgrade"]["kind"] == "server_upgrade"
+
+    @pytest.mark.asyncio
     async def test_mrpack_install_layer2_drops_client_only_jars_when_modrinth_unavailable(
         self, p55_api: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:

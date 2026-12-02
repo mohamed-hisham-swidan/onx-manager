@@ -2255,11 +2255,21 @@ async def install_modpack(
                 server_root.mkdir(parents=True, exist_ok=True)
                 LockfileService(layout).write(server_id, lockfile)
 
+                class_a_paths = {f.path.casefold() for f in lockfile.files}
+                shadowed = sorted(
+                    p for p in class_b_blobs if p.casefold() in class_a_paths
+                )
+                if shadowed:
+                    raise ConflictError(
+                        f"Modpack Class-B override collides with Class-A CAS entry: "
+                        f"{shadowed[0][:128]}"
+                    )
+
                 for relpath, blob in class_b_blobs.items():
                     _write_safe_file(server_root, relpath, blob)
 
                 CleanExportService(layout, cas=cas)._materialize_class_a(
-                    server_root, lockfile
+                    server_root, lockfile, overwrite=True
                 )
                 if lockfile.lec is not None:
                     lec_store.attach_to_target(lockfile.lec.key, server_root)
@@ -2359,6 +2369,8 @@ async def install_modpack(
             update_fields: dict[str, Any] = {
                 "target_lec_key": effective_lec_key,
                 "confirmed_at": _utcnow(),
+                "error_code": None,
+                "error_message": None,
             }
             if is_working_branch_install:
                 update_fields["upgrade_branch"] = target_branch
@@ -2422,6 +2434,13 @@ async def install_modpack(
         except asyncio.CancelledError:
             with contextlib.suppress(Exception):
                 await op_service.confirm_cancellation(op.id)
+            with contextlib.suppress(Exception):
+                await upgrade_service._upgrade_repo.update_status(
+                    body.staged_pack_id,
+                    "cancelled",
+                    error_code="CANCELLED",
+                    error_message="Modpack installation cancelled",
+                )
             raise
         except BaseException as exc:
             with contextlib.suppress(Exception):
@@ -2432,6 +2451,14 @@ async def install_modpack(
                     str(exc)[:500],
                     failed_step_id="INSTALL_MODPACK",
                 )
+            if not isinstance(exc, ManualDownloadRequiredError):
+                with contextlib.suppress(Exception):
+                    await upgrade_service._upgrade_repo.update_status(
+                        body.staged_pack_id,
+                        "failed",
+                        error_code=str(getattr(exc, "code", "INTERNAL_ERROR"))[:64],
+                        error_message=str(exc)[:500],
+                    )
             raise
 
     if body.async_mode:
@@ -2472,12 +2499,13 @@ async def list_server_upgrades(
 
     rows = await upgrade_service._upgrade_repo.list_for_server(server_id)
     items = [_upgrade_to_response(r) for r in rows]
+    upgrade_items = [i for i in items if i.kind != "modpack_install"]
     pinned_item = next(
-        (i for i in items if i.status == "active_pinned"),
+        (i for i in upgrade_items if i.status == "active_pinned"),
         None,
     )
     active_item = pinned_item or next(
-        (i for i in items if i.status not in _TERMINAL_UPGRADE_STATUSES),
+        (i for i in upgrade_items if i.status not in _TERMINAL_UPGRADE_STATUSES),
         None,
     )
     return ServerUpgradeListResponse(

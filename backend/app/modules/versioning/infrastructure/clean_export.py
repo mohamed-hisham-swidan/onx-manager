@@ -595,22 +595,47 @@ class CleanExportService:
     # Step 2: Class-A materialization
     # ------------------------------------------------------------------
 
-    def _materialize_class_a(self, destination: Path, lockfile: LockfileV21) -> None:
+    def _materialize_class_a(
+        self,
+        destination: Path,
+        lockfile: LockfileV21,
+        *,
+        overwrite: bool = False,
+    ) -> None:
         for relpath in lockfile.base_overrides:
             _validate_export_relpath(relpath)
         for entry in lockfile.files:
-            self._materialize_one(destination, entry)
+            self._materialize_one(destination, entry, overwrite=overwrite)
 
-    def _materialize_one(self, destination: Path, entry: LockfileFile) -> None:
+    def _materialize_one(
+        self,
+        destination: Path,
+        entry: LockfileFile,
+        *,
+        overwrite: bool = False,
+    ) -> None:
         relpath = _validate_export_relpath(entry.path)
         if not _SHA256_RE.match(entry.sha256):
             raise ValidationError("Invalid CAS digest in lockfile", field="sha256")
         existing_path = destination / relpath
-        if existing_path.exists() or existing_path.is_symlink():
+        needs_replace = False
+        if existing_path.is_symlink():
+            raise SymlinkEscapeError(
+                f"Export path is a symlink and cannot be materialized: {relpath[:128]}"
+            )
+        if existing_path.exists():
+            if not existing_path.is_file():
+                raise ConflictError(
+                    f"Export path collides with a Class-A CAS entry: {relpath[:128]}"
+                )
             existing_digest = self._hash_export_file(destination, relpath)
             if existing_digest == entry.sha256:
                 return
-            raise ConflictError(f"Export path collides with a Class-A CAS entry: {relpath[:128]}")
+            if not overwrite:
+                raise ConflictError(
+                    f"Export path collides with a Class-A CAS entry: {relpath[:128]}"
+                )
+            needs_replace = True
         if not self._cas.has(entry.sha256):
             if entry.optional:
                 return
@@ -627,6 +652,36 @@ class CleanExportService:
                     field="cas",
                     details={"path": relpath[:128]},
                 )
+            if needs_replace:
+                tmp_rel = f"{relpath}.onx-tmp-{uuid.uuid4().hex[:8]}"
+                tmp_path = destination / tmp_rel
+                fd = open_safe_path_fd(
+                    str(destination),
+                    tmp_rel,
+                    flags=os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    mode=0o644,
+                    allow_create_parents=True,
+                )
+                try:
+                    self._copy_fd(source.fileno(), fd, entry.size)
+                    os.fsync(fd)
+                except BaseException:
+                    os.close(fd)
+                    with contextlib.suppress(OSError):
+                        tmp_path.unlink(missing_ok=True)
+                    raise
+                os.close(fd)
+                try:
+                    if existing_path.is_symlink():
+                        raise SymlinkEscapeError(
+                            f"Export path became a symlink during replace: {relpath[:128]}"
+                        )
+                    os.replace(tmp_path, existing_path)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        tmp_path.unlink(missing_ok=True)
+                    raise
+                return
             try:
                 fd = open_safe_path_fd(
                     str(destination),

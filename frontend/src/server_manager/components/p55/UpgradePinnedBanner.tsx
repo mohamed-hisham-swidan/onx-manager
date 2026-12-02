@@ -213,7 +213,8 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
   );
 
   const data = upgradesQuery.data ?? null;
-  const active = data?.active_upgrade ?? null;
+  const rawActive = data?.active_upgrade ?? null;
+  const active = rawActive && rawActive.kind !== "modpack_install" ? rawActive : null;
   const applyingOpId =
     active?.status === "applying" ? (active.operation_id ?? null) : null;
 
@@ -245,7 +246,8 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
     void queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branches(serverId) });
   }, [applyingOpId, liveOpStatus, queryClient, serverId]);
 
-  const latestItem = data?.items?.[0] ?? null;
+  const latestItem =
+    data?.items?.find((item) => item.kind !== "modpack_install") ?? null;
   const isTerminalOutcome =
     latestItem !== null &&
     (latestItem.status === "rolled_back" || latestItem.status === "failed");
