@@ -1,5 +1,6 @@
 import { Link, useInRouterContext } from "react-router-dom";
 import { Icon } from "@/components/ui/Icon";
+import { SearchInput } from "@/components/ui/SearchInput";
 import { ConnectionState } from "@/websocket/types";
 import type { ConsoleLevelFilter } from "./consoleLogParser";
 
@@ -367,29 +368,16 @@ export function ConsoleToolbar({
       {/* Row 2: Search, Level Filters & Follow Log */}
       <div className="flex items-center justify-between px-3 py-1.5 bg-terminal-bg/60 text-xs gap-2 flex-wrap">
         <div className="flex items-center gap-2 flex-1 min-w-[200px] max-w-md">
-          <div className="relative flex-1">
-            <span className="absolute inset-y-0 left-0 flex items-center pl-2 pointer-events-none text-terminal-muted">
-              <Icon name="search" size={12} />
-            </span>
-            <input
-              data-testid="console-search-input"
-              type="text"
-              value={searchQuery}
-              onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Search logs (case-insensitive)..."
-              className="w-full pl-7 pr-7 py-1 text-xs font-mono bg-terminal-bg border border-terminal-border rounded-md text-terminal-text placeholder:text-terminal-muted focus:outline-none focus:border-border-focus"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => onSearchChange("")}
-                className="absolute inset-y-0 right-0 pr-2 flex items-center text-terminal-muted hover:text-terminal-text cursor-pointer"
-                aria-label="Clear search"
-              >
-                <Icon name="x" size={11} />
-              </button>
-            )}
-          </div>
+          <SearchInput
+            variant="terminal"
+            size="xs"
+            data-testid="console-search-input"
+            value={searchQuery}
+            onChange={onSearchChange}
+            placeholder="Search logs (case-insensitive)..."
+            aria-label="Search logs"
+            containerClassName="flex-1"
+          />
           {searchQuery && (
             <span
               data-testid="console-search-matches"

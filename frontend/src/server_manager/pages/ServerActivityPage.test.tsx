@@ -114,6 +114,19 @@ describe("ServerActivityPage", () => {
 
     expect(screen.getByText("Plugin 'WorldEdit' installed (v7.3.0)")).toBeInTheDocument();
     expect(screen.queryByText("Server started successfully")).not.toBeInTheDocument();
+    expect(screen.getByTestId("activity-search-count")).toHaveTextContent("Showing 1 of 3");
+
+    await waitFor(() => {
+      expect(mockApi.getServerActivity).toHaveBeenCalledWith(
+        "srv-act-1",
+        expect.objectContaining({ limit: 200, offset: 0 }),
+      );
+    });
+
+    fireEvent.change(searchInput, { target: { value: "nonexistent-term" } });
+    expect(screen.getByText('No events matched "nonexistent-term".')).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Clear search"));
+    expect(screen.getByText("Server started successfully")).toBeInTheDocument();
   });
 
   it("expands JSON details when clicking View Details", async () => {

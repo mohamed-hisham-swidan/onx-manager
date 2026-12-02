@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo, useCallback, type ReactNode } from "react";
+import { useState, useRef, useEffect, useMemo, useCallback, useDeferredValue, type ReactNode } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
@@ -325,9 +325,11 @@ export function ServerConsole({
     return { all: parsedLines.length, info, warn, error };
   }, [parsedLines]);
 
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+
   // Apply level filter and search filter
   const filteredLines = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
+    const query = deferredSearchQuery.trim().toLowerCase();
     return parsedLines.filter((entry) => {
       if (levelFilter !== "all" && entry.level !== levelFilter) {
         return false;
@@ -336,7 +338,7 @@ export function ServerConsole({
       const text = showIsoTimestamps ? entry.clean : entry.display;
       return text.toLowerCase().includes(query);
     });
-  }, [parsedLines, levelFilter, searchQuery, showIsoTimestamps]);
+  }, [parsedLines, levelFilter, deferredSearchQuery, showIsoTimestamps]);
 
   // Auto-scroll when followLog is enabled
   useEffect(() => {
@@ -519,7 +521,7 @@ export function ServerConsole({
                   >
                     {tokens.isoPrefix && (
                       <span data-log-token="iso" className="text-terminal-timestamp">
-                        {renderHighlightedText(tokens.isoPrefix, searchQuery)}
+                        {renderHighlightedText(tokens.isoPrefix, deferredSearchQuery)}
                       </span>
                     )}
                     {tokens.commandPrompt && (
@@ -529,30 +531,30 @@ export function ServerConsole({
                     )}
                     {tokens.headerPrefix && (
                       <span data-log-token="timestamp" className="text-terminal-timestamp">
-                        {renderHighlightedText(tokens.headerPrefix, searchQuery)}
+                        {renderHighlightedText(tokens.headerPrefix, deferredSearchQuery)}
                       </span>
                     )}
                     {tokens.levelTag && (
                       <span data-log-token="level" className={getLevelTagClass(tokens.levelTag)}>
-                        {renderHighlightedText(tokens.levelTag, searchQuery)}
+                        {renderHighlightedText(tokens.levelTag, deferredSearchQuery)}
                       </span>
                     )}
                     {tokens.headerSuffix && (
                       <span data-log-token="header-close" className="text-terminal-timestamp">
-                        {renderHighlightedText(tokens.headerSuffix, searchQuery)}
+                        {renderHighlightedText(tokens.headerSuffix, deferredSearchQuery)}
                       </span>
                     )}
                     {tokens.sourceTag && (
                       <>
                         <span data-log-token="source" className="text-terminal-source font-medium">
-                          {renderHighlightedText(tokens.sourceTag, searchQuery)}
+                          {renderHighlightedText(tokens.sourceTag, deferredSearchQuery)}
                         </span>
                         {tokens.sourceSeparator}
                       </>
                     )}
                     {tokens.message && (
                       <span data-log-token="message" className={messageClass}>
-                        {renderHighlightedText(tokens.message, searchQuery)}
+                        {renderHighlightedText(tokens.message, deferredSearchQuery)}
                       </span>
                     )}
                   </div>

@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
+import { useDeferredValue, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { Icon } from "@/components/ui/Icon";
+import { SearchInput } from "@/components/ui/SearchInput";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
@@ -104,8 +105,10 @@ export function DashboardFleetPanel({
     [startableServers],
   );
 
+  const deferredSearch = useDeferredValue(search);
+
   const filteredServers = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return servers.filter((s) => {
       if (statusTab === "online" && s.status !== "running") return false;
       if (statusTab === "offline" && !OFFLINE_AND_ATTENTION_STATUSES.has(s.status)) {
@@ -121,7 +124,7 @@ export function DashboardFleetPanel({
         (s.minecraft_version ?? "").toLowerCase().includes(q)
       );
     });
-  }, [servers, search, statusTab]);
+  }, [servers, deferredSearch, statusTab]);
 
   const hasActiveFilters = search.trim().length > 0 || statusTab !== "all";
   const exceedsBudgetForStartAll =
@@ -136,7 +139,7 @@ export function DashboardFleetPanel({
         <div className="flex items-center gap-2.5 min-w-0">
           <h2 className="text-sm font-semibold text-text-primary">Servers</h2>
           <span className="inline-flex items-center rounded-full bg-surface-muted px-2 py-0.5 text-xs font-mono tabular-nums text-text-secondary">
-            {servers.length}
+            {hasActiveFilters ? `${filteredServers.length} of ${servers.length}` : servers.length}
           </span>
           <Link
             to="/servers"
@@ -149,31 +152,15 @@ export function DashboardFleetPanel({
 
         <div className="flex flex-wrap items-center gap-2">
           {/* Search Input */}
-          <div className="relative flex-1 sm:flex-initial sm:w-52">
-            <Icon
-              name="search"
-              size={13}
-              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-text-muted"
-            />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search name, port, loader..."
-              aria-label="Search servers"
-              className="h-8 w-full rounded-lg border border-border-default bg-surface-card pl-8 pr-7 text-xs text-text-primary placeholder:text-text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
-            />
-            {search.length > 0 && (
-              <button
-                type="button"
-                aria-label="Clear search"
-                onClick={() => setSearch("")}
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-text-muted hover:text-text-primary cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
-              >
-                <Icon name="x" size={12} />
-              </button>
-            )}
-          </div>
+          <SearchInput
+            size="sm"
+            value={search}
+            onChange={setSearch}
+            placeholder="Search name, port, loader..."
+            aria-label="Search servers"
+            containerClassName="flex-1 sm:flex-initial sm:w-52"
+            inputClassName="h-8 bg-surface-card focus:ring-2"
+          />
 
           {/* Segmented Status Pills */}
           <div

@@ -273,6 +273,20 @@ describe("ServerSettingsPage Overhaul & ServerSettingsShell", () => {
     expect(screen.getByTestId("server-settings-tab-general")).toBeInTheDocument();
   });
 
+  it("prevents Enter inside the settings search input from submitting the outer settings form", () => {
+    renderPage();
+
+    const motdInput = screen.getByLabelText("MOTD");
+    fireEvent.change(motdInput, { target: { value: "Dirty MOTD" } });
+
+    const searchInputs = screen.getAllByPlaceholderText("Search settings...");
+    fireEvent.change(searchInputs[0], { target: { value: "pvp" } });
+    const enterAllowed = fireEvent.keyDown(searchInputs[0], { key: "Enter", code: "Enter" });
+
+    expect(enterAllowed).toBe(false);
+    expect(mockUpdateMutateAsync).not.toHaveBeenCalled();
+  });
+
   it("validates FORBIDDEN_JVM_HOOK_FLAGS, applies Aikar flags, edits Startup Timeout, and clamps on Enter submit", async () => {
     renderPage();
 

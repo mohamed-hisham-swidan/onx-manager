@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
   useServersList,
@@ -162,7 +162,10 @@ export function ServersPage() {
     };
   }, []);
 
-  const updateParams = (updates: Record<string, string | null>) => {
+  const updateParams = (
+    updates: Record<string, string | null>,
+    options?: { replace?: boolean },
+  ) => {
     const next = new URLSearchParams(searchParams);
     for (const [key, value] of Object.entries(updates)) {
       if (!value || value === "all" || (key === "sort" && value === "name") || (key === "page" && value === "1")) {
@@ -171,13 +174,15 @@ export function ServersPage() {
         next.set(key, value);
       }
     }
-    setSearchParams(next);
+    setSearchParams(next, options?.replace ? { replace: true } : undefined);
   };
+
+  const deferredSearch = useDeferredValue(search);
 
   const filtered = useMemo(
     () =>
       filterAndSortServers(serverList, {
-        search,
+        search: deferredSearch,
         statusFilter,
         loaderFilter,
         modeFilter,
@@ -186,7 +191,7 @@ export function ServersPage() {
       }),
     [
       serverList,
-      search,
+      deferredSearch,
       statusFilter,
       loaderFilter,
       modeFilter,
@@ -472,7 +477,7 @@ export function ServersPage() {
 
           <ServersToolbar
             search={search}
-            onSearchChange={(val) => updateParams({ q: val || null, page: null })}
+            onSearchChange={(val) => updateParams({ q: val || null, page: null }, { replace: true })}
             statusFilter={statusFilter}
             onStatusFilterChange={(val) => updateParams({ status: val, page: null })}
             loaderFilter={loaderFilter}

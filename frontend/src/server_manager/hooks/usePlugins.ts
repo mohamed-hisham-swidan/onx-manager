@@ -1,4 +1,4 @@
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import type { InstallModrinthPluginRequest } from "@/types";
@@ -65,6 +65,7 @@ export function useMarketplaceSearch(
         compatibleOnly,
       ),
     enabled: (options?.enabled ?? true) && !!serverId,
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -98,6 +99,7 @@ export function useMarketplaceSearchGlobal(
         gameVersion,
       ),
     enabled: options?.enabled ?? true,
+    placeholderData: keepPreviousData,
   });
 }
 

@@ -1,6 +1,7 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useDeferredValue, useMemo, useRef, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { Button, IconButton } from "@/components/ui/Button";
+import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState } from "@/components/ui/States";
 import { formatBytes, formatDateTime, formatRelativeTime } from "@/server_manager/utils/format";
 import type { FileItem, LogCategory } from "@/server_manager/types";
@@ -83,8 +84,10 @@ export const LogsTabView: React.FC<LogsTabViewProps> = ({
     };
   }, [entries]);
 
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+
   const filteredEntries = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     return entries.filter((item) => {
       const cat = inferCategory(item);
       if (categoryFilter !== "all" && cat !== categoryFilter) {
@@ -96,7 +99,7 @@ export const LogsTabView: React.FC<LogsTabViewProps> = ({
         item.path.toLowerCase().includes(q)
       );
     });
-  }, [entries, categoryFilter, searchQuery]);
+  }, [entries, categoryFilter, deferredSearchQuery]);
 
   const handleBlockedDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
     if (!e.dataTransfer.types.includes("Files")) return;
@@ -246,29 +249,23 @@ export const LogsTabView: React.FC<LogsTabViewProps> = ({
           })}
         </div>
 
-        <div className="relative min-w-[200px] flex-1 max-w-xs">
-          <span className="pointer-events-none absolute inset-y-0 start-0 flex items-center ps-3 text-text-muted">
-            <Icon name="search" size={14} />
-          </span>
-          <input
-            type="text"
+        <div className="flex items-center gap-2 min-w-[200px] flex-1 max-w-sm">
+          {(searchQuery.trim() || categoryFilter !== "all") && (
+            <span className="text-xs font-medium text-text-muted tabular-nums whitespace-nowrap">
+              Showing {filteredEntries.length} of {entries.length}
+            </span>
+          )}
+          <SearchInput
+            size="sm"
             data-testid="logs-search-input"
             aria-label="Search logs or plugins"
+            clearAriaLabel="Clear logs search"
             placeholder="Search logs or plugins..."
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full rounded-lg border border-border-subtle bg-surface-page py-1.5 ps-9 pe-8 text-xs text-text-primary placeholder:text-text-muted hover:border-border-hover focus:border-border-focus focus:outline-hidden focus:ring-1 focus:ring-border-focus"
+            onChange={setSearchQuery}
+            containerClassName="flex-1"
+            inputClassName="border-border-subtle hover:border-border-hover"
           />
-          {searchQuery && (
-            <button
-              type="button"
-              aria-label="Clear logs search"
-              onClick={() => setSearchQuery("")}
-              className="absolute inset-y-0 end-0 flex items-center pe-2.5 text-text-muted hover:text-text-primary cursor-pointer"
-            >
-              <Icon name="x" size={13} />
-            </button>
-          )}
         </div>
       </div>
 

@@ -128,8 +128,9 @@ export const FilesTable: React.FC<FilesTableProps> = ({
     }
   };
 
-  const isEmptyDir = totalFilteredCount === 0 && !searchQuery;
-  const isEmptySearch = totalFilteredCount === 0 && Boolean(searchQuery);
+  const trimmedSearch = searchQuery.trim();
+  const isEmptyDir = totalFilteredCount === 0 && !trimmedSearch;
+  const isEmptySearch = totalFilteredCount === 0 && Boolean(trimmedSearch);
 
   return (
     <div
@@ -174,7 +175,7 @@ export const FilesTable: React.FC<FilesTableProps> = ({
       {isEmptySearch ? (
         <EmptyState
           title="No matching files"
-          description={`No files match "${searchQuery}".`}
+          description={`No files match "${trimmedSearch}".`}
           icon="search"
           className="border-0 rounded-none flex-1"
           action={{

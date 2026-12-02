@@ -348,7 +348,7 @@ describe("PluginMarketplacePage & InstallModal", () => {
     useMarketplaceSearchGlobal.mockReturnValue({ data: { items: mockResults, total_hits: 25, offset: 0, limit: 20 }, isLoading: false, isError: false, error: null });
     renderPage("/marketplace?page=2");
 
-    const input = screen.getByRole("textbox", { name: /Search plugins/i });
+    const input = screen.getByRole("searchbox", { name: /Search plugins/i });
     fireEvent.change(input, { target: { value: "essentials" } });
     fireEvent.submit(input.closest("form")!);
 
@@ -434,7 +434,7 @@ describe("PluginMarketplacePage & InstallModal", () => {
       );
       expect(useMarketplaceSearch.mock.lastCall?.[2]?.compatibleOnly).toBeUndefined();
 
-      const input = screen.getByRole("textbox", { name: /Search plugins/i });
+      const input = screen.getByRole("searchbox", { name: /Search plugins/i });
       fireEvent.change(input, { target: { value: "luckperms" } });
       act(() => {
         vi.advanceTimersByTime(360);
@@ -447,6 +447,46 @@ describe("PluginMarketplacePage & InstallModal", () => {
           sort: "downloads",
           gameVersion: "1.21.1",
         }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves trailing spaces and active typing across debounced URL sync", () => {
+    vi.useFakeTimers();
+    try {
+      useMarketplaceSearchGlobal.mockReturnValue({
+        data: mockSearchResults,
+        isLoading: false,
+        isError: false,
+        error: null,
+      });
+      renderPage("/marketplace");
+
+      const input = screen.getByRole("searchbox", { name: /Search plugins/i }) as HTMLInputElement;
+      fireEvent.change(input, { target: { value: "world " } });
+
+      act(() => {
+        vi.advanceTimersByTime(360);
+      });
+
+      // Trailing space in input must NOT be clobbered when URL ?q=world updates
+      expect(input.value).toBe("world ");
+      expect(useMarketplaceSearchGlobal).toHaveBeenLastCalledWith(
+        "world",
+        expect.objectContaining({ enabled: true }),
+      );
+
+      fireEvent.change(input, { target: { value: "world edit" } });
+      act(() => {
+        vi.advanceTimersByTime(360);
+      });
+
+      expect(input.value).toBe("world edit");
+      expect(useMarketplaceSearchGlobal).toHaveBeenLastCalledWith(
+        "world edit",
+        expect.objectContaining({ enabled: true }),
       );
     } finally {
       vi.useRealTimers();

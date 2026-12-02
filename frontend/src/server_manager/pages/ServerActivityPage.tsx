@@ -1,6 +1,7 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useDeferredValue } from "react";
 import { useParams } from "react-router-dom";
 import { Icon, type IconName } from "@/components/ui/Icon";
+import { SearchInput } from "@/components/ui/SearchInput";
 import { createAuthenticatedApi } from "@/services/api";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { HashBadge } from "@/components/ui/HashBadge";
@@ -96,6 +97,7 @@ export function ServerActivityPage() {
   );
   const [branches, setBranches] = useState<ServerBranch[]>([]);
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const [searchPage, setSearchPage] = useState<number>(1);
   const [expandedLogIds, setExpandedLogIds] = useState<Set<string>>(new Set());
 
   const [prevServerId, setPrevServerId] = useState<string | undefined>(serverId);
@@ -104,6 +106,7 @@ export function ServerActivityPage() {
     setOffset(0);
     setCategoryFilter("all");
     setSearchQuery("");
+    setSearchPage(1);
     setExpandedLogIds(new Set());
     setBranches([]);
     setBranchFilter(activeContextBranch || "all");
@@ -118,8 +121,12 @@ export function ServerActivityPage() {
   }
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isSearchFetching, setIsSearchFetching] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState<number>(0);
+
+  const isSearchActive = searchQuery.trim().length > 0;
+  const deferredSearchQuery = useDeferredValue(searchQuery);
 
   const refresh = useCallback(() => {
     setIsLoading(true);
@@ -157,9 +164,12 @@ export function ServerActivityPage() {
     const fetchLogs = async () => {
       try {
         setError(null);
+        if (isSearchActive) {
+          setIsSearchFetching(true);
+        }
         const params: GetActivityParams = {
-          limit,
-          offset,
+          limit: isSearchActive ? 200 : limit,
+          offset: isSearchActive ? 0 : offset,
         };
         if (categoryFilter !== "all") {
           params.event_type = categoryFilter;
@@ -180,6 +190,7 @@ export function ServerActivityPage() {
       } finally {
         if (!isCancelled) {
           setIsLoading(false);
+          setIsSearchFetching(false);
         }
       }
     };
@@ -189,7 +200,7 @@ export function ServerActivityPage() {
     return () => {
       isCancelled = true;
     };
-  }, [serverId, limit, offset, categoryFilter, branchFilter, api, refreshKey]);
+  }, [serverId, limit, offset, isSearchActive, categoryFilter, branchFilter, api, refreshKey]);
 
   const toggleExpand = (logId: string) => {
     setExpandedLogIds((prev) => {
@@ -204,18 +215,26 @@ export function ServerActivityPage() {
   };
 
   const filteredLogs = useMemo(() => {
-    if (!searchQuery.trim()) return logs;
-    const q = searchQuery.toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
+    if (!q) return logs;
     return logs.filter(
       (l) =>
         l.summary.toLowerCase().includes(q) ||
         l.event_type.toLowerCase().includes(q) ||
-        (l.actor_id && l.actor_id.toLowerCase().includes(q))
+        (l.actor_id && l.actor_id.toLowerCase().includes(q)) ||
+        (l.branch_name && l.branch_name.toLowerCase().includes(q)),
     );
-  }, [logs, searchQuery]);
+  }, [logs, deferredSearchQuery]);
 
-  const totalPages = Math.ceil(totalCount / limit) || 1;
-  const currentPage = Math.floor(offset / limit) + 1;
+  const activeTotalCount = isSearchActive ? filteredLogs.length : totalCount;
+  const activeOffset = isSearchActive ? (searchPage - 1) * limit : offset;
+  const visibleLogs = useMemo(() => {
+    if (!isSearchActive) return filteredLogs;
+    return filteredLogs.slice(activeOffset, activeOffset + limit);
+  }, [isSearchActive, filteredLogs, activeOffset, limit]);
+
+  const totalPages = Math.ceil(activeTotalCount / limit) || 1;
+  const currentPage = Math.min(totalPages, Math.floor(activeOffset / limit) + 1);
 
   const categories = [
     { id: "all", label: "All Events" },
@@ -322,18 +341,28 @@ export function ServerActivityPage() {
           )}
 
           {/* Search box */}
-          <div className="relative min-w-[240px]">
-            <Icon
-              name="search"
-              size={14}
-              className="absolute left-3 top-1/2 -translate-y-1/2 text-text-muted pointer-events-none"
-            />
-            <input
-              type="text"
-              placeholder="Search activity summaries..."
+          <div className="flex flex-wrap items-center gap-2.5">
+            {isSearchActive && (
+              <span
+                data-testid="activity-search-count"
+                className="text-xs font-medium text-text-muted tabular-nums"
+              >
+                Showing {filteredLogs.length} of {logs.length}
+                {totalCount > logs.length ? ` (${totalCount} total)` : ""}
+              </span>
+            )}
+            <SearchInput
+              size="sm"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-border-default bg-surface-page text-text-primary placeholder:text-text-muted focus:border-border-focus focus:outline-hidden focus:ring-1 focus:ring-border-focus"
+              onChange={(val) => {
+                setSearchQuery(val);
+                setSearchPage(1);
+              }}
+              onClear={() => setSearchPage(1)}
+              isLoading={isSearchFetching}
+              placeholder="Search activity summaries..."
+              aria-label="Search activity summaries"
+              containerClassName="min-w-[240px]"
             />
           </div>
         </div>
@@ -375,7 +404,7 @@ export function ServerActivityPage() {
       )}
 
       {/* Empty state */}
-      {!isLoading && !error && filteredLogs.length === 0 && (
+      {!isLoading && !error && visibleLogs.length === 0 && (
         <div
           data-testid="activity-empty-state"
           className="text-center py-16 px-4 rounded-xl border border-dashed border-border-default bg-surface-card"
@@ -387,17 +416,34 @@ export function ServerActivityPage() {
             No activity logs found
           </h3>
           <p className="text-sm text-text-muted max-w-sm mx-auto mt-1">
-            {searchQuery || categoryFilter !== "all" || branchFilter !== "all"
-              ? "No events match the current filter criteria. Try selecting 'All Events' or clearing the search box."
-              : "Events will appear here as configuration changes, server starts/stops, or version snapshots occur."}
+            {isSearchActive
+              ? `No events matched "${searchQuery.trim()}".`
+              : categoryFilter !== "all" || branchFilter !== "all"
+                ? "No events match the current filter criteria. Try selecting 'All Events' or clearing the search box."
+                : "Events will appear here as configuration changes, server starts/stops, or version snapshots occur."}
           </p>
+          {(isSearchActive || categoryFilter !== "all" || branchFilter !== "all") && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery("");
+                setSearchPage(1);
+                setCategoryFilter("all");
+                setBranchFilter("all");
+                setOffset(0);
+              }}
+              className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
+            >
+              {isSearchActive ? "Clear search" : "Clear filters"}
+            </button>
+          )}
         </div>
       )}
 
       {/* Timeline List */}
-      {!isLoading && !error && filteredLogs.length > 0 && (
+      {!isLoading && !error && visibleLogs.length > 0 && (
         <div className="relative pl-6 sm:pl-8 space-y-4 before:absolute before:left-3 before:top-2 before:bottom-2 before:w-0.5 before:bg-border-subtle">
-          {filteredLogs.map((log) => {
+          {visibleLogs.map((log) => {
             const cat = getCategoryBadge(log.event_type);
             const isExpanded = expandedLogIds.has(log.id);
             const hasDetails = log.details && Object.keys(log.details).length > 0;
@@ -491,16 +537,22 @@ export function ServerActivityPage() {
       )}
 
       {/* Pagination Footer */}
-      {!isLoading && !error && totalCount > limit && (
+      {!isLoading && !error && activeTotalCount > limit && (
         <div className="flex items-center justify-between border-t border-border-subtle pt-4 text-xs text-text-muted">
           <span>
-            Showing {offset + 1}–{Math.min(offset + limit, totalCount)} of {totalCount} events
+            Showing {activeOffset + 1}–{Math.min(activeOffset + limit, activeTotalCount)} of {activeTotalCount} events
           </span>
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={offset === 0}
-              onClick={() => setOffset((prev) => Math.max(0, prev - limit))}
+              disabled={isSearchActive ? searchPage <= 1 : offset === 0}
+              onClick={() => {
+                if (isSearchActive) {
+                  setSearchPage((p) => Math.max(1, p - 1));
+                } else {
+                  setOffset((prev) => Math.max(0, prev - limit));
+                }
+              }}
               className="px-3 py-1.5 rounded-lg border border-border-default bg-surface-card text-text-secondary hover:bg-surface-hover hover:text-text-primary disabled:opacity-40 transition-colors cursor-pointer"
             >
               Previous
@@ -510,8 +562,16 @@ export function ServerActivityPage() {
             </span>
             <button
               type="button"
-              disabled={offset + limit >= totalCount}
-              onClick={() => setOffset((prev) => prev + limit)}
+              disabled={
+                isSearchActive ? activeOffset + limit >= activeTotalCount : offset + limit >= totalCount
+              }
+              onClick={() => {
+                if (isSearchActive) {
+                  setSearchPage((p) => p + 1);
+                } else {
+                  setOffset((prev) => prev + limit);
+                }
+              }}
               className="px-3 py-1.5 rounded-lg border border-border-default bg-surface-card text-text-secondary hover:bg-surface-hover hover:text-text-primary disabled:opacity-40 transition-colors cursor-pointer"
             >
               Next

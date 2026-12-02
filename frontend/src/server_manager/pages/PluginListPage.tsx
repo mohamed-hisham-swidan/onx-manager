@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef } from "react";
+import { useDeferredValue, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useServersList } from "@/server_manager/hooks/useServers";
@@ -16,6 +16,7 @@ import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Icon } from "@/components/ui/Icon";
+import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState } from "@/components/ui/States";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
@@ -280,19 +281,42 @@ export function PluginListPage() {
         Boolean((plugins as { __hasUncommitted?: boolean } | undefined)?.__hasUncommitted)),
   );
 
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+
+  const indexedPlugins = useMemo(
+    () =>
+      (plugins ?? []).map((plugin) => {
+        const meta = parsePluginMetadata(plugin);
+        const filename =
+          plugin.filename || (plugin as { file_name?: string | null }).file_name || "";
+        const haystack = [
+          plugin.name,
+          meta.title,
+          plugin.description,
+          filename,
+          plugin.author,
+          meta.author,
+          plugin.plugin_id,
+          plugin.mod_id,
+        ]
+          .filter(Boolean)
+          .join("\0")
+          .toLowerCase();
+        return { plugin, meta, haystack };
+      }),
+    [plugins],
+  );
+
+  const metaByPluginId = useMemo(
+    () => new Map(indexedPlugins.map((entry) => [entry.plugin.plugin_id, entry.meta])),
+    [indexedPlugins],
+  );
+
   const filteredPlugins = useMemo(() => {
-    if (!plugins) return [];
-    if (!searchQuery.trim()) return plugins;
-    const q = searchQuery.toLowerCase().trim();
-    return plugins.filter((p) => {
-      const meta = parsePluginMetadata(p);
-      const matchName = p.name.toLowerCase().includes(q) || meta.title.toLowerCase().includes(q);
-      const matchDesc = p.description?.toLowerCase().includes(q);
-      const matchFile = (p.filename || (p as { file_name?: string | null }).file_name)?.toLowerCase().includes(q);
-      const matchAuthor = p.author?.toLowerCase().includes(q) || meta.author.toLowerCase().includes(q);
-      return matchName || matchDesc || matchFile || matchAuthor;
-    });
-  }, [plugins, searchQuery]);
+    const q = deferredSearchQuery.trim().toLowerCase();
+    if (!q) return plugins ?? [];
+    return indexedPlugins.filter((entry) => entry.haystack.includes(q)).map((entry) => entry.plugin);
+  }, [plugins, indexedPlugins, deferredSearchQuery]);
 
   const paginatedPlugins = useMemo(() => {
     if (!filteredPlugins || filteredPlugins.length <= PAGE_SIZE) return filteredPlugins;
@@ -647,33 +671,29 @@ export function PluginListPage() {
           </div>
 
           {/* Controls: Search & ViewMode */}
-          <div className="flex items-center gap-2">
-            <div className="relative min-w-[200px] sm:min-w-[260px]">
-              <div className="pointer-events-none absolute inset-y-0 start-0 flex items-center ps-2.5 text-text-muted">
-                <Icon name="search" size={13} />
-              </div>
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
-                  setCurrentPage(1);
-                }}
-                placeholder="Filter installed plugins..."
-                aria-label="Filter installed plugins"
-                className="h-8.5 w-full rounded-lg border border-border-default bg-surface-page ps-8 pe-3 text-xs text-text-primary placeholder:text-text-muted focus:border-accent-primary focus:outline-none focus:ring-1 focus:ring-accent-primary"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery("")}
-                  className="absolute inset-y-0 end-0 flex items-center pe-2.5 text-text-muted hover:text-text-primary cursor-pointer"
-                  aria-label="Clear filter"
-                >
-                  <Icon name="x" size={12} />
-                </button>
-              )}
-            </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {searchQuery.trim() && plugins && (
+              <span
+                data-testid="plugins-search-count"
+                className="text-xs font-medium text-text-muted tabular-nums"
+              >
+                Showing {filteredPlugins.length} of {plugins.length}
+              </span>
+            )}
+            <SearchInput
+              size="sm"
+              value={searchQuery}
+              onChange={(val) => {
+                setSearchQuery(val);
+                setCurrentPage(1);
+              }}
+              onClear={() => setCurrentPage(1)}
+              placeholder="Filter installed plugins..."
+              aria-label="Filter installed plugins"
+              clearAriaLabel="Clear filter"
+              containerClassName="min-w-[200px] sm:min-w-[260px]"
+              inputClassName="h-8.5"
+            />
 
             <ViewModeToggle
               mode={viewMode}
@@ -732,17 +752,20 @@ export function PluginListPage() {
           <EmptyState
             icon="search"
             title="No matching plugins"
-            description={`No installed plugins matched "${searchQuery}".`}
+            description={`No installed plugins matched "${searchQuery.trim()}".`}
             action={{
               label: "Clear Filter",
-              onClick: () => setSearchQuery(""),
+              onClick: () => {
+                setSearchQuery("");
+                setCurrentPage(1);
+              },
             }}
           />
         ) : viewMode === "grid" ? (
           <div className="space-y-4">
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
               {paginatedPlugins.map((p) => {
-                const meta = parsePluginMetadata(p);
+                const meta = metaByPluginId.get(p.plugin_id) ?? parsePluginMetadata(p);
                 const isEnabled = isPluginEnabled(p);
                 const filename = p.filename || (p as { file_name?: string | null }).file_name;
                 const toggleLabel = isEnabled ? `Disable ${p.name}` : `Enable ${p.name}`;
@@ -927,7 +950,7 @@ export function PluginListPage() {
               </thead>
               <tbody className="divide-y divide-border-subtle">
                 {paginatedPlugins.map((p) => {
-                  const meta = parsePluginMetadata(p);
+                  const meta = metaByPluginId.get(p.plugin_id) ?? parsePluginMetadata(p);
                   const isEnabled = isPluginEnabled(p);
                   const filename = p.filename || (p as { file_name?: string | null }).file_name;
                   const toggleLabel = isEnabled ? `Disable ${p.name}` : `Enable ${p.name}`;

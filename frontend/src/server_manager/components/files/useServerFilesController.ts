@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createAuthenticatedApi } from "@/services/api";
@@ -631,11 +631,13 @@ export function useServerFilesController() {
     return (filesQuery.data ?? []).map(toUnifiedFromStandard);
   }, [isLiveState, liveStateQuery.data?.items, filesQuery.data]);
 
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+
   const filteredAndSorted = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     const filtered = q ? unifiedRows.filter((f) => f.name.toLowerCase().includes(q)) : unifiedRows;
     return sortFileRows(filtered, sortField, sortDirection);
-  }, [unifiedRows, searchQuery, sortField, sortDirection]);
+  }, [unifiedRows, deferredSearchQuery, sortField, sortDirection]);
 
   const paginatedRows = useMemo(() => {
     if (filteredAndSorted.length <= FILES_PAGE_SIZE) return filteredAndSorted;

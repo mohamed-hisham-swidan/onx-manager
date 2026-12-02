@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
+import { SearchInput } from "@/components/ui/SearchInput";
 import { ViewModeToggle, type ViewMode } from "@/components/ui/ViewModeToggle";
 import { STATUS_MAP } from "@/server_manager/types";
 import {
@@ -181,31 +182,14 @@ export function ServersToolbar({
     <div className="space-y-2.5">
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         {/* Search Input */}
-        <div className="relative flex-1 min-w-0">
-          <Icon
-            name="search"
-            size={15}
-            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-text-muted"
-          />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Search by name, loader, version, port, or MOTD..."
-            aria-label="Search servers"
-            className="h-9 w-full rounded-xl border border-border-default bg-surface-card pl-9 pr-8 text-sm text-text-primary placeholder:text-text-muted focus:border-border-focus focus:outline-hidden focus:ring-2 focus:ring-border-focus"
-          />
-          {search && (
-            <button
-              type="button"
-              onClick={() => onSearchChange("")}
-              aria-label="Clear search"
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-0.5 text-text-muted hover:bg-surface-hover hover:text-text-primary cursor-pointer"
-            >
-              <Icon name="x" size={14} />
-            </button>
-          )}
-        </div>
+        <SearchInput
+          value={search}
+          onChange={onSearchChange}
+          placeholder="Search by name, loader, version, port, or MOTD..."
+          aria-label="Search servers"
+          containerClassName="flex-1 min-w-0"
+          inputClassName="rounded-xl bg-surface-card focus:ring-2"
+        />
 
         {/* Inline Filters, Sort & View Toggle */}
         <div className="flex flex-wrap items-center gap-2">

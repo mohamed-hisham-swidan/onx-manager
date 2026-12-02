@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
+import { SearchInput } from "@/components/ui/SearchInput";
 import { Button } from "@/components/ui/Button";
 import { Banner } from "@/components/ui/Banner";
 import { Modal } from "@/components/ui/Modal";
@@ -106,6 +107,7 @@ export function AdvancedEngineSettingsDrawer({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.key === "Escape") {
         e.stopPropagation();
         if (confirmDiscardOpen) {
@@ -222,24 +224,60 @@ export function AdvancedEngineSettingsDrawer({
   };
 
   const q = searchQuery.trim().toLowerCase();
-  const matchesQuery = (text: string) => !q || text.toLowerCase().includes(q);
-  const showGroup = (group: Exclude<EngineSubTab, "all">, keywords: string) => {
-    if (q) return matchesQuery(keywords);
-    return subTab === "all" || subTab === group;
-  };
+  const matchesRow = (text: string) => !q || text.toLowerCase().includes(q);
+  const inTab = (group: Exclude<EngineSubTab, "all">) =>
+    Boolean(q) || subTab === "all" || subTab === group;
 
-  const showMonitoring = showGroup(
-    "monitoring",
-    "monitoring diagnostics metrics polling interval test sandbox boot timeout log level debug verbose",
-  );
-  const showSecurity = showGroup(
-    "security",
-    "security throttling api rate limit requests minute duplicate action window idempotency ttl",
-  );
-  const showResilience = showGroup(
-    "resilience",
-    "resilience background jobs circuit breaker failure limit recovery cooldown task retry event bus timeout saga",
-  );
+  const showMetricsInterval =
+    inTab("monitoring") &&
+    matchesRow(
+      "Metrics Polling Interval How often CPU and RAM stats refresh. metrics_interval_seconds monitoring",
+    );
+  const showBootTimeout =
+    inTab("monitoring") &&
+    matchesRow(
+      "Test Sandbox Boot Timeout Max wait for isolated test containers. test_boot_timeout_seconds monitoring",
+    );
+  const showLogLevel =
+    inTab("monitoring") &&
+    matchesRow("Log Level Minimum backend log severity. log_level debug info warning error monitoring");
+  const showDebugMode =
+    inTab("monitoring") &&
+    matchesRow("Verbose Debug Mode Enable verbose backend diagnostic logs. debug monitoring");
+  const showMonitoring = showMetricsInterval || showBootTimeout || showLogLevel || showDebugMode;
+
+  const showRateLimit =
+    inTab("security") &&
+    matchesRow("API Rate Limit Max API requests per IP per minute. rate_limit_per_minute security throttling");
+  const showIdempotency =
+    inTab("security") &&
+    matchesRow(
+      "Duplicate Action Window Prevents accidental double-click repeats. idempotency_ttl_hours security",
+    );
+  const showSecurity = showRateLimit || showIdempotency;
+
+  const showFailureLimit =
+    inTab("resilience") &&
+    matchesRow(
+      "Failure Limit Consecutive failures before pausing retries. circuit_breaker_max_failures resilience",
+    );
+  const showRecoveryCooldown =
+    inTab("resilience") &&
+    matchesRow(
+      "Recovery Cooldown Wait time before retrying a failed service. circuit_breaker_timeout_seconds resilience",
+    );
+  const showTaskRetry =
+    inTab("resilience") &&
+    matchesRow(
+      "Task Retry Count Automatic retries for failed background tasks. event_bus_retry_attempts resilience",
+    );
+  const showJobTimeout =
+    inTab("resilience") &&
+    matchesRow(
+      "Background Job Timeout Max runtime for long multi-step operations. saga_timeout_seconds resilience",
+    );
+  const showResilience =
+    showFailureLimit || showRecoveryCooldown || showTaskRetry || showJobTimeout;
 
   return (
     <Modal
@@ -277,29 +315,17 @@ export function AdvancedEngineSettingsDrawer({
           </div>
 
           <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
-            <div className="relative flex-1">
-              <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-text-muted">
-                <Icon name="search" size={14} />
-              </div>
-              <input
-                ref={searchInputRef}
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Filter engine settings..."
-                className="w-full pl-9 pr-8 py-1.5 rounded-lg border border-border-subtle bg-surface-page text-xs text-text-primary placeholder:text-text-muted focus:outline-hidden focus:ring-2 focus:ring-border-focus"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery("")}
-                  aria-label="Clear filter"
-                  className="absolute inset-y-0 right-0 pr-2.5 flex items-center text-text-muted hover:text-text-primary cursor-pointer"
-                >
-                  <Icon name="x" size={13} />
-                </button>
-              )}
-            </div>
+            <SearchInput
+              ref={searchInputRef}
+              size="sm"
+              value={searchQuery}
+              onChange={setSearchQuery}
+              placeholder="Filter engine settings..."
+              aria-label="Filter engine settings"
+              clearAriaLabel="Clear filter"
+              containerClassName="flex-1"
+              inputClassName="border-border-subtle"
+            />
 
             <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
               {SUB_TABS.map((tab) => {
@@ -399,9 +425,19 @@ export function AdvancedEngineSettingsDrawer({
           )}
 
           {!showMonitoring && !showSecurity && !showResilience && (
-            <div className="rounded-xl border border-border-subtle bg-surface-page/50 p-8 text-center space-y-2">
+            <div className="rounded-xl border border-border-subtle bg-surface-page/50 p-8 text-center space-y-2.5">
               <p className="text-sm font-medium text-text-primary">No matching engine settings</p>
-              <p className="text-xs text-text-muted">Try a different keyword or clear the filter.</p>
+              <p className="text-xs text-text-muted">
+                No engine settings matched &ldquo;{searchQuery.trim()}&rdquo;.
+              </p>
+              <Button
+                type="button"
+                variant="secondary"
+                size="xs"
+                onClick={() => setSearchQuery("")}
+              >
+                Clear filter
+              </Button>
             </div>
           )}
 
@@ -413,132 +449,140 @@ export function AdvancedEngineSettingsDrawer({
                 </h3>
               </div>
               <div>
-                <SettingRow
-                  id="metrics_interval_seconds"
-                  label="Metrics Polling Interval"
-                  description="How often CPU and RAM stats refresh."
-                  propertyKey="metrics_interval_seconds"
-                >
-                  <NumberStepper
+                {showMetricsInterval && (
+                  <SettingRow
                     id="metrics_interval_seconds"
-                    name="metrics_interval_seconds"
                     label="Metrics Polling Interval"
-                    value={formData.metrics_interval_seconds}
-                    draftValue={rawDrafts["metrics_interval_seconds"]}
-                    onChange={handleNumberChange}
-                    onBlur={() => handleNumberBlur("metrics_interval_seconds")}
-                    onStep={(delta) => handleNumberStep("metrics_interval_seconds", delta)}
-                    min={SETTINGS_BOUNDS.metrics_interval_seconds.min}
-                    max={SETTINGS_BOUNDS.metrics_interval_seconds.max}
-                    step={0.1}
-                    unit="sec"
-                    disabled={!canWrite}
-                  />
-                </SettingRow>
-
-                <SettingRow
-                  id="test_boot_timeout_seconds"
-                  label="Test Sandbox Boot Timeout"
-                  description="Max wait for isolated test containers."
-                  propertyKey="test_boot_timeout_seconds"
-                >
-                  <NumberStepper
-                    id="test_boot_timeout_seconds"
-                    name="test_boot_timeout_seconds"
-                    label="Test Sandbox Boot Timeout"
-                    value={formData.test_boot_timeout_seconds}
-                    draftValue={rawDrafts["test_boot_timeout_seconds"]}
-                    onChange={handleNumberChange}
-                    onBlur={() => handleNumberBlur("test_boot_timeout_seconds")}
-                    onStep={(delta) => handleNumberStep("test_boot_timeout_seconds", delta)}
-                    min={SETTINGS_BOUNDS.test_boot_timeout_seconds.min}
-                    max={SETTINGS_BOUNDS.test_boot_timeout_seconds.max}
-                    step={15}
-                    unit="sec"
-                    disabled={!canWrite}
-                  />
-                </SettingRow>
-
-                <SettingRow
-                  id="log_level"
-                  label="Log Level"
-                  description="Minimum backend log severity."
-                  propertyKey="log_level"
-                  hasRestart={restartSet.has("log_level")}
-                >
-                  <div className="inline-flex items-center gap-1 rounded-lg bg-surface-card border border-border-subtle p-1">
-                    {LOG_LEVELS.map((lvl) => {
-                      const active = formData.log_level === lvl;
-                      return (
-                        <button
-                          key={lvl}
-                          type="button"
-                          disabled={!canWrite}
-                          onClick={() => {
-                            setSaveError(null);
-                            setFormData((prev) => ({ ...prev, log_level: lvl }));
-                          }}
-                          className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
-                            active
-                              ? "bg-accent-primary text-accent-contrast-text shadow-2xs"
-                              : "text-text-secondary hover:text-text-primary hover:bg-surface-hover"
-                          }`}
-                        >
-                          {lvl}
-                        </button>
-                      );
-                    })}
-                    <select
-                      id="log_level"
-                      name="log_level"
-                      aria-label="Log Level"
-                      value={formData.log_level}
-                      disabled={!canWrite}
-                      onChange={(e) => {
-                        setSaveError(null);
-                        setFormData((prev) => ({ ...prev, log_level: e.target.value }));
-                      }}
-                      className="sr-only"
-                    >
-                      {LOG_LEVELS.map((lvl) => (
-                        <option key={lvl} value={lvl}>
-                          {lvl}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </SettingRow>
-
-                <SettingRow
-                  id="debug"
-                  label="Verbose Debug Mode"
-                  description="Enable verbose backend diagnostic logs."
-                  propertyKey="debug"
-                  hasRestart={restartSet.has("debug")}
-                >
-                  <button
-                    id="debug"
-                    type="button"
-                    role="switch"
-                    aria-checked={formData.debug}
-                    aria-label="Verbose Debug Mode"
-                    disabled={!canWrite}
-                    onClick={() => {
-                      setSaveError(null);
-                      setFormData((prev) => ({ ...prev, debug: !prev.debug }));
-                    }}
-                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors disabled:opacity-50 ${
-                      formData.debug ? "bg-accent-primary" : "bg-border-default"
-                    }`}
+                    description="How often CPU and RAM stats refresh."
+                    propertyKey="metrics_interval_seconds"
                   >
-                    <span
-                      aria-hidden="true"
-                      className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-accent-contrast-text shadow-xs transition-transform ${
-                        formData.debug ? "translate-x-5" : "translate-x-0"
-                      }`}
+                    <NumberStepper
+                      id="metrics_interval_seconds"
+                      name="metrics_interval_seconds"
+                      label="Metrics Polling Interval"
+                      value={formData.metrics_interval_seconds}
+                      draftValue={rawDrafts["metrics_interval_seconds"]}
+                      onChange={handleNumberChange}
+                      onBlur={() => handleNumberBlur("metrics_interval_seconds")}
+                      onStep={(delta) => handleNumberStep("metrics_interval_seconds", delta)}
+                      min={SETTINGS_BOUNDS.metrics_interval_seconds.min}
+                      max={SETTINGS_BOUNDS.metrics_interval_seconds.max}
+                      step={0.1}
+                      unit="sec"
+                      disabled={!canWrite}
                     />
-                  </button>
-                </SettingRow>
+                  </SettingRow>
+                )}
+
+                {showBootTimeout && (
+                  <SettingRow
+                    id="test_boot_timeout_seconds"
+                    label="Test Sandbox Boot Timeout"
+                    description="Max wait for isolated test containers."
+                    propertyKey="test_boot_timeout_seconds"
+                  >
+                    <NumberStepper
+                      id="test_boot_timeout_seconds"
+                      name="test_boot_timeout_seconds"
+                      label="Test Sandbox Boot Timeout"
+                      value={formData.test_boot_timeout_seconds}
+                      draftValue={rawDrafts["test_boot_timeout_seconds"]}
+                      onChange={handleNumberChange}
+                      onBlur={() => handleNumberBlur("test_boot_timeout_seconds")}
+                      onStep={(delta) => handleNumberStep("test_boot_timeout_seconds", delta)}
+                      min={SETTINGS_BOUNDS.test_boot_timeout_seconds.min}
+                      max={SETTINGS_BOUNDS.test_boot_timeout_seconds.max}
+                      step={15}
+                      unit="sec"
+                      disabled={!canWrite}
+                    />
+                  </SettingRow>
+                )}
+
+                {showLogLevel && (
+                  <SettingRow
+                    id="log_level"
+                    label="Log Level"
+                    description="Minimum backend log severity."
+                    propertyKey="log_level"
+                    hasRestart={restartSet.has("log_level")}
+                  >
+                    <div className="inline-flex items-center gap-1 rounded-lg bg-surface-card border border-border-subtle p-1">
+                      {LOG_LEVELS.map((lvl) => {
+                        const active = formData.log_level === lvl;
+                        return (
+                          <button
+                            key={lvl}
+                            type="button"
+                            disabled={!canWrite}
+                            onClick={() => {
+                              setSaveError(null);
+                              setFormData((prev) => ({ ...prev, log_level: lvl }));
+                            }}
+                            className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                              active
+                                ? "bg-accent-primary text-accent-contrast-text shadow-2xs"
+                                : "text-text-secondary hover:text-text-primary hover:bg-surface-hover"
+                            }`}
+                          >
+                            {lvl}
+                          </button>
+                        );
+                      })}
+                      <select
+                        id="log_level"
+                        name="log_level"
+                        aria-label="Log Level"
+                        value={formData.log_level}
+                        disabled={!canWrite}
+                        onChange={(e) => {
+                          setSaveError(null);
+                          setFormData((prev) => ({ ...prev, log_level: e.target.value }));
+                        }}
+                        className="sr-only"
+                      >
+                        {LOG_LEVELS.map((lvl) => (
+                          <option key={lvl} value={lvl}>
+                            {lvl}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </SettingRow>
+                )}
+
+                {showDebugMode && (
+                  <SettingRow
+                    id="debug"
+                    label="Verbose Debug Mode"
+                    description="Enable verbose backend diagnostic logs."
+                    propertyKey="debug"
+                    hasRestart={restartSet.has("debug")}
+                  >
+                    <button
+                      id="debug"
+                      type="button"
+                      role="switch"
+                      aria-checked={formData.debug}
+                      aria-label="Verbose Debug Mode"
+                      disabled={!canWrite}
+                      onClick={() => {
+                        setSaveError(null);
+                        setFormData((prev) => ({ ...prev, debug: !prev.debug }));
+                      }}
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors disabled:opacity-50 ${
+                        formData.debug ? "bg-accent-primary" : "bg-border-default"
+                      }`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-accent-contrast-text shadow-xs transition-transform ${
+                          formData.debug ? "translate-x-5" : "translate-x-0"
+                        }`}
+                      />
+                    </button>
+                  </SettingRow>
+                )}
               </div>
             </section>
           )}
@@ -551,51 +595,55 @@ export function AdvancedEngineSettingsDrawer({
                 </h3>
               </div>
               <div>
-                <SettingRow
-                  id="rate_limit_per_minute"
-                  label="API Rate Limit"
-                  description="Max API requests per IP per minute."
-                  propertyKey="rate_limit_per_minute"
-                >
-                  <NumberStepper
+                {showRateLimit && (
+                  <SettingRow
                     id="rate_limit_per_minute"
-                    name="rate_limit_per_minute"
                     label="API Rate Limit"
-                    value={formData.rate_limit_per_minute}
-                    draftValue={rawDrafts["rate_limit_per_minute"]}
-                    onChange={handleNumberChange}
-                    onBlur={() => handleNumberBlur("rate_limit_per_minute")}
-                    onStep={(delta) => handleNumberStep("rate_limit_per_minute", delta)}
-                    min={SETTINGS_BOUNDS.rate_limit_per_minute.min}
-                    max={SETTINGS_BOUNDS.rate_limit_per_minute.max}
-                    step={10}
-                    unit="req/min"
-                    disabled={!canWrite}
-                  />
-                </SettingRow>
+                    description="Max API requests per IP per minute."
+                    propertyKey="rate_limit_per_minute"
+                  >
+                    <NumberStepper
+                      id="rate_limit_per_minute"
+                      name="rate_limit_per_minute"
+                      label="API Rate Limit"
+                      value={formData.rate_limit_per_minute}
+                      draftValue={rawDrafts["rate_limit_per_minute"]}
+                      onChange={handleNumberChange}
+                      onBlur={() => handleNumberBlur("rate_limit_per_minute")}
+                      onStep={(delta) => handleNumberStep("rate_limit_per_minute", delta)}
+                      min={SETTINGS_BOUNDS.rate_limit_per_minute.min}
+                      max={SETTINGS_BOUNDS.rate_limit_per_minute.max}
+                      step={10}
+                      unit="req/min"
+                      disabled={!canWrite}
+                    />
+                  </SettingRow>
+                )}
 
-                <SettingRow
-                  id="idempotency_ttl_hours"
-                  label="Duplicate Action Window"
-                  description="Prevents accidental double-click repeats."
-                  propertyKey="idempotency_ttl_hours"
-                >
-                  <NumberStepper
+                {showIdempotency && (
+                  <SettingRow
                     id="idempotency_ttl_hours"
-                    name="idempotency_ttl_hours"
                     label="Duplicate Action Window"
-                    value={formData.idempotency_ttl_hours}
-                    draftValue={rawDrafts["idempotency_ttl_hours"]}
-                    onChange={handleNumberChange}
-                    onBlur={() => handleNumberBlur("idempotency_ttl_hours")}
-                    onStep={(delta) => handleNumberStep("idempotency_ttl_hours", delta)}
-                    min={SETTINGS_BOUNDS.idempotency_ttl_hours.min}
-                    max={SETTINGS_BOUNDS.idempotency_ttl_hours.max}
-                    step={1}
-                    unit="hrs"
-                    disabled={!canWrite}
-                  />
-                </SettingRow>
+                    description="Prevents accidental double-click repeats."
+                    propertyKey="idempotency_ttl_hours"
+                  >
+                    <NumberStepper
+                      id="idempotency_ttl_hours"
+                      name="idempotency_ttl_hours"
+                      label="Duplicate Action Window"
+                      value={formData.idempotency_ttl_hours}
+                      draftValue={rawDrafts["idempotency_ttl_hours"]}
+                      onChange={handleNumberChange}
+                      onBlur={() => handleNumberBlur("idempotency_ttl_hours")}
+                      onStep={(delta) => handleNumberStep("idempotency_ttl_hours", delta)}
+                      min={SETTINGS_BOUNDS.idempotency_ttl_hours.min}
+                      max={SETTINGS_BOUNDS.idempotency_ttl_hours.max}
+                      step={1}
+                      unit="hrs"
+                      disabled={!canWrite}
+                    />
+                  </SettingRow>
+                )}
               </div>
             </section>
           )}
@@ -608,95 +656,103 @@ export function AdvancedEngineSettingsDrawer({
                 </h3>
               </div>
               <div>
-                <SettingRow
-                  id="circuit_breaker_max_failures"
-                  label="Failure Limit"
-                  description="Consecutive failures before pausing retries."
-                  propertyKey="circuit_breaker_max_failures"
-                >
-                  <NumberStepper
+                {showFailureLimit && (
+                  <SettingRow
                     id="circuit_breaker_max_failures"
-                    name="circuit_breaker_max_failures"
                     label="Failure Limit"
-                    value={formData.circuit_breaker_max_failures}
-                    draftValue={rawDrafts["circuit_breaker_max_failures"]}
-                    onChange={handleNumberChange}
-                    onBlur={() => handleNumberBlur("circuit_breaker_max_failures")}
-                    onStep={(delta) => handleNumberStep("circuit_breaker_max_failures", delta)}
-                    min={SETTINGS_BOUNDS.circuit_breaker_max_failures.min}
-                    max={SETTINGS_BOUNDS.circuit_breaker_max_failures.max}
-                    step={1}
-                    disabled={!canWrite}
-                  />
-                </SettingRow>
+                    description="Consecutive failures before pausing retries."
+                    propertyKey="circuit_breaker_max_failures"
+                  >
+                    <NumberStepper
+                      id="circuit_breaker_max_failures"
+                      name="circuit_breaker_max_failures"
+                      label="Failure Limit"
+                      value={formData.circuit_breaker_max_failures}
+                      draftValue={rawDrafts["circuit_breaker_max_failures"]}
+                      onChange={handleNumberChange}
+                      onBlur={() => handleNumberBlur("circuit_breaker_max_failures")}
+                      onStep={(delta) => handleNumberStep("circuit_breaker_max_failures", delta)}
+                      min={SETTINGS_BOUNDS.circuit_breaker_max_failures.min}
+                      max={SETTINGS_BOUNDS.circuit_breaker_max_failures.max}
+                      step={1}
+                      disabled={!canWrite}
+                    />
+                  </SettingRow>
+                )}
 
-                <SettingRow
-                  id="circuit_breaker_timeout_seconds"
-                  label="Recovery Cooldown"
-                  description="Wait time before retrying a failed service."
-                  propertyKey="circuit_breaker_timeout_seconds"
-                >
-                  <NumberStepper
+                {showRecoveryCooldown && (
+                  <SettingRow
                     id="circuit_breaker_timeout_seconds"
-                    name="circuit_breaker_timeout_seconds"
                     label="Recovery Cooldown"
-                    value={formData.circuit_breaker_timeout_seconds}
-                    draftValue={rawDrafts["circuit_breaker_timeout_seconds"]}
-                    onChange={handleNumberChange}
-                    onBlur={() => handleNumberBlur("circuit_breaker_timeout_seconds")}
-                    onStep={(delta) => handleNumberStep("circuit_breaker_timeout_seconds", delta)}
-                    min={SETTINGS_BOUNDS.circuit_breaker_timeout_seconds.min}
-                    max={SETTINGS_BOUNDS.circuit_breaker_timeout_seconds.max}
-                    step={5}
-                    unit="sec"
-                    disabled={!canWrite}
-                  />
-                </SettingRow>
+                    description="Wait time before retrying a failed service."
+                    propertyKey="circuit_breaker_timeout_seconds"
+                  >
+                    <NumberStepper
+                      id="circuit_breaker_timeout_seconds"
+                      name="circuit_breaker_timeout_seconds"
+                      label="Recovery Cooldown"
+                      value={formData.circuit_breaker_timeout_seconds}
+                      draftValue={rawDrafts["circuit_breaker_timeout_seconds"]}
+                      onChange={handleNumberChange}
+                      onBlur={() => handleNumberBlur("circuit_breaker_timeout_seconds")}
+                      onStep={(delta) => handleNumberStep("circuit_breaker_timeout_seconds", delta)}
+                      min={SETTINGS_BOUNDS.circuit_breaker_timeout_seconds.min}
+                      max={SETTINGS_BOUNDS.circuit_breaker_timeout_seconds.max}
+                      step={5}
+                      unit="sec"
+                      disabled={!canWrite}
+                    />
+                  </SettingRow>
+                )}
 
-                <SettingRow
-                  id="event_bus_retry_attempts"
-                  label="Task Retry Count"
-                  description="Automatic retries for failed background tasks."
-                  propertyKey="event_bus_retry_attempts"
-                >
-                  <NumberStepper
+                {showTaskRetry && (
+                  <SettingRow
                     id="event_bus_retry_attempts"
-                    name="event_bus_retry_attempts"
                     label="Task Retry Count"
-                    value={formData.event_bus_retry_attempts}
-                    draftValue={rawDrafts["event_bus_retry_attempts"]}
-                    onChange={handleNumberChange}
-                    onBlur={() => handleNumberBlur("event_bus_retry_attempts")}
-                    onStep={(delta) => handleNumberStep("event_bus_retry_attempts", delta)}
-                    min={SETTINGS_BOUNDS.event_bus_retry_attempts.min}
-                    max={SETTINGS_BOUNDS.event_bus_retry_attempts.max}
-                    step={1}
-                    disabled={!canWrite}
-                  />
-                </SettingRow>
+                    description="Automatic retries for failed background tasks."
+                    propertyKey="event_bus_retry_attempts"
+                  >
+                    <NumberStepper
+                      id="event_bus_retry_attempts"
+                      name="event_bus_retry_attempts"
+                      label="Task Retry Count"
+                      value={formData.event_bus_retry_attempts}
+                      draftValue={rawDrafts["event_bus_retry_attempts"]}
+                      onChange={handleNumberChange}
+                      onBlur={() => handleNumberBlur("event_bus_retry_attempts")}
+                      onStep={(delta) => handleNumberStep("event_bus_retry_attempts", delta)}
+                      min={SETTINGS_BOUNDS.event_bus_retry_attempts.min}
+                      max={SETTINGS_BOUNDS.event_bus_retry_attempts.max}
+                      step={1}
+                      disabled={!canWrite}
+                    />
+                  </SettingRow>
+                )}
 
-                <SettingRow
-                  id="saga_timeout_seconds"
-                  label="Background Job Timeout"
-                  description="Max runtime for long multi-step operations."
-                  propertyKey="saga_timeout_seconds"
-                >
-                  <NumberStepper
+                {showJobTimeout && (
+                  <SettingRow
                     id="saga_timeout_seconds"
-                    name="saga_timeout_seconds"
                     label="Background Job Timeout"
-                    value={formData.saga_timeout_seconds}
-                    draftValue={rawDrafts["saga_timeout_seconds"]}
-                    onChange={handleNumberChange}
-                    onBlur={() => handleNumberBlur("saga_timeout_seconds")}
-                    onStep={(delta) => handleNumberStep("saga_timeout_seconds", delta)}
-                    min={SETTINGS_BOUNDS.saga_timeout_seconds.min}
-                    max={SETTINGS_BOUNDS.saga_timeout_seconds.max}
-                    step={15}
-                    unit="sec"
-                    disabled={!canWrite}
-                  />
-                </SettingRow>
+                    description="Max runtime for long multi-step operations."
+                    propertyKey="saga_timeout_seconds"
+                  >
+                    <NumberStepper
+                      id="saga_timeout_seconds"
+                      name="saga_timeout_seconds"
+                      label="Background Job Timeout"
+                      value={formData.saga_timeout_seconds}
+                      draftValue={rawDrafts["saga_timeout_seconds"]}
+                      onChange={handleNumberChange}
+                      onBlur={() => handleNumberBlur("saga_timeout_seconds")}
+                      onStep={(delta) => handleNumberStep("saga_timeout_seconds", delta)}
+                      min={SETTINGS_BOUNDS.saga_timeout_seconds.min}
+                      max={SETTINGS_BOUNDS.saga_timeout_seconds.max}
+                      step={15}
+                      unit="sec"
+                      disabled={!canWrite}
+                    />
+                  </SettingRow>
+                )}
               </div>
             </section>
           )}

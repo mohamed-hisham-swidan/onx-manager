@@ -1,6 +1,7 @@
 import React from "react";
 import { Icon } from "@/components/ui/Icon";
 import { Button } from "@/components/ui/Button";
+import { SearchInput } from "@/components/ui/SearchInput";
 import type { SortDirection, SortField } from "./filesUtils";
 
 export interface UploadProgressState {
@@ -130,29 +131,16 @@ export const FilesToolbar: React.FC<FilesToolbarProps> = ({
       {/* Row 2: Filter + Sort + Primary Actions */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[220px]">
-          <div className="relative flex-1 min-w-[180px] max-w-xs">
-            <span className="pointer-events-none absolute inset-y-0 start-0 flex items-center ps-3 text-text-muted">
-              <Icon name="search" size={15} />
-            </span>
-            <input
-              type="text"
-              aria-label="Filter current directory"
-              placeholder="Filter in this folder..."
-              value={searchQuery}
-              onChange={(e) => onSearchChange(e.target.value)}
-              className="w-full rounded-lg border border-border-subtle hover:border-border-hover bg-surface-page py-1.5 ps-9 pe-8 text-sm text-text-primary placeholder:text-text-muted focus:border-border-focus focus:outline-hidden focus:ring-1 focus:ring-border-focus transition-colors"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                aria-label="Clear search filter"
-                onClick={() => onSearchChange("")}
-                className="absolute inset-y-0 end-0 flex items-center pe-2.5 text-text-muted hover:text-text-primary cursor-pointer"
-              >
-                <Icon name="x" size={14} />
-              </button>
-            )}
-          </div>
+          <SearchInput
+            size="sm"
+            aria-label="Filter current directory"
+            placeholder="Filter in this folder..."
+            clearAriaLabel="Clear search filter"
+            value={searchQuery}
+            onChange={onSearchChange}
+            containerClassName="flex-1 min-w-[180px] max-w-xs"
+            inputClassName="border-border-subtle hover:border-border-hover text-sm"
+          />
 
           <div className="relative inline-flex items-center">
             <select

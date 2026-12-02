@@ -1,6 +1,7 @@
 import React, { useRef } from "react";
 import { Link } from "react-router-dom";
 import { Icon } from "@/components/ui/Icon";
+import { SearchInput } from "@/components/ui/SearchInput";
 import {
   SERVER_SETTINGS_NAV_ITEMS,
   type ServerSettingsNavItem,
@@ -152,29 +153,15 @@ export function ServerSettingsShell({
       <div className="flex flex-col lg:flex-row lg:items-stretch gap-6 lg:gap-8">
         {/* Mobile & Tablet Search + Single-Row Scrollable Pill Bar */}
         <div className="lg:hidden space-y-2.5">
-          <div className="relative">
-            <span className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3 text-text-muted">
-              <Icon name="search" size={14} />
-            </span>
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Search settings..."
-              aria-label="Search server settings"
-              className="w-full rounded-lg border border-border-subtle bg-surface-card py-2 pl-9 pr-8 text-xs text-text-primary placeholder:text-text-muted focus:outline-hidden focus:ring-2 focus:ring-border-focus"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                aria-label="Clear search"
-                onClick={() => onSearchChange("")}
-                className="absolute inset-y-0 right-0 flex items-center pr-2.5 text-text-muted hover:text-text-primary cursor-pointer"
-              >
-                <Icon name="x" size={13} />
-              </button>
-            )}
-          </div>
+          <SearchInput
+            size="sm"
+            preventFormSubmit
+            value={searchQuery}
+            onChange={onSearchChange}
+            placeholder="Search settings..."
+            aria-label="Search server settings"
+            inputClassName="py-2 bg-surface-card border-border-subtle"
+          />
 
           <div
             role="tablist"
@@ -239,29 +226,15 @@ export function ServerSettingsShell({
         <aside className="hidden lg:block lg:w-60 shrink-0 lg:border-r lg:border-border-subtle lg:pr-6">
           <div className="lg:sticky lg:top-6 flex flex-col gap-5">
             {/* Compact Rail Search */}
-            <div className="relative">
-              <span className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3 text-text-muted">
-                <Icon name="search" size={14} />
-              </span>
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => onSearchChange(e.target.value)}
-                placeholder="Search settings..."
-                aria-label="Search server settings"
-                className="w-full rounded-lg border border-border-subtle bg-surface-card py-2 pl-9 pr-8 text-xs text-text-primary placeholder:text-text-muted focus:outline-hidden focus:ring-2 focus:ring-border-focus"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  aria-label="Clear search"
-                  onClick={() => onSearchChange("")}
-                  className="absolute inset-y-0 right-0 flex items-center pr-2.5 text-text-muted hover:text-text-primary cursor-pointer"
-                >
-                  <Icon name="x" size={13} />
-                </button>
-              )}
-            </div>
+            <SearchInput
+              size="sm"
+              preventFormSubmit
+              value={searchQuery}
+              onChange={onSearchChange}
+              placeholder="Search settings..."
+              aria-label="Search server settings"
+              inputClassName="py-2 bg-surface-card border-border-subtle"
+            />
 
             <nav
               role="tablist"

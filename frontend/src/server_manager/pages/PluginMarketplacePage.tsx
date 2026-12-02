@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import * as pluginHooks from "@/server_manager/hooks/usePlugins";
 import {
@@ -11,6 +11,7 @@ import { useServerBranchContext } from "@/server_manager/context/ServerBranchCon
 import { Pagination } from "@/components/ui/Pagination";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Icon } from "@/components/ui/Icon";
+import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState, Skeleton } from "@/components/ui/States";
 import { ViewModeToggle } from "@/components/ui/ViewModeToggle";
 import { InstallModal } from "@/server_manager/components/InstallModal";
@@ -169,11 +170,17 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
   });
 
   const [query, setQuery] = useState(urlQuery);
-  const [prevUrlQuery, setPrevUrlQuery] = useState(urlQuery);
-  if (urlQuery !== prevUrlQuery) {
-    setPrevUrlQuery(urlQuery);
+  const lastPushedQueryRef = useRef<string | null>(urlQuery);
+
+  // Sync external URL ?q= changes (e.g. Back/Forward navigation) without clobbering active typing
+  useEffect(() => {
+    if (lastPushedQueryRef.current === urlQuery) {
+      lastPushedQueryRef.current = null;
+      return;
+    }
+    lastPushedQueryRef.current = null;
     setQuery(urlQuery);
-  }
+  }, [urlQuery]);
 
   const submitted = urlQuery;
 
@@ -182,6 +189,7 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
     const trimmed = query.trim();
     if (trimmed === urlQuery) return;
     const timer = setTimeout(() => {
+      lastPushedQueryRef.current = trimmed;
       setSearchParams(
         (prev) => {
           const nextParams = new URLSearchParams(prev);
@@ -286,6 +294,7 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
     e.preventDefault();
     const newParams = new URLSearchParams(searchParams);
     const trimmed = query.trim();
+    lastPushedQueryRef.current = trimmed;
     if (trimmed) {
       newParams.set("q", trimmed);
     } else {
@@ -296,6 +305,7 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
   }
 
   function handleClearQuery() {
+    lastPushedQueryRef.current = "";
     setQuery("");
     const newParams = new URLSearchParams(searchParams);
     newParams.delete("q");
@@ -365,6 +375,7 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
   }
 
   function handleClearAllFilters() {
+    lastPushedQueryRef.current = "";
     setQuery("");
     const newParams = new URLSearchParams(searchParams);
     newParams.delete("q");
@@ -462,28 +473,17 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
             </div>
           )}
 
-          <form onSubmit={handleSearch} className="relative flex-1 min-w-[220px]">
-            <div className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3 text-text-muted">
-              <Icon name="search" size={15} />
-            </div>
-            <input
-              type="text"
+          <form onSubmit={handleSearch} className="flex-1 min-w-[220px]">
+            <SearchInput
+              allowFormSubmit
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={setQuery}
+              onClear={handleClearQuery}
+              isLoading={Boolean((search as { isFetching?: boolean }).isFetching)}
               placeholder={`Search ${nounPlural}...`}
               aria-label={`Search ${nounPlural}`}
-              className="h-9 w-full rounded-lg border border-border-default bg-surface-card pl-9 pr-8 text-sm text-text-primary placeholder:text-text-muted focus:border-border-focus focus:outline-none focus:ring-1 focus:ring-border-focus"
+              inputClassName="bg-surface-card"
             />
-            {query && (
-              <button
-                type="button"
-                onClick={handleClearQuery}
-                aria-label="Clear search"
-                className="absolute inset-y-0 right-0 flex items-center pr-2.5 text-text-muted hover:text-text-primary cursor-pointer"
-              >
-                <Icon name="x" size={14} />
-              </button>
-            )}
           </form>
 
           <div className="flex items-center gap-2 shrink-0">

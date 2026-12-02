@@ -1,6 +1,7 @@
-import React, { useMemo, useRef, useState, type ReactNode } from "react";
+import React, { useDeferredValue, useMemo, useRef, useState, type ReactNode } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { Button } from "@/components/ui/Button";
+import { SearchInput } from "@/components/ui/SearchInput";
 import { ErrorState } from "@/components/ui/States";
 import { useClipboard } from "@/hooks/useClipboard";
 import { formatBytes } from "@/server_manager/utils/format";
@@ -72,6 +73,7 @@ export const LogFileViewer: React.FC<LogFileViewerProps> = ({
   const viewportRef = useRef<HTMLDivElement>(null);
   const { copy } = useClipboard();
   const [searchQuery, setSearchQuery] = useState("");
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [levelFilter, setLevelFilter] = useState<ConsoleLevelFilter>("all");
 
   const [prevPath, setPrevPath] = useState(file.path);
@@ -109,7 +111,7 @@ export const LogFileViewer: React.FC<LogFileViewerProps> = ({
   }, [parsedLines]);
 
   const filteredLines = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     return parsedLines.filter((entry) => {
       if (levelFilter !== "all" && entry.level !== levelFilter) {
         return false;
@@ -117,7 +119,7 @@ export const LogFileViewer: React.FC<LogFileViewerProps> = ({
       if (!q) return true;
       return entry.display.toLowerCase().includes(q);
     });
-  }, [parsedLines, levelFilter, searchQuery]);
+  }, [parsedLines, levelFilter, deferredSearchQuery]);
 
   const isBinaryArchive = Boolean(contentResponse?.is_binary);
   const isCompressedArchive = Boolean(contentResponse?.is_compressed);
@@ -243,30 +245,17 @@ export const LogFileViewer: React.FC<LogFileViewerProps> = ({
         {/* Toolbar Row 2: In-file search & level filters */}
         <div className="flex flex-wrap items-center justify-between gap-2 bg-terminal-bg/60 px-3 py-1.5 text-xs">
           <div className="flex items-center gap-2 flex-1 min-w-[180px] max-w-md">
-            <div className="relative flex-1">
-              <span className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-2 text-terminal-muted">
-                <Icon name="search" size={12} />
-              </span>
-              <input
-                type="text"
-                data-testid="log-viewer-search-input"
-                aria-label="Find in log"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Find in log..."
-                className="w-full rounded-md border border-terminal-border bg-terminal-bg py-1 pl-7 pr-7 font-mono text-xs text-terminal-text placeholder:text-terminal-muted focus:border-border-focus focus:outline-none"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  aria-label="Clear log search"
-                  onClick={() => setSearchQuery("")}
-                  className="absolute inset-y-0 right-0 flex items-center pr-2 text-terminal-muted hover:text-terminal-text cursor-pointer"
-                >
-                  <Icon name="x" size={11} />
-                </button>
-              )}
-            </div>
+            <SearchInput
+              variant="terminal"
+              size="xs"
+              data-testid="log-viewer-search-input"
+              aria-label="Find in log"
+              clearAriaLabel="Clear log search"
+              value={searchQuery}
+              onChange={setSearchQuery}
+              placeholder="Find in log..."
+              containerClassName="flex-1"
+            />
             {searchQuery && (
               <span
                 data-testid="log-viewer-search-matches"
@@ -354,11 +343,25 @@ export const LogFileViewer: React.FC<LogFileViewerProps> = ({
             </Button>
           </div>
         ) : filteredLines.length === 0 ? (
-          <p className="font-sans text-terminal-muted">
-            {searchQuery || levelFilter !== "all"
-              ? "No log lines matching your active filter."
-              : "This log file is empty."}
-          </p>
+          <div className="flex flex-col items-start gap-2 font-sans text-terminal-muted">
+            <p>
+              {searchQuery || levelFilter !== "all"
+                ? "No log lines matching your active filter."
+                : "This log file is empty."}
+            </p>
+            {(searchQuery || levelFilter !== "all") && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery("");
+                  setLevelFilter("all");
+                }}
+                className="rounded border border-terminal-border bg-terminal-surface px-2.5 py-1 text-[11px] font-medium text-terminal-text hover:bg-terminal-bg cursor-pointer"
+              >
+                Clear filter
+              </button>
+            )}
+          </div>
         ) : (
           filteredLines.map((entry) => {
             const tokens = tokenizeConsoleLine(entry.display, entry.level);
@@ -371,35 +374,35 @@ export const LogFileViewer: React.FC<LogFileViewerProps> = ({
               >
                 {tokens.isoPrefix && (
                   <span data-log-token="iso" className="text-terminal-timestamp">
-                    {renderHighlightedText(tokens.isoPrefix, searchQuery)}
+                    {renderHighlightedText(tokens.isoPrefix, deferredSearchQuery)}
                   </span>
                 )}
                 {tokens.headerPrefix && (
                   <span data-log-token="timestamp" className="text-terminal-timestamp">
-                    {renderHighlightedText(tokens.headerPrefix, searchQuery)}
+                    {renderHighlightedText(tokens.headerPrefix, deferredSearchQuery)}
                   </span>
                 )}
                 {tokens.levelTag && (
                   <span data-log-token="level" className={getLevelTagClass(tokens.levelTag)}>
-                    {renderHighlightedText(tokens.levelTag, searchQuery)}
+                    {renderHighlightedText(tokens.levelTag, deferredSearchQuery)}
                   </span>
                 )}
                 {tokens.headerSuffix && (
                   <span data-log-token="header-close" className="text-terminal-timestamp">
-                    {renderHighlightedText(tokens.headerSuffix, searchQuery)}
+                    {renderHighlightedText(tokens.headerSuffix, deferredSearchQuery)}
                   </span>
                 )}
                 {tokens.sourceTag && (
                   <>
                     <span data-log-token="source" className="text-terminal-source font-medium">
-                      {renderHighlightedText(tokens.sourceTag, searchQuery)}
+                      {renderHighlightedText(tokens.sourceTag, deferredSearchQuery)}
                     </span>
                     {tokens.sourceSeparator}
                   </>
                 )}
                 {tokens.message && (
                   <span data-log-token="message" className={messageClass}>
-                    {renderHighlightedText(tokens.message, searchQuery)}
+                    {renderHighlightedText(tokens.message, deferredSearchQuery)}
                   </span>
                 )}
               </div>

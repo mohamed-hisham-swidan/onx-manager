@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useDeferredValue, useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import * as backupHooks from "@/server_manager/hooks/useBackups";
 import {
@@ -9,6 +9,7 @@ import {
 } from "@/server_manager/hooks/useBackups";
 import { useServersList } from "@/server_manager/hooks/useServers";
 import { Icon } from "@/components/ui/Icon";
+import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState } from "@/components/ui/States";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { TableSkeleton } from "@/components/Skeleton";
@@ -165,8 +166,10 @@ export function BackupListPage() {
     return { totalCount: list.length, userCount, systemCount };
   }, [serverScopedBackups]);
 
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+
   const filtered = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     return (serverScopedBackups ?? []).filter((b) => {
       const resolved = resolveBackupServer(b, serverMap, serversResolved);
 
@@ -207,7 +210,7 @@ export function BackupListPage() {
     originFilter,
     statusFilter,
     tierFilter,
-    searchQuery,
+    deferredSearchQuery,
     serverMap,
     serversResolved,
   ]);
@@ -494,29 +497,15 @@ export function BackupListPage() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2.5 flex-1">
               {/* Search Input */}
-              <div className="relative min-w-[200px] max-w-xs flex-1">
-                <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-text-muted">
-                  <Icon name="search" size={14} />
-                </span>
-                <input
-                  type="text"
-                  aria-label="Search backups"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search server, ID, scope, error..."
-                  className="w-full rounded-lg border border-border-default bg-surface-card pl-8 pr-8 py-1.5 text-sm text-text-primary placeholder:text-text-muted focus:border-border-focus focus:outline-hidden focus:ring-2 focus:ring-border-focus shadow-2xs"
-                />
-                {searchQuery && (
-                  <button
-                    type="button"
-                    aria-label="Clear search"
-                    onClick={() => setSearchQuery("")}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-text-muted hover:text-text-primary cursor-pointer"
-                  >
-                    <Icon name="x" size={13} />
-                  </button>
-                )}
-              </div>
+              <SearchInput
+                size="sm"
+                aria-label="Search backups"
+                value={searchQuery}
+                onChange={setSearchQuery}
+                placeholder="Search server, ID, scope, error..."
+                containerClassName="min-w-[200px] max-w-xs flex-1"
+                inputClassName="bg-surface-card text-sm focus:ring-2 shadow-2xs"
+              />
 
               <div
                 role="group"

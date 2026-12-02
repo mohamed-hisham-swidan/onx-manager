@@ -1,6 +1,6 @@
 import { useState, useMemo } from "react";
 import { ErrorState } from "@/components/ui/States";
-import { Icon } from "@/components/ui/Icon";
+import { SearchInput } from "@/components/ui/SearchInput";
 import {
   FORGE_EDITION_LABELS,
   isModernForgeVersion,
@@ -188,17 +188,20 @@ export function VersionStep({
           </div>
 
           {showSearchInput && (
-            <div className="relative min-w-[180px]">
-              <span className="pointer-events-none absolute inset-y-0 start-0 flex items-center ps-2.5 text-text-muted">
-                <Icon name="search" size={14} />
-              </span>
-              <input
-                type="text"
+            <div className="flex items-center gap-2">
+              {search.trim() && (
+                <span className="text-xs font-medium text-text-muted tabular-nums">
+                  {displayedVersions.length} of {baseVersions.length}
+                </span>
+              )}
+              <SearchInput
+                size="sm"
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={setSearch}
                 placeholder="Filter version..."
                 aria-label="Filter versions"
-                className="w-full rounded-lg border border-border-subtle hover:border-border-hover bg-surface-page py-1.5 ps-8 pe-3 text-xs text-text-primary placeholder:text-text-muted focus:border-border-focus focus:outline-none focus:ring-1 focus:ring-border-focus"
+                containerClassName="min-w-[180px]"
+                inputClassName="border-border-subtle hover:border-border-hover"
               />
             </div>
           )}
@@ -211,13 +214,24 @@ export function VersionStep({
           onRetry={onRetry}
         />
       ) : displayedVersions.length === 0 ? (
-        <p className="text-text-muted">
-          {search.trim()
-            ? `No versions match "${search.trim()}".`
-            : isForge
-              ? `No ${edition} Forge versions available.`
-              : "No versions available."}
-        </p>
+        <div className="space-y-2 py-2">
+          <p className="text-text-muted">
+            {search.trim()
+              ? `No versions match "${search.trim()}".`
+              : isForge
+                ? `No ${edition} Forge versions available.`
+                : "No versions available."}
+          </p>
+          {search.trim() && (
+            <button
+              type="button"
+              onClick={() => setSearch("")}
+              className="inline-flex items-center rounded-lg border border-border-default bg-surface-card px-3 py-1 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
+            >
+              Clear filter
+            </button>
+          )}
+        </div>
       ) : (
         <div className="max-h-64 overflow-y-auto grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-2">
           {displayedVersions.map((v) => {

@@ -1,4 +1,4 @@
-import { useState, useRef, useMemo } from "react";
+import { memo, useCallback, useDeferredValue, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useServersList } from "@/server_manager/hooks/useServers";
@@ -26,6 +26,7 @@ import {
 } from "@/server_manager/hooks/usePlugins";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Icon } from "@/components/ui/Icon";
+import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState } from "@/components/ui/States";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
@@ -43,7 +44,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Action failed";
 }
 
-function ModIcon({
+const ModIcon = memo(function ModIcon({
   iconUrl,
   customIconUrl,
   name,
@@ -99,6 +100,8 @@ function ModIcon({
         <img
           src={effectiveUrl}
           alt={`${name} icon`}
+          decoding="async"
+          loading="lazy"
           onError={() => setFailedUrl(effectiveUrl)}
           className="h-full w-full rounded-lg object-cover"
         />
@@ -153,7 +156,7 @@ function ModIcon({
       )}
     </div>
   );
-}
+});
 
 function ClientOnlyBadge({ warning }: { warning?: string | null }) {
   if (!warning) return null;
@@ -175,7 +178,7 @@ function isModEnabled(mod: PluginResponse): boolean {
   return st === "enabled" || st === "installed";
 }
 
-function ModStatusToggle({
+const ModStatusToggle = memo(function ModStatusToggle({
   mod,
   onToggle,
   isPending,
@@ -215,7 +218,107 @@ function ModStatusToggle({
       </span>
     </div>
   );
-}
+});
+
+const ModTableRow = memo(function ModTableRow({
+  mod,
+  customIconUrl,
+  isActionDisabled,
+  isTogglePending,
+  isUninstallPending,
+  onToggle,
+  onRequestUninstall,
+  onSelectCustomIcon,
+  onClearCustomIcon,
+}: {
+  mod: PluginResponse;
+  customIconUrl?: string;
+  isActionDisabled: boolean;
+  isTogglePending: boolean;
+  isUninstallPending: boolean;
+  onToggle: (mod: PluginResponse) => void;
+  onRequestUninstall: (mod: PluginResponse) => void;
+  onSelectCustomIcon: (mod: PluginResponse, file: File) => void;
+  onClearCustomIcon: (mod: PluginResponse) => void;
+}) {
+  const handleSelectIcon = useCallback(
+    (file: File) => onSelectCustomIcon(mod, file),
+    [mod, onSelectCustomIcon],
+  );
+  const handleClearIcon = useCallback(
+    () => onClearCustomIcon(mod),
+    [mod, onClearCustomIcon],
+  );
+  const handleRowToggle = useCallback(() => onToggle(mod), [mod, onToggle]);
+
+  return (
+    <tr className="hover:bg-surface-hover/50 transition-colors">
+      <td className="px-4 py-3">
+        <div className="flex items-start gap-3">
+          <ModIcon
+            iconUrl={mod.icon_url}
+            customIconUrl={customIconUrl}
+            name={mod.name}
+            onSelectCustomIcon={handleSelectIcon}
+            onClearCustomIcon={handleClearIcon}
+          />
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="font-medium text-text-primary">{mod.name}</p>
+              {mod.mod_id && (
+                <span className="rounded bg-surface-page px-1.5 py-0.5 font-mono text-[11px] text-text-muted border border-border-subtle">
+                  {mod.mod_id}
+                </span>
+              )}
+              <ClientOnlyBadge warning={mod.warning} />
+            </div>
+            {mod.description && (
+              <p
+                className="mt-0.5 line-clamp-1 text-xs text-text-muted"
+                title={mod.description}
+              >
+                {mod.description}
+              </p>
+            )}
+            {mod.filename && (
+              <p
+                className="mt-0.5 truncate font-mono text-xs text-text-muted opacity-80"
+                title={mod.filename}
+              >
+                {mod.filename}
+              </p>
+            )}
+          </div>
+        </div>
+      </td>
+      <td className="hidden px-4 py-3 sm:table-cell">
+        <LoaderBadge loader={mod.loader} />
+      </td>
+      <td className="hidden px-4 py-3 text-text-muted md:table-cell">
+        {mod.version || "—"}
+      </td>
+      <td className="px-4 py-3">
+        <ModStatusToggle
+          mod={mod}
+          onToggle={handleRowToggle}
+          isPending={isActionDisabled || isTogglePending}
+        />
+      </td>
+      <td className="px-4 py-3 text-right">
+        <button
+          type="button"
+          onClick={() => onRequestUninstall(mod)}
+          disabled={isActionDisabled || isUninstallPending}
+          aria-label={`Uninstall ${mod.name}`}
+          title="Uninstall"
+          className="rounded-lg p-1.5 text-status-danger transition-colors hover:bg-status-danger-bg disabled:opacity-40 disabled:hover:bg-transparent cursor-pointer"
+        >
+          <Icon name="trash" size={16} />
+        </button>
+      </td>
+    </tr>
+  );
+});
 
 function ModUploadZone({
   onUpload,
@@ -446,30 +549,34 @@ export function ServerModsPage() {
     });
   }
 
-  function handleToggle(mod: PluginResponse) {
-    const isCurrentlyEnabled = isModEnabled(mod);
-    const targetState = !isCurrentlyEnabled;
+  const { mutate: toggleModMutate } = toggleMod;
+  const handleToggle = useCallback(
+    (mod: PluginResponse) => {
+      const isCurrentlyEnabled = isModEnabled(mod);
+      const targetState = !isCurrentlyEnabled;
 
-    toggleMod.mutate(
-      {
-        mod_id: mod.mod_id,
-        plugin_id: mod.plugin_id,
-        enabled: targetState,
-      },
-      {
-        onSuccess: () => {
-          toast(
-            "success",
-            targetState ? "Mod enabled" : "Mod disabled",
-            `"${mod.name}" is now ${targetState ? "enabled" : "disabled"}. Restart the server to apply.`,
-          );
+      toggleModMutate(
+        {
+          mod_id: mod.mod_id,
+          plugin_id: mod.plugin_id,
+          enabled: targetState,
         },
-        onError: (err) => {
-          toast("error", "Toggle failed", errorMessage(err));
+        {
+          onSuccess: () => {
+            toast(
+              "success",
+              targetState ? "Mod enabled" : "Mod disabled",
+              `"${mod.name}" is now ${targetState ? "enabled" : "disabled"}. Restart the server to apply.`,
+            );
+          },
+          onError: (err) => {
+            toast("error", "Toggle failed", errorMessage(err));
+          },
         },
-      },
-    );
-  }
+      );
+    },
+    [toggleModMutate],
+  );
 
   function handleConfirmUninstall() {
     if (!uninstallTarget) return;
@@ -488,40 +595,62 @@ export function ServerModsPage() {
     });
   }
 
-  async function handleSelectCustomIcon(mod: PluginResponse, file: File) {
-    try {
-      const dataUrl = await resizeImageFileToDataUrl(file, 64);
-      const key = buildCustomModIconKey(effectiveServerId, mod);
-      setCustomIcons(saveCustomModIcon(key, dataUrl));
-    } catch (err) {
-      toast("error", "Invalid icon", errorMessage(err));
-    }
-  }
+  const handleSelectCustomIcon = useCallback(
+    async (mod: PluginResponse, file: File) => {
+      try {
+        const dataUrl = await resizeImageFileToDataUrl(file, 64);
+        const key = buildCustomModIconKey(effectiveServerId, mod);
+        setCustomIcons(saveCustomModIcon(key, dataUrl));
+      } catch (err) {
+        toast("error", "Invalid icon", errorMessage(err));
+      }
+    },
+    [effectiveServerId],
+  );
 
-  function handleClearCustomIcon(mod: PluginResponse) {
-    const key = buildCustomModIconKey(effectiveServerId, mod);
-    setCustomIcons(removeCustomModIcon(key));
-  }
+  const handleSelectCustomIconVoid = useCallback(
+    (mod: PluginResponse, file: File) => {
+      void handleSelectCustomIcon(mod, file);
+    },
+    [handleSelectCustomIcon],
+  );
+
+  const handleClearCustomIcon = useCallback(
+    (mod: PluginResponse) => {
+      const key = buildCustomModIconKey(effectiveServerId, mod);
+      setCustomIcons(removeCustomModIcon(key));
+    },
+    [effectiveServerId],
+  );
+
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+
+  const indexedMods = useMemo(
+    () =>
+      (mods ?? []).map((mod) => ({
+        mod,
+        haystack: [mod.name, mod.mod_id, mod.filename, mod.description, mod.author]
+          .filter(Boolean)
+          .join("\0")
+          .toLowerCase(),
+      })),
+    [mods],
+  );
 
   const filteredMods = useMemo(() => {
-    if (!mods) return [];
-    return mods.filter((m) => {
-      const matchesSearch =
-        searchQuery === "" ||
-        m.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        (m.mod_id && m.mod_id.toLowerCase().includes(searchQuery.toLowerCase())) ||
-        (m.filename && m.filename.toLowerCase().includes(searchQuery.toLowerCase())) ||
-        (m.description && m.description.toLowerCase().includes(searchQuery.toLowerCase()));
-
-      return matchesSearch;
-    });
-  }, [mods, searchQuery]);
+    const q = deferredSearchQuery.trim().toLowerCase();
+    if (!q) return mods ?? [];
+    return indexedMods.filter((item) => item.haystack.includes(q)).map((item) => item.mod);
+  }, [mods, indexedMods, deferredSearchQuery]);
 
   const paginatedMods = useMemo(() => {
     if (!filteredMods || filteredMods.length <= PAGE_SIZE) return filteredMods;
     const startIdx = (currentPage - 1) * PAGE_SIZE;
     return filteredMods.slice(startIdx, startIdx + PAGE_SIZE);
   }, [filteredMods, currentPage]);
+
+  const trimmedSearchQuery = searchQuery.trim();
+  const isActionDisabled = isMainProtected || !canManagePlugins;
 
   return (
     <div className="space-y-6">
@@ -706,22 +835,28 @@ export function ServerModsPage() {
 
           {/* Search and Filters */}
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="relative max-w-sm flex-1">
-              <span className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3 text-text-muted">
-                <Icon name="search" size={16} />
-              </span>
-              <input
-                type="text"
+            <div className="flex flex-wrap items-center gap-3 flex-1">
+              <SearchInput
                 value={searchQuery}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
+                onChange={(val) => {
+                  setSearchQuery(val);
                   setCurrentPage(1);
                 }}
+                onClear={() => setCurrentPage(1)}
                 placeholder="Search mods by name, ID, or file..."
-                className="w-full rounded-lg border border-border-default bg-surface-page py-2 pl-9 pr-3 text-sm text-text-primary placeholder:text-text-muted focus:border-accent-primary focus:outline-none focus:ring-1 focus:ring-accent-primary"
+                aria-label="Search mods by name, ID, or file"
+                containerClassName="max-w-sm flex-1 min-w-[220px]"
               />
+              {trimmedSearchQuery && mods && (
+                <span
+                  data-testid="mods-search-count"
+                  className="text-xs font-medium text-text-muted tabular-nums"
+                >
+                  Showing {filteredMods.length} of {mods.length}{" "}
+                  {mods.length === 1 ? "mod" : "mods"}
+                </span>
+              )}
             </div>
-
           </div>
 
           {/* Content */}
@@ -755,74 +890,18 @@ export function ServerModsPage() {
                   {paginatedMods.map((m) => {
                     const customIconKey = buildCustomModIconKey(effectiveServerId, m);
                     return (
-                    <tr
-                      key={m.plugin_id}
-                      className="hover:bg-surface-hover/50 transition-colors"
-                    >
-                      <td className="px-4 py-3">
-                        <div className="flex items-start gap-3">
-                          <ModIcon
-                            iconUrl={m.icon_url}
-                            customIconUrl={customIcons[customIconKey]}
-                            name={m.name}
-                            onSelectCustomIcon={(file) => void handleSelectCustomIcon(m, file)}
-                            onClearCustomIcon={() => handleClearCustomIcon(m)}
-                          />
-                          <div>
-                            <div className="flex flex-wrap items-center gap-2">
-                              <p className="font-medium text-text-primary">{m.name}</p>
-                              {m.mod_id && (
-                                <span className="rounded bg-surface-page px-1.5 py-0.5 font-mono text-[11px] text-text-muted border border-border-subtle">
-                                  {m.mod_id}
-                                </span>
-                              )}
-                              <ClientOnlyBadge warning={m.warning} />
-                            </div>
-                            {m.description && (
-                              <p
-                                className="mt-0.5 line-clamp-1 text-xs text-text-muted"
-                                title={m.description}
-                              >
-                                {m.description}
-                              </p>
-                            )}
-                            {m.filename && (
-                              <p
-                                className="mt-0.5 truncate font-mono text-xs text-text-muted opacity-80"
-                                title={m.filename}
-                              >
-                                {m.filename}
-                              </p>
-                            )}
-                          </div>
-                        </div>
-                      </td>
-                      <td className="hidden px-4 py-3 sm:table-cell">
-                        <LoaderBadge loader={m.loader} />
-                      </td>
-                      <td className="hidden px-4 py-3 text-text-muted md:table-cell">
-                        {m.version || "—"}
-                      </td>
-                      <td className="px-4 py-3">
-                        <ModStatusToggle
-                          mod={m}
-                          onToggle={() => handleToggle(m)}
-                          isPending={isMainProtected || !canManagePlugins || toggleMod.isPending}
-                        />
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => setUninstallTarget(m)}
-                          disabled={isMainProtected || !canManagePlugins || uninstallMod.isPending}
-                          aria-label={`Uninstall ${m.name}`}
-                          title="Uninstall"
-                          className="rounded-lg p-1.5 text-status-danger transition-colors hover:bg-status-danger-bg disabled:opacity-40 disabled:hover:bg-transparent cursor-pointer"
-                        >
-                          <Icon name="trash" size={16} />
-                        </button>
-                      </td>
-                    </tr>
+                      <ModTableRow
+                        key={m.plugin_id}
+                        mod={m}
+                        customIconUrl={customIcons[customIconKey]}
+                        isActionDisabled={isActionDisabled}
+                        isTogglePending={toggleMod.isPending}
+                        isUninstallPending={uninstallMod.isPending}
+                        onToggle={handleToggle}
+                        onRequestUninstall={setUninstallTarget}
+                        onSelectCustomIcon={handleSelectCustomIconVoid}
+                        onClearCustomIcon={handleClearCustomIcon}
+                      />
                     );
                   })}
                 </tbody>
@@ -844,20 +923,21 @@ export function ServerModsPage() {
               icon="plugin"
               title="No mods found"
               description={
-                searchQuery
-                  ? "No mods matched your filter criteria."
+                trimmedSearchQuery
+                  ? `No mods matched "${trimmedSearchQuery}".`
                   : "No mods are installed yet. Drop a .jar file in the upload zone above or browse the marketplace."
               }
               action={
-                searchQuery ? (
+                trimmedSearchQuery ? (
                   <button
                     type="button"
                     onClick={() => {
                       setSearchQuery("");
+                      setCurrentPage(1);
                     }}
                     className="inline-flex items-center gap-1 rounded-lg bg-surface-page border border-border-default px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
                   >
-                    Clear Filters
+                    Clear search
                   </button>
                 ) : canManagePlugins ? (
                   <button

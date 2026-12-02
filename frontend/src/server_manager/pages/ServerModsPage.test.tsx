@@ -250,6 +250,54 @@ describe("ServerModsPage", () => {
     expect(screen.queryByText("Cloth Config")).not.toBeInTheDocument();
   });
 
+  it("filters trimmed/case-insensitive across name/ID/file/description, shows count, echoes no-match query, and resets search+page via Clear/Escape", () => {
+    mockModsData = Array.from({ length: 20 }, (_, i) => ({
+      ...mockMods[0],
+      plugin_id: `mod-${i + 1}`,
+      name: i === 18 ? "Lithium" : `Mod Item ${i + 1}`,
+      mod_id: i === 18 ? "lithium" : `mod-id-${i + 1}`,
+      filename: i === 18 ? "lithium-mc1.21.jar" : `mod-${i + 1}.jar`,
+      description: i === 18 ? "Server physics optimizer" : `Description ${i + 1}`,
+    }));
+
+    renderServerModsPage();
+    // Navigate to page 2 first
+    fireEvent.click(screen.getByRole("button", { name: "Page 2" }));
+    expect(screen.getByText("Lithium")).toBeInTheDocument();
+
+    const searchInput = screen.getByRole("searchbox", {
+      name: "Search mods by name, ID, or file",
+    }) as HTMLInputElement;
+
+    // Trimmed, case-insensitive match on description
+    fireEvent.change(searchInput, { target: { value: "  PHYSICS OPTIMIZER  " } });
+    expect(screen.getByTestId("mods-search-count")).toHaveTextContent("Showing 1 of 20 mods");
+    expect(screen.getByText("Lithium")).toBeInTheDocument();
+    expect(screen.queryByText("Mod Item 1")).not.toBeInTheDocument();
+
+    // No-match empty state echoes trimmed query and offers Clear search
+    fireEvent.change(searchInput, { target: { value: "  nonexistent-mod  " } });
+    expect(screen.getByText('No mods matched "nonexistent-mod".')).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Clear search"));
+    expect(searchInput.value).toBe("");
+    expect(screen.getByText("Mod Item 1")).toBeInTheDocument();
+
+    // Escape clears search and keeps page reset to 1
+    fireEvent.change(searchInput, { target: { value: "lithium" } });
+    expect(screen.getByTestId("mods-search-count")).toHaveTextContent("Showing 1 of 20 mods");
+    fireEvent.keyDown(searchInput, { key: "Escape", code: "Escape" });
+    expect(searchInput.value).toBe("");
+    expect(screen.getByText("Mod Item 1")).toBeInTheDocument();
+
+    // Clear button (×) inside search input also resets search & page
+    fireEvent.click(screen.getByRole("button", { name: "Page 2" }));
+    fireEvent.change(searchInput, { target: { value: "lithium-mc1.21.jar" } });
+    expect(screen.getByText("Lithium")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(searchInput.value).toBe("");
+    expect(screen.getByText("Mod Item 1")).toBeInTheDocument();
+  });
+
   it("opens confirm dialog when clicking delete and triggers uninstall mutation on confirm", () => {
     renderServerModsPage();
     const deleteButton = screen.getByRole("button", { name: "Uninstall Sodium" });

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
+import { SearchInput } from "@/components/ui/SearchInput";
 import { createAuthenticatedApi } from "@/services/api";
 import type { PluginSearchResultResponse } from "@/types";
 import { isModpackSupportedLoader } from "@/server_manager/utils/loaderCapabilities";
@@ -41,6 +42,15 @@ export function AddonsStep({
 
   const [searchInput, setSearchInput] = useState("");
   const [submittedQuery, setSubmittedQuery] = useState("");
+
+  useEffect(() => {
+    const trimmed = searchInput.trim();
+    if (trimmed === submittedQuery) return;
+    const timer = window.setTimeout(() => {
+      setSubmittedQuery(trimmed);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchInput, submittedQuery]);
   const [fetchState, setFetchState] = useState<{
     key: string | null;
     items: PluginSearchResultResponse[];
@@ -218,13 +228,16 @@ export function AddonsStep({
 
       <div className="space-y-3 rounded-xl border border-border-default bg-surface-card p-4">
         <form onSubmit={handleSearchSubmit} className="flex gap-2">
-          <input
-            type="text"
+          <SearchInput
+            allowFormSubmit
             value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
+            onChange={setSearchInput}
+            onClear={() => setSubmittedQuery("")}
+            isLoading={loading && Boolean(submittedQuery)}
             placeholder={`Search Modrinth ${nounPlural.toLowerCase()}...`}
             aria-label={`Search ${nounPlural.toLowerCase()}`}
-            className="flex-1 rounded-lg border border-border-default bg-surface-page px-3.5 py-2 text-sm text-text-primary focus:outline-none focus:ring-2 focus:ring-accent-primary"
+            containerClassName="flex-1"
+            inputClassName="py-2 focus:ring-2 focus:ring-accent-primary"
           />
           <button
             type="submit"
@@ -245,11 +258,29 @@ export function AddonsStep({
 
         {loading ? (
           <div className="py-8 text-center text-sm text-text-muted">
-            Loading popular {nounPlural.toLowerCase()}...
+            {submittedQuery
+              ? `Searching Modrinth for "${submittedQuery}"...`
+              : `Loading popular ${nounPlural.toLowerCase()}...`}
           </div>
         ) : results.length === 0 && !fetchError ? (
-          <div className="py-8 text-center text-sm text-text-muted">
-            No matching {nounPlural.toLowerCase()} found. Try another search or skip this step.
+          <div className="py-8 text-center text-sm text-text-muted space-y-2.5">
+            <p>
+              {submittedQuery
+                ? `No ${nounPlural.toLowerCase()} matched "${submittedQuery}".`
+                : `No matching ${nounPlural.toLowerCase()} found. Try another search or skip this step.`}
+            </p>
+            {submittedQuery && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchInput("");
+                  setSubmittedQuery("");
+                }}
+                className="inline-flex items-center rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
+              >
+                Clear search
+              </button>
+            )}
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-80 overflow-y-auto pr-1">
