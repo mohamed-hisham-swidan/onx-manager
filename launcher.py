@@ -3486,7 +3486,7 @@ def _read_backend_log_from(
 
             if reset_to_zero:
                 fh.seek(0)
-                content = fh.read().decode("utf-8", errors="replace")
+                content = fh.read().decode("utf-8", errors="replace").replace("\r\n", "\n")
                 if not marker_token:
                     return ""
                 idx = content.rfind(marker_token)
@@ -3497,7 +3497,7 @@ def _read_backend_log_from(
                     return content[newline_idx + 1 :]
                 return content[idx + len(marker_token) :]
             fh.seek(saved_size)
-            return fh.read().decode("utf-8", errors="replace")
+            return fh.read().decode("utf-8", errors="replace").replace("\r\n", "\n")
     except OSError:
         return ""
 

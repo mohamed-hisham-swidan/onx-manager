@@ -1418,6 +1418,7 @@ class TestCurseForgeAdapter:
         assert len(blobs["resourcepacks/big.zip"]) == big_size
         assert "config" not in blobs
 
+    @_POSIX_ONLY
     @pytest.mark.asyncio
     async def test_cdn_401_becomes_blocker(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1456,6 +1457,7 @@ class TestCurseForgeAdapter:
         assert updated.manual_blockers[0].reason == "cdn_http_401"
         assert updated.manual_blockers[0].blocker_type == "manual_download_required"
 
+    @_POSIX_ONLY
     @pytest.mark.asyncio
     async def test_client_only_filter_and_origins(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -7791,6 +7793,7 @@ class TestModpackUpgradeApi:
 class TestFabricInstallerVersionAndFailFast:
     """Regression tests for Fabric installer version resolution and HTTP 400 fail-fast."""
 
+    @_POSIX_ONLY
     @pytest.mark.asyncio
     async def test_fabric_lec_key_and_ensure_lec_resolve_real_installer_version(
         self,
@@ -7889,6 +7892,7 @@ class TestFabricInstallerVersionAndFailFast:
         assert exc_info.value.status == 400
         assert len(attempted_urls) == 1
 
+    @_POSIX_ONLY
     @pytest.mark.asyncio
     async def test_fabric_lec_prewarm_uses_eula_false_and_exits_promptly(
         self,
@@ -7988,6 +7992,7 @@ class TestFabricInstallerVersionAndFailFast:
         assert "fatal-fabric-error" in str(fail_exc.value)
 
 
+@_POSIX_ONLY
 class TestZombiePlannedDiscardAndModpackInstallCleanup:
     @pytest.mark.asyncio
     async def test_stacked_planned_upgrades_superseded_and_discard_clears_active_upgrade(

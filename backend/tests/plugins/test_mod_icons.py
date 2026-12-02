@@ -4,6 +4,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import struct
 import zipfile
 from pathlib import Path
@@ -62,6 +63,11 @@ from app.modules.versioning.infrastructure.git_repository import (
     GitRepositoryService,
 )
 from tests.helpers import build_test_app
+
+_POSIX_ONLY = pytest.mark.skipif(
+    os.name != "posix",
+    reason="CAS / LEC / staging swap requires a POSIX host; Windows is Simple-only",
+)
 
 
 def _make_png(width: int = 16, height: int = 16, extra: bytes = b"") -> bytes:
@@ -402,6 +408,7 @@ class TestIconDiskCache:
 
 
 class TestPluginIconPipelineIntegration:
+    @_POSIX_ONLY
     @pytest.mark.asyncio
     async def test_branch_plugins_caches_jar_metadata_and_embedded_icon_offline(
         self, tmp_path: Path
@@ -502,6 +509,7 @@ class TestPluginIconPipelineIntegration:
             assert len(items2) == 2
             assert spy_parse.call_count == 2
 
+    @_POSIX_ONLY
     @pytest.mark.asyncio
     async def test_advanced_mode_router_enriches_and_caches_remote_icon(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -341,7 +341,7 @@ is_protected() {
     if is_caller_or_ancestor "$target"; then
         return 0
     fi
-    for p in "${PROTECTED_PIDS[@]}"; do
+    for p in ${PROTECTED_PIDS[@]+"${PROTECTED_PIDS[@]}"}; do
         if [ "$p" = "$target" ]; then
             return 0
         fi
