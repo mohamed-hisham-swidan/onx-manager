@@ -57,6 +57,37 @@ function formatLabel(source: string): string {
   return source;
 }
 
+const MODPACK_STEP_MESSAGE_LABELS: Record<string, string> = {
+  "operations.steps.install_modpack": "Installing modpack files…",
+  "operations.steps.download_modpack": "Downloading modpack files…",
+  "operations.steps.prepare_loader": "Preparing server loader…",
+};
+
+function formatStepId(stepId: string): string {
+  return stepId
+    .split("_")
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+    .join(" ");
+}
+
+function formatModpackStepLabel(
+  step?: { step_id?: string | null; message_key?: string | null } | null,
+): string {
+  const rawKey = step?.message_key?.trim();
+  if (rawKey) {
+    const mapped = MODPACK_STEP_MESSAGE_LABELS[rawKey.toLowerCase()];
+    if (mapped) return mapped;
+    if (!/^[a-z0-9_]+(\.[a-z0-9_]+)+$/i.test(rawKey)) {
+      return rawKey;
+    }
+  }
+  if (step?.step_id?.trim()) {
+    return formatStepId(step.step_id.trim());
+  }
+  return "Installing modpack in background…";
+}
+
 function parseClientHeavyWarning(
   warnings: string[] | undefined,
 ): { skipped: number; total: number } | null {
@@ -184,6 +215,7 @@ function ModpackInstallWizardModalInner({
   const pendingAsyncBaseRef = useRef<ModpackInstallResponse | null>(null);
 
   const openOperationDrawer = useOperationStore((s) => s.openDrawer);
+  const activeDrawerId = useOperationStore((s) => s.activeDrawerId);
   const setOperation = useOperationStore((s) => s.setOperation);
   const activeOperation = useOperationStore((s) =>
     activeOperationId ? s.operations[activeOperationId] : undefined,
@@ -191,6 +223,21 @@ function ModpackInstallWizardModalInner({
   const activeOperationLogs = useOperationStore((s) =>
     activeOperationId ? s.logs[activeOperationId] : undefined,
   );
+  const prevDrawerIdRef = useRef<string | null>(activeDrawerId);
+  const handedOffToDrawerRef = useRef(false);
+
+  // Prevent TopBar OperationDrawer from stacking on top of this right SidePanel.
+  useEffect(() => {
+    const prev = prevDrawerIdRef.current;
+    prevDrawerIdRef.current = activeDrawerId;
+    if (!prev && activeDrawerId) {
+      if (handedOffToDrawerRef.current) {
+        handedOffToDrawerRef.current = false;
+        return;
+      }
+      onClose();
+    }
+  }, [activeDrawerId, onClose]);
 
   const plan = inspection?.plan ?? null;
   const blockers = plan?.manual_blockers ?? [];
@@ -395,7 +442,6 @@ function ModpackInstallWizardModalInner({
         keepInstalling = true;
         pendingAsyncBaseRef.current = result;
         setActiveOperationId(result.operation_id);
-        openOperationDrawer(result.operation_id);
         return;
       }
 
@@ -941,8 +987,7 @@ function ModpackInstallWizardModalInner({
                   <div className="flex items-center gap-2 min-w-0">
                     <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-accent-primary animate-pulse" />
                     <span className="text-xs font-bold text-text-primary truncate">
-                      {activeOperation?.steps?.[0]?.message_key ||
-                        "Installing modpack in background…"}
+                      {formatModpackStepLabel(activeOperation?.steps?.[0])}
                     </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -957,7 +1002,11 @@ function ModpackInstallWizardModalInner({
                       size="sm"
                       variant="secondary"
                       data-testid="open-modpack-op-drawer-btn"
-                      onClick={() => openOperationDrawer(activeOperationId)}
+                      onClick={() => {
+                        handedOffToDrawerRef.current = true;
+                        openOperationDrawer(activeOperationId);
+                        onClose();
+                      }}
                     >
                       View Progress
                     </Button>

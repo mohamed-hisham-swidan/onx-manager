@@ -116,8 +116,14 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
       void queryClient.invalidateQueries({ queryKey: queryKeys.servers.detail(targetId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.p55.upgrades(targetId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branches(targetId) });
+      if (opStatus === "COMPLETED" && storeOp?.type === "MODPACK_INSTALL") {
+        void queryClient.invalidateQueries({ queryKey: ["plugins", "list", targetId] });
+        void queryClient.invalidateQueries({
+          queryKey: ["versioning", "branch-runtime", targetId],
+        });
+      }
     }
-  }, [opStatus, isTerminal, storeOp?.target_type, storeOp?.target_id]);
+  }, [opStatus, isTerminal, storeOp?.type, storeOp?.target_type, storeOp?.target_id]);
 
   const handleClose = useCallback(() => {
     if (onClose) onClose();

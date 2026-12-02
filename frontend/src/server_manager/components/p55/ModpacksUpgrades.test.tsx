@@ -735,7 +735,7 @@ describe("ModpackInstallWizardModal", () => {
           status: "IN_PROGRESS",
           progress: 45,
           elapsed_ms: 1200,
-          message_key: "Downloading modpack files (1/2)...",
+          message_key: "operations.steps.install_modpack",
           safe_to_retry: false,
           context: { current_file: "mods/example-mod.jar", total: 2 },
           started_at: "2026-01-01T00:00:00Z",
@@ -748,8 +748,9 @@ describe("ModpackInstallWizardModal", () => {
       .getState()
       .appendLog("op-bg-1", "info", "Downloading [1/2]: mods/example-mod.jar");
 
+    const onClose = vi.fn();
     renderWithProviders(
-      <ModpackInstallWizardModal serverId="srv-p55" isOpen onClose={vi.fn()} />,
+      <ModpackInstallWizardModal serverId="srv-p55" isOpen onClose={onClose} />,
     );
 
     await user.upload(
@@ -777,9 +778,13 @@ describe("ModpackInstallWizardModal", () => {
       }),
     );
 
-    expect(useOperationStore.getState().activeDrawerId).toBe("op-bg-1");
+    // Stays in the single wizard panel instead of stacking OperationDrawer on top
+    expect(useOperationStore.getState().activeDrawerId).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
     const progress = await screen.findByTestId("modpack-live-progress");
-    expect(progress).toHaveTextContent("Downloading modpack files (1/2)...");
+    expect(progress).toHaveTextContent("Installing modpack files…");
+    expect(progress).not.toHaveTextContent("operations.steps.install_modpack");
     expect(progress).toHaveTextContent("RUNNING · 45%");
     expect(progress).toHaveTextContent("Downloading: mods/example-mod.jar");
     expect(screen.getByTestId("modpack-live-logs")).toHaveTextContent(
@@ -788,6 +793,31 @@ describe("ModpackInstallWizardModal", () => {
     expect(
       screen.queryByText(/Modpack installed successfully/i),
     ).not.toBeInTheDocument();
+
+    // Clicking "View Progress" hands off cleanly to OperationDrawer and closes the wizard
+    await user.click(screen.getByTestId("open-modpack-op-drawer-btn"));
+    expect(useOperationStore.getState().activeDrawerId).toBe("op-bg-1");
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes ModpackInstallWizardModal when OperationDrawer opens externally from TopBar", async () => {
+    useOperationStore.setState({
+      operations: {},
+      activeDrawerId: null,
+      logs: {},
+      gapDetectedOperations: {},
+    });
+    const onClose = vi.fn();
+    renderWithProviders(
+      <ModpackInstallWizardModal serverId="srv-p55" isOpen onClose={onClose} />,
+    );
+
+    expect(onClose).not.toHaveBeenCalled();
+    useOperationStore.getState().openDrawer("op-topbar-1");
+
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("displays operation error banner when background modpack install fails", async () => {
