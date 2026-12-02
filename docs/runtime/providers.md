@@ -50,8 +50,7 @@ Location: `backend/app/modules/server/infrastructure/providers/docker.py`
 - **Broadened Container Destruction & Orphan Prevention:**
   - `destroy()` removes containers matching container name, legacy name, server ID labels (`com.onxmanager.server-id` and legacy `com.mcsmanager.server-id`), and host volume bind mounts (`--filter volume={host_mount}`) to prevent orphaned containers upon server deletion or reconciliation cleanup.
 - **RCON Transport:**
-  - Primary: pure-Python asynchronous `AsyncRCONClient`.
-  - Fallback: in-container `docker exec {container} rcon-cli "{cmd}"`.
+  - Pure-Python asynchronous `PersistentRCONClient` cached per `server_id` in `DockerProvider._rcon_clients` (reused across console commands with credential-change invalidation and clean teardown on `start` recreation, `stop`, `destroy`, and `_evict_rcon_state`; zero `docker exec rcon-cli` fallback).
 - **Windows WSL2 Backend Policy:**
   - Enforces Linux container mode under WSL2 backend with actionable diagnostic error messages.
 - **Docker-outside-of-Docker (DooD) Support:**

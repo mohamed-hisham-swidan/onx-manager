@@ -4,6 +4,8 @@
 **Date**: 2026-11-23  
 **Author**: Project Owner  
 
+> **Amendment (v0.1.0):** See [ADR-0037](0037-persistent-console-rcon-and-local-ws-auth-context.md) for WebSocket `live_ctx` parity in loopback `local` zero-login mode (`websocket_endpoint` populates `live_ctx` via `load_user_auth_context` so `server:*`, `server:<id>:console`, and `metrics:<id>` stream `• LIVE` without degrading to `• POLLING`).
+
 ## Context
 
 Desktop and personal-machine users running ONX Manager locally on `127.0.0.1` experienced unnecessary friction from mandatory email/password registration before launching a local Minecraft server. However, allowing passwordless access must never permit unauthenticated remote access if the user later binds to `0.0.0.0` or enables a Cloudflare/Playit tunnel.

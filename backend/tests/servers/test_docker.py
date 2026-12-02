@@ -454,7 +454,7 @@ class TestDockerProviderContract:
                 AsyncMock(return_value=("127.0.0.1", 25575, "pw")),
             ),
             patch(
-                "app.modules.server.infrastructure.providers.docker.AsyncRCONClient",
+                "app.modules.server.infrastructure.providers.docker.PersistentRCONClient",
                 return_value=mock_rcon,
             ),
             patch.object(provider, "_docker_command", AsyncMock()) as mock_docker,

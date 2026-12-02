@@ -285,6 +285,66 @@ def test_ws_local_zero_login_and_proxy_header_rejection(
 
 
 @pytest.mark.no_isolated_db
+def test_ws_local_zero_login_populates_live_ctx_and_authorizes_console_channels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ONX_DEPLOYMENT_PROFILE", "local")
+    monkeypatch.delenv("ONX_PANEL_BIND_HOST", raising=False)
+    monkeypatch.delenv("MCS_PANEL_BIND_HOST", raising=False)
+    monkeypatch.setattr(config_mod, "_ACTIVE_PANEL_BIND_HOST", None)
+    monkeypatch.setattr(config_mod, "_ACTIVE_PANEL_BIND_PORT", None)
+
+    app, _, _, _ = build_test_app()
+    bind, unbind = _bind_file_db_factory(tmp_path / "ws_local_subs.db")
+
+    async def _setup():
+        engine = await bind(True)
+        await seed_server("srv-local-1", "Local Purpur", tmp_path / "srv_local_1", port=25565)
+        return engine
+
+    async def _get_active_subs() -> set[str]:
+        assert ws_endpoint._registry is not None
+        entries = await ws_endpoint._registry.get_user_connection_entries("local-admin")
+        assert entries
+        cid = entries[0][0]
+        return set(await ws_endpoint._registry.get_subscriptions(cid))
+
+    with TestClient(app, client=("127.0.0.1", 50012), base_url="http://127.0.0.1:8000") as tc:
+        engine = tc.portal.call(_setup)
+        try:
+            with tc.websocket_connect("/ws", headers={"Host": "127.0.0.1:8000"}) as ws:
+                assert ws_endpoint._authorizer is not None
+                live_ctx = ws_endpoint._authorizer.get_user_context("local-admin")
+                assert live_ctx is not None
+                assert live_ctx.get("db_resolved") is True
+                assert live_ctx.get("is_active") is True
+
+                channels = ["server:*", "server:srv-local-1:console", "metrics:srv-local-1"]
+                ws.send_text(json.dumps({"type": "subscribe", "channels": channels}))
+                # Send ping immediately after subscribe; if any channel was rejected,
+                # a PERMISSION_DENIED error frame would arrive before pong.
+                ws.send_text('{"type": "ping"}')
+                reply = json.loads(ws.receive_bytes().decode("utf-8"))
+                assert reply["type"] == "pong", f"Unexpected frame before pong: {reply}"
+
+                subs = tc.portal.call(_get_active_subs)
+                assert set(channels).issubset(subs)
+        finally:
+            tc.portal.call(unbind, engine)
+
+    # Remote / unauthenticated connection must still fail closed.
+    with TestClient(
+        app, client=("203.0.113.10", 50013), base_url="http://127.0.0.1:8000"
+    ) as remote:
+        engine = remote.portal.call(bind, False)
+        try:
+            with pytest.raises(WebSocketDisconnect), remote.websocket_connect("/ws"):
+                pass
+        finally:
+            remote.portal.call(unbind, engine)
+
+
+@pytest.mark.no_isolated_db
 def test_ws_handshake_and_console_permissions_fail_closed(tmp_path: Path) -> None:
     app, _, _, _ = build_test_app()
     bind, unbind = _bind_file_db_factory(tmp_path / "ws_failclosed.db")

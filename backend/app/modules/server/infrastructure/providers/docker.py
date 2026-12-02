@@ -33,8 +33,8 @@ from app.core.exceptions import ProviderError
 from app.core.fs_utils import assert_inside_root
 from app.core.identity import IDENTITY
 from app.modules.monitoring.infrastructure.rcon_client import (
-    AsyncRCONClient,
     AuthenticationError,
+    PersistentRCONClient,
 )
 from app.modules.server.domain.diagnostics import FailureCode, RuntimeDiagnostics
 from app.modules.server.domain.value_objects import (
@@ -609,6 +609,7 @@ class DockerProvider(ServerProvider):
         self._docker_host = docker_host
         self._rcon_cache: dict[str, dict[str, Any]] = {}
         self._rcon_info: dict[str, dict[str, Any]] = {}
+        self._rcon_clients: dict[str, tuple[tuple[str, int, str], PersistentRCONClient]] = {}
         self._last_ping_error: str = ""
 
     def _active_rcon_ports_excluding(self, server_id: str) -> set[int]:
@@ -1281,6 +1282,9 @@ class DockerProvider(ServerProvider):
             )
         validate_data_only_mounts(create_args, image=image)
 
+        # Close any stale persistent RCON client before creating/starting a new container.
+        await self._close_rcon_client(server_id)
+
         returncode, output = await self._docker_command(*create_args)
         if returncode != 0:
             raise ProviderError("docker", "start", f"Container creation failed: {output.strip()}")
@@ -1541,9 +1545,24 @@ class DockerProvider(ServerProvider):
             return f"{IDENTITY.temp_prefix_new}{handle.server_id}"
         return ""
 
+    async def _close_rcon_client(self, server_id: str) -> None:
+        if not server_id:
+            return
+        entry = self._rcon_clients.pop(server_id, None)
+        if entry is not None:
+            _, client = entry
+            with contextlib.suppress(Exception):
+                await client.close()
+
     def _evict_rcon_state(self, handle: ServerHandle) -> None:
         cached = self._rcon_cache.pop(handle.server_id, None)
         self._rcon_info.pop(handle.server_id, None)
+        entry = self._rcon_clients.pop(handle.server_id, None)
+        if entry is not None:
+            _, client = entry
+            with contextlib.suppress(RuntimeError):
+                loop = asyncio.get_running_loop()
+                loop.create_task(client.close())
         server_dir = (handle.metadata or {}).get("server_dir") or (
             cached.get("server_dir") if isinstance(cached, dict) else None
         )
@@ -1555,6 +1574,7 @@ class DockerProvider(ServerProvider):
         if force:
             rc, out = await self._docker_command("kill", container_name)
             if "No such container" in out or "is not running" in out:
+                await self._close_rcon_client(handle.server_id)
                 self._evict_rcon_state(handle)
                 return
             exited = await self._wait_for_container_exit(container_name, timeout=10.0)
@@ -1564,6 +1584,7 @@ class DockerProvider(ServerProvider):
                     "stop",
                     f"Container {container_name} did not exit after docker kill: {out.strip()}",
                 )
+            await self._close_rcon_client(handle.server_id)
             self._evict_rcon_state(handle)
             return
 
@@ -1582,6 +1603,7 @@ class DockerProvider(ServerProvider):
         if not rcon_stopped:
             rc, out = await self._docker_command("stop", "-t", "30", container_name)
             if "No such container" in out or "is not running" in out:
+                await self._close_rcon_client(handle.server_id)
                 self._evict_rcon_state(handle)
                 return
             exited = await self._wait_for_container_exit(container_name, timeout=5.0)
@@ -1591,6 +1613,7 @@ class DockerProvider(ServerProvider):
                     "stop",
                     f"Container {container_name} still running after docker stop -t 30",
                 )
+        await self._close_rcon_client(handle.server_id)
         self._evict_rcon_state(handle)
 
     async def status(self, handle: ServerHandle) -> ServerRuntimeStatus:
@@ -1739,17 +1762,43 @@ class DockerProvider(ServerProvider):
         rcon_creds = await self._resolve_rcon_credentials(handle)
         if rcon_creds:
             host, port, password = rcon_creds
-            try:
-                client = AsyncRCONClient(
-                    host=host, port=port, password=password, timeout=5.0
+            creds_key = (host, port, password)
+            cache_key = handle.server_id or ""
+            client: PersistentRCONClient | None = None
+            if cache_key:
+                cached_entry = self._rcon_clients.get(cache_key)
+                if cached_entry is not None:
+                    cached_creds, cached_client = cached_entry
+                    if cached_creds == creds_key:
+                        client = cached_client
+                    else:
+                        self._rcon_clients.pop(cache_key, None)
+                        with contextlib.suppress(Exception):
+                            await cached_client.close()
+            if client is None:
+                client = PersistentRCONClient(
+                    host=host,
+                    port=port,
+                    password=password,
+                    timeout=5.0,
+                    max_retries=2,
+                    retry_delay=0.2,
                 )
-                await client.connect()
-                try:
-                    clean_cmd = command.lstrip("/") if command.startswith("/") else command
-                    return await client.send_command(clean_cmd)
-                finally:
-                    await client.close()
+                if cache_key:
+                    self._rcon_clients[cache_key] = (creds_key, client)
+            try:
+                clean_cmd = command.lstrip("/") if command.startswith("/") else command
+                output = await client.send_command(clean_cmd)
+                if not cache_key:
+                    with contextlib.suppress(Exception):
+                        await client.close()
+                return output
             except AuthenticationError as exc:
+                if cache_key:
+                    await self._close_rcon_client(cache_key)
+                else:
+                    with contextlib.suppress(Exception):
+                        await client.close()
                 logger.error(
                     "RCON authentication failed for server %s (port %d)",
                     handle.server_id,
@@ -1759,6 +1808,11 @@ class DockerProvider(ServerProvider):
                     "docker", "execute_command", f"RCON authentication failed: {exc}"
                 ) from exc
             except Exception as exc:
+                if cache_key:
+                    await self._close_rcon_client(cache_key)
+                else:
+                    with contextlib.suppress(Exception):
+                        await client.close()
                 logger.warning(
                     "RCON command execution failed for %s on %s:%d: %s",
                     handle.server_id,
@@ -1808,6 +1862,7 @@ class DockerProvider(ServerProvider):
         return await self.execute_command(handle, clean)
 
     async def destroy(self, handle: ServerHandle) -> None:
+        await self._close_rcon_client(handle.server_id)
         cached = self._rcon_cache.pop(handle.server_id, None)
         self._rcon_info.pop(handle.server_id, None)
         server_dir = (handle.metadata or {}).get("server_dir") or (

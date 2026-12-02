@@ -599,7 +599,7 @@ class TestDockerRconAndGracefulStop:
                 AsyncMock(return_value=("127.0.0.1", 25575, "secret123")),
             ),
             patch(
-                "app.modules.server.infrastructure.providers.docker.AsyncRCONClient",
+                "app.modules.server.infrastructure.providers.docker.PersistentRCONClient",
                 return_value=mock_rcon,
             ),
             patch.object(provider, "_docker_command", AsyncMock()) as mock_docker,
@@ -616,7 +616,7 @@ class TestDockerRconAndGracefulStop:
         provider = DockerProvider()
         handle = ServerHandle(provider="docker", server_id="srv-auth", external_id="onx-srv-auth")
         mock_rcon = MagicMock(
-            connect=AsyncMock(side_effect=AuthenticationError("RCON authentication failed")),
+            send_command=AsyncMock(side_effect=AuthenticationError("RCON authentication failed")),
             close=AsyncMock(),
         )
         with (
@@ -626,7 +626,7 @@ class TestDockerRconAndGracefulStop:
                 AsyncMock(return_value=("127.0.0.1", 25575, "super_sensitive_pw_123")),
             ),
             patch(
-                "app.modules.server.infrastructure.providers.docker.AsyncRCONClient",
+                "app.modules.server.infrastructure.providers.docker.PersistentRCONClient",
                 return_value=mock_rcon,
             ),
             pytest.raises(ProviderError) as exc_info,
@@ -676,7 +676,7 @@ class TestDockerRconAndGracefulStop:
 
         # Connection refused while running -> friendly starting-up message, zero docker exec
         refused_rcon = MagicMock(
-            connect=AsyncMock(side_effect=RCONError("Connection refused")),
+            send_command=AsyncMock(side_effect=RCONError("Connection refused")),
             close=AsyncMock(),
         )
         with (
@@ -686,7 +686,7 @@ class TestDockerRconAndGracefulStop:
                 AsyncMock(return_value=("127.0.0.1", 25575, "secret")),
             ),
             patch(
-                "app.modules.server.infrastructure.providers.docker.AsyncRCONClient",
+                "app.modules.server.infrastructure.providers.docker.PersistentRCONClient",
                 return_value=refused_rcon,
             ),
             patch.object(provider, "status", AsyncMock(return_value=ServerRuntimeStatus.RUNNING)),
@@ -706,7 +706,7 @@ class TestDockerRconAndGracefulStop:
                 AsyncMock(return_value=("127.0.0.1", 25575, "secret")),
             ),
             patch(
-                "app.modules.server.infrastructure.providers.docker.AsyncRCONClient",
+                "app.modules.server.infrastructure.providers.docker.PersistentRCONClient",
                 return_value=refused_rcon,
             ),
             patch.object(provider, "status", AsyncMock(return_value=ServerRuntimeStatus.STOPPED)),
@@ -715,6 +715,73 @@ class TestDockerRconAndGracefulStop:
         ):
             await provider.execute_command(handle, "whitelist reload")
         mock_docker3.assert_not_called()
+
+    async def test_execute_command_persistent_rcon_reuse_invalidation_and_teardown(
+        self,
+    ) -> None:
+        provider = DockerProvider()
+        handle = ServerHandle(
+            provider="docker", server_id="srv-persist", external_id="onx-srv-persist"
+        )
+        created: list[MagicMock] = []
+
+        def _make_client(host: str, port: int, password: str, **_kw: object) -> MagicMock:
+            client = MagicMock()
+            client.host = host
+            client.port = port
+            client.password = password
+            client.send_command = AsyncMock(side_effect=lambda cmd: f"{port}:{cmd}")
+            client.close = AsyncMock()
+            created.append(client)
+            return client
+
+        creds = ("127.0.0.1", 25575, "pw-1")
+
+        async def _resolve(_h: ServerHandle) -> tuple[str, int, str]:
+            return creds
+
+        with (
+            patch.object(provider, "_resolve_rcon_credentials", side_effect=_resolve),
+            patch(
+                "app.modules.server.infrastructure.providers.docker.PersistentRCONClient",
+                side_effect=_make_client,
+            ),
+            patch.object(provider, "_wait_for_container_exit", AsyncMock(return_value=True)),
+            patch.object(provider, "_docker_command", AsyncMock(return_value=(0, ""))),
+        ):
+            # 1. Two sequential commands reuse the exact same PersistentRCONClient with zero close()
+            assert await provider.execute_command(handle, "/list") == "25575:list"
+            assert await provider.execute_command(handle, "tps") == "25575:tps"
+            assert len(created) == 1
+            created[0].close.assert_not_awaited()
+            assert created[0].send_command.await_count == 2
+
+            # 2. Credential/port change closes old client and caches a new one
+            creds = ("127.0.0.1", 25576, "pw-2")
+            assert await provider.execute_command(handle, "list") == "25576:list"
+            assert len(created) == 2
+            created[0].close.assert_awaited_once()
+            created[1].close.assert_not_awaited()
+
+            # 3. stop() closes and removes cached client
+            await provider.stop(handle, force=False)
+            created[1].close.assert_awaited_once()
+            assert "srv-persist" not in provider._rcon_clients
+
+            # 4. destroy() closes and removes cached client
+            assert await provider.execute_command(handle, "list") == "25576:list"
+            assert len(created) == 3
+            await provider.destroy(handle)
+            created[2].close.assert_awaited_once()
+            assert "srv-persist" not in provider._rcon_clients
+
+            # 5. _evict_rcon_state() pops and schedules close()
+            assert await provider.execute_command(handle, "list") == "25576:list"
+            assert len(created) == 4
+            provider._evict_rcon_state(handle)
+            await asyncio.sleep(0)
+            created[3].close.assert_awaited_once()
+            assert "srv-persist" not in provider._rcon_clients
 
     async def test_docker_stop_rcon_first_and_fallback_paths(self) -> None:
         provider = DockerProvider()
@@ -866,7 +933,7 @@ class TestDockerRconAndGracefulStop:
 
         with (
             patch(
-                "app.modules.server.infrastructure.providers.docker.AsyncRCONClient",
+                "app.modules.server.infrastructure.providers.docker.PersistentRCONClient",
                 side_effect=make_client,
             ),
             patch.object(provider, "_wait_for_container_exit", AsyncMock(return_value=True)),
@@ -1494,7 +1561,7 @@ class TestPortAllocationAndRconIsolation:
                 ),
                 patch.object(provider, "_docker_command", side_effect=fake_docker_cmd),
                 patch(
-                    "app.modules.server.infrastructure.providers.docker.AsyncRCONClient",
+                    "app.modules.server.infrastructure.providers.docker.PersistentRCONClient",
                     side_effect=make_fake_rcon,
                 ),
             ):

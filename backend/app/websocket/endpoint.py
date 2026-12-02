@@ -211,14 +211,31 @@ async def websocket_endpoint(
 
         local_claims = None
         if database._session_factory is not None:
+            from app.core.authorization import (
+                load_user_auth_context,
+                load_user_model_with_roles,
+            )
+
             client_host = ws.client.host if ws.client else None
             async with database.session_factory() as db:
                 local_claims = await resolve_local_auto_auth(client_host, ws.headers, db)
+                if local_claims is not None:
+                    user_model = await load_user_model_with_roles(db, local_claims["user_id"])
+                    if user_model is not None and user_model.is_active:
+                        live_ctx = await load_user_auth_context(db, user_model)
         if local_claims is None:
             await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Missing token")
             return
         user_id = local_claims["user_id"]
-        permissions = set(local_claims.get("permissions", []))
+        if live_ctx is None:
+            live_ctx = {
+                **local_claims,
+                "is_active": True,
+                "db_resolved": True,
+                "denied_permissions": [],
+                "all_servers_access": True,
+            }
+        permissions = set(live_ctx.get("permissions", local_claims.get("permissions", [])))
         token = "local_zero_login"
     else:
         try:

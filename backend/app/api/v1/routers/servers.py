@@ -515,15 +515,16 @@ class _SendConsoleCommandImpl:
             )
             handle = build_server_handle(server, provider_name, server_dir=server_dir)
             provider = provider_factory.get(provider_name)
-            output = await provider.execute_command(handle, command)
-            return CommandResult(
-                success=True,
-                data={
-                    "server_id": server_id,
-                    "command": command,
-                    "output": output or "",
-                },
-            )
+
+        output = await provider.execute_command(handle, command)
+        return CommandResult(
+            success=True,
+            data={
+                "server_id": server_id,
+                "command": command,
+                "output": output or "",
+            },
+        )
 
 
 @router.post("/{server_id}/command", response_model=dict)
