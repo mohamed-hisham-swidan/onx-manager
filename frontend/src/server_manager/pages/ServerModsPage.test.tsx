@@ -1,11 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerModsPage } from "./ServerModsPage";
 import { ServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { useLastUsedServerStore } from "@/stores/lastUsedServerStore";
 import { toast } from "@/stores/toastStore";
+import { CUSTOM_MOD_ICONS_STORAGE_KEY } from "@/server_manager/utils/customModIcons";
 
 const mockNavigate = vi.fn();
 
@@ -144,6 +145,7 @@ function renderServerModsPage(initialEntry = "/servers/srv-mc-100/mods") {
 describe("ServerModsPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    localStorage.clear();
     mockModsData = mockMods;
     mockServersData = [{ server_id: "srv-mc-100", name: "Modded Server" }];
     mockIsLoading = false;
@@ -331,19 +333,123 @@ describe("ServerModsPage", () => {
     expect(screen.getByText("Mod uploads are currently disabled")).toBeInTheDocument();
   });
 
-  it("renders mod icon_url and falls back cleanly on image load error", () => {
+  it("renders mod icon_url (https and data URI) and resets error state when icon_url updates", () => {
     mockModsData = [
       {
         ...mockMods[0],
         icon_url: "https://cdn.modrinth.com/data/sodium/icon.png",
       },
     ];
-    renderServerModsPage();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["auth", "me"], {
+      user_id: "u1",
+      username: "admin",
+      email: null,
+      display_name: "Admin",
+      is_active: true,
+      roles: ["owner"],
+      permissions: ["admin:full"],
+      created_at: "",
+      last_login_at: null,
+    });
+
+    const renderUi = () => (
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-mc-100/mods"]}>
+          <Routes>
+            <Route path="/servers/:serverId/mods" element={<ServerModsPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    const { rerender } = render(renderUi());
     const img = screen.getByAltText("Sodium icon") as HTMLImageElement;
     expect(img).toHaveAttribute("src", "https://cdn.modrinth.com/data/sodium/icon.png");
 
     fireEvent.error(img);
     expect(screen.queryByAltText("Sodium icon")).not.toBeInTheDocument();
+
+    // Updating icon_url to a data URI resets the error state and renders the new icon
+    mockModsData = [
+      {
+        ...mockMods[0],
+        icon_url: "data:image/png;base64,iVBORw0KGgo=",
+      },
+    ];
+    rerender(renderUi());
+    const recoveredImg = screen.getByAltText("Sodium icon") as HTMLImageElement;
+    expect(recoveredImg).toHaveAttribute("src", "data:image/png;base64,iVBORw0KGgo=");
+  });
+
+  it("supports setting a custom icon via file drop or input and clearing it back to default", async () => {
+    mockModsData = [
+      {
+        ...mockMods[0],
+        icon_url: "https://cdn.modrinth.com/data/sodium/icon.png",
+      },
+    ];
+
+    const fakeDataUrl = "data:image/webp;base64,UklGRh4AAABXRUJQVlA4";
+    const origCreateObjectUrl = URL.createObjectURL;
+    const origRevokeObjectUrl = URL.revokeObjectURL;
+    const origImage = globalThis.Image;
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+
+    URL.createObjectURL = vi.fn(() => "blob:mock-icon");
+    URL.revokeObjectURL = vi.fn();
+    globalThis.Image = class MockImage {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(_val: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    } as unknown as typeof Image;
+    HTMLCanvasElement.prototype.getContext = vi.fn(
+      () =>
+        ({
+          clearRect: vi.fn(),
+          drawImage: vi.fn(),
+        }) as unknown as CanvasRenderingContext2D,
+    ) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.toDataURL = vi.fn(() => fakeDataUrl);
+
+    try {
+      renderServerModsPage();
+      const setBtn = screen.getByRole("button", { name: "Set custom icon for Sodium" });
+      const iconTile = setBtn.parentElement!;
+      const iconFile = new File(["pngbytes"], "custom.png", { type: "image/png" });
+
+      fireEvent.drop(iconTile, { dataTransfer: { files: [iconFile] } });
+
+      await waitFor(() => {
+        expect(screen.getByAltText("Sodium icon")).toHaveAttribute("src", fakeDataUrl);
+      });
+      expect(localStorage.getItem(CUSTOM_MOD_ICONS_STORAGE_KEY)).toContain(fakeDataUrl);
+
+      const resetBtn = screen.getByRole("button", { name: "Reset custom icon" });
+      fireEvent.click(resetBtn);
+
+      expect(screen.getByAltText("Sodium icon")).toHaveAttribute(
+        "src",
+        "https://cdn.modrinth.com/data/sodium/icon.png",
+      );
+      expect(screen.queryByRole("button", { name: "Reset custom icon" })).not.toBeInTheDocument();
+
+      // Also test setting via the hidden file input
+      const input = screen.getByLabelText("Upload custom icon for Sodium");
+      fireEvent.change(input, { target: { files: [iconFile] } });
+      await waitFor(() => {
+        expect(screen.getByAltText("Sodium icon")).toHaveAttribute("src", fakeDataUrl);
+      });
+    } finally {
+      URL.createObjectURL = origCreateObjectUrl;
+      URL.revokeObjectURL = origRevokeObjectUrl;
+      globalThis.Image = origImage;
+      HTMLCanvasElement.prototype.getContext = origGetContext;
+      HTMLCanvasElement.prototype.toDataURL = origToDataURL;
+    }
   });
 });
 

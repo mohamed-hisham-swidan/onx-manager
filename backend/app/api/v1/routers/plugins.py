@@ -1,4 +1,9 @@
-from typing import Annotated, Literal
+import contextlib
+import threading
+from collections import OrderedDict
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, UploadFile
 
@@ -55,6 +60,12 @@ from app.modules.plugin.application.services.modrinth_enrichment import (
     batch_enrich_modrinth_metadata,
 )
 from app.modules.plugin.application.services.version_selector import select_best_version
+from app.modules.plugin.infrastructure.addon_fs import get_addon_dir_name
+from app.modules.plugin.infrastructure.icon_cache import (
+    cache_remote_icons_bounded,
+    get_cached_icon_data_url,
+)
+from app.modules.plugin.infrastructure.jar_metadata_parser import parse_jar_metadata
 from app.modules.plugin.infrastructure.providers import build_plugin_catalog_provider
 from app.modules.plugin.infrastructure.providers.base import PluginVersionInfo
 from app.modules.server.application.queries.get_server import GetServerQuery
@@ -104,6 +115,184 @@ async def _load_server_aggregate(server_id: str):
         return await repo.get(ServerId(server_id))
 
 
+_SIMPLE_JAR_ICON_CACHE_MAX = 2048
+_SIMPLE_JAR_ICON_CACHE: OrderedDict[tuple[str, int, int, str], str | None] = OrderedDict()
+_SIMPLE_JAR_ICON_CACHE_LOCK = threading.Lock()
+_INTERNAL_PLUGIN_KEYS = ("_sha256", "_sha512", "_sha1")
+
+
+def clear_simple_jar_icon_cache() -> None:
+    """Clear the Simple-mode in-memory JAR icon LRU cache (primarily for tests)."""
+    with _SIMPLE_JAR_ICON_CACHE_LOCK:
+        _SIMPLE_JAR_ICON_CACHE.clear()
+
+
+def _strip_internal_plugin_fields(item: dict[str, Any]) -> dict[str, Any]:
+    for key in _INTERNAL_PLUGIN_KEYS:
+        item.pop(key, None)
+    return item
+
+
+def _resolve_simple_jar_icon_data_url(
+    server: Any,
+    filename: str | None,
+    *,
+    is_disabled_on_disk: bool = False,
+) -> str | None:
+    if (
+        server is None
+        or server.deployment is None
+        or not server.deployment.root_path
+        or not filename
+    ):
+        return None
+    if "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename:
+        return None
+
+    server_dir = Path(server.deployment.server_directory())
+    server_type_str = (
+        server.server_type.value
+        if hasattr(server.server_type, "value")
+        else str(getattr(server, "server_type", "") or "")
+    )
+    primary_dir = get_addon_dir_name(server_type_str)
+    scan_dirs = list(dict.fromkeys([primary_dir, "mods", "plugins"]))
+
+    if filename.lower().endswith(".jar.disabled"):
+        name_candidates = [filename, filename[:-9]]
+    elif is_disabled_on_disk:
+        name_candidates = [f"{filename}.disabled", filename]
+    else:
+        name_candidates = [filename, f"{filename}.disabled"]
+
+    jar_path: Path | None = None
+    for dir_name in scan_dirs:
+        addon_dir = server_dir / dir_name
+        if not addon_dir.is_dir() or addon_dir.is_symlink():
+            continue
+        for cand_name in name_candidates:
+            candidate = addon_dir / cand_name
+            if candidate.is_file() and not candidate.is_symlink():
+                jar_path = candidate
+                break
+        if jar_path is not None:
+            break
+
+    if jar_path is None:
+        return None
+
+    try:
+        st = jar_path.stat()
+    except OSError:
+        return None
+
+    cache_key = (str(jar_path), st.st_mtime_ns, st.st_size, server_type_str)
+    with _SIMPLE_JAR_ICON_CACHE_LOCK:
+        if cache_key in _SIMPLE_JAR_ICON_CACHE:
+            _SIMPLE_JAR_ICON_CACHE.move_to_end(cache_key)
+            return _SIMPLE_JAR_ICON_CACHE[cache_key]
+
+    icon_data_url: str | None = None
+    with contextlib.suppress(Exception):
+        meta = parse_jar_metadata(jar_path, preferred_server_type=server_type_str)
+        icon_data_url = meta.icon_data_url
+
+    with _SIMPLE_JAR_ICON_CACHE_LOCK:
+        _SIMPLE_JAR_ICON_CACHE[cache_key] = icon_data_url
+        _SIMPLE_JAR_ICON_CACHE.move_to_end(cache_key)
+        while len(_SIMPLE_JAR_ICON_CACHE) > _SIMPLE_JAR_ICON_CACHE_MAX:
+            _SIMPLE_JAR_ICON_CACHE.popitem(last=False)
+    return icon_data_url
+
+
+async def _enrich_branch_plugin_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # Step B (Instant, Offline Disk Cache): check jar:<sha256> for items missing icon_url
+    for item in items:
+        if not item.get("icon_url") and item.get("_sha256"):
+            cached = get_cached_icon_data_url(f"jar:{item['_sha256']}")
+            if cached:
+                item["icon_url"] = cached
+
+    # Step C (Online Fallback + Persist to Disk Cache)
+    enrich_inputs = [
+        AddonEnrichmentInput(
+            key=item["plugin_id"],
+            project_id=item.get("external_project_id"),
+            sha512=item.get("_sha512"),
+            sha1=item.get("_sha1"),
+        )
+        for item in items
+        if (not item.get("icon_url") or not item.get("description"))
+        and (
+            item.get("external_project_id")
+            or item.get("_sha512")
+            or item.get("_sha1")
+        )
+    ]
+    if enrich_inputs:
+        enriched = await batch_enrich_modrinth_metadata(enrich_inputs)
+        remote_icon_items: list[tuple[str, list[str]]] = []
+        for item in items:
+            meta_info = enriched.get(item["plugin_id"])
+            if meta_info is None:
+                continue
+            if not item.get("description") and meta_info.description:
+                item["description"] = meta_info.description
+            if not item.get("icon_url") and meta_info.icon_url:
+                item["icon_url"] = meta_info.icon_url
+                cache_keys = [f"url:{meta_info.icon_url}"]
+                if item.get("_sha256"):
+                    cache_keys.append(f"jar:{item['_sha256']}")
+                remote_icon_items.append((meta_info.icon_url, cache_keys))
+
+        if remote_icon_items:
+            cached_icons = await cache_remote_icons_bounded(remote_icon_items)
+            for item in items:
+                cur_icon = item.get("icon_url")
+                if cur_icon and cur_icon in cached_icons:
+                    item["icon_url"] = cached_icons[cur_icon]
+
+    for item in items:
+        _strip_internal_plugin_fields(item)
+    return items
+
+
+async def _to_simple_plugin_responses(
+    server: Any,
+    plugins: Sequence[Any],
+) -> list[PluginResponse]:
+    payloads: list[dict[str, Any]] = []
+    remote_icon_items: list[tuple[str, list[str]]] = []
+
+    for p in plugins:
+        data = dict(p.__dict__)
+        icon_url = data.get("icon_url")
+        if isinstance(icon_url, str) and icon_url.startswith("https://"):
+            cached = get_cached_icon_data_url(f"url:{icon_url}")
+            if cached:
+                data["icon_url"] = cached
+            else:
+                remote_icon_items.append((icon_url, [f"url:{icon_url}"]))
+        elif not icon_url:
+            extracted = _resolve_simple_jar_icon_data_url(
+                server,
+                data.get("filename"),
+                is_disabled_on_disk=bool(data.get("is_disabled_on_disk")),
+            )
+            if extracted:
+                data["icon_url"] = extracted
+        payloads.append(data)
+
+    if remote_icon_items:
+        cached_icons = await cache_remote_icons_bounded(remote_icon_items)
+        for data in payloads:
+            cur_icon = data.get("icon_url")
+            if isinstance(cur_icon, str) and cur_icon in cached_icons:
+                data["icon_url"] = cached_icons[cur_icon]
+
+    return [PluginResponse(**data) for data in payloads]
+
+
 @router.get(
     "",
     response_model=list[PluginResponse],
@@ -120,20 +309,7 @@ async def list_plugins(
     if server is not None and server.mode == ServerMode.ADVANCED:
         effective_branch = (branch or "main").strip() or "main"
         items, has_uncommitted = list_branch_plugins(server, effective_branch)
-        enrich_inputs = [
-            AddonEnrichmentInput(
-                key=item["plugin_id"],
-                project_id=item.get("external_project_id"),
-            )
-            for item in items
-            if not item.get("icon_url") and item.get("external_project_id")
-        ]
-        if enrich_inputs:
-            enriched = await batch_enrich_modrinth_metadata(enrich_inputs)
-            for item in items:
-                meta_info = enriched.get(item["plugin_id"])
-                if meta_info is not None and meta_info.icon_url:
-                    item["icon_url"] = meta_info.icon_url
+        await _enrich_branch_plugin_items(items)
         if has_uncommitted:
             response.headers["X-ONX-Has-Uncommitted"] = "true"
         return [PluginResponse(**item) for item in items]
@@ -141,7 +317,7 @@ async def list_plugins(
     await command_bus.send(ReconcilePluginsCommand(server_id=server_id))
     q = ListPluginsQuery(server_id=server_id)
     plugins = await query_bus.ask(q)
-    return [PluginResponse(**p.__dict__) for p in plugins]
+    return await _to_simple_plugin_responses(server, plugins)
 
 
 _MOD_FAMILY_LOADERS = frozenset({"fabric", "forge", "neoforge", "quilt"})
@@ -333,13 +509,15 @@ async def get_plugin(
         items, _ = list_branch_plugins(server, effective_branch)
         for item in items:
             if item["plugin_id"] == plugin_id:
+                await _enrich_branch_plugin_items([item])
                 return PluginResponse(**item)
         raise HTTPException(status_code=404, detail="Plugin not found on this branch")
 
     result = await query_bus.ask(GetPluginQuery(plugin_id=plugin_id))
     if result.server_id != server_id:
         raise HTTPException(status_code=404, detail="Plugin not found on this server")
-    return PluginResponse(**result.__dict__)
+    enriched = await _to_simple_plugin_responses(server, [result])
+    return enriched[0]
 
 
 @router.delete(

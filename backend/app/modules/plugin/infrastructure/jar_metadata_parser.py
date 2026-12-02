@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import base64
 import io
 import json
 import logging
+import struct
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,6 +59,118 @@ MOD_DESCRIPTORS = (
     "mcmod.info",
 )
 _MAX_DESCRIPTOR_BYTES = 1 * 1024 * 1024  # 1 MiB cap against descriptor zip bombs
+_MAX_ICON_BYTES = 131_072
+_MAX_PNG_DIMENSION = 1024
+
+
+def encode_safe_raster_icon_data_url(
+    raw: bytes, *, max_bytes: int = _MAX_ICON_BYTES
+) -> str | None:
+    """Validate raster magic bytes and size bounds, returning a safe data URL or None."""
+    if not raw or len(raw) > max_bytes:
+        return None
+
+    mime: str | None = None
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(raw) < 24:
+            return None
+        w, h = struct.unpack(">II", raw[16:24])
+        if w == 0 or h == 0 or w > _MAX_PNG_DIMENSION or h > _MAX_PNG_DIMENSION:
+            return None
+        mime = "image/png"
+    elif len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        mime = "image/webp"
+    elif raw.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    elif raw[:6] in (b"GIF87a", b"GIF89a"):
+        mime = "image/gif"
+    else:
+        return None
+
+    encoded = base64.b64encode(raw).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
+
+
+def _resolve_icon_spec_path(icon_spec: object) -> str | None:
+    """Resolve an icon specification (string or size-map dict) into a normalized relative path."""
+    raw_path: str | None = None
+    if isinstance(icon_spec, str):
+        raw_path = icon_spec
+    elif isinstance(icon_spec, dict):
+        int_candidates: list[tuple[int, str]] = []
+        str_fallbacks: list[str] = []
+        for k, v in icon_spec.items():
+            if not isinstance(v, str):
+                continue
+            val = v.strip()
+            if not val:
+                continue
+            str_fallbacks.append(val)
+            if isinstance(k, bool):
+                continue
+            try:
+                size_key = k if isinstance(k, int) else int(str(k).strip())
+            except (ValueError, TypeError):
+                continue
+            int_candidates.append((size_key, val))
+
+        if int_candidates:
+            le_128 = [item for item in int_candidates if item[0] <= 128]
+            if le_128:
+                raw_path = max(le_128, key=lambda item: item[0])[1]
+            else:
+                raw_path = min(int_candidates, key=lambda item: item[0])[1]
+        elif str_fallbacks:
+            raw_path = str_fallbacks[0]
+
+    if not isinstance(raw_path, str):
+        return None
+    if "\x00" in raw_path or "\\" in raw_path:
+        return None
+
+    norm = raw_path.strip()
+    while norm.startswith("./") or norm.startswith("/"):
+        if norm.startswith("./"):
+            norm = norm[2:]
+        elif norm.startswith("/"):
+            norm = norm[1:]
+
+    if not norm or norm.endswith("/"):
+        return None
+    segments = norm.split("/")
+    if any(seg in ("", "..") for seg in segments):
+        return None
+    return norm
+
+
+def _extract_icon_data_url(
+    zf: zipfile.ZipFile,
+    name_map: dict[str, str],
+    icon_spec: object,
+    *,
+    max_bytes: int = _MAX_ICON_BYTES,
+) -> str | None:
+    """Safely extract and encode a raster icon from a JAR archive."""
+    norm_path = _resolve_icon_spec_path(icon_spec)
+    if norm_path is None:
+        return None
+
+    entry_name = name_map.get(norm_path.lower())
+    if entry_name is None:
+        return None
+
+    try:
+        info = zf.getinfo(entry_name)
+        if info.file_size <= 0 or info.file_size > max_bytes:
+            return None
+        with zf.open(entry_name, "r") as fh:
+            raw = fh.read(max_bytes + 1)
+    except Exception:
+        return None
+
+    if len(raw) > max_bytes:
+        return None
+    return encode_safe_raster_icon_data_url(raw, max_bytes=max_bytes)
 
 
 @dataclass(frozen=True)
@@ -72,6 +186,7 @@ class ModMetadata:
     environment: str | None = None
     is_client_only: bool = False
     warning: str | None = None
+    icon_data_url: str | None = None
 
 
 _PLUGIN_SERVER_TYPES = frozenset({
@@ -368,6 +483,8 @@ def _parse_fabric_metadata(
         is_client_only = True
         warning = "Client-only mod detected — may fail or be ignored on dedicated server"
 
+    icon_data_url = _extract_icon_data_url(zf, name_map, data.get("icon"))
+
     return ModMetadata(
         mod_id=str(mod_id) if mod_id else None,
         name=str(name) if name else None,
@@ -380,6 +497,7 @@ def _parse_fabric_metadata(
         environment=environment,
         is_client_only=is_client_only,
         warning=warning,
+        icon_data_url=icon_data_url,
     )
 
 
@@ -436,6 +554,10 @@ def _parse_quilt_metadata(
         else None
     )
 
+    icon_data_url = _extract_icon_data_url(
+        zf, name_map, meta_block.get("icon") or data.get("icon")
+    )
+
     return ModMetadata(
         mod_id=str(mod_id) if mod_id else None,
         name=str(name) if name else None,
@@ -448,6 +570,7 @@ def _parse_quilt_metadata(
         environment=environment if isinstance(environment, str) else None,
         is_client_only=is_client_only,
         warning=warning,
+        icon_data_url=icon_data_url,
     )
 
 
@@ -512,6 +635,14 @@ def _parse_forge_toml_metadata(
         is_client_only = True
         warning = "Client-only mod detected — may fail or be ignored on dedicated server"
 
+    icon_spec = (
+        first_mod.get("iconFile")
+        or first_mod.get("logoFile")
+        or data.get("iconFile")
+        or data.get("logoFile")
+    )
+    icon_data_url = _extract_icon_data_url(zf, name_map, icon_spec)
+
     return ModMetadata(
         mod_id=str(mod_id) if mod_id else None,
         name=str(name) if name else None,
@@ -524,6 +655,7 @@ def _parse_forge_toml_metadata(
         environment="client" if is_client_only else "both",
         is_client_only=is_client_only,
         warning=warning,
+        icon_data_url=icon_data_url,
     )
 
 

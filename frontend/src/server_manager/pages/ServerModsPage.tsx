@@ -12,6 +12,13 @@ import {
   isPluginLoader,
 } from "@/server_manager/utils/loaderCapabilities";
 import {
+  buildCustomModIconKey,
+  loadCustomModIcons,
+  removeCustomModIcon,
+  resizeImageFileToDataUrl,
+  saveCustomModIcon,
+} from "@/server_manager/utils/customModIcons";
+import {
   usePluginsList,
   useUploadPluginOrMod,
   useToggleModState,
@@ -36,21 +43,114 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Action failed";
 }
 
-function ModIcon({ iconUrl, name }: { iconUrl?: string | null; name: string }) {
-  const [failed, setFailed] = useState(false);
-  if (iconUrl && !failed) {
-    return (
-      <img
-        src={iconUrl}
-        alt={`${name} icon`}
-        onError={() => setFailed(true)}
-        className="h-10 w-10 shrink-0 rounded-lg bg-surface-page object-cover border border-border-subtle"
-      />
-    );
-  }
+function ModIcon({
+  iconUrl,
+  customIconUrl,
+  name,
+  onSelectCustomIcon,
+  onClearCustomIcon,
+}: {
+  iconUrl?: string | null;
+  customIconUrl?: string | null;
+  name: string;
+  onSelectCustomIcon?: (file: File) => void;
+  onClearCustomIcon?: () => void;
+}) {
+  const effectiveUrl = customIconUrl ?? iconUrl ?? null;
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const failed = Boolean(effectiveUrl && failedUrl === effectiveUrl);
+
+  const handleFile = (file?: File) => {
+    if (file && onSelectCustomIcon) {
+      onSelectCustomIcon(file);
+    }
+  };
+
   return (
-    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-surface-page text-text-muted border border-border-subtle">
-      <Icon name="plugin" size={24} />
+    <div
+      className={`group relative h-10 w-10 shrink-0 rounded-lg border transition-colors ${
+        isDragOver
+          ? "border-accent-primary ring-2 ring-accent-primary/40 bg-surface-hover"
+          : "border-border-subtle bg-surface-page"
+      }`}
+      onDragOver={(e) => {
+        if (!onSelectCustomIcon) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setIsDragOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (!onSelectCustomIcon) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setIsDragOver(false);
+      }}
+      onDrop={(e) => {
+        if (!onSelectCustomIcon) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setIsDragOver(false);
+        handleFile(e.dataTransfer.files?.[0]);
+      }}
+    >
+      {effectiveUrl && !failed ? (
+        <img
+          src={effectiveUrl}
+          alt={`${name} icon`}
+          onError={() => setFailedUrl(effectiveUrl)}
+          className="h-full w-full rounded-lg object-cover"
+        />
+      ) : (
+        <div className="flex h-full w-full items-center justify-center rounded-lg text-text-muted">
+          <Icon name="plugin" size={24} />
+        </div>
+      )}
+
+      {onSelectCustomIcon && (
+        <>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            aria-label={`Upload custom icon for ${name}`}
+            className="hidden"
+            onChange={(e) => {
+              handleFile(e.target.files?.[0]);
+              e.target.value = "";
+            }}
+          />
+          <button
+            type="button"
+            title="Drop or click to set custom icon"
+            aria-label={`Set custom icon for ${name}`}
+            onClick={() => fileInputRef.current?.click()}
+            className={`absolute inset-0 flex items-center justify-center rounded-lg bg-surface-overlay text-text-inverse transition-opacity cursor-pointer ${
+              isDragOver
+                ? "opacity-100"
+                : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+            }`}
+          >
+            <Icon name="upload" size={14} />
+          </button>
+        </>
+      )}
+
+      {customIconUrl && onClearCustomIcon && (
+        <button
+          type="button"
+          title="Reset custom icon"
+          aria-label="Reset custom icon"
+          onClick={(e) => {
+            e.stopPropagation();
+            onClearCustomIcon();
+          }}
+          className="absolute -right-1.5 -top-1.5 z-10 flex h-4 w-4 items-center justify-center rounded-full border border-border-default bg-surface-card text-text-muted opacity-0 shadow-xs transition-opacity hover:text-status-danger group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
+        >
+          <Icon name="x" size={10} />
+        </button>
+      )}
     </div>
   );
 }
@@ -229,6 +329,9 @@ export function ServerModsPage() {
   const [uninstallTarget, setUninstallTarget] = useState<PluginResponse | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [isModpackWizardOpen, setIsModpackWizardOpen] = useState(false);
+  const [customIcons, setCustomIcons] = useState<Record<string, string>>(() =>
+    loadCustomModIcons(),
+  );
 
   const modServers = useMemo(
     () => (servers ?? []).filter((s) => getServerCapabilities(s.server_type).supportsMods),
@@ -383,6 +486,21 @@ export function ServerModsPage() {
       },
       onSettled: () => setUninstallTarget(null),
     });
+  }
+
+  async function handleSelectCustomIcon(mod: PluginResponse, file: File) {
+    try {
+      const dataUrl = await resizeImageFileToDataUrl(file, 64);
+      const key = buildCustomModIconKey(effectiveServerId, mod);
+      setCustomIcons(saveCustomModIcon(key, dataUrl));
+    } catch (err) {
+      toast("error", "Invalid icon", errorMessage(err));
+    }
+  }
+
+  function handleClearCustomIcon(mod: PluginResponse) {
+    const key = buildCustomModIconKey(effectiveServerId, mod);
+    setCustomIcons(removeCustomModIcon(key));
   }
 
   const filteredMods = useMemo(() => {
@@ -634,14 +752,22 @@ export function ServerModsPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border-subtle">
-                  {paginatedMods.map((m) => (
+                  {paginatedMods.map((m) => {
+                    const customIconKey = buildCustomModIconKey(effectiveServerId, m);
+                    return (
                     <tr
                       key={m.plugin_id}
                       className="hover:bg-surface-hover/50 transition-colors"
                     >
                       <td className="px-4 py-3">
                         <div className="flex items-start gap-3">
-                          <ModIcon iconUrl={m.icon_url} name={m.name} />
+                          <ModIcon
+                            iconUrl={m.icon_url}
+                            customIconUrl={customIcons[customIconKey]}
+                            name={m.name}
+                            onSelectCustomIcon={(file) => void handleSelectCustomIcon(m, file)}
+                            onClearCustomIcon={() => handleClearCustomIcon(m)}
+                          />
                           <div>
                             <div className="flex flex-wrap items-center gap-2">
                               <p className="font-medium text-text-primary">{m.name}</p>
@@ -697,7 +823,8 @@ export function ServerModsPage() {
                         </button>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
 

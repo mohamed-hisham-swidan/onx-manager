@@ -14,7 +14,9 @@ import contextlib
 import hashlib
 import os
 import re
+import threading
 import uuid
+from collections import OrderedDict
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -59,6 +61,7 @@ from app.modules.plugin.infrastructure.addon_fs import (
     sanitize_addon_filename,
 )
 from app.modules.plugin.infrastructure.jar_metadata_parser import (
+    ModMetadata,
     parse_jar_metadata,
     validate_addon_jar,
 )
@@ -86,6 +89,63 @@ from app.modules.versioning.infrastructure.git_runner import GitRunner
 
 _SHA1_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _SHA512_RE = re.compile(r"^[0-9a-f]{128}\Z")
+_JAR_META_CACHE_MAX = 2048
+_JAR_META_CACHE: OrderedDict[tuple[str, str], ModMetadata] = OrderedDict()
+_JAR_SECONDARY_HASH_CACHE: OrderedDict[str, tuple[str, str]] = OrderedDict()
+_JAR_META_CACHE_LOCK = threading.Lock()
+
+
+def clear_jar_metadata_cache() -> None:
+    """Clear the bounded SHA-256 JAR metadata and secondary hash LRU caches."""
+    with _JAR_META_CACHE_LOCK:
+        _JAR_META_CACHE.clear()
+        _JAR_SECONDARY_HASH_CACHE.clear()
+
+
+def _get_cached_jar_metadata(key: tuple[str, str]) -> ModMetadata | None:
+    with _JAR_META_CACHE_LOCK:
+        meta = _JAR_META_CACHE.get(key)
+        if meta is not None:
+            _JAR_META_CACHE.move_to_end(key)
+        return meta
+
+
+def _set_cached_jar_metadata(key: tuple[str, str], meta: ModMetadata) -> None:
+    with _JAR_META_CACHE_LOCK:
+        _JAR_META_CACHE[key] = meta
+        _JAR_META_CACHE.move_to_end(key)
+        while len(_JAR_META_CACHE) > _JAR_META_CACHE_MAX:
+            _JAR_META_CACHE.popitem(last=False)
+
+
+def _get_or_compute_secondary_hashes(
+    sha256: str,
+    *,
+    raw_bytes: bytes | None = None,
+    cas: ArtifactCas | None = None,
+) -> tuple[str | None, str | None]:
+    with _JAR_META_CACHE_LOCK:
+        cached = _JAR_SECONDARY_HASH_CACHE.get(sha256)
+        if cached is not None:
+            _JAR_SECONDARY_HASH_CACHE.move_to_end(sha256)
+            return cached
+
+    sha512_hex: str | None = None
+    sha1_hex: str | None = None
+    if raw_bytes is not None:
+        sha512_hex = hashlib.sha512(raw_bytes).hexdigest()
+        sha1_hex = hashlib.sha1(raw_bytes).hexdigest()
+    elif cas is not None and cas.has(sha256):
+        with contextlib.suppress(Exception):
+            sha512_hex, sha1_hex, _ = cas.compute_blob_hashes(sha256)
+
+    if sha512_hex and sha1_hex:
+        with _JAR_META_CACHE_LOCK:
+            _JAR_SECONDARY_HASH_CACHE[sha256] = (sha512_hex, sha1_hex)
+            _JAR_SECONDARY_HASH_CACHE.move_to_end(sha256)
+            while len(_JAR_SECONDARY_HASH_CACHE) > _JAR_META_CACHE_MAX:
+                _JAR_SECONDARY_HASH_CACHE.popitem(last=False)
+    return sha512_hex, sha1_hex
 
 
 def branch_plugin_id(server_id: str, branch_name: str, relpath: str) -> str:
@@ -331,29 +391,39 @@ def _parse_jar_from_cas_or_worktree(
     sha256: str,
     *,
     preferred_server_type: str | None = None,
-):
+) -> ModMetadata | None:
+    cache_key = (sha256, preferred_server_type or "")
+    cached = _get_cached_jar_metadata(cache_key)
+    if cached is not None:
+        return cached
+
+    meta: ModMetadata | None = None
     if cas.has(sha256):
         with contextlib.suppress(Exception), cas.open_blob(sha256) as fh:
-            return parse_jar_metadata(
+            meta = parse_jar_metadata(
                 fh.read(),
                 preferred_server_type=preferred_server_type,
             )
-    with contextlib.suppress(Exception):
-        fd = open_safe_path_fd(str(worktree), relpath, flags=os.O_RDONLY)
-        try:
-            chunks: list[bytes] = []
-            while True:
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return parse_jar_metadata(
-                b"".join(chunks),
-                preferred_server_type=preferred_server_type,
-            )
-        finally:
-            os.close(fd)
-    return None
+    if meta is None:
+        with contextlib.suppress(Exception):
+            fd = open_safe_path_fd(str(worktree), relpath, flags=os.O_RDONLY)
+            try:
+                chunks: list[bytes] = []
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                meta = parse_jar_metadata(
+                    b"".join(chunks),
+                    preferred_server_type=preferred_server_type,
+                )
+            finally:
+                os.close(fd)
+
+    if meta is not None:
+        _set_cached_jar_metadata(cache_key, meta)
+    return meta
 
 
 def _write_branch_lockfile(worktree: Path, lockfile: LockfileV21) -> None:
@@ -451,6 +521,11 @@ def list_branch_plugins(
         mod_id = meta.mod_id if meta else None
         warning = meta.warning if meta else None
         deps = list(meta.dependencies) if meta and meta.dependencies else []
+        icon_url = meta.icon_data_url if meta else None
+        sha512_val = entry.sha512
+        sha1_val = entry.sha1
+        if not icon_url and not entry.project_id and not sha512_val and not sha1_val:
+            sha512_val, sha1_val = _get_or_compute_secondary_hashes(entry.sha256, cas=cas)
 
         results.append(
             {
@@ -476,13 +551,16 @@ def list_branch_plugins(
                 "external_version_id": entry.version_id,
                 "external_url": None,
                 "checksum": entry.sha256,
-                "icon_url": None,
+                "icon_url": icon_url,
                 "loader": loader,
                 "mod_id": mod_id,
                 "is_disabled_on_disk": is_disabled,
                 "warning": warning,
                 "branch_name": branch_name,
                 "is_committed": is_committed,
+                "_sha256": entry.sha256,
+                "_sha512": sha512_val,
+                "_sha1": sha1_val,
             }
         )
 
@@ -492,12 +570,22 @@ def list_branch_plugins(
         filename = Path(rel).name
         is_disabled = filename.lower().endswith(".jar.disabled")
         digest = hashlib.sha256(raw_bytes).hexdigest()
-        meta = None
-        with contextlib.suppress(Exception):
-            meta = parse_jar_metadata(
-                raw_bytes,
-                preferred_server_type=server.server_type.value,
-            )
+        server_type_str = server.server_type.value or ""
+        cache_key = (digest, server_type_str)
+        meta = _get_cached_jar_metadata(cache_key)
+        if meta is None:
+            with contextlib.suppress(Exception):
+                meta = parse_jar_metadata(
+                    raw_bytes,
+                    preferred_server_type=server.server_type.value,
+                )
+            if meta is not None:
+                _set_cached_jar_metadata(cache_key, meta)
+        icon_url = meta.icon_data_url if meta else None
+        sha512_val: str | None = None
+        sha1_val: str | None = None
+        if not icon_url:
+            sha512_val, sha1_val = _get_or_compute_secondary_hashes(digest, raw_bytes=raw_bytes)
         display_name = (meta.name if meta and meta.name else None) or (
             meta.mod_id if meta and meta.mod_id else None
         ) or filename.removesuffix(".jar.disabled").removesuffix(".jar")
@@ -521,13 +609,16 @@ def list_branch_plugins(
                 "external_version_id": None,
                 "external_url": None,
                 "checksum": digest,
-                "icon_url": None,
+                "icon_url": icon_url,
                 "loader": meta.loader if meta else lockfile.loader.id,
                 "mod_id": meta.mod_id if meta else None,
                 "is_disabled_on_disk": is_disabled,
                 "warning": meta.warning if meta else None,
                 "branch_name": branch_name,
                 "is_committed": False,
+                "_sha256": digest,
+                "_sha512": sha512_val,
+                "_sha1": sha1_val,
             }
         )
 
