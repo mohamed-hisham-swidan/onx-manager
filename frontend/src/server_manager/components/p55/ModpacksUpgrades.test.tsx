@@ -471,6 +471,70 @@ describe("ModpackInstallWizardModal", () => {
     expect(screen.getByText("1 server files installed, 1 extra files added.")).toBeInTheDocument();
   });
 
+  it("sends active branch, renders target branch badge, and invalidates branch queries", async () => {
+    const user = userEvent.setup();
+    mockApi.inspectModpack.mockResolvedValue(INSPECTION);
+    mockApi.installModpack.mockResolvedValue({
+      server_id: "srv-p55",
+      upgrade_id: "upgrade-br-1",
+      status: "confirmed",
+      mc_version: "1.21.4",
+      loader_id: "fabric",
+      loader_version: "0.16.9",
+      lec_key: "fabric/1.21.4/0.16.9/1.0.1",
+      files_installed: 1,
+      base_overrides_count: 1,
+      commit_sha: "branch-sha-1",
+      operation_id: null,
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <ModpackInstallWizardModal
+            serverId="srv-p55"
+            branch="add_modback"
+            isOpen
+            onClose={vi.fn()}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await user.upload(
+      screen.getByTestId("modpack-file-input"),
+      new File(["archive"], "pack.mrpack", { type: "application/zip" }),
+    );
+    await user.click(screen.getByTestId("inspect-modpack-btn"));
+
+    expect(await screen.findByTestId("modpack-target-branch")).toHaveTextContent(
+      "Target branch: add_modback",
+    );
+
+    await user.click(screen.getByTestId("confirm-install-modpack-btn"));
+    await waitFor(() =>
+      expect(mockApi.installModpack).toHaveBeenCalledWith("srv-p55", {
+        staged_pack_id: "staged-pack-1",
+        branch: "add_modback",
+        build_lec: false,
+        async_mode: false,
+      }),
+    );
+
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["plugins", "list", "srv-p55", "add_modback"],
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["versioning", "branches", "srv-p55"],
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["versioning", "branch-runtime", "srv-p55", "add_modback"],
+    });
+  });
+
   it("renders the CurseForge API key callout with a deep link on 409", async () => {
     const user = userEvent.setup();
     mockApi.inspectModpack.mockRejectedValue(

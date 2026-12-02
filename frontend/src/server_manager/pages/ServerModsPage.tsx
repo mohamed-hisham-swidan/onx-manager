@@ -752,6 +752,7 @@ export function ServerModsPage() {
       {effectiveServerId && supportsModpacks && (
         <ModpackInstallWizardModal
           serverId={effectiveServerId}
+          branch={activeBranch}
           isOpen={isModpackWizardOpen}
           onClose={() => setIsModpackWizardOpen(false)}
         />

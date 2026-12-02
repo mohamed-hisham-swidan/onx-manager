@@ -5246,6 +5246,70 @@ class TestBranchRuntimeEngineAndLifecycle:
 
     @POSIX_ONLY
     @pytest.mark.asyncio
+    async def test_stopped_branch_runtime_reexports_when_commit_changes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.versioning.infrastructure.git_branches import GitBranchService
+        from app.modules.versioning.infrastructure.git_save_commit import GitSaveCommitService
+
+        layout, server_root, lockfile = await self._setup_runtime_env(tmp_path, monkeypatch)
+        p1, p2 = _big_headroom()
+        with p1, p2:
+            svc = BranchRuntimeService(
+                layout,
+                session_factory=database.session_factory,
+                engine=database._engine,
+                docker_runner=self._make_docker_runner(),
+            )
+            first = await svc.start_branch_runtime(
+                BranchStartRequest(
+                    server_id="srv-1",
+                    server_root=server_root,
+                    branch_name="dev",
+                    server_mode="advanced",
+                    server_provider="docker",
+                    lockfile=lockfile,
+                    max_concurrent_branch_runs=3,
+                )
+            )
+            await svc.stop_branch_runtime(
+                "srv-1",
+                server_root,
+                "dev",
+                runtime_id=first.runtime_id,
+            )
+
+            # Commit a new modpack config override onto 'dev' while container is stopped
+            br_info = GitBranchService(layout).get_branch("srv-1", server_root, "dev")
+            assert br_info is not None and br_info.worktree_path is not None
+            cfg_path = br_info.worktree_path / "config" / "modpack-added.toml"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text("enabled = true\n", encoding="utf-8")
+            save_res = GitSaveCommitService(layout).save(
+                "srv-1", server_root, "dev", "Add modpack config override"
+            )
+            assert save_res.commit_id != first.commit_sha
+
+            # Starting 'dev' again must re-export from the new commit instead of resuming stale
+            second = await svc.start_branch_runtime(
+                BranchStartRequest(
+                    server_id="srv-1",
+                    server_root=server_root,
+                    branch_name="dev",
+                    server_mode="advanced",
+                    server_provider="docker",
+                    lockfile=lockfile,
+                    max_concurrent_branch_runs=3,
+                )
+            )
+            assert second.runtime_id != first.runtime_id
+            assert second.commit_sha == save_res.commit_id
+            exported_cfg = Path(second.export_path) / "config" / "modpack-added.toml"
+            assert exported_cfg.is_file()
+            assert exported_cfg.read_text(encoding="utf-8") == "enabled = true\n"
+
+    @POSIX_ONLY
+    @pytest.mark.asyncio
     async def test_d8_secret_injection_rollback_on_start_failure_and_save_template_states(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

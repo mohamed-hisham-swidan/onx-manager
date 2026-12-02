@@ -1,4 +1,4 @@
-"""Pydantic schemas for Modpacks, 1-Click Safe Upgrades, Loader Cache, and CurseForge integration."""
+"""Pydantic schemas for Modpacks, 1-Click Safe Upgrades, LEC, and CurseForge."""
 
 from __future__ import annotations
 
@@ -174,10 +174,31 @@ class ModpackInstallRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     staged_pack_id: str = Field(..., min_length=1, max_length=64)
+    branch: str | None = Field(default=None, min_length=1, max_length=128)
     lec_key: str | None = Field(default=None, min_length=3, max_length=256)
     build_lec: bool = False
     fabric_installer_version: str = Field(default="1.0.1", min_length=1, max_length=64)
     async_mode: bool = False
+
+    @field_validator("branch")
+    @classmethod
+    def _validate_branch(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if (
+            stripped.startswith("-")
+            or stripped.startswith("/")
+            or stripped.endswith("/")
+            or stripped.endswith(".")
+            or ".." in stripped
+            or "@{" in stripped
+            or any(ord(ch) < 32 or ord(ch) == 127 or ch in " ~^:?*[]\\" for ch in stripped)
+        ):
+            raise ValueError(f"Invalid branch name: {stripped!r}")
+        return stripped
 
     @field_validator("lec_key")
     @classmethod

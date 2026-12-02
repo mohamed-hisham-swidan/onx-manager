@@ -52,7 +52,10 @@ from app.core.allowlist import classify, open_safe_path_fd, validate_canonical_r
 from app.core.config import AppSettings
 from app.core.event_bus import EventBus
 from app.core.exceptions import (
+    BranchProtectedError,
+    BranchRuntimeActiveError,
     CasUnsupportedPlatformError,
+    ConflictError,
     CurseForgeApiKeyMissingError,
     DownloadError,
     InfrastructureError,
@@ -107,8 +110,11 @@ from app.modules.versioning.domain.events import (
     UpgradeTestStartedEvent,
 )
 from app.modules.versioning.domain.lockfile import (
+    EnvServer,
     LoaderRef,
+    LockfileFile,
     LockfileV21,
+    Origin,
     dump_lockfile,
     parse_lec_key,
 )
@@ -140,7 +146,10 @@ from app.modules.versioning.infrastructure.lec_store import (
 from app.modules.versioning.infrastructure.lec_store import (
     _unix_args_relpath as lec_unix_args_relpath,
 )
-from app.modules.versioning.infrastructure.models import LoaderEnvCacheEntryModel
+from app.modules.versioning.infrastructure.models import (
+    LoaderEnvCacheEntryModel,
+    ServerBranchModel,
+)
 from app.modules.versioning.infrastructure.modpack_parser import (
     InstallPlan,
     InstallPlanFile,
@@ -1178,6 +1187,205 @@ def _sanitize_install_plan_class_b(
     return updated_plan, sanitized_override_blobs, sanitized_downloaded, warnings, True
 
 
+def _is_no_changes_to_commit_error(exc: ConflictError) -> bool:
+    return "no changes to commit" in str(exc).lower()
+
+
+async def _enforce_main_branch_protection(server_id: str) -> None:
+    """Reject explicit direct modpack installs targeting a protected 'main' branch."""
+    async with database.session_factory() as session:
+        res = await session.execute(
+            select(ServerBranchModel).where(
+                ServerBranchModel.server_id == server_id,
+                ServerBranchModel.name == "main",
+            )
+        )
+        main_row = res.scalars().first()
+    if main_row is None:
+        return
+    is_protected = bool(getattr(main_row, "is_protected", False))
+    policy = getattr(main_row, "protection_policy", None)
+    allow_direct = (
+        bool(policy.get("allow_direct_commit", False))
+        if isinstance(policy, dict)
+        else False
+    )
+    if is_protected and not allow_direct:
+        raise BranchProtectedError(
+            "Direct modpack installation onto protected branch 'main' is forbidden. "
+            "Switch to a working branch first."
+        )
+
+
+def _validate_working_branch_target(
+    layout: HostStateLayout,
+    *,
+    server_id: str,
+    server_root: Path,
+    branch_name: str,
+) -> Any:
+    branch_service = GitBranchService(layout)
+    branch_info = branch_service.get_branch(server_id, server_root, branch_name)
+    if branch_info is None:
+        raise NotFoundError(f"Branch '{branch_name}' not found for server '{server_id}'")
+    if branch_info.worktree_path is None or not branch_info.worktree_path.is_dir():
+        raise ValidationError(
+            f"Working branch '{branch_name}' has no active worktree",
+            field="branch",
+        )
+    if getattr(branch_info, "worktree_locked", False):
+        raise BranchRuntimeActiveError(
+            f"Cannot install modpack onto branch '{branch_name}' while its branch container "
+            "is running. Stop the branch container first."
+        )
+    return branch_info
+
+
+def _commit_advanced_modpack_to_branch(
+    layout: HostStateLayout,
+    *,
+    server_id: str,
+    server_root: Path,
+    branch_name: str,
+    lockfile: LockfileV21,
+    class_b_blobs: dict[str, bytes],
+    version_label: str,
+) -> tuple[str, list[str], bool]:
+    branch_info = _validate_working_branch_target(
+        layout,
+        server_id=server_id,
+        server_root=server_root,
+        branch_name=branch_name,
+    )
+    save_service = GitSaveCommitService(layout)
+    worktree = branch_info.worktree_path
+    assert worktree is not None
+    for relpath, data in sorted(class_b_blobs.items()):
+        _write_safe_file(worktree, relpath, data)
+    _write_safe_file(worktree, "onx-jars.lock.json", dump_lockfile(lockfile))
+
+    try:
+        save_res = save_service.save(
+            server_id,
+            server_root,
+            branch_name,
+            f"Install modpack {version_label[:120]}",
+            strict_config_parse=False,
+        )
+    except ConflictError as exc:
+        if _is_no_changes_to_commit_error(exc):
+            return branch_info.sha, [], True
+        raise
+    return save_res.commit_id, list(save_res.warnings), False
+
+
+async def _resolve_server_jar_entry_for_modpack(
+    layout: HostStateLayout,
+    *,
+    server_id: str,
+    server_root: Path,
+    plan: InstallPlan,
+    cas: ArtifactCas,
+    upgrade_service: ModpackUpgradeService,
+    extra_hosts: Iterable[str],
+    effective_lec_key: str | None,
+    target_branch: str | None,
+) -> LockfileFile | None:
+    """Ensure jar-booted loaders include a valid CAS ``server.jar``."""
+    loader_id = (plan.loader_id or "").strip().lower()
+    if loader_id not in {"fabric", "paper", "purpur", "vanilla"}:
+        return None
+    if any(f.path.casefold() == "server.jar" for f in plan.files) or any(
+        o.path.casefold() == "server.jar" for o in plan.overrides
+    ):
+        return None
+
+    existing_lockfile: LockfileV21 | None = None
+    if target_branch:
+        with contextlib.suppress(Exception):
+            from app.modules.plugin.application.branch_plugins import (
+                resolve_branch_lockfile,
+            )
+
+            existing_lockfile = resolve_branch_lockfile(
+                server_id, server_root, target_branch, layout=layout
+            )
+    if existing_lockfile is None:
+        with contextlib.suppress(Exception):
+            existing_lockfile = LockfileService(layout).read(server_id)
+
+    existing_server_jar: LockfileFile | None = None
+    same_mc_and_loader = False
+    exact_match = False
+    if existing_lockfile is not None:
+        existing_server_jar = next(
+            (f for f in existing_lockfile.files if f.path.casefold() == "server.jar"),
+            None,
+        )
+        same_mc_and_loader = (
+            existing_lockfile.mc == plan.mc_version
+            and existing_lockfile.loader.id.strip().lower() == loader_id
+        )
+        exact_match = (
+            same_mc_and_loader
+            and existing_lockfile.loader.version == plan.loader_version
+        )
+
+    if exact_match and existing_server_jar is not None and cas.has(existing_server_jar.sha256):
+        return existing_server_jar
+
+    # If a ready Fabric LEC already cached the launcher jar for this exact MC+loader,
+    # ingest it into CAS directly without a network fetch.
+    if loader_id == "fabric" and effective_lec_key:
+        lec_fabric_dir = layout.lec / effective_lec_key / ".fabric" / "server"
+        if lec_fabric_dir.is_dir():
+            for cand in sorted(lec_fabric_dir.glob("fabric-server-mc.*.jar")):
+                if cand.is_file() and not cand.is_symlink():
+                    data = cand.read_bytes()
+                    sha256 = cas.put_bytes(data)
+                    return LockfileFile(
+                        path="server.jar",
+                        sha256=sha256,
+                        size=len(data),
+                        optional=False,
+                        env_server=EnvServer.REQUIRED,
+                        origin=Origin.USER,
+                        sha512=hashlib.sha512(data).hexdigest(),
+                        sha1=hashlib.sha1(data).hexdigest(),
+                    )
+
+    try:
+        return await upgrade_service._ensure_target_server_jar(
+            target_mc=plan.mc_version,
+            target_loader=LoaderRef(id=loader_id, version=plan.loader_version),
+            extra_allowed_hosts=extra_hosts,
+        )
+    except Exception as exc:
+        if (
+            same_mc_and_loader
+            and existing_server_jar is not None
+            and cas.has(existing_server_jar.sha256)
+        ):
+            logger.warning(
+                "Could not fetch server.jar for %s %s (%s: %s); reusing existing %s %s server.jar",
+                loader_id,
+                plan.mc_version,
+                type(exc).__name__,
+                exc,
+                existing_lockfile.loader.id if existing_lockfile else loader_id,
+                existing_lockfile.mc if existing_lockfile else plan.mc_version,
+            )
+            return existing_server_jar
+        logger.warning(
+            "Could not resolve server.jar for %s %s (%s: %s); skipping server.jar entry",
+            loader_id,
+            plan.mc_version,
+            type(exc).__name__,
+            exc,
+        )
+        return None
+
+
 def _commit_advanced_modpack_install(
     layout: HostStateLayout,
     *,
@@ -1228,13 +1436,18 @@ def _commit_advanced_modpack_install(
             _write_safe_file(worktree, relpath, data)
         _write_safe_file(worktree, "onx-jars.lock.json", dump_lockfile(lockfile))
 
-        save_res = save_service.save(
-            server_id,
-            server_root,
-            install_branch,
-            f"Install modpack {version_label[:120]}",
-            strict_config_parse=False,
-        )
+        try:
+            save_res = save_service.save(
+                server_id,
+                server_root,
+                install_branch,
+                f"Install modpack {version_label[:120]}",
+                strict_config_parse=False,
+            )
+        except ConflictError as exc:
+            if _is_no_changes_to_commit_error(exc):
+                return main_branch.sha, []
+            raise
         merge_res = merge_service.merge(
             server_id,
             server_root,
@@ -1671,6 +1884,23 @@ async def install_modpack(
         raise ValidationError("Server root path is not configured", field="root_path")
     server_root = Path(os.path.abspath(str(raw_root)))
 
+    target_branch = body.branch
+    is_working_branch_install = (
+        server_mode == "advanced"
+        and target_branch is not None
+        and target_branch != "main"
+    )
+    if server_mode == "advanced" and target_branch == "main":
+        await _enforce_main_branch_protection(server_id)
+    elif is_working_branch_install and target_branch is not None:
+        await asyncio.to_thread(
+            _validate_working_branch_target,
+            layout,
+            server_id=server_id,
+            server_root=server_root,
+            branch_name=target_branch,
+        )
+
     row_raw = await upgrade_service._upgrade_repo.get(body.staged_pack_id)
     row = cast(Any, row_raw)
     if row is None or str(row.server_id) != server_id or not row.plan_json:
@@ -1685,12 +1915,15 @@ async def install_modpack(
     staged_dir = _staged_pack_dir(layout, server_id, body.staged_pack_id)
     actor_id = _actor_id_from_user(current_user)
     op_service = get_operation_service(event_bus)
+    op_metadata: dict[str, Any] = {"staged_pack_id": body.staged_pack_id}
+    if target_branch is not None:
+        op_metadata["branch"] = target_branch
     op = await op_service.create_operation(
         type=OperationType.MODPACK_INSTALL.value,
         target_type="server",
         target_id=server_id,
         actor_id=actor_id,
-        metadata={"staged_pack_id": body.staged_pack_id},
+        metadata=op_metadata,
         initial_steps=[
             {
                 "step_id": "INSTALL_MODPACK",
@@ -1945,8 +2178,24 @@ async def install_modpack(
 
             await _emit_progress(
                 85.0,
-                "Writing verified mods and overrides to server directory...",
+                (
+                    f"Committing verified mods and overrides to branch '{target_branch}'..."
+                    if is_working_branch_install
+                    else "Writing verified mods and overrides to server directory..."
+                ),
                 context={"stage": "writing"},
+            )
+
+            server_jar_entry = await _resolve_server_jar_entry_for_modpack(
+                layout,
+                server_id=server_id,
+                server_root=server_root,
+                plan=current_plan,
+                cas=cas,
+                upgrade_service=upgrade_service,
+                extra_hosts=extra_hosts,
+                effective_lec_key=effective_lec_key,
+                target_branch=target_branch,
             )
 
             lockfile = build_lockfile_from_install_plan(
@@ -1955,10 +2204,8 @@ async def install_modpack(
                 downloaded_files=downloaded,
                 override_blobs=override_blobs,
                 lec_key=effective_lec_key,
+                extra_files=(server_jar_entry,) if server_jar_entry is not None else (),
             )
-
-            server_root.mkdir(parents=True, exist_ok=True)
-            LockfileService(layout).write(server_id, lockfile)
 
             class_b_blobs: dict[str, bytes] = {}
             for override in current_plan.overrides:
@@ -1967,37 +2214,35 @@ async def install_modpack(
                 blob = override_blobs.get(override.path)
                 if blob is not None:
                     class_b_blobs[override.path] = blob
-                    _write_safe_file(server_root, override.path, blob)
-
-            CleanExportService(layout, cas=cas)._materialize_class_a(
-                server_root, lockfile
-            )
-            if lockfile.lec is not None:
-                lec_store.attach_to_target(lockfile.lec.key, server_root)
-            elif loader_or_mc_changed:
-                _prune_stale_loader_dirs(server_root, target_unix_args_rel)
-            _write_safe_file(
-                server_root,
-                ".onx-manager/onx-jars.lock.json",
-                dump_lockfile(lockfile),
-            )
 
             commit_sha: str | None = None
-            if server_mode == "advanced":
-                commit_sha, commit_warnings = await asyncio.to_thread(
-                    _commit_advanced_modpack_install,
+            if is_working_branch_install:
+                assert target_branch is not None
+                commit_sha, commit_warnings, idempotent = await asyncio.to_thread(
+                    _commit_advanced_modpack_to_branch,
                     layout,
                     server_id=server_id,
                     server_root=server_root,
-                    staged_pack_id=body.staged_pack_id,
+                    branch_name=target_branch,
                     lockfile=lockfile,
                     class_b_blobs=class_b_blobs,
                     version_label=current_plan.version_label,
                 )
+                if idempotent:
+                    await _emit_progress(
+                        95.0,
+                        (
+                            f"Modpack files already match branch '{target_branch}'; "
+                            "no new commit required"
+                        ),
+                        level="info",
+                        context={"stage": "committing", "idempotent": True},
+                    )
                 for warn_msg in commit_warnings:
                     logger.warning(
-                        "modpack_install_commit_warning server_id=%s detail=%s",
+                        "modpack_install_commit_warning server_id=%s branch=%s detail=%s",
                         server_id,
+                        target_branch,
                         warn_msg,
                     )
                     await _emit_progress(
@@ -2006,73 +2251,119 @@ async def install_modpack(
                         level="warning",
                         context={"stage": "committing"},
                     )
+            else:
+                server_root.mkdir(parents=True, exist_ok=True)
+                LockfileService(layout).write(server_id, lockfile)
 
-            async with database.session_factory() as session:
-                srv = await _load_server(session, server_id)
-                writable_srv = cast(Any, srv)
-                writable_srv.minecraft_version = current_plan.mc_version
-                writable_srv.server_type = current_plan.loader_id
-                if server_mode == "simple":
-                    existing_lc: dict[str, Any] = {}
-                    raw_lc = getattr(writable_srv, "launch_config_json", None)
-                    if isinstance(raw_lc, str) and raw_lc.strip():
-                        with contextlib.suppress(ValueError, TypeError):
-                            parsed_lc = json.loads(raw_lc)
-                            if isinstance(parsed_lc, dict):
-                                existing_lc = parsed_lc
-                    if (
-                        target_unix_args_rel
-                        and (server_root / target_unix_args_rel).is_file()
-                    ):
-                        existing_lc["java_executable"] = existing_lc.get(
-                            "java_executable", "java"
+                for relpath, blob in class_b_blobs.items():
+                    _write_safe_file(server_root, relpath, blob)
+
+                CleanExportService(layout, cas=cas)._materialize_class_a(
+                    server_root, lockfile
+                )
+                if lockfile.lec is not None:
+                    lec_store.attach_to_target(lockfile.lec.key, server_root)
+                elif loader_or_mc_changed:
+                    _prune_stale_loader_dirs(server_root, target_unix_args_rel)
+                _write_safe_file(
+                    server_root,
+                    ".onx-manager/onx-jars.lock.json",
+                    dump_lockfile(lockfile),
+                )
+
+                if server_mode == "advanced":
+                    commit_sha, commit_warnings = await asyncio.to_thread(
+                        _commit_advanced_modpack_install,
+                        layout,
+                        server_id=server_id,
+                        server_root=server_root,
+                        staged_pack_id=body.staged_pack_id,
+                        lockfile=lockfile,
+                        class_b_blobs=class_b_blobs,
+                        version_label=current_plan.version_label,
+                    )
+                    for warn_msg in commit_warnings:
+                        logger.warning(
+                            "modpack_install_commit_warning server_id=%s detail=%s",
+                            server_id,
+                            warn_msg,
                         )
-                        existing_lc["startup_command"] = [
-                            "java",
-                            "@user_jvm_args.txt",
-                            f"@{target_unix_args_rel}",
-                            "nogui",
-                        ]
-                        existing_lc.setdefault("startup_jar", "server.jar")
-                        existing_lc.setdefault("jvm_flags", [])
-                        existing_lc.setdefault("environment", {})
-                        existing_lc.setdefault("working_directory", "")
-                        writable_srv.launch_config_json = json.dumps(existing_lc)
-                    elif (
-                        current_plan.loader_id not in ("forge", "neoforge", "quilt")
-                        and existing_lc
-                    ):
-                        existing_lc.pop("startup_command", None)
-                        writable_srv.launch_config_json = json.dumps(existing_lc)
-                    elif loader_or_mc_changed and existing_lc:
-                        # Avoid booting a stale wrong-version unix_args.txt from an earlier loader
-                        existing_lc["startup_command"] = None
-                        writable_srv.launch_config_json = json.dumps(existing_lc)
-                await session.commit()
+                        await _emit_progress(
+                            92.0,
+                            warn_msg,
+                            level="warning",
+                            context={"stage": "committing"},
+                        )
 
-            if server_mode == "simple":
-                try:
-                    from app.modules.plugin.application.commands.reconcile_plugins import (
-                        ReconcilePluginsCommand,
-                        ReconcilePluginsHandler,
-                    )
+                async with database.session_factory() as session:
+                    srv = await _load_server(session, server_id)
+                    writable_srv = cast(Any, srv)
+                    writable_srv.minecraft_version = current_plan.mc_version
+                    writable_srv.server_type = current_plan.loader_id
+                    if server_mode == "simple":
+                        existing_lc: dict[str, Any] = {}
+                        raw_lc = getattr(writable_srv, "launch_config_json", None)
+                        if isinstance(raw_lc, str) and raw_lc.strip():
+                            with contextlib.suppress(ValueError, TypeError):
+                                parsed_lc = json.loads(raw_lc)
+                                if isinstance(parsed_lc, dict):
+                                    existing_lc = parsed_lc
+                        if (
+                            target_unix_args_rel
+                            and (server_root / target_unix_args_rel).is_file()
+                        ):
+                            existing_lc["java_executable"] = existing_lc.get(
+                                "java_executable", "java"
+                            )
+                            existing_lc["startup_command"] = [
+                                "java",
+                                "@user_jvm_args.txt",
+                                f"@{target_unix_args_rel}",
+                                "nogui",
+                            ]
+                            existing_lc.setdefault("startup_jar", "server.jar")
+                            existing_lc.setdefault("jvm_flags", [])
+                            existing_lc.setdefault("environment", {})
+                            existing_lc.setdefault("working_directory", "")
+                            writable_srv.launch_config_json = json.dumps(existing_lc)
+                        elif (
+                            current_plan.loader_id not in ("forge", "neoforge", "quilt")
+                            and existing_lc
+                        ):
+                            existing_lc.pop("startup_command", None)
+                            writable_srv.launch_config_json = json.dumps(existing_lc)
+                        elif loader_or_mc_changed and existing_lc:
+                            # Avoid booting a stale wrong-version unix_args.txt
+                            existing_lc["startup_command"] = None
+                            writable_srv.launch_config_json = json.dumps(existing_lc)
+                    await session.commit()
 
-                    await ReconcilePluginsHandler(
-                        event_bus,
-                        modrinth_client=upgrade_service._modrinth_client,
-                    ).handle(ReconcilePluginsCommand(server_id=server_id))
-                except Exception as exc:
-                    logger.debug(
-                        "Post-modpack plugin reconciliation skipped (%s: %s)",
-                        type(exc).__name__,
-                        exc,
-                    )
+                if server_mode == "simple":
+                    try:
+                        from app.modules.plugin.application.commands.reconcile_plugins import (
+                            ReconcilePluginsCommand,
+                            ReconcilePluginsHandler,
+                        )
+
+                        await ReconcilePluginsHandler(
+                            event_bus,
+                            modrinth_client=upgrade_service._modrinth_client,
+                        ).handle(ReconcilePluginsCommand(server_id=server_id))
+                    except Exception as exc:
+                        logger.debug(
+                            "Post-modpack plugin reconciliation skipped (%s: %s)",
+                            type(exc).__name__,
+                            exc,
+                        )
 
             update_fields: dict[str, Any] = {
                 "target_lec_key": effective_lec_key,
-                "target_main_sha": commit_sha,
                 "confirmed_at": _utcnow(),
             }
+            if is_working_branch_install:
+                update_fields["upgrade_branch"] = target_branch
+            else:
+                update_fields["target_main_sha"] = commit_sha
             if dropped_client_jars or sanitized_plan_mutated:
                 update_fields["plan_json"] = cast(
                     dict[str, Any], current_plan.to_dict()

@@ -343,6 +343,46 @@ def _ephemeral_class_c_overlay(
                 staging_dir.unlink(missing_ok=True)
 
 
+def _needs_fresh_export_for_stopped_runtime(
+    runtime: ServerRuntimeModel,
+    export_root: Path | None,
+    *,
+    commit_sha: str | None,
+    lockfile: Any,
+) -> bool:
+    """Return True when a stopped branch container's export is stale and must be re-exported."""
+    if export_root is None or not export_root.is_dir():
+        return True
+    prev_commit = str(getattr(runtime, "commit_id", None) or "").strip()
+    target_commit = str(commit_sha or "").strip()
+    if prev_commit and target_commit and prev_commit != target_commit:
+        return True
+    if lockfile is not None:
+        export_lockfile_path = export_root / "onx-jars.lock.json"
+        if export_lockfile_path.is_file() and not export_lockfile_path.is_symlink():
+            try:
+                from app.modules.versioning.domain.lockfile import parse_lockfile
+
+                exported_lf = parse_lockfile(export_lockfile_path.read_bytes())
+                if exported_lf.mc != getattr(lockfile, "mc", None):
+                    return True
+                exp_loader = getattr(exported_lf, "loader", None)
+                cur_loader = getattr(lockfile, "loader", None)
+                if (
+                    getattr(exp_loader, "id", None) != getattr(cur_loader, "id", None)
+                    or getattr(exp_loader, "version", None)
+                    != getattr(cur_loader, "version", None)
+                ):
+                    return True
+                exp_lec = getattr(getattr(exported_lf, "lec", None), "key", None)
+                cur_lec = getattr(getattr(lockfile, "lec", None), "key", None)
+                if exp_lec != cur_lec:
+                    return True
+            except Exception:
+                return True
+    return False
+
+
 def _destroy_export_root(server_root: Path | str, export_path: Path | str) -> None:
     server_root = Path(server_root)
     export_path = Path(export_path)
@@ -857,10 +897,17 @@ class BranchRuntimeService:
         if existing_stopped_rt is not None:
             raw_export = str(getattr(existing_stopped_rt, "export_path", None) or "").strip()
             existing_export = Path(raw_export) if raw_export else None
+            stale_export = _needs_fresh_export_for_stopped_runtime(
+                existing_stopped_rt,
+                existing_export,
+                commit_sha=commit_sha,
+                lockfile=lockfile,
+            )
             if (
                 request.data_template_id is None
                 and existing_export is not None
                 and existing_export.is_dir()
+                and not stale_export
             ):
                 return await self._resume_stopped_runtime(
                     request=request,
@@ -871,7 +918,8 @@ class BranchRuntimeService:
                     secrets=secrets,
                     rt_overrides=rt_overrides,
                 )
-            # New data_template_id or missing export dir -> destroy stale stopped container.
+            # New data_template_id, missing export dir, or changed commit/LEC/MC ->
+            # destroy stale stopped container and perform a fresh Clean Export.
             with contextlib.suppress(Exception):
                 await self.destroy_branch_runtime(
                     request.server_id,
@@ -1167,7 +1215,7 @@ class BranchRuntimeService:
         commit_sha: str,
         export_root: Path,
         lockfile: Any,
-        secrets: Mapping[str, str],
+        secrets: Mapping[str, str],  # noqa: ARG002
         rt_overrides: dict[str, Any] | None = None,
     ) -> BranchStartResult:
         """Start an existing stopped branch container, syncing worktree Class-A/B updates."""
@@ -1344,15 +1392,34 @@ class BranchRuntimeService:
                     memory_max_mb,
                 )
                 cpu_cores = int(eff_cores if eff_cores is not None else 2)
-                cmd = build_docker_server_cmd(
-                    startup_jar=request.startup_jar,
-                    jvm_flags=eff_jvm_flags,
-                    memory_min_mb=memory_min_mb,
-                    memory_max_mb=memory_max_mb,
-                    cpu_cores=cpu_cores,
-                    image=image,
-                    force_itzg_entrypoint=True,
-                )
+                cmd = None
+                if lockfile is not None and getattr(lockfile, "lec", None) is not None:
+                    try:
+                        from app.modules.versioning.domain.lockfile import parse_lec_key
+                        from app.modules.versioning.infrastructure.clean_export import (
+                            _unix_args_relpath,
+                        )
+
+                        parts = parse_lec_key(lockfile.lec.key)
+                        if parts.loader in {"forge", "neoforge", "quilt"}:
+                            cmd = [
+                                "java",
+                                "@/data/user_jvm_args.txt",
+                                f"@/data/{_unix_args_relpath(parts)}",
+                                "nogui",
+                            ]
+                    except Exception:
+                        cmd = None
+                if cmd is None:
+                    cmd = build_docker_server_cmd(
+                        startup_jar=request.startup_jar,
+                        jvm_flags=eff_jvm_flags,
+                        memory_min_mb=memory_min_mb,
+                        memory_max_mb=memory_max_mb,
+                        cpu_cores=cpu_cores,
+                        image=image,
+                        force_itzg_entrypoint=True,
+                    )
                 create_args = build_branch_docker_create_args(
                     container_name=container_name,
                     image=image,

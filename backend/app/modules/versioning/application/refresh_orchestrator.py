@@ -28,6 +28,7 @@ import asyncio
 import contextlib
 import errno
 import inspect
+import json
 import logging
 import math
 import os
@@ -1763,6 +1764,187 @@ class _LeaseHandle:
     guard: FencingGuard | None
 
 
+def _read_deployed_lockfile_sync(
+    layout: HostStateLayout,
+    server_id: str,
+    live_dir: Path,
+    target_main_sha: str | None,
+) -> Any | None:
+    """Resolve the deployed ``onx-jars.lock.json`` from ``target_main_sha`` or ``live_dir``."""
+    from app.modules.versioning.domain.lockfile import parse_lockfile
+    from app.modules.versioning.infrastructure.git_repository import LOCKFILE_RELPATH
+    from app.modules.versioning.infrastructure.git_runner import GitRunner
+
+    if target_main_sha:
+        repo_base = layout.repo_dir(server_id)
+        repo_git = repo_base / "repo.git"
+        if repo_git.exists():
+            with contextlib.suppress(Exception):
+                runner = GitRunner(
+                    repo_path=repo_git,
+                    config_path=repo_base / "gitconfig",
+                )
+                git_out = runner.run(
+                    "show",
+                    f"{target_main_sha}:{LOCKFILE_RELPATH}",
+                    check=False,
+                )
+                if git_out.returncode == 0 and git_out.stdout.strip():
+                    return parse_lockfile(git_out.stdout)
+
+    for rel in (LOCKFILE_RELPATH, f".onx-manager/{LOCKFILE_RELPATH}"):
+        cand = live_dir / rel
+        if cand.is_file() and not cand.is_symlink():
+            with contextlib.suppress(Exception):
+                return parse_lockfile(cand.read_bytes())
+    return None
+
+
+async def _sync_server_metadata_from_lockfile(
+    layout: HostStateLayout,
+    *,
+    server_id: str,
+    live_dir: Path,
+    target_main_sha: str | None,
+    session_factory: Any,
+) -> dict[str, Any] | None:
+    """Sync SQLite ``servers`` MC/loader/launch metadata to match the deployed ``main`` lockfile.
+
+    Returns the previous metadata snapshot so rollback can restore it cleanly if
+    startup or the health gate fails.
+    """
+    lockfile = await asyncio.to_thread(
+        _read_deployed_lockfile_sync,
+        layout,
+        server_id,
+        live_dir,
+        target_main_sha,
+    )
+    if lockfile is None:
+        return None
+
+    with contextlib.suppress(Exception):
+        from app.modules.versioning.application.lockfile_service import LockfileService
+
+        await asyncio.to_thread(LockfileService(layout).write, server_id, lockfile)
+
+    sf = session_factory
+    if sf is None:
+        with contextlib.suppress(Exception):
+            from app.core.persistence.db import database
+
+            sf = database.session_factory
+    if sf is None:
+        return None
+
+    target_mc = str(getattr(lockfile, "mc", "") or "").strip()
+    target_loader = str(getattr(getattr(lockfile, "loader", None), "id", "") or "").strip().lower()
+    if not target_mc and not target_loader:
+        return None
+
+    target_unix_args_rel: str | None = None
+    lec = getattr(lockfile, "lec", None)
+    if lec is not None and target_loader in {"forge", "neoforge", "quilt"}:
+        with contextlib.suppress(Exception):
+            from app.modules.versioning.domain.lockfile import parse_lec_key
+            from app.modules.versioning.infrastructure.lec_store import (
+                _unix_args_relpath as lec_unix_args_relpath,
+            )
+
+            target_unix_args_rel = lec_unix_args_relpath(parse_lec_key(lec.key))
+
+    try:
+        from app.modules.server.infrastructure.models import ServerModel
+
+        async with sf() as session:
+            srv = await session.get(ServerModel, server_id)
+            if srv is None:
+                return None
+            writable = cast(Any, srv)
+            prev_snapshot = {
+                "minecraft_version": writable.minecraft_version,
+                "server_type": writable.server_type,
+                "launch_config_json": writable.launch_config_json,
+            }
+            changed = False
+            if target_mc and writable.minecraft_version != target_mc:
+                writable.minecraft_version = target_mc
+                changed = True
+            if target_loader and writable.server_type != target_loader:
+                writable.server_type = target_loader
+                changed = True
+
+            existing_lc: dict[str, Any] = {}
+            raw_lc = getattr(writable, "launch_config_json", None)
+            if isinstance(raw_lc, str) and raw_lc.strip():
+                with contextlib.suppress(ValueError, TypeError):
+                    parsed_lc = json.loads(raw_lc)
+                    if isinstance(parsed_lc, dict):
+                        existing_lc = parsed_lc
+
+            if target_unix_args_rel and (live_dir / target_unix_args_rel).is_file():
+                new_cmd = [
+                    "java",
+                    "@user_jvm_args.txt",
+                    f"@{target_unix_args_rel}",
+                    "nogui",
+                ]
+                if existing_lc.get("startup_command") != new_cmd:
+                    existing_lc["java_executable"] = existing_lc.get(
+                        "java_executable", "java"
+                    )
+                    existing_lc["startup_command"] = new_cmd
+                    existing_lc.setdefault("startup_jar", "server.jar")
+                    existing_lc.setdefault("jvm_flags", [])
+                    existing_lc.setdefault("environment", {})
+                    existing_lc.setdefault("working_directory", "")
+                    writable.launch_config_json = json.dumps(existing_lc)
+                    changed = True
+            elif (
+                target_loader
+                and target_loader not in {"forge", "neoforge", "quilt"}
+                and "startup_command" in existing_lc
+            ):
+                existing_lc.pop("startup_command", None)
+                writable.launch_config_json = json.dumps(existing_lc)
+                changed = True
+
+            if changed:
+                await session.commit()
+            return prev_snapshot if changed else None
+    except Exception:
+        return None
+
+
+async def _restore_server_metadata_snapshot(
+    session_factory: Any,
+    server_id: str,
+    prev_snapshot: dict[str, Any] | None,
+) -> None:
+    if not prev_snapshot:
+        return
+    sf = session_factory
+    if sf is None:
+        with contextlib.suppress(Exception):
+            from app.core.persistence.db import database
+
+            sf = database.session_factory
+    if sf is None:
+        return
+    with contextlib.suppress(Exception):
+        from app.modules.server.infrastructure.models import ServerModel
+
+        async with sf() as session:
+            srv = await session.get(ServerModel, server_id)
+            if srv is None:
+                return
+            writable = cast(Any, srv)
+            writable.minecraft_version = prev_snapshot["minecraft_version"]
+            writable.server_type = prev_snapshot["server_type"]
+            writable.launch_config_json = prev_snapshot["launch_config_json"]
+            await session.commit()
+
+
 class LiveRefreshService:
     """Seven-step atomic live refresh with an automatic triad rollback."""
 
@@ -2297,6 +2479,15 @@ class LiveRefreshService:
         )
         journal = carried.journal
 
+        repo_sf = getattr(self._repository, "_session_factory", None)
+        prev_server_metadata = await _sync_server_metadata_from_lockfile(
+            self._layout,
+            server_id=segment,
+            live_dir=live,
+            target_main_sha=effective_target_main_sha,
+            session_factory=repo_sf,
+        )
+
         journal = await self._transition(
             journal.journal_id, guard=guard, token=token, phase="STARTING"
         )
@@ -2308,7 +2499,13 @@ class LiveRefreshService:
         prepare_start = getattr(runtime, "prepare_start", None)
         if callable(prepare_start):
             prepare_start(journal.journal_id)
-        if not await asyncio.to_thread(runtime.start):
+        try:
+            started = await asyncio.to_thread(runtime.start)
+        except BaseException:
+            await _restore_server_metadata_snapshot(repo_sf, segment, prev_server_metadata)
+            raise
+        if not started:
+            await _restore_server_metadata_snapshot(repo_sf, segment, prev_server_metadata)
             raise ConflictError(f"Server '{segment}' failed to start after the swap")
         journal = await self._transition(
             journal.journal_id, guard=guard, token=token, phase="VERIFYING_HEALTH"
@@ -2327,6 +2524,7 @@ class LiveRefreshService:
         if on_stage is not None:
             await on_stage("FINALIZE")
         if not health.passed:
+            await _restore_server_metadata_snapshot(repo_sf, segment, prev_server_metadata)
             rolled = await self._rollback.rollback(
                 segment,
                 journal.journal_id,

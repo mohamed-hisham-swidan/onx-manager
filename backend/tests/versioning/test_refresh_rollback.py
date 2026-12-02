@@ -3453,3 +3453,60 @@ class TestLiveRefreshAndRollback:
         assert backup.pinned[BACKUP_ID] is False
         assert backup.unpinned == [BACKUP_ID]
         assert _snapshot_manifest(env, snapshot_id)["pinned"] is False
+
+    async def test_live_refresh_syncs_server_mc_and_loader_from_deployed_lockfile(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        from app.modules.server.infrastructure.models import ServerModel
+        from app.modules.versioning.domain.lockfile import LoaderRef, LockfileV21, dump_lockfile
+
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+
+        # Seed a ServerModel row in the refresh test database with older MC/loader
+        sf = env.repository._session_factory
+        assert sf is not None
+        async with sf() as session:
+            session.add(
+                ServerModel(
+                    id=SERVER_ID,
+                    name="RefreshSyncServer",
+                    minecraft_version="1.20.1",
+                    server_type="fabric",
+                    status="stopped",
+                    mode="advanced",
+                    root_path=str(live),
+                    provider="docker",
+                )
+            )
+            await session.commit()
+
+        target_lf = LockfileV21(
+            format=2,
+            mc="1.21.1",
+            loader=LoaderRef(id="neoforge", version="21.1.72"),
+            base_overrides={},
+            files=(),
+        )
+
+        class _LockfileExporter(_FakeExporter):
+            async def __call__(self, staging: Path, target_sha: str, **kwargs: Any) -> None:
+                await super().__call__(staging, target_sha, **kwargs)
+                _write(staging, "onx-jars.lock.json", dump_lockfile(target_lf).decode("utf-8"))
+
+        service = _live_service(
+            env,
+            runtime=_FakeRuntime(),
+            backup=_FakeBackupService(),
+            exporter=_LockfileExporter(),
+        )
+        result = await service.refresh(_live_request(env))
+        assert result.journal.phase == "COMPLETED"
+        assert result.rolled_back is False
+
+        async with sf() as session:
+            srv = await session.get(ServerModel, SERVER_ID)
+            assert srv is not None
+            assert srv.minecraft_version == "1.21.1"
+            assert srv.server_type == "neoforge"

@@ -9,7 +9,7 @@ closed while any manual CurseForge download remains unresolved.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping, Set
+from collections.abc import Iterable, Mapping, Set
 
 from app.core.allowlist import classify, validate_canonical_relpath
 from app.core.exceptions import (
@@ -73,6 +73,7 @@ def build_lockfile_from_install_plan(
     downloaded_files: Mapping[str, VerifiedDownloadResult],
     override_blobs: Mapping[str, bytes],
     lec_key: str | None = None,
+    extra_files: Iterable[LockfileFile] = (),
 ) -> LockfileV21:
     """Assemble a deterministic, validated Format 2.1 lockfile from a plan."""
     if plan.has_unresolved_blockers:
@@ -162,6 +163,18 @@ def build_lockfile_from_install_plan(
                 version_id=None,
             )
         )
+
+    existing_casefold = {entry.path.casefold() for entry in files}
+    for extra in extra_files:
+        if extra.path.casefold() in existing_casefold:
+            continue
+        if not cas.has(extra.sha256):
+            raise ValidationError(
+                f"Extra lockfile entry is missing from the CAS: {extra.path[:128]!r}",
+                field="files",
+            )
+        files.append(extra)
+        existing_casefold.add(extra.path.casefold())
 
     files.sort(key=lambda entry: entry.path)
     seen: dict[str, str] = {}

@@ -5637,6 +5637,165 @@ class TestModpackUpgradeApi:
         assert "config/pack.toml" in committed_lf.base_overrides
 
     @pytest.mark.asyncio
+    async def test_advanced_branch_scoped_modpack_install_idempotent_server_jar_and_main_protection(
+        self, p55_api: Any
+    ) -> None:
+        from app.modules.versioning.infrastructure.git_branches import GitBranchService
+        from app.modules.versioning.infrastructure.git_repository import GitRepositoryService
+        from app.modules.versioning.infrastructure.models import ServerBranchModel
+
+        api = p55_api
+        cas = ArtifactCas(api.layout.cas)
+        server_jar_bytes = b"PK\x03\x04fabric-launcher-1.20.4"
+        server_jar_sha256 = cas.put_bytes(server_jar_bytes)
+        _, server_jar_sha512, server_jar_sha1 = _hashes(server_jar_bytes)
+
+        # Initialize Git repo with initial lockfile containing matching 1.20.4/fabric server.jar
+        seed_lf = LockfileV21(
+            format=2,
+            mc="1.20.4",
+            loader=LoaderRef(id="fabric", version="0.16.0"),
+            base_overrides={},
+            files=(
+                LockfileFile(
+                    path="server.jar",
+                    sha256=server_jar_sha256,
+                    size=len(server_jar_bytes),
+                    optional=False,
+                    env_server=EnvServer.REQUIRED,
+                    origin=Origin.USER,
+                    sha512=server_jar_sha512,
+                    sha1=server_jar_sha1,
+                ),
+            ),
+        )
+        GitRepositoryService(api.layout).initialize(ADV_SERVER_ID, api.adv_root, seed_lf)
+
+        branch_svc = GitBranchService(api.layout)
+        main_before = branch_svc.get_branch(ADV_SERVER_ID, api.adv_root, "main")
+        assert main_before is not None
+        add_modback_info = branch_svc.create_branch(
+            ADV_SERVER_ID, api.adv_root, "add_modback", start_point="main"
+        )
+        assert add_modback_info.worktree_path is not None
+
+        # Protect main branch in SQLite and record initial server MC/loader
+        async with database.session_factory() as session:
+            srv_before = await session.get(ServerModel, ADV_SERVER_ID)
+            assert srv_before is not None
+            orig_mc = str(srv_before.minecraft_version)
+            orig_loader = str(srv_before.server_type)
+            session.add(
+                ServerBranchModel(
+                    id="br-main-protected",
+                    server_id=ADV_SERVER_ID,
+                    name="main",
+                    is_protected=True,
+                    protection_policy={
+                        "allow_direct_commit": False,
+                        "require_test_pass": True,
+                    },
+                )
+            )
+            await session.commit()
+
+        mod_bytes = b"branch-modpack-jar-bytes"
+        _, mod_sha512, mod_sha1 = _hashes(mod_bytes)
+        mod_url = "https://cdn.modrinth.com/data/branchmod/versions/1.0/branchmod.jar"
+        api.download_map[mod_url] = mod_bytes
+        mrpack = _make_mrpack_bytes(
+            mc_version="1.20.4",
+            loader_key="fabric-loader",
+            loader_version="0.16.0",
+            files=[
+                {
+                    "path": "mods/branch-mod.jar",
+                    "hashes": {"sha1": mod_sha1, "sha512": mod_sha512},
+                    "fileSize": len(mod_bytes),
+                    "downloads": [mod_url],
+                    "env": {"server": "required", "client": "required"},
+                },
+            ],
+            overrides={"config/branch-pack.toml": b"branch_only = true\n"},
+        )
+        await api.lec_builder.ensure_lec("fabric/1.20.4/0.16.0/1.0.1")
+
+        # 1. Explicit branch="main" must be rejected when main is protected
+        insp_main = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/inspect",
+            files={"file": ("pack.mrpack", mrpack, "application/zip")},
+            headers=api.headers,
+        )
+        assert insp_main.status_code == 200, insp_main.text
+        blocked = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/install",
+            json={"staged_pack_id": insp_main.json()["staged_pack_id"], "branch": "main"},
+            headers=api.headers,
+        )
+        assert blocked.status_code in (403, 409), blocked.text
+
+        # 2. Install onto working branch "add_modback"
+        insp_br = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/inspect",
+            files={"file": ("pack.mrpack", mrpack, "application/zip")},
+            headers=api.headers,
+        )
+        assert insp_br.status_code == 200, insp_br.text
+        inst_br = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/install",
+            json={
+                "staged_pack_id": insp_br.json()["staged_pack_id"],
+                "branch": "add_modback",
+            },
+            headers=api.headers,
+        )
+        assert inst_br.status_code == 200, inst_br.text
+        body = inst_br.json()
+        assert body["status"] == "confirmed"
+        assert body["commit_sha"]
+
+        # Verify add_modback has the modpack + preserved server.jar
+        br_after = branch_svc.get_branch(ADV_SERVER_ID, api.adv_root, "add_modback")
+        assert br_after is not None and br_after.worktree_path is not None
+        assert (br_after.worktree_path / "config" / "branch-pack.toml").read_bytes() == (
+            b"branch_only = true\n"
+        )
+        br_lf = parse_lockfile((br_after.worktree_path / "onx-jars.lock.json").read_bytes())
+        br_paths = {f.path for f in br_lf.files}
+        assert "mods/branch-mod.jar" in br_paths
+        assert "server.jar" in br_paths
+
+        # Verify main, live server_root, and SQLite servers row were NOT mutated
+        main_after = branch_svc.get_branch(ADV_SERVER_ID, api.adv_root, "main")
+        assert main_after is not None and main_after.sha == main_before.sha
+        assert not (api.adv_root / "config" / "branch-pack.toml").exists()
+        assert not (api.adv_root / "mods" / "branch-mod.jar").exists()
+        async with database.session_factory() as session:
+            srv_after = await session.get(ServerModel, ADV_SERVER_ID)
+            assert srv_after is not None
+            assert str(srv_after.minecraft_version) == orig_mc
+            assert str(srv_after.server_type) == orig_loader
+
+        # 3. Re-installing the exact same modpack onto add_modback succeeds idempotently
+        insp_retry = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/inspect",
+            files={"file": ("pack.mrpack", mrpack, "application/zip")},
+            headers=api.headers,
+        )
+        assert insp_retry.status_code == 200, insp_retry.text
+        retry_res = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/install",
+            json={
+                "staged_pack_id": insp_retry.json()["staged_pack_id"],
+                "branch": "add_modback",
+            },
+            headers=api.headers,
+        )
+        assert retry_res.status_code == 200, retry_res.text
+        assert retry_res.json()["status"] == "confirmed"
+        assert retry_res.json()["commit_sha"] == br_after.sha
+
+    @pytest.mark.asyncio
     async def test_mrpack_install_layer2_drops_client_only_jars_when_modrinth_unavailable(
         self, p55_api: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:

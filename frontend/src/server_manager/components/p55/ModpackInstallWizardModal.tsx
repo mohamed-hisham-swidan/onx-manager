@@ -7,6 +7,7 @@ import { Icon } from "@/components/ui/Icon";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { SidePanel } from "@/components/ui/SidePanel";
 import { useOperationStore } from "@/operations/stores/operationStore";
+import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import type {
@@ -17,6 +18,7 @@ import type {
 
 export interface ModpackInstallWizardModalProps {
   serverId: string;
+  branch?: string;
   isOpen: boolean;
   onClose: () => void;
   onInstalled?: (result: ModpackInstallResponse) => void;
@@ -151,12 +153,16 @@ function InspectErrorCallout({
 
 function ModpackInstallWizardModalInner({
   serverId,
+  branch,
   onClose,
   onInstalled,
   initialFormat = "auto",
 }: ModpackInstallWizardModalProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
   const queryClient = useContext(QueryClientContext);
+  const branchCtx = useServerBranchContext();
+  const effectiveBranch =
+    branch ?? (branchCtx?.gitBacked ? branchCtx.branch : undefined);
 
   const [file, setFile] = useState<File | null>(null);
   const [format, setFormat] = useState<ModpackFormat>(initialFormat);
@@ -244,6 +250,17 @@ function ModpackInstallWizardModalInner({
           if (queryClient) {
             void queryClient.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId) });
             void queryClient.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) });
+            if (effectiveBranch) {
+              void queryClient.invalidateQueries({
+                queryKey: queryKeys.plugins.list(serverId, effectiveBranch),
+              });
+              void queryClient.invalidateQueries({
+                queryKey: queryKeys.versioning.branches(serverId),
+              });
+              void queryClient.invalidateQueries({
+                queryKey: queryKeys.versioning.branchRuntime(serverId, effectiveBranch),
+              });
+            }
           }
           onInstalled?.(completedResult);
         } else if (
@@ -273,7 +290,17 @@ function ModpackInstallWizardModalInner({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [activeOperationId, api, serverId, inspection, plan, setOperation, onInstalled, queryClient]);
+  }, [
+    activeOperationId,
+    api,
+    serverId,
+    effectiveBranch,
+    inspection,
+    plan,
+    setOperation,
+    onInstalled,
+    queryClient,
+  ]);
 
   function blockerResolved(blocker: ManualDownloadBlockerItem): boolean {
     return blocker.resolved || Boolean(resolvedBlockers[blockerKey(blocker)]);
@@ -354,6 +381,7 @@ function ModpackInstallWizardModalInner({
     try {
       const result = await api.installModpack(serverId, {
         staged_pack_id: inspection.staged_pack_id,
+        ...(effectiveBranch ? { branch: effectiveBranch } : {}),
         build_lec: buildLec,
         async_mode: asyncMode,
       });
@@ -375,6 +403,17 @@ function ModpackInstallWizardModalInner({
       if (queryClient) {
         void queryClient.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId) });
         void queryClient.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) });
+        if (effectiveBranch) {
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.plugins.list(serverId, effectiveBranch),
+          });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.versioning.branches(serverId),
+          });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.versioning.branchRuntime(serverId, effectiveBranch),
+          });
+        }
       }
       onInstalled?.(result);
     } catch (error) {
@@ -854,9 +893,22 @@ function ModpackInstallWizardModalInner({
             )}
 
             <div className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3">
-              <h4 className="text-xs font-bold uppercase tracking-wider text-text-secondary">
-                Install Options
-              </h4>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-text-secondary">
+                  Install Options
+                </h4>
+                {effectiveBranch && (
+                  <span
+                    data-testid="modpack-target-branch"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface-elevated px-2.5 py-0.5 text-[11px] font-medium text-text-secondary"
+                  >
+                    Target branch:{" "}
+                    <span className="font-mono font-semibold text-text-primary">
+                      {effectiveBranch}
+                    </span>
+                  </span>
+                )}
+              </div>
               <label className="flex items-start gap-2 text-xs text-text-secondary">
                 <input
                   type="checkbox"

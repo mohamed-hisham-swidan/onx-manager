@@ -1441,6 +1441,7 @@ export interface ModpackInspectResponse {
 
 export interface ModpackInstallRequest {
   staged_pack_id: string;
+  branch?: string | null;
   lec_key?: string | null;
   build_lec?: boolean;
   fabric_installer_version?: string;
