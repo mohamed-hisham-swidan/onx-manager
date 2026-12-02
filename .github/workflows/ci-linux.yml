@@ -24,6 +24,7 @@ jobs:
   contracts-and-lint:
     name: Contracts, DB & Lint (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     defaults:
       run:
@@ -63,6 +64,7 @@ jobs:
   backend-linux:
     name: Backend Tests (${{ matrix.shard.name }}, Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     strategy:
       fail-fast: false
@@ -90,11 +92,12 @@ jobs:
           pip install -e .
 
       - name: Run backend test suite (${{ matrix.shard.name }})
-        run: python -m pytest -q --tb=short --durations=10 ${{ matrix.shard.args }}
+        run: python -m pytest -q --tb=short --durations=10 -o faulthandler_timeout=120 ${{ matrix.shard.args }}
 
   frontend-linux:
     name: Frontend Checks (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     defaults:
       run:
@@ -117,6 +120,7 @@ jobs:
   desktop-linux:
     name: Desktop Checks (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     defaults:
       run:

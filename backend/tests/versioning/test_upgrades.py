@@ -892,6 +892,14 @@ class _UpgradeEnv:
 
 @pytest.fixture
 async def upgrade_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    from app.modules.versioning.application import modpack_upgrade_service as svc_mod
+    from app.modules.versioning.infrastructure import lec_builder as lb_mod
+
+    async def _offline_fabric_installer(**_kwargs: object) -> str:
+        return "1.0.1"
+
+    monkeypatch.setattr(svc_mod, "resolve_fabric_installer_version", _offline_fabric_installer)
+    monkeypatch.setattr(lb_mod, "resolve_fabric_installer_version", _offline_fabric_installer)
     monkeypatch.delenv("ONX_MASTER_KEK_FILE", raising=False)
     monkeypatch.setenv("ONX_MASTER_KEK", "7d" * 32)
     _, layout = _make_layout(tmp_path)
@@ -966,7 +974,14 @@ def _write_basic_server_tree(root: Path, *, level_bytes: bytes = b"world-v1") ->
 @pytest.fixture
 async def p55_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     from app.api.v1.routers import modpacks_upgrades as router_mod
+    from app.modules.versioning.application import modpack_upgrade_service as svc_mod
+    from app.modules.versioning.infrastructure import lec_builder as lb_mod
 
+    async def _offline_fabric_installer(**_kwargs: object) -> str:
+        return "1.0.1"
+
+    monkeypatch.setattr(svc_mod, "resolve_fabric_installer_version", _offline_fabric_installer)
+    monkeypatch.setattr(lb_mod, "resolve_fabric_installer_version", _offline_fabric_installer)
     monkeypatch.setenv("ONX_HOST_STATE_DIR", str(tmp_path / "host-state"))
     monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(tmp_path / "servers"))
     monkeypatch.setenv("ONX_MASTER_KEK", "22" * 32)
@@ -1142,11 +1157,26 @@ async def p55_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
                 event_bus=event_bus,
             )
     finally:
+        import contextlib
+
         executor = get_operation_service(event_bus).executor
+        pending_tasks: list[asyncio.Task[Any]] = []
         for task in list(executor._running_tasks.values()):
             if not task.done():
                 task.cancel()
+                pending_tasks.append(task)
+        for watcher in list(executor._timeout_watchers.values()):
+            if not watcher.done():
+                watcher.cancel()
+                pending_tasks.append(watcher)
+        if pending_tasks:
+            with contextlib.suppress(TimeoutError, Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(*pending_tasks, return_exceptions=True),
+                    timeout=5.0,
+                )
         executor._running_tasks.clear()
+        executor._timeout_watchers.clear()
         for jr, rl in created_repos:
             jr.close()
             if rl._owned_engine is not None:
