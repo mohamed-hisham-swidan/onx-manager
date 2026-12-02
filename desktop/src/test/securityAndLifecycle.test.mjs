@@ -60,3 +60,10 @@ test("main.js recovers back to launcher.html on unexpected local backend crash o
   assert.match(mainJs, /snap\.status === "error"/);
   assert.match(mainJs, /loadLauncherScreen\(\)/);
 });
+
+test("standalone packaged builds check /opt/onx-manager and skip local auto-start when backend is absent", () => {
+  const bmJs = fs.readFileSync(path.join(SRC_DIR, "backendManager.js"), "utf8");
+  const mainJs = fs.readFileSync(path.join(SRC_DIR, "main.js"), "utf8");
+  assert.match(bmJs, /\/opt\/onx-manager/);
+  assert.match(mainJs, /!app\.isPackaged \|\| backendManager\.hasLocalInstallation\(\)/);
+});

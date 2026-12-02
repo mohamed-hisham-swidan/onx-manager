@@ -388,8 +388,13 @@ if (!gotSingleInstanceLock) {
     await loadLauncherScreen();
 
     // Auto-start default Local mode unless user explicitly opens switcher
+    // or a standalone packaged build has no local backend installed yet.
     const store = loadStore(getStorePath());
-    if (store.lastMode === "local" && !process.argv.includes("--chooser")) {
+    const shouldAutoStartLocal =
+      store.lastMode === "local" &&
+      !process.argv.includes("--chooser") &&
+      (!app.isPackaged || backendManager.hasLocalInstallation());
+    if (shouldAutoStartLocal) {
       connectLocal().catch(() => {
         // Error state + logs remain visible in launcher.html
         broadcastStatus();

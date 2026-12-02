@@ -23,13 +23,19 @@ function addAncestors(list, startPath, depth = 4) {
   }
 }
 
-function resolveInstallDir(explicitDir, env = process.env, cwd = process.cwd(), execPath = process.execPath) {
+function resolveInstallDir(
+  explicitDir,
+  env = process.env,
+  cwd = process.cwd(),
+  execPath = process.execPath,
+  moduleRoot = path.resolve(__dirname, "..", ".."),
+) {
   if (explicitDir) {
     return path.resolve(explicitDir);
   }
   const candidates = [];
   if (env.ONX_INSTALL_DIR) candidates.push(env.ONX_INSTALL_DIR);
-  candidates.push(path.resolve(__dirname, "..", ".."));
+  if (moduleRoot) candidates.push(moduleRoot);
 
   if (env.APPIMAGE) {
     addAncestors(candidates, path.dirname(env.APPIMAGE), 4);
@@ -46,6 +52,9 @@ function resolveInstallDir(explicitDir, env = process.env, cwd = process.cwd(), 
       ? path.join(env.LOCALAPPDATA, "onx-manager")
       : path.join(os.homedir(), ".local", "share", "onx-manager");
   candidates.push(standardDir);
+  if (process.platform !== "win32") {
+    candidates.push("/opt/onx-manager");
+  }
 
   for (const dir of candidates) {
     if (
@@ -55,7 +64,7 @@ function resolveInstallDir(explicitDir, env = process.env, cwd = process.cwd(), 
       return path.resolve(dir);
     }
   }
-  return path.resolve(candidates[0]);
+  return path.resolve(env.ONX_INSTALL_DIR || standardDir);
 }
 
 function findVenvPython(installDir) {
@@ -65,6 +74,15 @@ function findVenvPython(installDir) {
   if (fs.existsSync(posixPy)) return posixPy;
   if (fs.existsSync(winPy)) return winPy;
   return null;
+}
+
+function hasLocalInstallation(installDir) {
+  if (!installDir) return false;
+  const resolved = path.resolve(installDir);
+  return (
+    fs.existsSync(path.join(resolved, "backend", "pyproject.toml")) &&
+    Boolean(findVenvPython(resolved))
+  );
 }
 
 function _readConfiguredBindHost(backendDir) {
@@ -185,7 +203,8 @@ async function probePanelEndpoint(rawUrl, timeoutMs = 8000) {
 
 class LocalBackendManager {
   constructor(options = {}) {
-    this.installDir = resolveInstallDir(options.installDir);
+    this._explicitInstallDir = options.installDir || null;
+    this.installDir = resolveInstallDir(this._explicitInstallDir);
     this.preferredPort = Number(options.preferredPort || process.env.ONX_BACKEND_PORT || 8000);
     this.healthTimeoutMs = Number(options.healthTimeoutMs || 35000);
     this.child = null;
@@ -195,6 +214,11 @@ class LocalBackendManager {
     this.logs = [];
     this.onStatusChange = typeof options.onStatusChange === "function" ? options.onStatusChange : () => {};
     this._startingPromise = null;
+  }
+
+  hasLocalInstallation() {
+    this.installDir = resolveInstallDir(this._explicitInstallDir);
+    return hasLocalInstallation(this.installDir);
   }
 
   _appendLog(line) {
@@ -361,9 +385,10 @@ class LocalBackendManager {
   }
 
   async _startInternal() {
+    this.installDir = resolveInstallDir(this._explicitInstallDir);
     const pyBin = findVenvPython(this.installDir);
     if (!pyBin) {
-      const msg = `Python 3.12 virtualenv not found in ${path.join(this.installDir, "backend", ".venv")}. Run install.sh / install.ps1 first.`;
+      const msg = `Python 3.12 virtualenv not found in ${path.join(this.installDir, "backend", ".venv")}. Run install.sh / install.ps1 to enable Local Mode, or connect to a Remote Server / VPS.`;
       this._setStatus("error", msg);
       throw new Error(msg);
     }
@@ -568,6 +593,7 @@ module.exports = {
   LocalBackendManager,
   findAvailablePort,
   findVenvPython,
+  hasLocalInstallation,
   isPortFree,
   probePanelEndpoint,
   resolveInstallDir,

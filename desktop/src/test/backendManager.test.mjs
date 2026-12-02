@@ -12,6 +12,7 @@ const require = createRequire(import.meta.url);
 const {
   LocalBackendManager,
   findAvailablePort,
+  hasLocalInstallation,
   probePanelEndpoint,
   resolveInstallDir,
 } = require("../backendManager");
@@ -39,6 +40,57 @@ test("resolveInstallDir honors ONX_INSTALL_DIR and APPIMAGE ancestor paths", () 
     );
   } finally {
     fs.rmSync(customDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveInstallDir falls back to standardDir instead of packaged resources when no backend exists", () => {
+  const fakePackagedResources = path.join(os.tmpdir(), ".mount_ONX-Manager-test", "resources");
+  const fakeEnv =
+    process.platform === "win32"
+      ? { LOCALAPPDATA: path.join(os.tmpdir(), "onx-fake-localappdata") }
+      : {};
+  const expectedStandard =
+    process.platform === "win32"
+      ? path.resolve(path.join(fakeEnv.LOCALAPPDATA, "onx-manager"))
+      : path.resolve(path.join(os.homedir(), ".local", "share", "onx-manager"));
+
+  const resolved = resolveInstallDir(
+    null,
+    fakeEnv,
+    os.tmpdir(),
+    path.join(fakePackagedResources, "onx-manager"),
+    fakePackagedResources,
+  );
+  assert.notEqual(resolved, path.resolve(fakePackagedResources));
+  // If the test host itself happens to have ~/.local/share/onx-manager or /opt/onx-manager installed,
+  // resolveInstallDir legitimately returns that real install; otherwise it falls back to standardDir.
+  const validTargets = new Set([expectedStandard, "/opt/onx-manager"]);
+  assert.ok(validTargets.has(resolved), `unexpected fallback dir: ${resolved}`);
+});
+
+test("hasLocalInstallation verifies both backend/pyproject.toml and virtualenv python", () => {
+  const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "onx-empty-"));
+  try {
+    assert.equal(hasLocalInstallation(emptyDir), false);
+    const mgr = new LocalBackendManager({ installDir: emptyDir });
+    assert.equal(mgr.hasLocalInstallation(), false);
+
+    // pyproject.toml alone without .venv is still not a complete local installation
+    fs.mkdirSync(path.join(emptyDir, "backend"), { recursive: true });
+    fs.writeFileSync(path.join(emptyDir, "backend", "pyproject.toml"), "[project]\nname='onx'\n");
+    assert.equal(hasLocalInstallation(emptyDir), false);
+
+    // Adding the platform venv python completes detection
+    const pyPath =
+      process.platform === "win32"
+        ? path.join(emptyDir, "backend", ".venv", "Scripts", "python.exe")
+        : path.join(emptyDir, "backend", ".venv", "bin", "python");
+    fs.mkdirSync(path.dirname(pyPath), { recursive: true });
+    fs.writeFileSync(pyPath, "");
+    assert.equal(hasLocalInstallation(emptyDir), true);
+    assert.equal(mgr.hasLocalInstallation(), true);
+  } finally {
+    fs.rmSync(emptyDir, { recursive: true, force: true });
   }
 });
 
