@@ -1300,7 +1300,7 @@ describe("SafeUpgradeWizardModal", () => {
     expect(await screen.findByTestId("continue-upgrade-btn")).toBeEnabled();
   });
 
-  it("renders the automatic triad rollback alert on 502 HEALTH_GATE_FAILED", async () => {
+  it("renders the automatic rollback alert without Triad jargon on 502 HEALTH_GATE_FAILED", async () => {
     const user = userEvent.setup();
     mockApi.planServerUpgrade.mockResolvedValue({
       ...UPGRADE_BASE,
@@ -1311,7 +1311,7 @@ describe("SafeUpgradeWizardModal", () => {
       new ApiError(
         502,
         "HEALTH_GATE_FAILED",
-        "Health gate failed after 4 steps; automatic triad rollback restored the server",
+        "Health gate failed after 4 steps; automatic rollback restored the server",
       ),
     );
 
@@ -1334,13 +1334,165 @@ describe("SafeUpgradeWizardModal", () => {
     await user.click(await screen.findByTestId("continue-upgrade-btn"));
     await user.click(screen.getByTestId("apply-upgrade-live-btn"));
 
-    expect(
-      await screen.findByTestId("upgrade-auto-rollback-alert"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText(/Automatic Triad Rollback Restored Pre-Upgrade Server/),
-    ).toBeInTheDocument();
+    const alert = await screen.findByTestId("upgrade-auto-rollback-alert");
+    expect(alert).toBeInTheDocument();
+    expect(alert).toHaveTextContent(
+      /Health Gate Failed — Server Automatically Restored/,
+    );
+    expect(alert).not.toHaveTextContent(/Triad/i);
     expect(screen.getByText(/HEALTH_GATE_FAILED/)).toBeInTheDocument();
+  });
+
+  it("does not render Health Gate Failed banner for discarded or legacy operator-discarded plans", async () => {
+    window.localStorage.clear();
+    const cases: Array<Partial<ServerUpgradeResponse>> = [
+      {
+        id: "upg-legacy-discarded-null-code",
+        status: "rolled_back",
+        error_code: null,
+        error_message: "operator discarded upgrade plan",
+      },
+      {
+        id: "upg-legacy-discarded-health-gate-code",
+        status: "rolled_back",
+        error_code: "HEALTH_GATE_FAILED",
+        error_message: "operator discarded upgrade plan",
+      },
+      {
+        id: "upg-new-cancelled-discarded",
+        status: "cancelled",
+        error_code: "OPERATOR_DISCARDED",
+        error_message: "operator discarded upgrade plan",
+      },
+    ];
+
+    for (const override of cases) {
+      mockApi.listServerUpgrades.mockResolvedValue({
+        server_id: "srv-p55",
+        items: [
+          {
+            ...UPGRADE_BASE,
+            ...override,
+          },
+        ],
+        active_upgrade: null,
+        banner_active: false,
+        reminder_72h_overdue: false,
+      });
+
+      const view = renderWithProviders(
+        <SafeUpgradeWizardModal
+          serverId="srv-p55"
+          isOpen
+          onClose={vi.fn()}
+          serverMode="simple"
+          serverType="purpur"
+          currentMc="1.21.4"
+        />,
+      );
+
+      await waitFor(() =>
+        expect(mockApi.listServerUpgrades).toHaveBeenCalledWith("srv-p55"),
+      );
+      expect(
+        screen.queryByTestId("upgrade-auto-rollback-alert"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByText(/Health Gate Failed/i),
+      ).not.toBeInTheDocument();
+      view.unmount();
+    }
+  });
+
+  it("persists Dismiss for a real Health Gate failure across drawer close/reopen but shows a newer failure", async () => {
+    window.localStorage.clear();
+    const user = userEvent.setup();
+    const firstFailure: ServerUpgradeResponse = {
+      ...UPGRADE_BASE,
+      id: "upg-real-fail-1",
+      status: "rolled_back",
+      error_code: "HEALTH_GATE_FAILED",
+      error_message: "Health check timed out on port 25565",
+      updated_at: "2026-12-02T10:00:00Z",
+    };
+
+    mockApi.listServerUpgrades.mockResolvedValue({
+      server_id: "srv-p55",
+      items: [firstFailure],
+      active_upgrade: null,
+      banner_active: false,
+      reminder_72h_overdue: false,
+    });
+
+    const firstOpen = renderWithProviders(
+      <SafeUpgradeWizardModal
+        serverId="srv-p55"
+        isOpen
+        onClose={vi.fn()}
+        serverMode="simple"
+        serverType="purpur"
+        currentMc="1.21.4"
+      />,
+    );
+
+    const alert = await screen.findByTestId("upgrade-auto-rollback-alert");
+    expect(alert).toHaveTextContent(
+      /Health Gate Failed — Server Automatically Restored/,
+    );
+    expect(alert).not.toHaveTextContent(/Triad/i);
+
+    await user.click(screen.getByTestId("outcome-dismiss-btn"));
+    expect(
+      screen.queryByTestId("upgrade-auto-rollback-alert"),
+    ).not.toBeInTheDocument();
+    firstOpen.unmount();
+
+    // Reopen drawer with the same dismissed failure -> stays hidden
+    const secondOpen = renderWithProviders(
+      <SafeUpgradeWizardModal
+        serverId="srv-p55"
+        isOpen
+        onClose={vi.fn()}
+        serverMode="simple"
+        serverType="purpur"
+        currentMc="1.21.4"
+      />,
+    );
+    await waitFor(() =>
+      expect(mockApi.listServerUpgrades).toHaveBeenCalledWith("srv-p55"),
+    );
+    expect(
+      screen.queryByTestId("upgrade-auto-rollback-alert"),
+    ).not.toBeInTheDocument();
+    secondOpen.unmount();
+
+    // A brand-new failure with a newer jobId should appear
+    const newerFailure: ServerUpgradeResponse = {
+      ...firstFailure,
+      id: "upg-real-fail-2",
+      error_message: "Server crashed on startup",
+      updated_at: "2026-12-02T11:00:00Z",
+    };
+    mockApi.listServerUpgrades.mockResolvedValue({
+      server_id: "srv-p55",
+      items: [newerFailure],
+      active_upgrade: null,
+      banner_active: false,
+      reminder_72h_overdue: false,
+    });
+
+    renderWithProviders(
+      <SafeUpgradeWizardModal
+        serverId="srv-p55"
+        isOpen
+        onClose={vi.fn()}
+        serverMode="simple"
+        serverType="purpur"
+        currentMc="1.21.4"
+      />,
+    );
+    const newerAlert = await screen.findByTestId("upgrade-auto-rollback-alert");
+    expect(newerAlert).toHaveTextContent(/Server crashed on startup/);
   });
 });
 

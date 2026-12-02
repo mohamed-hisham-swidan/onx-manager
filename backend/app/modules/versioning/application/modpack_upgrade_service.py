@@ -2121,10 +2121,10 @@ class ModpackUpgradeService:
                 continue
             await self._upgrade_repo.update_status(
                 row_id,
-                "rolled_back",
+                "cancelled",
                 pinned_until_confirm=False,
                 rolled_back_at=now,
-                error_code=None,
+                error_code="OPERATOR_DISCARDED",
                 error_message=reason[:512],
             )
             await self._unpin_pre_upgrade_backup(getattr(row, "pre_upgrade_backup_id", None))
@@ -2149,10 +2149,10 @@ class ModpackUpgradeService:
             )
             await self._upgrade_repo.update_status(
                 upgrade_id,
-                "rolled_back",
+                "cancelled",
                 pinned_until_confirm=False,
                 rolled_back_at=_utcnow(),
-                error_code=None,
+                error_code="OPERATOR_DISCARDED",
                 error_message=discard_reason,
             )
             await self._unpin_pre_upgrade_backup(upgrade.pre_upgrade_backup_id)
@@ -2164,13 +2164,13 @@ class ModpackUpgradeService:
             return None
 
         if not upgrade.journal_id:
-            if upgrade_status not in ("active_pinned", "confirmed", "rolled_back"):
+            if upgrade_status not in ("active_pinned", "confirmed", "rolled_back", "cancelled"):
                 await self._upgrade_repo.update_status(
                     upgrade_id,
-                    "rolled_back",
+                    "cancelled",
                     pinned_until_confirm=False,
                     rolled_back_at=_utcnow(),
-                    error_code=None,
+                    error_code="OPERATOR_DISCARDED",
                     error_message=reason[:512],
                 )
                 await self._unpin_pre_upgrade_backup(upgrade.pre_upgrade_backup_id)

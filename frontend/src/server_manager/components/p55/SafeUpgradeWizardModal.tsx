@@ -46,7 +46,12 @@ const LOADERS: P55LoaderId[] = [
   "purpur",
 ];
 const SUPPORTED_LOADER_SET = new Set<string>(LOADERS);
-const TERMINAL_UPGRADE_STATUSES = new Set(["confirmed", "rolled_back", "failed"]);
+const TERMINAL_UPGRADE_STATUSES = new Set([
+  "confirmed",
+  "rolled_back",
+  "failed",
+  "cancelled",
+]);
 
 function readSavedUpgradeStep(upgradeId: string): 1 | 2 | 3 | null {
   try {
@@ -362,17 +367,71 @@ function SectionHeader({
   );
 }
 
-function readDismissedOutcomeId(serverId: string): string | null {
+const DISMISSED_OUTCOME_STORAGE_PREFIX = "onx.dismissedUpgradeOutcome.v1.";
+const OPERATOR_DISCARD_RE =
+  /operator\s+discarded|discarded\s+upgrade\s+plan|cancelled\s+by\s+operator|operator_discarded/i;
+
+function isOperatorDiscardedOutcome(upgrade: {
+  status?: string | null;
+  error_message?: string | null;
+  error_code?: string | null;
+}): boolean {
+  if (upgrade.status === "cancelled") {
+    return true;
+  }
+  const code = (upgrade.error_code ?? "").trim().toUpperCase();
+  if (code === "OPERATOR_DISCARDED" || code === "CANCELLED") {
+    return true;
+  }
+  const reason = [upgrade.error_message, upgrade.error_code]
+    .filter(Boolean)
+    .join(" ");
+  return OPERATOR_DISCARD_RE.test(reason);
+}
+
+function outcomeDismissKey(
+  outcome: { id: string; updated_at?: string | null } | null | undefined,
+): string | null {
+  if (!outcome?.id) return null;
+  return outcome.updated_at ? `${outcome.id}:${outcome.updated_at}` : outcome.id;
+}
+
+function readDismissedOutcomeKeys(serverId: string): Set<string> {
   try {
-    return window.sessionStorage.getItem(`onx.dismissedUpgradeOutcome.${serverId}`);
+    if (typeof window === "undefined" || !window.localStorage) {
+      return new Set();
+    }
+    const raw = window.localStorage.getItem(
+      `${DISMISSED_OUTCOME_STORAGE_PREFIX}${serverId}`,
+    );
+    if (!raw) {
+      return new Set();
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((v): v is string => typeof v === "string"));
+    }
+    if (typeof parsed === "string" && parsed) {
+      return new Set([parsed]);
+    }
+    return new Set();
   } catch {
-    return null;
+    return new Set();
   }
 }
 
-function writeDismissedOutcomeId(serverId: string, upgradeId: string): void {
+function writeDismissedOutcomeKey(serverId: string, key: string): void {
   try {
-    window.sessionStorage.setItem(`onx.dismissedUpgradeOutcome.${serverId}`, upgradeId);
+    if (typeof window === "undefined" || !window.localStorage) {
+      return;
+    }
+    const keys = readDismissedOutcomeKeys(serverId);
+    keys.add(key);
+    const trimmed = Array.from(keys).slice(-100);
+    window.localStorage.setItem(
+      `${DISMISSED_OUTCOME_STORAGE_PREFIX}${serverId}`,
+      JSON.stringify(trimmed),
+    );
   } catch {
     // ignore storage errors
   }
@@ -412,7 +471,7 @@ function AutoRollbackAlert({
           <h4 className="text-sm font-bold">
             {isFailedOnly
               ? "Version Change Failed"
-              : "Health Gate Failed — Automatic Triad Rollback Restored Pre-Upgrade Server"}
+              : "Health Gate Failed — Server Automatically Restored"}
           </h4>
         </div>
         <span
@@ -574,8 +633,8 @@ function SafeUpgradeWizardModalInner({
   );
   const [applyError, setApplyError] = useState<ApiError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [dismissedOutcomeId, setDismissedOutcomeId] = useState<string | null>(() =>
-    readDismissedOutcomeId(serverId),
+  const [dismissedOutcomeKeys, setDismissedOutcomeKeys] = useState<Set<string>>(
+    () => readDismissedOutcomeKeys(serverId),
   );
 
   // Hydrate an active non-terminal run from backend state when reopening the panel
@@ -1168,28 +1227,38 @@ function SafeUpgradeWizardModalInner({
     }
   }
 
-  const latestItem = upgradesQuery.data?.items?.[0] ?? null;
+  const latestItem =
+    upgradesQuery.data?.items?.find((item) => item.kind !== "modpack_install") ??
+    null;
+  const latestDismissKey = outcomeDismissKey(latestItem);
   const recentTerminalOutcome =
     !upgrade &&
     !applyResult &&
     !startedFresh &&
     latestItem &&
     (latestItem.status === "rolled_back" || latestItem.status === "failed") &&
-    dismissedOutcomeId !== latestItem.id
+    !isOperatorDiscardedOutcome(latestItem) &&
+    (!latestDismissKey || !dismissedOutcomeKeys.has(latestDismissKey))
       ? latestItem
       : null;
 
-  const outcomeRecord =
+  const rawOutcomeRecord =
     applyResult?.status === "rolled_back" || applyResult?.status === "failed"
       ? applyResult
       : upgrade?.status === "rolled_back" || upgrade?.status === "failed"
         ? upgrade
         : recentTerminalOutcome;
 
+  const outcomeRecord =
+    rawOutcomeRecord && !isOperatorDiscardedOutcome(rawOutcomeRecord)
+      ? rawOutcomeRecord
+      : null;
+
   const rolledBack =
     outcomeRecord?.status === "rolled_back" ||
     applyError?.code === "HEALTH_GATE_FAILED" ||
-    applyResult?.error_code === "HEALTH_GATE_FAILED";
+    (applyResult?.error_code === "HEALTH_GATE_FAILED" &&
+      !isOperatorDiscardedOutcome(applyResult));
 
   const failedOnly =
     !rolledBack && outcomeRecord?.status === "failed";
@@ -1356,20 +1425,28 @@ function SafeUpgradeWizardModalInner({
                 }
                 isFailedOnly={failedOnly}
                 onDismiss={() => {
-                  const targetDismissId = outcomeRecord?.id ?? upgrade?.id;
-                  if (targetDismissId) {
-                    writeDismissedOutcomeId(serverId, targetDismissId);
-                    setDismissedOutcomeId(targetDismissId);
+                  const targetDismissKey = outcomeDismissKey(outcomeRecord ?? upgrade);
+                  if (targetDismissKey) {
+                    writeDismissedOutcomeKey(serverId, targetDismissKey);
+                    setDismissedOutcomeKeys((prev) => {
+                      const next = new Set(prev);
+                      next.add(targetDismissKey);
+                      return next;
+                    });
                   }
                   setApplyResult(null);
                   setApplyError(null);
                   handleStartFresh(true);
                 }}
                 onTryAgain={() => {
-                  const targetDismissId = outcomeRecord?.id ?? upgrade?.id;
-                  if (targetDismissId) {
-                    writeDismissedOutcomeId(serverId, targetDismissId);
-                    setDismissedOutcomeId(targetDismissId);
+                  const targetDismissKey = outcomeDismissKey(outcomeRecord ?? upgrade);
+                  if (targetDismissKey) {
+                    writeDismissedOutcomeKey(serverId, targetDismissKey);
+                    setDismissedOutcomeKeys((prev) => {
+                      const next = new Set(prev);
+                      next.add(targetDismissKey);
+                      return next;
+                    });
                   }
                   setApplyResult(null);
                   setApplyError(null);

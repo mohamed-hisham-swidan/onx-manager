@@ -8044,7 +8044,9 @@ class TestZombiePlannedDiscardAndModpackInstallCleanup:
         )
         assert res.status_code == 200, res.text
         body = res.json()
-        assert body["status"] == "rolled_back"
+        assert body["status"] == "cancelled"
+        assert body["error_code"] == "OPERATOR_DISCARDED"
+        assert body["error_code"] != "HEALTH_GATE_FAILED"
         assert "operator discarded" in (body.get("error_message") or "").lower()
 
         # Verify ALL stacked draft rows were closed and GET /upgrades has no active_upgrade
@@ -8059,7 +8061,9 @@ class TestZombiePlannedDiscardAndModpackInstallCleanup:
 
         by_id = {item["id"]: item for item in list_body["items"]}
         for uid in (old_planned.id, old_blocked.id, latest_planned.id):
-            assert by_id[uid]["status"] == "rolled_back"
+            assert by_id[uid]["status"] == "cancelled"
+            assert by_id[uid]["error_code"] == "OPERATOR_DISCARDED"
+            assert by_id[uid]["error_code"] != "HEALTH_GATE_FAILED"
             assert "operator discarded" in (by_id[uid]["error_message"] or "").lower()
 
         # Planning a new upgrade also supersedes any older stale draft rows automatically
@@ -8087,7 +8091,8 @@ class TestZombiePlannedDiscardAndModpackInstallCleanup:
         new_plan_id = plan_res.json()["id"]
         stale_after = await repo.get(stale_before_plan.id)
         assert stale_after is not None
-        assert str(stale_after.status) == "rolled_back"
+        assert str(stale_after.status) == "cancelled"
+        assert stale_after.error_code == "OPERATOR_DISCARDED"
         assert new_plan_id != stale_before_plan.id
 
     @pytest.mark.asyncio

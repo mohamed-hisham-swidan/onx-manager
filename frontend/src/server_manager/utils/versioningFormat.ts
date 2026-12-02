@@ -111,6 +111,7 @@ const UPGRADE_STATUS_LABELS: Record<string, string> = {
   active_pinned: "Active (Pinned)",
   confirmed: "Confirmed",
   rolled_back: "Rolled Back",
+  cancelled: "Cancelled",
   failed: "Failed",
 };
 

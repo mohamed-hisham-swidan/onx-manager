@@ -15,7 +15,12 @@ export interface UpgradePinnedBannerProps {
   serverId: string;
 }
 
-const TERMINAL_STATUSES = new Set(["confirmed", "rolled_back", "failed"]);
+const TERMINAL_STATUSES = new Set([
+  "confirmed",
+  "rolled_back",
+  "failed",
+  "cancelled",
+]);
 const ATTENTION_STATUSES = new Set([
   "blocked",
   "awaiting_manual_uploads",
@@ -79,9 +84,17 @@ function writeDismissedOutcomeId(upgradeId: string): void {
 }
 
 function isOperatorDiscardedOutcome(upgrade: {
+  status?: string | null;
   error_message?: string | null;
   error_code?: string | null;
 }): boolean {
+  if (upgrade.status === "cancelled") {
+    return true;
+  }
+  const code = (upgrade.error_code ?? "").trim().toUpperCase();
+  if (code === "OPERATOR_DISCARDED" || code === "CANCELLED") {
+    return true;
+  }
   const reason = [upgrade.error_message, upgrade.error_code]
     .filter(Boolean)
     .join(" ");
@@ -443,7 +456,8 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                 item.id === active.id
                   ? {
                       ...item,
-                      status: "rolled_back",
+                      status: "cancelled",
+                      error_code: "OPERATOR_DISCARDED",
                       error_message: "operator discarded upgrade plan",
                     }
                   : item,
