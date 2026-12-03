@@ -6467,6 +6467,158 @@ class TestModpackUpgradeApi:
         assert lf is not None and [f.path for f in lf.files] == ["mods/lithium.jar"]
 
     @pytest.mark.asyncio
+    async def test_mrpack_rescues_fabric_hard_dependencies_tagged_server_unsupported(
+        self, p55_api: Any
+    ) -> None:
+        api = p55_api
+
+        def _jar(fmj: dict[str, Any]) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("fabric.mod.json", json.dumps(fmj))
+            return buf.getvalue()
+
+        chipped_bytes = _jar(
+            {
+                "id": "chipped",
+                "name": "Chipped",
+                "version": "4.0.0",
+                "environment": "*",
+                "depends": {"athena": ">=4.0.0", "fabricloader": ">=0.15.0"},
+            }
+        )
+        athena_bytes = _jar(
+            {
+                "id": "athena",
+                "name": "Athena",
+                "version": "4.0.1",
+                "environment": "*",
+                "depends": {"fusion": ">=1.1.0", "fabricloader": ">=0.15.0"},
+            }
+        )
+        fusion_bytes = _jar(
+            {
+                "id": "fusion",
+                "name": "Fusion",
+                "version": "1.1.1",
+                "environment": "*",
+            }
+        )
+        sodium_bytes = _jar(
+            {
+                "id": "sodium",
+                "name": "Sodium",
+                "version": "0.6.0",
+                "environment": "client",
+            }
+        )
+
+        files_spec = []
+        for fname, raw, server_env, register_download in (
+            ("mods/chipped.jar", chipped_bytes, "required", True),
+            ("mods/athena-fabric.jar", athena_bytes, "unsupported", True),
+            ("mods/fusion-fabric.jar", fusion_bytes, "unsupported", True),
+            # Deliberately NOT registered in api.download_map to prove true client-only
+            # mods with no server dependents trigger zero network downloads.
+            ("mods/sodium-fabric.jar", sodium_bytes, "unsupported", False),
+        ):
+            _, sha512, sha1 = _hashes(raw)
+            url = f"https://cdn.modrinth.com/data/{Path(fname).stem}/1.0/{Path(fname).name}"
+            if register_download:
+                api.download_map[url] = raw
+            files_spec.append(
+                {
+                    "path": fname,
+                    "hashes": {"sha1": sha1, "sha512": sha512},
+                    "fileSize": len(raw),
+                    "downloads": [url],
+                    "env": {"server": server_env, "client": "required"},
+                }
+            )
+
+        mrpack = _make_mrpack_bytes(
+            mc_version="1.20.4",
+            loader_key="fabric-loader",
+            loader_version="0.16.0",
+            files=files_spec,
+        )
+        await api.lec_builder.ensure_lec("fabric/1.20.4/0.16.0/1.0.1")
+
+        # 1. Simple Mode: inspect + install
+        simple_inspect = await api.client.post(
+            f"/api/v1/servers/{SIMPLE_SERVER_ID}/modpacks/inspect",
+            files={"file": ("slimes.mrpack", mrpack, "application/zip")},
+            headers=api.headers,
+        )
+        assert simple_inspect.status_code == 200, simple_inspect.text
+        simple_staged = simple_inspect.json()
+        assert [f["path"] for f in simple_staged["plan"]["files"]] == ["mods/chipped.jar"]
+        assert set(simple_staged["plan"]["skipped_client_files"]) == {
+            "mods/athena-fabric.jar",
+            "mods/fusion-fabric.jar",
+            "mods/sodium-fabric.jar",
+        }
+
+        simple_install = await api.client.post(
+            f"/api/v1/servers/{SIMPLE_SERVER_ID}/modpacks/install",
+            json={"staged_pack_id": simple_staged["staged_pack_id"]},
+            headers=api.headers,
+        )
+        assert simple_install.status_code == 200, simple_install.text
+        assert simple_install.json()["status"] == "confirmed"
+        assert (api.simple_root / "mods" / "chipped.jar").is_file()
+        assert (api.simple_root / "mods" / "athena-fabric.jar").is_file()
+        assert (api.simple_root / "mods" / "fusion-fabric.jar").is_file()
+        assert not (api.simple_root / "mods" / "sodium-fabric.jar").exists()
+
+        simple_lf = LockfileService(api.layout).read(SIMPLE_SERVER_ID)
+        assert simple_lf is not None
+        simple_mod_paths = sorted(
+            f.path for f in simple_lf.files if f.path.startswith("mods/")
+        )
+        assert simple_mod_paths == [
+            "mods/athena-fabric.jar",
+            "mods/chipped.jar",
+            "mods/fusion-fabric.jar",
+        ]
+
+        # 2. Advanced Mode: inspect + install (async)
+        adv_inspect = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/inspect",
+            files={"file": ("slimes.mrpack", mrpack, "application/zip")},
+            headers=api.headers,
+        )
+        assert adv_inspect.status_code == 200, adv_inspect.text
+        adv_install = await api.client.post(
+            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/install",
+            json={
+                "staged_pack_id": adv_inspect.json()["staged_pack_id"],
+                "async_mode": True,
+            },
+            headers=api.headers,
+        )
+        assert adv_install.status_code == 202, adv_install.text
+        op_id = adv_install.json()["operation_id"]
+        assert op_id is not None
+        assert str((await _wait_for_operation(op_id)).status) == "COMPLETED"
+
+        assert (api.adv_root / "mods" / "chipped.jar").is_file()
+        assert (api.adv_root / "mods" / "athena-fabric.jar").is_file()
+        assert (api.adv_root / "mods" / "fusion-fabric.jar").is_file()
+        assert not (api.adv_root / "mods" / "sodium-fabric.jar").exists()
+
+        main_wt = api.adv_root / ".onx" / "worktrees" / "main"
+        committed_lf = parse_lockfile((main_wt / "onx-jars.lock.json").read_bytes())
+        adv_mod_paths = sorted(
+            f.path for f in committed_lf.files if f.path.startswith("mods/")
+        )
+        assert adv_mod_paths == [
+            "mods/athena-fabric.jar",
+            "mods/chipped.jar",
+            "mods/fusion-fabric.jar",
+        ]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("loader_type", ["paper", "vanilla"])
     async def test_modpack_inspect_and_install_reject_non_modded_loaders(
         self, p55_api: Any, loader_type: str

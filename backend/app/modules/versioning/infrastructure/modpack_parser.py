@@ -447,6 +447,7 @@ class InstallPlan:
     overrides: tuple[InstallPlanOverride, ...]
     manual_blockers: tuple[ManualDownloadBlocker, ...] = ()
     skipped_client_files: tuple[str, ...] = ()
+    skipped_client_entries: tuple[InstallPlanFile, ...] = ()
     skipped_optional_files: tuple[str, ...] = ()
     skipped_client_override_jars: tuple[str, ...] = ()
     discarded_paths: tuple[str, ...] = ()
@@ -478,6 +479,10 @@ class InstallPlan:
                 )
             ],
             "skipped_client_files": list(self.skipped_client_files),
+            "skipped_client_entries": [
+                f.to_dict()
+                for f in sorted(self.skipped_client_entries, key=lambda f: f.path)
+            ],
             "skipped_optional_files": list(self.skipped_optional_files),
             "skipped_client_override_jars": list(self.skipped_client_override_jars),
             "discarded_paths": list(self.discarded_paths),
@@ -523,13 +528,21 @@ def _parse_index_files(
     *,
     install_optional_server_files: bool,
     extra_allowed_hosts: Iterable[str],
-) -> tuple[list[_RawIndexFile], list[str], list[str], list[str], list[str]]:
+) -> tuple[
+    list[_RawIndexFile],
+    list[str],
+    list[_RawIndexFile],
+    list[str],
+    list[str],
+    list[str],
+]:
     raw_files = payload.get("files", [])
     if not isinstance(raw_files, list):
         raise ModpackFormatError("Index 'files' must be a list", field="files")
 
     index_files: list[_RawIndexFile] = []
     skipped_client: list[str] = []
+    skipped_client_entries: list[_RawIndexFile] = []
     skipped_optional: list[str] = []
     discarded_paths: list[str] = []
     warnings: list[str] = []
@@ -582,6 +595,20 @@ def _parse_index_files(
         env_server, is_optional = _parse_env(entry, path)
         if env_server == EnvServer.UNSUPPORTED.value:
             skipped_client.append(path)
+            if _is_override_filter_jar(path):
+                skipped_cls = classify_and_validate_target_path(path, size)
+                if skipped_cls not in ("DISCARD", "SKIP"):
+                    skipped_client_entries.append(
+                        _RawIndexFile(
+                            path=path,
+                            sha1=sha1,
+                            sha512=sha512,
+                            size=size,
+                            downloads=normalized_downloads,
+                            env_server=env_server,
+                            optional=False,
+                        )
+                    )
             continue
         optional = False
         if is_optional:
@@ -626,7 +653,14 @@ def _parse_index_files(
 
     if not index_files:
         warnings.append("index_contains_no_installable_files")
-    return index_files, skipped_client, skipped_optional, discarded_paths, warnings
+    return (
+        index_files,
+        skipped_client,
+        skipped_client_entries,
+        skipped_optional,
+        discarded_paths,
+        warnings,
+    )
 
 
 def _effective_override_members(
@@ -775,6 +809,7 @@ async def parse_mrpack(
         (
             index_files,
             skipped_client,
+            raw_skipped_client_entries,
             skipped_optional,
             index_discarded_paths,
             warnings,
@@ -854,10 +889,39 @@ async def parse_mrpack(
                 )
                 warnings.append("modrinth_client_check_unavailable")
 
+        effective_casefold = {relpath.casefold() for relpath in effective}
+        skipped_client_plan_entries: list[InstallPlanFile] = [
+            InstallPlanFile(
+                path=f.path,
+                sha1=f.sha1,
+                sha512=f.sha512,
+                size=f.size,
+                downloads=f.downloads,
+                env_server=f.env_server,
+                optional=False,
+                origin=Origin.MODRINTH,
+                source_layer="index",
+            )
+            for f in raw_skipped_client_entries
+            if f.path.casefold() not in effective_casefold
+        ]
         plan_files: list[InstallPlanFile] = []
         for f in surviving_index_files:
             if _is_override_filter_jar(f.path) and f.sha512 in client_only_hashes:
                 skipped_client.append(f.path)
+                skipped_client_plan_entries.append(
+                    InstallPlanFile(
+                        path=f.path,
+                        sha1=f.sha1,
+                        sha512=f.sha512,
+                        size=f.size,
+                        downloads=f.downloads,
+                        env_server=EnvServer.UNSUPPORTED.value,
+                        optional=False,
+                        origin=Origin.MODRINTH,
+                        source_layer="index",
+                    )
+                )
                 logger.info("skipped_client_index_jar path=%s", f.path)
                 continue
             plan_files.append(
@@ -932,6 +996,9 @@ async def parse_mrpack(
             overrides=tuple(sorted(overrides, key=lambda o: o.path)),
             manual_blockers=(),
             skipped_client_files=tuple(sorted(skipped_client)),
+            skipped_client_entries=tuple(
+                sorted(skipped_client_plan_entries, key=lambda f: f.path)
+            ),
             skipped_optional_files=tuple(sorted(skipped_optional)),
             skipped_client_override_jars=tuple(sorted(skipped_client_override_jars)),
             discarded_paths=tuple(sorted(set(discarded_paths))),
@@ -1038,6 +1105,7 @@ def replace_plan(
     overrides: Sequence[InstallPlanOverride] | None = None,
     manual_blockers: Sequence[ManualDownloadBlocker] | None = None,
     skipped_client_files: Sequence[str] | None = None,
+    skipped_client_entries: Sequence[InstallPlanFile] | None = None,
     skipped_client_override_jars: Sequence[str] | None = None,
     warnings: Sequence[str] | None = None,
 ) -> InstallPlan:
@@ -1058,6 +1126,14 @@ def replace_plan(
                     if skipped_client_files is not None
                     else plan.skipped_client_files
                 )
+            )
+        ),
+        skipped_client_entries=tuple(
+            sorted(
+                skipped_client_entries
+                if skipped_client_entries is not None
+                else plan.skipped_client_entries,
+                key=lambda f: f.path,
             )
         ),
         skipped_client_override_jars=tuple(

@@ -149,25 +149,33 @@ def _sanitize_upgrade_slug(raw: str) -> str:
     return (cleaned or "target")[:64]
 
 
+def _install_plan_file_from_dict(item: Mapping[str, Any]) -> InstallPlanFile:
+    return InstallPlanFile(
+        path=str(item["path"]),
+        sha1=str(item["sha1"]),
+        size=int(item["size"]),
+        downloads=tuple(str(u) for u in (item.get("downloads") or ())),
+        sha512=item.get("sha512"),
+        sha256=item.get("sha256"),
+        env_server=str(item.get("env_server") or EnvServer.REQUIRED.value),
+        optional=bool(item.get("optional", False)),
+        origin=Origin(str(item.get("origin") or Origin.MODRINTH.value)),
+        project_id=item.get("project_id"),
+        version_id=item.get("version_id"),
+        source_layer=str(item.get("source_layer") or "index"),
+        curseforge_project_id=item.get("curseforge_project_id"),
+        curseforge_file_id=item.get("curseforge_file_id"),
+    )
+
+
 def _install_plan_from_dict(data: Mapping[str, Any]) -> InstallPlan:
     files = tuple(
-        InstallPlanFile(
-            path=str(item["path"]),
-            sha1=str(item["sha1"]),
-            size=int(item["size"]),
-            downloads=tuple(str(u) for u in (item.get("downloads") or ())),
-            sha512=item.get("sha512"),
-            sha256=item.get("sha256"),
-            env_server=str(item.get("env_server") or EnvServer.REQUIRED.value),
-            optional=bool(item.get("optional", False)),
-            origin=Origin(str(item.get("origin") or Origin.MODRINTH.value)),
-            project_id=item.get("project_id"),
-            version_id=item.get("version_id"),
-            source_layer=str(item.get("source_layer") or "index"),
-            curseforge_project_id=item.get("curseforge_project_id"),
-            curseforge_file_id=item.get("curseforge_file_id"),
-        )
+        _install_plan_file_from_dict(item)
         for item in (data.get("files") or ())
+    )
+    skipped_client_entries = tuple(
+        _install_plan_file_from_dict(item)
+        for item in (data.get("skipped_client_entries") or ())
     )
     overrides = tuple(
         InstallPlanOverride(
@@ -213,6 +221,7 @@ def _install_plan_from_dict(data: Mapping[str, Any]) -> InstallPlan:
         overrides=overrides,
         manual_blockers=blockers,
         skipped_client_files=tuple(str(p) for p in (data.get("skipped_client_files") or ())),
+        skipped_client_entries=skipped_client_entries,
         skipped_optional_files=tuple(str(p) for p in (data.get("skipped_optional_files") or ())),
         skipped_client_override_jars=tuple(
             str(p) for p in (data.get("skipped_client_override_jars") or ())

@@ -6,6 +6,7 @@ import asyncio
 import codecs
 import contextlib
 import hashlib
+import io
 import json
 import logging
 import os
@@ -987,6 +988,378 @@ def _filter_downloaded_client_only_jars(
         ),
         dropped_paths,
     )
+
+
+_BUILTIN_MOD_IDS = frozenset(
+    {
+        "minecraft",
+        "java",
+        "fabricloader",
+        "fabric",
+        "fabric-api",
+        "fabric-api-base",
+        "quilt_loader",
+        "quilted_fabric_api",
+        "forge",
+        "neoforge",
+    }
+)
+_MAX_MOD_DESCRIPTOR_BYTES = 1 * 1024 * 1024
+_MAX_NESTED_JARS = 64
+_MAX_NESTED_JAR_BYTES = 16 * 1024 * 1024
+
+
+def _inspect_fabric_quilt_jar_deps(
+    jar_bytes: bytes,
+    *,
+    _depth: int = 0,
+) -> tuple[set[str], set[str]]:
+    """Return ``(provided_mod_ids, required_dep_ids)`` from a Fabric/Quilt JAR."""
+    provided: set[str] = set()
+    required: set[str] = set()
+    declared_nested_jars: list[str] = []
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(jar_bytes), "r") as zf:
+            name_map = {name.lower(): name for name in zf.namelist()}
+
+            if "fabric.mod.json" in name_map:
+                info = zf.getinfo(name_map["fabric.mod.json"])
+                if info.file_size <= _MAX_MOD_DESCRIPTOR_BYTES:
+                    with contextlib.suppress(Exception):
+                        raw = zf.read(info).decode("utf-8", errors="replace")
+                        data = json.loads(raw)
+                        if isinstance(data, dict):
+                            mod_id = data.get("id")
+                            if isinstance(mod_id, str) and mod_id.strip():
+                                provided.add(mod_id.strip().lower())
+                            raw_provides = data.get("provides")
+                            if isinstance(raw_provides, list):
+                                for item in raw_provides:
+                                    if isinstance(item, str) and item.strip():
+                                        provided.add(item.strip().lower())
+                            raw_depends = data.get("depends")
+                            if isinstance(raw_depends, (dict, list)):
+                                for dep_id in raw_depends:
+                                    if isinstance(dep_id, str) and dep_id.strip():
+                                        required.add(dep_id.strip().lower())
+                            raw_jars = data.get("jars")
+                            if isinstance(raw_jars, list):
+                                for jar_entry in raw_jars:
+                                    if isinstance(jar_entry, dict):
+                                        jar_file = jar_entry.get("file")
+                                        if isinstance(jar_file, str) and jar_file.strip():
+                                            declared_nested_jars.append(jar_file.strip())
+
+            if "quilt.mod.json" in name_map:
+                info = zf.getinfo(name_map["quilt.mod.json"])
+                if info.file_size <= _MAX_MOD_DESCRIPTOR_BYTES:
+                    with contextlib.suppress(Exception):
+                        raw = zf.read(info).decode("utf-8", errors="replace")
+                        data = json.loads(raw)
+                        ql = data.get("quilt_loader") if isinstance(data, dict) else None
+                        if isinstance(ql, dict):
+                            mod_id = ql.get("id")
+                            if isinstance(mod_id, str) and mod_id.strip():
+                                provided.add(mod_id.strip().lower())
+                            raw_provides = ql.get("provides")
+                            if isinstance(raw_provides, list):
+                                for item in raw_provides:
+                                    if isinstance(item, str) and item.strip():
+                                        provided.add(item.strip().lower())
+                                    elif isinstance(item, dict):
+                                        pid = item.get("id")
+                                        if isinstance(pid, str) and pid.strip():
+                                            provided.add(pid.strip().lower())
+                            raw_depends = ql.get("depends")
+                            if isinstance(raw_depends, list):
+                                for dep in raw_depends:
+                                    if isinstance(dep, str) and dep.strip():
+                                        required.add(dep.strip().lower())
+                                    elif isinstance(dep, dict):
+                                        dep_id = dep.get("id")
+                                        if (
+                                            isinstance(dep_id, str)
+                                            and dep_id.strip()
+                                            and not dep.get("optional")
+                                        ):
+                                            required.add(dep_id.strip().lower())
+                            raw_jars = ql.get("jars")
+                            if isinstance(raw_jars, list):
+                                for jar_entry in raw_jars:
+                                    if isinstance(jar_entry, str) and jar_entry.strip():
+                                        declared_nested_jars.append(jar_entry.strip())
+
+            if _depth == 0:
+                nested_candidates: list[str] = []
+                seen_nested: set[str] = set()
+                for cand in declared_nested_jars:
+                    low = cand.lstrip("./").lower()
+                    if low in name_map and low not in seen_nested:
+                        seen_nested.add(low)
+                        nested_candidates.append(name_map[low])
+                for low, orig in name_map.items():
+                    if (
+                        low.startswith("meta-inf/jars/")
+                        and low.endswith(".jar")
+                        and low not in seen_nested
+                    ):
+                        seen_nested.add(low)
+                        nested_candidates.append(orig)
+                for nested_name in nested_candidates[:_MAX_NESTED_JARS]:
+                    with contextlib.suppress(Exception):
+                        nested_info = zf.getinfo(nested_name)
+                        if (
+                            nested_info.file_size <= 0
+                            or nested_info.file_size > _MAX_NESTED_JAR_BYTES
+                        ):
+                            continue
+                        nested_bytes = zf.read(nested_info)
+                        n_prov, n_req = _inspect_fabric_quilt_jar_deps(
+                            nested_bytes, _depth=1
+                        )
+                        provided |= n_prov
+                        required |= n_req
+    except (zipfile.BadZipFile, OSError):
+        return set(), set()
+
+    return provided, required
+
+
+def _filename_matches_dep_id(relpath: str, dep_id: str) -> bool:
+    """Return True if a mod JAR filename/slug plausibly matches ``dep_id``."""
+    dep_clean = dep_id.strip().lower()
+    dep_alnum = re.sub(r"[^a-z0-9]+", "", dep_clean)
+    if len(dep_alnum) < 2:
+        return False
+
+    stem = Path(relpath).stem.lower()
+    if stem == dep_clean:
+        return True
+    if (
+        stem.startswith(dep_clean)
+        and len(stem) > len(dep_clean)
+        and not stem[len(dep_clean)].isalnum()
+    ):
+        return True
+
+    tokens = [t for t in re.split(r"[^a-z0-9]+", stem) if t]
+    if not tokens:
+        return False
+    if tokens[0] == dep_alnum:
+        return True
+
+    dep_tokens = [t for t in re.split(r"[^a-z0-9]+", dep_clean) if t]
+    if dep_tokens and tokens[: len(dep_tokens)] == dep_tokens:
+        return True
+
+    stem_alnum = "".join(tokens)
+    return len(dep_alnum) >= 4 and stem_alnum.startswith(dep_alnum)
+
+
+async def _rescue_skipped_client_dependencies(
+    plan: InstallPlan,
+    *,
+    cas: ArtifactCas,
+    downloaded: Mapping[str, VerifiedDownloadResult],
+    override_blobs: Mapping[str, bytes],
+    extra_allowed_hosts: Iterable[str],
+    downloader: Callable[..., Awaitable[VerifiedDownloadResult]],
+) -> tuple[InstallPlan, dict[str, VerifiedDownloadResult], list[tuple[str, str]]]:
+    """Transitively rescue skipped client-tagged Fabric/Quilt JARs required by server mods."""
+    loader_id = (plan.loader_id or "").strip().lower()
+    if loader_id not in ("fabric", "quilt") or not plan.skipped_client_entries:
+        return plan, dict(downloaded), []
+
+    downloaded_out = dict(downloaded)
+    provided_ids: set[str] = set(_BUILTIN_MOD_IDS)
+    required_ids: set[str] = set()
+
+    for plan_file in plan.files:
+        if not _is_addon_jar_path(plan_file.path):
+            continue
+        verified = downloaded_out.get(plan_file.path)
+        sha256 = verified.sha256 if verified is not None else plan_file.sha256
+        if not sha256 or not cas.has(sha256):
+            continue
+        with contextlib.suppress(Exception):
+            with cas.open_blob(sha256) as fh:
+                jar_bytes = fh.read()
+            prov, req = _inspect_fabric_quilt_jar_deps(jar_bytes)
+            provided_ids |= prov
+            required_ids |= req
+
+    for override in plan.overrides:
+        if not _is_addon_jar_path(override.path):
+            continue
+        blob = override_blobs.get(override.path)
+        if not blob:
+            continue
+        prov, req = _inspect_fabric_quilt_jar_deps(blob)
+        provided_ids |= prov
+        required_ids |= req
+
+    if not (required_ids - provided_ids):
+        return plan, downloaded_out, []
+
+    plan_files = list(plan.files)
+    existing_paths = {f.path.casefold() for f in plan_files}
+    remaining_entries: list[InstallPlanFile] = [
+        e
+        for e in plan.skipped_client_entries
+        if _is_addon_jar_path(e.path) and e.path.casefold() not in existing_paths
+    ]
+    skipped_client_paths = list(plan.skipped_client_files)
+    inspected_cache: dict[
+        str, tuple[set[str], set[str], VerifiedDownloadResult]
+    ] = {}
+    failed_downloads: set[str] = set()
+    rescued: list[tuple[str, str]] = []
+
+    def _promote(
+        entry: InstallPlanFile,
+        verified: VerifiedDownloadResult,
+        cand_prov: set[str],
+        cand_req: set[str],
+        matched_ids: set[str],
+    ) -> None:
+        primary_mod_id = sorted(matched_ids)[0]
+        plan_files.append(
+            dataclass_replace(
+                entry,
+                sha256=verified.sha256,
+                env_server=EnvServer.REQUIRED.value,
+                optional=False,
+            )
+        )
+        existing_paths.add(entry.path.casefold())
+        downloaded_out[entry.path] = verified
+        provided_ids.update(cand_prov)
+        required_ids.update(cand_req)
+        if entry.path in skipped_client_paths:
+            skipped_client_paths.remove(entry.path)
+        rescued.append((primary_mod_id, entry.path))
+
+    while remaining_entries:
+        unsatisfied = required_ids - provided_ids
+        if not unsatisfied:
+            break
+
+        rescued_in_pass = False
+        next_remaining: list[InstallPlanFile] = []
+
+        # Pass A: Inspect CAS-cached entries first (zero network I/O).
+        for entry in remaining_entries:
+            unsatisfied = required_ids - provided_ids
+            if not unsatisfied:
+                next_remaining.append(entry)
+                continue
+            cached_info = inspected_cache.get(entry.path)
+            if cached_info is None:
+                cas_hit = await _lookup_cas_hit(cas, entry)
+                if cas_hit is not None and cas.has(cas_hit.sha256):
+                    with contextlib.suppress(Exception):
+                        with cas.open_blob(cas_hit.sha256) as fh:
+                            jar_bytes = fh.read()
+                        cand_prov, cand_req = _inspect_fabric_quilt_jar_deps(jar_bytes)
+                        cached_info = (cand_prov, cand_req, cas_hit)
+                        inspected_cache[entry.path] = cached_info
+            if cached_info is not None:
+                cand_prov, cand_req, verified = cached_info
+                matched = cand_prov & unsatisfied
+                if matched:
+                    _promote(entry, verified, cand_prov, cand_req, matched)
+                    rescued_in_pass = True
+                    continue
+            next_remaining.append(entry)
+
+        remaining_entries = next_remaining
+        unsatisfied = required_ids - provided_ids
+        if not unsatisfied:
+            break
+
+        # Pass B: Download ONLY filename/slug-matched uncached candidates and verify descriptor.
+        next_remaining = []
+        for entry in remaining_entries:
+            unsatisfied = required_ids - provided_ids
+            if (
+                not unsatisfied
+                or entry.path in inspected_cache
+                or entry.path in failed_downloads
+                or not entry.downloads
+                or not any(
+                    _filename_matches_dep_id(entry.path, dep_id)
+                    for dep_id in unsatisfied
+                )
+            ):
+                next_remaining.append(entry)
+                continue
+
+            verified_dl: VerifiedDownloadResult | None = None
+            for url in entry.downloads:
+                try:
+                    verified_dl = await downloader(
+                        url,
+                        cas,
+                        expected_size=entry.size,
+                        expected_sha512=entry.sha512,
+                        expected_sha1=entry.sha1,
+                        extra_allowed_hosts=extra_allowed_hosts,
+                    )
+                    break
+                except DownloadError as exc:
+                    logger.warning(
+                        "Failed downloading rescue candidate %s from %s: %s",
+                        entry.path,
+                        url,
+                        exc,
+                    )
+            if verified_dl is None or not cas.has(verified_dl.sha256):
+                failed_downloads.add(entry.path)
+                next_remaining.append(entry)
+                continue
+
+            try:
+                with cas.open_blob(verified_dl.sha256) as fh:
+                    jar_bytes = fh.read()
+                cand_prov, cand_req = _inspect_fabric_quilt_jar_deps(jar_bytes)
+            except Exception as exc:
+                logger.debug(
+                    "Rescue candidate metadata inspection failed for %s (%s: %s)",
+                    entry.path,
+                    type(exc).__name__,
+                    exc,
+                )
+                failed_downloads.add(entry.path)
+                next_remaining.append(entry)
+                continue
+
+            inspected_cache[entry.path] = (cand_prov, cand_req, verified_dl)
+            matched = cand_prov & unsatisfied
+            if matched:
+                _promote(entry, verified_dl, cand_prov, cand_req, matched)
+                rescued_in_pass = True
+                continue
+            next_remaining.append(entry)
+
+        remaining_entries = next_remaining
+        if not rescued_in_pass:
+            break
+
+    if not rescued:
+        return plan, downloaded_out, []
+
+    rescued_paths = {p.casefold() for _, p in rescued}
+    kept_skipped_entries = [
+        e for e in plan.skipped_client_entries if e.path.casefold() not in rescued_paths
+    ]
+    updated_plan = replace_plan(
+        plan,
+        files=plan_files,
+        skipped_client_files=skipped_client_paths,
+        skipped_client_entries=kept_skipped_entries,
+    )
+    return updated_plan, downloaded_out, rescued
 
 
 _MAX_NON_PRINTABLE_RATIO = 0.05
@@ -2332,6 +2705,37 @@ async def install_modpack(
                     f"Skipped client-only mod JAR: {dropped_path}",
                     level="warning",
                     context={"stage": "filtering", "skipped_file": dropped_path},
+                )
+
+            current_plan, downloaded, rescued_deps = (
+                await _rescue_skipped_client_dependencies(
+                    current_plan,
+                    cas=cas,
+                    downloaded=downloaded,
+                    override_blobs=override_blobs,
+                    extra_allowed_hosts=extra_hosts,
+                    downloader=upgrade_service._download_to_cas,
+                )
+            )
+            for rescued_mod_id, rescued_path in rescued_deps:
+                rescue_msg = (
+                    f"Rescued client-tagged dependency '{rescued_mod_id}' "
+                    f"({Path(rescued_path).name}) required by server mod(s)"
+                )
+                logger.info(
+                    "rescued_client_tagged_dependency mod_id=%s path=%s",
+                    rescued_mod_id,
+                    rescued_path,
+                )
+                await _emit_progress(
+                    83.0,
+                    rescue_msg,
+                    level="info",
+                    context={
+                        "stage": "rescuing_dependencies",
+                        "mod_id": rescued_mod_id,
+                        "rescued_file": rescued_path,
+                    },
                 )
 
             candidate_lec_key = _default_lec_key(
