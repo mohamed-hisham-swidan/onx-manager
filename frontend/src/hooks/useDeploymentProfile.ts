@@ -47,6 +47,7 @@ export interface DeploymentProfileState {
   authMode: AuthMode;
   passwordConfigured: boolean;
   isLocalZeroLogin: boolean;
+  bootstrapTokenRequired: boolean;
   showFullControls: boolean;
   showFullVpsControls: boolean;
   setShowFullVpsControls: (show: boolean) => void;
@@ -80,6 +81,7 @@ export function useDeploymentProfile(): DeploymentProfileState {
   const authMode: AuthMode = data?.auth_mode === "local_zero_login" ? "local_zero_login" : "jwt";
   const isLocalZeroLogin = authMode === "local_zero_login";
   const passwordConfigured = data?.password_configured ?? !isLocalZeroLogin;
+  const bootstrapTokenRequired = Boolean(data?.bootstrap_token_required);
   const showFullControls = isVps || showFullVpsControls;
 
   return {
@@ -90,6 +92,7 @@ export function useDeploymentProfile(): DeploymentProfileState {
     authMode,
     passwordConfigured,
     isLocalZeroLogin,
+    bootstrapTokenRequired,
     showFullControls,
     showFullVpsControls,
     setShowFullVpsControls,

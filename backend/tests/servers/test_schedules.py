@@ -383,6 +383,9 @@ async def test_scheduler_preserves_ordinary_exception_and_unrelated_cancellation
 
 
 async def test_scheduler_lockdown_task_allowlist_interval_and_retention(tmp_path: Path) -> None:
+    from app.core.bootstrap_token import bootstrap_token_manager
+
+    token = bootstrap_token_manager.ensure_token(None, initialized=False)
     async with open_test_client(client_addr=("127.0.0.1", 50001)) as client:
         boot = await client.post(
             "/api/v1/setup/bootstrap",
@@ -390,6 +393,7 @@ async def test_scheduler_lockdown_task_allowlist_interval_and_retention(tmp_path
                 "username": "owner",
                 "password": "owner-password-123",
                 "access_mode": "GLOBAL",
+                "bootstrap_token": token,
             },
         )
         owner_token = boot.json()["access_token"]

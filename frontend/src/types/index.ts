@@ -454,6 +454,7 @@ export interface SystemStatusResponse {
   deployment_profile?: DeploymentProfile;
   password_configured?: boolean;
   auth_mode?: AuthMode;
+  bootstrap_token_required?: boolean;
 }
 
 export interface BootstrapRequest {
@@ -462,6 +463,7 @@ export interface BootstrapRequest {
   display_name?: string;
   email?: string | null;
   access_mode: "LOCAL" | "GLOBAL";
+  bootstrap_token?: string;
 }
 
 export interface ConfigureCredentialsRequest {

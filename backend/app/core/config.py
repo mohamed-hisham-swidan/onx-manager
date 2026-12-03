@@ -38,6 +38,8 @@ class AppSettings(BaseSettings):
     saga_timeout_seconds: int = 300
     jwt_private_key: str = Field(default="", repr=False)
     jwt_private_key_path: str = ""
+    bootstrap_token: str = Field(default="", repr=False)
+    bootstrap_token_ttl_seconds: int = 1800
     servers_data_dir: str = "data/servers"
     backup_encryption_key_path: str = ""
     master_kek_file: str = ""

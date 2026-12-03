@@ -77,6 +77,9 @@ class TestInvitationDomainAndRepository:
 class TestInvitationApiAndIsolation:
     @pytest.mark.asyncio
     async def test_invite_create_verify_accept_and_revoke_lifecycle(self) -> None:
+        from app.core.bootstrap_token import bootstrap_token_manager
+
+        token = bootstrap_token_manager.ensure_token(None, initialized=False)
         async with open_test_client() as client:
             boot = await client.post(
                 "/api/v1/setup/bootstrap",
@@ -85,6 +88,7 @@ class TestInvitationApiAndIsolation:
                     "password": "OwnerPassword123!",
                     "display_name": "Owner",
                     "access_mode": "GLOBAL",
+                    "bootstrap_token": token,
                 },
             )
             owner_hdr = {"Authorization": f"Bearer {boot.json()['access_token']}"}
@@ -147,6 +151,9 @@ class TestInvitationApiAndIsolation:
         await seed_server("srv-target", "Target", tmp_path / "srv-target")
         await seed_server("srv-other", "Other", tmp_path / "srv-other")
 
+        from app.core.bootstrap_token import bootstrap_token_manager
+
+        token = bootstrap_token_manager.ensure_token(None, initialized=False)
         async with open_test_client() as client:
             boot = await client.post(
                 "/api/v1/setup/bootstrap",
@@ -154,6 +161,7 @@ class TestInvitationApiAndIsolation:
                     "username": "owner",
                     "password": "OwnerPassword123!",
                     "access_mode": "GLOBAL",
+                    "bootstrap_token": token,
                 },
             )
             owner_hdr = {"Authorization": f"Bearer {boot.json()['access_token']}"}

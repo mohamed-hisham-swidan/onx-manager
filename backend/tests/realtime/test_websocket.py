@@ -141,6 +141,9 @@ def test_ws_rbac_v2_wildcard_scope_exec_input_and_live_revocation(tmp_path: Path
                 .id
             )
 
+    from app.core.bootstrap_token import bootstrap_token_manager
+
+    token = bootstrap_token_manager.ensure_token(None, initialized=False)
     with TestClient(app) as tc:
         engine = tc.portal.call(_setup)
         try:
@@ -150,6 +153,7 @@ def test_ws_rbac_v2_wildcard_scope_exec_input_and_live_revocation(tmp_path: Path
                     "username": "wsowner",
                     "password": "owner-password-123",
                     "access_mode": "GLOBAL",
+                    "bootstrap_token": token,
                 },
             )
             owner_hdr = {"Authorization": f"Bearer {boot.json()['access_token']}"}

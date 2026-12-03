@@ -1267,8 +1267,21 @@ export function createApiClient(
     // Setup & Invites
     getSetupStatus: () =>
       request<SystemStatusResponse>("/api/v1/setup/status"),
-    bootstrapInstance: (body: BootstrapRequest) =>
-      request<BootstrapResponse>("/api/v1/setup/bootstrap", { method: "POST", body }),
+    bootstrapInstance: (body: BootstrapRequest) => {
+      const trimmedToken = body.bootstrap_token?.trim();
+      const payload: BootstrapRequest = {
+        username: body.username,
+        password: body.password,
+        access_mode: body.access_mode,
+        ...(body.display_name !== undefined ? { display_name: body.display_name } : {}),
+        ...(body.email !== undefined ? { email: body.email } : {}),
+        ...(trimmedToken ? { bootstrap_token: trimmedToken } : {}),
+      };
+      return request<BootstrapResponse>("/api/v1/setup/bootstrap", {
+        method: "POST",
+        body: payload,
+      });
+    },
     configureCredentials: (body: ConfigureCredentialsRequest) =>
       request<BootstrapResponse>("/api/v1/setup/credentials", { method: "POST", body }),
     updateAccessMode: (body: { access_mode: string }) =>

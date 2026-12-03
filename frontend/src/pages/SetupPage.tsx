@@ -1,4 +1,4 @@
-import { useState, useMemo, type FormEvent } from "react";
+import { useState, useMemo, useEffect, useRef, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "@/stores/authStore";
@@ -11,21 +11,36 @@ export function SetupPage() {
   const queryClient = useQueryClient();
   const login = useAuthStore((s) => s.login);
   const navigate = useNavigate();
-  const { isLocal } = useDeploymentProfile();
+  const { isLocal, bootstrapTokenRequired } = useDeploymentProfile();
+  const hasManuallySelectedAccessMode = useRef(false);
 
+  const [bootstrapToken, setBootstrapToken] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [accessMode, setAccessMode] = useState<"LOCAL" | "GLOBAL">("LOCAL");
+  const [accessMode, setAccessMode] = useState<"LOCAL" | "GLOBAL">(() =>
+    isLocal ? "LOCAL" : "GLOBAL",
+  );
   const [showAccessOptions, setShowAccessOptions] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [alreadyInitialized, setAlreadyInitialized] = useState(false);
 
+  useEffect(() => {
+    if (!hasManuallySelectedAccessMode.current) {
+      setAccessMode(isLocal ? "LOCAL" : "GLOBAL");
+    }
+  }, [isLocal]);
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError("");
+
+    if (bootstrapTokenRequired && !bootstrapToken.trim()) {
+      setError("One-time setup token is required.");
+      return;
+    }
 
     if (!username.trim() || !password) {
       setError("Username and password are required.");
@@ -44,11 +59,13 @@ export function SetupPage() {
 
     setLoading(true);
     try {
+      const trimmedToken = bootstrapToken.trim();
       const res = await api.bootstrapInstance({
         username: username.trim(),
         display_name: username.trim(),
         password,
         access_mode: accessMode,
+        ...(bootstrapTokenRequired && trimmedToken ? { bootstrap_token: trimmedToken } : {}),
       });
 
       login(res.access_token, res.refresh_token, res.expires_in);
@@ -111,6 +128,28 @@ export function SetupPage() {
                   Go to Login Page
                 </button>
               )}
+            </div>
+          )}
+
+          {bootstrapTokenRequired && (
+            <div>
+              <label htmlFor="bootstrapToken" className="block text-sm font-medium text-text-secondary mb-1">
+                One-Time Setup Token
+              </label>
+              <input
+                id="bootstrapToken"
+                type="text"
+                value={bootstrapToken}
+                onChange={(e) => setBootstrapToken(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-border-default bg-surface-card text-text-primary text-sm font-mono focus:outline-none focus:ring-2 focus:ring-border-focus"
+                placeholder="Paste one-time setup token"
+                autoComplete="off"
+                spellCheck={false}
+                required
+              />
+              <p className="text-xs text-text-muted mt-1">
+                Find this token in your server logs (onx logs or docker compose logs onx-backend).
+              </p>
             </div>
           )}
 
@@ -214,7 +253,10 @@ export function SetupPage() {
                   name="accessMode"
                   value="LOCAL"
                   checked={accessMode === "LOCAL"}
-                  onChange={() => setAccessMode("LOCAL")}
+                  onChange={() => {
+                    hasManuallySelectedAccessMode.current = true;
+                    setAccessMode("LOCAL");
+                  }}
                   className="mt-0.5 text-accent-primary focus:ring-accent-primary"
                 />
                 <div className="ml-3">
@@ -239,7 +281,10 @@ export function SetupPage() {
                   name="accessMode"
                   value="GLOBAL"
                   checked={accessMode === "GLOBAL"}
-                  onChange={() => setAccessMode("GLOBAL")}
+                  onChange={() => {
+                    hasManuallySelectedAccessMode.current = true;
+                    setAccessMode("GLOBAL");
+                  }}
                   className="mt-0.5 text-accent-primary focus:ring-accent-primary"
                 />
                 <div className="ml-3">

@@ -165,6 +165,15 @@ async def lifespan(_app: FastAPI):
             logger.exception("Local zero-login startup provisioning failed")
 
         try:
+            from app.core.bootstrap_token import bootstrap_token_manager
+            from app.modules.auth.infrastructure.repository import SQLSystemStateRepository
+
+            sys_state = await SQLSystemStateRepository(session).get("default")
+            bootstrap_token_manager.ensure_token(settings, initialized=sys_state.initialized)
+        except Exception:
+            logger.exception("Bootstrap token startup initialization failed")
+
+        try:
             migration_report = await migrate_all_local_servers_to_docker(session)
             if migration_report.migrated_count:
                 logger.info(

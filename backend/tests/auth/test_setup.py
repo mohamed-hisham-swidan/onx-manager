@@ -12,6 +12,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
 from app.core import config as config_mod
+from app.core.bootstrap_token import bootstrap_token_manager
 from app.core.config import AppSettings
 from app.core.exceptions import MasterKekMissingError, SecurityPermissionError
 from app.core.local_auth import (
@@ -48,6 +49,7 @@ class TestBootstrapAndAccessMode:
             assert status["initialized"] is False
             assert status["access_mode"] == "LOCAL"
             assert status["user_count"] == 0
+            assert status["bootstrap_token_required"] is True
 
             early_reg = await client.post(
                 "/api/v1/users",
@@ -55,12 +57,15 @@ class TestBootstrapAndAccessMode:
             )
             assert early_reg.status_code == 403
 
+            token = bootstrap_token_manager.ensure_token(None, initialized=False)
+            assert token is not None
             boot = await client.post(
                 "/api/v1/setup/bootstrap",
                 json={
                     "username": "owner1",
                     "password": "OwnerPassword123!",
                     "access_mode": "GLOBAL",
+                    "bootstrap_token": token,
                 },
             )
             assert boot.status_code == 201
@@ -68,6 +73,7 @@ class TestBootstrapAndAccessMode:
 
             after = (await client.get("/api/v1/setup/status")).json()
             assert after["initialized"] is True and after["access_mode"] == "GLOBAL"
+            assert after["bootstrap_token_required"] is False
 
             # Double bootstrap rejected
             second = await client.post(
@@ -335,9 +341,15 @@ class TestLocalZeroLoginAndVpsLockdown:
             assert (await client.get("/openapi.json")).status_code == 404
             assert (await client.get("/metrics")).status_code == 401
 
+            token = bootstrap_token_manager.ensure_token(None, initialized=False)
+            assert token is not None
             boot = await client.post(
                 "/api/v1/setup/bootstrap",
-                json={"username": "vpsowner", "password": "owner-password-123"},
+                json={
+                    "username": "vpsowner",
+                    "password": "owner-password-123",
+                    "bootstrap_token": token,
+                },
             )
             assert boot.status_code == 201
             owner_hdr = {"Authorization": f"Bearer {boot.json()['access_token']}"}

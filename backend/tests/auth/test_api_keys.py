@@ -129,10 +129,18 @@ async def test_scoped_api_key_cannot_bypass_scope_via_server_ownership() -> None
 
 @pytest.mark.asyncio
 async def test_demoting_admin_revokes_and_intersects_api_keys() -> None:
+    from app.core.bootstrap_token import bootstrap_token_manager
+
+    token = bootstrap_token_manager.ensure_token(None, initialized=False)
     async with open_test_client() as client:
         boot = await client.post(
             "/api/v1/setup/bootstrap",
-            json={"username": "owner", "password": "owner-password-123", "access_mode": "GLOBAL"},
+            json={
+                "username": "owner",
+                "password": "owner-password-123",
+                "access_mode": "GLOBAL",
+                "bootstrap_token": token,
+            },
         )
         assert boot.status_code == 201
         owner_hdr = {"Authorization": f"Bearer {boot.json()['access_token']}"}
@@ -200,6 +208,9 @@ async def test_demoting_admin_revokes_and_intersects_api_keys() -> None:
 
 @pytest.mark.asyncio
 async def test_api_key_crud_and_missing_key_returns_404() -> None:
+    from app.core.bootstrap_token import bootstrap_token_manager
+
+    token = bootstrap_token_manager.ensure_token(None, initialized=False)
     async with open_test_client() as client:
         boot = await client.post(
             "/api/v1/setup/bootstrap",
@@ -207,6 +218,7 @@ async def test_api_key_crud_and_missing_key_returns_404() -> None:
                 "username": "keyowner",
                 "password": "owner-password-123",
                 "access_mode": "GLOBAL",
+                "bootstrap_token": token,
             },
         )
         owner_hdr = {"Authorization": f"Bearer {boot.json()['access_token']}"}

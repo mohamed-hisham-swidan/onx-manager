@@ -86,6 +86,9 @@ class TestRbacV2EscalationAndMatrix:
     async def test_escalation_blocks_admin_and_forged_jwt_and_quick_tunnel_locks_global(
         self,
     ) -> None:
+        from app.core.bootstrap_token import bootstrap_token_manager
+
+        token = bootstrap_token_manager.ensure_token(None, initialized=False)
         async with open_test_client() as client:
             boot = await client.post(
                 "/api/v1/setup/bootstrap",
@@ -93,6 +96,7 @@ class TestRbacV2EscalationAndMatrix:
                     "username": "rootowner",
                     "password": "owner-password-123",
                     "access_mode": "LOCAL",
+                    "bootstrap_token": token,
                 },
             )
             assert boot.status_code == 201
@@ -226,6 +230,9 @@ class TestRbacV2EscalationAndMatrix:
         await seed_server("srv-a", "Survival A", tmp_path / "srv_a", port=25565)
         await seed_server("srv-b", "Creative B", tmp_path / "srv_b", port=25566)
 
+        from app.core.bootstrap_token import bootstrap_token_manager
+
+        token = bootstrap_token_manager.ensure_token(None, initialized=False)
         async with open_test_client() as client:
             boot = await client.post(
                 "/api/v1/setup/bootstrap",
@@ -233,6 +240,7 @@ class TestRbacV2EscalationAndMatrix:
                     "username": "owner",
                     "password": "owner-password-123",
                     "access_mode": "GLOBAL",
+                    "bootstrap_token": token,
                 },
             )
             owner_hdr = _auth(boot.json()["access_token"])

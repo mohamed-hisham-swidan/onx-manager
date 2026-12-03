@@ -192,6 +192,17 @@ def _isolate_live_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> I
     monkeypatch.setattr(settings_store, "_live", None)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_bootstrap_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Isolate bootstrap token state and default token file path per test."""
+    from app.core import bootstrap_token as bootstrap_token_mod
+
+    monkeypatch.setattr(bootstrap_token_mod, "_DEFAULT_CONFIG_DIR", tmp_path / "config")
+    bootstrap_token_mod.reset_bootstrap_token_manager()
+    yield
+    bootstrap_token_mod.reset_bootstrap_token_manager(unlink_file=True)
+
+
 @pytest_asyncio.fixture(autouse=True)
 async def _close_http_client_autouse() -> AsyncGenerator[None, None]:
     """Ensure the shared aiohttp ClientSession is closed after every test."""
