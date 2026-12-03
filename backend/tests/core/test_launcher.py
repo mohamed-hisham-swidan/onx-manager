@@ -1533,7 +1533,7 @@ def test_installer_hardening_and_launcher_posix_quoting(
 
 @_SKIP_NON_BASH
 def test_install_sh_docker_permission_denied_skips_45s_wait(tmp_path: Path) -> None:
-    """Verify docker socket permission denial sets needs_relogin immediately under set -u."""
+    """Verify docker socket permission denial skips 45s wait on Linux and macOS under set -u."""
     bash = shutil.which("bash")
     assert bash is not None
     ish = _INSTALL_SH.read_text(encoding="utf-8")
@@ -1556,26 +1556,54 @@ def test_install_sh_docker_permission_denied_skips_45s_wait(tmp_path: Path) -> N
 
     stub_bin = tmp_path / "bin"
     stub_bin.mkdir()
-    docker_stub = stub_bin / "docker"
-    docker_stub.write_text(
-        "#!/bin/sh\n"
+
+    def _write_stub(name: str, body: str) -> None:
+        p = stub_bin / name
+        p.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        p.chmod(0o755)
+
+    _write_stub(
+        "docker",
         "echo 'permission denied while trying to connect to the Docker daemon socket' >&2\n"
         "exit 1\n",
-        encoding="utf-8",
     )
-    docker_stub.chmod(0o755)
+    _write_stub("uname", 'printf "%s\\n" "${FAKE_UNAME_S:-Linux}"\n')
+    for forbidden in ("open", "systemctl", "sudo"):
+        _write_stub(
+            forbidden,
+            f'echo "UNEXPECTED_{forbidden.upper()}_CALL: $*" >&2\nexit 99\n',
+        )
 
-    env = {"PATH": f"{stub_bin}:/usr/bin:/bin"}  # Intentionally omit USER to test set -u safety
+    # 1. Linux branch: sets needs_relogin immediately (USER omitted to test set -u safety)
+    linux_env = {"PATH": f"{stub_bin}:/usr/bin:/bin", "FAKE_UNAME_S": "Linux"}
     t0 = time.monotonic()
-    res = subprocess.run(
+    res_linux = subprocess.run(
         [bash, str(harness)],
-        env=env,
+        env=linux_env,
         capture_output=True,
         text=True,
         timeout=10,
     )
-    elapsed = time.monotonic() - t0
-    assert res.returncode == 0, res.stderr
-    assert "FINAL_STATUS=needs_relogin" in res.stdout
-    assert "newgrp docker" in res.stderr
-    assert elapsed < 5.0, f"Expected immediate return on permission denied, took {elapsed:.1f}s"
+    elapsed_linux = time.monotonic() - t0
+    assert res_linux.returncode == 0, res_linux.stderr
+    assert "FINAL_STATUS=needs_relogin" in res_linux.stdout
+    assert "newgrp docker" in res_linux.stderr
+    assert "UNEXPECTED_" not in res_linux.stderr
+    assert elapsed_linux < 2.0, f"Expected immediate Linux return, took {elapsed_linux:.1f}s"
+
+    # 2. macOS (Darwin) branch: skips open -a Docker and 45s wait on permission denied
+    darwin_env = {"PATH": f"{stub_bin}:/usr/bin:/bin", "FAKE_UNAME_S": "Darwin"}
+    t1 = time.monotonic()
+    res_darwin = subprocess.run(
+        [bash, str(harness)],
+        env=darwin_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    elapsed_darwin = time.monotonic() - t1
+    assert res_darwin.returncode == 0, res_darwin.stderr
+    assert "FINAL_STATUS=permission_denied" in res_darwin.stdout
+    assert "socket permissions" in res_darwin.stderr
+    assert "UNEXPECTED_" not in res_darwin.stderr
+    assert elapsed_darwin < 2.0, f"Expected immediate Darwin return, took {elapsed_darwin:.1f}s"

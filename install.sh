@@ -496,6 +496,12 @@ check_docker_preflight() {
             return 0
         fi
         if [ "$os_name" = "Darwin" ]; then
+            if docker_permission_denied; then
+                DOCKER_STATUS="permission_denied"
+                log_warn "Docker is installed, but the current user lacks permission to access the Docker socket."
+                log_warn "Verify Docker Desktop / socket permissions before creating Minecraft servers."
+                return 0
+            fi
             if [ -d "/Applications/Docker.app" ]; then
                 log_info "Starting Docker Desktop..."
                 open -a Docker >/dev/null 2>&1 || true
@@ -1306,6 +1312,9 @@ if [ "$DOCKER_STATUS" != "running" ]; then
     if [ "$DOCKER_STATUS" = "needs_relogin" ]; then
         log_warn "Docker requires a new login session for /var/run/docker.sock group access."
         log_warn "Log out and back in (or run: newgrp docker) before creating Minecraft servers."
+    elif [ "$DOCKER_STATUS" = "permission_denied" ]; then
+        log_warn "Docker is installed, but the current user lacks permission to access the Docker socket."
+        log_warn "Verify Docker Desktop / socket permissions before creating Minecraft servers."
     elif [ "$DOCKER_STATUS" = "not_running" ]; then
         log_warn "Docker is installed, but the Docker daemon is not running yet."
         log_warn "Start Docker before creating Minecraft servers."
