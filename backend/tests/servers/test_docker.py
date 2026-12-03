@@ -10,6 +10,7 @@ import errno
 import inspect
 import json
 import os
+import posixpath
 import shlex
 import sys
 import types
@@ -52,6 +53,7 @@ from app.core.exceptions import (
     ProviderError,
     ValidationError,
 )
+from app.core.host_state import resolve_host_state_layout
 from app.core.identity import IDENTITY
 from app.core.persistence.db import database
 from app.modules.exposure.domain.aggregate import DENY_LIST_PORTS, ServerExposure
@@ -89,10 +91,13 @@ from app.modules.server.infrastructure.providers.base import (
 from app.modules.server.infrastructure.providers.docker import (
     DockerProvider,
     _compute_config_fingerprint,
+    _extract_container_ip_from_inspect,
     _inspect_hardening_compliance,
     build_docker_server_cmd,
     normalize_host_path,
     resolve_docker_image,
+    resolve_docker_network,
+    resolve_dood_rcon_endpoint,
     resolve_host_mount_path,
 )
 from app.modules.server.infrastructure.providers.remote import SSHProvider
@@ -862,6 +867,201 @@ class TestDockerAdoptionAndDooD:
             async for _ in runner.run("echo test", timeout=5.0, cwd="/app/data/servers/inst-1"):
                 pass
         assert captured[captured.index("-v") + 1] == "/srv/host/servers/inst-1:/data"
+
+    async def test_dood_network_selection_rcon_ip_and_host_state_alignment(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # 1. Default docker_network is 'bridge'; ONX_DOCKER_NETWORK=onx-dood overrides it
+        with patch.dict(os.environ, {}, clear=True):
+            assert AppSettings().docker_network == "bridge"
+            assert resolve_docker_network() == "bridge"
+
+        provider = DockerProvider()
+        srv_dir = tmp_path / "test_servers" / "srv-dood"
+        srv_dir.mkdir(parents=True)
+        (srv_dir / "server.properties").write_text(
+            "enable-rcon=true\nrcon.port=25575\nrcon.password=secretpw\n",
+            encoding="utf-8",
+        )
+        net_json = json.dumps(
+            {
+                "IPAddress": "172.17.0.99",
+                "Networks": {
+                    "bridge": {"IPAddress": "172.17.0.9"},
+                    "onx-dood": {"IPAddress": "172.24.0.5"},
+                },
+            }
+        )
+        with (
+            _fast_sleep(),
+            patch.dict(
+                os.environ,
+                {
+                    "ONX_DOCKER_NETWORK": "onx-dood",
+                    "ONX_HOST_DATA_DIR": "/opt/onx/data/servers",
+                    "ONX_SERVERS_DATA_DIR": str(tmp_path / "test_servers"),
+                },
+            ),
+            patch.object(provider, "_ensure_image", AsyncMock()),
+            patch.object(provider, "_docker_command", AsyncMock()) as mock_docker,
+            patch(
+                "app.modules.server.infrastructure.providers.docker.prepare_data_ownership",
+                AsyncMock(),
+            ),
+            patch(
+                "app.modules.server.infrastructure.providers.docker.allocate_host_rcon_port",
+                return_value=25580,
+            ),
+        ):
+            mock_docker.side_effect = [
+                (0, ""),  # ps (live published ports)
+                (1, "No such container"),  # pre-inspect
+                (0, ""),  # create
+                (0, ""),  # start
+                (0, f"7890 {net_json}\n"),  # post-start inspect
+            ]
+            res = await provider.start(
+                server_id="dood-srv",
+                deployment=ServerDeployment(
+                    location_type=LocationType.DOCKER,
+                    root_path=str(srv_dir),
+                    startup_jar="server.jar",
+                ),
+                config={"image": "eclipse-temurin:21-jre-jammy", "port": 25565},
+            )
+
+            create_args = _get_create_args(mock_docker)
+            assert create_args[create_args.index("--network") + 1] == "onx-dood"
+            assert res.metadata["network"] == "onx-dood"
+            assert res.address == "172.24.0.5"
+            assert provider._rcon_cache["dood-srv"]["host"] == "172.24.0.5"
+            assert provider._rcon_cache["dood-srv"]["port"] == 25575
+
+            # Branch runtime helper also respects ONX_DOCKER_NETWORK when network is omitted
+            branch_args = build_branch_docker_create_args(
+                container_name="onx-b-dood",
+                image="eclipse-temurin:21-jre-jammy",
+                export_root=srv_dir,
+                uid=1000,
+                gid=1000,
+                server_id="dood-srv",
+                branch_name="main",
+                runtime_id="rt-dood",
+                commit_sha="cafebabe",
+                cmd=["sleep", "10"],
+            )
+            assert branch_args[branch_args.index("--network") + 1] == "onx-dood"
+
+        # 2. Container IP lookup prefers ONX_DOCKER_NETWORK, falls back to IPAddress then Networks
+        inspect_multi = {
+            "NetworkSettings": {
+                "IPAddress": "172.17.0.50",
+                "Networks": {
+                    "bridge": {"IPAddress": "172.17.0.2"},
+                    "onx-dood": {"IPAddress": "172.24.0.12"},
+                },
+            }
+        }
+        with patch.dict(
+            os.environ,
+            {"ONX_DOCKER_NETWORK": "onx-dood", "ONX_HOST_DATA_DIR": "/opt/onx/data/servers"},
+            clear=True,
+        ):
+            assert _extract_container_ip_from_inspect(inspect_multi) == "172.24.0.12"
+            assert resolve_dood_rcon_endpoint(
+                None, 25575, 25580, inspect_info=inspect_multi
+            ) == ("172.24.0.12", 25575)
+            with patch.object(
+                provider,
+                "_docker_command",
+                AsyncMock(return_value=(0, json.dumps(inspect_multi["NetworkSettings"]))),
+            ):
+                assert await provider.get_container_ip("onx-dood-srv") == "172.24.0.12"
+
+        # Fallback to top-level IPAddress and then first non-empty Networks value
+        with patch.dict(os.environ, {"ONX_DOCKER_NETWORK": "onx-missing"}, clear=True):
+            assert _extract_container_ip_from_inspect(inspect_multi) == "172.17.0.50"
+            inspect_no_top = {
+                "NetworkSettings": {
+                    "IPAddress": "",
+                    "Networks": {"bridge": {"IPAddress": "172.17.0.7"}},
+                }
+            }
+            assert _extract_container_ip_from_inspect(inspect_no_top) == "172.17.0.7"
+
+        # Native mode (not DooD) uses 127.0.0.1 + host_rcon_port
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch(
+                "app.modules.server.infrastructure.providers.docker._is_dood_environment",
+                return_value=False,
+            ),
+        ):
+            assert resolve_dood_rcon_endpoint(
+                "172.17.0.2", 25575, 25580
+            ) == ("127.0.0.1", 25580)
+
+        # 3. Host-state host_root matches ${ONX_HOST_DATA_DIR}/../host-state when unset
+        host_data = "/opt/onx/data/servers"
+        layout = resolve_host_state_layout(
+            AppSettings(
+                host_data_dir=host_data,
+                host_state_host_dir="",
+                servers_data_dir=str(tmp_path / "test_servers"),
+            )
+        )
+        assert layout.host_root == posixpath.normpath(f"{host_data}/../host-state")
+        assert layout.host_root == "/opt/onx/data/host-state"
+
+        # 4. resolve_host_mount_path matches configured servers_data_dir and warns on fallback
+        custom_servers = tmp_path / "custom_servers"
+        with patch.dict(
+            os.environ,
+            {
+                "ONX_HOST_DATA_DIR": "/opt/onx/data/servers",
+                "ONX_SERVERS_DATA_DIR": str(custom_servers),
+            },
+        ):
+            assert (
+                resolve_host_mount_path(custom_servers / "nested" / "srv-1")
+                == "/opt/onx/data/servers/nested/srv-1"
+            )
+            assert (
+                resolve_host_mount_path("/opt/onx/data/servers/already-host/srv-2")
+                == "/opt/onx/data/servers/already-host/srv-2"
+            )
+            caplog.clear()
+            assert (
+                resolve_host_mount_path("/unrelated/outside/leaf")
+                == "/opt/onx/data/servers/leaf"
+            )
+            assert "outside known servers directories" in caplog.text
+
+        # 5. Compose & Nginx hardening assertions
+        repo_root = Path(__file__).parents[3]
+        default_cmp = yaml.safe_load((repo_root / "docker-compose.yml").read_text(encoding="utf-8"))
+        be_env = default_cmp["services"]["backend"]["environment"]
+        assert be_env["ONX_DEPLOYMENT_PROFILE"] == "vps"
+        assert be_env["ONX_STATIC_DIR"] == "off"
+        assert be_env["ONX_JWT_PRIVATE_KEY_PATH"] == "/app/config/jwt_private_key.pem"
+        assert be_env["ONX_BACKUP_ENCRYPTION_KEY_PATH"] == "/app/config/backup_encryption_key.bin"
+        assert be_env["ONX_MASTER_KEK_FILE"] == "/app/config/master_kek.key"
+        assert "127.0.0.1:8000" in " ".join(
+            default_cmp["services"]["backend"]["healthcheck"]["test"]
+        )
+
+        dood_cmp = yaml.safe_load(
+            (repo_root / "docker-compose.dood.yml").read_text(encoding="utf-8")
+        )
+        dood_be = dood_cmp["services"]["backend"]
+        assert set(dood_be["networks"]) == {"default", "onx-dood"}
+        assert dood_cmp["networks"]["onx-dood"]["driver"] == "bridge"
+        assert any(
+            "${ONX_HOST_STATE_HOST_DIR:-${ONX_HOST_DATA_DIR}/../host-state}:/app/data/host-state"
+            in str(v)
+            for v in dood_be["volumes"]
+        )
+        assert any("ONX_DOCKER_NETWORK" in str(e) for e in dood_be["environment"])
 
 
 # ── Network, RCON loopback isolation, and Windows path handling ──────────────

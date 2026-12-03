@@ -51,14 +51,24 @@
 services:
   backend:
     user: root
+    networks:
+      - default
+      - onx-dood
     volumes:
       # Host Docker daemon socket (grants root-equivalent access to host daemon)
       - /var/run/docker.sock:/var/run/docker.sock
       # Host servers data directory for sibling container bind mounts (must be an absolute host path)
       - ${ONX_HOST_DATA_DIR:?Set ONX_HOST_DATA_DIR to the absolute host path of your servers directory}:/app/data/servers
-      # Host state directory for DooD sibling mounts and storage
-      - ${ONX_HOST_STATE_HOST_DIR:-./backend/data/host-state}:/app/data/host-state
+      # Host state directory aligned with host_state.py's parent(ONX_HOST_DATA_DIR)/host-state layout
+      - ${ONX_HOST_STATE_HOST_DIR:-${ONX_HOST_DATA_DIR}/../host-state}:/app/data/host-state
     environment:
       # Informs DockerProvider of the host-side directory path for sibling mounts
       - ONX_HOST_DATA_DIR=${ONX_HOST_DATA_DIR:?Set ONX_HOST_DATA_DIR to the absolute host path of your servers directory}
       - ONX_HOST_STATE_HOST_DIR=${ONX_HOST_STATE_HOST_DIR:-}
+      # Shared DooD bridge network so onx-backend reaches sibling MC containers over RCON
+      - ONX_DOCKER_NETWORK=${ONX_DOCKER_NETWORK:-onx-dood}
+
+networks:
+  onx-dood:
+    name: ${ONX_DOCKER_NETWORK:-onx-dood}
+    driver: bridge

@@ -127,6 +127,12 @@ def normalize_host_path(path: str | Path) -> str:
     return Path(path_str).resolve().as_posix()
 
 
+def resolve_docker_network(settings: AppSettings | None = None) -> str:
+    """Return the configured Docker network for managed containers (default ``bridge``)."""
+    cfg_settings = settings if settings is not None else AppSettings()
+    return (cfg_settings.docker_network or "bridge").strip() or "bridge"
+
+
 def resolve_host_mount_path(
     container_path: str | Path,
     *,
@@ -155,7 +161,25 @@ def resolve_host_mount_path(
     norm_container_path = posixpath.normpath(raw_path_str).rstrip("/")
     normalized_host_dir = normalize_host_path(host_dir).rstrip("/")
 
-    candidate_bases = ["/app/data/servers", "data/servers"]
+    # If the path is already rooted under the target host directory, keep it as-is.
+    if norm_container_path == normalized_host_dir or norm_container_path.startswith(
+        f"{normalized_host_dir}/"
+    ):
+        return norm_container_path
+
+    candidate_bases: list[str] = []
+    configured_servers_dir = (AppSettings().servers_data_dir or "").strip()
+    if configured_servers_dir:
+        raw_cfg_base = configured_servers_dir.replace("\\", "/")
+        candidate_bases.append(raw_cfg_base)
+        with contextlib.suppress(OSError):
+            resolved_cfg_base = Path(configured_servers_dir).expanduser().resolve().as_posix()
+            if resolved_cfg_base not in candidate_bases:
+                candidate_bases.append(resolved_cfg_base)
+    for default_base in ("/app/data/servers", "data/servers"):
+        if default_base not in candidate_bases:
+            candidate_bases.append(default_base)
+
     for base in candidate_bases:
         norm_base = posixpath.normpath(base).rstrip("/")
         # Exact base match returns normalized_host_dir with no trailing slash (O1)
@@ -165,9 +189,17 @@ def resolve_host_mount_path(
             rel_sub = norm_container_path[len(norm_base) + 1 :].strip("/")
             return f"{normalized_host_dir}/{rel_sub}" if rel_sub else normalized_host_dir
 
-    # Fallback: if container_path is a leaf name or custom path
+    # Fallback: if container_path is a leaf name or custom path outside servers_data_dir
     leaf = Path(norm_container_path).name
-    return f"{normalized_host_dir}/{leaf}" if leaf else normalized_host_dir
+    fallback_target = f"{normalized_host_dir}/{leaf}" if leaf else normalized_host_dir
+    logger.warning(
+        "resolve_host_mount_path: path '%s' is outside known servers directories %s; "
+        "falling back to '%s'",
+        norm_container_path,
+        candidate_bases,
+        fallback_target,
+    )
+    return fallback_target
 
 
 def resolve_docker_image(
@@ -507,13 +539,99 @@ def _is_dood_environment() -> bool:
     )
 
 
+def _extract_container_ip_from_inspect(
+    info: dict[str, Any] | None,
+    preferred_network: str | None = None,
+) -> str:
+    """Extract a container IP from ``docker inspect`` JSON.
+
+    Resolution order:
+      1. ``NetworkSettings.Networks[network_name].IPAddress``
+      2. ``NetworkSettings.IPAddress``
+      3. First non-empty ``IPAddress`` in ``NetworkSettings.Networks.values()``
+    """
+    if not isinstance(info, dict):
+        return ""
+    net = info.get("NetworkSettings")
+    if not isinstance(net, dict):
+        return ""
+    network_name = (preferred_network or "").strip() or resolve_docker_network()
+    networks = net.get("Networks")
+    if isinstance(networks, dict):
+        preferred = networks.get(network_name)
+        if isinstance(preferred, dict):
+            ip = str(preferred.get("IPAddress") or "").strip()
+            if ip:
+                return ip
+    top_ip = str(net.get("IPAddress") or "").strip()
+    if top_ip:
+        return top_ip
+    if isinstance(networks, dict):
+        for entry in networks.values():
+            if isinstance(entry, dict):
+                ip = str(entry.get("IPAddress") or "").strip()
+                if ip:
+                    return ip
+    return ""
+
+
+def _parse_pid_and_ip_inspect(
+    inspect_output: str,
+    *,
+    preferred_network: str | None = None,
+) -> tuple[int | None, str]:
+    """Parse ``docker inspect`` output formatted as ``{{.State.Pid}} {{json .NetworkSettings}}``
+    (or legacy plain-text ``<pid> <ip>`` / full JSON inspect output).
+    """
+    raw = (inspect_output or "").strip()
+    if not raw:
+        return None, ""
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return None, ""
+        if isinstance(parsed, dict):
+            raw_pid = (parsed.get("State") or {}).get("Pid")
+            pid = int(raw_pid) if isinstance(raw_pid, int) and raw_pid > 0 else None
+            ip = _extract_container_ip_from_inspect(parsed, preferred_network=preferred_network)
+            return pid, ip
+        return None, ""
+
+    first, _, rest = raw.partition(" ")
+    pid = int(first) if first.isdigit() else None
+    rest = rest.strip()
+    if not rest:
+        return pid, ""
+    if rest.startswith("{"):
+        try:
+            net_settings = json.loads(rest)
+        except json.JSONDecodeError:
+            return pid, ""
+        if isinstance(net_settings, dict):
+            return pid, _extract_container_ip_from_inspect(
+                {"NetworkSettings": net_settings},
+                preferred_network=preferred_network,
+            )
+        return pid, ""
+    tokens = rest.split()
+    return pid, tokens[0] if tokens else ""
+
+
 def resolve_dood_rcon_endpoint(
     container_ip: str | None,
     container_rcon_port: int,
     host_rcon_port: int,
+    *,
+    inspect_info: dict[str, Any] | None = None,
+    network_name: str | None = None,
 ) -> tuple[str, int]:
     """Resolve the authoritative RCON (host, port) for host or DooD deployments."""
     cip = (container_ip or "").strip()
+    if not cip and inspect_info is not None:
+        cip = _extract_container_ip_from_inspect(
+            inspect_info, preferred_network=network_name
+        )
     if _is_dood_environment() and cip and cip not in ("0.0.0.0", "::", "*"):
         return cip, container_rcon_port
     return "127.0.0.1", host_rcon_port
@@ -795,8 +913,9 @@ class DockerProvider(ServerProvider):
         # only bridge, none, and panel-owned onx-* networks are accepted so a
         # config can never share the host or another container's namespace.
         raw_network = cfg.get("network")
+        default_network = resolve_docker_network()
         network = validate_network_mode(
-            "bridge" if raw_network in (None, "") else str(raw_network)
+            default_network if raw_network in (None, "") else str(raw_network)
         )
         create_args.extend(["--network", network])
 
@@ -1177,7 +1296,9 @@ class DockerProvider(ServerProvider):
                         )
                         if insp_out.strip().isdigit():
                             pid = int(insp_out.strip())
-                    container_ip = await self.get_container_ip(target_container)
+                    container_ip = _extract_container_ip_from_inspect(
+                        existing_info, preferred_network=network
+                    ) or await self.get_container_ip(target_container, preferred_network=network)
                     address = container_ip or get_dynamic_local_ip()
 
                     live_rcon_port = (
@@ -1355,11 +1476,11 @@ class DockerProvider(ServerProvider):
             "inspect",
             container_name,
             "--format",
-            "{{.State.Pid}} {{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
+            "{{.State.Pid}} {{json .NetworkSettings}}",
         )
-        parts = inspect_output.strip().split()
-        pid = int(parts[0]) if parts and parts[0].isdigit() else None
-        container_ip = parts[1] if len(parts) > 1 and parts[1] else ""
+        pid, container_ip = _parse_pid_and_ip_inspect(
+            inspect_output, preferred_network=network
+        )
         address = container_ip or get_dynamic_local_ip()
 
         handle = ServerHandle(
@@ -1480,6 +1601,7 @@ class DockerProvider(ServerProvider):
                     except (ValueError, TypeError):
                         container_rcon_port = 25575
                     host_rcon_port: int | None = None
+                    inspected: dict[str, Any] | None = None
                     if meta.get("rcon_port") is not None:
                         with contextlib.suppress(TypeError, ValueError):
                             host_rcon_port = int(meta["rcon_port"])
@@ -1496,9 +1618,12 @@ class DockerProvider(ServerProvider):
                     if pwd:
                         cip: str | None = None
                         if _is_dood_environment():
-                            cname = self._resolve_container_name(handle)
-                            if cname:
-                                cip = await self.get_container_ip(cname)
+                            if inspected is not None:
+                                cip = _extract_container_ip_from_inspect(inspected)
+                            if not cip:
+                                cname = self._resolve_container_name(handle)
+                                if cname:
+                                    cip = await self.get_container_ip(cname)
                         rcon_host, rcon_connect_port = resolve_dood_rcon_endpoint(
                             cip, container_rcon_port, resolved_port
                         )
@@ -2143,19 +2268,36 @@ class DockerProvider(ServerProvider):
         except OSError as exc:
             logger.warning("Could not write user_jvm_args.txt at %s: %s", target_path, exc)
 
-    async def get_container_ip(self, container_name: str) -> str:
-        """Inspect and return the primary IP address of the container."""
+    async def get_container_ip(
+        self, container_name: str, preferred_network: str | None = None
+    ) -> str:
+        """Inspect and return the container IP, preferring the configured Docker network."""
         try:
             returncode, output = await self._docker_command(
                 "inspect",
                 container_name,
                 "--format",
-                "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
+                "{{json .NetworkSettings}}",
             )
             if returncode == 0 and output.strip():
-                ips = [ip.strip() for ip in output.strip().split() if ip.strip()]
-                if ips:
-                    return ips[0]
+                stripped = output.strip()
+                if stripped.startswith("{"):
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, dict):
+                        payload = (
+                            parsed
+                            if "NetworkSettings" in parsed
+                            else {"NetworkSettings": parsed}
+                        )
+                        ip = _extract_container_ip_from_inspect(
+                            payload, preferred_network=preferred_network
+                        )
+                        if ip:
+                            return ip
+                else:
+                    ips = [ip.strip() for ip in stripped.split() if ip.strip()]
+                    if ips:
+                        return ips[0]
         except Exception as exc:
             logger.debug("Failed to inspect container IP for %s: %s", container_name, exc)
         return ""

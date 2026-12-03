@@ -12,13 +12,18 @@ services:
       - path: .env
         required: false
     environment:
-      # Panel Deployment Profile ('vps' for full server panel, 'local' for streamlined personal UI)
-      ONX_DEPLOYMENT_PROFILE: "${ONX_DEPLOYMENT_PROFILE:-vps}"
+      # Pin container-internal runtime paths so an existing native .env in the
+      # repo root cannot inject host paths or override container VPS mode.
+      ONX_DEPLOYMENT_PROFILE: "vps"
+      ONX_STATIC_DIR: "off"
       # Bind to all interfaces inside the container so nginx can reach it
       ONX_PANEL_BIND_HOST: "0.0.0.0"
       ONX_PANEL_BIND_PORT: "8000"
       # SQLite database inside the named volume
       ONX_DATABASE_URL: "sqlite+aiosqlite:////app/data/onx.db"
+      ONX_JWT_PRIVATE_KEY_PATH: "/app/config/jwt_private_key.pem"
+      ONX_BACKUP_ENCRYPTION_KEY_PATH: "/app/config/backup_encryption_key.bin"
+      ONX_MASTER_KEK_FILE: "/app/config/master_kek.key"
     volumes:
       - onx-db-data:/app/data
       - onx-server-data:/app/data/servers
@@ -27,7 +32,7 @@ services:
       # makes existing encrypted backups/snapshots undecryptable).
       - onx-config:/app/config
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)\" || exit 1"]
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)\" || exit 1"]
       interval: 30s
       timeout: 10s
       start_period: 30s

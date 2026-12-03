@@ -36,6 +36,7 @@ from app.modules.server.infrastructure.models import ServerModel
 from app.modules.server.infrastructure.providers.docker import (
     build_docker_server_cmd,
     resolve_docker_image,
+    resolve_docker_network,
     resolve_host_mount_path,
 )
 from app.modules.versioning.application.lockfile_service import LockfileService
@@ -102,7 +103,7 @@ def build_branch_docker_create_args(*args: Any, **kwargs: Any) -> list[str]:
 
     container_name = kwargs.get("container_name") or kwargs.get("name")
     image = kwargs.get("image")
-    network = kwargs.get("network", "bridge")
+    network = kwargs.get("network") or resolve_docker_network()
     port_set = kwargs.get("port_set")
     memory_max_mb = kwargs.get("memory_max_mb", kwargs.get("memory_max", 4096))
     cpu_cores = kwargs.get("cpu_cores", kwargs.get("cpus", 2))
@@ -1082,7 +1083,7 @@ class BranchRuntimeService:
             create_args = build_branch_docker_create_args(
                 container_name=container_name,
                 image=image,
-                network="bridge",
+                network=resolve_docker_network(),
                 port_set=port_set,
                 memory_min_mb=memory_min_mb,
                 memory_max_mb=memory_max_mb,
@@ -1423,7 +1424,7 @@ class BranchRuntimeService:
                 create_args = build_branch_docker_create_args(
                     container_name=container_name,
                     image=image,
-                    network="bridge",
+                    network=resolve_docker_network(),
                     port_set=port_set,
                     memory_min_mb=memory_min_mb,
                     memory_max_mb=memory_max_mb,

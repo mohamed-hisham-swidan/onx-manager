@@ -62,6 +62,10 @@ class AppSettings(BaseSettings):
     files_max_upload_size_mb: int = 512
     import_staging_dir: str = "data/staging"
     docker_default_image: str = "eclipse-temurin:21-jre-jammy"
+    docker_network: str = Field(
+        default="bridge",
+        description="Docker network attached to managed server containers",
+    )
     docker_test_image: str = (
         "itzg/minecraft-server:java25@sha256:dc7913a69c878594ff7b568862b2cd5541fac6e409d1dc86f0313b1ef7a4d9d4"
     )
