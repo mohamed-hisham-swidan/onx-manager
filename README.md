@@ -50,7 +50,10 @@ Run Minecraft servers in containers, manage plugins, mods, and modpacks, and cha
 
 ## Quick Start
 
-**Prerequisite:** **Docker** (plus **Git** on Linux/macOS for Advanced Mode; Python and build dependencies are handled by the installer — see [Getting Started](docs/getting-started.md)).
+**Prerequisites:**
+- **Docker** — Docker Engine on Linux, or **Docker Desktop** on macOS/Windows (required to run Minecraft servers).
+  - **Windows:** Requires **Windows 10 22H2 (build `19045+`)** or **Windows 11 23H2 (build `22631+`)** — **Windows LTSC/LTSB** editions are unsupported by Docker Desktop. When installing Docker Desktop, keep the default **Per-user installation** (without Windows Containers), click **Skip** on Docker sign-in, and ensure Docker Desktop is running before starting Minecraft servers.
+- **Git** — only needed on Linux/macOS for Advanced Mode (not needed on Windows Simple Mode). Python and build dependencies are handled by the installer — see [Getting Started](docs/getting-started.md).
 
 **Linux / macOS:**
 
@@ -59,7 +62,7 @@ git clone https://github.com/mohamed-hisham-swidan/onx-manager.git && cd onx-man
 ./install.sh
 ```
 
-**Windows (PowerShell):**
+**Windows (PowerShell — no Git required):**
 
 ```powershell
 Invoke-WebRequest -Uri "https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/heads/master.zip" -OutFile "onx-manager.zip"
@@ -74,21 +77,25 @@ To install Docker Desktop automatically when it is missing, append `-InstallDock
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallDocker
 ```
 
+> **VPS First-Run Security:** Fresh VPS installs bind for remote access, default to invite-only **`GLOBAL`** mode, and require a time-limited **One-Time Setup Token** (valid 30 minutes, printed in `onx logs` or `docker compose logs onx-backend`) to create the first Owner account on `/setup`.
+
 ### Which install method?
 
 | Method | Best For | Guide |
 |---|---|---|
 | **Native Host** (`./install.sh` / `.\install.ps1`) | Recommended for VPS & local machines (no Docker socket mounted in a container) | [Getting Started](docs/getting-started.md) |
-| **Desktop App** (`desktop/`) | System tray wrapper for local use or connecting to a remote VPS | [Desktop Wrapper](desktop/README.md) |
+| **Desktop App** (`.exe` / `.AppImage`) | Connects to any **Remote VPS** out of the box; **Local Mode** uses your local install | [Desktop Wrapper](desktop/README.md) |
 | **Docker Compose (DooD)** | Containerized panel using `docker-compose.dood.yml` (includes Docker socket security notes) | [Deployment Guide](docs/DEPLOYMENT.md) |
+
+> **Desktop App Note:** The standalone `.exe` / `.AppImage` connects to any **Remote VPS** right out of the box. **Local Mode** requires running the one-time `install.ps1` (Windows) or `install.sh` (Linux/macOS) setup first — if no local backend is installed yet, the launcher displays a setup card with a one-click copyable command. On Windows, `v0.1.0` binaries are unsigned, so **Windows SmartScreen** may prompt (*More info → Run anyway*).
 
 ---
 
-## Platform Support & `v0.1.0` Limitations
+## Platform Support & Roadmap
 
-- **Linux / macOS:** Full feature set — Simple Mode + Advanced Mode (**Git & Versioning**), branch sandboxes, `.mrpack` and CurseForge modpack installs, and **Change Version** with automatic rollback (Docker Desktop required on macOS).
-- **Windows:** Runs Simple Mode natively (Docker Desktop required), or use the Desktop App as a remote client to manage a Linux VPS with full Advanced Mode.
-- **Planned for `v0.2.0`:** In-panel Modrinth modpack browsing (uploading `.mrpack` and CurseForge `.zip` works today) and first-class automated proxy provisioning (Velocity, BungeeCord, Waterfall).
+- **Linux / macOS:** Full feature set — Simple Mode + Advanced Mode (**Git & Versioning**), branch sandboxes, `.mrpack` and CurseForge `.zip` modpack installs, and **Change Version** with automatic rollback (Docker Desktop required on macOS).
+- **Windows:** Runs Simple Mode natively (**Docker Desktop** required on Windows 10 22H2 build `19045+` or Windows 11 23H2 build `22631+`; Windows LTSC/LTSB editions are unsupported), or use the Desktop App as a remote client to manage a Linux VPS with full Advanced Mode.
+- **Modpacks & Upcoming Milestones:** `.mrpack` and CurseForge `.zip` modpack installation works today (recommended in **Simple Mode**). A **dedicated Modpacks UI page** is planned for **`v1.1` / `v1.2`**, and **full Modpacks + Advanced Mode support** is planned for **`v2`** — see [Roadmap](docs/roadmap/ROADMAP.md).
 
 ---
 
