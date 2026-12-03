@@ -22,6 +22,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -1487,10 +1488,10 @@ class TerminalOpener:
             )
         else:
             cmd_str = (
-                f"cd '{BACKEND_DIR}' && "
-                f"PYTHONPATH='{BACKEND_DIR}' "
-                f"{python} -m uvicorn app.main:app "
-                f"--host {bind_host} --port {port} --loop asyncio {reload_flags}"
+                f"cd {shlex.quote(str(BACKEND_DIR))} && "
+                f"PYTHONPATH={shlex.quote(str(BACKEND_DIR))} "
+                f"{shlex.quote(str(python))} -m uvicorn app.main:app "
+                f"--host {shlex.quote(bind_host)} --port {port} --loop asyncio {reload_flags}"
             )
         return TerminalOpener._open("Backend", cmd_str, BACKEND_LOG, env, WINDOW_BACKEND)
 

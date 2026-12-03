@@ -1459,3 +1459,123 @@ def test_shell_scripts_syntax_and_dry_run_and_bootstrap_stubs(tmp_path: Path) ->
         timeout=20,
     )
     assert bad.returncode == 1 and "not Python 3.12" in bad.stderr
+
+
+def test_installer_hardening_and_launcher_posix_quoting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Windows install.ps1 hardening contracts
+    raw_ips1 = _INSTALL_PS1.read_bytes()
+    assert raw_ips1.startswith(b"\xef\xbb\xbf")
+    ips1 = raw_ips1.decode("utf-8-sig")
+    for token in (
+        "Disable-ConsoleQuickEdit",
+        "OnxInstallerConsole",
+        "0x0040",
+        "0x0080",
+        "archive/refs/heads/master.zip",
+        "tar.exe",
+        "Extracting portable Node.js",
+        "19045",
+        "22631",
+        "LTSC|LTSB",
+        "New-Item -ItemType Junction",
+        "ReparsePoint",
+        "[System.IO.Directory]::Delete",
+        "chcp 65001 >nul",
+        "UTF8Encoding($false)",
+        ".cargo\\bin",
+        "npm.cmd",
+        "$DockerStatus",
+        "http://<your-server-ip>:$Port/",
+    ):
+        assert token in ips1, f"Missing expected token in install.ps1: {token}"
+
+    # 2. POSIX install.sh hardening contracts
+    ish = _INSTALL_SH.read_text(encoding="utf-8")
+    for token in (
+        "archive/refs/heads/master.tar.gz",
+        "command -v xz",
+        "${USER:-$(id -un)}",
+        "docker_permission_denied",
+        'DOCKER_STATUS="needs_relogin"',
+        "newgrp docker",
+        'ln -sfn "$INSTALL_DIR" "$STANDARD_LOCAL_DIR"',
+        "desktop/assets/icon.svg",
+        'ExecStart=\\"${VENV_DIR}/bin/uvicorn\\"',
+        ".bootstrap_token",
+        "journalctl -u onx-manager",
+        "onx logs",
+        "${NODE_RUNTIME_DIR}/bin/npm",
+        'if [ -d "\\$ONX_HOME/.git" ]',
+    ):
+        assert token in ish, f"Missing expected token in install.sh: {token}"
+    assert "docs/assets/logo.svg" not in ish
+    assert '"$USER"' not in ish
+
+    # 3. launcher.py POSIX open_backend quotes python and backend paths with spaces
+    captured: list[str] = []
+    spaced_backend = tmp_path / "my onx" / "backend"
+    spaced_py = spaced_backend / ".venv" / "bin" / "python"
+    monkeypatch.setattr(launcher.os, "name", "posix", raising=False)
+    monkeypatch.setattr(launcher, "BACKEND_DIR", spaced_backend)
+    monkeypatch.setattr(
+        TerminalOpener,
+        "_open",
+        staticmethod(lambda _t, cmd, _l, _e, _g: (captured.append(cmd), 1234)[1]),
+    )
+    pid = TerminalOpener.open_backend(spaced_py, 8000, env={"ONX_LAUNCHER_NO_RELOAD": "1"})
+    assert pid == 1234
+    assert len(captured) == 1
+    assert f"'{spaced_py}' -m uvicorn app.main:app" in captured[0]
+    assert f"cd '{spaced_backend}' && PYTHONPATH='{spaced_backend}'" in captured[0]
+
+
+@_SKIP_NON_BASH
+def test_install_sh_docker_permission_denied_skips_45s_wait(tmp_path: Path) -> None:
+    """Verify docker socket permission denial sets needs_relogin immediately under set -u."""
+    bash = shutil.which("bash")
+    assert bash is not None
+    ish = _INSTALL_SH.read_text(encoding="utf-8")
+    start = ish.index("# 1. Preflight Docker availability")
+    end = ish.index("check_docker_preflight\n", start) + len("check_docker_preflight\n")
+    snippet = (
+        "set -euo pipefail\n"
+        "INSTALL_DOCKER=0\n"
+        'DOCKER_STATUS="unknown"\n'
+        "DOCKER_ADDED_TO_GROUP=0\n"
+        'log_info() { echo "INFO: $1"; }\n'
+        'log_ok() { echo "OK: $1"; }\n'
+        'log_warn() { echo "WARN: $1" >&2; }\n'
+        "run_as_root_cmd() { return 1; }\n"
+        + ish[start:end]
+        + 'echo "FINAL_STATUS=${DOCKER_STATUS}"\n'
+    )
+    harness = tmp_path / "docker_preflight.sh"
+    harness.write_text(snippet, encoding="utf-8")
+
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    docker_stub = stub_bin / "docker"
+    docker_stub.write_text(
+        "#!/bin/sh\n"
+        "echo 'permission denied while trying to connect to the Docker daemon socket' >&2\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    docker_stub.chmod(0o755)
+
+    env = {"PATH": f"{stub_bin}:/usr/bin:/bin"}  # Intentionally omit USER to test set -u safety
+    t0 = time.monotonic()
+    res = subprocess.run(
+        [bash, str(harness)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    elapsed = time.monotonic() - t0
+    assert res.returncode == 0, res.stderr
+    assert "FINAL_STATUS=needs_relogin" in res.stdout
+    assert "newgrp docker" in res.stderr
+    assert elapsed < 5.0, f"Expected immediate return on permission denied, took {elapsed:.1f}s"

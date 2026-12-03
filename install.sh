@@ -27,6 +27,11 @@ set -euo pipefail
 
 ONX_REPO_URL="${ONX_REPO_URL:-https://github.com/mohamed-hisham-swidan/onx-manager.git}"
 ONX_REPO_BRANCH="${ONX_REPO_BRANCH:-master}"
+if [ "$ONX_REPO_BRANCH" = "master" ]; then
+    ONX_REPO_TARBALL_URL="${ONX_REPO_TARBALL_URL:-https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/heads/master.tar.gz}"
+else
+    ONX_REPO_TARBALL_URL="${ONX_REPO_TARBALL_URL:-https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/heads/${ONX_REPO_BRANCH}.tar.gz}"
+fi
 PYTHON_EXACT_PROBE='import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else 1)'
 
 MODE=""
@@ -39,6 +44,8 @@ REBUILD_UI=0
 INSTALL_DOCKER=0
 DRY_RUN=0
 UNINSTALL=0
+DOCKER_STATUS="unknown"
+DOCKER_ADDED_TO_GROUP=0
 
 BOLD=""
 DIM=""
@@ -239,6 +246,18 @@ run_as_root_cmd() {
     fi
 }
 
+download_file() {
+    local url="$1"
+    local dest="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$url" -o "$dest"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$dest" "$url"
+    else
+        return 1
+    fi
+}
+
 if [ "$UNINSTALL" -eq 1 ]; then
     echo ""
     printf "  %sONX Manager — Uninstaller%s\n" "${BOLD}" "${RESET}"
@@ -362,6 +381,18 @@ docker_engine_ready() {
     command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1
 }
 
+docker_permission_denied() {
+    command -v docker >/dev/null 2>&1 || return 1
+    local err_out=""
+    err_out="$(docker info 2>&1 >/dev/null || true)"
+    case "$err_out" in
+        *"permission denied"*|*"Got permission denied"*|*"Permission denied"*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
 wait_for_docker() {
     local timeout_seconds="${1:-45}"
     local waited=0
@@ -403,11 +434,12 @@ start_docker_linux() {
     fi
     log_warn "Could not start Docker automatically."
     log_warn "Run: sudo systemctl start docker"
-    log_warn "Then grant socket access: sudo usermod -aG docker \$USER"
+    log_warn "Then grant socket access: sudo usermod -aG docker ${USER:-$(id -un)}"
     return 1
 }
 
 install_docker_linux() {
+    DOCKER_ADDED_TO_GROUP=0
     if ! command -v curl >/dev/null 2>&1; then
         log_warn "curl is required to install Docker automatically."
         return 1
@@ -417,13 +449,16 @@ install_docker_linux() {
         if ! curl -fsSL https://get.docker.com | sh; then
             return 1
         fi
-    else
+    elif command -v sudo >/dev/null 2>&1; then
         if ! curl -fsSL https://get.docker.com | sudo sh; then
             return 1
         fi
-        if command -v sudo >/dev/null 2>&1; then
-            sudo usermod -aG docker "$USER" || true
+        if sudo usermod -aG docker "${USER:-$(id -un)}"; then
+            DOCKER_ADDED_TO_GROUP=1
         fi
+    else
+        log_warn "Neither root nor sudo is available to install Docker automatically."
+        return 1
     fi
     if command -v systemctl >/dev/null 2>&1; then
         run_as_root_cmd systemctl enable --now docker >/dev/null 2>&1 || true
@@ -447,31 +482,53 @@ check_docker_preflight() {
     os_name="$(uname -s)"
 
     if docker_engine_ready; then
+        DOCKER_STATUS="running"
         log_ok "Docker engine is running"
         return 0
     fi
 
     if command -v docker >/dev/null 2>&1 || { [ "$os_name" = "Darwin" ] && [ -d "/Applications/Docker.app" ]; }; then
+        if [ "$os_name" != "Darwin" ] && docker_permission_denied; then
+            DOCKER_STATUS="needs_relogin"
+            log_warn "Docker is installed, but the current user lacks permission to access /var/run/docker.sock."
+            log_warn "Grant access with: sudo usermod -aG docker ${USER:-$(id -un)}"
+            log_warn "Then log out and back in (or run: newgrp docker) before creating Minecraft servers."
+            return 0
+        fi
         if [ "$os_name" = "Darwin" ]; then
             if [ -d "/Applications/Docker.app" ]; then
                 log_info "Starting Docker Desktop..."
                 open -a Docker >/dev/null 2>&1 || true
             fi
             if wait_for_docker 45; then
+                DOCKER_STATUS="running"
                 log_ok "Docker engine is running"
             else
+                DOCKER_STATUS="not_running"
                 log_warn "Docker Desktop did not become ready within 45 seconds."
                 log_warn "Open Docker Desktop manually before creating Minecraft servers."
             fi
         else
             log_info "Starting the Docker daemon..."
             if start_docker_linux; then
-                if wait_for_docker 45; then
+                if docker_permission_denied; then
+                    DOCKER_STATUS="needs_relogin"
+                    log_warn "Docker daemon is running, but this shell lacks permission for /var/run/docker.sock."
+                    log_warn "Log out and back in (or run: newgrp docker) before creating Minecraft servers."
+                elif wait_for_docker 45; then
+                    DOCKER_STATUS="running"
                     log_ok "Docker engine is running"
+                elif docker_permission_denied; then
+                    DOCKER_STATUS="needs_relogin"
+                    log_warn "Docker daemon is running, but this shell lacks permission for /var/run/docker.sock."
+                    log_warn "Log out and back in (or run: newgrp docker) before creating Minecraft servers."
                 else
+                    DOCKER_STATUS="not_running"
                     log_warn "Docker daemon did not become ready within 45 seconds."
                     log_warn "Verify Docker health with: sudo systemctl status docker"
                 fi
+            else
+                DOCKER_STATUS="not_running"
             fi
         fi
         return 0
@@ -485,9 +542,15 @@ check_docker_preflight() {
             install_docker_linux || installed=0
         fi
         if [ "$installed" -eq 1 ]; then
-            if wait_for_docker 45; then
+            if [ "$os_name" != "Darwin" ] && { [ "$DOCKER_ADDED_TO_GROUP" -eq 1 ] || docker_permission_denied; }; then
+                DOCKER_STATUS="needs_relogin"
+                log_warn "Docker was installed and ${USER:-$(id -un)} was added to the 'docker' group."
+                log_warn "Log out and back in (or run: newgrp docker) for docker group access to take effect."
+            elif wait_for_docker 45; then
+                DOCKER_STATUS="running"
                 log_ok "Docker engine is running"
             else
+                DOCKER_STATUS="not_running"
                 log_warn "Docker was installed but is not running yet."
                 if [ "$os_name" = "Darwin" ]; then
                     log_warn "Open Docker Desktop before creating Minecraft servers."
@@ -495,16 +558,19 @@ check_docker_preflight() {
                     log_warn "Log out and back in (for docker group access), then start Docker."
                 fi
             fi
+        else
+            DOCKER_STATUS="missing"
         fi
         return 0
     fi
 
+    DOCKER_STATUS="missing"
     log_warn "Docker is required to run Minecraft servers, but it is not installed."
     if [ "$os_name" = "Darwin" ]; then
         log_warn "Re-run with --install-docker, or run: brew install --cask docker"
     else
         log_warn "Re-run with --install-docker, or run: curl -fsSL https://get.docker.com | sh"
-        log_warn "Then grant socket access: sudo usermod -aG docker \$USER"
+        log_warn "Then grant socket access: sudo usermod -aG docker ${USER:-$(id -un)}"
     fi
     return 0
 }
@@ -513,18 +579,34 @@ check_docker_preflight
 
 # 2. Ensure repository files exist in INSTALL_DIR
 if [ ! -f "${INSTALL_DIR}/backend/pyproject.toml" ]; then
-    if ! command -v git >/dev/null 2>&1; then
-        log_err "git is required to clone ONX Manager into ${INSTALL_DIR}."
-        exit 1
-    fi
     if [ ! -w "$(dirname "$INSTALL_DIR")" ] && [ "$(id -u)" -ne 0 ]; then
         run_as_root_cmd mkdir -p "$INSTALL_DIR"
         run_as_root_cmd chown "$(id -u):$(id -g)" "$INSTALL_DIR"
     else
         mkdir -p "$INSTALL_DIR"
     fi
-    run_step "Cloning ONX Manager (${ONX_REPO_BRANCH}) into ${INSTALL_DIR}" \
-        git clone --depth 1 --branch "$ONX_REPO_BRANCH" "$ONX_REPO_URL" "$INSTALL_DIR"
+    if command -v git >/dev/null 2>&1; then
+        run_step "Cloning ONX Manager (${ONX_REPO_BRANCH}) into ${INSTALL_DIR}" \
+            git clone --depth 1 --branch "$ONX_REPO_BRANCH" "$ONX_REPO_URL" "$INSTALL_DIR"
+    else
+        if ! command -v tar >/dev/null 2>&1; then
+            log_err "Neither git nor tar is available to download ONX Manager into ${INSTALL_DIR}."
+            exit 1
+        fi
+        tmp_tar="$(mktemp)"
+        log_info "git not found; downloading ONX Manager archive (${ONX_REPO_BRANCH})..."
+        if ! download_file "$ONX_REPO_TARBALL_URL" "$tmp_tar"; then
+            rm -f "$tmp_tar"
+            log_err "Failed to download ONX Manager archive from ${ONX_REPO_TARBALL_URL}."
+            exit 1
+        fi
+        if ! run_step "Extracting ONX Manager archive into ${INSTALL_DIR}" \
+            tar -xzf "$tmp_tar" -C "$INSTALL_DIR" --strip-components=1; then
+            rm -f "$tmp_tar"
+            exit 1
+        fi
+        rm -f "$tmp_tar"
+    fi
 else
     log_ok "Using existing workspace at ${INSTALL_DIR}"
 fi
@@ -623,18 +705,6 @@ node_version_supported() {
 
 system_node_ready() {
     command -v npm >/dev/null 2>&1 && node_version_supported
-}
-
-download_file() {
-    local url="$1"
-    local dest="$2"
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$url" -o "$dest"
-    elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$dest" "$url"
-    else
-        return 1
-    fi
 }
 
 cloudflared_asset_name() {
@@ -760,8 +830,16 @@ provision_portable_node() {
             ;;
     esac
 
+    local archive_ext="tar.xz"
+    local tar_flag="-xJf"
+    if [ "$node_os" = "linux" ] && ! command -v xz >/dev/null 2>&1; then
+        archive_ext="tar.gz"
+        tar_flag="-xzf"
+        log_info "xz not found; using .tar.gz portable Node.js archive."
+    fi
+
     version="$(resolve_node_version)"
-    archive_name="node-${version}-${node_os}-${node_arch}.tar.xz"
+    archive_name="node-${version}-${node_os}-${node_arch}.${archive_ext}"
     archive_url="https://nodejs.org/dist/${version}/${archive_name}"
     shasums_url="https://nodejs.org/dist/${version}/SHASUMS256.txt"
     archive_path="${RUNTIME_DIR}/${archive_name}"
@@ -801,7 +879,7 @@ provision_portable_node() {
     fi
 
     log_info "Extracting portable Node.js into ${NODE_RUNTIME_DIR}..."
-    if ! tar -xJf "$archive_path" -C "$NODE_RUNTIME_DIR" --strip-components=1; then
+    if ! tar "$tar_flag" "$archive_path" -C "$NODE_RUNTIME_DIR" --strip-components=1; then
         log_warn "Failed to extract ${archive_name}."
         rm -f "$archive_path" "$shasums_path"
         return 1
@@ -841,6 +919,9 @@ if [ ! -f "$dist_index" ]; then
     build_needed=1
 elif [ "$REBUILD_UI" -eq 1 ]; then
     if command -v npm >/dev/null 2>&1; then
+        build_needed=1
+    elif [ -x "${NODE_RUNTIME_DIR}/bin/npm" ]; then
+        export PATH="${NODE_RUNTIME_DIR}/bin:${PATH}"
         build_needed=1
     else
         log_ok "Static frontend bundle present (rebuild skipped: npm unavailable)"
@@ -1057,9 +1138,16 @@ case "\$cmd" in
         fi
         ;;
     update)
-        cd "\$ONX_HOME"
-        git pull --ff-only
-        exec "\${ONX_HOME}/install.sh" --mode="\${ONX_DEPLOYMENT_PROFILE:-\$MODE}" --dir="\$ONX_HOME" --port="\${ONX_PANEL_BIND_PORT:-\$PORT}" --yes
+        if [ -d "\$ONX_HOME/.git" ] && command -v git >/dev/null 2>&1; then
+            cd "\$ONX_HOME"
+            git pull --ff-only
+            exec "\${ONX_HOME}/install.sh" --mode="\${ONX_DEPLOYMENT_PROFILE:-\$MODE}" --dir="\$ONX_HOME" --port="\${ONX_PANEL_BIND_PORT:-\$PORT}" --yes
+        else
+            echo "ONX Manager at \${ONX_HOME} was installed from an archive (no .git checkout or git unavailable)."
+            echo "To update, download the latest archive or re-run the installer:"
+            echo "  curl -fsSL https://raw.githubusercontent.com/mohamed-hisham-swidan/onx-manager/master/install.sh | bash -s -- --mode=\${ONX_DEPLOYMENT_PROFILE:-\$MODE} --dir=\"\${ONX_HOME}\" --port=\${ONX_PANEL_BIND_PORT:-\$PORT} --yes"
+            exit 0
+        fi
         ;;
     version)
         echo "ONX Manager v0.1.0 (\${ONX_HOME})"
@@ -1101,6 +1189,8 @@ log_ok "Installed CLI command: ${ONX_BIN}"
 if [ "$MODE" = "vps" ]; then
     if [ "$(uname -s)" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
         ONX_SERVICE_USER="${SUDO_USER:-$(id -un)}"
+        # Note: systemd parses WorkingDirectory and EnvironmentFile literally (unquoted, supporting spaces),
+        # while ExecStart splits on whitespace and requires double quotes around paths containing spaces.
         UNIT_CONTENT="[Unit]
 Description=ONX Manager Server Panel
 After=network.target docker.service
@@ -1111,7 +1201,7 @@ Type=simple
 User=${ONX_SERVICE_USER}
 WorkingDirectory=${BACKEND_DIR}
 EnvironmentFile=${ENV_FILE}
-ExecStart=${VENV_DIR}/bin/uvicorn app.main:app --host ${BIND_HOST} --port ${PORT} --workers 1 --loop asyncio
+ExecStart=\"${VENV_DIR}/bin/uvicorn\" app.main:app --host ${BIND_HOST} --port ${PORT} --workers 1 --loop asyncio
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
@@ -1142,27 +1232,42 @@ WantedBy=multi-user.target
         log_warn "systemd not detected — start manually with: onx start"
     fi
 else
-    # Local / Desktop mode: install icon + .desktop entry
-    ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
-    APP_DIR="${HOME}/.local/share/applications"
-    mkdir -p "$ICON_DIR" "$APP_DIR"
-    if [ -f "${INSTALL_DIR}/docs/assets/logo.svg" ]; then
-        cp "${INSTALL_DIR}/docs/assets/logo.svg" "${ICON_DIR}/onx-manager.svg"
+    # Local / Desktop mode: auto-link standard AppImage discovery path if installed elsewhere
+    STANDARD_LOCAL_DIR="${HOME}/.local/share/onx-manager"
+    if [ "$INSTALL_DIR" != "$STANDARD_LOCAL_DIR" ]; then
+        if [ -L "$STANDARD_LOCAL_DIR" ] || [ ! -e "$STANDARD_LOCAL_DIR" ]; then
+            mkdir -p "${HOME}/.local/share"
+            ln -sfn "$INSTALL_DIR" "$STANDARD_LOCAL_DIR"
+            log_ok "Linked Desktop AppImage path: ${STANDARD_LOCAL_DIR} -> ${INSTALL_DIR}"
+        else
+            log_warn "Standard path ${STANDARD_LOCAL_DIR} already exists (not a symlink); leaving it untouched."
+            log_warn "Set ONX_INSTALL_DIR=\"${INSTALL_DIR}\" if launching via the standalone ONX Desktop AppImage."
+        fi
     fi
-    cat > "${APP_DIR}/onx-manager.desktop" <<EOF
+
+    # Install icon + .desktop entry on Linux only (skip macOS / Darwin)
+    if [ "$(uname -s)" = "Linux" ]; then
+        ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
+        APP_DIR="${HOME}/.local/share/applications"
+        mkdir -p "$ICON_DIR" "$APP_DIR"
+        if [ -f "${INSTALL_DIR}/desktop/assets/icon.svg" ]; then
+            cp "${INSTALL_DIR}/desktop/assets/icon.svg" "${ICON_DIR}/onx-manager.svg"
+        fi
+        cat > "${APP_DIR}/onx-manager.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Version=1.0
 Name=ONX Manager
 Comment=Self-hosted Minecraft Server Panel
-Exec=${ONX_BIN} open
+Exec="${ONX_BIN}" open
 Icon=onx-manager
 Terminal=false
 Categories=Game;Utility;
 StartupNotify=true
 EOF
-    chmod 0644 "${APP_DIR}/onx-manager.desktop"
-    log_ok "Installed desktop launcher: ${APP_DIR}/onx-manager.desktop"
+        chmod 0644 "${APP_DIR}/onx-manager.desktop"
+        log_ok "Installed desktop launcher: ${APP_DIR}/onx-manager.desktop"
+    fi
 fi
 
 echo ""
@@ -1170,17 +1275,44 @@ printf "  %s══════════════════════�
 printf "  %sONX Manager installed successfully (%s mode)%s\n" "${GREEN}${BOLD}" "$MODE" "${RESET}"
 echo ""
 if [ "$MODE" = "vps" ]; then
-    echo "  Finish setup in your browser (create your Owner account at /setup):"
+    echo "  Panel URL (open in your browser or connect from the ONX Desktop app):"
     echo "    http://<your-server-ip>:${PORT}/"
+    echo ""
+    echo "  One-Time Setup Token (valid 30 minutes for creating the first Owner account):"
+    echo "    onx logs"
+    echo "    # or: journalctl -u onx-manager -n 40"
+    echo "    # or: cat \"${INSTALL_DIR}/backend/config/.bootstrap_token\""
+    echo "    (If the token expires, run 'onx restart' to generate a fresh one.)"
+    echo ""
+    echo "  Security & Networking:"
+    echo "    Open TCP port ${PORT} in your VPS firewall, or better, place HTTPS"
+    echo "    in front of it via a reverse proxy (Caddy/Nginx) or Cloudflare Tunnel."
     echo ""
     echo "  Manage service:"
     echo "    onx status | start | stop | restart | logs | update"
 else
-    echo "  Launch from your application menu ('ONX Manager') or run:"
+    if [ "$(uname -s)" = "Linux" ]; then
+        echo "  Launch from your application menu ('ONX Manager') or run:"
+    else
+        echo "  Launch ONX Manager by running:"
+    fi
     echo "    onx open"
     echo ""
     echo "  Make sure $(dirname "$ONX_BIN") is in your PATH, then visit:"
     echo "    http://127.0.0.1:${PORT}/"
+fi
+if [ "$DOCKER_STATUS" != "running" ]; then
+    echo ""
+    if [ "$DOCKER_STATUS" = "needs_relogin" ]; then
+        log_warn "Docker requires a new login session for /var/run/docker.sock group access."
+        log_warn "Log out and back in (or run: newgrp docker) before creating Minecraft servers."
+    elif [ "$DOCKER_STATUS" = "not_running" ]; then
+        log_warn "Docker is installed, but the Docker daemon is not running yet."
+        log_warn "Start Docker before creating Minecraft servers."
+    else
+        log_warn "Docker is not installed yet — the panel UI will open, but Minecraft servers require Docker."
+        log_warn "Install Docker and ensure your user can access it before creating servers."
+    fi
 fi
 printf "  %s══════════════════════════════════════════════════════%s\n" "${DIM}" "${RESET}"
 echo ""

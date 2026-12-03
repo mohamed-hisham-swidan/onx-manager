@@ -31,6 +31,37 @@ $ProgressPreference = 'SilentlyContinue'
 $PythonExactProbe = 'import sys; sys.exit(0 if sys.version_info[:2] == (3,12) else 1)'
 $RepoUrl = if ($env:ONX_REPO_URL) { $env:ONX_REPO_URL } else { 'https://github.com/mohamed-hisham-swidan/onx-manager.git' }
 
+function Disable-ConsoleQuickEdit {
+    try {
+        if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected -or $env:CI) {
+            return
+        }
+        if (-not ('OnxInstallerConsole' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class OnxInstallerConsole {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GetStdHandle(int nStdHandle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+}
+"@
+        }
+        $handle = [OnxInstallerConsole]::GetStdHandle(-10)
+        [uint32]$mode = 0
+        if ([OnxInstallerConsole]::GetConsoleMode($handle, [ref]$mode)) {
+            $newMode = [uint32](($mode -band (-bnot [uint32]0x0040)) -bor [uint32]0x0080)
+            $null = [OnxInstallerConsole]::SetConsoleMode($handle, $newMode)
+        }
+    } catch {
+        # Ignore in headless, CI, or redirected console environments.
+    }
+}
+Disable-ConsoleQuickEdit
+
 function Write-Step([string]$Msg) {
     Write-Host "  [+] $Msg" -ForegroundColor Cyan
 }
@@ -78,12 +109,79 @@ function Wait-ForDockerEngine([int]$TimeoutSeconds = 45) {
     return $false
 }
 
+function Expand-ZipArchiveFast([string]$ArchivePath, [string]$DestinationDir) {
+    if (Test-Path -LiteralPath $DestinationDir) {
+        Remove-Item -LiteralPath $DestinationDir -Recurse -Force
+    }
+    $extracted = $false
+    if (Get-Command tar.exe -ErrorAction SilentlyContinue) {
+        try {
+            New-Item -ItemType Directory -Force -Path $DestinationDir | Out-Null
+            & tar.exe -xf $ArchivePath -C $DestinationDir
+            if ($LASTEXITCODE -eq 0) {
+                $extracted = $true
+            } else {
+                Write-WarnLine "tar.exe extraction failed (exit $LASTEXITCODE); falling back to .NET ZipFile..."
+                if (Test-Path -LiteralPath $DestinationDir) {
+                    Remove-Item -LiteralPath $DestinationDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        } catch {
+            Write-WarnLine "tar.exe extraction failed; falling back to .NET ZipFile..."
+            if (Test-Path -LiteralPath $DestinationDir) {
+                Remove-Item -LiteralPath $DestinationDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    if (-not $extracted) {
+        try {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($ArchivePath, $DestinationDir)
+            $extracted = $true
+        } catch {
+            Write-WarnLine "Fast zip extraction failed; falling back to Expand-Archive..."
+            if (Test-Path -LiteralPath $DestinationDir) {
+                Remove-Item -LiteralPath $DestinationDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    if (-not $extracted) {
+        Expand-Archive -Path $ArchivePath -DestinationPath $DestinationDir -Force
+    }
+}
+
+function Copy-DirectoryMerge([string]$SourceDir, [string]$DestDir) {
+    New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+    foreach ($item in (Get-ChildItem -LiteralPath $SourceDir -Force)) {
+        $target = Join-Path $DestDir $item.Name
+        if ($item.PSIsContainer) {
+            Copy-DirectoryMerge $item.FullName $target
+        } else {
+            Copy-Item -LiteralPath $item.FullName -Destination $target -Force
+        }
+    }
+}
+
 function Test-DockerDesktopPrerequisites {
     $osBuild = [System.Environment]::OSVersion.Version.Build
-    if ($osBuild -lt 19044) {
-        Write-WarnLine "Windows build $osBuild is too old for Docker Desktop (requires Windows 10 build 19044 or newer)."
+    if ($osBuild -lt 19045) {
+        Write-WarnLine "Windows build $osBuild is too old for Docker Desktop (requires Windows 10 22H2 build 19045+ or Windows 11 23H2 build 22631+)."
         Write-WarnLine "Update Windows, reboot, then re-run install.ps1 to finish Docker Desktop setup."
         return $false
+    }
+    if ($osBuild -ge 22000 -and $osBuild -lt 22631) {
+        Write-WarnLine "Windows 11 build $osBuild is below Docker Desktop's supported minimum (requires Windows 11 23H2 build 22631+)."
+        Write-WarnLine "Update Windows 11 to 23H2 or newer if Docker Desktop fails to install or start."
+    }
+
+    try {
+        $osCaption = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue).Caption
+        if ($osCaption -and ($osCaption -match 'LTSC|LTSB')) {
+            Write-WarnLine "Detected '$osCaption'. Docker Desktop does not officially support Windows LTSC/LTSB editions."
+            Write-WarnLine "Docker Desktop installation may fail or refuse to start on Windows LTSC/LTSB."
+        }
+    } catch {
+        # Ignore CIM query failures in restricted environments.
     }
 
     $wslReady = $false
@@ -243,20 +341,10 @@ function Install-PortableNode {
         return $null
     }
     Write-Ok "Node.js archive checksum verified"
+    Write-Step "Extracting portable Node.js $version (this may take a moment)..."
 
     try {
-        if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
-        $extracted = $false
-        try {
-            Add-Type -AssemblyName System.IO.Compression.FileSystem
-            [System.IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $extractDir)
-            $extracted = $true
-        } catch {
-            Write-WarnLine "Fast zip extraction failed; falling back to Expand-Archive..."
-        }
-        if (-not $extracted) {
-            Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
-        }
+        Expand-ZipArchiveFast $archivePath $extractDir
         if (Test-Path $nodeDir) { Remove-Item -Recurse -Force $nodeDir }
         $inner = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
         if (-not $inner) { throw "Archive did not contain a Node.js folder." }
@@ -391,21 +479,54 @@ Write-Host ""
 $BackendDir = Join-Path $InstallDir 'backend'
 $FrontendDir = Join-Path $InstallDir 'frontend'
 if (-not (Test-Path (Join-Path $BackendDir 'pyproject.toml'))) {
-    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-        throw "git is required to clone ONX Manager into $InstallDir."
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        Write-Step "Cloning ONX Manager into $InstallDir..."
+        & git clone --depth 1 $RepoUrl $InstallDir
+        if ($LASTEXITCODE -ne 0) { throw "git clone failed." }
+    } else {
+        $zipUrl = if ($env:ONX_REPO_ZIP_URL) {
+            $env:ONX_REPO_ZIP_URL
+        } else {
+            'https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/heads/master.zip'
+        }
+        $tmpRoot = Join-Path $env:TEMP ("onx-manager-download-" + [Guid]::NewGuid().ToString('N'))
+        $tmpZip = Join-Path $tmpRoot 'onx-manager.zip'
+        $tmpExtract = Join-Path $tmpRoot 'extract'
+        New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
+        try {
+            Write-Step "git not found; downloading ONX Manager archive into $InstallDir..."
+            if (-not (Get-RemoteFile $zipUrl $tmpZip)) {
+                throw "Failed to download ONX Manager archive from $zipUrl."
+            }
+            Write-Step "Extracting ONX Manager archive..."
+            Expand-ZipArchiveFast $tmpZip $tmpExtract
+            $inner = Get-ChildItem -LiteralPath $tmpExtract -Directory | Select-Object -First 1
+            if (-not $inner) {
+                throw "Downloaded ONX Manager archive did not contain a source directory."
+            }
+            Copy-DirectoryMerge $inner.FullName $InstallDir
+            Write-Ok "Downloaded and extracted ONX Manager into $InstallDir"
+        } finally {
+            if (Test-Path -LiteralPath $tmpRoot) {
+                Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
-    Write-Step "Cloning ONX Manager into $InstallDir..."
-    & git clone --depth 1 $RepoUrl $InstallDir
-    if ($LASTEXITCODE -ne 0) { throw "git clone failed." }
 }
 
 # 2. Ensure uv and Python 3.12 isolated venv
+foreach ($uvBin in @((Join-Path $env:USERPROFILE '.local\bin'), (Join-Path $env:USERPROFILE '.cargo\bin'))) {
+    if ((Test-Path $uvBin) -and ($env:Path -notlike "*$uvBin*")) {
+        $env:Path = "$uvBin;$env:Path"
+    }
+}
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     Write-Step "Installing uv package manager..."
     Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression
-    $uvLocalBin = Join-Path $env:USERPROFILE '.local\bin'
-    if (Test-Path $uvLocalBin) {
-        $env:Path = "$uvLocalBin;$env:Path"
+    foreach ($uvBin in @((Join-Path $env:USERPROFILE '.local\bin'), (Join-Path $env:USERPROFILE '.cargo\bin'))) {
+        if ((Test-Path $uvBin) -and ($env:Path -notlike "*$uvBin*")) {
+            $env:Path = "$uvBin;$env:Path"
+        }
     }
 }
 
@@ -415,6 +536,7 @@ $VenvPy = Join-Path $VenvDir 'Scripts\python.exe'
 if (Get-Command uv -ErrorAction SilentlyContinue) {
     Write-Step "Provisioning isolated Python 3.12 runtime via uv..."
     & uv python install 3.12
+    if ($LASTEXITCODE -ne 0) { throw "uv python install 3.12 failed." }
     $venvOk = $false
     if (Test-Path $VenvPy) {
         & $VenvPy -c $PythonExactProbe 2>$null
@@ -446,11 +568,16 @@ try {
 
 # 3. Build static frontend SPA bundle if missing (zero Node.js runtime dependency afterward)
 $DistIndex = Join-Path $FrontendDir 'dist\index.html'
+$PortableNodeDir = Join-Path $InstallDir '.runtime\node'
+$PortableNpmCmd = Join-Path $PortableNodeDir 'npm.cmd'
+if (-not (Get-Command npm -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $PortableNpmCmd)) {
+    $env:PATH = "$PortableNodeDir;$env:PATH"
+}
 $BuildNeeded = $false
 if (-not (Test-Path $DistIndex)) {
     $BuildNeeded = $true
 } elseif ($RebuildUI) {
-    if (Get-Command npm -ErrorAction SilentlyContinue) {
+    if ((Get-Command npm -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $PortableNpmCmd)) {
         $BuildNeeded = $true
     } else {
         Write-Ok "Static frontend bundle present (rebuild skipped: npm unavailable)"
@@ -550,12 +677,14 @@ $DockerDesktopExe = Join-Path ${env:ProgramFiles} 'Docker\Docker\Docker Desktop.
 $DockerCli = Get-Command docker -ErrorAction SilentlyContinue
 $DockerDesktopInstalled = Test-Path -LiteralPath $DockerDesktopExe
 $DockerRunning = $false
+$DockerStatus = 'missing_or_failed'
 if ($DockerCli) {
     & docker info *> $null
     if ($LASTEXITCODE -eq 0) { $DockerRunning = $true }
 }
 
 if ($DockerRunning) {
+    $DockerStatus = 'running'
     Write-Ok "Docker engine is running"
 } elseif ($DockerCli -or $DockerDesktopInstalled) {
     Write-Step "Starting Docker Desktop..."
@@ -564,8 +693,10 @@ if ($DockerRunning) {
         Start-Process -FilePath $DockerDesktopExe | Out-Null
     }
     if (Wait-ForDockerEngine -TimeoutSeconds 45) {
+        $DockerStatus = 'running'
         Write-Ok "Docker engine is running"
     } else {
+        $DockerStatus = 'installed_needs_start'
         Write-WarnLine "Docker engine did not become ready within 45 seconds."
         Write-WarnLine "Start Docker Desktop manually (and wait for it to finish booting) before creating Minecraft servers."
     }
@@ -579,8 +710,24 @@ if ($DockerRunning) {
     }
 
     if ($InstallDockerNow) {
-        $null = Install-DockerDesktop
+        $dockerInstallOk = Install-DockerDesktop
+        if ($dockerInstallOk) {
+            $dockerNowRunning = $false
+            if (Get-Command docker -ErrorAction SilentlyContinue) {
+                & docker info *> $null
+                if ($LASTEXITCODE -eq 0) { $dockerNowRunning = $true }
+            }
+            if ($dockerNowRunning) {
+                $DockerStatus = 'running'
+                Write-Ok "Docker engine is running"
+            } else {
+                $DockerStatus = 'installed_needs_start'
+            }
+        } else {
+            $DockerStatus = 'missing_or_failed'
+        }
     } else {
+        $DockerStatus = 'missing_or_failed'
         Write-WarnLine "Docker is required to run Minecraft servers, but it is not installed."
         Write-WarnLine "Install Docker Desktop manually: winget install -e --id Docker.DockerDesktop"
         Write-WarnLine "Or re-run the installer with: powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallDocker"
@@ -601,8 +748,9 @@ try {
 
 # 5. Create 'onx.cmd' CLI shim and Desktop / Start Menu shortcuts
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-@"
+$OnxCmdContent = @"
 @echo off
+chcp 65001 >nul
 setlocal
 set "ONX_HOME=$InstallDir"
 set "VENV_PY=%ONX_HOME%\backend\.venv\Scripts\python.exe"
@@ -623,7 +771,10 @@ if /i "%CMD%"=="start" (
 ) else (
     "%VENV_PY%" "%ONX_HOME%\launcher.py" %*
 )
-"@ | Set-Content -Path $OnxCmd -Encoding ASCII
+"@
+$OnxCmdContent = ($OnxCmdContent -replace "`r?`n", "`r`n") + "`r`n"
+# Write UTF-8 without BOM so cmd.exe handles non-ASCII paths cleanly without BOM errors
+[System.IO.File]::WriteAllText($OnxCmd, $OnxCmdContent, (New-Object System.Text.UTF8Encoding($false)))
 
 $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if ($UserPath -notlike "*$BinDir*") {
@@ -647,8 +798,55 @@ try {
     Write-WarnLine "Could not create Windows shortcuts automatically: $_"
 }
 
+# 6. Auto-link %LOCALAPPDATA%\onx-manager junction for standalone Desktop .exe discovery
+if ($env:LOCALAPPDATA) {
+    $StandardDir = Join-Path $env:LOCALAPPDATA 'onx-manager'
+    $normInstall = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\', '/')
+    $normStandard = [System.IO.Path]::GetFullPath($StandardDir).TrimEnd('\', '/')
+    if (-not $normInstall.Equals($normStandard, [System.StringComparison]::OrdinalIgnoreCase)) {
+        try {
+            if (Test-Path -LiteralPath $StandardDir) {
+                $existingItem = Get-Item -LiteralPath $StandardDir -Force
+                if ($existingItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                    [System.IO.Directory]::Delete($StandardDir)
+                    New-Item -ItemType Junction -Path $StandardDir -Target $InstallDir | Out-Null
+                    Write-Ok "Linked Desktop Launcher path: $StandardDir -> $InstallDir"
+                } else {
+                    Write-WarnLine "Standard Desktop Launcher directory already exists at $StandardDir (not a junction); leaving it untouched."
+                    Write-WarnLine "The standalone ONX Desktop Launcher will look in $StandardDir unless ONX_INSTALL_DIR is set."
+                }
+            } else {
+                $standardParent = Split-Path -Parent $StandardDir
+                if ($standardParent -and -not (Test-Path -LiteralPath $standardParent)) {
+                    New-Item -ItemType Directory -Force -Path $standardParent | Out-Null
+                }
+                New-Item -ItemType Junction -Path $StandardDir -Target $InstallDir | Out-Null
+                Write-Ok "Linked Desktop Launcher path: $StandardDir -> $InstallDir"
+            }
+        } catch {
+            Write-WarnLine "Could not link Desktop Launcher path ($StandardDir -> $InstallDir): $($_.Exception.Message)"
+            Write-WarnLine "Set ONX_INSTALL_DIR=$InstallDir if using the standalone ONX Desktop Launcher."
+        }
+    }
+}
+
+$DisplayUrl = if ($Mode -eq 'vps') { "http://<your-server-ip>:$Port/" } else { "http://127.0.0.1:$Port/" }
+
 Write-Host ""
 Write-Host "  ONX Manager installed successfully ($Mode mode)!" -ForegroundColor Green
 Write-Host "  Open via the 'ONX Manager' Desktop/Start Menu shortcut or run: onx open" -ForegroundColor White
-Write-Host "  URL: http://127.0.0.1:$Port/" -ForegroundColor Cyan
+Write-Host "  URL: $DisplayUrl" -ForegroundColor Cyan
+if ($DockerStatus -ne 'running') {
+    Write-Host ""
+    Write-WarnLine "======================================================================"
+    if ($DockerStatus -eq 'installed_needs_start') {
+        Write-WarnLine "ACTION REQUIRED: Docker Desktop is installed, but not running yet."
+    } else {
+        Write-WarnLine "ACTION REQUIRED: Docker Desktop is required to run Minecraft servers on Windows."
+    }
+    Write-WarnLine "The panel UI will open, but containers cannot start until Docker is running."
+    Write-WarnLine "Requirements: Windows 10 22H2 (build 19045+) or Windows 11 23H2 (build 22631+); Windows LTSC/LTSB is unsupported by Docker Desktop."
+    Write-WarnLine "Install tip: run 'winget install -e --id Docker.DockerDesktop' (or download from docker.com), keep default Per-user settings, click Skip on sign-in, and start Docker Desktop before launching servers."
+    Write-WarnLine "======================================================================"
+}
 Write-Host ""
