@@ -123,6 +123,33 @@
     }
     .alert.error { border-color: rgba(248, 113, 113, 0.45); color: var(--err); }
     .alert.ok { border-color: rgba(52, 211, 153, 0.45); color: var(--ok); }
+    .alert.info {
+      border-color: rgba(56, 189, 248, 0.45);
+      background: rgba(56, 189, 248, 0.08);
+      color: var(--text);
+    }
+    .setup-card {
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      white-space: normal;
+    }
+    .setup-card.open { display: flex; }
+    .setup-card p { margin: 0; line-height: 1.45; }
+    .setup-cmd {
+      margin: 0;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: #06080d;
+      border: 1px solid var(--border);
+      color: var(--accent);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      font-size: 11px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-all;
+      user-select: all;
+    }
     .saved-list { display: flex; flex-direction: column; gap: 8px; }
     .saved-item {
       display: flex;
@@ -175,6 +202,13 @@
           <span id="backend-dot" class="dot"></span>
           <span id="backend-status-text">Checking local backend...</span>
         </div>
+        <div id="local-setup-card" class="alert info setup-card">
+          <p>Local backend not installed yet. You can connect to a Remote VPS on the right right away, or run the one-time local setup command below:</p>
+          <pre id="local-setup-cmd" class="setup-cmd"></pre>
+          <div class="row">
+            <button id="btn-copy-setup-cmd" type="button">Copy Command</button>
+          </div>
+        </div>
         <div id="local-splash" class="alert ok" style="display:none;"></div>
         <div id="local-error" class="alert error" style="display:none;"></div>
         <div class="row">
@@ -197,7 +231,7 @@
           </div>
           <div style="margin-bottom: 12px;">
             <label for="remote-url">Panel URL</label>
-            <input id="remote-url" type="text" inputmode="url" placeholder="https://mc.example.com" required />
+            <input id="remote-url" type="text" inputmode="url" placeholder="https://mc.example.com or 1.2.3.4:8000" required />
           </div>
           <div id="remote-status" class="alert" style="display:none; margin-bottom: 12px;"></div>
           <div class="row">

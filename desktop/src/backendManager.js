@@ -56,6 +56,13 @@ function resolveInstallDir(
     candidates.push("/opt/onx-manager");
   }
 
+  // First pass: prefer a complete local installation (both backend/pyproject.toml and backend/.venv).
+  for (const dir of candidates) {
+    if (dir && hasLocalInstallation(dir)) {
+      return path.resolve(dir);
+    }
+  }
+  // Second pass: fall back to the first candidate containing backend/pyproject.toml.
   for (const dir of candidates) {
     if (
       dir &&

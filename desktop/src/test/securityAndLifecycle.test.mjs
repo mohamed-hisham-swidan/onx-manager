@@ -10,27 +10,51 @@ const { LocalBackendManager } = backendManagerModule;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.resolve(__dirname, "..");
 
-test("launcher.html enforces hardened CSP and accepts schemeless remote URLs", () => {
+test("launcher.html enforces hardened CSP, has no inline handlers, and accepts schemeless remote URLs", () => {
   const html = fs.readFileSync(path.join(SRC_DIR, "launcher.html"), "utf8");
+  assert.match(html, /default-src 'self'/);
   assert.match(html, /object-src 'none'/);
   assert.match(html, /base-uri 'none'/);
   assert.match(html, /form-action 'none'/);
   assert.match(html, /id="remote-url"[^>]*type="text"/);
+  assert.doesNotMatch(html, /\son[a-z]+\s*=/i, "launcher.html must not contain inline event handlers");
+  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>/i, "launcher.html must not contain inline <script> blocks");
+  assert.match(html, /\.alert\.info/);
+  assert.match(html, /id="local-setup-card"/);
+  assert.match(html, /id="btn-copy-setup-cmd"/);
 });
 
-test("main.js guards all desktop IPC handlers to the local launcher and handles signals", () => {
+test("main.js guards exact IPC channel allowlist to the local launcher and handles signals", () => {
   const mainJs = fs.readFileSync(path.join(SRC_DIR, "main.js"), "utf8");
+  const preloadJs = fs.readFileSync(path.join(SRC_DIR, "preload.js"), "utf8");
   assert.match(mainJs, /function assertLauncherSender\(event\)/);
   assert.match(mainJs, /webContents\.on\("will-navigate"/);
   assert.match(mainJs, /process\.on\("SIGINT"/);
   assert.match(mainJs, /process\.on\("SIGTERM"/);
 
-  const handlerMatches = [...mainJs.matchAll(/ipcMain\.handle\("desktop:[^"]+"/g)];
+  const expectedChannels = [
+    "desktop:get-state",
+    "desktop:connect-local",
+    "desktop:connect-remote",
+    "desktop:probe-remote",
+    "desktop:delete-remote",
+    "desktop:restart-backend",
+    "desktop:open-launcher",
+    "desktop:get-backend-logs",
+  ];
+  const actualChannels = [...mainJs.matchAll(/ipcMain\.handle\("(desktop:[^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(
+    actualChannels,
+    expectedChannels,
+    "IPC channel allowlist must remain strictly unchanged (zero new IPC channels)",
+  );
+  const preloadChannels = [...preloadJs.matchAll(/ipcRenderer\.invoke\("(desktop:[^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(preloadChannels, expectedChannels);
+
   const guardMatches = [...mainJs.matchAll(/assertLauncherSender\(evt\)/g)];
-  assert.ok(handlerMatches.length >= 8, "expected at least 8 desktop IPC handlers");
   assert.equal(
     guardMatches.length,
-    handlerMatches.length,
+    actualChannels.length,
     "every desktop:* IPC handler must call assertLauncherSender(evt)",
   );
 });
@@ -54,11 +78,27 @@ test("LocalBackendManager configures 12s graceful shutdown window and detached P
   assert.match(bmJs, /"--loop",\s*"asyncio"/);
 });
 
-test("main.js recovers back to launcher.html on unexpected local backend crash or did-fail-load", () => {
+test("main.js recovers back to launcher.html on local crash or local/remote did-fail-load", () => {
   const mainJs = fs.readFileSync(path.join(SRC_DIR, "main.js"), "utf8");
   assert.match(mainJs, /webContents\.on\("did-fail-load"/);
+  assert.match(mainJs, /activeTarget\.mode !== "local" && activeTarget\.mode !== "remote"/);
+  assert.match(mainJs, /activeTarget\.mode === "remote"/);
+  assert.match(mainJs, /lastRemoteError\s*=/);
+  assert.match(mainJs, /isLoadingLauncher/);
   assert.match(mainJs, /snap\.status === "error"/);
   assert.match(mainJs, /loadLauncherScreen\(\)/);
+});
+
+test("desktop:get-state exposes hasLocalInstall, installDir, platform, and remoteError for first-run UX", () => {
+  const mainJs = fs.readFileSync(path.join(SRC_DIR, "main.js"), "utf8");
+  const launcherJs = fs.readFileSync(path.join(SRC_DIR, "launcher.js"), "utf8");
+  assert.match(mainJs, /hasLocalInstall/);
+  assert.match(mainJs, /installDir:\s*backendManager\.installDir/);
+  assert.match(mainJs, /platform:\s*process\.platform/);
+  assert.match(mainJs, /remoteError:\s*lastRemoteError/);
+  assert.match(launcherJs, /navigator\.clipboard/);
+  assert.match(launcherJs, /archive\/refs\/heads\/master\.zip/);
+  assert.match(launcherJs, /raw\.githubusercontent\.com\/mohamed-hisham-swidan\/onx-manager\/master\/install\.sh/);
 });
 
 test("standalone packaged builds check /opt/onx-manager and skip local auto-start when backend is absent", () => {

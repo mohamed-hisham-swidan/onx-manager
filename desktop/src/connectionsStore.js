@@ -1,8 +1,60 @@
 "use strict";
 
 const fs = require("node:fs");
+const net = require("node:net");
 const path = require("node:path");
 const crypto = require("node:crypto");
+
+const BLOCKED_OPAQUE_SCHEMES = new Set([
+  "javascript",
+  "vbscript",
+  "data",
+  "file",
+  "ftp",
+  "mailto",
+  "about",
+  "blob",
+  "tel",
+]);
+
+function hasExplicitScheme(input) {
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(input)) {
+    return true;
+  }
+  const colonMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/.exec(input);
+  if (!colonMatch) {
+    return false;
+  }
+  const prefix = colonMatch[1].toLowerCase();
+  const rest = colonMatch[2];
+  if (BLOCKED_OPAQUE_SCHEMES.has(prefix)) {
+    return true;
+  }
+  // Treat "host:port[/...]" as schemeless rather than an opaque URL scheme.
+  if (/^\d{1,5}(?:[/?#]|$)/.test(rest)) {
+    return false;
+  }
+  return true;
+}
+
+function chooseDefaultScheme(schemelessInput) {
+  let probe;
+  try {
+    probe = new URL(`https://${schemelessInput}`);
+  } catch {
+    return "https://";
+  }
+  const host = probe.hostname;
+  const isIpv4 = net.isIPv4(host);
+  const isIpv6 = host.startsWith("[") && host.endsWith("]");
+  const isLocalhost = host === "localhost";
+  // Because probe uses https://, probe.port is non-empty iff an explicit non-443 port was given.
+  const hasExplicitNon443Port = probe.port !== "" && probe.port !== "443";
+  if (isIpv4 || isIpv6 || isLocalhost || hasExplicitNon443Port) {
+    return "http://";
+  }
+  return "https://";
+}
 
 const DEFAULT_STATE = Object.freeze({
   lastMode: "local",
@@ -22,9 +74,9 @@ function normalizePanelUrl(rawUrl) {
   if (!trimmed) {
     throw new Error("Connection URL cannot be empty.");
   }
-  const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+  const withScheme = hasExplicitScheme(trimmed)
     ? trimmed
-    : `https://${trimmed}`;
+    : `${chooseDefaultScheme(trimmed)}${trimmed}`;
 
   let parsed;
   try {

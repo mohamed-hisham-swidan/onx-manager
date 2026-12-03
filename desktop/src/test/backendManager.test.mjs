@@ -34,12 +34,66 @@ test("resolveInstallDir honors ONX_INSTALL_DIR and APPIMAGE ancestor paths", () 
   try {
     fs.mkdirSync(path.join(customDir, "backend"), { recursive: true });
     fs.writeFileSync(path.join(customDir, "backend", "pyproject.toml"), "[project]\nname='onx'\n");
+    const pyPath =
+      process.platform === "win32"
+        ? path.join(customDir, "backend", ".venv", "Scripts", "python.exe")
+        : path.join(customDir, "backend", ".venv", "bin", "python");
+    fs.mkdirSync(path.dirname(pyPath), { recursive: true });
+    fs.writeFileSync(pyPath, "");
     assert.equal(
       resolveInstallDir(null, { ONX_INSTALL_DIR: customDir }, "/tmp", "/tmp/mount/app"),
       path.resolve(customDir),
     );
   } finally {
     fs.rmSync(customDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveInstallDir prefers candidate with backend/.venv over earlier pyproject.toml-only candidate", () => {
+  const incompleteDir = fs.mkdtempSync(path.join(os.tmpdir(), "onx-incomplete-"));
+  const completeDir = fs.mkdtempSync(path.join(os.tmpdir(), "onx-complete-"));
+  try {
+    // Earlier candidate: has backend/pyproject.toml only (no .venv)
+    fs.mkdirSync(path.join(incompleteDir, "backend"), { recursive: true });
+    fs.writeFileSync(path.join(incompleteDir, "backend", "pyproject.toml"), "[project]\nname='onx'\n");
+
+    // Later candidate: has both backend/pyproject.toml AND platform virtualenv python
+    fs.mkdirSync(path.join(completeDir, "backend"), { recursive: true });
+    fs.writeFileSync(path.join(completeDir, "backend", "pyproject.toml"), "[project]\nname='onx'\n");
+    const pyPath =
+      process.platform === "win32"
+        ? path.join(completeDir, "backend", ".venv", "Scripts", "python.exe")
+        : path.join(completeDir, "backend", ".venv", "bin", "python");
+    fs.mkdirSync(path.dirname(pyPath), { recursive: true });
+    fs.writeFileSync(pyPath, "");
+
+    // First pass picks completeDir even though incompleteDir appears earlier (ONX_INSTALL_DIR / moduleRoot)
+    assert.equal(
+      resolveInstallDir(
+        null,
+        { ONX_INSTALL_DIR: incompleteDir },
+        completeDir,
+        "/tmp/mount/app",
+        incompleteDir,
+      ),
+      path.resolve(completeDir),
+    );
+
+    // Second pass falls back to incompleteDir when no candidate has .venv
+    fs.rmSync(pyPath, { force: true });
+    assert.equal(
+      resolveInstallDir(
+        null,
+        { ONX_INSTALL_DIR: incompleteDir },
+        completeDir,
+        "/tmp/mount/app",
+        incompleteDir,
+      ),
+      path.resolve(incompleteDir),
+    );
+  } finally {
+    fs.rmSync(incompleteDir, { recursive: true, force: true });
+    fs.rmSync(completeDir, { recursive: true, force: true });
   }
 });
 

@@ -25,6 +25,7 @@ let tray = null;
 let backendManager = null;
 let isQuitting = false;
 let isLoadingLauncher = false;
+let lastRemoteError = null;
 let activeTarget = { mode: "launcher", url: null, label: "Connection Launcher" };
 
 function getStorePath() {
@@ -142,23 +143,27 @@ function createWindow() {
     }
   });
 
-  mainWindow.webContents.on("did-fail-load", (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
-    if (!isMainFrame || errorCode === -3 || isQuitting) return;
-    if (activeTarget.mode !== "local") return;
+  mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3 || isQuitting || isLoadingLauncher) return;
+    if (activeTarget.mode !== "local" && activeTarget.mode !== "remote") return;
     if (!validatedURL || validatedURL === LAUNCHER_FILE_URL) return;
-    let matchesLocalOrigin = false;
+    let matchesActiveOrigin = false;
     if (activeTarget.url) {
       try {
-        matchesLocalOrigin = new URL(validatedURL).origin === new URL(activeTarget.url).origin;
+        matchesActiveOrigin = new URL(validatedURL).origin === new URL(activeTarget.url).origin;
       } catch {
-        matchesLocalOrigin = false;
+        matchesActiveOrigin = false;
       }
     }
-    if (matchesLocalOrigin) {
-      loadLauncherScreen().catch(() => {
-        // Best-effort fallback to launcher UI
-      });
+    if (!matchesActiveOrigin) return;
+    if (activeTarget.mode === "remote") {
+      const targetUrl = activeTarget.url || validatedURL;
+      const reason = errorDescription || `error code ${errorCode}`;
+      lastRemoteError = `Could not reach remote panel (${targetUrl}): ${reason}. Verify the server is running and reachable, or choose another panel.`;
     }
+    loadLauncherScreen().catch(() => {
+      // Best-effort fallback to launcher UI
+    });
   });
 
   mainWindow.on("close", (event) => {
@@ -233,9 +238,14 @@ function buildTray() {
 
 function broadcastStatus() {
   if (mainWindow && !mainWindow.isDestroyed()) {
+    const hasLocalInstall = backendManager ? backendManager.hasLocalInstallation() : false;
     mainWindow.webContents.send("desktop:status-change", {
       backend: backendManager ? backendManager.getSnapshot() : null,
       target: activeTarget,
+      hasLocalInstall,
+      installDir: backendManager ? backendManager.installDir : null,
+      platform: process.platform,
+      remoteError: lastRemoteError,
     });
   }
 }
@@ -259,6 +269,7 @@ async function loadLauncherScreen() {
 
 async function connectLocal() {
   const snap = await backendManager.start();
+  lastRemoteError = null;
   setActiveTarget(getStorePath(), "local", null);
   activeTarget = { mode: "local", url: snap.url, label: "Local Panel" };
   if (mainWindow && !mainWindow.isDestroyed() && snap.url) {
@@ -275,6 +286,7 @@ async function connectRemote({ id, name, url }) {
   }
   const { store, entry } = upsertRemote(getStorePath(), { id, name, url: probe.url });
   setActiveTarget(getStorePath(), "remote", entry.id);
+  lastRemoteError = null;
   // Stop local backend when connecting remotely to minimize RAM/CPU footprint.
   await backendManager.stop();
   activeTarget = { mode: "remote", url: entry.url, label: entry.name };
@@ -310,11 +322,16 @@ function assertLauncherSender(event) {
 function registerIpc() {
   ipcMain.handle("desktop:get-state", (evt) => {
     assertLauncherSender(evt);
+    const hasLocalInstall = backendManager.hasLocalInstallation();
     return {
       store: loadStore(getStorePath()),
       backend: backendManager.getSnapshot(),
       target: activeTarget,
       version: app.getVersion(),
+      hasLocalInstall,
+      installDir: backendManager.installDir,
+      platform: process.platform,
+      remoteError: lastRemoteError,
     };
   });
 

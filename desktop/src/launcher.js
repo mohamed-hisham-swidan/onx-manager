@@ -6,6 +6,9 @@
 
   const backendDot = document.getElementById("backend-dot");
   const backendStatusText = document.getElementById("backend-status-text");
+  const localSetupCard = document.getElementById("local-setup-card");
+  const localSetupCmd = document.getElementById("local-setup-cmd");
+  const btnCopySetupCmd = document.getElementById("btn-copy-setup-cmd");
   const localSplash = document.getElementById("local-splash");
   const localError = document.getElementById("local-error");
   const backendLogs = document.getElementById("backend-logs");
@@ -22,8 +25,53 @@
   const savedRemotesWrap = document.getElementById("saved-remotes-wrap");
   const savedRemotesList = document.getElementById("saved-remotes");
 
+  let hasLocalInstall = true;
+  let currentPlatform = "linux";
+  let setupCommand = "";
+  let copyResetTimer = null;
+  let lastDisplayedRemoteError = null;
+
+  function getZeroGitInstallCommand(platform) {
+    if (platform === "win32") {
+      return 'Invoke-WebRequest -Uri "https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/heads/master.zip" -OutFile "onx-manager.zip"; Expand-Archive -Path "onx-manager.zip" -DestinationPath "." -Force; cd onx-manager-master; powershell -ExecutionPolicy Bypass -File .\\install.ps1';
+    }
+    return "curl -fsSL https://raw.githubusercontent.com/mohamed-hisham-swidan/onx-manager/master/install.sh | bash";
+  }
+
+  function isMissingVenvError(message) {
+    return typeof message === "string" && /virtualenv not found/i.test(message);
+  }
+
+  function renderLocalSetupCard(installed, platform) {
+    if (!localSetupCard || !localSetupCmd) return;
+    if (installed === false) {
+      setupCommand = getZeroGitInstallCommand(platform);
+      localSetupCmd.textContent = setupCommand;
+      localSetupCard.classList.add("open");
+    } else {
+      setupCommand = "";
+      localSetupCmd.textContent = "";
+      localSetupCard.classList.remove("open");
+    }
+  }
+
   function renderBackendStatus(backend) {
     if (!backend) return;
+
+    if (
+      hasLocalInstall === false &&
+      (backend.status === "stopped" || isMissingVenvError(backend.error))
+    ) {
+      backendDot.className = "dot";
+      backendStatusText.textContent = "Local backend not installed";
+      if (localSplash) {
+        localSplash.style.display = "none";
+      }
+      localError.style.display = "none";
+      localError.textContent = "";
+      return;
+    }
+
     backendDot.className = `dot ${backend.status}`;
     if (backend.status === "running") {
       backendStatusText.textContent = `Running on 127.0.0.1:${backend.port}`;
@@ -120,13 +168,56 @@
     }
   }
 
+  if (btnCopySetupCmd) {
+    btnCopySetupCmd.addEventListener("click", async () => {
+      if (!setupCommand) return;
+      let copied = false;
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          await navigator.clipboard.writeText(setupCommand);
+          copied = true;
+        }
+      } catch {
+        copied = false;
+      }
+      if (!copied) {
+        try {
+          const textarea = document.createElement("textarea");
+          textarea.value = setupCommand;
+          textarea.setAttribute("readonly", "");
+          textarea.style.position = "fixed";
+          textarea.style.opacity = "0";
+          document.body.appendChild(textarea);
+          textarea.select();
+          copied = document.execCommand("copy");
+          document.body.removeChild(textarea);
+        } catch {
+          copied = false;
+        }
+      }
+      if (copyResetTimer) clearTimeout(copyResetTimer);
+      btnCopySetupCmd.textContent = copied ? "Copied!" : "Copy failed — select manually";
+      copyResetTimer = setTimeout(() => {
+        btnCopySetupCmd.textContent = "Copy Command";
+        copyResetTimer = null;
+      }, 2000);
+    });
+  }
+
   btnConnectLocal.addEventListener("click", async () => {
     btnConnectLocal.disabled = true;
     try {
       await api.connectLocal();
     } catch (err) {
-      localError.style.display = "block";
-      localError.textContent = err.message || "Failed to start local backend.";
+      const msg = err.message || "Failed to start local backend.";
+      if (hasLocalInstall === false && isMissingVenvError(msg)) {
+        renderLocalSetupCard(false, currentPlatform);
+        localError.style.display = "none";
+        localError.textContent = "";
+      } else {
+        localError.style.display = "block";
+        localError.textContent = msg;
+      }
     } finally {
       btnConnectLocal.disabled = false;
     }
@@ -137,8 +228,15 @@
     try {
       await api.restartBackend();
     } catch (err) {
-      localError.style.display = "block";
-      localError.textContent = err.message || "Failed to restart local backend.";
+      const msg = err.message || "Failed to restart local backend.";
+      if (hasLocalInstall === false && isMissingVenvError(msg)) {
+        renderLocalSetupCard(false, currentPlatform);
+        localError.style.display = "none";
+        localError.textContent = "";
+      } else {
+        localError.style.display = "block";
+        localError.textContent = msg;
+      }
     } finally {
       btnRestartLocal.disabled = false;
     }
@@ -203,14 +301,34 @@
     }
   });
 
-  api.onStatusChange((payload) => {
-    if (payload && payload.backend) {
+  function applyStatePayload(payload) {
+    if (!payload) return;
+    if (typeof payload.hasLocalInstall === "boolean") {
+      hasLocalInstall = payload.hasLocalInstall;
+    }
+    if (payload.platform) {
+      currentPlatform = payload.platform;
+    }
+    renderLocalSetupCard(hasLocalInstall, currentPlatform);
+    if (payload.backend) {
       renderBackendStatus(payload.backend);
     }
+    if (payload.remoteError) {
+      if (payload.remoteError !== lastDisplayedRemoteError) {
+        lastDisplayedRemoteError = payload.remoteError;
+        showRemoteMessage(payload.remoteError, "error");
+      }
+    } else {
+      lastDisplayedRemoteError = null;
+    }
+  }
+
+  api.onStatusChange((payload) => {
+    applyStatePayload(payload);
   });
 
   api.getState().then((state) => {
-    renderBackendStatus(state.backend);
+    applyStatePayload(state);
     renderSavedRemotes(state.store?.remotes || []);
   });
 })();
