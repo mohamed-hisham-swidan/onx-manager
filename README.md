@@ -62,7 +62,9 @@ git clone https://github.com/mohamed-hisham-swidan/onx-manager.git && cd onx-man
 **Windows (PowerShell):**
 
 ```powershell
-git clone https://github.com/mohamed-hisham-swidan/onx-manager.git; cd onx-manager
+Invoke-WebRequest -Uri "https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/heads/master.zip" -OutFile "onx-manager.zip"
+Expand-Archive -Path "onx-manager.zip" -DestinationPath "." -Force
+cd onx-manager-master
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 

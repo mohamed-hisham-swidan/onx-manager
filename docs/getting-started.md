@@ -49,10 +49,10 @@ cd onx-manager
 **Windows (PowerShell — Local Mode):**
 
 ```powershell
-git clone https://github.com/mohamed-hisham-swidan/onx-manager.git
-cd onx-manager
-Set-ExecutionPolicy -Scope Process Bypass
-.\install.ps1
+Invoke-WebRequest -Uri "https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/heads/master.zip" -OutFile "onx-manager.zip"
+Expand-Archive -Path "onx-manager.zip" -DestinationPath "." -Force
+cd onx-manager-master
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 Once installed, launch or manage ONX Manager using the `onx` CLI:
