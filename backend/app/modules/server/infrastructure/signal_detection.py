@@ -310,9 +310,10 @@ async def poll_boot_signals(
         # 4. Timeout check
         elapsed = loop.time() - start_time
         if elapsed >= timeout:
+            markers_label = ", ".join(repr(m) for m in markers)
             fail_reason = (
                 f"Server did not complete boot within {timeout:.0f}s "
-                f"(no {markers} found in logs)"
+                f"(no {markers_label} found in logs)"
             )
             _log(f"[BOOT-GATE] Timeout: {fail_reason}")
             return BootSignalResult(

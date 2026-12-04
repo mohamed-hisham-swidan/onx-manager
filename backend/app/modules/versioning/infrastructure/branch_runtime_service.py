@@ -906,10 +906,10 @@ class BranchRuntimeService:
                     "docker",
                     *args,
                     stdout=_a.subprocess.PIPE,
-                    stderr=_a.subprocess.PIPE,
+                    stderr=_a.subprocess.STDOUT,
                 )
-                stdout, stderr = await proc.communicate()
-                out = (stdout + stderr).decode("utf-8", errors="replace").strip()
+                stdout, _ = await proc.communicate()
+                out = stdout.decode("utf-8", errors="replace").strip()
                 return proc.returncode or 0, out
 
             self.docker_runner = _default_runner
