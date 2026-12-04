@@ -1,5 +1,6 @@
 import asyncio
 import os
+from pathlib import Path
 from typing import cast
 
 from app.core.command_bus import (
@@ -8,6 +9,7 @@ from app.core.command_bus import (
     Middleware,
 )
 from app.core.event_bus import EventBus
+from app.core.host_state import HostStateLayout
 from app.core.idempotency import IdempotencyMiddleware, get_idempotency_store
 from app.core.query_bus import QueryBus
 from app.modules.activity.application import (
@@ -290,6 +292,7 @@ from app.modules.versioning.application.refresh_orchestrator import (
     RollbackRefreshCommand,
     RollbackRefreshCommandHandler,
     Tier1BackupServiceAdapter,
+    resolve_refresh_boot_timeout,
 )
 from app.modules.versioning.application.repo_lease import RepoLeaseManager
 
@@ -298,6 +301,7 @@ async def _build_live_refresh_service(
     server_id: str,
     *,
     event_bus: EventBus,
+    reset_main_on_rollback: bool = False,
 ) -> LiveRefreshService:
     """Construct a fresh per-request refresh service and runtime/export adapters.
 
@@ -335,6 +339,14 @@ async def _build_live_refresh_service(
     layout = ensure_host_state_layout()
     async with UnitOfWork() as uow:
         server = await SQLServerRepository(uow.session).get(ServerId(server_id))
+        gate_timeout_raw = None
+        try:
+            from app.modules.server.infrastructure.models import ServerModel
+
+            model_row = await uow.session.get(ServerModel, server_id)
+            gate_timeout_raw = getattr(model_row, "health_gate_boot_timeout_seconds", None)
+        except Exception:  # noqa: BLE001 - fall back to startup timeout/global default
+            gate_timeout_raw = None
     await ensure_versioning_allowed(server)
     if server.deployment is None:
         raise ValidationError(
@@ -344,9 +356,12 @@ async def _build_live_refresh_service(
     provider = require_docker_provider(
         server.runtime.provider if server.runtime else None
     )
-    startup_timeout = float(
-        server.startup_timeout_seconds
-        or get_live_settings().server_startup_timeout_seconds
+    # Honor the configured Health Gate boot timeout (e.g. 300s) instead of
+    # silently cutting at the 120s global default.
+    startup_timeout = resolve_refresh_boot_timeout(
+        gate_timeout_raw,
+        server.startup_timeout_seconds,
+        default=float(get_live_settings().server_startup_timeout_seconds),
     )
     lockfile = await asyncio.to_thread(LockfileService(layout).read, server_id)
     runtime_record = server.runtime
@@ -372,13 +387,66 @@ async def _build_live_refresh_service(
         lockfile=lockfile,
         loop=loop,
     )
+    def _reset_main(sid: str, target_sha: str) -> None:
+        _reset_main_for_manual_rollback(layout, Path(server_root), sid, target_sha)
+
+    reset_main_ref = _reset_main if reset_main_on_rollback else None
+
     return LiveRefreshService(
         layout,
         repo_lease=RepoLeaseManager(locks_dir=layout.locks),
         backup_service=Tier1BackupServiceAdapter(),
         runtime=runtime,
         stage_export=stage_export,
+        reset_main_ref=reset_main_ref,
     )
+
+
+def _reset_main_for_manual_rollback(
+    layout: HostStateLayout, server_root: Path, sid: str, target_sha: str
+) -> None:
+    """Undo-last-deploy ref sync: only rewind ``main`` when it equals the undone deploy.
+
+    A manual "Undo Last Deploy" of a deploy that targeted the current ``main``
+    head moves ``refs/heads/main``/worktree/lockfiles back to the previously
+    deployed commit. If ``main`` has diverged from what was deployed (e.g. a
+    historical Restore to Live), the ref is left alone so no commits are
+    orphaned; the live lockfile/SQLite sync still happens in the rollback.
+    """
+    import logging
+    import subprocess
+
+    from app.api.v1.routers.modpacks_upgrades import _reset_main_ref_and_sync_state
+
+    repo_git = layout.repo_dir(sid) / "repo.git"
+    if not repo_git.exists():
+        return
+    try:
+        head = subprocess.run(
+            ["git", "--git-dir", str(repo_git), "rev-parse", "--verify", "--quiet",
+             "refs/heads/main^{commit}"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        ).stdout.strip()
+    except Exception:  # noqa: BLE001
+        head = ""
+    from app.modules.versioning.infrastructure.refresh_journal import RefreshJournalRepository
+
+    try:
+        latest = RefreshJournalRepository(layout).get_latest_for_server_sync(sid)
+    except Exception:  # noqa: BLE001
+        latest = None
+    deployed_target = getattr(latest, "target_main_sha", None)
+    if head and deployed_target and head != deployed_target:
+        logging.getLogger(__name__).info(
+            "Skipping main ref rewind for %s: main %s differs from undone deploy %s",
+            sid,
+            head[:8],
+            str(deployed_target)[:8],
+        )
+        return
+    _reset_main_ref_and_sync_state(layout, server_root, sid, target_sha)
 
 
 def init_infrastructure() -> None:
@@ -619,12 +687,17 @@ def _register_command_handlers(command_bus: CommandBus, event_bus: EventBus) -> 
     async def build_refresh_service(server_id: str) -> LiveRefreshService:
         return await _build_live_refresh_service(server_id, event_bus=event_bus)
 
+    async def build_rollback_service(server_id: str) -> LiveRefreshService:
+        return await _build_live_refresh_service(
+            server_id, event_bus=event_bus, reset_main_on_rollback=True
+        )
+
     command_bus.register(
         RefreshServerCommand, RefreshServerCommandHandler(build_refresh_service)
     )
     command_bus.register(
         RollbackRefreshCommand,
-        RollbackRefreshCommandHandler(build_refresh_service),
+        RollbackRefreshCommandHandler(build_rollback_service),
     )
     command_bus.register(
         ConfirmUpgradeCommand,

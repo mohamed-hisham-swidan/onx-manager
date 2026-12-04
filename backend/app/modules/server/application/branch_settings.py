@@ -349,6 +349,22 @@ async def read_branch_settings_overlay(
             if loader_id in ServerType.known_types():
                 overlay["server_type"] = loader_id
 
+    # ``main`` shows the LIVE deployed identity. A "Restore to Live" of a
+    # historical commit (or an Undo) changes what is deployed without moving
+    # ``main``'s Git head, so the host-state lockfile (kept in sync by every
+    # live refresh/rollback/upgrade) is authoritative over the main worktree.
+    if effective_branch == MAIN_BRANCH and pending_row is None:
+        with contextlib.suppress(Exception):
+            from app.modules.versioning.application.lockfile_service import LockfileService
+
+            live_lf = LockfileService(eff_layout).read(str(server.id))
+            if live_lf is not None:
+                if live_lf.mc:
+                    overlay["minecraft_version"] = live_lf.mc
+                live_loader = (live_lf.loader.id or "").strip().lower()
+                if live_loader in ServerType.known_types():
+                    overlay["server_type"] = live_loader
+
     return overlay
 
 

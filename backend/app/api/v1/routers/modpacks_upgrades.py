@@ -397,9 +397,18 @@ async def build_p55_live_refresh_service(
     provider = require_docker_provider(
         server.runtime.provider if server.runtime else None
     )
-    startup_timeout = float(
-        server.startup_timeout_seconds
-        or get_live_settings().server_startup_timeout_seconds
+    from app.modules.server.infrastructure.models import ServerModel
+    from app.modules.versioning.application.refresh_orchestrator import (
+        resolve_refresh_boot_timeout,
+    )
+
+    async with database.session_factory() as _gate_session:
+        _gate_row = await _gate_session.get(ServerModel, server_id)
+        _gate_raw = getattr(_gate_row, "health_gate_boot_timeout_seconds", None)
+    startup_timeout = resolve_refresh_boot_timeout(
+        _gate_raw,
+        server.startup_timeout_seconds,
+        default=float(get_live_settings().server_startup_timeout_seconds),
     )
     lockfile = await asyncio.to_thread(LockfileService(layout).read, server_id)
     runtime_record = server.runtime

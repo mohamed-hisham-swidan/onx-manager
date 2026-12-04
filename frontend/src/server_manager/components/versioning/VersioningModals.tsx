@@ -510,6 +510,10 @@ export function DeployLiveModal({
             <li>Preserves your worlds, player data, and runtime exclusions intact.</li>
             <li>Runs startup health checks and automatically rolls back on crash.</li>
           </ul>
+          <p className="pt-1 text-text-secondary">
+            Restores files from local cache (no re-download) with live step
+            progress and automatic rollback protection.
+          </p>
         </div>
 
         <div className="space-y-2">

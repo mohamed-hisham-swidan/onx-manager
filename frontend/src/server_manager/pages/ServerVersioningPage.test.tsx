@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerBranchContext } from "@/server_manager/context/ServerBranchContext";
+import { useOperationStore } from "@/operations/stores/operationStore";
 import { ServerVersioningPage } from "./ServerVersioningPage";
 import type {
   GitHubConnectionStatusResponse,
@@ -226,6 +227,7 @@ function buildGitHubStatus(
 describe("ServerVersioningPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    useOperationStore.getState().reset();
     mockAuthState.canViewVersioning = true;
     mockAuthState.canVersioning = true;
     mockApi.getServer.mockResolvedValue({
@@ -457,6 +459,7 @@ describe("ServerVersioningPage", () => {
     await waitFor(() => {
       expect(mockApi.refreshServer).toHaveBeenCalledWith("srv-vers-1", {
         retention_policy: "until_confirm",
+        background: true,
       });
     });
 
@@ -469,6 +472,7 @@ describe("ServerVersioningPage", () => {
       expect(mockApi.rollbackRefresh).toHaveBeenCalledWith("srv-vers-1", {
         journal_id: "j1",
         reason: "operator_requested",
+        background: true,
       });
     });
   });
@@ -494,6 +498,7 @@ describe("ServerVersioningPage", () => {
     await waitFor(() => {
       expect(mockApi.refreshServer).toHaveBeenCalledWith("srv-vers-1", {
         retention_policy: "until_confirm",
+        background: true,
         target_main_sha: "c-000111222",
       });
     });
@@ -786,5 +791,140 @@ describe("ServerVersioningPage", () => {
         }),
       ).not.toBeInTheDocument();
     });
+  });
+
+  it("never paints the green LIVE badge on a ROLLED_BACK journal and uses live_commit_sha", async () => {
+    mockApi.getRefreshState.mockResolvedValue({
+      server_id: "srv-vers-1",
+      active_journal: null,
+      latest_journal: {
+        journal_id: "j-rb",
+        server_id: "srv-vers-1",
+        phase: "ROLLED_BACK",
+        terminal: true,
+        target_main_sha: "c-111222333",
+        previous_main_sha: "c-000111222",
+        class_c_snapshot_id: "snap1",
+        previous_dir: "/tmp/prev",
+        retention_policy: "until_confirm",
+        retain_until: null,
+        rollback_reason: "server did not report ready within 120s",
+        error_detail: "server did not report ready within 120s",
+        created_at: "2026-09-14T10:00:00Z",
+        updated_at: "2026-09-14T10:02:00Z",
+      },
+      live_commit_sha: "c-000111222",
+      can_confirm_upgrade: false,
+      can_rollback: false,
+      previous_tree_retention: "until_confirm",
+    });
+
+    renderPage("/servers/srv-vers-1/versioning?tab=snapshots");
+
+    expect(await screen.findByText("Initial baseline configuration")).toBeInTheDocument();
+    expect(screen.queryByTestId("commit-live-badge-c-111222333")).not.toBeInTheDocument();
+    expect(screen.getByTestId("commit-live-badge-c-000111222")).toBeInTheDocument();
+  });
+
+  it("renders an error banner (never green success) when a synchronous restore rolls back", async () => {
+    const user = userEvent.setup();
+    mockApi.refreshServer.mockResolvedValue({
+      server_id: "srv-vers-1",
+      journal_id: "j-rb-2",
+      phase: "ROLLED_BACK",
+      status: "rolled_back",
+      rolled_back: true,
+      error: "server did not report ready within 300s",
+    });
+
+    renderPage("/servers/srv-vers-1/versioning?tab=snapshots");
+    expect(await screen.findByText("Merged ancestor commit")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Restore to Live" }));
+    const restoreDialog = await screen.findByRole("dialog", {
+      name: "Restore Snapshot to Live Server",
+    });
+    await user.click(within(restoreDialog).getByRole("button", { name: "Restore to Live" }));
+
+    expect(
+      await screen.findByText(/server did not report ready within 300s/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Restored snapshot/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it("opens OperationDrawer on background Restore to Live and auto-navigates to live Console on HEALTH_GATE", async () => {
+    const user = userEvent.setup();
+    mockApi.refreshServer.mockResolvedValue({
+      server_id: "srv-vers-1",
+      journal_id: null,
+      phase: null,
+      status: "accepted",
+      operation_id: "op-restore-1",
+    });
+
+    renderPage("/servers/srv-vers-1/versioning?tab=snapshots", {
+      initialBranch: "feat-trial",
+    });
+
+    expect(await screen.findByText("Merged ancestor commit")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Restore to Live" }));
+    const restoreDialog = await screen.findByRole("dialog", {
+      name: "Restore Snapshot to Live Server",
+    });
+    await user.click(within(restoreDialog).getByRole("button", { name: "Restore to Live" }));
+
+    await waitFor(() => {
+      expect(mockApi.refreshServer).toHaveBeenCalledWith("srv-vers-1", {
+        retention_policy: "until_confirm",
+        background: true,
+        target_main_sha: "c-000111222",
+      });
+    });
+
+    await waitFor(() => {
+      expect(useOperationStore.getState().activeDrawerId).toBe("op-restore-1");
+    });
+
+    // Simulate backend advancing operation to HEALTH_GATE
+    useOperationStore.getState().setOperation({
+      id: "op-restore-1",
+      type: "SERVER_UPGRADE",
+      target_type: "server",
+      target_id: "srv-vers-1",
+      actor_id: "u1",
+      status: "RUNNING",
+      idempotency_key: null,
+      current_step_id: "HEALTH_GATE",
+      last_event_seq: 4,
+      failure_code: null,
+      error_message: null,
+      cancellation_requested: false,
+      timeout_seconds: 900,
+      created_at: "2026-12-04T14:00:00Z",
+      started_at: "2026-12-04T14:00:00Z",
+      finished_at: null,
+      elapsed_ms: 5000,
+      metadata: { kind: "live_refresh", targets_main: true, branch: "main" },
+      steps: [
+        {
+          id: "s-hg",
+          step_id: "HEALTH_GATE",
+          sequence: 4,
+          status: "IN_PROGRESS",
+          progress: null,
+          elapsed_ms: 1000,
+          message_key: "Health Gate",
+          safe_to_retry: false,
+          context: {},
+          started_at: "2026-12-04T14:00:04Z",
+          completed_at: null,
+        },
+      ],
+    });
+
+    expect(await screen.findByTestId("console-route")).toBeInTheDocument();
+    expect(useOperationStore.getState().activeDrawerId).toBe("op-restore-1");
   });
 });

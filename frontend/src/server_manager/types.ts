@@ -845,6 +845,8 @@ export interface RefreshStateResponse {
   can_confirm_upgrade: boolean;
   can_rollback: boolean;
   previous_tree_retention: string;
+  /** Commit actually deployed (COMPLETED/UPGRADE_CONFIRMED journals only). */
+  live_commit_sha?: string | null;
 }
 
 export interface RefreshServerRequest {
@@ -852,6 +854,8 @@ export interface RefreshServerRequest {
   retention_policy?: string | number | null;
   stop_timeout_seconds?: number;
   health_timeout_seconds?: number;
+  /** Run as a tracked Operation and return `operation_id` immediately. */
+  background?: boolean;
 }
 
 export interface RollbackRefreshRequest {
@@ -859,6 +863,7 @@ export interface RollbackRefreshRequest {
   reason?: string;
   stop_timeout_seconds?: number;
   health_timeout_seconds?: number;
+  background?: boolean;
 }
 
 export interface ConfirmUpgradeRequest {
@@ -870,6 +875,9 @@ export interface RefreshActionResponse {
   journal_id: string | null;
   phase: string | null;
   status: string;
+  operation_id?: string | null;
+  rolled_back?: boolean;
+  error?: string | null;
 }
 
 export interface ClassCSnapshot {

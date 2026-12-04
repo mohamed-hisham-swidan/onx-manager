@@ -19,7 +19,7 @@ export type StepStatus =
 export interface OperationArtifactProgress {
   name: string;
   kind: "backup" | "server_core" | "addon" | string;
-  status: "pending" | "cached" | "downloading" | "patching" | "ready" | string;
+  status: "pending" | "cached" | "missing" | "downloading" | "patching" | "ready" | string;
   progress_pct: number;
   bytes_done?: number;
   bytes_total?: number;

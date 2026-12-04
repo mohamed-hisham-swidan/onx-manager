@@ -1496,6 +1496,25 @@ class TriadRollbackService:
         if self._reset_main_ref is not None and journal.previous_main_sha:
             self._assert_fence(segment, lease_token)
             await asyncio.to_thread(self._reset_main_ref, segment, journal.previous_main_sha)
+            await _sync_main_branch_head(
+                getattr(self._repository, "_session_factory", None),
+                segment,
+                journal.previous_main_sha,
+            )
+
+        # The restored live tree is the authoritative deployed state: bring the
+        # SQLite identity (MC version / loader / launch config) and the
+        # host-state lockfile back in line with it.
+        try:
+            await _sync_server_metadata_from_lockfile(
+                self._layout,
+                server_id=segment,
+                live_dir=live,
+                target_main_sha=None,
+                session_factory=getattr(self._repository, "_session_factory", None),
+            )
+        except Exception:  # noqa: BLE001 - rollback itself already succeeded
+            logger.warning("Post-rollback metadata sync failed for %s", segment, exc_info=True)
 
         self._assert_fence(segment, lease_token)
         await self._repository.mark_previous_tree_cleaned(journal.journal_id)
@@ -1810,6 +1829,56 @@ def _read_deployed_lockfile_sync(
             with contextlib.suppress(Exception):
                 return parse_lockfile(cand.read_bytes())
     return None
+
+
+def resolve_refresh_boot_timeout(
+    *candidates: Any,
+    default: float,
+) -> float:
+    """Pick the Health Gate boot timeout: the largest configured positive value.
+
+    A server may configure ``startup_timeout_seconds`` and/or
+    ``health_gate_boot_timeout_seconds``; the live refresh must honor the most
+    generous one rather than silently falling back to the global default.
+    """
+    values: list[float] = []
+    for raw in candidates:
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            continue
+        if raw > 0:
+            values.append(float(raw))
+    return max(values) if values else float(default)
+
+
+async def _sync_main_branch_head(
+    session_factory: Any,
+    server_id: str,
+    commit_sha: str,
+) -> None:
+    """Point the ``main`` ``server_branches`` row at ``commit_sha``."""
+    sf = session_factory
+    if sf is None:
+        with contextlib.suppress(Exception):
+            from app.core.persistence.db import database
+
+            sf = database.session_factory
+    if sf is None or not commit_sha:
+        return
+    with contextlib.suppress(Exception):
+        from app.modules.versioning.infrastructure.models import ServerBranchModel
+
+        async with sf() as session:
+            row = (
+                await session.execute(
+                    select(ServerBranchModel).where(
+                        ServerBranchModel.server_id == server_id,
+                        ServerBranchModel.name == "main",
+                    )
+                )
+            ).scalar_one_or_none()
+            if row is not None and row.head_commit_id != commit_sha:
+                row.head_commit_id = commit_sha
+                await session.commit()
 
 
 async def _sync_server_metadata_from_lockfile(
@@ -2945,6 +3014,7 @@ __all__ = [
     "discover_complement_entries",
     "parse_retention_policy",
     "previous_tree_path",
+    "resolve_refresh_boot_timeout",
     "required_free_bytes",
     "restore_carried_entries",
     "run_health_gate",

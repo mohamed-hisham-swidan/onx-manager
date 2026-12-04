@@ -411,6 +411,7 @@ class RefreshStateResponse(BaseModel):
     can_confirm_upgrade: bool = False
     can_rollback: bool = False
     previous_tree_retention: str = "until_health_gate"
+    live_commit_sha: str | None = None
 
 
 class RefreshServerHttpRequest(BaseModel):
@@ -420,6 +421,7 @@ class RefreshServerHttpRequest(BaseModel):
     retention_policy: str | int | None = None
     stop_timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
     health_timeout_seconds: float = Field(default=60.0, ge=1.0, le=600.0)
+    background: bool = False
 
 
 class RefreshServerResponse(BaseModel):
@@ -427,6 +429,9 @@ class RefreshServerResponse(BaseModel):
     journal_id: str | None = None
     phase: str | None = None
     status: str = "ok"
+    operation_id: str | None = None
+    rolled_back: bool = False
+    error: str | None = None
 
 
 class RollbackRefreshHttpRequest(BaseModel):
@@ -436,6 +441,7 @@ class RollbackRefreshHttpRequest(BaseModel):
     reason: str = Field(default="operator_requested", min_length=1, max_length=500)
     stop_timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
     health_timeout_seconds: float = Field(default=60.0, ge=1.0, le=600.0)
+    background: bool = False
 
 
 class RollbackRefreshResponse(BaseModel):
@@ -443,6 +449,9 @@ class RollbackRefreshResponse(BaseModel):
     journal_id: str | None = None
     phase: str | None = None
     status: str = "ok"
+    operation_id: str | None = None
+    rolled_back: bool = False
+    error: str | None = None
 
 
 class ConfirmUpgradeHttpRequest(BaseModel):

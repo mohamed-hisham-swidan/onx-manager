@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useContext } from "react";
+import { useState, useEffect, useMemo, useContext, useRef } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   QueryClient,
@@ -11,6 +11,8 @@ import { Icon } from "@/components/ui/Icon";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
+import { useOperationStore } from "@/operations/stores/operationStore";
+import type { OperationDetail } from "@/operations/types";
 import { useAuthPermissions } from "@/hooks/useAuthPermissions";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import {
@@ -286,6 +288,15 @@ function ServerVersioningPageInner() {
 
   const [showRollbackConfirm, setShowRollbackConfirm] = useState(false);
 
+  // Tracked live-refresh / rollback operation being watched (one-shot per id).
+  const [trackedOp, setTrackedOp] = useState<{
+    id: string;
+    kind: "restore" | "rollback";
+    label: string;
+  } | null>(null);
+  const navigatedOpRef = useRef<string | null>(null);
+  const settledOpRef = useRef<string | null>(null);
+
   const [mergeSourceBranch, setMergeSourceBranch] = useState<string | null>(
     null,
   );
@@ -370,8 +381,16 @@ function ServerVersioningPageInner() {
     snapshotBranchObj?.protection_policy?.allow_force_bypass,
   );
 
-  const liveCommitSha = refreshState?.latest_journal?.target_main_sha || null;
   const latestJournal = refreshState?.latest_journal ?? null;
+  // Only a journal that truly deployed may paint the LIVE badge; a
+  // ROLLED_BACK / FAILED journal never changed the live tree.
+  const liveCommitSha =
+    refreshState?.live_commit_sha ||
+    (latestJournal &&
+    (latestJournal.phase === "COMPLETED" ||
+      latestJournal.phase === "UPGRADE_CONFIRMED")
+      ? latestJournal.target_main_sha || null
+      : null);
   const canConfirmUpgrade = Boolean(
     refreshState?.can_confirm_upgrade && latestJournal?.phase === "COMPLETED",
   );
@@ -381,6 +400,86 @@ function ServerVersioningPageInner() {
         latestJournal.phase === "FAILED_CLEAN") &&
       Boolean(latestJournal.class_c_snapshot_id),
   );
+
+  useEffect(() => {
+    if (!trackedOp) return;
+    const { id: targetOpId, kind, label } = trackedOp;
+    const invalidate = () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.servers.all });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.servers.detail(serverId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.versioning.branches(serverId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.versioning.commits(serverId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.versioning.refresh(serverId),
+      });
+    };
+
+    const handleOpUpdate = (op: OperationDetail | undefined) => {
+      if (!op) return;
+      const hgStep = op.steps?.find((step) => step.step_id === "HEALTH_GATE");
+      const healthGateActive =
+        op.current_step_id === "HEALTH_GATE" ||
+        Boolean(
+          hgStep &&
+            (hgStep.status === "IN_PROGRESS" ||
+              (hgStep.status as string) === "RUNNING"),
+        );
+      if (
+        healthGateActive &&
+        op.status !== "FAILED" &&
+        op.status !== "COMPLETED" &&
+        navigatedOpRef.current !== op.id
+      ) {
+        navigatedOpRef.current = op.id;
+        setLocalBranch("main");
+        branchCtx?.setBranch("main");
+        invalidate();
+        useOperationStore.getState().openDrawer(op.id);
+        navigate(`/servers/${serverId}/console`);
+      }
+
+      if (
+        ["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"].includes(op.status) &&
+        settledOpRef.current !== op.id
+      ) {
+        settledOpRef.current = op.id;
+        invalidate();
+        if (op.status === "COMPLETED") {
+          setActionSuccess(
+            kind === "rollback"
+              ? "Reverted live server to previous deployment."
+              : `Restored live server to ${label}.`,
+          );
+        } else {
+          const detail =
+            op.error_message ||
+            (op.status === "FAILED"
+              ? "The operation failed and was automatically rolled back."
+              : `Operation ${op.status.toLowerCase().replace("_", " ")}.`);
+          setError(
+            kind === "rollback"
+              ? `Undo deploy failed: ${detail}`
+              : `Restore to live failed: ${detail}`,
+          );
+        }
+      }
+    };
+
+    const unsubscribe = useOperationStore.subscribe((state) => {
+      handleOpUpdate(state.operations[targetOpId]);
+    });
+    const initialOp = useOperationStore.getState().operations[targetOpId];
+    if (initialOp) {
+      queueMicrotask(() => handleOpUpdate(initialOp));
+    }
+    return unsubscribe;
+  }, [trackedOp, queryClient, serverId, navigate, branchCtx]);
 
   // Surface critical query load failures honestly
   const loadError =
@@ -486,14 +585,34 @@ function ServerVersioningPageInner() {
   ) => {
     if (!serverId || !canEdit) return;
     setError(null);
-    await mutations.refreshServer.mutateAsync({
+    setActionSuccess(null);
+    const res = await mutations.refreshServer.mutateAsync({
       retention_policy: retentionPolicy,
+      background: true,
       ...(targetCommitSha ? { target_main_sha: targetCommitSha } : {}),
     });
+    const shortSha = targetCommitSha ? targetCommitSha.slice(0, 8) : "main";
+    if (res?.operation_id) {
+      setDeployModalTarget({ open: false, commit: null });
+      setTrackedOp({ id: res.operation_id, kind: "restore", label: shortSha });
+      useOperationStore.getState().openDrawer(res.operation_id);
+      return;
+    }
     setDeployModalTarget({ open: false, commit: null });
+    const phase = res?.phase ?? null;
+    if (
+      res?.rolled_back ||
+      (phase && phase !== "COMPLETED" && phase !== "UPGRADE_CONFIRMED")
+    ) {
+      setError(
+        res?.error ||
+          "Health Gate failed; the live server was automatically rolled back to the previous version.",
+      );
+      return;
+    }
     setActionSuccess(
       targetCommitSha
-        ? `Restored snapshot ${targetCommitSha.slice(0, 8)} to the live server.`
+        ? `Restored snapshot ${shortSha} to the live server.`
         : "Deployed main to the live server.",
     );
   };
@@ -675,7 +794,7 @@ function ServerVersioningPageInner() {
                   Live server updated to{" "}
                   <code className="font-mono font-semibold">
                     {(
-                      latestJournal?.target_main_sha ||
+                      liveCommitSha ||
                       refreshState.active_journal?.target_main_sha ||
                       "latest"
                     ).slice(0, 8)}
@@ -1083,19 +1202,31 @@ function ServerVersioningPageInner() {
       <ConfirmDialog
         open={showRollbackConfirm}
         title="Undo Last Live Deployment?"
-        description="Stops the live server, restores the previous server files and live world/plugin data snapshot, and restarts the server."
+        description="Stops the live server and restores the previous server files and live world/plugin data snapshot, with live step progress. Start the server again when ready."
         confirmLabel="Undo Last Deploy"
         variant="danger"
         isPending={mutations.rollbackRefresh.isPending}
         onConfirm={async () => {
           try {
-            await mutations.rollbackRefresh.mutateAsync({
+            setError(null);
+            setActionSuccess(null);
+            const res = await mutations.rollbackRefresh.mutateAsync({
               journal_id:
                 refreshState?.active_journal?.journal_id ??
                 latestJournal?.journal_id,
               reason: "operator_requested",
+              background: true,
             });
             setShowRollbackConfirm(false);
+            if (res?.operation_id) {
+              setTrackedOp({
+                id: res.operation_id,
+                kind: "rollback",
+                label: "previous deployment",
+              });
+              useOperationStore.getState().openDrawer(res.operation_id);
+              return;
+            }
             setActionSuccess("Reverted live server to previous deployment.");
           } catch (err: unknown) {
             setShowRollbackConfirm(false);

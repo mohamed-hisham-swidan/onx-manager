@@ -1572,6 +1572,28 @@ async def get_refresh_state(
         )
     )
     retention = lease.previous_tree_retention if lease is not None else "until_health_gate"
+    live_commit_sha: str | None = None
+    with contextlib.suppress(Exception):
+        deployed = await journal_repo.get_latest_deployed_for_server(server_id)
+        if deployed is not None and deployed.target_main_sha:
+            live_commit_sha = deployed.target_main_sha
+    if live_commit_sha is None and latest is None:
+        # No journal at all: the only truth available is main's head.
+        with contextlib.suppress(Exception):
+            import subprocess as _sp
+
+            repo_git = _rhl().repo_dir(server_id) / "repo.git"
+            if repo_git.is_dir():
+                head = await asyncio.to_thread(
+                    _sp.run,
+                    ["git", "--git-dir", str(repo_git), "rev-parse", "--verify", "--quiet",
+                     "refs/heads/main^{commit}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if head.returncode == 0 and head.stdout.strip():
+                    live_commit_sha = head.stdout.strip()
     return RefreshStateResponse(
         server_id=server_id,
         active_journal=active_s,
@@ -1579,6 +1601,7 @@ async def get_refresh_state(
         can_confirm_upgrade=can_confirm,
         can_rollback=can_rollback,
         previous_tree_retention=retention,
+        live_commit_sha=live_commit_sha,
     )
 
 
@@ -1588,6 +1611,8 @@ async def post_refresh(
     body: RefreshServerHttpRequest,
     command_bus: Annotated[CommandBus, Depends(get_command_bus)],
     _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:commit"))],
+    response: Response = None,  # type: ignore[assignment]
+    event_bus: Annotated[EventBus | None, Depends(get_event_bus)] = None,
 ) -> RefreshServerResponse:
     from app.core.host_state import resolve_host_state_layout
     from app.core.persistence.db import database
@@ -1691,13 +1716,11 @@ async def post_refresh(
                 RefreshJournalRepository,
             )
 
+            # The last TRULY deployed commit: a ROLLED_BACK/FAILED journal never
+            # changed the live tree, so it must not define "previous".
             _journal_repo = RefreshJournalRepository(layout)
-            _latest = await _journal_repo.get_latest_for_server(server_id)
-            if (
-                _latest is not None
-                and _latest.phase in ("COMPLETED", "UPGRADE_CONFIRMED")
-                and getattr(_latest, "target_main_sha", None)
-            ):
+            _latest = await _journal_repo.get_latest_deployed_for_server(server_id)
+            if _latest is not None and getattr(_latest, "target_main_sha", None):
                 previous_main_sha = _latest.target_main_sha
                 _resolved_previous = True
         except Exception:
@@ -1783,6 +1806,18 @@ async def post_refresh(
                     LockfileService(layout).read, server_id
                 )
 
+    # Cross-version restore (MC version or loader changed): force the full
+    # upgrade path so stale cache/, versions/, libraries/, .fabric/server,
+    # plugins/.paper-remapped and old root jars are not carried into the new tree.
+    cross_version = bool(
+        deployed_lockfile is not None
+        and target_lockfile is not None
+        and (
+            deployed_lockfile.mc != target_lockfile.mc
+            or deployed_lockfile.loader.id != target_lockfile.loader.id
+        )
+    )
+
     req = LiveRefreshRequest(
         server_id=server_id,
         live_dir=str(live_dir),
@@ -1794,22 +1829,106 @@ async def post_refresh(
         export_id="",
         deployed_lockfile=deployed_lockfile,
         target_lockfile=target_lockfile,
+        force_full_upgrade_path=cross_version,
     )
+    actor_id = str(_current_user.get("user_id") or _current_user.get("id") or "")
+
+    if body.background:
+        from app.modules.operations.application.services.operation_service import (
+            get_operation_service,
+        )
+        from app.modules.operations.domain.enums import OperationType
+        from app.modules.versioning.application.refresh_operation import (
+            REFRESH_STEPS,
+            new_background_task,
+            run_tracked_refresh,
+        )
+        from app.registration import _build_live_refresh_service
+
+        eff_bus = event_bus or get_event_bus()
+        service = await _build_live_refresh_service(server_id, event_bus=eff_bus)
+        loader_id = str(getattr(getattr(target_lockfile, "loader", None), "id", "") or "")
+        target_mc = str(getattr(target_lockfile, "mc", "") or "")
+        target_label = (
+            f"{loader_id[:1].upper()}{loader_id[1:]} {target_mc}".strip()
+            if target_lockfile is not None
+            else "target version"
+        )
+        short_sha = (target_main_sha or "")[:8]
+        async with database.session_factory() as _gate_session:
+            _gate_row = await _gate_session.get(ServerModel, server_id)
+            _gate_raw = getattr(_gate_row, "health_gate_boot_timeout_seconds", None)
+        boot_timeout = int(_gate_raw) if isinstance(_gate_raw, int) and _gate_raw > 0 else 300
+        op_service = get_operation_service(eff_bus)
+        op = await op_service.create_operation(
+            type=OperationType.SERVER_UPGRADE.value,
+            target_type="server",
+            target_id=server_id,
+            actor_id=actor_id,
+            timeout_seconds=max(900, boot_timeout + 600),
+            metadata={
+                "kind": "live_refresh",
+                "mode": "advanced",
+                "source_mc": str(getattr(deployed_lockfile, "mc", "") or ""),
+                "target_mc": target_mc,
+                "target_loader": loader_id,
+                "target_main_sha": target_main_sha,
+                "targets_main": True,
+                "branch": "main",
+                "cross_version": cross_version,
+            },
+            initial_steps=REFRESH_STEPS,
+        )
+        new_background_task(
+            op_service,
+            op,
+            run_tracked_refresh(
+                op_service=op_service,
+                op_id=op.id,
+                service=service,
+                request=req,
+                layout=layout,
+                target_label=target_label,
+                target_short_sha=short_sha,
+            ),
+            name=f"live-refresh:{op.id}",
+        )
+        if response is not None:
+            response.status_code = 202
+        return RefreshServerResponse(
+            server_id=server_id, status="accepted", operation_id=op.id
+        )
 
     cmd = RefreshServerCommand(
         server_id=server_id,
         request=req,
-        actor_id=str(_current_user.get("user_id") or _current_user.get("id") or ""),
+        actor_id=actor_id,
     )
     res = await command_bus.send(cmd)
     check_command_result(res)
-    journal = getattr(res, "data", None)
+    result_data = getattr(res, "data", None)
+    journal = result_data
     if hasattr(journal, "journal"):
         journal = journal.journal
     journal_id = getattr(journal, "journal_id", None) if journal is not None else None
     phase = getattr(journal, "phase", None) if journal is not None else None
+    rolled_back = bool(getattr(result_data, "rolled_back", False) is True) or (
+        phase == "ROLLED_BACK"
+    )
+    error = None
+    if rolled_back:
+        error = (
+            getattr(getattr(result_data, "health", None), "reason", None)
+            or getattr(journal, "error", None)
+            or "Health Gate failed; automatically rolled back to previous live version"
+        )
     return RefreshServerResponse(
-        server_id=server_id, journal_id=journal_id, phase=phase, status="ok"
+        server_id=server_id,
+        journal_id=journal_id,
+        phase=phase,
+        status="rolled_back" if rolled_back else "ok",
+        rolled_back=rolled_back,
+        error=str(error) if error else None,
     )
 
 
@@ -1819,7 +1938,62 @@ async def post_rollback(
     body: RollbackRefreshHttpRequest,
     command_bus: Annotated[CommandBus, Depends(get_command_bus)],
     _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:commit"))],
+    response: Response = None,  # type: ignore[assignment]
+    event_bus: Annotated[EventBus | None, Depends(get_event_bus)] = None,
 ) -> RollbackRefreshResponse:
+    if body.background:
+        from app.modules.operations.application.services.operation_service import (
+            get_operation_service,
+        )
+        from app.modules.operations.domain.enums import OperationType
+        from app.modules.versioning.application.refresh_operation import (
+            ROLLBACK_STEPS,
+            new_background_task,
+            run_tracked_rollback,
+        )
+        from app.registration import _build_live_refresh_service
+
+        eff_bus = event_bus or get_event_bus()
+        service = await _build_live_refresh_service(
+            server_id, event_bus=eff_bus, reset_main_on_rollback=True
+        )
+        op_service = get_operation_service(eff_bus)
+        op = await op_service.create_operation(
+            type=OperationType.SERVER_UPGRADE.value,
+            target_type="server",
+            target_id=server_id,
+            actor_id=str(_current_user.get("user_id") or _current_user.get("id") or ""),
+            timeout_seconds=900,
+            metadata={
+                "kind": "live_rollback",
+                "mode": "advanced",
+                "targets_main": True,
+                "branch": "main",
+                "journal_id": body.journal_id,
+            },
+            initial_steps=ROLLBACK_STEPS,
+        )
+        new_background_task(
+            op_service,
+            op,
+            run_tracked_rollback(
+                op_service=op_service,
+                op_id=op.id,
+                rollback=lambda: service.rollback(
+                    server_id, body.journal_id, reason=body.reason
+                ),
+            ),
+            name=f"live-rollback:{op.id}",
+        )
+        if response is not None:
+            response.status_code = 202
+        return RollbackRefreshResponse(
+            server_id=server_id,
+            journal_id=body.journal_id,
+            status="accepted",
+            operation_id=op.id,
+        )
+
     cmd = RollbackRefreshCommand(
         server_id=server_id, journal_id=body.journal_id, reason=body.reason
     )
@@ -1831,7 +2005,11 @@ async def post_rollback(
     journal_id = getattr(journal, "journal_id", None) if journal is not None else body.journal_id
     phase = getattr(journal, "phase", None) if journal is not None else None
     return RollbackRefreshResponse(
-        server_id=server_id, journal_id=journal_id, phase=phase, status="ok"
+        server_id=server_id,
+        journal_id=journal_id,
+        phase=phase,
+        status="ok",
+        rolled_back=phase == "ROLLED_BACK",
     )
 
 

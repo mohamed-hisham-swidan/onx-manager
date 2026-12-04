@@ -970,6 +970,30 @@ class RefreshJournalRepository:
             return _record_from_values(_values_from_model(row))
         return None
 
+    async def get_latest_deployed_for_server(self, server_id: str) -> RefreshJournalRecord | None:
+        """Return the newest journal that truly deployed (COMPLETED/UPGRADE_CONFIRMED).
+
+        ``ROLLED_BACK``/``FAILED_CLEAN`` journals never changed the live tree
+        permanently, so they must not define the live commit.
+        """
+        segment = validate_server_segment(server_id)
+        factory = self._get_async_factory()
+        async with factory() as session:
+            row = (
+                await session.execute(
+                    select(RefreshJournalModel)
+                    .where(
+                        RefreshJournalModel.server_id == segment,
+                        RefreshJournalModel.phase.in_(("COMPLETED", "UPGRADE_CONFIRMED")),
+                    )
+                    .order_by(RefreshJournalModel.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+        if row is not None:
+            return _record_from_values(_values_from_model(row))
+        return None
+
     def list_incomplete_sync(self) -> list[RefreshJournalRecord]:
         factory = self._get_sync_factory()
         with factory() as session:

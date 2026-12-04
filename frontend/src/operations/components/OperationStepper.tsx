@@ -173,6 +173,9 @@ function ArtifactProgressList({
         if (art.status === "cached") {
           statusLabel = "✓ Cached";
           statusTone = "text-status-success";
+        } else if (art.status === "missing") {
+          statusLabel = "Missing";
+          statusTone = "text-status-danger";
         } else if (art.status === "ready") {
           statusLabel = "✓ Ready";
           statusTone = "text-status-success";
