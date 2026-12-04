@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Banner } from "@/components/ui/Banner";
@@ -751,6 +751,8 @@ function SafeUpgradeWizardModalInner({
     retry: false,
   });
 
+  const autoNavigatedOpIdRef = useRef<string | null>(null);
+
   useEffect(() => {
     const op = liveOpQuery.data;
     if (!op) return;
@@ -762,8 +764,50 @@ function SafeUpgradeWizardModalInner({
       void queryClient.invalidateQueries({
         queryKey: queryKeys.servers.detail(serverId),
       });
+      return;
     }
-  }, [liveOpQuery.data, queryClient, serverId]);
+
+    const healthGateActive =
+      op.current_step_id === "HEALTH_GATE" ||
+      Boolean(
+        op.steps?.some(
+          (step) =>
+            step.step_id === "HEALTH_GATE" &&
+            (step.status === "IN_PROGRESS" ||
+              (step.status as string) === "RUNNING"),
+        ),
+      );
+
+    if (
+      healthGateActive &&
+      upgradeTargetsMain &&
+      autoNavigatedOpIdRef.current !== op.id
+    ) {
+      autoNavigatedOpIdRef.current = op.id;
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.servers.detail(serverId),
+      });
+      if (
+        serverMode === "advanced" &&
+        branchCtx?.gitBacked &&
+        branchCtx.branch !== "main"
+      ) {
+        branchCtx.setBranch("main");
+      }
+      useOperationStore.getState().openDrawer(op.id);
+      onClose();
+      navigate(`/servers/${serverId}/console`);
+    }
+  }, [
+    liveOpQuery.data,
+    queryClient,
+    serverId,
+    serverMode,
+    branchCtx,
+    upgradeTargetsMain,
+    onClose,
+    navigate,
+  ]);
 
   const selectedVersionTypes = (["release", "beta", "alpha"] as const).filter(
     (item) => versionTypes[item],

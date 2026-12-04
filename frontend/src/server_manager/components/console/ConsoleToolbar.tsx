@@ -14,6 +14,7 @@ export interface ConsoleLevelCounts {
 export interface ConsoleToolbarProps {
   serverId: string;
   isRunning: boolean;
+  isBooting?: boolean;
   isBranchMode: boolean;
   branch?: string;
   compactHeader: boolean;
@@ -48,6 +49,8 @@ function getStreamBadge(
   isBranchMode: boolean,
   effectiveState: ConnectionState,
   isDegraded: boolean,
+  isBooting: boolean,
+  hasLines: boolean,
 ): { label: string; dotClass: string; badgeClass: string } {
   if (!isRunning) {
     return {
@@ -70,6 +73,13 @@ function getStreamBadge(
       badgeClass: "border-status-success-border bg-status-success-bg text-terminal-command",
     };
   }
+  if (isBooting && !hasLines) {
+    return {
+      label: "Starting...",
+      dotClass: "bg-terminal-info animate-pulse",
+      badgeClass: "border-status-info-border bg-status-info-bg text-terminal-info",
+    };
+  }
   if (
     effectiveState === ConnectionState.RECONNECTING ||
     effectiveState === ConnectionState.CONNECTING
@@ -90,6 +100,7 @@ function getStreamBadge(
 export function ConsoleToolbar({
   serverId,
   isRunning,
+  isBooting = false,
   isBranchMode,
   branch,
   compactHeader,
@@ -128,6 +139,8 @@ export function ConsoleToolbar({
     isBranchMode,
     effectiveConnectionState,
     isConsoleChannelDegraded,
+    isBooting,
+    hasLines,
   );
 
   const tpsColorClass =

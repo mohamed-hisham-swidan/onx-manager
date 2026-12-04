@@ -2030,8 +2030,8 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       actor_id: "usr-1",
       status: "RUNNING",
       idempotency_key: null,
-      current_step_id: "HEALTH_GATE",
-      last_event_seq: 4,
+      current_step_id: "STAGE_FILES",
+      last_event_seq: 2,
       failure_code: null,
       error_message: null,
       cancellation_requested: false,
@@ -2055,13 +2055,13 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
           completed_at: "2026-11-25T11:35:03Z",
         },
         {
-          id: "s4",
-          step_id: "HEALTH_GATE",
-          sequence: 4,
+          id: "s2",
+          step_id: "STAGE_FILES",
+          sequence: 2,
           status: "IN_PROGRESS",
           progress: 0.5,
           elapsed_ms: 10200,
-          message_key: "Booting server & running 4-step Health Gate",
+          message_key: "Staging new server core, plugins & configs",
           safe_to_retry: false,
           context: {},
           started_at: "2026-11-25T11:35:03Z",
@@ -2099,7 +2099,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     const liveCard = await screen.findByTestId("upgrade-live-progress-card");
     expect(liveCard).toBeInTheDocument();
     expect(
-      await screen.findByText(/Booting server & running 5-check Health Gate/),
+      await screen.findByText(/Staging new server core, plugins & configs/),
     ).toBeInTheDocument();
 
     await user.click(await screen.findByTestId("open-operation-drawer-btn"));

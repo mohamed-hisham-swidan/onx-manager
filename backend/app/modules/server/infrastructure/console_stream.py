@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -18,6 +19,22 @@ MAX_BATCH_LINES = 50
 BATCH_TIMEOUT_SECONDS = 0.1
 DEBOUNCE_SECONDS = 5.0
 MAX_FRAME_BYTES = 64 * 1024  # 64 KB per WS frame (well under 256 KB cap)
+RECENT_START_WINDOW_SECONDS = 30.0
+REATTACH_TAIL_LINES = "200"
+
+_DOCKER_DAEMON_ERROR_PREFIXES = (
+    "error response from daemon:",
+    "error: no such container",
+    "cannot connect to the docker daemon",
+    "failed to connect to the docker api",
+    "permission denied while trying to connect to the docker daemon",
+)
+
+
+def _is_docker_daemon_error(line: str) -> bool:
+    """Return True when a line is a Docker CLI/daemon error rather than container output."""
+    lower = line.strip().lower()
+    return any(lower.startswith(prefix) for prefix in _DOCKER_DAEMON_ERROR_PREFIXES)
 
 
 def partition_lines_by_size(lines: list[str], max_bytes: int = MAX_FRAME_BYTES) -> list[list[str]]:
@@ -65,11 +82,60 @@ class ConsoleStreamManager:
         self._max_buffer_lines = max_buffer_lines
         self._streams: dict[str, asyncio.Task[None]] = {}
         self._debounce_tasks: dict[str, asyncio.Task[None]] = {}
+        self._wake_events: dict[str, asyncio.Event] = {}
+        self._active_procs: dict[str, asyncio.subprocess.Process] = {}
+        self._recent_starts: dict[str, float] = {}
         self._lock = asyncio.Lock()
         self._running = False
 
     def is_channel_active(self, channel: str) -> bool:
         return channel in self._streams and not self._streams[channel].done()
+
+    def _get_wake_event(self, channel: str) -> asyncio.Event:
+        event = self._wake_events.get(channel)
+        if event is None:
+            event = asyncio.Event()
+            self._wake_events[channel] = event
+        return event
+
+    def _has_recent_start(self, channel: str) -> bool:
+        ts = self._recent_starts.get(channel)
+        if ts is None:
+            return False
+        return (time.monotonic() - ts) <= RECENT_START_WINDOW_SECONDS
+
+    def notify_container_started(self, server_id: str) -> bool:
+        """Signal an active stream to re-resolve and attach to a newly started container."""
+        channel = (
+            server_id
+            if self._is_console_channel(server_id)
+            else f"server:{server_id}:console"
+        )
+        self._recent_starts[channel] = time.monotonic()
+        task = self._streams.get(channel)
+        if task is None or task.done():
+            return False
+        self._get_wake_event(channel).set()
+        proc = self._active_procs.get(channel)
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+        return True
+
+    async def _wait_or_wake(self, channel: str | None, timeout: float) -> bool:
+        if channel is None:
+            await asyncio.sleep(timeout)
+            return False
+        wake = self._get_wake_event(channel)
+        if wake.is_set():
+            wake.clear()
+            return True
+        try:
+            await asyncio.wait_for(wake.wait(), timeout=timeout)
+            wake.clear()
+            return True
+        except TimeoutError:
+            return False
 
     async def on_subscription_change(self, channel: str, count: int) -> None:
         """Invoked by ConnectionRegistry when subscriber count for a channel changes."""
@@ -129,6 +195,8 @@ class ConsoleStreamManager:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
             self._streams.clear()
+            self._wake_events.clear()
+            self._active_procs.clear()
 
     @staticmethod
     def _is_console_channel(channel: str) -> bool:
@@ -192,8 +260,16 @@ class ConsoleStreamManager:
             )
 
             if mode == "docker" and target_name:
+                initial_tail = (
+                    REATTACH_TAIL_LINES if self._has_recent_start(channel) else "0"
+                )
                 producer_task = asyncio.create_task(
-                    self._docker_logs_producer(target_name, queue),
+                    self._docker_logs_producer(
+                        target_name,
+                        queue,
+                        tail=initial_tail,
+                        channel=channel,
+                    ),
                     name=f"docker-producer-{channel}",
                 )
             elif channel.startswith("server:"):
@@ -226,6 +302,8 @@ class ConsoleStreamManager:
         except Exception as exc:
             logger.warning("Console stream loop failed for %s: %s", channel, exc)
         finally:
+            self._wake_events.pop(channel, None)
+            self._active_procs.pop(channel, None)
             if producer_task and not producer_task.done():
                 producer_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -274,7 +352,7 @@ class ConsoleStreamManager:
         queue: asyncio.Queue[str],
         poll_seconds: float = 1.0,
     ) -> None:
-        """Poll until the server has a container, then stream its docker stdout."""
+        """Poll until the server has a container, then stream its docker logs."""
         while self._running:
             try:
                 target_name, mode, _ = await self._resolve_target(channel)
@@ -286,26 +364,84 @@ class ConsoleStreamManager:
             if mode == "docker" and target_name:
                 # Small tail covers lines emitted before the container was discovered;
                 # clients de-duplicate overlap against the HTTP history.
-                await self._docker_logs_producer(target_name, queue, tail="200")
+                try:
+                    await self._docker_logs_producer(
+                        target_name,
+                        queue,
+                        tail=REATTACH_TAIL_LINES,
+                        channel=channel,
+                    )
+                except TypeError:
+                    await self._docker_logs_producer(
+                        target_name, queue, tail=REATTACH_TAIL_LINES
+                    )
                 return
             try:
-                await asyncio.sleep(poll_seconds)
+                await self._wait_or_wake(channel, poll_seconds)
             except asyncio.CancelledError:
                 return
+
+    async def _stream_pipe_lines(
+        self,
+        stream: asyncio.StreamReader | None,
+        queue: asyncio.Queue[str],
+        container_name: str,
+        *,
+        filter_daemon_errors: bool,
+    ) -> None:
+        if stream is None:
+            return
+        while self._running:
+            raw_line = await stream.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if filter_daemon_errors and _is_docker_daemon_error(line):
+                logger.debug("docker logs daemon stderr [%s]: %s", container_name, line)
+                continue
+            await self._enqueue_line(queue, line)
 
     async def _docker_logs_producer(
         self,
         container_name: str,
         queue: asyncio.Queue[str],
         tail: str = "0",
+        *,
+        channel: str | None = None,
     ) -> None:
-        backoff = 1.0
+        backoff = 0.5
+        current_container = container_name
         current_tail = tail
+        first_attempt = True
         while self._running:
+            if channel is not None and not first_attempt:
+                try:
+                    resolved_name, resolved_mode, _ = await self._resolve_target(channel)
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    logger.debug("re-resolve failed for %s: %s", channel, exc)
+                    resolved_name, resolved_mode = current_container, "docker"
+                if resolved_mode != "docker" or not resolved_name:
+                    current_tail = REATTACH_TAIL_LINES
+                    try:
+                        woken = await self._wait_or_wake(channel, min(backoff, 1.0))
+                    except asyncio.CancelledError:
+                        break
+                    backoff = 0.5 if woken else min(2.0, backoff * 2)
+                    continue
+                if resolved_name != current_container:
+                    current_container = resolved_name
+                    current_tail = REATTACH_TAIL_LINES
+                    backoff = 0.5
+            first_attempt = False
+
             proc = None
+            stderr_task: asyncio.Task[None] | None = None
             try:
-                # Merge container stderr into stdout so JVM errors / crash traces
-                # are never silently dropped, and raise StreamReader limit to 1 MiB.
+                # Keep stderr separated so transient Docker daemon errors (e.g.
+                # "No such container" during container swap) are filtered out while
+                # genuine container stderr (JVM errors / crash traces) still streams.
                 proc = await asyncio.create_subprocess_exec(
                     "docker",
                     "logs",
@@ -313,28 +449,52 @@ class ConsoleStreamManager:
                     "--timestamps",
                     "--tail",
                     current_tail,
-                    container_name,
+                    current_container,
                     stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
+                    stderr=asyncio.subprocess.PIPE,
                     limit=1024 * 1024,
                 )
-                current_tail = "0"
-                backoff = 1.0
-                if proc.stdout is None:
-                    break
+                if channel is not None:
+                    self._active_procs[channel] = proc
+                # On any subsequent re-attach after container stop/swap/error, capture
+                # early boot lines instead of dropping output printed during recreation.
+                current_tail = REATTACH_TAIL_LINES
+                backoff = 0.5
 
-                while self._running:
-                    raw_line = await proc.stdout.readline()
-                    if not raw_line:
-                        break
-                    line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                    await self._enqueue_line(queue, line)
-
+                if proc.stderr is not None:
+                    stderr_task = asyncio.create_task(
+                        self._stream_pipe_lines(
+                            proc.stderr,
+                            queue,
+                            current_container,
+                            filter_daemon_errors=True,
+                        ),
+                        name=f"docker-stderr-{current_container}",
+                    )
+                await self._stream_pipe_lines(
+                    proc.stdout,
+                    queue,
+                    current_container,
+                    filter_daemon_errors=True,
+                )
+                if stderr_task is not None:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await stderr_task
+                with contextlib.suppress(Exception):
+                    await proc.wait()
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                logger.debug("docker logs stream for %s encountered: %s", container_name, exc)
+                logger.debug(
+                    "docker logs stream for %s encountered: %s", current_container, exc
+                )
             finally:
+                if stderr_task is not None and not stderr_task.done():
+                    stderr_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await stderr_task
+                if channel is not None and self._active_procs.get(channel) is proc:
+                    self._active_procs.pop(channel, None)
                 if proc and proc.returncode is None:
                     with contextlib.suppress(Exception):
                         proc.kill()
@@ -343,8 +503,11 @@ class ConsoleStreamManager:
 
             if not self._running:
                 break
-            await asyncio.sleep(backoff)
-            backoff = min(10.0, backoff * 2)
+            try:
+                woken = await self._wait_or_wake(channel, backoff)
+            except asyncio.CancelledError:
+                break
+            backoff = 0.5 if woken else min(5.0, backoff * 2)
 
     async def _file_tail_producer(
         self,

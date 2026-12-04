@@ -10,6 +10,7 @@ import {
   useIsChannelDegraded,
 } from "@/stores/wsStore";
 import { ConnectionState } from "@/websocket/types";
+import { useOperationStore } from "@/operations/stores/operationStore";
 import { useClipboard } from "@/hooks/useClipboard";
 import { isAttentionStatus, useAttentionAckStore } from "@/stores/attentionAckStore";
 import { Icon } from "@/components/ui/Icon";
@@ -143,7 +144,37 @@ export function ServerConsole({
   const connectionState = useWSStore((s) => s.connectionState);
   const effectiveConnectionState = useEffectiveConnectionState();
   const isConsoleChannelDegraded = useIsChannelDegraded(`server:${serverId}:console`);
-  const isRunning = serverStatus === "running" || serverStatus === "starting";
+  const operations = useOperationStore((s) => s.operations);
+  const hasActiveHealthGateUpgrade = useMemo(() => {
+    if (isBranchMode) return false;
+    return Object.values(operations).some((op) => {
+      if (op.type !== "SERVER_UPGRADE" || op.target_id !== serverId) {
+        return false;
+      }
+      if (
+        op.status === "COMPLETED" ||
+        op.status === "FAILED" ||
+        op.status === "CANCELLED" ||
+        op.status === "TIMED_OUT"
+      ) {
+        return false;
+      }
+      if (op.current_step_id === "HEALTH_GATE") return true;
+      return Boolean(
+        op.steps?.some(
+          (step) =>
+            step.step_id === "HEALTH_GATE" &&
+            (step.status === "IN_PROGRESS" ||
+              (step.status as string) === "RUNNING"),
+        ),
+      );
+    });
+  }, [operations, serverId, isBranchMode]);
+  const isBooting =
+    serverStatus === "starting" ||
+    serverStatus === "upgrading" ||
+    hasActiveHealthGateUpgrade;
+  const isRunning = serverStatus === "running" || isBooting;
 
   const consoleScopeKey = `${serverId}:${branch ?? "main"}`;
   const [prevScopeKey, setPrevScopeKey] = useState(consoleScopeKey);
@@ -157,17 +188,28 @@ export function ServerConsole({
   }
 
   // Fetch initial console history (with offline fallback on disk).
-  // Disable 3s polling query while WS connection is active and console channel is healthy.
+  // Keep a short 1.5s safety poll while booting with 0 visible lines so early
+  // boot stdout across a container swap is never stranded blank.
   const { data: history, refetch: refetchHistory } = useQuery({
     queryKey: queryKeys.console.history(serverId, branch),
     queryFn: () => api.getServerConsole(serverId, 200, branch),
-    refetchInterval: isBranchMode
-      ? isRunning
-        ? 3000
-        : false
-      : !isRunning || (isWsConnected && !isConsoleChannelDegraded)
-        ? false
-        : 3000,
+    refetchInterval: (query) => {
+      if (isBranchMode) {
+        return isRunning ? 3000 : false;
+      }
+      if (!isRunning) {
+        return false;
+      }
+      const historyCount = query.state.data?.lines?.length ?? 0;
+      const hasVisibleLines = streamedLines.length > 0 || historyCount > 0;
+      if (isBooting && !hasVisibleLines) {
+        return 1500;
+      }
+      if (isWsConnected && !isConsoleChannelDegraded) {
+        return false;
+      }
+      return 3000;
+    },
   });
 
   // Merge newly fetched HTTP tail lines without wiping existing live/command lines
@@ -210,6 +252,19 @@ export function ServerConsole({
       clearAttention(serverId);
     }
   }, [serverId, isBranchMode, serverStatus, updatedAt, acknowledgeAttention, clearAttention]);
+
+  // Refresh server status and console tail immediately when HEALTH_GATE starts
+  const prevHealthGateRef = useRef(hasActiveHealthGateUpgrade);
+  useEffect(() => {
+    const prev = prevHealthGateRef.current;
+    prevHealthGateRef.current = hasActiveHealthGateUpgrade;
+    if (!prev && hasActiveHealthGateUpgrade) {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.servers.detail(serverId),
+      });
+      void refetchHistory();
+    }
+  }, [hasActiveHealthGateUpgrade, queryClient, serverId, refetchHistory]);
 
   // Clear stale crash/offline console lines immediately when server transitions into starting
   const prevServerStatusRef = useRef(serverStatus);
@@ -456,6 +511,7 @@ export function ServerConsole({
         <ConsoleToolbar
           serverId={serverId}
           isRunning={isRunning}
+          isBooting={isBooting}
           isBranchMode={isBranchMode}
           branch={branch}
           compactHeader={compactHeader}
@@ -505,7 +561,9 @@ export function ServerConsole({
               <p className="text-terminal-muted font-sans">
                 {searchQuery || levelFilter !== "all"
                   ? "No logs matching your active filter."
-                  : "No console output yet."}
+                  : isBooting
+                    ? "Container is starting — attaching to live console output..."
+                    : "No console output yet."}
               </p>
             ) : (
               filteredLines.map((entry) => {

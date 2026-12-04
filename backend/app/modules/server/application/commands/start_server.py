@@ -580,6 +580,15 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                     logger.info("EVENT %s", format_event(event, server_name))
                 await uow.commit()
 
+            try:
+                from app.websocket.endpoint import get_console_stream_manager
+
+                console_stream_manager = get_console_stream_manager()
+                if console_stream_manager is not None:
+                    console_stream_manager.notify_container_started(sid)
+            except Exception:
+                logger.debug("Console stream start notification skipped for %s", sid)
+
             logger.info(
                 'Server "%s" starting process spawned — pid=%s port=%s server_id=%s',
                 server_name,

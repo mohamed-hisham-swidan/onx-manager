@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerConsole } from "./ServerConsole";
 import { notifyConsoleListeners } from "@/hooks/useWebSocket";
 import { useWSStore } from "@/stores/wsStore";
+import { useOperationStore } from "@/operations/stores/operationStore";
 import { useAttentionAckStore } from "@/stores/attentionAckStore";
 import { ChannelStatus, ConnectionState } from "@/websocket/types";
 import type { CrashReportSummary } from "@/server_manager/types";
@@ -735,5 +736,109 @@ describe("ServerConsole Component", () => {
     );
 
     expect(useAttentionAckStore.getState().acknowledgedByServerId["srv-crash-ack"]).toBeUndefined();
+  });
+
+  it("treats active SERVER_UPGRADE HEALTH_GATE as booting (not Offline) and polls until boot lines appear", async () => {
+    vi.useFakeTimers();
+    try {
+      useOperationStore.getState().reset();
+      useWSStore.setState({
+        connected: false,
+        connectionState: ConnectionState.DISCONNECTED,
+        channelStates: {},
+      });
+      mockGetServerConsole
+        .mockResolvedValueOnce({ lines: [] })
+        .mockResolvedValue({
+          lines: ["[12:00:01 INFO]: Starting minecraft server version 1.21.4"],
+        });
+
+      useOperationStore.getState().setOperation({
+        id: "op-console-hg",
+        type: "SERVER_UPGRADE",
+        target_type: "server",
+        target_id: "srv-hg-console",
+        actor_id: "usr-1",
+        status: "RUNNING",
+        idempotency_key: null,
+        current_step_id: "HEALTH_GATE",
+        last_event_seq: 4,
+        failure_code: null,
+        error_message: null,
+        cancellation_requested: false,
+        timeout_seconds: 1800,
+        created_at: "2026-12-04T10:00:00Z",
+        started_at: "2026-12-04T10:00:01Z",
+        finished_at: null,
+        elapsed_ms: 4000,
+        steps: [
+          {
+            id: "s4",
+            step_id: "HEALTH_GATE",
+            sequence: 4,
+            status: "IN_PROGRESS",
+            progress: 0.3,
+            elapsed_ms: 1000,
+            message_key: "Booting server & running 5-check Health Gate",
+            safe_to_retry: false,
+            context: {},
+            started_at: "2026-12-04T10:00:04Z",
+            completed_at: null,
+          },
+        ],
+        metadata: {},
+      });
+
+      // Even if serverStatus is still stale "stopped", active HEALTH_GATE must NOT show Offline
+      renderConsole({ serverId: "srv-hg-console", serverStatus: "stopped" });
+
+      expect(screen.getByTestId("console-stream-status")).not.toHaveTextContent("Offline");
+      expect(screen.getByTestId("console-stream-status")).toHaveTextContent("Starting...");
+      expect(
+        screen.getByText("Container is starting — attaching to live console output..."),
+      ).toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1600);
+      });
+
+      expect(mockGetServerConsole.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(
+        screen.getByText(/Starting minecraft server version 1\.21\.4/),
+      ).toBeInTheDocument();
+    } finally {
+      useOperationStore.getState().reset();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps 1.5s HTTP safety poll active while starting with 0 lines even when WS is connected", async () => {
+    vi.useFakeTimers();
+    try {
+      useOperationStore.getState().reset();
+      useWSStore.setState({
+        connected: true,
+        connectionState: ConnectionState.CONNECTED,
+        channelStates: {},
+      });
+      mockGetServerConsole
+        .mockResolvedValueOnce({ lines: [] })
+        .mockResolvedValue({
+          lines: ["[12:00:02 INFO]: Preparing level \"world\""],
+        });
+
+      renderConsole({ serverId: "srv-boot-poll", serverStatus: "starting" });
+
+      expect(screen.getByTestId("console-stream-status")).toHaveTextContent("Live");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1600);
+      });
+
+      expect(mockGetServerConsole.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(screen.getByText(/Preparing level "world"/)).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
