@@ -553,8 +553,17 @@ export function MergeBranchModal({
     [branches],
   );
 
+  const resolvePreferredSource = (target: string) =>
+    initialSourceBranch && initialSourceBranch !== target
+      ? initialSourceBranch
+      : selectedBranch && selectedBranch !== target
+        ? selectedBranch
+        : nonArchived.find((b) => b.name !== target)?.name ?? "";
+
   const [targetBranch, setTargetBranch] = useState("main");
-  const [sourceBranch, setSourceBranch] = useState("");
+  const [sourceBranch, setSourceBranch] = useState(() =>
+    isOpen ? resolvePreferredSource("main") : "",
+  );
   const [message, setMessage] = useState("");
   const [forceBypass, setForceBypass] = useState(false);
   const [forceReason, setForceReason] = useState("");
@@ -563,6 +572,12 @@ export function MergeBranchModal({
   const [warnings, setWarnings] = useState<string[]>([]);
   const [conflicts, setConflicts] = useState<MergeConflictItem[]>([]);
   const [findings, setFindings] = useState<SecretFindingItem[]>([]);
+  const [dirtyState, setDirtyState] = useState<{
+    branch: string;
+    paths: string[];
+    fromError: boolean;
+  } | null>(null);
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [rawPreviewDiff, setRawPreviewDiff] = useState<DiffResponse | null>(null);
@@ -588,6 +603,8 @@ export function MergeBranchModal({
       setWarnings([]);
       setConflicts([]);
       setFindings([]);
+      setDirtyState(null);
+      setConfirmDiscardOpen(false);
       setError(null);
       setRawPreviewDiff(null);
     }
@@ -626,6 +643,40 @@ export function MergeBranchModal({
     };
   }, [canPreviewDiff, serverId, sourceBranch, targetBranch, api]);
 
+  // Proactive non-blocking check for uncommitted changes on the selected source branch
+  useEffect(() => {
+    if (!isOpen || !serverId || !sourceBranch || sourceBranch === "main") {
+      return;
+    }
+    if (typeof api.getLiveChanges !== "function") {
+      return;
+    }
+    let alive = true;
+    api
+      .getLiveChanges(serverId, sourceBranch)
+      .then((res) => {
+        if (!alive) return;
+        const paths = Array.isArray(res?.changes)
+          ? res.changes
+              .map((c) => (typeof c?.path === "string" ? c.path : ""))
+              .filter(Boolean)
+          : [];
+        if (paths.length > 0) {
+          setDirtyState({ branch: sourceBranch, paths, fromError: false });
+        } else {
+          setDirtyState((prev) =>
+            prev && !prev.fromError ? null : prev,
+          );
+        }
+      })
+      .catch(() => {
+        // Non-blocking best-effort scan
+      });
+    return () => {
+      alive = false;
+    };
+  }, [isOpen, serverId, sourceBranch, api]);
+
   if (!isOpen) return null;
 
   const sources = nonArchived.filter((b) => b.name !== targetBranch);
@@ -660,12 +711,13 @@ export function MergeBranchModal({
     Boolean(targetBranch) &&
     sourceBranch !== targetBranch;
 
-  const submit = async () => {
+  const submit = async (onDirty: "reject" | "commit" | "discard" = "reject") => {
     if (!canSubmit) return;
     setPending(true);
     setWarnings([]);
     setConflicts([]);
     setFindings([]);
+    setConfirmDiscardOpen(false);
     setError(null);
     try {
       const res = await api.mergeServerCommits(serverId, {
@@ -675,7 +727,9 @@ export function MergeBranchModal({
         force: forceBypass,
         force_reason: forceBypass ? forceReason.trim() || null : null,
         force_bypass_protection: forceBypass,
+        ...(onDirty !== "reject" ? { on_dirty: onDirty } : {}),
       });
+      setDirtyState(null);
       const nextWarnings = Array.isArray(res?.warnings)
         ? res.warnings.map((w) => String(w))
         : [];
@@ -688,18 +742,40 @@ export function MergeBranchModal({
         onClose();
       }
     } catch (e: unknown) {
-      const errObj = e as { detail?: unknown; message?: string } | null;
+      const errObj = e as { code?: string; detail?: unknown; message?: string } | null;
       const detail = errObj?.detail ?? null;
-      if (detail && typeof detail === "object") {
-        const detailRec = detail as { conflicts?: unknown; findings?: unknown };
+      let handledDirty = false;
+      if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+        const detailRec = detail as {
+          conflicts?: unknown;
+          findings?: unknown;
+          branch?: unknown;
+          dirty_paths?: unknown;
+        };
         if (Array.isArray(detailRec.conflicts)) {
           setConflicts(detailRec.conflicts as MergeConflictItem[]);
         }
         if (Array.isArray(detailRec.findings)) {
           setFindings(detailRec.findings as SecretFindingItem[]);
         }
+        if (errObj?.code === "DIRTY_WORKTREE" || Array.isArray(detailRec.dirty_paths)) {
+          const dirtyBranch =
+            typeof detailRec.branch === "string" && detailRec.branch.trim()
+              ? detailRec.branch.trim()
+              : sourceBranch;
+          const dirtyPaths = Array.isArray(detailRec.dirty_paths)
+            ? detailRec.dirty_paths.map((p) => String(p)).filter(Boolean)
+            : [];
+          setDirtyState({ branch: dirtyBranch, paths: dirtyPaths, fromError: true });
+          handledDirty = true;
+        }
+      } else if (errObj?.code === "DIRTY_WORKTREE") {
+        setDirtyState({ branch: sourceBranch, paths: [], fromError: true });
+        handledDirty = true;
       }
-      setError(errObj?.message ?? "Merge failed.");
+      if (!handledDirty) {
+        setError(errObj?.message ?? "Merge failed.");
+      }
     } finally {
       setPending(false);
     }
@@ -750,7 +826,7 @@ export function MergeBranchModal({
             </button>
             <button
               type="button"
-              onClick={submit}
+              onClick={() => void submit("reject")}
               disabled={!canSubmit}
               className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-xs"
             >
@@ -803,7 +879,11 @@ export function MergeBranchModal({
               <select
                 id="merge-source-select"
                 value={sourceBranch}
-                onChange={(e) => setSourceBranch(e.target.value)}
+                onChange={(e) => {
+                  setSourceBranch(e.target.value);
+                  setDirtyState(null);
+                  setConfirmDiscardOpen(false);
+                }}
                 disabled={pending}
                 className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-primary"
               >
@@ -996,6 +1076,116 @@ export function MergeBranchModal({
                   </div>
                 ))}
               </div>
+            </div>
+          )}
+
+          {dirtyState && (
+            <div
+              role="alert"
+              data-testid="merge-dirty-worktree-panel"
+              className="rounded-lg border border-status-warning-border bg-status-warning-bg p-3.5 text-xs space-y-2.5"
+            >
+              <div className="flex items-start gap-2 font-semibold text-status-warning">
+                <Icon name="alert" size={15} className="mt-0.5 shrink-0" />
+                <span>
+                  Uncommitted changes detected on{" "}
+                  <code className="font-mono">{dirtyState.branch}</code>
+                  {dirtyState.paths.length > 0
+                    ? ` (${dirtyState.paths.length} file${dirtyState.paths.length === 1 ? "" : "s"})`
+                    : ""}
+                </span>
+              </div>
+
+              {dirtyState.paths.length > 0 && (
+                <ul
+                  data-testid="merge-dirty-paths-list"
+                  className="max-h-36 overflow-y-auto rounded-md border border-status-warning-border/50 bg-surface-card divide-y divide-border-subtle font-mono text-[11px]"
+                >
+                  {dirtyState.paths.map((filePath) => (
+                    <li
+                      key={filePath}
+                      className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 text-text-primary break-all"
+                    >
+                      <span>{filePath}</span>
+                      {filePath === "onx-jars.lock.json" && (
+                        <span className="rounded bg-status-info-bg border border-status-info-border px-1.5 py-0.5 font-sans text-[10px] font-semibold text-status-info">
+                          Pending plugin/mod changes
+                        </span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              {dirtyState.branch === "main" ? (
+                <p className="text-text-secondary">
+                  Production branch <code className="font-mono">main</code> has uncommitted
+                  changes in its worktree that must be resolved before merging. Automatic discard
+                  is disabled for <code className="font-mono">main</code>.
+                </p>
+              ) : dirtyState.branch === sourceBranch ? (
+                <div className="space-y-2 pt-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="merge-save-and-continue-btn"
+                      disabled={pending}
+                      onClick={() => void submit("commit")}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
+                    >
+                      <Icon name="check" size={12} />
+                      Save Changes &amp; Merge
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="merge-discard-and-continue-btn"
+                      disabled={pending}
+                      onClick={() => setConfirmDiscardOpen((open) => !open)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-1.5 text-xs font-semibold text-status-danger hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Icon name="trash" size={12} />
+                      Discard Changes &amp; Merge
+                    </button>
+                  </div>
+
+                  {confirmDiscardOpen && (
+                    <div
+                      data-testid="merge-discard-confirm-box"
+                      className="rounded-lg border border-status-danger-border bg-status-danger-bg p-2.5 space-y-2"
+                    >
+                      <p className="text-text-primary">
+                        This permanently discards the uncommitted edits listed above on{" "}
+                        <code className="font-mono font-semibold">&lsquo;{dirtyState.branch}&rsquo;</code>{" "}
+                        before merging.
+                      </p>
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDiscardOpen(false)}
+                          disabled={pending}
+                          className="rounded-lg border border-border-default bg-surface-card px-2.5 py-1 text-[11px] font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="merge-confirm-discard-btn"
+                          disabled={pending}
+                          onClick={() => void submit("discard")}
+                          className="rounded-lg bg-status-danger px-2.5 py-1 text-[11px] font-semibold text-accent-contrast-text hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                        >
+                          {pending ? "Discarding & Merging..." : "Confirm Discard & Merge"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p className="text-text-secondary">
+                  Commit or discard the uncommitted files on{" "}
+                  <code className="font-mono">{dirtyState.branch}</code> before retrying this merge.
+                </p>
+              )}
             </div>
           )}
 

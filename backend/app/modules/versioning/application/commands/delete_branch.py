@@ -15,6 +15,7 @@ from app.modules.versioning.infrastructure.git_repository import MAIN_BRANCH
 class DeleteBranchCommand(Command):
     server_id: str
     name: str
+    force: bool = False
 
 
 class DeleteBranchHandler(CommandHandler[DeleteBranchCommand]):
@@ -184,11 +185,16 @@ class DeleteBranchHandler(CommandHandler[DeleteBranchCommand]):
                 )
 
         if git_context is not None and git_info is not None:
+            should_force = (
+                command.force
+                or branch is None
+                or command.name.startswith("modpack-install-")
+            )
             git_context.service.delete_branch(
                 command.server_id,
                 git_context.server_root,
                 command.name,
-                force=branch is None or command.name.startswith("modpack-install-"),
+                force=should_force,
                 force_worktree=True,
             )
 

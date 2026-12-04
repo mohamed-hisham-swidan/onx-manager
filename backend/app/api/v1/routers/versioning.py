@@ -773,8 +773,9 @@ async def delete_branch(
     name: str,
     command_bus: Annotated[CommandBus, Depends(get_command_bus)],
     _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:commit"))],
+    force: bool = Query(default=False),
 ) -> dict[str, Any]:
-    cmd = DeleteBranchCommand(server_id=server_id, name=name)
+    cmd = DeleteBranchCommand(server_id=server_id, name=name, force=force)
     res = await command_bus.send(cmd)
     return check_command_result(res)
 
@@ -933,6 +934,7 @@ async def merge_commits_endpoint(
         force=body.force or body.force_bypass_protection,
         force_reason=body.force_reason,
         caller_permissions=_effective_commit_permissions(_current_user),
+        on_dirty=body.on_dirty,
     )
     res = await command_bus.send(cmd)
     return check_command_result(res)

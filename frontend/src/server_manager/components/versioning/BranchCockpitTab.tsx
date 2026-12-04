@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
+import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { useClipboard } from "@/hooks/useClipboard";
 import { formatDateTime } from "@/server_manager/utils/format";
 import type {
@@ -165,6 +166,17 @@ export function BranchCockpitTab({
                 {mainHeadSha && (
                   <span className="rounded-md border border-border-default bg-surface-page px-2 py-0.5 font-mono text-[11px] text-text-secondary">
                     HEAD {mainHeadSha.slice(0, 8)}
+                  </span>
+                )}
+                {mainBranch.server_type && (
+                  <LoaderBadge loader={mainBranch.server_type} />
+                )}
+                {mainBranch.minecraft_version && (
+                  <span
+                    data-testid="branch-mc-badge-main"
+                    className="rounded-md border border-border-default bg-surface-page px-2 py-0.5 font-mono text-[11px] font-medium text-text-secondary"
+                  >
+                    MC {mainBranch.minecraft_version}
                   </span>
                 )}
                 {hasPendingSettings && (
@@ -361,6 +373,31 @@ export function BranchCockpitTab({
                         {branch.head_commit_id && (
                           <span className="rounded-md border border-border-default bg-surface-page px-2 py-0.5 font-mono text-[11px] text-text-secondary">
                             HEAD {branch.head_commit_id.slice(0, 8)}
+                          </span>
+                        )}
+                        {branch.server_type && (
+                          <LoaderBadge loader={branch.server_type} />
+                        )}
+                        {branch.minecraft_version && (
+                          <span
+                            data-testid={`branch-mc-badge-${branch.name}`}
+                            className="rounded-md border border-border-default bg-surface-page px-2 py-0.5 font-mono text-[11px] font-medium text-text-secondary"
+                          >
+                            MC {branch.minecraft_version}
+                          </span>
+                        )}
+                        {typeof branch.unmerged_commits_count === "number" && (
+                          <span
+                            data-testid={`branch-unmerged-badge-${branch.name}`}
+                            className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                              branch.unmerged_commits_count > 0
+                                ? "border-status-info-border bg-status-info-bg text-status-info font-semibold"
+                                : "border-border-default bg-surface-elevated text-text-muted"
+                            }`}
+                          >
+                            {branch.unmerged_commits_count === 0
+                              ? "0 unmerged commits"
+                              : `${branch.unmerged_commits_count} commit${branch.unmerged_commits_count === 1 ? "" : "s"} ahead of main`}
                           </span>
                         )}
                         {branch.is_protected && (

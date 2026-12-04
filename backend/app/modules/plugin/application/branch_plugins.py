@@ -316,6 +316,28 @@ def _read_head_lockfile(
     return None
 
 
+def _effective_branch_loader(lockfile: LockfileV21 | None, server: Server) -> str:
+    """Resolve branch loader from lockfile first, falling back to global server row."""
+    if lockfile is not None and getattr(lockfile, "loader", None) is not None:
+        loader_id = (lockfile.loader.id or "").strip().lower()
+        if loader_id:
+            return loader_id
+    return (
+        server.server_type.value.lower()
+        if hasattr(server.server_type, "value")
+        else str(server.server_type or "vanilla").lower()
+    )
+
+
+def _effective_branch_mc(lockfile: LockfileV21 | None, server: Server) -> str:
+    """Resolve branch Minecraft version from lockfile first, falling back to server row."""
+    if lockfile is not None:
+        mc = (getattr(lockfile, "mc", None) or "").strip()
+        if mc:
+            return mc
+    return str(server.minecraft_version)
+
+
 def _default_lockfile_for_server(server: Server, layout: HostStateLayout) -> LockfileV21:
     existing = LockfileService(layout).read(str(server.id))
     if existing is not None:
@@ -474,7 +496,8 @@ def list_branch_plugins(
     eff_layout, _server_root, worktree, lockfile = _resolve_worktree_and_lockfile(
         server, branch_name, layout=layout, require_writable=False
     )
-    addon_dir_name = get_addon_dir_name(server.server_type.value)
+    branch_loader = _effective_branch_loader(lockfile, server)
+    addon_dir_name = get_addon_dir_name(branch_loader)
     head_lf = _read_head_lockfile(eff_layout, str(server.id), branch_name)
     committed_map: dict[str, str] = {}
     if head_lf is not None:
@@ -509,7 +532,7 @@ def list_branch_plugins(
             worktree,
             entry.path,
             entry.sha256,
-            preferred_server_type=server.server_type.value,
+            preferred_server_type=branch_loader,
         )
         display_name = (meta.name if meta and meta.name else None) or (
             meta.mod_id if meta and meta.mod_id else None
@@ -570,14 +593,14 @@ def list_branch_plugins(
         filename = Path(rel).name
         is_disabled = filename.lower().endswith(".jar.disabled")
         digest = hashlib.sha256(raw_bytes).hexdigest()
-        server_type_str = server.server_type.value or ""
+        server_type_str = branch_loader or ""
         cache_key = (digest, server_type_str)
         meta = _get_cached_jar_metadata(cache_key)
         if meta is None:
             with contextlib.suppress(Exception):
                 meta = parse_jar_metadata(
                     raw_bytes,
-                    preferred_server_type=server.server_type.value,
+                    preferred_server_type=branch_loader,
                 )
             if meta is not None:
                 _set_cached_jar_metadata(cache_key, meta)
@@ -640,7 +663,7 @@ async def install_branch_modrinth_plugin(
     eff_layout, _server_root, worktree, lockfile = _resolve_worktree_and_lockfile(
         server, branch_name, layout=layout, require_writable=True
     )
-    server_type = server.server_type.value
+    server_type = _effective_branch_loader(lockfile, server)
     if server_type == "vanilla":
         raise ValidationError(
             "Vanilla servers do not support plugin installs from a catalog",
@@ -648,7 +671,7 @@ async def install_branch_modrinth_plugin(
         )
 
     eff_provider = provider or build_plugin_catalog_provider()
-    mc_ver = minecraft_version or str(server.minecraft_version)
+    mc_ver = minecraft_version or _effective_branch_mc(lockfile, server)
     if version_id:
         try:
             ver = await eff_provider.get_version(version_id)
@@ -899,15 +922,16 @@ async def upload_branch_addon(
     layout: HostStateLayout | None = None,
 ) -> dict[str, Any]:
     """Ingest uploaded JAR into CAS and register it in branch ``onx-jars.lock.json``."""
-    meta = validate_addon_jar(
-        filename,
-        file_content,
-        server_type=server.server_type.value,
-    )
     eff_layout, _server_root, worktree, lockfile = _resolve_worktree_and_lockfile(
         server, branch_name, layout=layout, require_writable=True
     )
-    addon_dir_name = get_addon_dir_name(server.server_type.value)
+    branch_loader = _effective_branch_loader(lockfile, server)
+    meta = validate_addon_jar(
+        filename,
+        file_content,
+        server_type=branch_loader,
+    )
+    addon_dir_name = get_addon_dir_name(branch_loader)
     target_path = sanitize_addon_filename(filename, worktree / addon_dir_name)
     safe_filename = target_path.name
     relpath = validate_canonical_relpath(f"{addon_dir_name}/{safe_filename}")
@@ -973,7 +997,7 @@ async def remove_branch_plugin(
         server, branch_name, layout=layout, require_writable=True
     )
     server_id = str(server.id)
-    addon_dir_name = get_addon_dir_name(server.server_type.value)
+    addon_dir_name = get_addon_dir_name(_effective_branch_loader(lockfile, server))
 
     remaining: list[LockfileFile] = []
     removed: LockfileFile | None = None
@@ -1058,7 +1082,7 @@ async def toggle_branch_plugin(
             new_files.append(entry)
 
     if toggled is None or updated_entry is None:
-        addon_dir_name = get_addon_dir_name(server.server_type.value)
+        addon_dir_name = get_addon_dir_name(_effective_branch_loader(lockfile, server))
         tracked = {f.path for f in lockfile.files}
         matched_untracked: tuple[str, Path] | None = None
         for rel, _raw_bytes in _uncommitted_jars_in_worktree(worktree, addon_dir_name, tracked):
@@ -1156,7 +1180,7 @@ def sync_main_lockfile_addons_to_server_root(
 
     status_val = str(getattr(server.status, "value", server.status) or "").lower()
     sync_lockfile_addons_to_dir(
-        server.server_type.value,
+        _effective_branch_loader(head_lf, server),
         server_root,
         head_lf,
         ArtifactCas(eff_layout.cas),

@@ -1032,9 +1032,13 @@ function SafeUpgradeWizardModalInner({
             // best-effort cleanup
           }
         }
-        if (typeof api.deleteServerBranch === "function") {
+        if (
+          typeof api.deleteServerBranch === "function" &&
+          targetBranch !== "main" &&
+          targetBranch.startsWith("upgrade-")
+        ) {
           try {
-            await api.deleteServerBranch(serverId, targetBranch);
+            await api.deleteServerBranch(serverId, targetBranch, { force: true });
           } catch {
             // best-effort cleanup
           }

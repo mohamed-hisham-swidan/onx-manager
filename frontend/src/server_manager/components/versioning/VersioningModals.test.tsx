@@ -1,11 +1,25 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import {
   CreateBranchModal,
   CreateCommitModal,
   InspectCommitModal,
+  MergeBranchModal,
 } from "./VersioningModals";
-import type { ServerCommit } from "@/server_manager/types";
+import type { ServerBranch, ServerCommit } from "@/server_manager/types";
+
+const mockMergeServerCommits = vi.fn();
+const mockDiffCommits = vi.fn();
+const mockGetLiveChanges = vi.fn();
+
+vi.mock("@/services/api", () => ({
+  createAuthenticatedApi: () => ({
+    mergeServerCommits: mockMergeServerCommits,
+    diffCommits: mockDiffCommits,
+    getLiveChanges: mockGetLiveChanges,
+  }),
+}));
 
 const mockCommit: ServerCommit = {
   id: "abcdef1234567890",
@@ -29,6 +43,16 @@ const mockCommit: ServerCommit = {
 describe("VersioningModals accessibility and migration contracts", () => {
   beforeEach(() => {
     document.body.style.overflow = "";
+    vi.clearAllMocks();
+    mockDiffCommits.mockResolvedValue({
+      from_commit_id: "main",
+      to_commit_id: "add_plugin",
+      has_changes: true,
+      configs: { added: {}, modified: {}, removed: {} },
+      env_vars: {},
+      mods: { added: [], modified: [], removed: [] },
+    });
+    mockGetLiveChanges.mockResolvedValue({ changes: [], auto_commit: null });
   });
 
   describe("CreateBranchModal", () => {
@@ -166,6 +190,120 @@ describe("VersioningModals accessibility and migration contracts", () => {
 
       unmount();
       expect(document.body.style.overflow).toBe("");
+    });
+  });
+
+  describe("MergeBranchModal dirty worktree recovery", () => {
+    const branches: ServerBranch[] = [
+      {
+        id: "b-main",
+        server_id: "srv-1",
+        name: "main",
+        head_commit_id: "aaaa1111",
+        created_at: "2026-12-01T00:00:00Z",
+        status: "active",
+        is_protected: true,
+      },
+      {
+        id: "b-feat",
+        server_id: "srv-1",
+        name: "add_plugin",
+        head_commit_id: "bbbb2222",
+        created_at: "2026-12-02T00:00:00Z",
+        status: "active",
+        is_protected: false,
+      },
+    ];
+
+    it("surfaces DIRTY_WORKTREE dirty_paths and supports Save Changes & Merge and Discard Changes & Merge", async () => {
+      const user = userEvent.setup();
+      const dirtyErr = Object.assign(
+        new Error("Branch 'add_plugin' has uncommitted changes in its worktree"),
+        {
+          status: 409,
+          code: "DIRTY_WORKTREE",
+          detail: {
+            branch: "add_plugin",
+            dirty_paths: ["onx-jars.lock.json", "config/app.yml"],
+          },
+        },
+      );
+      mockMergeServerCommits
+        .mockRejectedValueOnce(dirtyErr)
+        .mockResolvedValueOnce({ commit_id: "cccc3333", warnings: [] });
+
+      render(
+        <MergeBranchModal
+          isOpen={true}
+          serverId="srv-1"
+          branches={branches}
+          initialSourceBranch="add_plugin"
+          onClose={vi.fn()}
+        />,
+      );
+
+      await user.click(screen.getByRole("button", { name: "Merge Branch" }));
+
+      const dirtyPanel = await screen.findByTestId("merge-dirty-worktree-panel");
+      expect(dirtyPanel).toHaveTextContent("add_plugin");
+      expect(dirtyPanel).toHaveTextContent("onx-jars.lock.json");
+      expect(dirtyPanel).toHaveTextContent("Pending plugin/mod changes");
+      expect(dirtyPanel).toHaveTextContent("config/app.yml");
+
+      // Test Discard inline confirmation flow
+      await user.click(screen.getByTestId("merge-discard-and-continue-btn"));
+      expect(screen.getByTestId("merge-discard-confirm-box")).toHaveTextContent(
+        "permanently discards",
+      );
+
+      // Click Save Changes & Merge to retry with on_dirty='commit'
+      await user.click(screen.getByTestId("merge-save-and-continue-btn"));
+
+      await waitFor(() => {
+        expect(mockMergeServerCommits).toHaveBeenNthCalledWith(
+          2,
+          "srv-1",
+          expect.objectContaining({
+            target_branch_name: "main",
+            source_branch_name: "add_plugin",
+            on_dirty: "commit",
+          }),
+        );
+      });
+    });
+
+    it("hides auto-discard buttons when main itself is dirty", async () => {
+      const user = userEvent.setup();
+      const mainDirtyErr = Object.assign(
+        new Error("Branch 'main' has uncommitted changes in its worktree"),
+        {
+          status: 409,
+          code: "DIRTY_WORKTREE",
+          detail: {
+            branch: "main",
+            dirty_paths: ["server.properties"],
+          },
+        },
+      );
+      mockMergeServerCommits.mockRejectedValueOnce(mainDirtyErr);
+
+      render(
+        <MergeBranchModal
+          isOpen={true}
+          serverId="srv-1"
+          branches={branches}
+          initialSourceBranch="add_plugin"
+          onClose={vi.fn()}
+        />,
+      );
+
+      await user.click(screen.getByRole("button", { name: "Merge Branch" }));
+
+      const dirtyPanel = await screen.findByTestId("merge-dirty-worktree-panel");
+      expect(dirtyPanel).toHaveTextContent("server.properties");
+      expect(dirtyPanel).toHaveTextContent("Automatic discard is disabled for main");
+      expect(screen.queryByTestId("merge-save-and-continue-btn")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("merge-discard-and-continue-btn")).not.toBeInTheDocument();
     });
   });
 });

@@ -34,6 +34,10 @@ class BranchResponse(BaseResponse):
     pending_merge_on_restart: bool = False
     pending_merge_status: str | None = None
     pending_merge_error: str | None = None
+    minecraft_version: str | None = None
+    server_type: str | None = None
+    loader_version: str | None = None
+    unmerged_commits_count: int = 0
 
 
 class CreateCommitRequest(BaseModel):
@@ -86,6 +90,7 @@ class MergeCommitsRequest(BaseModel):
     force: bool = False
     force_reason: str | None = None
     force_bypass_protection: bool = False
+    on_dirty: Literal["reject", "commit", "discard"] = "reject"
 
     @model_validator(mode="after")
     def _normalize_parents(self) -> MergeCommitsRequest:

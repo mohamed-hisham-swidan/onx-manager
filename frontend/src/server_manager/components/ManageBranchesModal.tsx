@@ -33,6 +33,11 @@ export function ManageBranchesModal({
   const [busyBranch, setBusyBranch] = useState<string | null>(null);
   const [confirmArchiveName, setConfirmArchiveName] = useState<string | null>(null);
   const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null);
+  const [forceDeletePrompt, setForceDeletePrompt] = useState<{
+    branchName: string;
+    unmergedCount: number | null;
+    message: string;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const [prevIsOpen, setPrevIsOpen] = useState(isOpen);
@@ -42,6 +47,7 @@ export function ManageBranchesModal({
       setError(null);
       setConfirmArchiveName(null);
       setConfirmDeleteName(null);
+      setForceDeletePrompt(null);
     }
   }
 
@@ -67,21 +73,59 @@ export function ManageBranchesModal({
     }
   };
 
-  const handleDelete = async (branchName: string) => {
+  const handleDelete = async (branchName: string, force = false) => {
     setBusyBranch(branchName);
     setError(null);
     try {
-      await api.deleteServerBranch(serverId, branchName);
+      if (force) {
+        await api.deleteServerBranch(serverId, branchName, { force: true });
+      } else {
+        await api.deleteServerBranch(serverId, branchName);
+      }
       toast("success", "Branch Deleted", `Branch '${branchName}' has been deleted.`);
       setConfirmDeleteName(null);
+      setForceDeletePrompt(null);
       if (onBranchDeleted) {
         onBranchDeleted(branchName);
       } else {
         onBranchesChanged();
       }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Failed to delete branch.";
-      setError(msg);
+      const errObj = err as {
+        status?: number;
+        detail?: unknown;
+        message?: string;
+      } | null;
+      const msg =
+        errObj?.message ||
+        (err instanceof Error ? err.message : "Failed to delete branch.");
+      const detail =
+        errObj?.detail && typeof errObj.detail === "object" && !Array.isArray(errObj.detail)
+          ? (errObj.detail as Record<string, unknown>)
+          : null;
+      const isUnmergedConflict =
+        !force &&
+        branchName !== "main" &&
+        (detail?.reason === "unmerged_commits" ||
+          msg.toLowerCase().includes("not merged into main"));
+      if (isUnmergedConflict) {
+        const rawCount = detail?.unmerged_commits_count;
+        const branchObj = branches.find((b) => b.name === branchName);
+        const count =
+          typeof rawCount === "number" && Number.isFinite(rawCount)
+            ? rawCount
+            : typeof branchObj?.unmerged_commits_count === "number"
+              ? branchObj.unmerged_commits_count
+              : null;
+        setConfirmDeleteName(null);
+        setForceDeletePrompt({
+          branchName,
+          unmergedCount: count,
+          message: msg,
+        });
+      } else {
+        setError(msg);
+      }
     } finally {
       setBusyBranch(null);
     }
@@ -221,6 +265,60 @@ export function ManageBranchesModal({
           </div>
         )}
 
+        {forceDeletePrompt && (
+          <div
+            role="alert"
+            data-testid="force-delete-branch-prompt"
+            className="rounded-lg border border-status-danger-border bg-status-danger-bg p-4 space-y-2 animate-fade-in"
+          >
+            <div className="flex items-center gap-2 text-sm font-semibold text-status-danger">
+              <Icon name="alert" size={18} />
+              <span>
+                Branch &lsquo;{forceDeletePrompt.branchName}&rsquo; has unmerged commits
+              </span>
+            </div>
+            <p className="text-xs text-text-primary">
+              {forceDeletePrompt.unmergedCount !== null && forceDeletePrompt.unmergedCount > 0 ? (
+                <>
+                  This branch has{" "}
+                  <strong>
+                    {forceDeletePrompt.unmergedCount} unmerged commit
+                    {forceDeletePrompt.unmergedCount === 1 ? "" : "s"}
+                  </strong>{" "}
+                  ahead of <code className="font-mono">main</code>. Force deleting will
+                  permanently discard those commits and remove the branch worktree.
+                </>
+              ) : (
+                <>
+                  {forceDeletePrompt.message}. Force deleting will permanently discard unmerged
+                  commits on this branch and remove its worktree.
+                </>
+              )}
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setForceDeletePrompt(null)}
+                disabled={busyBranch === forceDeletePrompt.branchName}
+                className="px-3 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary bg-surface-card border border-border-default rounded-lg hover:bg-surface-hover transition-colors disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-force-delete-branch-btn"
+                onClick={() => handleDelete(forceDeletePrompt.branchName, true)}
+                disabled={busyBranch === forceDeletePrompt.branchName}
+                className="px-3 py-1.5 text-xs font-semibold text-accent-contrast-text bg-status-danger hover:opacity-90 rounded-lg transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                {busyBranch === forceDeletePrompt.branchName
+                  ? "Force Deleting..."
+                  : "Force Delete Branch"}
+              </button>
+            </div>
+          </div>
+        )}
+
         <div
           tabIndex={0}
           className="overflow-y-auto max-h-[55vh] divide-y divide-border-subtle border border-border-default rounded-lg bg-surface-card focus:outline-none focus:ring-1 focus:ring-border-focus"
@@ -263,6 +361,18 @@ export function ManageBranchesModal({
                           </span>
                         )}
                         {getStatusBadge(b.status || "created")}
+                        {b.minecraft_version && (
+                          <span className="rounded border border-border-default bg-surface-page px-1.5 py-0.5 font-mono text-[10px] text-text-secondary">
+                            {b.server_type ? `${b.server_type} ` : ""}MC {b.minecraft_version}
+                          </span>
+                        )}
+                        {!isMain && typeof b.unmerged_commits_count === "number" && (
+                          <span className="rounded border border-border-default bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium text-text-muted">
+                            {b.unmerged_commits_count === 0
+                              ? "0 unmerged"
+                              : `${b.unmerged_commits_count} ahead of main`}
+                          </span>
+                        )}
                       </div>
                       <p className="text-[11px] text-text-muted font-mono mt-0.5">
                         Head: {b.head_commit_id ? b.head_commit_id.slice(0, 7) : "None"} • Created:{" "}

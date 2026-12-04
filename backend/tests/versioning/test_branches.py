@@ -4130,11 +4130,27 @@ class TestTrackBBranchIsolation:
         assert r_b8.status_code == 422 and r_b8.json()["code"] == "NO_COMPATIBLE_VERSION"
 
         # B.9: Modrinth install rejects client-only mod before download & preserves lockfile
+        from dataclasses import replace as _dc_replace
+
+        from app.modules.versioning.domain.lockfile import LoaderRef as _LoaderRef
+        from app.modules.versioning.domain.lockfile import dump_lockfile as _dump_lf
+
         async with database.session_factory() as session:
             srv_adv = await session.get(ServerModel, api.server_id)
             assert srv_adv is not None
             srv_adv.server_type = ServerType.FABRIC.value
             await session.commit()
+        dev_lock_path = api.root / ".onx" / "worktrees" / "feat-a" / "onx-jars.lock.json"
+        cur_lf = parse_lockfile(dev_lock_path.read_bytes())
+        dev_lock_path.write_bytes(
+            _dump_lf(
+                _dc_replace(
+                    cur_lf,
+                    loader=_LoaderRef(id="fabric", version="0.16.14"),
+                    lec=None,
+                )
+            )
+        )
 
         class _FakeClientOnlyProvider:
             name = "modrinth"

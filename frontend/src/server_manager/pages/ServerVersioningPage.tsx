@@ -153,12 +153,14 @@ function ServerVersioningPageInner() {
     branchCtx?.setBranch(name);
   };
 
-  // Server detail query (shared cache key with ServerShell)
+  // Server detail query (branch-scoped so version/loader reflect active branch)
+  const serverBranchParam =
+    candidateBranch && candidateBranch !== "main" ? candidateBranch : undefined;
   const serverQuery = useQuery({
-    queryKey: queryKeys.servers.detail(serverId),
+    queryKey: queryKeys.servers.detail(serverId, serverBranchParam),
     queryFn: () =>
       typeof api.getServer === "function"
-        ? api.getServer(serverId)
+        ? api.getServer(serverId, serverBranchParam)
         : Promise.resolve(null),
     enabled: Boolean(serverId),
   });
@@ -293,6 +295,11 @@ function ServerVersioningPageInner() {
     useState<ServerBranch | null>(null);
   const [deleteConfirmBranch, setDeleteConfirmBranch] =
     useState<ServerBranch | null>(null);
+  const [forceDeleteConfirm, setForceDeleteConfirm] = useState<{
+    branch: ServerBranch;
+    unmergedCount: number | null;
+    message: string;
+  } | null>(null);
 
   const [tagModalCommitId, setTagModalCommitId] = useState<string | null>(null);
   const [diffParams, setDiffParams] = useState<{
@@ -991,6 +998,10 @@ function ServerVersioningPageInner() {
             commits={commits}
             tags={tags}
             selectedBranch={selectedBranch}
+            unmergedCommitsCount={
+              branches.find((b) => b.name === selectedBranch)
+                ?.unmerged_commits_count
+            }
             liveCommitSha={liveCommitSha}
             canEdit={canEdit}
             isLoading={commitsQuery.isLoading}
@@ -1147,12 +1158,80 @@ function ServerVersioningPageInner() {
             setActionSuccess(`Branch '${target.name}' deleted.`);
           } catch (err: unknown) {
             setDeleteConfirmBranch(null);
-            setError(
-              err instanceof Error ? err.message : "Failed to delete branch.",
-            );
+            const errObj = err as { detail?: unknown; message?: string } | null;
+            const msg =
+              errObj?.message ||
+              (err instanceof Error ? err.message : "Failed to delete branch.");
+            const detail =
+              errObj?.detail &&
+              typeof errObj.detail === "object" &&
+              !Array.isArray(errObj.detail)
+                ? (errObj.detail as Record<string, unknown>)
+                : null;
+            const isUnmerged =
+              target.name !== "main" &&
+              (detail?.reason === "unmerged_commits" ||
+                msg.toLowerCase().includes("not merged into main"));
+            if (isUnmerged) {
+              const rawCount = detail?.unmerged_commits_count;
+              const count =
+                typeof rawCount === "number" && Number.isFinite(rawCount)
+                  ? rawCount
+                  : typeof target.unmerged_commits_count === "number"
+                    ? target.unmerged_commits_count
+                    : null;
+              setForceDeleteConfirm({
+                branch: target,
+                unmergedCount: count,
+                message: msg,
+              });
+            } else {
+              setError(msg);
+            }
           }
         }}
         onCancel={() => setDeleteConfirmBranch(null)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(forceDeleteConfirm)}
+        title={`Force delete "${forceDeleteConfirm?.branch.name}"?`}
+        description={
+          forceDeleteConfirm?.unmergedCount !== null &&
+          (forceDeleteConfirm?.unmergedCount ?? 0) > 0
+            ? `Branch "${forceDeleteConfirm?.branch.name}" has ${forceDeleteConfirm?.unmergedCount} unmerged commit${forceDeleteConfirm?.unmergedCount === 1 ? "" : "s"} ahead of main. Force deleting will permanently discard those commits and remove its worktree.`
+            : `${forceDeleteConfirm?.message ?? "This branch has unmerged commits."} Force deleting will permanently discard those commits and remove its worktree.`
+        }
+        confirmLabel="Force Delete Branch"
+        variant="danger"
+        isPending={mutations.deleteBranch.isPending}
+        onConfirm={async () => {
+          const target = forceDeleteConfirm?.branch;
+          if (!target) return;
+          const wasActiveBranch =
+            selectedBranch === target.name ||
+            candidateBranch === target.name ||
+            branchCtx?.branch === target.name;
+          try {
+            await mutations.deleteBranch.mutateAsync({
+              branchName: target.name,
+              force: true,
+            });
+            setForceDeleteConfirm(null);
+            if (wasActiveBranch) {
+              selectBranch("main");
+            }
+            setActionSuccess(`Branch '${target.name}' force-deleted.`);
+          } catch (err: unknown) {
+            setForceDeleteConfirm(null);
+            setError(
+              err instanceof Error
+                ? err.message
+                : "Failed to force delete branch.",
+            );
+          }
+        }}
+        onCancel={() => setForceDeleteConfirm(null)}
       />
 
       {/* Modals */}

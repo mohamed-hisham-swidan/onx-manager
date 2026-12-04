@@ -499,11 +499,16 @@ export function createApiClient(
         method: "POST",
         body,
       }),
-    deleteServerBranch: (serverId: string, branchName: string) =>
+    deleteServerBranch: (
+      serverId: string,
+      branchName: string,
+      options?: { force?: boolean },
+    ) =>
       request<Record<string, unknown>>(
         `/api/v1/servers/${serverId}/versioning/branches/${encodeURIComponent(branchName)}`,
         {
           method: "DELETE",
+          params: options?.force ? { force: "true" } : undefined,
         },
       ),
     getServerCommits: (serverId: string, branchId?: string, limit?: number, branchName?: string) =>

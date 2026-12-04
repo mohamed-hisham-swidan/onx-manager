@@ -178,9 +178,15 @@ export function useVersioningMutations(serverId: string) {
   });
 
   const deleteBranch = useMutation({
-    mutationFn: (branchName: string) =>
-      api.deleteServerBranch(serverId, branchName),
-    onSuccess: async (_d, branchName) => {
+    mutationFn: (input: string | { branchName: string; force?: boolean }) => {
+      const branchName = typeof input === "string" ? input : input.branchName;
+      const force = typeof input === "string" ? false : Boolean(input.force);
+      return force
+        ? api.deleteServerBranch(serverId, branchName, { force: true })
+        : api.deleteServerBranch(serverId, branchName);
+    },
+    onSuccess: async (_d, input) => {
+      const branchName = typeof input === "string" ? input : input.branchName;
       await invalidateVersioningScope(qc, serverId, branchName);
     },
   });

@@ -1822,6 +1822,29 @@ class ModpackUpgradeService:
         staging_dir = live_dir.with_name(f"{live_dir.name}.staging")
 
         def _merge_upgrade_into_main(_journal: RefreshJournalRecord) -> str:
+            try:
+                runner = self._git_branch_service.open_runner(upgrade.server_id, server_root)
+                upg_ref = f"refs/heads/{upgrade.upgrade_branch}"
+                is_anc = runner.run(
+                    "merge-base",
+                    "--is-ancestor",
+                    upg_ref,
+                    previous_main_sha,
+                    check=False,
+                )
+                if is_anc.returncode == 0:
+                    return previous_main_sha
+                same_tree = runner.run(
+                    "diff",
+                    "--quiet",
+                    previous_main_sha,
+                    upg_ref,
+                    check=False,
+                )
+                if same_tree.returncode == 0:
+                    return previous_main_sha
+            except Exception:
+                pass
             merge_res = self._git_merge_service.merge(
                 upgrade.server_id,
                 server_root,

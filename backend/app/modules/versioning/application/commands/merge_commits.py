@@ -10,6 +10,7 @@ from app.core.command_bus import Command, CommandHandler, CommandResult
 from app.core.event_bus import DomainEvent, EventBus
 from app.core.exceptions import (
     BranchProtectedError,
+    BranchRuntimeActiveError,
     ConflictError,
     NotFoundError,
     PermissionDenied,
@@ -41,6 +42,7 @@ class MergeCommitsCommand(Command):
     force: bool = False
     force_reason: str | None = None
     caller_permissions: list[str] | None = None
+    on_dirty: str = "reject"
 
 
 class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
@@ -316,6 +318,18 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
         finally:
             dyn_service.close()
 
+        # Optional pre-merge dirty worktree resolution (strictly unlocked non-main source branch).
+        on_dirty = (command.on_dirty or "reject").strip().lower()
+        if on_dirty in ("commit", "discard"):
+            await self._resolve_dirty_source_worktree(
+                command=command,
+                server=server,
+                git_context=git_context,
+                versioning_repo=versioning_repo,
+                dynamic_class_c=set(dynamic_class_c),
+                mode=on_dirty,
+            )
+
         git_merge = GitMergeService(git_context.layout)
         merge_result = git_merge.merge(
             server_id=command.server_id,
@@ -400,3 +414,158 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
                 "engine": "native-git",
             },
         )
+
+    async def _resolve_dirty_source_worktree(
+        self,
+        *,
+        command: MergeCommitsCommand,
+        server: Any,
+        git_context: Any,
+        versioning_repo: VersioningRepository,
+        dynamic_class_c: set[str],
+        mode: str,
+    ) -> None:
+        """Commit or discard uncommitted changes on an unlocked non-main source branch."""
+        import contextlib
+        import os
+        from pathlib import Path
+
+        from app.core.allowlist import classify, validate_canonical_relpath
+        from app.modules.versioning.infrastructure.git_repository import MAIN_BRANCH
+        from app.modules.versioning.infrastructure.git_save_commit import GitSaveCommitService
+
+        if len(command.parent_commit_ids) < 2:
+            return
+        source_ref = (command.parent_commit_ids[1] or "").strip()
+        if not source_ref or source_ref == MAIN_BRANCH:
+            return
+
+        runner = git_context.service.open_runner(command.server_id, git_context.server_root)
+        ref_check = runner.run(
+            "rev-parse", "--verify", "--quiet", f"refs/heads/{source_ref}", check=False
+        )
+        if ref_check.returncode != 0:
+            return
+
+        source_info = git_context.service.get_branch(
+            command.server_id, git_context.server_root, source_ref
+        )
+        if source_info is None or source_info.worktree_path is None:
+            return
+        source_wt: Path = source_info.worktree_path
+        if not source_wt.is_dir() or source_wt.is_symlink():
+            return
+
+        status_res = runner.run(
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+            cwd=source_wt,
+            check=False,
+        )
+        if status_res.returncode != 0 or not status_res.stdout:
+            return
+
+        tracked_dirty: list[str] = []
+        untracked_cleanable: list[str] = []
+        dyn_frozen = frozenset(dynamic_class_c)
+        for entry in status_res.stdout.split("\x00"):
+            if not entry or len(entry) < 4:
+                continue
+            xy = entry[:2]
+            relpath = entry[3:]
+            cls = classify(relpath, dynamic_class_c=dyn_frozen)
+            if xy.strip() != "" and xy != "??":
+                tracked_dirty.append(relpath)
+            elif xy == "??":
+                if cls in ("C", "E"):
+                    continue
+                untracked_cleanable.append(relpath)
+
+        if not tracked_dirty and not untracked_cleanable:
+            return
+
+        if source_info.worktree_locked:
+            lock_reason = source_info.worktree_lock_reason or "locked"
+            raise BranchRuntimeActiveError(
+                f"Cannot {mode} uncommitted changes while branch '{source_ref}' runtime is active "
+                f"({lock_reason}). Stop the branch container first.",
+                details={
+                    "branch": source_ref,
+                    "worktree_lock_reason": source_info.worktree_lock_reason,
+                },
+            )
+
+        if mode == "commit":
+            save_msg = f"chore(merge): save uncommitted changes on {source_ref}"
+            try:
+                save_res = GitSaveCommitService(git_context.layout).save(
+                    command.server_id,
+                    git_context.server_root,
+                    source_ref,
+                    save_msg,
+                )
+            except ConflictError as exc:
+                if "no changes to commit" in str(exc).lower():
+                    return
+                raise
+            source_db = await versioning_repo.get_branch_by_name(command.server_id, source_ref)
+            if source_db is not None and save_res.commit_id:
+                if await versioning_repo.get_commit(save_res.commit_id) is None:
+                    commit = ServerCommit(
+                        id=save_res.commit_id,
+                        server_id=command.server_id,
+                        branch_id=source_db.id,
+                        message=save_msg,
+                        author_id=command.author_id,
+                        parent_commit_id=save_res.parent_commit_id,
+                        parent_commit_ids=[save_res.parent_commit_id]
+                        if save_res.parent_commit_id
+                        else [],
+                        manifest=CommitManifest(
+                            server_type=normalize_server_type_str(server.server_type),
+                            minecraft_version=str(server.minecraft_version),
+                        ),
+                    )
+                    await versioning_repo.save_commit(commit)
+                source_db.head_commit_id = save_res.commit_id
+                await versioning_repo.save_branch(source_db)
+            return
+
+        if mode == "discard":
+            if tracked_dirty:
+                runner.run("reset", "--hard", "HEAD", cwd=source_wt)
+            wt_real = os.path.realpath(source_wt)
+            for relpath in untracked_cleanable:
+                try:
+                    canonical = validate_canonical_relpath(relpath)
+                except ValueError:
+                    continue
+                target = source_wt / canonical
+                if target.is_symlink():
+                    continue
+                if not target.exists():
+                    continue
+                target_real = os.path.realpath(target)
+                try:
+                    outside_wt = (
+                        os.path.commonpath([wt_real, target_real]) != wt_real
+                        or target_real == wt_real
+                    )
+                    if outside_wt:
+                        continue
+                except ValueError:
+                    continue
+                if target.is_file():
+                    with contextlib.suppress(OSError):
+                        target.unlink(missing_ok=True)
+                    # Prune empty intermediate directories inside the worktree
+                    parent = target.parent
+                    while parent != source_wt:
+                        try:
+                            os.rmdir(parent)
+                        except OSError:
+                            break
+                        parent = parent.parent

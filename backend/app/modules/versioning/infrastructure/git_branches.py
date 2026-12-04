@@ -525,9 +525,33 @@ class GitBranchService:
                 check=False,
             )
             if merged.returncode == 1:
+                count_res = runner.run(
+                    "rev-list",
+                    "--count",
+                    f"refs/heads/{MAIN_BRANCH}..{ref}",
+                    check=False,
+                )
+                unmerged_count = 1
+                if count_res.returncode == 0:
+                    try:
+                        parsed = int(count_res.stdout.strip())
+                        if parsed >= 0:
+                            unmerged_count = parsed
+                    except ValueError:
+                        unmerged_count = 1
+                commit_word = "commit" if unmerged_count == 1 else "commits"
+                verb = "is" if unmerged_count == 1 else "are"
+                err_msg = (
+                    f"Branch '{name}' has {unmerged_count} {commit_word} "
+                    f"that {verb} not merged into main"
+                )
                 raise GitRepositoryStateError(
-                    f"Branch '{name}' has commits that are not merged into main",
-                    details={"branch": name[:128]},
+                    err_msg,
+                    details={
+                        "branch": name[:128],
+                        "reason": "unmerged_commits",
+                        "unmerged_commits_count": unmerged_count,
+                    },
                 )
             if merged.returncode != 0:
                 raise GitRepositoryStateError(

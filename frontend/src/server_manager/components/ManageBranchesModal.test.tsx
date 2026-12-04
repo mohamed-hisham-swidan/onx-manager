@@ -5,10 +5,12 @@ import { ManageBranchesModal } from "./ManageBranchesModal";
 import type { ServerBranch } from "@/server_manager/types";
 
 const mockArchiveBranch = vi.fn();
+const mockDeleteServerBranch = vi.fn();
 
 vi.mock("@/services/api", () => ({
   createAuthenticatedApi: () => ({
     archiveBranch: mockArchiveBranch,
+    deleteServerBranch: mockDeleteServerBranch,
   }),
 }));
 
@@ -293,5 +295,54 @@ describe("ManageBranchesModal Component", () => {
     const dialog = screen.getByRole("dialog", { name: "Branch Lifecycle Management" });
     fireEvent.click(dialog);
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("shows unmerged commit count and Force Delete Branch confirmation on 409 unmerged error", async () => {
+    const user = userEvent.setup();
+    const unmergedErr = Object.assign(
+      new Error("Branch 'feat-mods' has 3 commits that are not merged into main"),
+      {
+        status: 409,
+        code: "GIT_REPOSITORY_STATE",
+        detail: {
+          branch: "feat-mods",
+          reason: "unmerged_commits",
+          unmerged_commits_count: 3,
+        },
+      },
+    );
+    mockDeleteServerBranch
+      .mockRejectedValueOnce(unmergedErr)
+      .mockResolvedValueOnce({ status: "deleted" });
+    const onBranchDeleted = vi.fn();
+
+    render(
+      <ManageBranchesModal
+        isOpen={true}
+        onClose={vi.fn()}
+        serverId="srv-1"
+        branches={mockBranches}
+        currentBranchName="main"
+        onBranchesChanged={vi.fn()}
+        onBranchDeleted={onBranchDeleted}
+        onOpenProtectionModal={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await user.click(screen.getByRole("button", { name: "Yes, Delete Branch" }));
+
+    const prompt = await screen.findByTestId("force-delete-branch-prompt");
+    expect(prompt).toHaveTextContent("3 unmerged commits");
+
+    await user.click(screen.getByTestId("confirm-force-delete-branch-btn"));
+
+    await waitFor(() => {
+      expect(mockDeleteServerBranch).toHaveBeenNthCalledWith(1, "srv-1", "feat-mods");
+      expect(mockDeleteServerBranch).toHaveBeenNthCalledWith(2, "srv-1", "feat-mods", {
+        force: true,
+      });
+      expect(onBranchDeleted).toHaveBeenCalledWith("feat-mods");
+    });
   });
 });

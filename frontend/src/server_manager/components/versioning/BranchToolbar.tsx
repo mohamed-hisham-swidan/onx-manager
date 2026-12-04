@@ -182,7 +182,12 @@ export function BranchToolbar({
       </div>
 
       <div className="text-xs text-text-muted">
-        Showing {filteredCommitsCount} commits
+        {selectedBranch !== "main" &&
+        typeof currentBranchObj?.unmerged_commits_count === "number"
+          ? currentBranchObj.unmerged_commits_count === 0
+            ? `0 unmerged commits (${filteredCommitsCount} total in history)`
+            : `${currentBranchObj.unmerged_commits_count} commit${currentBranchObj.unmerged_commits_count === 1 ? "" : "s"} ahead of main (${filteredCommitsCount} total)`
+          : `Showing ${filteredCommitsCount} commits`}
       </div>
     </div>
   );

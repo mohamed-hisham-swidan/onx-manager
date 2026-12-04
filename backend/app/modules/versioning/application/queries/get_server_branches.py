@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import uuid
 from typing import Any
 
@@ -43,7 +44,59 @@ def _branch_row(branch: Any) -> dict[str, Any]:
         "pending_merge_on_restart": bool(getattr(branch, "pending_merge_on_restart", False)),
         "pending_merge_status": getattr(branch, "pending_merge_status", None),
         "pending_merge_error": getattr(branch, "pending_merge_error", None),
+        "minecraft_version": None,
+        "server_type": None,
+        "loader_version": None,
+        "unmerged_commits_count": 0,
     }
+
+
+def _read_branch_lockfile_meta(runner: Any, info: Any) -> tuple[str | None, str | None, str | None]:
+    """Read (mc, loader_id, loader_version) from branch worktree or Git ref lockfile."""
+    from app.modules.versioning.domain.lockfile import parse_lockfile
+    from app.modules.versioning.infrastructure.git_repository import LOCKFILE_RELPATH
+
+    raw_bytes: bytes | None = None
+    wt = getattr(info, "worktree_path", None)
+    if wt is not None and wt.is_dir() and not wt.is_symlink():
+        lf_path = wt / LOCKFILE_RELPATH
+        if lf_path.is_file() and not lf_path.is_symlink():
+            with contextlib.suppress(OSError):
+                raw_bytes = lf_path.read_bytes()
+
+    if raw_bytes is None and runner is not None:
+        with contextlib.suppress(Exception):
+            res = runner.run("show", f"refs/heads/{info.name}:{LOCKFILE_RELPATH}", check=False)
+            if res.returncode == 0 and res.stdout:
+                raw_bytes = (
+                    res.stdout.encode("utf-8")
+                    if isinstance(res.stdout, str)
+                    else res.stdout
+                )
+
+    if raw_bytes is None:
+        return None, None, None
+    with contextlib.suppress(Exception):
+        lf = parse_lockfile(raw_bytes)
+        return lf.mc, lf.loader.id, lf.loader.version
+    return None, None, None
+
+
+def _count_unmerged_commits(runner: Any, branch_name: str) -> int:
+    """Count commits on ``branch_name`` not reachable from ``main``."""
+    if runner is None or branch_name == "main":
+        return 0
+    with contextlib.suppress(Exception):
+        res = runner.run(
+            "rev-list",
+            "--count",
+            f"refs/heads/main..refs/heads/{branch_name}",
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            parsed = int(res.stdout.strip())
+            return max(0, parsed)
+    return 0
 
 
 def _with_git_metadata(server: Any, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -56,6 +109,16 @@ def _with_git_metadata(server: Any, rows: list[dict[str, Any]]) -> list[dict[str
 
     git_branches = context.service.list_branches(str(server.id), context.server_root)
     git_by_name = {info.name: info for info in git_branches}
+    runner: Any = None
+    with contextlib.suppress(Exception):
+        runner = context.service.open_runner(str(server.id), context.server_root)
+
+    meta_by_name: dict[str, tuple[str | None, str | None, str | None, int]] = {}
+    for info in git_branches:
+        mc_ver, loader_id, loader_ver = _read_branch_lockfile_meta(runner, info)
+        unmerged = _count_unmerged_commits(runner, info.name)
+        meta_by_name[info.name] = (mc_ver, loader_id, loader_ver, unmerged)
+
     merged: list[dict[str, Any]] = []
     seen: set[str] = set()
 
@@ -66,9 +129,16 @@ def _with_git_metadata(server: Any, rows: list[dict[str, Any]]) -> list[dict[str
         if info is None:
             # Git is authoritative for ref existence.
             continue
+        mc_ver, loader_id, loader_ver, unmerged = meta_by_name.get(
+            info.name, (None, None, None, 0)
+        )
         row["head_commit_id"] = info.sha
         row["worktree_path"] = str(info.worktree_path) if info.worktree_path else None
         row["worktree_locked"] = info.worktree_locked
+        row["minecraft_version"] = mc_ver
+        row["server_type"] = loader_id
+        row["loader_version"] = loader_ver
+        row["unmerged_commits_count"] = unmerged
         if info.worktree_path is not None:
             row["status"] = "active"
         merged.append(row)
@@ -77,6 +147,9 @@ def _with_git_metadata(server: Any, rows: list[dict[str, Any]]) -> list[dict[str
     for info in git_branches:
         if info.name in seen:
             continue
+        mc_ver, loader_id, loader_ver, unmerged = meta_by_name.get(
+            info.name, (None, None, None, 0)
+        )
         merged.append(
             {
                 "id": str(
@@ -94,6 +167,10 @@ def _with_git_metadata(server: Any, rows: list[dict[str, Any]]) -> list[dict[str
                 "protection_policy": None,
                 "worktree_path": str(info.worktree_path) if info.worktree_path else None,
                 "worktree_locked": info.worktree_locked,
+                "minecraft_version": mc_ver,
+                "server_type": loader_id,
+                "loader_version": loader_ver,
+                "unmerged_commits_count": unmerged,
             }
         )
 

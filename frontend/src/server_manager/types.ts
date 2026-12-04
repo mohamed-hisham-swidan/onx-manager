@@ -454,6 +454,10 @@ export interface ServerBranch {
   pending_merge_on_restart?: boolean;
   pending_merge_status?: string | null;
   pending_merge_error?: string | null;
+  minecraft_version?: string | null;
+  server_type?: string | null;
+  loader_version?: string | null;
+  unmerged_commits_count?: number;
 }
 
 export interface CreateBranchRequest {
@@ -803,6 +807,7 @@ export interface MergeCommitsRequest {
   force?: boolean;
   force_reason?: string | null;
   force_bypass_protection?: boolean;
+  on_dirty?: "reject" | "commit" | "discard";
 }
 
 export interface MergeCommitsResponse {

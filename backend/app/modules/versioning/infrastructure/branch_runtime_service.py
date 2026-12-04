@@ -960,11 +960,14 @@ class BranchRuntimeService:
         port_set = request.port_set
         allocate = port_set is None
 
+        effective_server_type = (
+            getattr(getattr(lockfile, "loader", None), "id", None) or request.server_type
+        )
         decision = await self.admission_scheduler.admit_branch_runtime(
             server_id=request.server_id,
             branch_name=request.branch_name,
             commit_sha=commit_sha,
-            server_type=request.server_type,
+            server_type=effective_server_type,
             runtime_id=runtime_id,
             requested_memory_mb=effective_req_memory_max,
             requested_cpu_cores=effective_req_cpu_cores,
@@ -1259,8 +1262,12 @@ class BranchRuntimeService:
                 )
                 from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
 
+                effective_server_type = (
+                    getattr(getattr(lockfile, "loader", None), "id", None)
+                    or request.server_type
+                )
                 sync_lockfile_addons_to_dir(
-                    request.server_type,
+                    effective_server_type,
                     export_root,
                     lockfile,
                     ArtifactCas(self.layout.cas),

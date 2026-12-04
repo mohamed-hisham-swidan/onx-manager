@@ -10,6 +10,7 @@ interface CommitTimelineProps {
   commits: ServerCommit[];
   tags: ServerTag[];
   selectedBranch: string;
+  unmergedCommitsCount?: number;
   liveCommitSha?: string | null;
   canEdit?: boolean;
   isLoading: boolean;
@@ -23,6 +24,7 @@ export function CommitTimeline({
   commits,
   tags,
   selectedBranch,
+  unmergedCommitsCount,
   liveCommitSha,
   canEdit = true,
   isLoading,
@@ -44,7 +46,11 @@ export function CommitTimeline({
           </h2>
         </div>
         <span className="font-mono text-xs tabular-nums text-text-muted">
-          {commits.length} snapshot{commits.length === 1 ? "" : "s"}
+          {selectedBranch !== "main" && typeof unmergedCommitsCount === "number"
+            ? unmergedCommitsCount === 0
+              ? `0 unmerged · ${commits.length} inherited from main`
+              : `${unmergedCommitsCount} ahead of main · ${commits.length} total`
+            : `${commits.length} snapshot${commits.length === 1 ? "" : "s"}`}
         </span>
       </div>
 

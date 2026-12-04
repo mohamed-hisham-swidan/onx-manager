@@ -48,6 +48,7 @@ from app.modules.server.domain.value_objects import (
     JavaArguments,
     MemoryAllocation,
     ServerMode,
+    ServerType,
 )
 from app.modules.versioning.domain.events import (
     SettingsBranchAutoMergedOnRestartEvent,
@@ -312,6 +313,41 @@ async def read_branch_settings_overlay(
             overlay["cpu_affinity"] = runtime_overrides["cpu_affinity"]
         if isinstance(runtime_overrides.get("java_args"), str):
             overlay["java_args"] = runtime_overrides["java_args"]
+
+    # Overlay per-branch Minecraft version and loader from the branch's onx-jars.lock.json
+    lockfile_raw: bytes | None = None
+    if worktree is not None and worktree.is_dir():
+        lf_text = _read_worktree_text(worktree, "onx-jars.lock.json")
+        if lf_text is not None:
+            lockfile_raw = lf_text.encode("utf-8")
+    if lockfile_raw is None:
+        with contextlib.suppress(Exception):
+            repo_dir = eff_layout.repo_dir(str(server.id))
+            runner = GitRunner(
+                repo_path=repo_dir / "repo.git",
+                config_path=repo_dir / "gitconfig",
+            )
+            show_lf = runner.run(
+                "show",
+                f"refs/heads/{read_branch.name}:onx-jars.lock.json",
+                check=False,
+            )
+            if show_lf.returncode == 0 and show_lf.stdout:
+                lockfile_raw = (
+                    show_lf.stdout.encode("utf-8")
+                    if isinstance(show_lf.stdout, str)
+                    else show_lf.stdout
+                )
+    if lockfile_raw is not None:
+        with contextlib.suppress(Exception):
+            from app.modules.versioning.domain.lockfile import parse_lockfile
+
+            branch_lf = parse_lockfile(lockfile_raw)
+            if branch_lf.mc:
+                overlay["minecraft_version"] = branch_lf.mc
+            loader_id = (branch_lf.loader.id or "").strip().lower()
+            if loader_id in ServerType.known_types():
+                overlay["server_type"] = loader_id
 
     return overlay
 
