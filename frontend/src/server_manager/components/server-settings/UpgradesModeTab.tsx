@@ -6,6 +6,7 @@ import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { SafeUpgradeWizardModal } from "@/server_manager/components/p55/SafeUpgradeWizardModal";
 import { ServerP55SettingsCard } from "@/server_manager/components/p55/ServerP55SettingsCard";
 import { ServerModeConversionCard } from "@/server_manager/components/ServerModeConversionCard";
+import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { formatUpgradeStatus } from "@/server_manager/utils/versioningFormat";
@@ -31,6 +32,9 @@ export function UpgradesModeTab({
   onChangeVersionConsumed,
 }: UpgradesModeTabProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
+  const branchCtx = useServerBranchContext();
+  const activeBranch = branchCtx?.gitBacked ? branchCtx.branch : "main";
+  const isNonMainBranch = Boolean(branchCtx?.gitBacked && activeBranch !== "main");
   const [isDrawerOpen, setIsDrawerOpen] = useState(
     Boolean(initialChangeVersionOpen && canWrite),
   );
@@ -83,6 +87,14 @@ export function UpgradesModeTab({
               <h3 className="text-sm font-bold text-text-primary">
                 Server Version &amp; Loader
               </h3>
+              {isNonMainBranch && (
+                <span
+                  data-testid="upgrades-active-branch-pill"
+                  className="inline-flex items-center rounded-full border border-status-info-border bg-status-info-bg px-2 py-0.5 font-mono text-[10px] font-semibold text-status-info"
+                >
+                  Branch: {activeBranch}
+                </span>
+              )}
             </div>
             <p className="text-xs text-text-muted">
               Plan a Minecraft version or loader change with plugin compatibility
@@ -153,7 +165,7 @@ export function UpgradesModeTab({
       />
 
       <SafeUpgradeWizardModal
-        key={serverId}
+        key={`${serverId}:${activeBranch}`}
         serverId={serverId}
         isOpen={isDrawerOpen}
         onClose={() => setIsDrawerOpen(false)}

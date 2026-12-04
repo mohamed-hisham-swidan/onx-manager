@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Banner } from "@/components/ui/Banner";
 import { Button } from "@/components/ui/Button";
@@ -533,8 +534,32 @@ function SafeUpgradeWizardModalInner({
   onApplied,
 }: SafeUpgradeWizardModalProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const branchCtx = useServerBranchContext();
+  const activeBranch = branchCtx?.gitBacked ? branchCtx.branch : "main";
+  const isGitAdvanced =
+    serverMode === "advanced" && Boolean(branchCtx?.gitBacked);
+
+  const branchesQuery = useQuery({
+    queryKey: queryKeys.versioning.branches(serverId),
+    queryFn: async () => api.getServerBranches?.(serverId) ?? [],
+    enabled:
+      isGitAdvanced &&
+      activeBranch !== "main" &&
+      typeof api.getServerBranches === "function" &&
+      Boolean(serverId),
+    staleTime: 10_000,
+    retry: false,
+  });
+  const activeBranchInfo =
+    (branchesQuery.data ?? []).find((b) => b.name === activeBranch) ?? null;
+  const activeBranchOnline = Boolean(
+    activeBranchInfo &&
+      (activeBranchInfo.runtime_status === "running" ||
+        activeBranchInfo.runtime_status === "starting" ||
+        activeBranchInfo.worktree_locked),
+  );
 
   const initialLoader = useMemo(
     () => resolveInitialLoader(serverType),
@@ -637,12 +662,27 @@ function SafeUpgradeWizardModalInner({
     () => readDismissedOutcomeKeys(serverId),
   );
 
+  const upgradeTargetsMain = upgrade
+    ? upgrade.targets_main !== false
+    : activeBranch === "main";
+  const upgradeInPlace = upgrade
+    ? Boolean(upgrade.in_place)
+    : activeBranch !== "main" && !activeBranchOnline;
+  const upgradeSourceBranch = upgrade?.source_branch ?? activeBranch;
+
   // Hydrate an active non-terminal run from backend state when reopening the panel
   const activeRun = upgradesQuery.data?.active_upgrade ?? null;
+  const activeRunMatchesBranch =
+    !activeRun ||
+    activeRun.status === "active_pinned" ||
+    !branchCtx?.gitBacked ||
+    (activeRun.source_branch ?? "main") === activeBranch ||
+    activeRun.upgrade_branch === activeBranch;
   if (
     !startedFresh &&
     !upgrade &&
     activeRun &&
+    activeRunMatchesBranch &&
     !TERMINAL_UPGRADE_STATUSES.has(activeRun.status) &&
     hydratedRunId !== activeRun.id
   ) {
@@ -819,6 +859,7 @@ function SafeUpgradeWizardModalInner({
         target_loader_id: targetLoaderId,
         target_loader_version: targetLoaderVersion.trim(),
         staged_pack_id: stagedPackId ?? null,
+        ...(branchCtx?.gitBacked ? { branch: branchCtx.branch } : {}),
         excluded_paths: excludedPaths,
         keep_paths: keepPaths,
         version_types: effectiveVersionTypes,
@@ -851,6 +892,7 @@ function SafeUpgradeWizardModalInner({
         target_loader_id: targetLoaderId,
         target_loader_version: targetLoaderVersion.trim(),
         staged_pack_id: stagedPackId ?? null,
+        ...(branchCtx?.gitBacked ? { branch: branchCtx.branch } : {}),
         excluded_paths: excludedPaths,
         keep_paths: keepPaths,
         version_types: effectiveVersionTypes,
@@ -975,7 +1017,19 @@ function SafeUpgradeWizardModalInner({
       setUpgrade(response.upgrade);
       setRuntime(response.runtime);
       invalidateUpgradeQueries();
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.versioning.branches(serverId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.servers.detail(serverId),
+      });
       if (response.upgrade.upgrade_branch) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.servers.detail(
+            serverId,
+            response.upgrade.upgrade_branch,
+          ),
+        });
         void queryClient.invalidateQueries({
           queryKey: queryKeys.versioning.branchRuntime(
             serverId,
@@ -986,6 +1040,16 @@ function SafeUpgradeWizardModalInner({
       if (response.upgrade.status === "needs_resolution") {
         setNotice(
           "Three-way merge conflicts must be resolved before the test can start.",
+        );
+      } else if (
+        response.upgrade.targets_main === false &&
+        response.upgrade.upgrade_branch
+      ) {
+        const targetBranch = response.upgrade.upgrade_branch;
+        branchCtx?.setBranch(targetBranch);
+        onClose();
+        navigate(
+          `/servers/${serverId}/console?branch=${encodeURIComponent(targetBranch)}`,
         );
       } else {
         setNotice(
@@ -1014,7 +1078,8 @@ function SafeUpgradeWizardModalInner({
     setPrepareError(null);
     try {
       const targetBranch = upgrade.upgrade_branch;
-      if (targetBranch) {
+      const isInPlace = Boolean(upgrade.in_place);
+      if (targetBranch && !isInPlace) {
         if (branchCtx?.branch === targetBranch) {
           branchCtx.setBranch("main");
         }
@@ -1480,13 +1545,34 @@ function SafeUpgradeWizardModalInner({
                   : step === 2
                     ? "Compatibility matrix"
                     : serverMode === "advanced"
-                      ? "Test branch & live merge"
+                      ? upgradeTargetsMain
+                        ? "Test branch & live merge"
+                        : upgradeInPlace
+                          ? `Upgrade branch "${upgradeSourceBranch}" in-place`
+                          : `Stage off "${upgradeSourceBranch}"`
                       : "Backup, upgrade & Health Gate"}
               </span>
             </div>
 
             {step === 1 && (
               <div className="space-y-4">
+                {isGitAdvanced && activeBranch !== "main" && (
+                  <div data-testid="upgrade-branch-policy-banner">
+                    <Banner
+                      variant={activeBranchOnline ? "warning" : "info"}
+                      title={
+                        activeBranchOnline
+                          ? `Running branch protected: ${activeBranch} (online)`
+                          : `In-place branch upgrade: ${activeBranch} (offline)`
+                      }
+                      description={
+                        activeBranchOnline
+                          ? `Because "${activeBranch}" is currently running, ONX will spawn a new upgrade-* staging branch off it and boot an isolated container. Production main will not be touched.`
+                          : `"${activeBranch}" is offline. Upgrading will commit directly onto "${activeBranch}" and boot its isolated container with a fresh export. Production main will not be touched.`
+                      }
+                    />
+                  </div>
+                )}
                 {initialLoader.isUnsupportedSource && (
                   <Banner
                     variant="warning"
@@ -2023,23 +2109,45 @@ function SafeUpgradeWizardModalInner({
 
                 {serverMode === "advanced" ? (
                   <div className="space-y-4">
-                    <div className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3">
+                    <div
+                      data-testid={
+                        upgradeTargetsMain
+                          ? "main-upgrade-test-card"
+                          : "branch-scoped-upgrade-card"
+                      }
+                      className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3"
+                    >
                       <SectionHeader
-                        title="Step 3A: Isolated Branch & Disposable World Test"
-                        subtitle="Prepare a selectable upgrade branch and test container on a separate host port set before touching main."
+                        title={
+                          upgradeTargetsMain
+                            ? "Step 3A: Isolated Branch & Disposable World Test"
+                            : upgradeInPlace
+                              ? `Upgrade Branch "${upgrade.upgrade_branch ?? upgradeSourceBranch}" In-Place`
+                              : `Create Staging Branch off "${upgradeSourceBranch}" & Start Test`
+                        }
+                        subtitle={
+                          upgradeTargetsMain
+                            ? "Prepare a selectable upgrade branch and test container on a separate host port set before touching main."
+                            : upgradeInPlace
+                              ? "Commits the new Minecraft version, loader, and addons directly onto this offline branch and boots its isolated container without touching main."
+                              : `Spawns a new upgrade-${upgrade.target_mc} staging branch off "${upgradeSourceBranch}" to protect the running branch without touching main.`
+                        }
                       />
                       <div className="flex flex-wrap items-center gap-2">
                         <Button
                           type="button"
                           data-testid="prepare-upgrade-test-btn"
-                          variant="secondary"
+                          variant={upgradeTargetsMain ? "secondary" : "primary"}
                           icon="server"
                           loading={isPreparing}
                           disabled={hasBlockers}
                           onClick={handlePrepareTest}
                         >
-                          Prepare upgrade-{upgrade.target_mc} Branch &amp; Start
-                          Test
+                          {upgradeTargetsMain
+                            ? `Prepare upgrade-${upgrade.target_mc} Branch & Start Test`
+                            : upgradeInPlace
+                              ? `Upgrade Branch "${upgrade.upgrade_branch ?? upgradeSourceBranch}" & Boot Test`
+                              : `Create Staging Branch off "${upgradeSourceBranch}" & Boot Test`}
                         </Button>
                         {upgrade.upgrade_branch && (
                           <span className="font-mono text-[11px] text-text-secondary">
@@ -2058,11 +2166,19 @@ function SafeUpgradeWizardModalInner({
                               variant="primary"
                               icon="terminal"
                               onClick={() => {
-                                branchCtx.setBranch(upgrade.upgrade_branch!);
+                                const target = upgrade.upgrade_branch!;
+                                branchCtx.setBranch(target);
                                 onClose();
+                                if (!upgradeTargetsMain) {
+                                  navigate(
+                                    `/servers/${serverId}/console?branch=${encodeURIComponent(target)}`,
+                                  );
+                                }
                               }}
                             >
-                              Switch to Branch &amp; Inspect
+                              {upgradeTargetsMain
+                                ? "Switch to Branch & Inspect"
+                                : "Open Branch Console"}
                             </Button>
                           )}
                           <Button
@@ -2075,7 +2191,7 @@ function SafeUpgradeWizardModalInner({
                             disabled={isOperationInFlight}
                             onClick={handleDiscardTest}
                           >
-                            Discard Test
+                            {upgradeInPlace ? "Discard Plan" : "Discard Test"}
                           </Button>
                         </div>
                       )}
@@ -2139,6 +2255,7 @@ function SafeUpgradeWizardModalInner({
                       )}
                     </div>
 
+                    {upgradeTargetsMain && (
                     <div className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3">
                       <SectionHeader
                         title="Step 3B: Apply to Live (main)"
@@ -2193,6 +2310,7 @@ function SafeUpgradeWizardModalInner({
                             : "Apply to Live (main)"}
                       </Button>
                     </div>
+                    )}
                   </div>
                 ) : (
                   <div className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3">

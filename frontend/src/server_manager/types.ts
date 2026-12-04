@@ -1512,6 +1512,12 @@ export interface CompatibilityMatrixPayload {
     detail?: string | null;
   }>;
   health_gate_warnings?: string[];
+  branch_policy?: {
+    source_branch: string;
+    target_branch: string | null;
+    in_place: boolean;
+    targets_main: boolean;
+  };
 }
 
 export interface PlanUpgradeRequest {
@@ -1520,6 +1526,7 @@ export interface PlanUpgradeRequest {
   target_loader_version: string;
   target_lec_key?: string | null;
   staged_pack_id?: string | null;
+  branch?: string | null;
   excluded_paths?: string[];
   keep_paths?: string[];
   version_types?: Array<"release" | "beta" | "alpha">;
@@ -1560,6 +1567,9 @@ export interface ServerUpgradeResponse {
   target_loader_version: string;
   target_lec_key: string | null;
   upgrade_branch: string | null;
+  source_branch?: string;
+  in_place?: boolean;
+  targets_main?: boolean;
   operation_id: string | null;
   journal_id: string | null;
   previous_main_sha: string | null;

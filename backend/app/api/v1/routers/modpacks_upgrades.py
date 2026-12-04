@@ -93,6 +93,7 @@ from app.modules.versioning.application.modpack_upgrade_service import (
     ModpackUpgradeService,
     _install_plan_from_dict,
     _write_safe_file,
+    extract_upgrade_branch_policy,
 )
 from app.modules.versioning.application.refresh_orchestrator import (
     LiveRefreshService,
@@ -822,6 +823,7 @@ def _upgrade_to_response(row: Any) -> ServerUpgradeResponse:
         and isinstance(updated_at, datetime)
         and (now - updated_at) >= _REMINDER_OVERDUE_DELTA
     )
+    policy = extract_upgrade_branch_policy(getattr(row, "matrix_json", None))
     return ServerUpgradeResponse(
         id=str(row.id),
         server_id=str(row.server_id),
@@ -836,6 +838,9 @@ def _upgrade_to_response(row: Any) -> ServerUpgradeResponse:
         target_loader_version=str(row.target_loader_version),
         target_lec_key=row.target_lec_key,
         upgrade_branch=row.upgrade_branch,
+        source_branch=policy["source_branch"],
+        in_place=bool(policy["in_place"]),
+        targets_main=bool(policy["targets_main"]),
         operation_id=row.operation_id,
         journal_id=row.journal_id,
         previous_main_sha=row.previous_main_sha,
@@ -3353,6 +3358,7 @@ async def plan_server_upgrade(
             id=body.target_loader_id, version=body.target_loader_version
         ),
         mode=server_mode,
+        branch=body.branch,
         server_root=server_root,
         target_install_plan=target_install_plan,
         target_lec_key=body.target_lec_key,
@@ -3648,7 +3654,12 @@ async def apply_server_upgrade(
         extra_hosts = _server_allowlist(server)
         server_mode = str(getattr(srv, "mode", "simple") or "simple").lower()
         raw_root: str | None = str(srv.root_path) if srv.root_path else None
+        server_provider = srv.provider
+        memory_max_mb = srv.memory_max_mb
+        cpu_cores = srv.cpu_cores
+        max_branch_runs = srv.max_concurrent_branch_runs
         jvm_args = str(srv.java_args or "")
+        startup_jar = str(srv.startup_jar or "server.jar")
         orig_mc = str(getattr(srv, "minecraft_version", "") or "")
         orig_loader = str(getattr(srv, "server_type", "") or "")
 
@@ -3660,6 +3671,9 @@ async def apply_server_upgrade(
     row = cast(Any, await upgrade_service._upgrade_repo.get(upgrade_id))
     if row is None or str(row.server_id) != server_id:
         raise NotFoundError(f"Server upgrade '{upgrade_id}' not found")
+    branch_policy = extract_upgrade_branch_policy(row.matrix_json)
+    targets_main = bool(branch_policy["targets_main"])
+    in_place_branch_upgrade = bool(branch_policy["in_place"])
 
     actor_id = _actor_id_from_user(current_user)
     op_service = get_operation_service(event_bus)
@@ -3769,7 +3783,7 @@ async def apply_server_upgrade(
             current_step_id = next_step_id
             with contextlib.suppress(Exception):
                 await op_service.start_step(op.id, next_step_id)
-            if next_step_id == "HEALTH_GATE" and not identity_updated:
+            if next_step_id == "HEALTH_GATE" and not identity_updated and targets_main:
                 # Reflect target MC/loader right before Health Gate boot so Docker
                 # selects the exact target Java runtime (e.g. Java 21 or Java 25).
                 await _set_server_runtime_identity(
@@ -3833,6 +3847,111 @@ async def apply_server_upgrade(
             resolved_bytes = {
                 k: v.encode("utf-8") for k, v in req.resolved_conflicts.items()
             }
+
+            if server_mode == "advanced" and not targets_main:
+                branch_label = str(
+                    row.upgrade_branch or branch_policy["source_branch"]
+                )
+                if in_place_branch_upgrade:
+                    await _emit_log(
+                        f"Upgrading offline branch '{branch_label}' in-place "
+                        f"to {target_label}..."
+                    )
+                else:
+                    await _emit_log(
+                        f"Creating isolated upgrade branch off "
+                        f"'{branch_policy['source_branch']}' for {target_label}..."
+                    )
+                try:
+                    prepared_branch = await upgrade_service.prepare_advanced_upgrade_branch(
+                        upgrade_id,
+                        server_root=server_root,
+                        target_overrides=target_overrides,
+                        resolved_conflicts=resolved_bytes,
+                        extra_allowed_hosts=extra_hosts,
+                        on_log=_emit_log,
+                        on_progress=_record_prepare_progress,
+                    )
+                except TypeError:
+                    prepared_branch = await upgrade_service.prepare_advanced_upgrade_branch(
+                        upgrade_id,
+                        server_root=server_root,
+                        target_overrides=target_overrides,
+                        resolved_conflicts=resolved_bytes,
+                        extra_allowed_hosts=extra_hosts,
+                    )
+                prepared_any = cast(Any, prepared_branch)
+                await event_bus.publish(
+                    UpgradeBranchPreparedEvent(
+                        server_id=server_id,
+                        upgrade_id=upgrade_id,
+                        branch_name=str(prepared_any.upgrade_branch or ""),
+                        target_mc=str(prepared_any.target_mc),
+                        status=str(prepared_any.status),
+                        commit_sha=(
+                            str(prepared_any.target_main_sha)
+                            if prepared_any.target_main_sha
+                            else None
+                        ),
+                        actor_type="user",
+                        actor_id=actor_id,
+                    )
+                )
+                if str(prepared_any.status) == "needs_resolution":
+                    await op_service.complete_step(op.id, current_step_id)
+                    await op_service.complete_operation(op.id)
+                    return _upgrade_to_response(prepared_any)
+
+                await _advance_stage("STAGE_FILES")
+                if upgrade_service._branch_runtime_service is not None:
+                    await _advance_stage("HEALTH_GATE")
+                    branch_start_kwargs: dict[str, Any] = {
+                        "server_provider": server_provider,
+                        "allow_public_test_join": False,
+                        "requested_memory_mb": memory_max_mb,
+                        "requested_cpu_cores": cpu_cores or None,
+                        "max_concurrent_branch_runs": max_branch_runs,
+                        "jvm_args": jvm_args,
+                        "startup_jar": startup_jar,
+                        "check_os_ports": True,
+                    }
+                    start_res = await upgrade_service.start_advanced_upgrade_test(
+                        upgrade_id,
+                        server_root=server_root,
+                        start_request_kwargs=branch_start_kwargs,
+                    )
+                    await event_bus.publish(
+                        UpgradeTestStartedEvent(
+                            server_id=server_id,
+                            upgrade_id=upgrade_id,
+                            branch_name=str(prepared_any.upgrade_branch or ""),
+                            runtime_id=start_res.runtime_id,
+                            data_template_id=start_res.data_template_id,
+                            actor_type="user",
+                            actor_id=actor_id,
+                        )
+                    )
+
+                await _advance_stage("FINALIZE")
+                updated = cast(
+                    Any,
+                    await upgrade_service._upgrade_repo.update_status(
+                        upgrade_id,
+                        "confirmed",
+                        confirmed_at=_utcnow(),
+                        pinned_until_confirm=False,
+                        health_gate_passed=True,
+                        error_code=None,
+                        error_message=None,
+                    ),
+                )
+                await _emit_log(
+                    f"Branch '{updated.upgrade_branch}' upgraded to {target_label} "
+                    "(main untouched)."
+                )
+                await op_service.complete_step(op.id, current_step_id)
+                await op_service.complete_operation(op.id)
+                return _upgrade_to_response(updated)
 
             if server_mode == "advanced":
                 if (
@@ -4153,7 +4272,15 @@ async def rollback_server_upgrade(
     if updated is None:
         raise NotFoundError(f"Server upgrade '{upgrade_id}' not found")
 
-    if had_journal and bool(updated.source_mc) and bool(updated.source_loader_id):
+    rollback_policy = extract_upgrade_branch_policy(
+        getattr(updated, "matrix_json", None)
+    )
+    if (
+        had_journal
+        and bool(rollback_policy["targets_main"])
+        and bool(updated.source_mc)
+        and bool(updated.source_loader_id)
+    ):
         async with database.session_factory() as session:
             srv = await _load_server(session, server_id)
             writable_srv = cast(Any, srv)

@@ -1220,7 +1220,11 @@ describe("SafeUpgradeWizardModal", () => {
     await waitFor(() => {
       expect(mockApi.stopBranchRun).toHaveBeenCalledWith("srv-p55", "upgrade-1.21.4", {});
       expect(mockApi.destroyBranchRun).toHaveBeenCalledWith("srv-p55", "upgrade-1.21.4", {});
-      expect(mockApi.deleteServerBranch).toHaveBeenCalledWith("srv-p55", "upgrade-1.21.4");
+      expect(mockApi.deleteServerBranch).toHaveBeenCalledWith(
+        "srv-p55",
+        "upgrade-1.21.4",
+        { force: true },
+      );
     });
 
     // 3. Downgrade warning shown on Step 1 when target MC < current MC (1.21.4 -> 1.20.4)

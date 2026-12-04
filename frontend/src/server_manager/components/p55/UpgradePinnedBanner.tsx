@@ -116,7 +116,12 @@ function isTerminalOutcomeExpired(
   return now - timestamp > TERMINAL_OUTCOME_MAX_AGE_MS;
 }
 
-function describeNonPinnedStatus(status: string, upgradeBranch: string | null): string {
+function describeNonPinnedStatus(
+  status: string,
+  upgradeBranch: string | null,
+  targetsMain: boolean = true,
+  inPlace: boolean = false,
+): string {
   switch (status) {
     case "applying":
       return "Applying version change behind backup + Health Gate safeguards…";
@@ -127,13 +132,28 @@ function describeNonPinnedStatus(status: string, upgradeBranch: string | null): 
     case "needs_resolution":
       return "Action needed: merge conflicts must be resolved before test/apply.";
     case "staging":
+      if (!targetsMain) {
+        return upgradeBranch
+          ? `Branch "${upgradeBranch}" prepared — inspect Console & Plugins (main untouched).`
+          : "Branch upgrade prepared — inspect Console & Plugins (main untouched).";
+      }
       return "Test branch ready — start the container below to test, or apply directly.";
     case "testing":
+      if (!targetsMain) {
+        if (inPlace && upgradeBranch) {
+          return `Branch "${upgradeBranch}" upgraded and running — inspect Console & Plugins, or Dismiss when done (main untouched).`;
+        }
+        return upgradeBranch
+          ? `Staging branch "${upgradeBranch}" running — inspect Console & Plugins, or Discard when done (main untouched).`
+          : "Staging branch container running — inspect Console & Plugins, or Discard when done (main untouched).";
+      }
       return upgradeBranch
         ? `Test container running on ${upgradeBranch} — inspect Console & Plugins, then Apply to Live or Discard.`
         : "Test container running — inspect Console & Plugins, then Apply to Live or Discard.";
     default:
-      return "Version change plan is ready — resume to test on an isolated branch or apply live.";
+      return targetsMain
+        ? "Version change plan is ready — resume to test on an isolated branch or apply live."
+        : "Branch version change plan is ready — resume to upgrade this branch (main untouched).";
   }
 }
 
@@ -362,10 +382,13 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
 
   if (!isPinned) {
     const needsAttention = ATTENTION_STATUSES.has(active.status);
+    const targetsMain = active.targets_main !== false;
+    const isInPlace = Boolean(active.in_place);
     const canApplyDirect =
-      active.status === "staging" ||
-      active.status === "testing" ||
-      active.status === "ready";
+      targetsMain &&
+      (active.status === "staging" ||
+        active.status === "testing" ||
+        active.status === "ready");
     const onUpgradeBranch = Boolean(
       active.upgrade_branch && branchCtx?.branch === active.upgrade_branch,
     );
@@ -415,7 +438,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
           throw new Error("Upgrade discard endpoint is unavailable.");
         }
         const targetBranch = active.upgrade_branch;
-        if (targetBranch) {
+        if (targetBranch && !isInPlace) {
           if (branchCtx?.branch === targetBranch) {
             branchCtx.setBranch("main");
           }
@@ -480,9 +503,9 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
         toast(
           "success",
           "Upgrade plan discarded",
-          targetBranch
+          targetBranch && !isInPlace
             ? `Cleaned up branch "${targetBranch}" and abandoned the pending plan.`
-            : "Abandoned the pending version change plan.",
+            : "Dismissed the pending version change plan.",
         );
       } catch (error) {
         const msg = errorMessage(error);
@@ -510,7 +533,12 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                 }…`
               : " — Preparing…"
           }`
-        : describeNonPinnedStatus(active.status, active.upgrade_branch);
+        : describeNonPinnedStatus(
+            active.status,
+            active.upgrade_branch,
+            targetsMain,
+            isInPlace,
+          );
 
     return (
       <div

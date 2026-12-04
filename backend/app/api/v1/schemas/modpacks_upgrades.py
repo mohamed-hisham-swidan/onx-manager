@@ -170,6 +170,25 @@ class ModpackInspectResponse(BaseResponse):
     plan: dict[str, Any]
 
 
+def _validate_optional_branch(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if (
+        stripped.startswith("-")
+        or stripped.startswith("/")
+        or stripped.endswith("/")
+        or stripped.endswith(".")
+        or ".." in stripped
+        or "@{" in stripped
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch in " ~^:?*[]\\" for ch in stripped)
+    ):
+        raise ValueError(f"Invalid branch name: {stripped!r}")
+    return stripped
+
+
 class ModpackInstallRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -183,22 +202,7 @@ class ModpackInstallRequest(BaseModel):
     @field_validator("branch")
     @classmethod
     def _validate_branch(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip()
-        if not stripped:
-            return None
-        if (
-            stripped.startswith("-")
-            or stripped.startswith("/")
-            or stripped.endswith("/")
-            or stripped.endswith(".")
-            or ".." in stripped
-            or "@{" in stripped
-            or any(ord(ch) < 32 or ord(ch) == 127 or ch in " ~^:?*[]\\" for ch in stripped)
-        ):
-            raise ValueError(f"Invalid branch name: {stripped!r}")
-        return stripped
+        return _validate_optional_branch(value)
 
     @field_validator("lec_key")
     @classmethod
@@ -230,12 +234,18 @@ class PlanUpgradeRequest(BaseModel):
     target_loader_version: str = Field(..., min_length=1, max_length=64)
     target_lec_key: str | None = Field(default=None, min_length=3, max_length=256)
     staged_pack_id: str | None = Field(default=None, min_length=1, max_length=64)
+    branch: str | None = Field(default=None, min_length=1, max_length=128)
     excluded_paths: list[str] = Field(default_factory=list, max_length=500)
     keep_paths: list[str] = Field(default_factory=list, max_length=500)
     version_types: list[Literal["release", "beta", "alpha"]] = Field(
         default_factory=lambda: ["release"], min_length=1, max_length=3
     )
     verify_public_network: bool | None = None
+
+    @field_validator("branch")
+    @classmethod
+    def _validate_branch(cls, value: str | None) -> str | None:
+        return _validate_optional_branch(value)
 
     @field_validator("target_lec_key")
     @classmethod
@@ -287,6 +297,9 @@ class ServerUpgradeResponse(BaseResponse):
     target_loader_version: str
     target_lec_key: str | None = None
     upgrade_branch: str | None = None
+    source_branch: str = "main"
+    in_place: bool = False
+    targets_main: bool = True
     operation_id: str | None = None
     journal_id: str | None = None
     previous_main_sha: str | None = None

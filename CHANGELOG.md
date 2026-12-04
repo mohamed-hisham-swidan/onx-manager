@@ -40,4 +40,5 @@ Initial public release of **ONX Manager**.
   - Copy the Purpur LEC `libraries/` tree during clean export alongside `cache/` and `versions/`.
   - Keep `HEALTH_GATE` active until verification succeeds (never advancing to `FINALIZE` on failure) and guard `OperationStepper` so steps with any failed health check always render as `FAILED`.
   - Synchronize `.onx/worktrees/main`, `host-state/server-meta/<sid>/onx-jars.lock.json`, and live `onx-jars.lock.json` back to `prev_sha` when rolling back `refs/heads/main`.
+  - **Branch-Aware Upgrade Target Policy & Per-Branch Isolation**: Isolate each Advanced Mode branch's Minecraft version, loader, and addons from its own lockfile; upgrade offline non-`main` branches directly in-place while protecting `main` and online branches via isolated `upgrade-*` staging branches; surface structured dirty-worktree merge recovery actions and force-delete support for unmerged branches.
 

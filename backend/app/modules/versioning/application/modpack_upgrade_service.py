@@ -37,6 +37,7 @@ from app.core.allowlist import (
     validate_canonical_relpath,
 )
 from app.core.exceptions import (
+    BranchRuntimeActiveError,
     ConflictError,
     DownloadError,
     DownloadTimeoutError,
@@ -115,7 +116,9 @@ from app.modules.versioning.infrastructure.git_save_commit import GitSaveCommitS
 from app.modules.versioning.infrastructure.lec_builder import LecBuilder
 from app.modules.versioning.infrastructure.lec_store import LecStore
 from app.modules.versioning.infrastructure.models import (
+    ServerBranchModel,
     ServerDataTemplateModel,
+    ServerRuntimeModel,
     ServerUpgradeModel,
 )
 from app.modules.versioning.infrastructure.modpack_parser import (
@@ -147,6 +150,31 @@ def _utcnow() -> datetime:
 def _sanitize_upgrade_slug(raw: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", str(raw).strip()).strip("-.")
     return (cleaned or "target")[:64]
+
+
+def extract_upgrade_branch_policy(
+    matrix_json: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Read the persisted branch-upgrade target policy from ``matrix_json``."""
+    raw = matrix_json.get("branch_policy") if isinstance(matrix_json, Mapping) else None
+    if isinstance(raw, Mapping):
+        source_branch = str(raw.get("source_branch") or "main").strip() or "main"
+        target_raw = raw.get("target_branch")
+        target_branch = str(target_raw).strip() if target_raw else None
+        in_place = bool(raw.get("in_place", False))
+        targets_main = bool(raw.get("targets_main", source_branch == "main"))
+        return {
+            "source_branch": source_branch,
+            "target_branch": target_branch,
+            "in_place": in_place,
+            "targets_main": targets_main,
+        }
+    return {
+        "source_branch": "main",
+        "target_branch": None,
+        "in_place": False,
+        "targets_main": True,
+    }
 
 
 def _install_plan_file_from_dict(item: Mapping[str, Any]) -> InstallPlanFile:
@@ -661,6 +689,68 @@ class ModpackUpgradeService:
             return host_lf
         raise NotFoundError(f"Lockfile not found on main for server '{server_id}'")
 
+    def _read_branch_lockfile(
+        self,
+        server_id: str,
+        server_root: str | Path | None,
+        branch_name: str = "main",
+    ) -> LockfileV21:
+        target = (branch_name or "main").strip() or "main"
+        if target == "main":
+            return self._read_main_lockfile(server_id, server_root)
+        if server_root is None:
+            raise NotFoundError(
+                f"Lockfile not found on branch '{target}' for server '{server_id}'"
+            )
+        branch = self._git_branch_service.get_branch(server_id, server_root, target)
+        if branch is None:
+            raise NotFoundError(f"Branch '{target}' not found for server '{server_id}'")
+        if branch.worktree_path is not None:
+            lock_path = branch.worktree_path / "onx-jars.lock.json"
+            if lock_path.is_file() and not lock_path.is_symlink():
+                return parse_lockfile(lock_path.read_bytes())
+        runner = self._git_branch_service.open_runner(
+            server_id, validate_server_root(server_root)
+        )
+        res = runner.run("show", f"refs/heads/{target}:onx-jars.lock.json", check=False)
+        if res.returncode == 0 and res.stdout:
+            return parse_lockfile(res.stdout.encode("utf-8"))
+        raise NotFoundError(
+            f"Lockfile not found on branch '{target}' for server '{server_id}'"
+        )
+
+    async def _is_branch_online_or_locked(
+        self,
+        server_id: str,
+        server_root: str | Path | None,
+        branch_name: str,
+    ) -> bool:
+        if server_root is not None:
+            git_info = self._git_branch_service.get_branch(
+                server_id, server_root, branch_name
+            )
+            if git_info is not None and getattr(git_info, "worktree_locked", False):
+                return True
+        if self._session_factory is not None:
+            async with self._session_factory() as session:
+                br_stmt = select(ServerBranchModel).where(
+                    ServerBranchModel.server_id == server_id,
+                    ServerBranchModel.name == branch_name,
+                )
+                br_row = (await session.execute(br_stmt)).scalar_one_or_none()
+                if br_row is not None:
+                    rt_status = str(getattr(br_row, "runtime_status", "") or "").lower()
+                    if rt_status in {"running", "starting"}:
+                        return True
+                rt_stmt = select(ServerRuntimeModel.id).where(
+                    ServerRuntimeModel.server_id == server_id,
+                    ServerRuntimeModel.branch_name == branch_name,
+                    ServerRuntimeModel.status.in_(("running", "starting")),
+                )
+                if (await session.execute(rt_stmt)).first() is not None:
+                    return True
+        return False
+
     async def plan_upgrade(
         self,
         server_id: str,
@@ -668,6 +758,7 @@ class ModpackUpgradeService:
         target_mc: str,
         target_loader: LoaderRef,
         mode: str | None = None,
+        branch: str | None = None,
         server_root: str | Path | None = None,
         target_install_plan: InstallPlan | None = None,
         target_lec_key: str | None = None,
@@ -695,6 +786,30 @@ class ModpackUpgradeService:
                 )
         resolved_mode = await self._resolve_server_mode(segment, mode)
 
+        source_branch = "main"
+        in_place = False
+        targets_main = True
+        pre_upgrade_branch: str | None = None
+
+        if resolved_mode == "advanced":
+            source_branch = (branch or "main").strip() or "main"
+            if source_branch != "main":
+                if server_root is not None:
+                    git_info = self._git_branch_service.get_branch(
+                        segment, server_root, source_branch
+                    )
+                    if git_info is None:
+                        raise NotFoundError(
+                            f"Branch '{source_branch}' not found for server '{segment}'"
+                        )
+                targets_main = False
+                is_live = await self._is_branch_online_or_locked(
+                    segment, server_root, source_branch
+                )
+                if not is_live:
+                    in_place = True
+                    pre_upgrade_branch = source_branch
+
         if current_lockfile is None:
             if resolved_mode == "simple":
                 if ensure_baseline_fn is not None:
@@ -707,7 +822,9 @@ class ModpackUpgradeService:
                         f"Authoritative host lockfile missing for Simple server '{segment}'"
                     )
             else:
-                current_lockfile = self._read_main_lockfile(segment, server_root)
+                current_lockfile = self._read_branch_lockfile(
+                    segment, server_root, source_branch
+                )
 
         matrix = await build_compatibility_matrix(
             current_lockfile,
@@ -756,6 +873,14 @@ class ModpackUpgradeService:
             reason="operator discarded upgrade plan (superseded by newer plan)",
         )
 
+        matrix_dict = matrix.to_dict()
+        matrix_dict["branch_policy"] = {
+            "source_branch": source_branch,
+            "target_branch": pre_upgrade_branch,
+            "in_place": in_place,
+            "targets_main": targets_main,
+        }
+
         row = await self._upgrade_repo.create(
             server_id=segment,
             mode=resolved_mode,
@@ -767,9 +892,10 @@ class ModpackUpgradeService:
             target_loader_id=target_loader.id,
             target_loader_version=target_loader.version,
             target_lec_key=effective_lec_key,
+            upgrade_branch=pre_upgrade_branch,
             operation_id=operation_id,
             plan_json=plan_dict,
-            matrix_json=matrix.to_dict(),
+            matrix_json=matrix_dict,
             manual_blockers_json=manual_blockers_list,
         )
         return row, matrix
@@ -804,11 +930,14 @@ class ModpackUpgradeService:
             modrinth_client=self._modrinth_client,
         )
 
+        policy = extract_upgrade_branch_policy(upgrade.matrix_json)
         if current_lockfile is None:
             if upgrade.mode == "simple":
                 current_lockfile = self._lockfile_service.read(upgrade.server_id)
             else:
-                current_lockfile = self._read_main_lockfile(upgrade.server_id, server_root)
+                current_lockfile = self._read_branch_lockfile(
+                    upgrade.server_id, server_root, policy["source_branch"]
+                )
         if current_lockfile is None:
             raise NotFoundError(
                 f"Current lockfile missing for server '{upgrade.server_id}'"
@@ -851,11 +980,14 @@ class ModpackUpgradeService:
         else:
             new_status = "planned"
 
+        updated_matrix_dict = matrix.to_dict()
+        updated_matrix_dict["branch_policy"] = policy
+
         return await self._upgrade_repo.update_status(
             upgrade_id,
             new_status,
             plan_json=cast(dict[str, Any], updated_plan.to_dict()),
-            matrix_json=matrix.to_dict(),
+            matrix_json=updated_matrix_dict,
             manual_blockers_json=[
                 cast(dict[str, Any], b.to_dict()) for b in updated_plan.manual_blockers
             ],
@@ -1393,8 +1525,14 @@ class ModpackUpgradeService:
         matrix = CompatibilityMatrix.from_dict(upgrade.matrix_json)
         matrix.assert_no_blockers()
 
+        policy = extract_upgrade_branch_policy(upgrade.matrix_json)
+        source_branch = policy["source_branch"]
+        in_place = bool(policy["in_place"])
+
         plan = _install_plan_from_dict(upgrade.plan_json) if upgrade.plan_json else None
-        current_lockfile = self._read_main_lockfile(upgrade.server_id, server_root)
+        current_lockfile = self._read_branch_lockfile(
+            upgrade.server_id, server_root, source_branch
+        )
 
         target_files = await self._ensure_cas_and_lec(
             matrix,
@@ -1411,49 +1549,92 @@ class ModpackUpgradeService:
             on_progress=on_progress,
         )
 
-        branch_name = upgrade.upgrade_branch
-        if not branch_name or "/" in branch_name:
-            slug = _sanitize_upgrade_slug(target_slug or upgrade.target_mc).lstrip("._-")
-            if not slug:
-                slug = "target"
-            base_branch = f"upgrade-{slug}"[:63].rstrip("._-")
-            branch_name = base_branch
-            suffix_idx = 0
-            while self._git_branch_service.get_branch(
+        if in_place:
+            branch_name = (upgrade.upgrade_branch or source_branch).strip()
+            if not branch_name or branch_name == "main":
+                raise ValidationError(
+                    "In-place upgrade cannot target 'main'",
+                    field="branch",
+                )
+            existing_branch = self._git_branch_service.get_branch(
                 upgrade.server_id, server_root, branch_name
-            ) is not None or await self._branch_row_exists(upgrade.server_id, branch_name):
-                suffix_idx += 1
-                short_tag = (
-                    re.sub(r"[^a-zA-Z0-9]", "", upgrade.id)[:4]
-                    if suffix_idx == 1
-                    else str(suffix_idx)
-                ) or str(suffix_idx)
-                branch_name = f"{base_branch[: 62 - len(short_tag)].rstrip('._-')}-{short_tag}"
-
-        existing_branch = self._git_branch_service.get_branch(
-            upgrade.server_id, server_root, branch_name
-        )
-        if existing_branch is None:
-            branch_info = self._git_branch_service.create_branch(
-                upgrade.server_id,
-                server_root,
-                branch_name,
-                start_point="main",
+            )
+            if existing_branch is None:
+                raise NotFoundError(
+                    f"Branch '{branch_name}' not found for server '{upgrade.server_id}'"
+                )
+            if await self._is_branch_online_or_locked(
+                upgrade.server_id, server_root, branch_name
+            ):
+                raise BranchRuntimeActiveError(
+                    f"Branch '{branch_name}' is currently online or locked. "
+                    "Stop the branch first or re-plan to spawn a new staging branch.",
+                    details={"branch": branch_name, "reason": "branch_runtime_active"},
+                )
+            branch_info = existing_branch
+            if branch_info.worktree_path is None:
+                raise ConflictError(f"Branch '{branch_name}' has no active worktree")
+            ours_source = branch_info.worktree_path
+            commit_message = (
+                f"Upgrade branch '{branch_name}' to "
+                f"{upgrade.target_loader_id} {upgrade.target_mc}"
             )
         else:
-            branch_info = existing_branch
+            branch_name = upgrade.upgrade_branch
+            if not branch_name or "/" in branch_name:
+                slug = _sanitize_upgrade_slug(target_slug or upgrade.target_mc).lstrip("._-")
+                if not slug:
+                    slug = "target"
+                base_branch = f"upgrade-{slug}"[:63].rstrip("._-")
+                branch_name = base_branch
+                suffix_idx = 0
+                while self._git_branch_service.get_branch(
+                    upgrade.server_id, server_root, branch_name
+                ) is not None or await self._branch_row_exists(
+                    upgrade.server_id, branch_name
+                ):
+                    suffix_idx += 1
+                    short_tag = (
+                        re.sub(r"[^a-zA-Z0-9]", "", upgrade.id)[:4]
+                        if suffix_idx == 1
+                        else str(suffix_idx)
+                    ) or str(suffix_idx)
+                    branch_name = (
+                        f"{base_branch[: 62 - len(short_tag)].rstrip('._-')}-{short_tag}"
+                    )
 
-        if branch_info.worktree_path is None:
-            raise ConflictError(f"Branch '{branch_name}' has no active worktree")
+            existing_branch = self._git_branch_service.get_branch(
+                upgrade.server_id, server_root, branch_name
+            )
+            if existing_branch is None:
+                branch_info = self._git_branch_service.create_branch(
+                    upgrade.server_id,
+                    server_root,
+                    branch_name,
+                    start_point=source_branch,
+                )
+            else:
+                branch_info = existing_branch
 
-        main_branch = self._git_branch_service.get_branch(
-            upgrade.server_id, server_root, "main"
-        )
-        ours_source = (
-            main_branch.worktree_path
-            if main_branch is not None and main_branch.worktree_path is not None
-            else branch_info.worktree_path
-        )
+            if branch_info.worktree_path is None:
+                raise ConflictError(f"Branch '{branch_name}' has no active worktree")
+
+            src_branch = self._git_branch_service.get_branch(
+                upgrade.server_id, server_root, source_branch
+            )
+            ours_source = (
+                src_branch.worktree_path
+                if src_branch is not None and src_branch.worktree_path is not None
+                else branch_info.worktree_path
+            )
+            commit_message = (
+                f"Prepare upgrade to {upgrade.target_mc}"
+                if source_branch == "main"
+                else (
+                    f"Prepare upgrade off '{source_branch}' to "
+                    f"{upgrade.target_loader_id} {upgrade.target_mc}"
+                )
+            )
         ours_files = _collect_class_b_from_dir(ours_source)
 
         merge_result = merge_upgrade_configs(
@@ -1489,11 +1670,18 @@ class ModpackUpgradeService:
         )
         _write_safe_file(worktree, "onx-jars.lock.json", dump_lockfile(target_lockfile))
 
+        updated_matrix_json = dict(upgrade.matrix_json)
+        updated_matrix_json["branch_policy"] = {
+            **policy,
+            "target_branch": branch_name,
+        }
+
         if merge_result.status == "needs_resolution":
             return await self._upgrade_repo.update_status(
                 upgrade_id,
                 "needs_resolution",
                 upgrade_branch=branch_name,
+                matrix_json=updated_matrix_json,
             )
 
         try:
@@ -1501,7 +1689,7 @@ class ModpackUpgradeService:
                 upgrade.server_id,
                 server_root,
                 branch_name,
-                f"Prepare upgrade to {upgrade.target_mc}",
+                commit_message,
                 strict_config_parse=False,
             )
             head_commit_id: str | None = commit_res.commit_id
@@ -1520,6 +1708,7 @@ class ModpackUpgradeService:
             "staging",
             upgrade_branch=branch_name,
             target_main_sha=head_commit_id,
+            matrix_json=updated_matrix_json,
             error_code=None,
             error_message=None,
         )
@@ -1788,6 +1977,13 @@ class ModpackUpgradeService:
     ) -> LiveRefreshResult:
         """Advanced Steps 8-11: discard test template, quiesce+backup BEFORE merge, gate."""
         upgrade = await self._require_upgrade(upgrade_id)
+        policy = extract_upgrade_branch_policy(upgrade.matrix_json)
+        if not policy["targets_main"]:
+            raise ValidationError(
+                "Branch-scoped upgrades cannot be applied directly to live 'main'. "
+                "Merge the branch into 'main' explicitly when ready.",
+                field="targets_main",
+            )
         if upgrade.status == "needs_resolution":
             raise MergeConflictError(
                 "Cannot apply upgrade to live while config conflicts remain unresolved"
