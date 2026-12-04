@@ -95,7 +95,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallDocker
 
 - **Linux / macOS:** Full feature set — Simple Mode + Advanced Mode (**Git & Versioning**), branch sandboxes, `.mrpack` and CurseForge `.zip` modpack installs, and **Change Version** with automatic rollback (Docker Desktop required on macOS).
 - **Windows:** Runs Simple Mode natively (**Docker Desktop** must be installed and running on Windows 10 22H2 build `19045+` or Windows 11 23H2 build `22631+`; Windows LTSC/LTSB editions are unsupported). **Advanced Mode (Git & Versioning) is POSIX-only (`Linux`/`macOS`) in `v0.1.0`** — Windows Advanced Mode is planned for **`v2`**, or you can use the Desktop App as a remote client to manage a Linux VPS with full Advanced Mode.
-- **Modpacks & Upcoming Milestones:** `.mrpack` and CurseForge `.zip` modpack installation works today (recommended in **Simple Mode**). A **dedicated Modpacks UI page** is planned for **`v1.1` / `v1.2`**, and **full Modpacks + Advanced Mode support** is planned for **`v2`** — see [Roadmap](docs/roadmap/ROADMAP.md).
+- **Modpacks & Upcoming Milestones:** `.mrpack` and CurseForge `.zip` modpack installation works today (recommended in **Simple Mode**). A **dedicated Modpacks UI page** is planned for **`v1.1` / `v1.2`**, and **full Modpacks + Advanced Mode support** is planned for **`v0.1.1`** — see [Roadmap](docs/roadmap/ROADMAP.md).
 
 ---
 
