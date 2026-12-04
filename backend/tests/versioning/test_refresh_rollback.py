@@ -3700,6 +3700,7 @@ class TestUpgradeDefectRegressions:
                 fencing_verifier=lambda: None,
             )
 
+    @_POSIX_ONLY
     async def test_d2_health_gate_failure_does_not_advance_to_finalize(
         self, refresh_env: RefreshTestEnv
     ) -> None:
