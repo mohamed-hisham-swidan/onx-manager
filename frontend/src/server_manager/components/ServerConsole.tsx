@@ -146,7 +146,7 @@ export function ServerConsole({
   const isConsoleChannelDegraded = useIsChannelDegraded(`server:${serverId}:console`);
   const operations = useOperationStore((s) => s.operations);
   const hasActiveHealthGateUpgrade = useMemo(() => {
-    if (isBranchMode) return false;
+    const targetBranch = isBranchMode ? branch : "main";
     return Object.values(operations).some((op) => {
       if (op.type !== "SERVER_UPGRADE" || op.target_id !== serverId) {
         return false;
@@ -159,17 +159,26 @@ export function ServerConsole({
       ) {
         return false;
       }
-      if (op.current_step_id === "HEALTH_GATE") return true;
-      return Boolean(
-        op.steps?.some(
-          (step) =>
-            step.step_id === "HEALTH_GATE" &&
-            (step.status === "IN_PROGRESS" ||
-              (step.status as string) === "RUNNING"),
-        ),
-      );
+      const hgStep = op.steps?.find((step) => step.step_id === "HEALTH_GATE");
+      const hgActive =
+        op.current_step_id === "HEALTH_GATE" ||
+        Boolean(
+          hgStep &&
+            (hgStep.status === "IN_PROGRESS" ||
+              (hgStep.status as string) === "RUNNING"),
+        );
+      if (!hgActive) return false;
+      if (isBranchMode) {
+        const opBranch =
+          (typeof hgStep?.context?.branch === "string" && hgStep.context.branch) ||
+          (typeof op.metadata?.branch === "string" && op.metadata.branch) ||
+          null;
+        return opBranch === targetBranch;
+      }
+      const opTargetsMain = op.metadata?.targets_main !== false;
+      return opTargetsMain;
     });
-  }, [operations, serverId, isBranchMode]);
+  }, [operations, serverId, isBranchMode, branch]);
   const isBooting =
     serverStatus === "starting" ||
     serverStatus === "upgrading" ||
@@ -192,16 +201,26 @@ export function ServerConsole({
   // boot stdout across a container swap is never stranded blank.
   const { data: history, refetch: refetchHistory } = useQuery({
     queryKey: queryKeys.console.history(serverId, branch),
-    queryFn: () => api.getServerConsole(serverId, 200, branch),
+    queryFn: async () => {
+      try {
+        return await api.getServerConsole(serverId, 200, branch);
+      } catch (err) {
+        if (isBranchMode && isBooting) {
+          return { lines: [] as string[] };
+        }
+        throw err;
+      }
+    },
     refetchInterval: (query) => {
+      const historyCount = query.state.data?.lines?.length ?? 0;
+      const hasVisibleLines = streamedLines.length > 0 || historyCount > 0;
       if (isBranchMode) {
-        return isRunning ? 3000 : false;
+        if (!isRunning) return false;
+        return isBooting && !hasVisibleLines ? 1500 : 3000;
       }
       if (!isRunning) {
         return false;
       }
-      const historyCount = query.state.data?.lines?.length ?? 0;
-      const hasVisibleLines = streamedLines.length > 0 || historyCount > 0;
       if (isBooting && !hasVisibleLines) {
         return 1500;
       }

@@ -757,6 +757,20 @@ function SafeUpgradeWizardModalInner({
     const op = liveOpQuery.data;
     if (!op) return;
     useOperationStore.getState().setOperation(op);
+
+    const hgStep = op.steps?.find((step) => step.step_id === "HEALTH_GATE");
+    const stepBranch =
+      typeof hgStep?.context?.branch === "string" && hgStep.context.branch.trim()
+        ? hgStep.context.branch.trim()
+        : null;
+    const metaBranch =
+      typeof op.metadata?.branch === "string" && op.metadata.branch.trim()
+        ? op.metadata.branch.trim()
+        : null;
+    const consoleBranch = upgradeTargetsMain
+      ? "main"
+      : stepBranch || upgrade?.upgrade_branch || metaBranch || activeBranch || "main";
+
     if (["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"].includes(op.status)) {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.p55.upgrades(serverId),
@@ -764,39 +778,54 @@ function SafeUpgradeWizardModalInner({
       void queryClient.invalidateQueries({
         queryKey: queryKeys.servers.detail(serverId),
       });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.versioning.branches(serverId),
+      });
+      if (!upgradeTargetsMain) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.servers.detail(serverId, consoleBranch),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.versioning.branchRuntime(serverId, consoleBranch),
+        });
+      }
       return;
     }
 
     const healthGateActive =
       op.current_step_id === "HEALTH_GATE" ||
       Boolean(
-        op.steps?.some(
-          (step) =>
-            step.step_id === "HEALTH_GATE" &&
-            (step.status === "IN_PROGRESS" ||
-              (step.status as string) === "RUNNING"),
-        ),
+        hgStep &&
+          (hgStep.status === "IN_PROGRESS" ||
+            (hgStep.status as string) === "RUNNING"),
       );
 
-    if (
-      healthGateActive &&
-      upgradeTargetsMain &&
-      autoNavigatedOpIdRef.current !== op.id
-    ) {
+    if (healthGateActive && autoNavigatedOpIdRef.current !== op.id) {
       autoNavigatedOpIdRef.current = op.id;
       void queryClient.invalidateQueries({
         queryKey: queryKeys.servers.detail(serverId),
       });
-      if (
-        serverMode === "advanced" &&
-        branchCtx?.gitBacked &&
-        branchCtx.branch !== "main"
-      ) {
-        branchCtx.setBranch("main");
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.versioning.branches(serverId),
+      });
+      if (serverMode === "advanced" && branchCtx?.gitBacked) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.servers.detail(serverId, consoleBranch),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.versioning.branchRuntime(serverId, consoleBranch),
+        });
+        if (branchCtx.branch !== consoleBranch) {
+          branchCtx.setBranch(consoleBranch);
+        }
       }
       useOperationStore.getState().openDrawer(op.id);
       onClose();
-      navigate(`/servers/${serverId}/console`);
+      navigate(
+        upgradeTargetsMain
+          ? `/servers/${serverId}/console`
+          : `/servers/${serverId}/console?branch=${encodeURIComponent(consoleBranch)}`,
+      );
     }
   }, [
     liveOpQuery.data,
@@ -804,6 +833,8 @@ function SafeUpgradeWizardModalInner({
     serverId,
     serverMode,
     branchCtx,
+    activeBranch,
+    upgrade?.upgrade_branch,
     upgradeTargetsMain,
     onClose,
     navigate,
@@ -1190,8 +1221,10 @@ function SafeUpgradeWizardModalInner({
     try {
       const response = await api.applyServerUpgrade(serverId, upgrade.id, {
         resolved_conflicts: resolvedConflicts,
-        async_mode: applyAsyncMode,
-        verify_public_network: effectiveVerifyPublicNetwork,
+        async_mode: upgradeTargetsMain ? applyAsyncMode : true,
+        ...(upgradeTargetsMain
+          ? { verify_public_network: effectiveVerifyPublicNetwork }
+          : {}),
       });
       setUpgrade(response);
       setApplyResult(response);
@@ -1202,7 +1235,9 @@ function SafeUpgradeWizardModalInner({
       });
       if (response.status === "applying") {
         setNotice(
-          "Version change is running — follow live stages below or open the Operation Log drawer.",
+          upgradeTargetsMain
+            ? "Version change is running — follow live stages below or open the Operation Log drawer."
+            : "Branch upgrade is running — follow downloads & commit below; Console opens automatically when Health Gate boots.",
         );
       }
       onApplied?.(response);
@@ -2153,78 +2188,160 @@ function SafeUpgradeWizardModalInner({
 
                 {serverMode === "advanced" ? (
                   <div className="space-y-4">
-                    <div
-                      data-testid={
-                        upgradeTargetsMain
-                          ? "main-upgrade-test-card"
-                          : "branch-scoped-upgrade-card"
-                      }
-                      className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3"
-                    >
-                      <SectionHeader
-                        title={
-                          upgradeTargetsMain
-                            ? "Step 3A: Isolated Branch & Disposable World Test"
-                            : upgradeInPlace
-                              ? `Upgrade Branch "${upgrade.upgrade_branch ?? upgradeSourceBranch}" In-Place`
-                              : `Create Staging Branch off "${upgradeSourceBranch}" & Start Test`
-                        }
-                        subtitle={
-                          upgradeTargetsMain
-                            ? "Prepare a selectable upgrade branch and test container on a separate host port set before touching main."
-                            : upgradeInPlace
-                              ? "Commits the new Minecraft version, loader, and addons directly onto this offline branch and boots its isolated container without touching main."
-                              : `Spawns a new upgrade-${upgrade.target_mc} staging branch off "${upgradeSourceBranch}" to protect the running branch without touching main.`
-                        }
-                      />
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Button
-                          type="button"
-                          data-testid="prepare-upgrade-test-btn"
-                          variant={upgradeTargetsMain ? "secondary" : "primary"}
-                          icon="server"
-                          loading={isPreparing}
-                          disabled={hasBlockers}
-                          onClick={handlePrepareTest}
-                        >
-                          {upgradeTargetsMain
-                            ? `Prepare upgrade-${upgrade.target_mc} Branch & Start Test`
-                            : upgradeInPlace
-                              ? `Upgrade Branch "${upgrade.upgrade_branch ?? upgradeSourceBranch}" & Boot Test`
-                              : `Create Staging Branch off "${upgradeSourceBranch}" & Boot Test`}
-                        </Button>
-                        {upgrade.upgrade_branch && (
-                          <span className="font-mono text-[11px] text-text-secondary">
-                            Branch: {upgrade.upgrade_branch}
-                          </span>
-                        )}
-                      </div>
+                    {upgradeTargetsMain ? (
+                      <div
+                        data-testid="main-upgrade-test-card"
+                        className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3"
+                      >
+                        <SectionHeader
+                          title="Step 3A: Isolated Branch & Disposable World Test"
+                          subtitle="Prepare a selectable upgrade branch and test container on a separate host port set before touching main."
+                        />
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            type="button"
+                            data-testid="prepare-upgrade-test-btn"
+                            variant="secondary"
+                            icon="server"
+                            loading={isPreparing}
+                            disabled={hasBlockers}
+                            onClick={handlePrepareTest}
+                          >
+                            Prepare upgrade-{upgrade.target_mc} Branch &amp; Start
+                            Test
+                          </Button>
+                          {upgrade.upgrade_branch && (
+                            <span className="font-mono text-[11px] text-text-secondary">
+                              Branch: {upgrade.upgrade_branch}
+                            </span>
+                          )}
+                        </div>
 
-                      {upgrade.upgrade_branch && (
-                        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border-subtle bg-surface-muted p-3">
-                          {branchCtx && (
+                        {upgrade.upgrade_branch && (
+                          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border-subtle bg-surface-muted p-3">
+                            {branchCtx && (
+                              <Button
+                                type="button"
+                                data-testid="switch-to-upgrade-branch-btn"
+                                size="sm"
+                                variant="primary"
+                                icon="terminal"
+                                onClick={() => {
+                                  branchCtx.setBranch(upgrade.upgrade_branch!);
+                                  onClose();
+                                }}
+                              >
+                                Switch to Branch &amp; Inspect
+                              </Button>
+                            )}
                             <Button
                               type="button"
-                              data-testid="switch-to-upgrade-branch-btn"
+                              data-testid="discard-upgrade-test-btn"
                               size="sm"
-                              variant="primary"
-                              icon="terminal"
-                              onClick={() => {
-                                const target = upgrade.upgrade_branch!;
-                                branchCtx.setBranch(target);
-                                onClose();
-                                if (!upgradeTargetsMain) {
-                                  navigate(
-                                    `/servers/${serverId}/console?branch=${encodeURIComponent(target)}`,
-                                  );
-                                }
-                              }}
+                              variant="danger"
+                              icon="x"
+                              loading={isDiscarding}
+                              disabled={isOperationInFlight}
+                              onClick={handleDiscardTest}
                             >
-                              {upgradeTargetsMain
-                                ? "Switch to Branch & Inspect"
-                                : "Open Branch Console"}
+                              Discard Test
                             </Button>
+                          </div>
+                        )}
+
+                        {prepareError && (
+                          <div data-testid="upgrade-error-banner">
+                            <Banner
+                              variant="danger"
+                              title={prepareError}
+                              description={buildUpgradeRecoveryHint(prepareError)}
+                            />
+                          </div>
+                        )}
+                        {!prepareError &&
+                          !applyError &&
+                          upgrade.error_message &&
+                          !rolledBack && (
+                            <div data-testid="upgrade-error-banner">
+                              <Banner
+                                variant="danger"
+                                title={upgrade.error_message}
+                                description={buildUpgradeRecoveryHint(
+                                  upgrade.error_message,
+                                  upgrade.error_code,
+                                )}
+                              />
+                            </div>
                           )}
+                        {notice && <Banner variant="info" title={notice} />}
+                        {(runtime || upgrade.data_template_id) && (
+                          <dl className="grid grid-cols-1 gap-2 sm:grid-cols-3 text-xs">
+                            <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5">
+                              <dt className="text-[10px] uppercase tracking-wider text-text-muted">
+                                Data Template Clone
+                              </dt>
+                              <dd className="mt-0.5 font-mono text-[11px] break-all">
+                                {runtime?.data_template_id ??
+                                  upgrade.data_template_id ??
+                                  "—"}
+                              </dd>
+                            </div>
+                            <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5">
+                              <dt className="text-[10px] uppercase tracking-wider text-text-muted">
+                                Isolated Container
+                              </dt>
+                              <dd className="mt-0.5 font-mono text-[11px] break-all">
+                                {runtime?.container_name ?? "Not started"}
+                              </dd>
+                            </div>
+                            <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5">
+                              <dt className="text-[10px] uppercase tracking-wider text-text-muted">
+                                Host Port Set
+                              </dt>
+                              <dd className="mt-0.5 font-mono text-[11px]">
+                                {runtime
+                                  ? `game ${runtime.port_set.game_port} · rcon ${runtime.port_set.rcon_port} · query ${runtime.port_set.query_port ?? "—"}`
+                                  : "—"}
+                              </dd>
+                            </div>
+                          </dl>
+                        )}
+                      </div>
+                    ) : (
+                      <div
+                        data-testid="branch-scoped-upgrade-card"
+                        className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3"
+                      >
+                        <SectionHeader
+                          title={
+                            upgradeInPlace
+                              ? `Upgrade Branch "${upgrade.upgrade_branch ?? upgradeSourceBranch}" In-Place`
+                              : `Stage & Upgrade off "${upgradeSourceBranch}"`
+                          }
+                          subtitle={
+                            upgradeInPlace
+                              ? "Downloads target artifacts, commits directly onto this offline branch, then boots its isolated container under Health Gate without touching main."
+                              : `Downloads target artifacts, spawns a new upgrade-${upgrade.target_mc} branch off "${upgradeSourceBranch}" to protect the running branch, then boots under Health Gate without touching main.`
+                          }
+                        />
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            type="button"
+                            data-testid="apply-branch-upgrade-btn"
+                            variant="primary"
+                            icon="download"
+                            loading={isOperationInFlight}
+                            disabled={hasBlockers || isOperationInFlight}
+                            onClick={handleApply}
+                          >
+                            {isApplying
+                              ? "Starting branch upgrade..."
+                              : isOperationInFlight
+                                ? "Upgrading branch..."
+                                : upgradeInPlace
+                                  ? `Upgrade Branch "${upgrade.upgrade_branch ?? upgradeSourceBranch}"`
+                                  : "Stage & Upgrade on New Branch"}
+                          </Button>
                           <Button
                             type="button"
                             data-testid="discard-upgrade-test-btn"
@@ -2235,24 +2352,11 @@ function SafeUpgradeWizardModalInner({
                             disabled={isOperationInFlight}
                             onClick={handleDiscardTest}
                           >
-                            {upgradeInPlace ? "Discard Plan" : "Discard Test"}
+                            Discard Plan
                           </Button>
                         </div>
-                      )}
 
-                      {prepareError && (
-                        <div data-testid="upgrade-error-banner">
-                          <Banner
-                            variant="danger"
-                            title={prepareError}
-                            description={buildUpgradeRecoveryHint(prepareError)}
-                          />
-                        </div>
-                      )}
-                      {!prepareError &&
-                        !applyError &&
-                        upgrade.error_message &&
-                        !rolledBack && (
+                        {!applyError && upgrade.error_message && !rolledBack && (
                           <div data-testid="upgrade-error-banner">
                             <Banner
                               variant="danger"
@@ -2264,40 +2368,9 @@ function SafeUpgradeWizardModalInner({
                             />
                           </div>
                         )}
-                      {notice && <Banner variant="info" title={notice} />}
-                      {(runtime || upgrade.data_template_id) && (
-                        <dl className="grid grid-cols-1 gap-2 sm:grid-cols-3 text-xs">
-                          <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5">
-                            <dt className="text-[10px] uppercase tracking-wider text-text-muted">
-                              Data Template Clone
-                            </dt>
-                            <dd className="mt-0.5 font-mono text-[11px] break-all">
-                              {runtime?.data_template_id ??
-                                upgrade.data_template_id ??
-                                "—"}
-                            </dd>
-                          </div>
-                          <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5">
-                            <dt className="text-[10px] uppercase tracking-wider text-text-muted">
-                              Isolated Container
-                            </dt>
-                            <dd className="mt-0.5 font-mono text-[11px] break-all">
-                              {runtime?.container_name ?? "Not started"}
-                            </dd>
-                          </div>
-                          <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5">
-                            <dt className="text-[10px] uppercase tracking-wider text-text-muted">
-                              Host Port Set
-                            </dt>
-                            <dd className="mt-0.5 font-mono text-[11px]">
-                              {runtime
-                                ? `game ${runtime.port_set.game_port} · rcon ${runtime.port_set.rcon_port} · query ${runtime.port_set.query_port ?? "—"}`
-                                : "—"}
-                            </dd>
-                          </div>
-                        </dl>
-                      )}
-                    </div>
+                        {notice && <Banner variant="info" title={notice} />}
+                      </div>
+                    )}
 
                     {upgradeTargetsMain && (
                     <div className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3">
@@ -2562,19 +2635,21 @@ function SafeUpgradeWizardModalInner({
                   </div>
                 )}
 
-                <label className="flex items-center gap-2 text-xs text-text-secondary">
-                  <input
-                    type="checkbox"
-                    data-testid="upgrade-async-checkbox"
-                    checked={applyAsyncMode}
-                    disabled={isOperationInFlight}
-                    onChange={(event) =>
-                      setApplyAsyncMode(event.target.checked)
-                    }
-                    className="h-4 w-4 rounded border-border-default"
-                  />
-                  Run apply in background operation
-                </label>
+                {upgradeTargetsMain && (
+                  <label className="flex items-center gap-2 text-xs text-text-secondary">
+                    <input
+                      type="checkbox"
+                      data-testid="upgrade-async-checkbox"
+                      checked={applyAsyncMode}
+                      disabled={isOperationInFlight}
+                      onChange={(event) =>
+                        setApplyAsyncMode(event.target.checked)
+                      }
+                      className="h-4 w-4 rounded border-border-default"
+                    />
+                    Run apply in background operation
+                  </label>
+                )}
 
                 <div className="flex justify-between">
                   <Button

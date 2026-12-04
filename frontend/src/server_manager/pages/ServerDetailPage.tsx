@@ -69,11 +69,43 @@ export function ServerDetailPage() {
     retry: false,
   });
 
+  const operations = useOperationStore((s) => s.operations);
+  const hasActiveBranchUpgradeBoot = useMemo(() => {
+    if (!isBranchView || !branchCtx?.branch || !effectiveServerId) return false;
+    return Object.values(operations).some((op) => {
+      if (op.type !== "SERVER_UPGRADE" || op.target_id !== effectiveServerId) {
+        return false;
+      }
+      if (
+        op.status === "COMPLETED" ||
+        op.status === "FAILED" ||
+        op.status === "CANCELLED" ||
+        op.status === "TIMED_OUT"
+      ) {
+        return false;
+      }
+      const hgStep = op.steps?.find((s) => s.step_id === "HEALTH_GATE");
+      const hgActive =
+        op.current_step_id === "HEALTH_GATE" ||
+        Boolean(
+          hgStep &&
+            (hgStep.status === "IN_PROGRESS" ||
+              (hgStep.status as string) === "RUNNING"),
+        );
+      if (!hgActive) return false;
+      const opBranch =
+        (typeof hgStep?.context?.branch === "string" && hgStep.context.branch) ||
+        (typeof op.metadata?.branch === "string" && op.metadata.branch) ||
+        null;
+      return opBranch === branchCtx.branch;
+    });
+  }, [operations, isBranchView, branchCtx?.branch, effectiveServerId]);
+
   const branchRuntimeQuery = useQuery({
     queryKey: queryKeys.versioning.branchRuntime(effectiveServerId, branchCtx?.branch ?? "main"),
     queryFn: () => api.getBranchRuntime(serverId!, branchCtx!.branch),
     enabled: Boolean(serverId && isBranchView),
-    refetchInterval: 5000,
+    refetchInterval: hasActiveBranchUpgradeBoot ? 1500 : 5000,
   });
   const branchRuntime = branchRuntimeQuery.data ?? null;
 
@@ -214,8 +246,14 @@ export function ServerDetailPage() {
   }
 
   const isBranchProvisioned = Boolean(branchRuntime?.container_provisioned);
-  const branchStatus = branchRuntime?.runtime_status ?? "stopped";
-  const isRunning = isBranchView ? branchStatus === "running" : server.status === "running";
+  const rawBranchStatus = branchRuntime?.runtime_status ?? "stopped";
+  const branchStatus =
+    hasActiveBranchUpgradeBoot && rawBranchStatus === "stopped"
+      ? "starting"
+      : rawBranchStatus;
+  const isRunning = isBranchView
+    ? branchStatus === "running" || branchStatus === "starting"
+    : server.status === "running";
 
   const currentMetric =
     !isBranchView && isRunning && metrics?.length
@@ -318,13 +356,23 @@ export function ServerDetailPage() {
                 <span className="inline-flex items-center gap-1 rounded-md border border-accent-primary/30 bg-accent-primary/10 px-2 py-0.5 font-mono font-semibold text-accent-primary">
                   Branch: {branchCtx!.branch}
                 </span>
-                <StatusBadge status={isBranchProvisioned ? branchStatus : "stopped"} />
+                <StatusBadge
+                  status={
+                    isBranchProvisioned || hasActiveBranchUpgradeBoot
+                      ? branchStatus
+                      : "stopped"
+                  }
+                />
                 <span className="font-medium text-text-secondary">
-                  {!isBranchProvisioned
-                    ? "Unprovisioned"
-                    : branchStatus === "running"
-                      ? "Isolated Container Running"
-                      : "Isolated Container Stopped (Data Preserved)"}
+                  {hasActiveBranchUpgradeBoot && !isBranchProvisioned
+                    ? "Booting Upgraded Branch Container..."
+                    : !isBranchProvisioned
+                      ? "Unprovisioned"
+                      : branchStatus === "running"
+                        ? "Isolated Container Running"
+                        : branchStatus === "starting"
+                          ? "Isolated Container Starting..."
+                          : "Isolated Container Stopped (Data Preserved)"}
                 </span>
                 {branchRuntime?.port_set && (
                   <span className="font-mono text-[11px] text-text-muted">
@@ -356,7 +404,7 @@ export function ServerDetailPage() {
           )}
 
           <div className="rounded-xl border border-border-subtle bg-surface-card p-3 sm:p-4 shadow-2xs min-h-0 flex flex-col">
-            {isBranchView && !isBranchProvisioned ? (
+            {isBranchView && !isBranchProvisioned && !hasActiveBranchUpgradeBoot ? (
               <div
                 data-testid="branch-container-unprovisioned-state"
                 className="flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-border-default bg-surface-muted/40 p-8 text-center min-h-[360px]"

@@ -1514,6 +1514,7 @@ class ModpackUpgradeService:
         resolved_conflicts: Mapping[str, bytes] = {},
         extra_allowed_hosts: Iterable[str] = (),
         target_slug: str | None = None,
+        on_stage: Callable[[str], Awaitable[None]] | None = None,
         on_log: Callable[[str], Awaitable[None]] | None = None,
         on_progress: Callable[[float, dict[str, Any]], Awaitable[None]] | None = None,
     ) -> ServerUpgradeModel:
@@ -1548,6 +1549,9 @@ class ModpackUpgradeService:
             on_log=on_log,
             on_progress=on_progress,
         )
+
+        if on_stage is not None:
+            await on_stage("STAGE_FILES")
 
         if in_place:
             branch_name = (upgrade.upgrade_branch or source_branch).strip()

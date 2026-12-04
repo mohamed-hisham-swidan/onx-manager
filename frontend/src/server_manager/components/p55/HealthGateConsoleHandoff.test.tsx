@@ -259,4 +259,83 @@ describe("SafeUpgradeWizardModal — HEALTH_GATE auto-navigation & OperationDraw
       );
     });
   });
+
+  it("switches to spawned staging branch and navigates to branch Console with OperationDrawer when HEALTH_GATE starts for online non-main upgrade", async () => {
+    const onClose = vi.fn();
+    const setBranch = vi.fn();
+    const active: ServerUpgradeResponse = {
+      ...makeApplyingUpgrade("advanced"),
+      id: "upg-online-branch-hg",
+      operation_id: "op-online-branch-hg",
+      source_branch: "test",
+      upgrade_branch: null,
+      in_place: false,
+      targets_main: false,
+    };
+    mockApi.listServerUpgrades.mockResolvedValue({
+      server_id: "srv-hg",
+      items: [active],
+      active_upgrade: active,
+      banner_active: false,
+      reminder_72h_overdue: false,
+    });
+    const baseOp = makeHealthGateOp("op-online-branch-hg");
+    mockApi.getOperation.mockResolvedValue({
+      ...baseOp,
+      steps: [
+        {
+          ...baseOp.steps[0],
+          context: { branch: "upgrade-1.21.4" },
+        },
+      ],
+      metadata: { branch: "test", targets_main: false },
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/servers/srv-hg/settings?tab=lifecycle&branch=test"]}>
+          <ServerBranchContext.Provider
+            value={{
+              branch: "test",
+              setBranch,
+              gitBacked: true,
+              serverMode: "advanced",
+            }}
+          >
+            <Routes>
+              <Route
+                path="*"
+                element={
+                  <>
+                    <SafeUpgradeWizardModal
+                      serverId="srv-hg"
+                      isOpen
+                      onClose={onClose}
+                      serverMode="advanced"
+                      serverType="paper"
+                      currentMc="1.21.1"
+                    />
+                    <LocationProbe />
+                  </>
+                }
+              />
+            </Routes>
+          </ServerBranchContext.Provider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(setBranch).toHaveBeenCalledWith("upgrade-1.21.4");
+      expect(useOperationStore.getState().activeDrawerId).toBe("op-online-branch-hg");
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("location-probe")).toHaveTextContent(
+        "/servers/srv-hg/console?branch=upgrade-1.21.4",
+      );
+    });
+  });
 });

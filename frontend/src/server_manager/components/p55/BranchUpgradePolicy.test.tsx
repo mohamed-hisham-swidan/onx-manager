@@ -3,6 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { useOperationStore } from "@/operations/stores/operationStore";
 import { ServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import type {
   CompatibilityMatrixPayload,
@@ -16,6 +17,7 @@ const mockApi = {
   listSoftwareVersions: vi.fn(),
   getServerExposure: vi.fn(),
   getServerBranches: vi.fn(),
+  getOperation: vi.fn(),
   planServerUpgrade: vi.fn(),
   prepareServerUpgradeTest: vi.fn(),
   applyServerUpgrade: vi.fn(),
@@ -138,6 +140,7 @@ function renderWithBranch(
 describe("Track B — Branch-Aware Upgrade Policy UI", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    useOperationStore.getState().reset();
     mockApi.listServerUpgrades.mockResolvedValue({
       server_id: "srv-wave2",
       items: [],
@@ -153,7 +156,7 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
     ]);
   });
 
-  it("passes active branch, hides Apply to Live (main), upgrades offline branch in-place, and navigates to branch console", async () => {
+  it("runs offline branch upgrade via tracked SERVER_UPGRADE stepper and auto-navigates only when HEALTH_GATE starts", async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
     mockApi.planServerUpgrade.mockResolvedValue({
@@ -163,32 +166,92 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
       in_place: true,
       targets_main: false,
     });
-    mockApi.prepareServerUpgradeTest.mockResolvedValue({
-      upgrade: {
-        ...UPGRADE_BASE,
-        status: "testing",
-        source_branch: "feat",
-        upgrade_branch: "feat",
-        in_place: true,
-        targets_main: false,
-      },
-      runtime: {
-        runtime_id: "rt-1",
-        server_id: "srv-wave2",
-        branch_name: "feat",
-        commit_sha: "abc123",
-        container_name: "onx-feat",
-        container_id: "cid-1",
-        port_set: { game_port: 30100, rcon_port: 30101, query_port: 30102 },
-        data_template_id: "tpl-1",
-        allow_public_test_join: false,
-        uncommitted_changes_warning: false,
-        memory_max_mb: 2048,
-        cpu_cores: 2,
-      },
+    mockApi.applyServerUpgrade.mockResolvedValue({
+      ...UPGRADE_BASE,
+      status: "applying",
+      operation_id: "op-branch-feat-1",
+      source_branch: "feat",
+      upgrade_branch: "feat",
+      in_place: true,
+      targets_main: false,
     });
+    mockApi.getOperation
+      .mockResolvedValueOnce({
+        id: "op-branch-feat-1",
+        type: "SERVER_UPGRADE",
+        target_type: "server",
+        target_id: "srv-wave2",
+        actor_id: "usr-1",
+        status: "RUNNING",
+        idempotency_key: null,
+        current_step_id: "PREPARE_AND_DOWNLOAD",
+        last_event_seq: 1,
+        failure_code: null,
+        error_message: null,
+        cancellation_requested: false,
+        timeout_seconds: 900,
+        created_at: "2026-12-04T00:00:00Z",
+        started_at: "2026-12-04T00:00:01Z",
+        finished_at: null,
+        elapsed_ms: 1200,
+        steps: [
+          {
+            id: "s1",
+            step_id: "PREPARE_AND_DOWNLOAD",
+            sequence: 1,
+            status: "IN_PROGRESS",
+            progress: 0.5,
+            elapsed_ms: 1200,
+            message_key: "Downloading target server core, runtime cache & addons",
+            safe_to_retry: false,
+            context: {
+              artifacts: [
+                { name: "paper-1.21.4.jar", kind: "server_core", status: "cached", progress_pct: 100 },
+              ],
+            },
+            started_at: "2026-12-04T00:00:01Z",
+            completed_at: null,
+          },
+        ],
+        metadata: { branch: "feat", targets_main: false },
+      })
+      .mockResolvedValue({
+        id: "op-branch-feat-1",
+        type: "SERVER_UPGRADE",
+        target_type: "server",
+        target_id: "srv-wave2",
+        actor_id: "usr-1",
+        status: "RUNNING",
+        idempotency_key: null,
+        current_step_id: "HEALTH_GATE",
+        last_event_seq: 3,
+        failure_code: null,
+        error_message: null,
+        cancellation_requested: false,
+        timeout_seconds: 900,
+        created_at: "2026-12-04T00:00:00Z",
+        started_at: "2026-12-04T00:00:01Z",
+        finished_at: null,
+        elapsed_ms: 4500,
+        steps: [
+          {
+            id: "s3",
+            step_id: "HEALTH_GATE",
+            sequence: 3,
+            status: "IN_PROGRESS",
+            progress: 0.2,
+            elapsed_ms: 500,
+            message_key: "Booting isolated branch container & verifying readiness",
+            safe_to_retry: false,
+            context: { branch: "feat" },
+            started_at: "2026-12-04T00:00:04Z",
+            completed_at: null,
+          },
+        ],
+        metadata: { branch: "feat", targets_main: false },
+      });
 
-    const { setBranch } = renderWithBranch(
+    renderWithBranch(
       <SafeUpgradeWizardModal
         serverId="srv-wave2"
         isOpen
@@ -221,24 +284,49 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
 
     await user.click(await screen.findByTestId("continue-upgrade-btn"));
 
-    // Step 3 must hide Apply to Live (main) completely
+    // Step 3 must hide Apply to Live (main), async checkbox, and premature Open Branch Console
     expect(screen.queryByTestId("apply-upgrade-live-btn")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("upgrade-async-checkbox")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("switch-to-upgrade-branch-btn")).not.toBeInTheDocument();
     expect(screen.getByTestId("branch-scoped-upgrade-card")).toBeInTheDocument();
-    const prepBtn = screen.getByTestId("prepare-upgrade-test-btn");
-    expect(prepBtn).toHaveTextContent('Upgrade Branch "feat" & Boot Test');
+    const applyBtn = screen.getByTestId("apply-branch-upgrade-btn");
+    expect(applyBtn).toHaveTextContent('Upgrade Branch "feat"');
 
-    await user.click(prepBtn);
+    await user.click(applyBtn);
 
-    await waitFor(() => {
-      expect(setBranch).toHaveBeenCalledWith("feat");
-      expect(onClose).toHaveBeenCalled();
-      expect(screen.getByTestId("location-probe")).toHaveTextContent(
-        "/servers/srv-wave2/console?branch=feat",
-      );
-    });
+    await waitFor(() =>
+      expect(mockApi.applyServerUpgrade).toHaveBeenCalledWith(
+        "srv-wave2",
+        "upg-wave2-1",
+        {
+          resolved_conflicts: {},
+          async_mode: true,
+        },
+      ),
+    );
+
+    // Live OperationStepper mounts during PREPARE_AND_DOWNLOAD and does NOT navigate yet
+    expect(await screen.findByTestId("upgrade-live-progress-card")).toBeInTheDocument();
+    expect(screen.getByText("paper-1.21.4.jar")).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByTestId("location-probe")).toHaveTextContent(
+      "/servers/srv-wave2/settings?tab=lifecycle",
+    );
+
+    // Once HEALTH_GATE becomes active on next poll, auto-navigates to branch console + docks drawer
+    await waitFor(
+      () => {
+        expect(useOperationStore.getState().activeDrawerId).toBe("op-branch-feat-1");
+        expect(onClose).toHaveBeenCalledTimes(1);
+        expect(screen.getByTestId("location-probe")).toHaveTextContent(
+          "/servers/srv-wave2/console?branch=feat",
+        );
+      },
+      { timeout: 4000 },
+    );
   });
 
-  it("shows running-branch protection banner and staging label for online non-main branch", async () => {
+  it("shows running-branch protection banner and clean Stage & Upgrade label for online non-main branch", async () => {
     const user = userEvent.setup();
     mockApi.getServerBranches.mockResolvedValue([
       { name: "main", runtime_status: "stopped", worktree_locked: false },
@@ -274,8 +362,9 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
     await user.click(await screen.findByTestId("continue-upgrade-btn"));
 
     expect(screen.queryByTestId("apply-upgrade-live-btn")).not.toBeInTheDocument();
-    expect(screen.getByTestId("prepare-upgrade-test-btn")).toHaveTextContent(
-      'Create Staging Branch off "feat" & Boot Test',
+    expect(screen.queryByTestId("upgrade-async-checkbox")).not.toBeInTheDocument();
+    expect(screen.getByTestId("apply-branch-upgrade-btn")).toHaveTextContent(
+      "Stage & Upgrade on New Branch",
     );
   });
 

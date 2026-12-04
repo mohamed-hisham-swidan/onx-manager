@@ -84,6 +84,7 @@ from app.modules.operations.application.services.operation_service import (
 from app.modules.operations.domain.enums import OperationType
 from app.modules.plugin.infrastructure.jar_metadata_parser import parse_jar_metadata
 from app.modules.server.infrastructure.models import ServerModel
+from app.modules.server.infrastructure.signal_detection import poll_boot_signals
 from app.modules.versioning.application.lockfile_service import LockfileService
 from app.modules.versioning.application.modpack_lockfile_builder import (
     build_lockfile_from_install_plan,
@@ -3624,6 +3625,55 @@ async def prepare_upgrade_test(
     )
 
 
+async def _verify_branch_container_boot(
+    *,
+    branch_runtime_service: Any,
+    container_name: str,
+    started_at: datetime,
+    boot_timeout_seconds: int,
+    export_path: str | None = None,
+) -> tuple[bool, str | None, float]:
+    """Verify isolated branch container stdout readiness via ``poll_boot_signals``."""
+    docker_runner = getattr(branch_runtime_service, "docker_runner", None)
+    if docker_runner is None or not container_name:
+        return True, None, 0.0
+
+    async def _liveness_check() -> bool:
+        rc, out = await docker_runner(
+            ["inspect", "-f", "{{.State.Running}}", container_name]
+        )
+        return rc == 0 and str(out).strip().lower() == "true"
+
+    async def _get_logs_since(since: datetime) -> str:
+        since_iso = since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rc, out = await docker_runner(["logs", "--since", since_iso, container_name])
+        return str(out or "") if rc == 0 else ""
+
+    crash_dir = Path(export_path) / "crash-reports" if export_path else None
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    res = await poll_boot_signals(
+        timeout=float(boot_timeout_seconds),
+        poll_interval=0.5,
+        container_name=None,
+        liveness_check=_liveness_check,
+        crash_dir=crash_dir,
+        log_path=None,
+        log_since=started_at,
+        get_logs_since=_get_logs_since,
+        use_strict_done_regex=True,
+        strict_stdout_only=True,
+    )
+    elapsed = loop.time() - t0
+    if res.passed:
+        return True, None, elapsed
+    return (
+        False,
+        res.failure_reason or "Branch container failed to reach ready state",
+        elapsed,
+    )
+
+
 @server_p55_router.post(
     "/upgrades/{upgrade_id}/apply",
     response_model=ServerUpgradeResponse,
@@ -3677,47 +3727,77 @@ async def apply_server_upgrade(
 
     actor_id = _actor_id_from_user(current_user)
     op_service = get_operation_service(event_bus)
-    upgrade_steps = [
-        {
-            "step_id": "PREPARE_AND_DOWNLOAD",
-            "sequence": 1,
-            "message_key": "Preparing backup & downloading target artifacts",
-        },
-        {
-            "step_id": "STAGE_FILES",
-            "sequence": 2,
-            "message_key": "Staging new server core, plugins & configs",
-        },
-        {
-            "step_id": "SWAP_LIVE_TREE",
-            "sequence": 3,
-            "message_key": "Swapping live tree safely",
-        },
-        {
-            "step_id": "HEALTH_GATE",
-            "sequence": 4,
-            "message_key": "Booting server & running 5-check Health Gate",
-        },
-        {
-            "step_id": "FINALIZE",
-            "sequence": 5,
-            "message_key": "Finalizing version change",
-        },
-    ]
+    is_branch_scoped_upgrade = server_mode == "advanced" and not targets_main
+    if is_branch_scoped_upgrade:
+        upgrade_steps = [
+            {
+                "step_id": "PREPARE_AND_DOWNLOAD",
+                "sequence": 1,
+                "message_key": "Downloading target server core, runtime cache & addons",
+            },
+            {
+                "step_id": "STAGE_FILES",
+                "sequence": 2,
+                "message_key": "Updating branch lockfile, configs & committing",
+            },
+            {
+                "step_id": "HEALTH_GATE",
+                "sequence": 3,
+                "message_key": "Booting isolated branch container & verifying readiness",
+            },
+            {
+                "step_id": "FINALIZE",
+                "sequence": 4,
+                "message_key": "Finalizing branch version change",
+            },
+        ]
+    else:
+        upgrade_steps = [
+            {
+                "step_id": "PREPARE_AND_DOWNLOAD",
+                "sequence": 1,
+                "message_key": "Preparing backup & downloading target artifacts",
+            },
+            {
+                "step_id": "STAGE_FILES",
+                "sequence": 2,
+                "message_key": "Staging new server core, plugins & configs",
+            },
+            {
+                "step_id": "SWAP_LIVE_TREE",
+                "sequence": 3,
+                "message_key": "Swapping live tree safely",
+            },
+            {
+                "step_id": "HEALTH_GATE",
+                "sequence": 4,
+                "message_key": "Booting server & running 5-check Health Gate",
+            },
+            {
+                "step_id": "FINALIZE",
+                "sequence": 5,
+                "message_key": "Finalizing version change",
+            },
+        ]
     boot_timeout_val = int(getattr(server, "health_gate_boot_timeout_seconds", 300) or 300)
+    op_metadata: dict[str, Any] = {
+        "upgrade_id": upgrade_id,
+        "mode": server_mode,
+        "source_mc": str(row.source_mc or orig_mc),
+        "target_mc": str(row.target_mc),
+        "target_loader": str(row.target_loader_id),
+        "targets_main": targets_main,
+        "in_place": in_place_branch_upgrade,
+        "source_branch": str(branch_policy["source_branch"]),
+        "branch": str(row.upgrade_branch or branch_policy["source_branch"]),
+    }
     op = await op_service.create_operation(
         type=OperationType.SERVER_UPGRADE.value,
         target_type="server",
         target_id=server_id,
         actor_id=actor_id,
         timeout_seconds=max(600, boot_timeout_val + 300),
-        metadata={
-            "upgrade_id": upgrade_id,
-            "mode": server_mode,
-            "source_mc": orig_mc,
-            "target_mc": str(row.target_mc),
-            "target_loader": str(row.target_loader_id),
-        },
+        metadata=op_metadata,
         initial_steps=upgrade_steps,
     )
     row = cast(
@@ -3869,6 +3949,7 @@ async def apply_server_upgrade(
                         target_overrides=target_overrides,
                         resolved_conflicts=resolved_bytes,
                         extra_allowed_hosts=extra_hosts,
+                        on_stage=_advance_stage,
                         on_log=_emit_log,
                         on_progress=_record_prepare_progress,
                     )
@@ -3881,11 +3962,14 @@ async def apply_server_upgrade(
                         extra_allowed_hosts=extra_hosts,
                     )
                 prepared_any = cast(Any, prepared_branch)
+                target_branch = str(
+                    prepared_any.upgrade_branch or branch_policy["source_branch"]
+                )
                 await event_bus.publish(
                     UpgradeBranchPreparedEvent(
                         server_id=server_id,
                         upgrade_id=upgrade_id,
-                        branch_name=str(prepared_any.upgrade_branch or ""),
+                        branch_name=target_branch,
                         target_mc=str(prepared_any.target_mc),
                         status=str(prepared_any.status),
                         commit_sha=(
@@ -3903,8 +3987,27 @@ async def apply_server_upgrade(
                     return _upgrade_to_response(prepared_any)
 
                 await _advance_stage("STAGE_FILES")
+                branch_checks: list[dict[str, Any]] = []
                 if upgrade_service._branch_runtime_service is not None:
                     await _advance_stage("HEALTH_GATE")
+                    branch_checks = [
+                        {
+                            "id": "startup_log",
+                            "label": "Container Boot & Ready Signal",
+                            "status": "running",
+                            "detail": (
+                                f"Starting isolated container for branch '{target_branch}'..."
+                            ),
+                        }
+                    ]
+                    with contextlib.suppress(Exception):
+                        await op_service.record_step_progress(
+                            op.id,
+                            "HEALTH_GATE",
+                            0.1,
+                            {"branch": target_branch, "checks": list(branch_checks)},
+                        )
+                    boot_started_at = _utcnow()
                     branch_start_kwargs: dict[str, Any] = {
                         "server_provider": server_provider,
                         "allow_public_test_join": False,
@@ -3924,15 +4027,103 @@ async def apply_server_upgrade(
                         UpgradeTestStartedEvent(
                             server_id=server_id,
                             upgrade_id=upgrade_id,
-                            branch_name=str(prepared_any.upgrade_branch or ""),
+                            branch_name=target_branch,
                             runtime_id=start_res.runtime_id,
                             data_template_id=start_res.data_template_id,
                             actor_type="user",
                             actor_id=actor_id,
                         )
                     )
+                    branch_checks[0]["detail"] = (
+                        f"Waiting for Done (...)! ready signal on branch '{target_branch}'..."
+                    )
+                    with contextlib.suppress(Exception):
+                        await op_service.record_step_progress(
+                            op.id,
+                            "HEALTH_GATE",
+                            0.4,
+                            {"branch": target_branch, "checks": list(branch_checks)},
+                        )
+                    await _emit_log(
+                        f"Booting isolated container '{start_res.container_name}' "
+                        f"for branch '{target_branch}'..."
+                    )
+                    boot_ok, boot_reason, boot_elapsed = await _verify_branch_container_boot(
+                        branch_runtime_service=upgrade_service._branch_runtime_service,
+                        container_name=start_res.container_name,
+                        started_at=boot_started_at,
+                        boot_timeout_seconds=boot_timeout_val,
+                        export_path=getattr(start_res, "export_path", None),
+                    )
+                    if not boot_ok:
+                        fail_msg = (
+                            boot_reason
+                            or f"Branch '{target_branch}' container failed readiness checks"
+                        )
+                        branch_checks[0]["status"] = "failed"
+                        branch_checks[0]["detail"] = fail_msg
+                        with contextlib.suppress(Exception):
+                            await op_service.record_step_progress(
+                                op.id,
+                                "HEALTH_GATE",
+                                1.0,
+                                {"branch": target_branch, "checks": list(branch_checks)},
+                            )
+                        with contextlib.suppress(Exception):
+                            await upgrade_service._branch_runtime_service.stop_branch_runtime(
+                                server_id, server_root, target_branch
+                            )
+                        latest_row = await upgrade_service._upgrade_repo.get(upgrade_id)
+                        enriched_failed = dict(
+                            getattr(latest_row, "matrix_json", None)
+                            or prepared_any.matrix_json
+                            or {}
+                        )
+                        enriched_failed["health_gate_checks"] = list(branch_checks)
+                        failed_updated = cast(
+                            Any,
+                            await upgrade_service._upgrade_repo.update_status(
+                                upgrade_id,
+                                "failed",
+                                pinned_until_confirm=False,
+                                health_gate_passed=False,
+                                matrix_json=enriched_failed,
+                                error_code="HEALTH_GATE_FAILED",
+                                error_message=fail_msg[:512],
+                            ),
+                        )
+                        await _emit_log(
+                            f"Branch '{target_branch}' Health Gate failed: {fail_msg}",
+                            level="error",
+                        )
+                        await op_service.fail_step(op.id, "HEALTH_GATE", error=fail_msg[:500])
+                        await op_service.fail_operation(
+                            op.id,
+                            "HEALTH_GATE_FAILED",
+                            fail_msg[:500],
+                            failed_step_id="HEALTH_GATE",
+                        )
+                        return _upgrade_to_response(failed_updated)
+
+                    branch_checks[0]["status"] = "passed"
+                    branch_checks[0]["detail"] = f"Done in {boot_elapsed:.1f}s"
+                    with contextlib.suppress(Exception):
+                        await op_service.record_step_progress(
+                            op.id,
+                            "HEALTH_GATE",
+                            1.0,
+                            {"branch": target_branch, "checks": list(branch_checks)},
+                        )
 
                 await _advance_stage("FINALIZE")
+                latest_row = await upgrade_service._upgrade_repo.get(upgrade_id)
+                enriched_ok = dict(
+                    getattr(latest_row, "matrix_json", None)
+                    or prepared_any.matrix_json
+                    or {}
+                )
+                if branch_checks:
+                    enriched_ok["health_gate_checks"] = list(branch_checks)
                 updated = cast(
                     Any,
                     await upgrade_service._upgrade_repo.update_status(
@@ -3941,6 +4132,7 @@ async def apply_server_upgrade(
                         confirmed_at=_utcnow(),
                         pinned_until_confirm=False,
                         health_gate_passed=True,
+                        matrix_json=enriched_ok,
                         error_code=None,
                         error_message=None,
                     ),
