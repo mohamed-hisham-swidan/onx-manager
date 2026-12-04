@@ -3789,6 +3789,7 @@ async def apply_server_upgrade(
             },
         ]
     boot_timeout_val = int(getattr(server, "health_gate_boot_timeout_seconds", 300) or 300)
+    effective_run_health_gate = True if targets_main else bool(req.run_health_gate)
     op_metadata: dict[str, Any] = {
         "upgrade_id": upgrade_id,
         "mode": server_mode,
@@ -3799,6 +3800,7 @@ async def apply_server_upgrade(
         "in_place": in_place_branch_upgrade,
         "source_branch": str(branch_policy["source_branch"]),
         "branch": str(row.upgrade_branch or branch_policy["source_branch"]),
+        "run_health_gate": effective_run_health_gate,
     }
     op = await op_service.create_operation(
         type=OperationType.SERVER_UPGRADE.value,
@@ -3997,7 +3999,30 @@ async def apply_server_upgrade(
 
                 await _advance_stage("STAGE_FILES")
                 branch_checks: list[dict[str, Any]] = []
-                if upgrade_service._branch_runtime_service is not None:
+                if not effective_run_health_gate:
+                    branch_checks = [
+                        {
+                            "id": "startup_log",
+                            "label": "Container Boot & Ready Signal",
+                            "status": "skipped",
+                            "detail": "Skipped by user",
+                        }
+                    ]
+                    with contextlib.suppress(Exception):
+                        await op_service.complete_step(
+                            op.id,
+                            "HEALTH_GATE",
+                            context={
+                                "branch": target_branch,
+                                "skipped": True,
+                                "reason": "Skipped by user",
+                                "checks": list(branch_checks),
+                            },
+                        )
+                    await _emit_log(
+                        f"Branch '{target_branch}' Health Gate skipped by user."
+                    )
+                elif upgrade_service._branch_runtime_service is not None:
                     await _advance_stage("HEALTH_GATE")
                     branch_checks = [
                         {

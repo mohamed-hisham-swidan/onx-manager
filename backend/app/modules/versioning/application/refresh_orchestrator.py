@@ -1755,6 +1755,7 @@ class LiveRefreshRequest:
     deployed_lockfile: LockfileV21 | None = None
     target_lockfile: LockfileV21 | None = None
     force_full_upgrade_path: bool = False
+    run_health_gate: bool = True
 
     @property
     def is_full_upgrade(self) -> bool:
@@ -2569,54 +2570,57 @@ class LiveRefreshService:
             session_factory=repo_sf,
         )
 
-        journal = await self._transition(
-            journal.journal_id, guard=guard, token=token, phase="STARTING"
-        )
-        if on_stage is not None:
-            await on_stage("HEALTH_GATE")
-        mark_refresh_start = getattr(runtime, "mark_refresh_start", None)
-        if callable(mark_refresh_start):
-            mark_refresh_start(self._now())
-        prepare_start = getattr(runtime, "prepare_start", None)
-        if callable(prepare_start):
-            prepare_start(journal.journal_id)
-        try:
-            started = await asyncio.to_thread(runtime.start)
-        except BaseException:
-            await _restore_server_metadata_snapshot(repo_sf, segment, prev_server_metadata)
-            raise
-        if not started:
-            await _restore_server_metadata_snapshot(repo_sf, segment, prev_server_metadata)
-            raise ConflictError(f"Server '{segment}' failed to start after the swap")
-        journal = await self._transition(
-            journal.journal_id, guard=guard, token=token, phase="VERIFYING_HEALTH"
-        )
-        raw_health = await self._evaluator(runtime, health_gate=health_gate).evaluate()
-        if isinstance(raw_health, HealthGateResult):
-            health = raw_health
-        elif hasattr(raw_health, "to_health_gate_result"):
-            health = raw_health.to_health_gate_result()
+        if not request.run_health_gate:
+            health = HealthGateResult(passed=True, reason="Skipped by user")
         else:
-            health = HealthGateResult(
-                passed=bool(getattr(raw_health, "passed", False)),
-                failed_step=getattr(raw_health, "failed_step", None),
-                reason=getattr(raw_health, "reason", None),
+            journal = await self._transition(
+                journal.journal_id, guard=guard, token=token, phase="STARTING"
             )
-        if not health.passed:
-            await _restore_server_metadata_snapshot(repo_sf, segment, prev_server_metadata)
-            rolled = await self._rollback.rollback(
-                segment,
-                journal.journal_id,
-                reason=health.reason or f"health gate failed at {health.failed_step}",
-                fencing_token=token,
+            if on_stage is not None:
+                await on_stage("HEALTH_GATE")
+            mark_refresh_start = getattr(runtime, "mark_refresh_start", None)
+            if callable(mark_refresh_start):
+                mark_refresh_start(self._now())
+            prepare_start = getattr(runtime, "prepare_start", None)
+            if callable(prepare_start):
+                prepare_start(journal.journal_id)
+            try:
+                started = await asyncio.to_thread(runtime.start)
+            except BaseException:
+                await _restore_server_metadata_snapshot(repo_sf, segment, prev_server_metadata)
+                raise
+            if not started:
+                await _restore_server_metadata_snapshot(repo_sf, segment, prev_server_metadata)
+                raise ConflictError(f"Server '{segment}' failed to start after the swap")
+            journal = await self._transition(
+                journal.journal_id, guard=guard, token=token, phase="VERIFYING_HEALTH"
             )
-            return LiveRefreshResult(
-                journal=rolled.journal,
-                health=health,
-                class_c_snapshot_id=journal.class_c_snapshot_id,
-                pre_upgrade_backup_id=journal.pre_upgrade_backup_id,
-                rolled_back=True,
-            )
+            raw_health = await self._evaluator(runtime, health_gate=health_gate).evaluate()
+            if isinstance(raw_health, HealthGateResult):
+                health = raw_health
+            elif hasattr(raw_health, "to_health_gate_result"):
+                health = raw_health.to_health_gate_result()
+            else:
+                health = HealthGateResult(
+                    passed=bool(getattr(raw_health, "passed", False)),
+                    failed_step=getattr(raw_health, "failed_step", None),
+                    reason=getattr(raw_health, "reason", None),
+                )
+            if not health.passed:
+                await _restore_server_metadata_snapshot(repo_sf, segment, prev_server_metadata)
+                rolled = await self._rollback.rollback(
+                    segment,
+                    journal.journal_id,
+                    reason=health.reason or f"health gate failed at {health.failed_step}",
+                    fencing_token=token,
+                )
+                return LiveRefreshResult(
+                    journal=rolled.journal,
+                    health=health,
+                    class_c_snapshot_id=journal.class_c_snapshot_id,
+                    pre_upgrade_backup_id=journal.pre_upgrade_backup_id,
+                    rolled_back=True,
+                )
 
         if on_stage is not None:
             await on_stage("FINALIZE")

@@ -346,6 +346,51 @@ class TestTrackedRefreshPipeline:
         assert ops.failure_code == "HEALTH_GATE_FAILED"
         assert any("rolled back to previous live version" in m for m in ops.logs)
 
+    async def test_run_health_gate_false_swaps_and_completes_without_booting(
+        self, refresh_env: RefreshTestEnv  # noqa: F811
+    ) -> None:
+        env = refresh_env
+        _populate_live_minimal(env.servers_root / SERVER_ID)
+        lock = await self._seed_cache(env)
+        ops = _FakeOpService()
+        runtime = _FakeRuntime()
+        service = _live_service(
+            env,
+            runtime=runtime,
+            backup=_FakeBackupService(),
+            exporter=_FakeExporter(),
+        )
+        req = LiveRefreshRequest(
+            server_id=SERVER_ID,
+            live_dir=env.servers_root / SERVER_ID,
+            staging_dir=env.servers_root / STAGING_NAME,
+            export_bytes=0,
+            previous_main_sha="a" * 40,
+            target_main_sha="b" * 40,
+            export_id="exp-skip-hg",
+            target_lockfile=lock,
+            run_health_gate=False,
+        )
+
+        result = await run_tracked_refresh(
+            op_service=ops,
+            op_id="op-skip-hg",
+            service=service,
+            request=req,
+            layout=env.layout,
+            target_label="Purpur 1.21.4",
+            target_short_sha="bbbbbbbb",
+        )
+
+        assert result is not None and result.journal.phase == "COMPLETED"
+        assert result.rolled_back is False
+        assert "start" not in runtime.events
+        assert "HEALTH_GATE" not in ops.started_steps
+        assert "HEALTH_GATE" in ops.completed_steps
+        assert "FINALIZE" in ops.completed_steps
+        assert ops.op_status == "COMPLETED"
+        assert any("Health Gate skipped by user" in m for m in ops.logs)
+
     async def test_tracked_rollback_steps(self) -> None:
         ops = _FakeOpService()
 

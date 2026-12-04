@@ -273,6 +273,7 @@ class ApplyUpgradeRequest(BaseModel):
     resolved_conflicts: dict[str, str] = Field(default_factory=dict)
     async_mode: bool = False
     verify_public_network: bool | None = None
+    run_health_gate: bool = True
 
 
 class RollbackUpgradeRequest(BaseModel):

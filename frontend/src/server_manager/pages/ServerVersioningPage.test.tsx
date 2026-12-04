@@ -454,12 +454,17 @@ describe("ServerVersioningPage", () => {
     const deployDialog = await screen.findByRole("dialog", {
       name: "Deploy main to Live Server",
     });
+    const hgCheckbox = within(deployDialog).getByLabelText(
+      /Run Health Gate boot verification/i,
+    );
+    expect(hgCheckbox).not.toBeChecked();
     await user.click(within(deployDialog).getByRole("button", { name: "Deploy to Live" }));
 
     await waitFor(() => {
       expect(mockApi.refreshServer).toHaveBeenCalledWith("srv-vers-1", {
         retention_policy: "until_confirm",
         background: true,
+        run_health_gate: false,
       });
     });
 
@@ -488,17 +493,21 @@ describe("ServerVersioningPage", () => {
     expect(screen.queryByText(/123e4567-e89b/)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Inspect Manifest" })).not.toBeInTheDocument();
 
-    // Restore to Live on non-live ancestor commit passes target_main_sha + until_confirm
+    // Restore to Live on non-live ancestor commit passes target_main_sha + until_confirm + run_health_gate: false
     await user.click(screen.getByRole("button", { name: "Restore to Live" }));
     const restoreDialog = await screen.findByRole("dialog", {
       name: "Restore Snapshot to Live Server",
     });
+    expect(
+      within(restoreDialog).getByLabelText(/Run Health Gate boot verification/i),
+    ).not.toBeChecked();
     await user.click(within(restoreDialog).getByRole("button", { name: "Restore to Live" }));
 
     await waitFor(() => {
       expect(mockApi.refreshServer).toHaveBeenCalledWith("srv-vers-1", {
         retention_policy: "until_confirm",
         background: true,
+        run_health_gate: false,
         target_main_sha: "c-000111222",
       });
     });
@@ -873,12 +882,16 @@ describe("ServerVersioningPage", () => {
     const restoreDialog = await screen.findByRole("dialog", {
       name: "Restore Snapshot to Live Server",
     });
+    await user.click(
+      within(restoreDialog).getByLabelText(/Run Health Gate boot verification/i),
+    );
     await user.click(within(restoreDialog).getByRole("button", { name: "Restore to Live" }));
 
     await waitFor(() => {
       expect(mockApi.refreshServer).toHaveBeenCalledWith("srv-vers-1", {
         retention_policy: "until_confirm",
         background: true,
+        run_health_gate: true,
         target_main_sha: "c-000111222",
       });
     });

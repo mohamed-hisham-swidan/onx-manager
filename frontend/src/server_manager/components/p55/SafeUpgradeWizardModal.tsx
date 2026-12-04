@@ -652,6 +652,7 @@ function SafeUpgradeWizardModalInner({
   const [isDiscarding, setIsDiscarding] = useState(false);
 
   const [applyAsyncMode, setApplyAsyncMode] = useState(true);
+  const [runBranchHealthGate, setRunBranchHealthGate] = useState(true);
   const [isApplying, setIsApplying] = useState(false);
   const [applyResult, setApplyResult] = useState<ServerUpgradeResponse | null>(
     null,
@@ -800,7 +801,10 @@ function SafeUpgradeWizardModalInner({
             (hgStep.status as string) === "RUNNING"),
       );
 
-    if (healthGateActive && autoNavigatedOpIdRef.current !== op.id) {
+    const healthGateSkipped =
+      op.metadata?.run_health_gate === false ||
+      (!upgradeTargetsMain && !runBranchHealthGate);
+    if (healthGateActive && !healthGateSkipped && autoNavigatedOpIdRef.current !== op.id) {
       autoNavigatedOpIdRef.current = op.id;
       void queryClient.invalidateQueries({
         queryKey: queryKeys.servers.detail(serverId),
@@ -836,6 +840,7 @@ function SafeUpgradeWizardModalInner({
     activeBranch,
     upgrade?.upgrade_branch,
     upgradeTargetsMain,
+    runBranchHealthGate,
     onClose,
     navigate,
   ]);
@@ -1224,7 +1229,7 @@ function SafeUpgradeWizardModalInner({
         async_mode: upgradeTargetsMain ? applyAsyncMode : true,
         ...(upgradeTargetsMain
           ? { verify_public_network: effectiveVerifyPublicNetwork }
-          : {}),
+          : { run_health_gate: runBranchHealthGate }),
       });
       setUpgrade(response);
       setApplyResult(response);
@@ -1237,7 +1242,9 @@ function SafeUpgradeWizardModalInner({
         setNotice(
           upgradeTargetsMain
             ? "Version change is running — follow live stages below or open the Operation Log drawer."
-            : "Branch upgrade is running — follow downloads & commit below; Console opens automatically when Health Gate boots.",
+            : runBranchHealthGate
+              ? "Branch upgrade is running — follow downloads & commit below; Console opens automatically when Health Gate boots."
+              : "Branch upgrade is running — files will be committed directly without booting a container.",
         );
       }
       onApplied?.(response);
@@ -2324,6 +2331,27 @@ function SafeUpgradeWizardModalInner({
                               : `Downloads target artifacts, spawns a new upgrade-${upgrade.target_mc} branch off "${upgradeSourceBranch}" to protect the running branch, then boots under Health Gate without touching main.`
                           }
                         />
+                        <label
+                          htmlFor="branch-upgrade-run-health-gate"
+                          className="flex items-start gap-2.5 rounded-lg border border-border-subtle bg-surface-page p-2.5 cursor-pointer"
+                        >
+                          <input
+                            id="branch-upgrade-run-health-gate"
+                            type="checkbox"
+                            checked={runBranchHealthGate}
+                            onChange={(e) => setRunBranchHealthGate(e.target.checked)}
+                            disabled={isOperationInFlight}
+                            className="mt-0.5 h-3.5 w-3.5 rounded border-border-default accent-accent-primary cursor-pointer"
+                          />
+                          <span className="space-y-0.5 text-xs">
+                            <span className="block font-semibold text-text-primary">
+                              Boot &amp; verify branch container (Health Gate)
+                            </span>
+                            <span className="block text-[11px] text-text-muted">
+                              Uncheck to download artifacts and commit onto the branch without booting a container.
+                            </span>
+                          </span>
+                        </label>
                         <div className="flex flex-wrap items-center gap-2">
                           <Button
                             type="button"

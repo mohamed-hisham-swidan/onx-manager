@@ -301,6 +301,7 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
         {
           resolved_conflicts: {},
           async_mode: true,
+          run_health_gate: true,
         },
       ),
     );
@@ -411,5 +412,78 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
     );
     expect(mockApi.deleteServerBranch).not.toHaveBeenCalled();
     expect(mockApi.destroyBranchRun).not.toHaveBeenCalled();
+  });
+
+  it("defaults non-main branch Health Gate checkbox to checked and sends run_health_gate: false when unchecked", async () => {
+    const user = userEvent.setup();
+    mockApi.planServerUpgrade.mockResolvedValue({
+      ...UPGRADE_BASE,
+      in_place: true,
+      targets_main: false,
+    });
+    mockApi.applyServerUpgrade.mockResolvedValue({
+      ...UPGRADE_BASE,
+      status: "applying",
+      operation_id: "op-branch-skip-hg",
+    });
+    mockApi.getOperation.mockResolvedValue({
+      id: "op-branch-skip-hg",
+      type: "SERVER_UPGRADE",
+      target_type: "server",
+      target_id: "srv-wave2",
+      actor_id: "usr-1",
+      status: "COMPLETED",
+      idempotency_key: null,
+      current_step_id: "FINALIZE",
+      last_event_seq: 4,
+      failure_code: null,
+      error_message: null,
+      cancellation_requested: false,
+      timeout_seconds: 900,
+      created_at: "2026-12-04T00:00:00Z",
+      started_at: "2026-12-04T00:00:01Z",
+      finished_at: "2026-12-04T00:00:03Z",
+      elapsed_ms: 2000,
+      steps: [],
+      metadata: { branch: "feat", targets_main: false, run_health_gate: false },
+    });
+
+    renderWithBranch(
+      <SafeUpgradeWizardModal
+        serverId="srv-wave2"
+        isOpen
+        onClose={vi.fn()}
+        serverMode="advanced"
+        serverType="paper"
+        currentMc="1.21.1"
+      />,
+      "feat",
+    );
+
+    const mcInput = await screen.findByLabelText("Target Minecraft");
+    await user.clear(mcInput);
+    await user.type(mcInput, "1.21.4");
+    await user.click(screen.getByTestId("plan-upgrade-btn"));
+    await user.click(await screen.findByTestId("continue-upgrade-btn"));
+
+    const checkbox = await screen.findByLabelText(
+      /Boot & verify branch container \(Health Gate\)/i,
+    );
+    expect(checkbox).toBeChecked();
+    await user.click(checkbox);
+    expect(checkbox).not.toBeChecked();
+
+    await user.click(screen.getByTestId("apply-branch-upgrade-btn"));
+    await waitFor(() => {
+      expect(mockApi.applyServerUpgrade).toHaveBeenCalledWith(
+        "srv-wave2",
+        "upg-wave2-1",
+        expect.objectContaining({
+          async_mode: true,
+          run_health_gate: false,
+        }),
+      );
+    });
+    expect(screen.getByTestId("location-probe").textContent).not.toContain("/console");
   });
 });

@@ -293,6 +293,7 @@ function ServerVersioningPageInner() {
     id: string;
     kind: "restore" | "rollback";
     label: string;
+    runHealthGate?: boolean;
   } | null>(null);
   const navigatedOpRef = useRef<string | null>(null);
   const settledOpRef = useRef<string | null>(null);
@@ -403,7 +404,7 @@ function ServerVersioningPageInner() {
 
   useEffect(() => {
     if (!trackedOp) return;
-    const { id: targetOpId, kind, label } = trackedOp;
+    const { id: targetOpId, kind, label, runHealthGate } = trackedOp;
     const invalidate = () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.servers.all });
       void queryClient.invalidateQueries({
@@ -430,7 +431,10 @@ function ServerVersioningPageInner() {
             (hgStep.status === "IN_PROGRESS" ||
               (hgStep.status as string) === "RUNNING"),
         );
+      const allowAutoNav =
+        runHealthGate !== false && op.metadata?.run_health_gate !== false;
       if (
+        allowAutoNav &&
         healthGateActive &&
         op.status !== "FAILED" &&
         op.status !== "COMPLETED" &&
@@ -582,6 +586,7 @@ function ServerVersioningPageInner() {
   const handleDeployOrRestore = async (
     retentionPolicy: string,
     targetCommitSha?: string | null,
+    runHealthGate = false,
   ) => {
     if (!serverId || !canEdit) return;
     setError(null);
@@ -589,12 +594,18 @@ function ServerVersioningPageInner() {
     const res = await mutations.refreshServer.mutateAsync({
       retention_policy: retentionPolicy,
       background: true,
+      run_health_gate: runHealthGate,
       ...(targetCommitSha ? { target_main_sha: targetCommitSha } : {}),
     });
     const shortSha = targetCommitSha ? targetCommitSha.slice(0, 8) : "main";
     if (res?.operation_id) {
       setDeployModalTarget({ open: false, commit: null });
-      setTrackedOp({ id: res.operation_id, kind: "restore", label: shortSha });
+      setTrackedOp({
+        id: res.operation_id,
+        kind: "restore",
+        label: shortSha,
+        runHealthGate,
+      });
       useOperationStore.getState().openDrawer(res.operation_id);
       return;
     }

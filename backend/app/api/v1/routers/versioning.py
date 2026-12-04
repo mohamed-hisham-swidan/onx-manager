@@ -1830,6 +1830,7 @@ async def post_refresh(
         deployed_lockfile=deployed_lockfile,
         target_lockfile=target_lockfile,
         force_full_upgrade_path=cross_version,
+        run_health_gate=body.run_health_gate,
     )
     actor_id = str(_current_user.get("user_id") or _current_user.get("id") or "")
 
@@ -1876,6 +1877,7 @@ async def post_refresh(
                 "targets_main": True,
                 "branch": "main",
                 "cross_version": cross_version,
+                "run_health_gate": body.run_health_gate,
             },
             initial_steps=REFRESH_STEPS,
         )

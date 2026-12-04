@@ -224,6 +224,33 @@ async def run_tracked_refresh(
         await _advance(STEP_STAGE_FILES)
 
         async def _on_stage(stage: str) -> None:
+            nonlocal current
+            if stage == STEP_FINALIZE and not request.run_health_gate:
+                with contextlib.suppress(Exception):
+                    await op_service.complete_step(op_id, current)
+                with contextlib.suppress(Exception):
+                    await op_service.complete_step(
+                        op_id,
+                        STEP_HEALTH_GATE,
+                        context={
+                            "skipped": True,
+                            "reason": "Skipped by user",
+                            "checks": [
+                                {
+                                    "id": "startup_log",
+                                    "label": "Health Gate Boot Verification",
+                                    "status": "skipped",
+                                    "detail": "Skipped by user",
+                                }
+                            ],
+                        },
+                    )
+                await _log("Health Gate skipped by user.")
+                current = STEP_FINALIZE
+                with contextlib.suppress(Exception):
+                    await op_service.start_step(op_id, STEP_FINALIZE)
+                await _log("Finalizing restore...")
+                return
             await _advance(stage)
 
         result = await service.refresh(request, on_stage=_on_stage)

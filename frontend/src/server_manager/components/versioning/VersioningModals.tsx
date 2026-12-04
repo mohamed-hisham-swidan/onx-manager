@@ -408,7 +408,11 @@ export interface DeployLiveModalProps {
   mainHeadSha?: string | null;
   defaultRetention?: string;
   isPending?: boolean;
-  onConfirm: (retentionPolicy: string, targetCommitSha?: string | null) => Promise<void> | void;
+  onConfirm: (
+    retentionPolicy: string,
+    targetCommitSha?: string | null,
+    runHealthGate?: boolean,
+  ) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -426,6 +430,7 @@ export function DeployLiveModal({
       ? defaultRetention
       : "until_confirm";
   const [retention, setRetention] = useState(preferredDefault);
+  const [runHealthGate, setRunHealthGate] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [prevIsOpen, setPrevIsOpen] = useState(isOpen);
   if (isOpen !== prevIsOpen) {
@@ -433,6 +438,7 @@ export function DeployLiveModal({
     if (isOpen) {
       setError(null);
       setRetention(preferredDefault);
+      setRunHealthGate(false);
     }
   }
 
@@ -442,7 +448,7 @@ export function DeployLiveModal({
   const handleConfirm = async () => {
     setError(null);
     try {
-      await onConfirm(retention, targetCommit?.id ?? null);
+      await onConfirm(retention, targetCommit?.id ?? null, runHealthGate);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Deployment failed.");
     }
@@ -540,6 +546,29 @@ export function DeployLiveModal({
             {RETENTION_POLICY_OPTIONS.find((o) => o.value === retention)?.description}
           </p>
         </div>
+
+        <label
+          htmlFor="deploy-run-health-gate"
+          className="flex items-start gap-2.5 rounded-lg border border-border-default bg-surface-page p-3 cursor-pointer"
+        >
+          <input
+            id="deploy-run-health-gate"
+            type="checkbox"
+            checked={runHealthGate}
+            onChange={(e) => setRunHealthGate(e.target.checked)}
+            disabled={isPending}
+            className="mt-0.5 h-3.5 w-3.5 rounded border-border-default accent-accent-primary cursor-pointer"
+          />
+          <span className="space-y-0.5 text-xs">
+            <span className="block font-semibold text-text-primary">
+              Run Health Gate boot verification
+            </span>
+            <span className="block text-[11px] text-text-muted">
+              Off: swaps cached files immediately without booting. On: boots
+              container and auto-rolls back if startup fails.
+            </span>
+          </span>
+        </label>
       </div>
     </Modal>
   );

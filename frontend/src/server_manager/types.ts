@@ -856,6 +856,8 @@ export interface RefreshServerRequest {
   health_timeout_seconds?: number;
   /** Run as a tracked Operation and return `operation_id` immediately. */
   background?: boolean;
+  /** Whether to boot the container and run Health Gate after swapping files. */
+  run_health_gate?: boolean;
 }
 
 export interface RollbackRefreshRequest {
@@ -1556,6 +1558,7 @@ export interface ApplyUpgradeRequest {
   resolved_conflicts?: Record<string, string>;
   async_mode?: boolean;
   verify_public_network?: boolean | null;
+  run_health_gate?: boolean;
 }
 
 export interface RollbackUpgradeRequest {
