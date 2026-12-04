@@ -281,6 +281,23 @@ async def lifespan(_app: FastAPI):
             logger.exception("Startup runtime reconciliation failed")
 
         try:
+            from app.modules.versioning.infrastructure.branch_runtime_service import (
+                reconcile_stale_branch_runtimes,
+            )
+
+            healed_branches = await reconcile_stale_branch_runtimes(session)
+            if healed_branches:
+                await session.commit()
+                logger.info(
+                    "Startup branch runtime reconciliation reaped %d stale runtime(s): %s",
+                    len(healed_branches),
+                    healed_branches,
+                )
+        except Exception:
+            await session.rollback()
+            logger.exception("Startup branch runtime reconciliation failed")
+
+        try:
             orphan_results = await reconcile_orphans(repo, scope="project_owned")
             if orphan_results:
                 logger.info("Cleaned up %d orphan runtime artifacts", len(orphan_results))

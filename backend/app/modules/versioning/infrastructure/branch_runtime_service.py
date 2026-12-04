@@ -2,17 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime as _dt
 import json
+import logging
 import os
 import re
 import shlex
 import shutil
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from sqlalchemy import case, select
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.core.container_hardening import (
     data_mount_args,
@@ -66,6 +71,288 @@ try:
     from app.core.persistence.db import database
 except Exception:  # pragma: no cover
     database = None  # type: ignore[assignment]
+
+logger = logging.getLogger(__name__)
+
+_ACTIVE_BRANCH_RECONCILE_STATUSES = ("starting", "running", "stopping")
+_DOCKER_INSPECT_TIMEOUT_SECONDS = 2.5
+_DOCKER_INSPECT_FORMAT = "{{.State.Running}}|{{.State.ExitCode}}|{{.State.OOMKilled}}"
+
+
+async def _default_reconcile_docker_runner(args: list[str]) -> tuple[int, str]:
+    """Run a short-bounded docker command for liveness checks; raises on missing CLI / timeout."""
+    if shutil.which("docker") is None:
+        raise FileNotFoundError("docker CLI not found")
+    proc = await asyncio.create_subprocess_exec(
+        "docker",
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(), timeout=_DOCKER_INSPECT_TIMEOUT_SECONDS
+        )
+    except TimeoutError:
+        with contextlib.suppress(Exception):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
+        raise
+    out = (stdout + stderr).decode("utf-8", errors="replace").strip()
+    return proc.returncode or 0, out
+
+
+def _parse_docker_inspect_liveness(
+    rc: int, out: str
+) -> tuple[bool, str | None, int | None, bool]:
+    """Interpret `docker inspect -f {{.State.Running}}|{{.State.ExitCode}}|{{.State.OOMKilled}}`.
+
+    Returns ``(confirmed_dead, new_status, exit_code, oom_killed)``.
+    Only classifies a container as dead when Docker positively reports
+    ``State.Running == false`` or a ``no such`` / ``not found`` error; any
+    daemon-unreachable or ambiguous output fails safe (``confirmed_dead=False``).
+    """
+    if rc == 0:
+        first_line = next((ln.strip() for ln in str(out).splitlines() if ln.strip()), "")
+        if not first_line:
+            return False, None, None, False
+        parts = [p.strip() for p in first_line.split("|")]
+        running_token = parts[0].lower()
+        if running_token == "true":
+            return False, None, None, False
+        if running_token == "false":
+            exit_code: int | None = None
+            if len(parts) >= 2 and parts[1]:
+                with contextlib.suppress(ValueError):
+                    exit_code = int(parts[1])
+            oom_killed = (parts[2].lower() == "true") if len(parts) >= 3 else False
+            new_status = "stopped" if exit_code == 0 else "crashed"
+            return True, new_status, exit_code, oom_killed
+        return False, None, None, False
+
+    lower_out = str(out).lower()
+    if "no such" in lower_out or "not found" in lower_out:
+        return True, "crashed", None, False
+    return False, None, None, False
+
+
+async def reconcile_stale_branch_runtimes(
+    db: AsyncSession | AsyncConnection,
+    *,
+    server_id: str | None = None,
+    docker_runner: Callable[[list[str]], Awaitable[tuple[int, str]]] | None = None,
+    grace_seconds: float = 120.0,
+    require_container_id: bool = False,
+    branch_service: GitBranchService | None = None,
+    server_roots: Mapping[str, str | os.PathLike[str]] | None = None,
+) -> list[str]:
+    """Reconcile dead/missing Docker branch runtimes against live Docker state.
+
+    Transaction-safe: NEVER calls ``commit()``. Calls ``flush()`` only when ``db``
+    is an ``AsyncSession`` and rows were updated. Callers owning a standalone
+    session should commit when the returned healed runtime ID list is non-empty.
+    """
+    rt_tbl = ServerRuntimeModel.__table__
+    stmt = select(
+        rt_tbl.c.id,
+        rt_tbl.c.server_id,
+        rt_tbl.c.branch_name,
+        rt_tbl.c.status,
+        rt_tbl.c.container_id,
+        rt_tbl.c.started_at,
+        rt_tbl.c.created_at,
+        rt_tbl.c.port_set_json,
+    ).where(
+        rt_tbl.c.status.in_(_ACTIVE_BRANCH_RECONCILE_STATUSES),
+        rt_tbl.c.branch_name.is_not(None),
+        rt_tbl.c.branch_name != "main",
+    )
+    if server_id is not None:
+        stmt = stmt.where(rt_tbl.c.server_id == server_id)
+    if require_container_id:
+        stmt = stmt.where(
+            rt_tbl.c.container_id.is_not(None),
+            rt_tbl.c.container_id != "",
+        )
+
+    candidates = [dict(r) for r in (await db.execute(stmt)).mappings().all()]
+    if not candidates:
+        return []
+
+    runner = docker_runner or _default_reconcile_docker_runner
+    now = _dt.datetime.now(_dt.UTC)
+    dead_rows: list[tuple[dict[str, Any], str, int | None, bool]] = []
+
+    for row in candidates:
+        raw_cid = str(row.get("container_id") or "").strip()
+        if require_container_id and not raw_cid:
+            continue
+
+        if not raw_cid and row.get("status") == "starting":
+            started_at = row.get("started_at") or row.get("created_at")
+            if started_at is not None:
+                if started_at.tzinfo is None:
+                    started_at = started_at.replace(tzinfo=_dt.UTC)
+                if (now - started_at).total_seconds() < grace_seconds:
+                    # In-flight export/create — do not reap live starting runtime.
+                    continue
+
+        bname = str(row.get("branch_name") or "").strip()
+        sid = str(row["server_id"])
+        rid = str(row["id"])
+        target = raw_cid or (build_branch_container_name(sid, bname, rid) if bname else "")
+        if not target:
+            dead_rows.append((row, "crashed", None, False))
+            continue
+
+        try:
+            rc, out = await asyncio.wait_for(
+                runner(["inspect", "-f", _DOCKER_INSPECT_FORMAT, target]),
+                timeout=_DOCKER_INSPECT_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            # Fail safe: missing CLI, timeout, or unreachable daemon never reaps.
+            continue
+
+        confirmed_dead, new_status, exit_code, oom_killed = _parse_docker_inspect_liveness(
+            rc, out
+        )
+        if confirmed_dead and new_status is not None:
+            dead_rows.append((row, new_status, exit_code, oom_killed))
+
+    if not dead_rows:
+        return []
+
+    healed_rows: list[dict[str, Any]] = []
+    healed_ids: list[str] = []
+    br_tbl = ServerBranchModel.__table__
+
+    if isinstance(db, AsyncSession):
+        for row, new_status, exit_code, oom_killed in dead_rows:
+            rid = str(row["id"])
+            sid = str(row["server_id"])
+            bname = str(row.get("branch_name") or "").strip()
+
+            db_rt = await db.get(ServerRuntimeModel, rid)
+            if db_rt is None or db_rt.status not in _ACTIVE_BRANCH_RECONCILE_STATUSES:
+                continue
+            db_rt.status = new_status
+            db_rt.stopped_at = now
+            db_rt.exit_code = exit_code
+            db_rt.oom_killed = oom_killed
+            healed_rows.append(row)
+            healed_ids.append(rid)
+
+            if bname:
+                br_res = await db.execute(
+                    select(ServerBranchModel).where(
+                        ServerBranchModel.server_id == sid,
+                        ServerBranchModel.name == bname,
+                    )
+                )
+                br_row = br_res.scalars().first()
+                if br_row is not None and (
+                    br_row.active_runtime_id == rid
+                    or br_row.runtime_status in _ACTIVE_BRANCH_RECONCILE_STATUSES
+                ):
+                    br_row.runtime_status = new_status
+                    if br_row.active_runtime_id == rid:
+                        br_row.active_runtime_id = None
+        if healed_ids:
+            await db.flush()
+    else:
+        for row, new_status, exit_code, oom_killed in dead_rows:
+            rid = str(row["id"])
+            sid = str(row["server_id"])
+            bname = str(row.get("branch_name") or "").strip()
+
+            res = await db.execute(
+                rt_tbl.update()
+                .where(
+                    rt_tbl.c.id == rid,
+                    rt_tbl.c.status.in_(_ACTIVE_BRANCH_RECONCILE_STATUSES),
+                )
+                .values(
+                    status=new_status,
+                    stopped_at=now,
+                    exit_code=exit_code,
+                    oom_killed=oom_killed,
+                )
+            )
+            if not (res.rowcount or 0):
+                continue
+            healed_rows.append(row)
+            healed_ids.append(rid)
+
+            if bname:
+                await db.execute(
+                    br_tbl.update()
+                    .where(
+                        br_tbl.c.server_id == sid,
+                        br_tbl.c.name == bname,
+                        (br_tbl.c.active_runtime_id == rid)
+                        | (br_tbl.c.runtime_status.in_(_ACTIVE_BRANCH_RECONCILE_STATUSES)),
+                    )
+                    .values(
+                        runtime_status=new_status,
+                        active_runtime_id=case(
+                            (br_tbl.c.active_runtime_id == rid, None),
+                            else_=br_tbl.c.active_runtime_id,
+                        ),
+                    )
+                )
+
+    if not healed_rows:
+        return []
+
+    resolved_roots: dict[str, str] = {}
+    if server_roots:
+        for k, v in server_roots.items():
+            if v:
+                resolved_roots[str(k)] = str(v)
+
+    missing_root_sids = {
+        str(r["server_id"]) for r in healed_rows if str(r["server_id"]) not in resolved_roots
+    }
+    if missing_root_sids:
+        with contextlib.suppress(Exception):
+            srv_tbl = ServerModel.__table__
+            srv_rows = (
+                await db.execute(
+                    select(srv_tbl.c.id, srv_tbl.c.root_path).where(
+                        srv_tbl.c.id.in_(missing_root_sids)
+                    )
+                )
+            ).mappings().all()
+            for srow in srv_rows:
+                if srow.get("root_path"):
+                    resolved_roots[str(srow["id"])] = str(srow["root_path"])
+
+    resolved_branch_service = branch_service
+    for row in healed_rows:
+        raw_ps = row.get("port_set_json")
+        if raw_ps:
+            with contextlib.suppress(Exception):
+                parsed = json.loads(raw_ps) if isinstance(raw_ps, str) else raw_ps
+                if isinstance(parsed, dict):
+                    release_port_set(HostPortSet.from_dict(parsed))
+
+        bname = str(row.get("branch_name") or "").strip()
+        sid = str(row["server_id"])
+        root_path = resolved_roots.get(sid)
+        if bname and root_path and Path(root_path).is_dir():
+            with contextlib.suppress(Exception):
+                if resolved_branch_service is None:
+                    from app.core.config import ConfigFactory
+                    from app.core.host_state import ensure_host_state_layout
+
+                    resolved_branch_service = GitBranchService(
+                        ensure_host_state_layout(ConfigFactory.global_settings())
+                    )
+                resolved_branch_service.unlock_worktree(sid, root_path, bname)
+
+    return healed_ids
 
 
 def sanitize_branch_slug(branch_name: str) -> str:
@@ -643,101 +930,17 @@ class BranchRuntimeService:
         if self.session_factory is None or self.docker_runner is None:
             return 0
 
-        from sqlalchemy import select as _select
-
-        active_statuses = ("starting", "running", "stopping")
         async with self.session_factory() as session:
-            res = await session.execute(
-                _select(ServerRuntimeModel).where(
-                    ServerRuntimeModel.server_id == server_id,
-                    ServerRuntimeModel.status.in_(active_statuses),
-                    ServerRuntimeModel.branch_name.is_not(None),
-                    ServerRuntimeModel.branch_name != "main",
-                )
+            healed_ids = await reconcile_stale_branch_runtimes(
+                session,
+                server_id=server_id,
+                docker_runner=self.docker_runner,
+                branch_service=self.branch_service,
+                server_roots={server_id: server_root},
             )
-            candidates = list(res.scalars().all())
-
-        if not candidates:
-            return 0
-
-        import datetime as _dt
-
-        now = _dt.datetime.now(_dt.UTC)
-        stale_rows: list[tuple[ServerRuntimeModel, bool]] = []
-        for rt in candidates:
-            target = str(
-                getattr(rt, "container_id", None)
-                or (
-                    build_branch_container_name(server_id, rt.branch_name, rt.id)
-                    if rt.branch_name
-                    else ""
-                )
-            ).strip()
-            if not getattr(rt, "container_id", None) and rt.status == "starting":
-                started_at = getattr(rt, "started_at", None) or getattr(rt, "created_at", None)
-                if started_at is not None:
-                    if started_at.tzinfo is None:
-                        started_at = started_at.replace(tzinfo=_dt.UTC)
-                    if (now - started_at).total_seconds() < 120.0:
-                        # In-flight export/create — do not reap live starting runtime.
-                        continue
-            if not target:
-                stale_rows.append((rt, True))
-                continue
-            try:
-                rc, out = await self.docker_runner(
-                    ["inspect", "-f", "{{.State.Running}}", target]
-                )
-            except Exception:
-                # If Docker itself is unreachable, do not assume the container is dead.
-                continue
-            is_running = rc == 0 and str(out).strip().lower() == "true"
-            if not is_running:
-                stale_rows.append((rt, rc != 0))
-
-        if not stale_rows:
-            return 0
-
-        reaped = 0
-        async with self.session_factory() as session:
-            for stale_rt, _container_missing in stale_rows:
-                db_rt = await session.get(ServerRuntimeModel, stale_rt.id)
-                if db_rt is None or db_rt.status not in active_statuses:
-                    continue
-                db_rt.status = "stopped"
-                db_rt.stopped_at = now
-                reaped += 1
-
-                if db_rt.branch_name:
-                    br_res = await session.execute(
-                        _select(ServerBranchModel).where(
-                            ServerBranchModel.server_id == server_id,
-                            ServerBranchModel.name == db_rt.branch_name,
-                        )
-                    )
-                    br_row = br_res.scalars().first()
-                    if br_row is not None and (
-                        br_row.active_runtime_id == db_rt.id
-                        or br_row.runtime_status in active_statuses
-                    ):
-                        br_row.runtime_status = "stopped"
-                        br_row.active_runtime_id = None
-            await session.commit()
-
-        for stale_rt, _container_missing in stale_rows:
-            if stale_rt.port_set_json:
-                with contextlib.suppress(Exception):
-                    raw_ps = stale_rt.port_set_json
-                    parsed = json.loads(raw_ps) if isinstance(raw_ps, str) else raw_ps
-                    if isinstance(parsed, dict):
-                        release_port_set(HostPortSet.from_dict(parsed))
-            if stale_rt.branch_name:
-                with contextlib.suppress(Exception):
-                    self.branch_service.unlock_worktree(
-                        server_id, server_root, stale_rt.branch_name
-                    )
-
-        return reaped
+            if healed_ids:
+                await session.commit()
+            return len(healed_ids)
 
     async def start_branch_runtime(self, request: BranchStartRequest) -> BranchStartResult:
         if os.name != "posix":
@@ -1228,6 +1431,58 @@ class BranchRuntimeService:
                 await ensure_versioning_allowed(request.server_id, session=_s)
 
         runtime_id = runtime.id
+
+        # Reconcile stale active branch runtimes and enforce host RAM/CPU budget
+        # before resuming a stopped branch container.
+        await self._reconcile_stale_active_runtimes(
+            request.server_id, request.server_root
+        )
+        if self.session_factory is not None:
+            from app.core.resource_budget import ResourceBudgetService
+
+            overrides = rt_overrides or {}
+            req_mem = (
+                request.requested_memory_mb
+                if request.requested_memory_mb is not None
+                else overrides.get("max_memory_mb")
+            )
+            req_cpu = (
+                request.requested_cpu_cores
+                if request.requested_cpu_cores is not None
+                else overrides.get("cpu_cores")
+            )
+            async with (
+                ResourceBudgetService.admission_lock(),
+                self.session_factory() as session,
+            ):
+                    srv = await session.get(ServerModel, request.server_id)
+                    srv_type = (
+                        getattr(getattr(lockfile, "loader", None), "id", None)
+                        or (getattr(srv, "server_type", None) if srv is not None else None)
+                        or request.server_type
+                    )
+                    _, resolved_mem_max, resolved_cores = (
+                        RuntimeAdmissionScheduler.resolve_branch_resources(
+                            server_type=srv_type,
+                            server_memory_max_mb=(
+                                getattr(srv, "memory_max_mb", None) if srv is not None else None
+                            ),
+                            requested_memory_mb=req_mem,
+                            server_cpu_cores=(
+                                getattr(srv, "cpu_cores", None) if srv is not None else None
+                            ),
+                            requested_cpu_cores=req_cpu,
+                        )
+                    )
+                    await ResourceBudgetService.check_admission(
+                        session,
+                        requested_ram_mb=resolved_mem_max,
+                        requested_cpu_cores=float(resolved_cores),
+                        exclude_runtime_id=runtime_id,
+                        docker_runner=self.docker_runner,
+                    )
+                    if session.info.pop("reconciled_branch_runtimes", None):
+                        await session.commit()
         port_set = request.port_set
         if port_set is None and getattr(runtime, "port_set_json", None):
             with contextlib.suppress(Exception):
@@ -2019,6 +2274,35 @@ class BranchRuntimeService:
                 container_liveness = rc == 0 and str(out).strip().lower() == "true"
             except Exception:
                 container_liveness = None
+
+        if (
+            runtime is not None
+            and getattr(runtime, "status", None) in ("starting", "running")
+            and container_liveness is False
+            and self.session_factory is not None
+        ):
+            async with self.session_factory() as session:
+                healed_ids = await reconcile_stale_branch_runtimes(
+                    session,
+                    server_id=server_id,
+                    docker_runner=self.docker_runner,
+                    branch_service=self.branch_service,
+                    server_roots={server_id: resolved_root} if resolved_root else None,
+                )
+                if healed_ids:
+                    await session.commit()
+                    refreshed_rt = await session.get(ServerRuntimeModel, runtime.id)
+                    if refreshed_rt is not None:
+                        runtime = refreshed_rt
+                    res_br = await session.execute(
+                        select(ServerBranchModel).where(
+                            ServerBranchModel.server_id == server_id,
+                            ServerBranchModel.name == branch_name,
+                        )
+                    )
+                    refreshed_br = res_br.scalars().first()
+                    if refreshed_br is not None:
+                        branch_row = refreshed_br
 
         worktree_locked = None
         worktree_lock_reason = None

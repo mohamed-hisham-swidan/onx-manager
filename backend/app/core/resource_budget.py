@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import shutil
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -227,6 +228,7 @@ class ResourceBudgetService:
         exclude_server_id: str | None = None,
         exclude_runtime_id: str | None = None,
         settings: AppSettings | None = None,
+        docker_runner: Callable[[list[str]], Awaitable[tuple[int, str]]] | None = None,
     ) -> HostResourceBudget:
         """Compute current host RAM/CPU budget across active servers, branch runtimes, & tests."""
         cfg = settings or ConfigFactory.global_settings()
@@ -284,6 +286,28 @@ class ResourceBudgetService:
                 )
 
         try:
+            if isinstance(db, AsyncSession):
+                try:
+                    from app.modules.versioning.infrastructure.branch_runtime_service import (
+                        reconcile_stale_branch_runtimes,
+                    )
+
+                    healed_ids = await reconcile_stale_branch_runtimes(
+                        db,
+                        docker_runner=docker_runner,
+                        require_container_id=True,
+                    )
+                    if healed_ids:
+                        existing = db.info.get("reconciled_branch_runtimes")
+                        if isinstance(existing, list):
+                            existing.extend(healed_ids)
+                        else:
+                            db.info["reconciled_branch_runtimes"] = list(healed_ids)
+                except Exception:
+                    logger.debug(
+                        "Inline branch runtime reconciliation skipped", exc_info=True
+                    )
+
             from app.modules.versioning.infrastructure.models import (
                 ServerRuntimeModel,
                 ServerTestRunModel,
@@ -487,6 +511,7 @@ class ResourceBudgetService:
         exclude_server_id: str | None = None,
         exclude_runtime_id: str | None = None,
         settings: AppSettings | None = None,
+        docker_runner: Callable[[list[str]], Awaitable[tuple[int, str]]] | None = None,
     ) -> HostResourceBudget:
         """Fail closed when starting a runtime would breach host RAM or CPU budget."""
         budget = await cls.get_budget(
@@ -494,6 +519,7 @@ class ResourceBudgetService:
             exclude_server_id=exclude_server_id,
             exclude_runtime_id=exclude_runtime_id,
             settings=settings,
+            docker_runner=docker_runner,
         )
         ram_exhausted = requested_ram_mb > budget.available_ram_mb
         cpu_exhausted = requested_cpu_cores > 0 and requested_cpu_cores > budget.available_cpus

@@ -5573,7 +5573,9 @@ class TestBranchRuntimeEngineAndLifecycle:
 
         async def _dead_zombie_runner(args: list[str]) -> tuple[int, str]:
             if (
-                args[:3] == ["inspect", "-f", "{{.State.Running}}"]
+                len(args) >= 4
+                and args[:2] == ["inspect", "-f"]
+                and "State.Running" in args[2]
                 and args[3] == "onx-br-dead-zombie"
             ):
                 return 1, "Error: No such object: onx-br-dead-zombie"
@@ -5606,13 +5608,13 @@ class TestBranchRuntimeEngineAndLifecycle:
             async with database.session_factory() as s:
                 zombie = await s.get(ServerRuntimeModel, "rt-stale-zombie")
                 stale_br = await s.get(ServerBranchModel, "br-stale")
-                assert zombie is not None and zombie.status == "stopped"
-                assert stale_br is not None and stale_br.runtime_status == "stopped"
+                assert zombie is not None and zombie.status == "crashed"
+                assert stale_br is not None and stale_br.runtime_status == "crashed"
                 assert stale_br.active_runtime_id is None
 
             async def _live_runner(args: list[str]) -> tuple[int, str]:
-                if args[:3] == ["inspect", "-f", "{{.State.Running}}"]:
-                    return 0, "true"
+                if len(args) >= 3 and args[:2] == ["inspect", "-f"] and "State.Running" in args[2]:
+                    return 0, "true|0|false"
                 return 0, ""
 
             svc_live = BranchRuntimeService(

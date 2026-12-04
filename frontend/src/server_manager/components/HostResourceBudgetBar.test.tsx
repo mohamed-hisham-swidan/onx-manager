@@ -73,6 +73,39 @@ describe("HostResourceBudgetBar", () => {
     expect(screen.queryByText(/6 \/ 6 CPU avail/i)).not.toBeInTheDocument();
   });
 
+  it("exposes allocation breakdown tooltip on allocated readout when allocations are present", () => {
+    const multiAllocBudget: HostResourceBudget = {
+      ...sampleLocalBudget,
+      allocated_ram_mb: 8192,
+      available_ram_mb: 4096,
+      allocations: [
+        {
+          id: "srv-1",
+          name: "Survival SMP",
+          kind: "server",
+          status: "running",
+          ram_mb: 4096,
+          cpu_cores: 0,
+        },
+        {
+          id: "rt-1",
+          name: "BetterMC (modback)",
+          kind: "branch_runtime",
+          status: "running",
+          ram_mb: 4096,
+          cpu_cores: 2,
+        },
+      ],
+    };
+
+    render(<HostResourceBudgetBar budget={multiAllocBudget} />);
+    const allocatedLabel = screen.getByText(/Allocated: 8 GB \(2\)/i);
+    expect(allocatedLabel).toHaveAttribute(
+      "title",
+      "Allocated (8 GB): Survival SMP: 4 GB · BetterMC (modback): 4 GB",
+    );
+  });
+
   it("ConfigStep renders budget bar, disables presets above ceiling, and blocks Next on over-limit", () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },

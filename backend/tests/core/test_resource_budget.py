@@ -45,8 +45,10 @@ from app.modules.server.infrastructure.providers.docker import DockerProvider
 from app.modules.versioning.application.scheduling.admission import admit_branch_runtime
 from app.modules.versioning.infrastructure.branch_runtime_service import (
     build_branch_docker_create_args,
+    reconcile_stale_branch_runtimes,
 )
 from app.modules.versioning.infrastructure.models import (
+    ServerBranchModel,
     ServerCommitModel,
     ServerRuntimeModel,
 )
@@ -329,6 +331,392 @@ class TestHostBudgetAdmissionAndApi:
         async with database._session_factory() as session:
             budget_after = await ResourceBudgetService.get_budget(session)
             assert (budget_after.allocated_ram_mb, budget_after.available_ram_mb) == (0, 6144)
+
+    async def test_zombie_branch_runtime_self_heals_on_budget_and_admission(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Dead branch runtime with container_id self-heals on get_budget() & check_admission()."""
+        monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(tmp_path / "servers"))
+        monkeypatch.setenv("ONX_DEPLOYMENT_PROFILE", "local")
+        monkeypatch.setattr(
+            "psutil.virtual_memory",
+            lambda: SimpleNamespace(total=14907 * 1024 * 1024),  # 10811 MB allocatable
+        )
+        monkeypatch.setattr("os.cpu_count", lambda: 8)
+        monkeypatch.setattr(rb_mod, "_read_cgroup_memory_limit_mb", lambda: None)
+        monkeypatch.setattr(rb_mod, "_read_cgroup_cpu_limit", lambda: None)
+
+        async with database._session_factory() as session:
+            session.add_all(
+                [
+                    ServerModel(
+                        id="srv-live",
+                        name="Survival SMP",
+                        server_type="paper",
+                        minecraft_version="1.21.1",
+                        memory_min_mb=2048,
+                        memory_max_mb=4096,
+                        cpu_cores=0,
+                        status="running",
+                    ),
+                    ServerModel(
+                        id="srv-stopped",
+                        name="BetterMC",
+                        server_type="fabric",
+                        minecraft_version="1.21.1",
+                        memory_min_mb=2048,
+                        memory_max_mb=4096,
+                        cpu_cores=0,
+                        status="stopped",
+                        mode="advanced",
+                    ),
+                ]
+            )
+            await session.flush()
+            session.add(
+                ServerCommitModel(
+                    id="c-modback",
+                    server_id="srv-stopped",
+                    message="init",
+                    manifest_json={},
+                )
+            )
+            await session.flush()
+            session.add(
+                ServerBranchModel(
+                    id="br-modback",
+                    server_id="srv-stopped",
+                    name="modback",
+                    runtime_status="running",
+                    active_runtime_id="rt-dead",
+                )
+            )
+            session.add(
+                ServerRuntimeModel(
+                    id="rt-dead",
+                    server_id="srv-stopped",
+                    commit_id="c-modback",
+                    branch_name="modback",
+                    container_id="dead-cid",
+                    status="running",
+                )
+            )
+            await session.commit()
+
+        async def _dead_runner(args: list[str]) -> tuple[int, str]:
+            assert args[0] == "inspect" and args[-1] == "dead-cid"
+            return 0, "false|1|false"
+
+        async with database._session_factory() as session:
+            budget = await ResourceBudgetService.check_admission(
+                session,
+                requested_ram_mb=4096,
+                docker_runner=_dead_runner,
+            )
+            assert budget.allocated_ram_mb == 4096
+            assert budget.available_ram_mb == 10811 - 4096
+            assert session.info.get("reconciled_branch_runtimes") == ["rt-dead"]
+            rt = await session.get(ServerRuntimeModel, "rt-dead")
+            br = await session.get(ServerBranchModel, "br-modback")
+            assert rt is not None
+            assert rt.status == "crashed"
+            assert rt.exit_code == 1
+            assert rt.oom_killed is False
+            assert rt.stopped_at is not None
+            assert br is not None
+            assert br.runtime_status == "crashed"
+            assert br.active_runtime_id is None
+            await session.commit()
+
+    async def test_docker_unreachable_fails_safe_and_preserves_active_branch(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(tmp_path / "servers"))
+        monkeypatch.setenv("ONX_DEPLOYMENT_PROFILE", "local")
+        monkeypatch.setattr(
+            "psutil.virtual_memory",
+            lambda: SimpleNamespace(total=14907 * 1024 * 1024),
+        )
+        monkeypatch.setattr("os.cpu_count", lambda: 8)
+        monkeypatch.setattr(rb_mod, "_read_cgroup_memory_limit_mb", lambda: None)
+        monkeypatch.setattr(rb_mod, "_read_cgroup_cpu_limit", lambda: None)
+
+        async with database._session_factory() as session:
+            session.add(
+                ServerModel(
+                    id="srv-a",
+                    name="Alpha",
+                    server_type="fabric",
+                    minecraft_version="1.21.1",
+                    memory_min_mb=2048,
+                    memory_max_mb=4096,
+                    cpu_cores=2,
+                    status="stopped",
+                    mode="advanced",
+                )
+            )
+            await session.flush()
+            session.add(
+                ServerCommitModel(id="c-a", server_id="srv-a", message="init", manifest_json={})
+            )
+            await session.flush()
+            session.add(
+                ServerBranchModel(
+                    id="br-a",
+                    server_id="srv-a",
+                    name="exp",
+                    runtime_status="running",
+                    active_runtime_id="rt-a",
+                )
+            )
+            session.add(
+                ServerRuntimeModel(
+                    id="rt-a",
+                    server_id="srv-a",
+                    commit_id="c-a",
+                    branch_name="exp",
+                    container_id="cid-a",
+                    status="running",
+                )
+            )
+            await session.commit()
+
+        async def _missing_cli(_args: list[str]) -> tuple[int, str]:
+            raise FileNotFoundError("docker not installed")
+
+        async def _daemon_down(_args: list[str]) -> tuple[int, str]:
+            return 1, "Cannot connect to the Docker daemon at unix:///var/run/docker.sock"
+
+        for bad_runner in (_missing_cli, _daemon_down):
+            async with database._session_factory() as session:
+                healed = await reconcile_stale_branch_runtimes(session, docker_runner=bad_runner)
+                assert healed == []
+                rt = await session.get(ServerRuntimeModel, "rt-a")
+                br = await session.get(ServerBranchModel, "br-a")
+                assert rt is not None and rt.status == "running"
+                assert br is not None and br.runtime_status == "running"
+
+    async def test_global_branch_reconciliation_reaps_dead_and_preserves_live_and_grace(
+        self,
+    ) -> None:
+        async with database._session_factory() as session:
+            session.add_all(
+                [
+                    ServerModel(
+                        id="srv-1",
+                        name="One",
+                        server_type="fabric",
+                        minecraft_version="1.21.1",
+                        memory_min_mb=2048,
+                        memory_max_mb=4096,
+                        status="stopped",
+                        mode="advanced",
+                    ),
+                    ServerModel(
+                        id="srv-2",
+                        name="Two",
+                        server_type="paper",
+                        minecraft_version="1.21.1",
+                        memory_min_mb=2048,
+                        memory_max_mb=4096,
+                        status="stopped",
+                        mode="advanced",
+                    ),
+                ]
+            )
+            await session.flush()
+            session.add_all(
+                [
+                    ServerCommitModel(
+                        id="c-1", server_id="srv-1", message="init", manifest_json={}
+                    ),
+                    ServerCommitModel(
+                        id="c-2", server_id="srv-2", message="init", manifest_json={}
+                    ),
+                ]
+            )
+            await session.flush()
+            session.add_all(
+                [
+                    ServerBranchModel(
+                        id="br-1-crashed",
+                        server_id="srv-1",
+                        name="b-crash",
+                        runtime_status="running",
+                        active_runtime_id="rt-crash",
+                    ),
+                    ServerBranchModel(
+                        id="br-1-live",
+                        server_id="srv-1",
+                        name="b-live",
+                        runtime_status="running",
+                        active_runtime_id="rt-live",
+                    ),
+                    ServerBranchModel(
+                        id="br-2-clean",
+                        server_id="srv-2",
+                        name="b-clean",
+                        runtime_status="running",
+                        active_runtime_id="rt-clean",
+                    ),
+                    ServerBranchModel(
+                        id="br-2-starting",
+                        server_id="srv-2",
+                        name="b-start",
+                        runtime_status="starting",
+                        active_runtime_id="rt-starting",
+                    ),
+                ]
+            )
+            session.add_all(
+                [
+                    ServerRuntimeModel(
+                        id="rt-crash",
+                        server_id="srv-1",
+                        commit_id="c-1",
+                        branch_name="b-crash",
+                        container_id="cid-crash",
+                        status="running",
+                    ),
+                    ServerRuntimeModel(
+                        id="rt-live",
+                        server_id="srv-1",
+                        commit_id="c-1",
+                        branch_name="b-live",
+                        container_id="cid-live",
+                        status="running",
+                    ),
+                    ServerRuntimeModel(
+                        id="rt-clean",
+                        server_id="srv-2",
+                        commit_id="c-2",
+                        branch_name="b-clean",
+                        container_id="cid-clean",
+                        status="running",
+                    ),
+                    ServerRuntimeModel(
+                        id="rt-starting",
+                        server_id="srv-2",
+                        commit_id="c-2",
+                        branch_name="b-start",
+                        container_id=None,
+                        status="starting",
+                    ),
+                ]
+            )
+            await session.commit()
+
+        async def _mixed_runner(args: list[str]) -> tuple[int, str]:
+            target = args[-1]
+            if target == "cid-crash":
+                return 0, "false|137|true"
+            if target == "cid-clean":
+                return 0, "false|0|false"
+            if target == "cid-live":
+                return 0, "true|0|false"
+            return 1, f"Error: No such object: {target}"
+
+        async with database._session_factory() as session:
+            healed = await reconcile_stale_branch_runtimes(session, docker_runner=_mixed_runner)
+            assert set(healed) == {"rt-crash", "rt-clean"}
+            await session.commit()
+
+        async with database._session_factory() as session:
+            rt_crash = await session.get(ServerRuntimeModel, "rt-crash")
+            rt_clean = await session.get(ServerRuntimeModel, "rt-clean")
+            rt_live = await session.get(ServerRuntimeModel, "rt-live")
+            rt_start = await session.get(ServerRuntimeModel, "rt-starting")
+            br_crash = await session.get(ServerBranchModel, "br-1-crashed")
+            br_clean = await session.get(ServerBranchModel, "br-2-clean")
+
+            assert rt_crash is not None and rt_crash.status == "crashed"
+            assert rt_crash.exit_code == 137 and rt_crash.oom_killed is True
+            assert br_crash is not None and br_crash.runtime_status == "crashed"
+            assert br_crash.active_runtime_id is None
+
+            assert rt_clean is not None and rt_clean.status == "stopped"
+            assert rt_clean.exit_code == 0 and rt_clean.oom_killed is False
+            assert br_clean is not None and br_clean.runtime_status == "stopped"
+            assert br_clean.active_runtime_id is None
+
+            assert rt_live is not None and rt_live.status == "running"
+            assert rt_start is not None and rt_start.status == "starting"
+
+    async def test_live_branch_runtime_still_enforces_ram_admission(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(tmp_path / "servers"))
+        monkeypatch.setenv("ONX_DEPLOYMENT_PROFILE", "local")
+        monkeypatch.setattr(
+            "psutil.virtual_memory",
+            lambda: SimpleNamespace(total=14907 * 1024 * 1024),  # 10811 MB allocatable
+        )
+        monkeypatch.setattr("os.cpu_count", lambda: 8)
+        monkeypatch.setattr(rb_mod, "_read_cgroup_memory_limit_mb", lambda: None)
+        monkeypatch.setattr(rb_mod, "_read_cgroup_cpu_limit", lambda: None)
+
+        async with database._session_factory() as session:
+            session.add_all(
+                [
+                    ServerModel(
+                        id="srv-run-1",
+                        name="Survival SMP",
+                        server_type="paper",
+                        minecraft_version="1.21.1",
+                        memory_min_mb=2048,
+                        memory_max_mb=4096,
+                        status="running",
+                    ),
+                    ServerModel(
+                        id="srv-adv-1",
+                        name="BetterMC",
+                        server_type="fabric",
+                        minecraft_version="1.21.1",
+                        memory_min_mb=2048,
+                        memory_max_mb=4096,
+                        status="stopped",
+                        mode="advanced",
+                    ),
+                ]
+            )
+            await session.flush()
+            session.add(
+                ServerCommitModel(
+                    id="c-live", server_id="srv-adv-1", message="init", manifest_json={}
+                )
+            )
+            await session.flush()
+            session.add(
+                ServerRuntimeModel(
+                    id="rt-live-1",
+                    server_id="srv-adv-1",
+                    commit_id="c-live",
+                    branch_name="modback",
+                    container_id="cid-still-running",
+                    status="running",
+                )
+            )
+            await session.commit()
+
+        async def _live_runner(_args: list[str]) -> tuple[int, str]:
+            return 0, "true|0|false"
+
+        async with database._session_factory() as session:
+            budget = await ResourceBudgetService.get_budget(session, docker_runner=_live_runner)
+            assert budget.allocated_ram_mb == 8192
+            assert budget.available_ram_mb == 2619
+            with pytest.raises(InsufficientHostResourcesError):
+                await ResourceBudgetService.check_admission(
+                    session,
+                    requested_ram_mb=4096,
+                    docker_runner=_live_runner,
+                )
 
 
 @pytest.mark.asyncio

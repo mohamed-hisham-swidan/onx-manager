@@ -636,16 +636,21 @@ async def reconcile_runtimes(
         reconcile_orphans,
     )
     from app.modules.server.infrastructure.repository import SQLServerRepository
+    from app.modules.versioning.infrastructure.branch_runtime_service import (
+        reconcile_stale_branch_runtimes,
+    )
 
     async with database.session_factory() as session:
         repo = SQLServerRepository(session)
         outcomes = await reconcile_all_runtimes(repo)
+        healed_branch_ids = await reconcile_stale_branch_runtimes(session)
         orphan_actions = await reconcile_orphans(repo, scope=body.scope)  # type: ignore[arg-type]
         await session.commit()
 
     return {
         "total_checked": len(outcomes),
         "repaired": sum(1 for o in outcomes if o.repaired),
+        "reconciled_branch_runtimes": len(healed_branch_ids),
         "details": [
             {
                 "server_id": o.server_id,

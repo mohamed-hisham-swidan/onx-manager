@@ -38,6 +38,16 @@ export function HostResourceBudgetBar({
   const exceedsAllocatableCpu = reqCpu > budget.allocatable_cpus;
   const exceedsAvailableCpu = !exceedsAllocatableCpu && reqCpu > budget.available_cpus;
 
+  const allocationBreakdown =
+    budget.allocations.length > 0
+      ? budget.allocations
+          .map((item) => `${item.name}: ${formatMb(item.ram_mb)}`)
+          .join(" · ")
+      : undefined;
+  const allocatedTooltip = allocationBreakdown
+    ? `Allocated (${formatMb(budget.allocated_ram_mb)}): ${allocationBreakdown}`
+    : `Allocated to Running Servers: ${formatMb(budget.allocated_ram_mb)}`;
+
   return (
     <div
       role="region"
@@ -96,7 +106,7 @@ export function HostResourceBudgetBar({
             <div
               style={{ width: `${allocatedPct}%` }}
               className="bg-accent-primary transition-all duration-300"
-              title={`Allocated to Running Servers: ${formatMb(budget.allocated_ram_mb)}`}
+              title={allocatedTooltip}
             />
           )}
           {availablePct > 0 && (
@@ -113,7 +123,10 @@ export function HostResourceBudgetBar({
             <span className="h-2 w-2 rounded-full bg-status-warning/70" />
             OS Reserve: {formatMb(budget.os_reserve_ram_mb)}
           </span>
-          <span className="inline-flex items-center gap-1.5">
+          <span
+            className="inline-flex items-center gap-1.5"
+            title={allocatedTooltip}
+          >
             <span className="h-2 w-2 rounded-full bg-accent-primary" />
             Allocated: {formatMb(budget.allocated_ram_mb)} ({budget.allocations.length})
           </span>
