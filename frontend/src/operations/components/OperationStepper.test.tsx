@@ -112,4 +112,57 @@ describe("OperationStepper — artifacts, 5-check health gate & terminal freeze"
     expect(screen.queryByText("3600.0s")).not.toBeInTheDocument();
     expect(screen.getByTestId("health-gate-check-startup_log")).toHaveAttribute("data-status", "failed");
   });
+
+  it("renders FAILED (never green completed checkmark) when a step has any failed check", () => {
+    const steps: OperationStep[] = [
+      {
+        id: "s-hg-legacy",
+        step_id: "HEALTH_GATE",
+        sequence: 4,
+        status: "COMPLETED", // historical record persisted before D2 backend fix
+        progress: 1,
+        elapsed_ms: 12400,
+        message_key: null,
+        safe_to_retry: false,
+        context: {
+          checks: [
+            { id: "startup_log", label: "Container Boot & Ready Signal", status: "passed", detail: "Done in 10.2s" },
+            { id: "local_slp", label: "Local Server Ping (SLP)", status: "failed", detail: "Connection refused" },
+          ],
+        },
+        started_at: "2026-11-25T10:00:00Z",
+        completed_at: "2026-11-25T10:00:12Z",
+      },
+      {
+        id: "s-hg-running",
+        step_id: "HEALTH_GATE_RUNNING",
+        sequence: 5,
+        status: "IN_PROGRESS",
+        progress: 0.5,
+        elapsed_ms: 5000,
+        message_key: null,
+        safe_to_retry: false,
+        context: {
+          checks: [
+            { id: "startup_log", label: "Container Boot & Ready Signal", status: "failed", detail: "Crash detected" },
+          ],
+        },
+        started_at: "2026-11-25T10:01:00Z",
+        completed_at: null,
+      },
+    ];
+
+    render(
+      <OperationStepper
+        steps={steps}
+        currentStepId="HEALTH_GATE_RUNNING"
+        operationStatus="RUNNING"
+      />,
+    );
+
+    expect(screen.queryByTestId("step-icon-completed")).not.toBeInTheDocument();
+    expect(screen.getAllByTestId("step-icon-failed")).toHaveLength(2);
+    expect(screen.getByTestId("operation-step-HEALTH_GATE")).toHaveAttribute("data-status", "FAILED");
+    expect(screen.getByTestId("operation-step-HEALTH_GATE_RUNNING")).toHaveAttribute("data-status", "FAILED");
+  });
 });

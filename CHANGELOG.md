@@ -31,3 +31,13 @@ Initial public release of **ONX Manager**.
   - React 19 + TypeScript 5.5 + Tailwind CSS v4 SPA with semantic design tokens, multi-skin theming with WCAG AA contrast checks, app-wide fast search, root `<ErrorBoundary>` isolation, and unified `AppShell` / `ServerShell` navigation.
   - Lightweight Electron desktop shell (`desktop/`) with launcher-scoped IPC security, native edit context menu, Local backend auto-supervision (`uvicorn --loop asyncio` for Linux/systemd DNS stability and automatic fallback to `launcher.html` on unexpected backend crashes), and Remote VPS switcher (`Ctrl+Shift+K`).
 - **Native Installers & CLI**: Cross-platform `install.sh` (VPS `systemd` or Local Desktop), `install.ps1` (Windows), automatic portable Node.js 22 LTS and `cloudflared` provisioning, `onx` CLI, and `launcher.py` with Python 3.12 environment handling and Alembic schema compatibility verification (`b1e2100000035`, 55 migrations).
+
+### Fixed
+
+- **Modpack Dependency Rescue**: Rescue required transitive Fabric/Quilt hard dependencies in `.mrpack` archives even when their manifest entry is tagged `env.server: "unsupported"`, preventing missing-dependency crashes on server boot.
+- **Advanced Mode Upgrades & Rollback Consistency**:
+  - Decode `git show <commit>:onx-jars.lock.json` output to UTF-8 `bytes` before lockfile validation and fail closed when an explicit target commit lockfile is missing or invalid so post-merge upgrades always stage the target server JAR and LEC instead of falling back to disk.
+  - Copy the Purpur LEC `libraries/` tree during clean export alongside `cache/` and `versions/`.
+  - Keep `HEALTH_GATE` active until verification succeeds (never advancing to `FINALIZE` on failure) and guard `OperationStepper` so steps with any failed health check always render as `FAILED`.
+  - Synchronize `.onx/worktrees/main`, `host-state/server-meta/<sid>/onx-jars.lock.json`, and live `onx-jars.lock.json` back to `prev_sha` when rolling back `refs/heads/main`.
+

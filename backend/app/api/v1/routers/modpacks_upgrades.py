@@ -260,6 +260,106 @@ def get_modpack_upgrade_service(
     )
 
 
+def _reset_main_ref_and_sync_state(
+    layout: HostStateLayout,
+    server_root: Path,
+    sid: str,
+    target_sha: str,
+) -> None:
+    """Reset ``refs/heads/main`` to ``target_sha`` and synchronize rollback state.
+
+    Ensures the ``main`` worktree, authoritative ``host-state/server-meta``
+    lockfile, and live ``onx-jars.lock.json`` all match ``target_sha`` after a
+    failed upgrade rollback rather than leaving the failed target lockfile
+    behind.
+    """
+    from app.modules.versioning.infrastructure.git_repository import (
+        LOCKFILE_RELPATH,
+        MAIN_BRANCH,
+    )
+    from app.modules.versioning.infrastructure.git_runner import GitRunner
+
+    repo_base = layout.repo_dir(sid)
+    repo_git = repo_base / "repo.git"
+    config_path = repo_base / "gitconfig"
+    if not repo_git.exists():
+        return
+
+    runner = GitRunner(repo_path=repo_git, config_path=config_path)
+    runner.run("update-ref", "refs/heads/main", target_sha)
+
+    main_wt = server_root / ".onx" / "worktrees" / MAIN_BRANCH
+    if main_wt.is_dir() and not main_wt.is_symlink():
+        try:
+            runner.run("reset", "--hard", target_sha, cwd=main_wt)
+        except Exception as exc:
+            logger.warning(
+                "Rollback reset of main worktree %s to %s failed for server %s: %s",
+                main_wt,
+                target_sha,
+                sid,
+                exc,
+            )
+
+    try:
+        show_res = runner.run(
+            "show",
+            f"{target_sha}:{LOCKFILE_RELPATH}",
+            check=False,
+        )
+        if show_res.returncode != 0 or not show_res.stdout.strip():
+            logger.warning(
+                "Rollback commit %s for server %s has no %s; skipping lockfile sync",
+                target_sha,
+                sid,
+                LOCKFILE_RELPATH,
+            )
+            return
+        raw_lock = (
+            show_res.stdout.encode("utf-8")
+            if isinstance(show_res.stdout, str)
+            else show_res.stdout
+        )
+        prev_lockfile = parse_lockfile(raw_lock)
+    except Exception as exc:
+        logger.warning(
+            "Failed to parse %s at rollback commit %s for server %s: %s",
+            LOCKFILE_RELPATH,
+            target_sha,
+            sid,
+            exc,
+        )
+        return
+
+    try:
+        LockfileService(layout).write(sid, prev_lockfile)
+    except Exception as exc:
+        logger.warning(
+            "Failed to rewrite host-state lockfile during rollback for server %s: %s",
+            sid,
+            exc,
+        )
+
+    lock_bytes = dump_lockfile(prev_lockfile)
+    for rel in (LOCKFILE_RELPATH, f".onx-manager/{LOCKFILE_RELPATH}"):
+        live_lock = server_root / rel
+        if live_lock.is_file() and not live_lock.is_symlink():
+            try:
+                atomic_write_private(
+                    live_lock,
+                    lock_bytes,
+                    mode=0o644,
+                    fsync_parent=True,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to rewrite live lockfile %s during rollback for server %s: %s",
+                    live_lock,
+                    sid,
+                    exc,
+                )
+
+
 async def build_p55_live_refresh_service(
     server_id: str,
     *,
@@ -332,14 +432,7 @@ async def build_p55_live_refresh_service(
     from app.modules.server.application.lifecycle_lock import get_lifecycle_lease_manager
 
     def _reset_main_ref_sync(sid: str, target_sha: str) -> None:
-        from app.modules.versioning.infrastructure.git_runner import GitRunner
-
-        repo_base = layout.repo_dir(sid)
-        repo_git = repo_base / "repo.git"
-        config_path = repo_base / "gitconfig"
-        if repo_git.exists():
-            runner = GitRunner(repo_path=repo_git, config_path=config_path)
-            runner.run("update-ref", "refs/heads/main", target_sha)
+        _reset_main_ref_and_sync_state(layout, server_root, sid, target_sha)
 
     return LiveRefreshService(
         layout,

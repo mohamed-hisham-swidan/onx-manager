@@ -466,10 +466,12 @@ class CleanExportStageAdapter:
     ) -> CleanExportResult:
         _assert_off_loop(self._loop_thread_id, "CleanExportStageAdapter")
         effective_lockfile = self._lockfile
-        # Re-read the lockfile from the target commit (or host state) so post-merge
-        # Advanced upgrades always materialize the upgraded lockfile rather than a
-        # stale pre-upgrade snapshot captured before the merge.
-        try:
+        # Re-read the lockfile from the target commit so post-merge Advanced
+        # upgrades always materialize the upgraded lockfile rather than a stale
+        # pre-upgrade snapshot captured before the merge. Fail closed whenever
+        # commit_sha is explicitly provided and repo.git exists so an upgrade
+        # can never silently fall back to an older server JAR on disk.
+        if commit_sha:
             from app.modules.versioning.domain.lockfile import parse_lockfile
             from app.modules.versioning.infrastructure.git_repository import LOCKFILE_RELPATH
             from app.modules.versioning.infrastructure.git_runner import GitRunner
@@ -477,23 +479,27 @@ class CleanExportStageAdapter:
             repo_base = self._layout.repo_dir(self._server_id)
             repo_git = repo_base / "repo.git"
             config_path = repo_base / "gitconfig"
-            if commit_sha and repo_git.exists():
+            if repo_git.exists():
                 runner = GitRunner(repo_path=repo_git, config_path=config_path)
                 git_out = runner.run(
                     "show",
                     f"{commit_sha}:{LOCKFILE_RELPATH}",
                     check=False,
                 )
-                if git_out.returncode == 0 and git_out.stdout.strip():
-                    effective_lockfile = parse_lockfile(git_out.stdout)
-        except Exception as exc:
-            logger.warning(
-                "Could not re-read lockfile from commit %s for server %s: %s",
-                commit_sha,
-                self._server_id,
-                exc,
-            )
-        if effective_lockfile is None:
+                if git_out.returncode != 0 or not git_out.stdout.strip():
+                    stderr = (git_out.stderr or "").strip()
+                    raise ValidationError(
+                        f"Failed to read {LOCKFILE_RELPATH} from commit {commit_sha[:12]}"
+                        + (f": {stderr[:200]}" if stderr else ""),
+                        field="lockfile",
+                    )
+                raw_lock = (
+                    git_out.stdout.encode("utf-8")
+                    if isinstance(git_out.stdout, str)
+                    else git_out.stdout
+                )
+                effective_lockfile = parse_lockfile(raw_lock)
+        elif effective_lockfile is None:
             from app.modules.versioning.application.lockfile_service import LockfileService
 
             effective_lockfile = LockfileService(self._layout).read(self._server_id)

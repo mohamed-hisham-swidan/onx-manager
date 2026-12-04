@@ -52,8 +52,8 @@ Run Minecraft servers in containers, manage plugins, mods, and modpacks, and cha
 
 **Prerequisites:**
 - **Docker** — Docker Engine on Linux, or **Docker Desktop** on macOS/Windows (required to run Minecraft servers).
-  - **Windows:** Requires **Windows 10 22H2 (build `19045+`)** or **Windows 11 23H2 (build `22631+`)** — **Windows LTSC/LTSB** editions are unsupported by Docker Desktop. When installing Docker Desktop, keep the default **Per-user installation** (without Windows Containers), click **Skip** on Docker sign-in, and ensure Docker Desktop is running before starting Minecraft servers.
-- **Git** — only needed on Linux/macOS for Advanced Mode (not needed on Windows Simple Mode). Python and build dependencies are handled by the installer — see [Getting Started](docs/getting-started.md).
+  - **Windows:** Requires **Windows 10 22H2 (build `19045+`)** or **Windows 11 23H2 (build `22631+`)** — **Windows LTSC/LTSB** editions are unsupported by Docker Desktop. When installing Docker Desktop, keep the default **Per-user installation** (without Windows Containers), click **Skip** on Docker sign-in, and ensure **Docker Desktop is installed and currently running** (if Docker Desktop is not installed or is stopped, ONX Manager shows Docker as offline).
+- **Git** — Simple Mode works without `git`; on **Linux & macOS**, **Advanced Mode (Git & Versioning)** requires `git` installed in `PATH` (`apt install git` / `xcode-select --install`). Not needed on Windows Simple Mode. Python and build dependencies are handled by the installer — see [Getting Started](docs/getting-started.md).
 
 **Linux / macOS:**
 
@@ -94,7 +94,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallDocker
 ## Platform Support & Roadmap
 
 - **Linux / macOS:** Full feature set — Simple Mode + Advanced Mode (**Git & Versioning**), branch sandboxes, `.mrpack` and CurseForge `.zip` modpack installs, and **Change Version** with automatic rollback (Docker Desktop required on macOS).
-- **Windows:** Runs Simple Mode natively (**Docker Desktop** required on Windows 10 22H2 build `19045+` or Windows 11 23H2 build `22631+`; Windows LTSC/LTSB editions are unsupported), or use the Desktop App as a remote client to manage a Linux VPS with full Advanced Mode.
+- **Windows:** Runs Simple Mode natively (**Docker Desktop** must be installed and running on Windows 10 22H2 build `19045+` or Windows 11 23H2 build `22631+`; Windows LTSC/LTSB editions are unsupported). **Advanced Mode (Git & Versioning) is POSIX-only (`Linux`/`macOS`) in `v0.1.0`** — Windows Advanced Mode is planned for **`v2`**, or you can use the Desktop App as a remote client to manage a Linux VPS with full Advanced Mode.
 - **Modpacks & Upcoming Milestones:** `.mrpack` and CurseForge `.zip` modpack installation works today (recommended in **Simple Mode**). A **dedicated Modpacks UI page** is planned for **`v1.1` / `v1.2`**, and **full Modpacks + Advanced Mode support** is planned for **`v2`** — see [Roadmap](docs/roadmap/ROADMAP.md).
 
 ---

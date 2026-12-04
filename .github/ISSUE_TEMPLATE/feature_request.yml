@@ -3,11 +3,32 @@ description: Suggest an enhancement or new feature for ONX Manager
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Release Scope Note
+
+        `v0.1.1` is dedicated strictly to bug fixes and stability. Feature requests are triaged for **`v1.1` / `v1.2` / `v2`**.
+
+        - **Windows Advanced Mode (Git & Versioning)** is already planned for **`v2`**.
+        - **Dedicated Modpacks Marketplace UI** is already planned for **`v1.1` / `v1.2`**.
+
+  - type: dropdown
+    id: affected_mode
+    attributes:
+      label: Affected Mode
+      options:
+        - Simple Mode
+        - Advanced Mode
+        - Both / Panel UI
+    validations:
+      required: true
+
   - type: textarea
     id: problem
     attributes:
-      label: Problem or Use Case
-      description: What problem does this solve for Minecraft server operators?
+      label: Problem / Goal
+      description: What problem does this solve or what goal are you trying to achieve?
       placeholder: "When managing multiple servers, I want to..."
     validations:
       required: true
@@ -25,3 +46,5 @@ body:
     attributes:
       label: Alternatives Considered
       description: Any workarounds or alternative approaches you have considered.
+    validations:
+      required: false

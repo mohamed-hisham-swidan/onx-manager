@@ -3584,3 +3584,309 @@ class TestLiveRefreshAndRollback:
         assert not (live / "mods" / "mod-a.jar").exists()
         assert (live / "mods" / "mod-b.jar").read_text(encoding="utf-8") == "new-mod-b"
         assert (live / "world" / "level.dat").read_text(encoding="utf-8") == "keep-world-data"
+
+
+class TestUpgradeDefectRegressions:
+    """Deterministic regressions for D1-D4 (upgrade staging, health gate, rollback, Purpur LEC)."""
+
+    @_POSIX_ONLY
+    @_REQUIRES_GIT
+    async def test_d1_stage_adapter_parses_target_commit_lockfile_str_stdout_and_fails_closed(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.versioning.application.lockfile_service import LockfileService
+        from app.modules.versioning.application.refresh_orchestrator import (
+            _read_deployed_lockfile_sync,
+        )
+        from app.modules.versioning.domain.lockfile import (
+            LecRef,
+            LoaderRef,
+            LockfileInvalidError,
+            LockfileV21,
+            dump_lockfile,
+        )
+        from app.modules.versioning.infrastructure.git_repository import (
+            LOCKFILE_RELPATH,
+            GitRepositoryService,
+        )
+        from app.modules.versioning.infrastructure.git_runner import GitRunner
+
+        layout = _make_layout(tmp_path)
+        server_root = tmp_path / "servers" / SERVER_ID
+        server_root.mkdir(parents=True)
+        _write(server_root, "server.properties", "motd=Test\n")
+
+        old_lf = LockfileV21(
+            format=2,
+            mc="1.21.4",
+            loader=LoaderRef(id="purpur", version="2300"),
+            base_overrides={},
+            files=(),
+            lec=LecRef(key="purpur/1.21.4/2300"),
+        )
+        new_lf = LockfileV21(
+            format=2,
+            mc="1.21.11",
+            loader=LoaderRef(id="purpur", version="2345"),
+            base_overrides={},
+            files=(),
+            lec=LecRef(key="purpur/1.21.11/2345"),
+        )
+
+        init_res = GitRepositoryService(layout).initialize(SERVER_ID, server_root, old_lf)
+        prev_sha = init_res.main_sha
+        LockfileService(layout).write(SERVER_ID, old_lf)
+        (server_root / LOCKFILE_RELPATH).write_bytes(dump_lockfile(old_lf))
+
+        # Commit upgraded 1.21.11 lockfile to main via main worktree
+        repo_base = layout.repo_dir(SERVER_ID)
+        runner = GitRunner(repo_path=repo_base / "repo.git", config_path=repo_base / "gitconfig")
+        main_wt = server_root / ".onx" / "worktrees" / "main"
+        (main_wt / LOCKFILE_RELPATH).write_bytes(dump_lockfile(new_lf))
+        runner.run("add", LOCKFILE_RELPATH, cwd=main_wt)
+        runner.run("commit", "-m", "upgrade to 1.21.11", cwd=main_wt)
+        target_sha = runner.run("rev-parse", "HEAD", cwd=main_wt).stdout.strip()
+        assert target_sha != prev_sha
+
+        # 1. CleanExportStageAdapter must parse UTF-8 str stdout from target_sha, not stale old_lf
+        recorder = _RecordingExportService()
+        adapter = CleanExportStageAdapter(
+            layout,
+            server_id=SERVER_ID,
+            server_root=server_root,
+            lockfile=old_lf,
+            loop=asyncio.get_running_loop(),
+            export_service=cast(Any, recorder),
+            panel_properties={},
+            jvm_args="",
+        )
+        await adapter(
+            tmp_path / "staging-new",
+            target_sha,
+            export_id="exp-d1-ok",
+            fencing_verifier=lambda: None,
+        )
+        staged_req = recorder.requests[-1]
+        assert staged_req.lockfile.mc == "1.21.11"
+        assert staged_req.lockfile.loader.version == "2345"
+        assert staged_req.lockfile.lec is not None
+        assert staged_req.lockfile.lec.key == "purpur/1.21.11/2345"
+        assert Path(staged_req.lec_root) == layout.lec / "purpur/1.21.11/2345"
+
+        # Audit fix: _read_deployed_lockfile_sync must also parse target_sha str stdout
+        deployed = _read_deployed_lockfile_sync(layout, SERVER_ID, server_root, target_sha)
+        assert deployed is not None
+        assert deployed.mc == "1.21.11"
+
+        # 2. Fail closed when git show fails for an explicit commit_sha
+        with pytest.raises(ValidationError, match="Failed to read"):
+            await adapter(
+                tmp_path / "staging-missing-sha",
+                "f" * 40,
+                export_id="exp-d1-missing",
+                fencing_verifier=lambda: None,
+            )
+
+        # 3. Fail closed when committed lockfile is malformed JSON
+        (main_wt / LOCKFILE_RELPATH).write_text("{not valid json", encoding="utf-8")
+        runner.run("add", LOCKFILE_RELPATH, cwd=main_wt)
+        runner.run("commit", "-m", "corrupt lockfile", cwd=main_wt)
+        bad_sha = runner.run("rev-parse", "HEAD", cwd=main_wt).stdout.strip()
+        with pytest.raises(LockfileInvalidError):
+            await adapter(
+                tmp_path / "staging-bad-lock",
+                bad_sha,
+                export_id="exp-d1-bad",
+                fencing_verifier=lambda: None,
+            )
+
+    async def test_d2_health_gate_failure_does_not_advance_to_finalize(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        from app.modules.versioning.application.refresh_orchestrator import HealthGateResult
+
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+
+        failed_stages: list[str] = []
+
+        async def _record_failed(stage: str) -> None:
+            failed_stages.append(stage)
+
+        class _FailingGate:
+            async def evaluate(self) -> HealthGateResult:
+                return HealthGateResult(
+                    passed=False,
+                    failed_step="startup_log",
+                    reason="Server crashed before Done!",
+                )
+
+        service = _live_service(
+            env,
+            runtime=_FakeRuntime(),
+            backup=_FakeBackupService(),
+            exporter=_FakeExporter(),
+        )
+        res_fail = await service.refresh(
+            _live_request(env),
+            health_gate=_FailingGate(),
+            on_stage=_record_failed,
+        )
+        assert res_fail.rolled_back is True
+        assert res_fail.health.passed is False
+        assert "HEALTH_GATE" in failed_stages
+        assert failed_stages[-1] == "HEALTH_GATE"
+        assert "FINALIZE" not in failed_stages
+
+        # Passing gate must advance to FINALIZE after HEALTH_GATE
+        passed_stages: list[str] = []
+
+        async def _record_passed(stage: str) -> None:
+            passed_stages.append(stage)
+
+        res_ok = await service.refresh(
+            _live_request(env),
+            on_stage=_record_passed,
+        )
+        assert res_ok.rolled_back is False
+        assert res_ok.health.passed is True
+        assert passed_stages[-2:] == ["HEALTH_GATE", "FINALIZE"]
+
+    @_POSIX_ONLY
+    @_REQUIRES_GIT
+    def test_d3_reset_main_ref_syncs_worktree_host_state_and_live_lockfile(
+        self, tmp_path: Path
+    ) -> None:
+        from app.api.v1.routers.modpacks_upgrades import _reset_main_ref_and_sync_state
+        from app.modules.versioning.application.lockfile_service import LockfileService
+        from app.modules.versioning.domain.lockfile import (
+            LoaderRef,
+            LockfileV21,
+            dump_lockfile,
+            parse_lockfile,
+        )
+        from app.modules.versioning.infrastructure.git_repository import (
+            LOCKFILE_RELPATH,
+            GitRepositoryService,
+        )
+        from app.modules.versioning.infrastructure.git_runner import GitRunner
+
+        layout = _make_layout(tmp_path)
+        server_root = tmp_path / "servers" / SERVER_ID
+        server_root.mkdir(parents=True)
+        _write(server_root, "server.properties", "motd=Rollback\n")
+
+        prev_lf = LockfileV21(
+            format=2,
+            mc="1.21.4",
+            loader=LoaderRef(id="purpur", version="2300"),
+            base_overrides={},
+            files=(),
+        )
+        target_lf = LockfileV21(
+            format=2,
+            mc="1.21.11",
+            loader=LoaderRef(id="purpur", version="2345"),
+            base_overrides={},
+            files=(),
+        )
+
+        init_res = GitRepositoryService(layout).initialize(SERVER_ID, server_root, prev_lf)
+        prev_sha = init_res.main_sha
+
+        repo_base = layout.repo_dir(SERVER_ID)
+        runner = GitRunner(repo_path=repo_base / "repo.git", config_path=repo_base / "gitconfig")
+        main_wt = server_root / ".onx" / "worktrees" / "main"
+        (main_wt / LOCKFILE_RELPATH).write_bytes(dump_lockfile(target_lf))
+        runner.run("add", LOCKFILE_RELPATH, cwd=main_wt)
+        runner.run("commit", "-m", "target 1.21.11", cwd=main_wt)
+        target_sha = runner.run("rev-parse", "HEAD", cwd=main_wt).stdout.strip()
+        assert target_sha != prev_sha
+
+        # Simulate stale target state left behind in host-state and live dir
+        LockfileService(layout).write(SERVER_ID, target_lf)
+        live_lock = server_root / LOCKFILE_RELPATH
+        live_lock.write_bytes(dump_lockfile(target_lf))
+
+        _reset_main_ref_and_sync_state(layout, server_root, SERVER_ID, prev_sha)
+
+        assert runner.run("rev-parse", "refs/heads/main").stdout.strip() == prev_sha
+        assert runner.run("rev-parse", "HEAD", cwd=main_wt).stdout.strip() == prev_sha
+        wt_lf = parse_lockfile((main_wt / LOCKFILE_RELPATH).read_bytes())
+        assert wt_lf.mc == "1.21.4"
+        host_lf = LockfileService(layout).read(SERVER_ID)
+        assert host_lf is not None and host_lf.mc == "1.21.4"
+        live_parsed = parse_lockfile(live_lock.read_bytes())
+        assert live_parsed.mc == "1.21.4"
+
+        # Graceful handling when rollback commit has no onx-jars.lock.json
+        runner.run("rm", LOCKFILE_RELPATH, cwd=main_wt)
+        runner.run("commit", "-m", "commit without lockfile", cwd=main_wt)
+        no_lock_sha = runner.run("rev-parse", "HEAD", cwd=main_wt).stdout.strip()
+        runner.run("update-ref", "refs/heads/main", target_sha)
+        runner.run("reset", "--hard", target_sha, cwd=main_wt)
+
+        _reset_main_ref_and_sync_state(layout, server_root, SERVER_ID, no_lock_sha)
+        assert runner.run("rev-parse", "refs/heads/main").stdout.strip() == no_lock_sha
+        assert runner.run("rev-parse", "HEAD", cwd=main_wt).stdout.strip() == no_lock_sha
+
+    @_POSIX_ONLY
+    @_REQUIRES_GIT
+    def test_d4_purpur_lec_trees_include_libraries_and_clean_export_copies_them(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.versioning.domain.lockfile import LecRef, LoaderRef, LockfileV21
+        from app.modules.versioning.infrastructure.clean_export import (
+            _LEC_TREES,
+            CleanExportRequest,
+            CleanExportService,
+        )
+        from app.modules.versioning.infrastructure.git_repository import GitRepositoryService
+
+        assert "libraries" in _LEC_TREES["purpur"]
+        assert _LEC_TREES["purpur"] == ("cache", "versions", "libraries")
+
+        layout = _make_layout(tmp_path)
+        server_root = tmp_path / "servers" / SERVER_ID
+        server_root.mkdir(parents=True)
+        _write(server_root, "server.properties", "motd=Purpur\n")
+
+        purpur_lf = LockfileV21(
+            format=2,
+            mc="1.21.11",
+            loader=LoaderRef(id="purpur", version="2345"),
+            base_overrides={},
+            files=(),
+            lec=LecRef(key="purpur/1.21.11/2345"),
+        )
+        init_res = GitRepositoryService(layout).initialize(SERVER_ID, server_root, purpur_lf)
+
+        lec_dir = layout.lec / "purpur" / "1.21.11" / "2345"
+        _write(lec_dir, "cache/patched.jar", "patched-purpur")
+        _write(lec_dir, "versions/1.21.11/server.jar", "vanilla-purpur")
+        _write(lec_dir, "libraries/org/purpurmc/purpur-lib.jar", "purpur-library-bytes")
+
+        dest = tmp_path / "purpur-clean-export"
+        result = CleanExportService(layout).export(
+            CleanExportRequest(
+                server_id=SERVER_ID,
+                server_root=server_root,
+                commit_sha=init_res.main_sha,
+                destination=dest,
+                lockfile=purpur_lf,
+                panel_properties={},
+                jvm_args="",
+                secrets={},
+            )
+        )
+        assert (
+            result.root / "cache" / "patched.jar"
+        ).read_text(encoding="utf-8") == "patched-purpur"
+        assert (
+            result.root / "versions" / "1.21.11" / "server.jar"
+        ).read_text(encoding="utf-8") == "vanilla-purpur"
+        assert (
+            result.root / "libraries" / "org" / "purpurmc" / "purpur-lib.jar"
+        ).read_text(encoding="utf-8") == "purpur-library-bytes"
+

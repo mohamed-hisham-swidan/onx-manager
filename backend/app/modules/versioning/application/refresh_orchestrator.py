@@ -1797,7 +1797,12 @@ def _read_deployed_lockfile_sync(
                     check=False,
                 )
                 if git_out.returncode == 0 and git_out.stdout.strip():
-                    return parse_lockfile(git_out.stdout)
+                    raw_lock = (
+                        git_out.stdout.encode("utf-8")
+                        if isinstance(git_out.stdout, str)
+                        else git_out.stdout
+                    )
+                    return parse_lockfile(raw_lock)
 
     for rel in (LOCKFILE_RELPATH, f".onx-manager/{LOCKFILE_RELPATH}"):
         cand = live_dir / rel
@@ -2528,8 +2533,6 @@ class LiveRefreshService:
                 failed_step=getattr(raw_health, "failed_step", None),
                 reason=getattr(raw_health, "reason", None),
             )
-        if on_stage is not None:
-            await on_stage("FINALIZE")
         if not health.passed:
             await _restore_server_metadata_snapshot(repo_sf, segment, prev_server_metadata)
             rolled = await self._rollback.rollback(
@@ -2545,6 +2548,9 @@ class LiveRefreshService:
                 pre_upgrade_backup_id=journal.pre_upgrade_backup_id,
                 rolled_back=True,
             )
+
+        if on_stage is not None:
+            await on_stage("FINALIZE")
 
         if policy == RETENTION_UNTIL_HEALTH_GATE:
             # Record COMPLETED (terminal) before deleting the previous tree so a

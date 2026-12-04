@@ -6,65 +6,99 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for taking the time to fill out this bug report! Before submitting, please check existing issues to avoid duplicates.
+        ### Before Submitting — Known `v0.1.0` Platform Prerequisites
+
+        Please verify these known platform requirements before opening a bug report:
+
+        1. **Windows Advanced Mode:** Advanced Mode (Git & Versioning) is intentionally POSIX-only (`Linux` / `macOS`) in `v0.1.0` — Windows Advanced Mode is planned for `v2`.
+        2. **Docker Offline on Windows:** If Docker shows as offline on Windows, ensure **Docker Desktop** is installed and currently running (WSL2 backend enabled).
+        3. **Git Required for Advanced Mode (`Linux` / `macOS`):** Simple Mode works without `git`, but Advanced Mode (Git & Versioning) requires `git` installed in `PATH` (`apt install git` / `xcode-select --install`).
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Pre-submission Checklist
+      options:
+        - label: I checked the known `v0.1.0` platform prerequisites above.
+          required: true
+        - label: I searched existing issues to make sure this is not a duplicate.
+          required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux
+        - Windows 10/11
+        - macOS
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Install Method
+      options:
+        - install.sh
+        - install.ps1
+        - Docker Compose
+        - Desktop App (.exe / .AppImage)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: server_mode
+    attributes:
+      label: Server Mode
+      options:
+        - Simple Mode
+        - Advanced Mode (Git & Versioning)
+        - N/A — Panel / Installer
+    validations:
+      required: true
+
+  - type: input
+    id: onx_version
+    attributes:
+      label: ONX Manager Version
+      description: Version or commit SHA you are running.
+      placeholder: "v0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: mc_version_loader
+    attributes:
+      label: Minecraft Version & Loader
+      description: Minecraft version and server software/loader (if server-related).
+      placeholder: "Purpur 1.21.11 / Fabric 1.21.1 / N/A"
+    validations:
+      required: false
 
   - type: textarea
     id: description
     attributes:
       label: What happened?
-      description: A clear and concise description of the bug.
-    validations:
-      required: true
-
-  - type: textarea
-    id: steps
-    attributes:
-      label: Steps to Reproduce
-      description: Minimal steps to reproduce the behavior.
+      description: Include steps to reproduce, expected behavior, and actual behavior.
       placeholder: |
-        1. Start ONX Manager with `onx start` (or `python3 launcher.py`)
-        2. Navigate to `/servers/...`
-        3. Click on ...
-        4. See error ...
-    validations:
-      required: true
+        **Steps to reproduce:**
+        1. ...
+        2. ...
 
-  - type: textarea
-    id: expected
-    attributes:
-      label: Expected Behavior
-      description: What did you expect to happen instead?
-    validations:
-      required: true
+        **Expected:**
+        ...
 
-  - type: dropdown
-    id: area
-    attributes:
-      label: Component / Area
-      options:
-        - Backend API / WebSocket
-        - Server Runtime (Docker / DooD)
-        - Versioning & Branch Sandboxes
-        - Frontend UI / Dashboard
-        - File Manager / Plugins / Marketplace
-        - Backups & Restore
-        - Network Exposure (Playit / Cloudflare / UPnP)
-        - Launcher / Installer / Docker Compose
-    validations:
-      required: true
-
-  - type: input
-    id: environment
-    attributes:
-      label: Environment (OS, Python, Node, Docker)
-      description: "e.g., Ubuntu 24.04 / Windows 11, Python 3.12, Node 22, Docker 27.x"
-      placeholder: "Linux (Ubuntu 24.04), Python 3.12, Node 22 LTS"
+        **Actual:**
+        ...
     validations:
       required: true
 
   - type: textarea
     id: logs
     attributes:
-      label: Relevant Logs or Screenshots
-      description: Paste any backend tracebacks, browser console errors, or `onx logs` / `python3 launcher.py --logs` output (redact any secrets or tokens).
+      label: Logs / Error output / Screenshots
+      description: Paste any backend tracebacks, browser console errors, or `onx logs` / `docker compose logs` output (redact any secrets or tokens).
       render: shell
+    validations:
+      required: false

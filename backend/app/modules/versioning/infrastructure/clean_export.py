@@ -105,7 +105,7 @@ _LEC_TREES: dict[str, tuple[str, ...]] = {
     "forge": ("libraries",),
     "neoforge": ("libraries",),
     "paper": ("cache", "versions", "libraries"),
-    "purpur": ("cache", "versions"),
+    "purpur": ("cache", "versions", "libraries"),
 }
 
 _DENIED_ARCHIVE_FILES = frozenset({".git", "run.sh", "run.bat", "user_jvm_args.txt"})

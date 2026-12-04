@@ -264,6 +264,20 @@ export function HealthGateChecklist({
   );
 }
 
+function resolveEffectiveStepStatus(
+  step: OperationStep,
+  checks: OperationHealthCheckItem[],
+  parentTerminal: boolean,
+): StepStatus {
+  if (checks.some((chk) => chk.status === "failed")) {
+    return "FAILED";
+  }
+  if (parentTerminal && step.status === "IN_PROGRESS") {
+    return "FAILED";
+  }
+  return step.status;
+}
+
 export const OperationStepper: React.FC<OperationStepperProps> = ({
   steps,
   currentStepId,
@@ -281,8 +295,20 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
   return (
     <div className="space-y-4">
       {steps.map((step) => {
-        const effectiveStatus: StepStatus =
-          parentTerminal && step.status === "IN_PROGRESS" ? "FAILED" : step.status;
+        const rawArtifacts = step.context?.artifacts;
+        const artifacts = Array.isArray(rawArtifacts)
+          ? (rawArtifacts as OperationArtifactProgress[])
+          : [];
+        const rawChecks = step.context?.checks;
+        const checks = Array.isArray(rawChecks)
+          ? (rawChecks as OperationHealthCheckItem[])
+          : [];
+
+        const effectiveStatus: StepStatus = resolveEffectiveStepStatus(
+          step,
+          checks,
+          parentTerminal,
+        );
         const isCurrent = !parentTerminal && step.step_id === currentStepId;
         let effectiveElapsedMs = step.elapsed_ms ?? 0;
         if (
@@ -298,19 +324,11 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
         }
         const elapsedSec = (effectiveElapsedMs / 1000).toFixed(1);
 
-        const rawArtifacts = step.context?.artifacts;
-        const artifacts = Array.isArray(rawArtifacts)
-          ? (rawArtifacts as OperationArtifactProgress[])
-          : [];
-        const rawChecks = step.context?.checks;
-        const checks = Array.isArray(rawChecks)
-          ? (rawChecks as OperationHealthCheckItem[])
-          : [];
-
         return (
           <div
             key={step.id || step.step_id}
             data-testid={`operation-step-${step.step_id}`}
+            data-status={effectiveStatus}
             className={`flex items-start gap-3 rounded-lg p-2.5 transition-colors ${
               isCurrent
                 ? "bg-status-info-bg border border-status-info-border"

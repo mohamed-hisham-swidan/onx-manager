@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Installation & Platform Prerequisites (README)
+    url: https://github.com/mohamed-hisham-swidan/onx-manager/blob/master/README.md#quick-start
+    about: Check Docker Desktop, Windows/POSIX mode support, and Git prerequisites before opening an issue.
+  - name: Changelog & Releases
+    url: https://github.com/mohamed-hisham-swidan/onx-manager/releases
+    about: Check the latest release notes and CHANGELOG.md to see if your issue is already fixed.
+  - name: Community Help (Discord)
+    url: https://discord.gg/8AfQMv4CH
+    about: Ask setup questions or get live troubleshooting help from the ONX Manager community.
