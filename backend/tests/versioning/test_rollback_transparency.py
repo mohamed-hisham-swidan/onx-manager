@@ -204,6 +204,7 @@ class TestCrossVersionCleanup:
 # ----------------------------------------------------------------------
 
 
+@_POSIX_ONLY
 class TestVerifyLocalCache:
     def test_reports_cached_and_missing_without_network(self, tmp_path: Path) -> None:
         layout = _make_layout(tmp_path)
