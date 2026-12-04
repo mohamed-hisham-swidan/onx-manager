@@ -4203,6 +4203,104 @@ class TestTrackBBranchIsolation:
         dev_lock = api.root / ".onx" / "worktrees" / "feat-a" / "onx-jars.lock.json"
         assert all(f.path != "mods/e4mc.jar" for f in parse_lockfile(dev_lock.read_bytes()).files)
 
+    @POSIX_ONLY
+    @pytest.mark.asyncio
+    async def test_create_branch_from_exact_commit_sha_and_reject_invalid_input(
+        self, trackb_env: Any
+    ) -> None:
+        from app.modules.versioning.domain.lockfile import (
+            LoaderRef,
+            LockfileV21,
+            dump_lockfile,
+            parse_lockfile,
+        )
+
+        api = trackb_env
+        # Create a branch, commit two distinct states, and verify branching from the
+        # older commit checks out that exact historical state (not HEAD / main).
+        r_seed = await api.client.post(
+            f"/api/v1/servers/{api.server_id}/versioning/branches",
+            json={"name": "hist-src"},
+            headers=api.header,
+        )
+        assert r_seed.status_code == 201, r_seed.text
+
+        src_wt = api.root / ".onx" / "worktrees" / "hist-src"
+        (src_wt / "server.properties").write_text("motd=Historical Commit 1\n", encoding="utf-8")
+        lf_v1 = LockfileV21(
+            format=2,
+            mc="1.20.6",
+            loader=LoaderRef(id="paper", version="151"),
+            base_overrides={},
+            files=(),
+        )
+        (src_wt / "onx-jars.lock.json").write_bytes(dump_lockfile(lf_v1))
+        c1_res = await api.client.post(
+            f"/api/v1/servers/{api.server_id}/versioning/commits",
+            json={"branch_name": "hist-src", "message": "Historical snapshot v1"},
+            headers=api.header,
+        )
+        assert c1_res.status_code == 201, c1_res.text
+        c1_sha = c1_res.json()["commit_id"]
+
+        (src_wt / "server.properties").write_text("motd=Newer Commit 2\n", encoding="utf-8")
+        lf_v2 = LockfileV21(
+            format=2,
+            mc="1.21.4",
+            loader=LoaderRef(id="paper", version="222"),
+            base_overrides={},
+            files=(),
+        )
+        (src_wt / "onx-jars.lock.json").write_bytes(dump_lockfile(lf_v2))
+        c2_res = await api.client.post(
+            f"/api/v1/servers/{api.server_id}/versioning/commits",
+            json={"branch_name": "hist-src", "message": "Newer snapshot v2"},
+            headers=api.header,
+        )
+        assert c2_res.status_code == 201, c2_res.text
+        assert c2_res.json()["commit_id"] != c1_sha
+
+        # Create branch pinned strictly to c1_sha
+        r_pinned = await api.client.post(
+            f"/api/v1/servers/{api.server_id}/versioning/branches",
+            json={"name": "hotfix-v1", "from_commit": c1_sha},
+            headers=api.header,
+        )
+        assert r_pinned.status_code == 201, r_pinned.text
+        assert r_pinned.json()["head_commit_sha"] == c1_sha
+
+        hotfix_wt = api.root / ".onx" / "worktrees" / "hotfix-v1"
+        assert (hotfix_wt / "server.properties").read_text(encoding="utf-8") == (
+            "motd=Historical Commit 1\n"
+        )
+        assert parse_lockfile((hotfix_wt / "onx-jars.lock.json").read_bytes()).mc == "1.20.6"
+
+        branches_res = await api.client.get(
+            f"/api/v1/servers/{api.server_id}/versioning/branches",
+            headers=api.header,
+        )
+        assert branches_res.status_code == 200
+        by_name = {b["name"]: b for b in branches_res.json()}
+        assert by_name["hotfix-v1"]["head_commit_id"] == c1_sha
+        assert by_name["hotfix-v1"]["minecraft_version"] == "1.20.6"
+
+        # Reject flag injection and invalid SHA formats cleanly (422)
+        for bad_sha in ("--help", "HEAD~1", "not-a-sha", "abc"):
+            r_bad = await api.client.post(
+                f"/api/v1/servers/{api.server_id}/versioning/branches",
+                json={"name": "bad-branch", "from_commit": bad_sha},
+                headers=api.header,
+            )
+            assert r_bad.status_code == 422, f"{bad_sha}: {r_bad.status_code} {r_bad.text}"
+
+        # Reject well-formed hex SHA that does not exist in the repo (404)
+        r_missing = await api.client.post(
+            f"/api/v1/servers/{api.server_id}/versioning/branches",
+            json={"name": "missing-sha-branch", "from_commit": "deadbeef" * 5},
+            headers=api.header,
+        )
+        assert r_missing.status_code == 404, r_missing.text
+
 
 # =============================================================================
 # 4. Branch Runtime Engine, Booting Status, Admission Control,

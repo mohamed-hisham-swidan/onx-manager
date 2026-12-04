@@ -50,6 +50,7 @@ import {
 import {
   ClassCVaultModal,
   CreateBranchModal,
+  type CreateBranchSourceCommit,
   CreateCommitModal,
   DeployLiveModal,
   MergeBranchModal,
@@ -270,6 +271,8 @@ function ServerVersioningPageInner() {
   // Modal & action state
   const [isNewBranchOpen, setIsNewBranchOpen] = useState(false);
   const [newBranchName, setNewBranchName] = useState("");
+  const [newBranchSourceCommit, setNewBranchSourceCommit] =
+    useState<CreateBranchSourceCommit | null>(null);
 
   const [snapshotBranch, setSnapshotBranch] = useState<string | null>(null);
   const [newCommitMessage, setNewCommitMessage] = useState("");
@@ -426,12 +429,23 @@ function ServerVersioningPageInner() {
     const trimmed = newBranchName.trim();
     if (!serverId || !trimmed || !canEdit) return;
     setError(null);
+    const sourceCommit = newBranchSourceCommit;
     try {
-      await mutations.createBranch.mutateAsync({ name: trimmed });
+      await mutations.createBranch.mutateAsync(
+        sourceCommit
+          ? { name: trimmed, from_commit: sourceCommit.sha }
+          : { name: trimmed },
+      );
       selectBranch(trimmed);
       setNewBranchName("");
+      setNewBranchSourceCommit(null);
       setIsNewBranchOpen(false);
-      setActionSuccess(`Branch '${trimmed}' created.`);
+      void invalidateVersioningScope(queryClient, serverId, trimmed);
+      setActionSuccess(
+        sourceCommit
+          ? `Branch '${trimmed}' created from commit ${sourceCommit.shortSha}.`
+          : `Branch '${trimmed}' created.`,
+      );
     } catch (err: unknown) {
       setError(
         err instanceof Error ? err.message : "Failed to create branch.",
@@ -608,7 +622,10 @@ function ServerVersioningPageInner() {
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setIsNewBranchOpen(true)}
+              onClick={() => {
+                setNewBranchSourceCommit(null);
+                setIsNewBranchOpen(true);
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover shadow-xs transition-colors cursor-pointer"
             >
               <Icon name="plus" size={13} />
@@ -905,7 +922,10 @@ function ServerVersioningPageInner() {
           onDeployMainToLive={() =>
             setDeployModalTarget({ open: true, commit: null })
           }
-          onNewBranch={() => setIsNewBranchOpen(true)}
+          onNewBranch={() => {
+            setNewBranchSourceCommit(null);
+            setIsNewBranchOpen(true);
+          }}
           onOpenSnapshotModal={(branchName) => {
             selectBranch(branchName);
             setSnapshotBranch(branchName);
@@ -1012,13 +1032,15 @@ function ServerVersioningPageInner() {
             onRestoreToLive={(commit) =>
               setDeployModalTarget({ open: true, commit })
             }
-            onTestInSandbox={(commit) =>
-              setStartSandboxModal({
-                open: true,
-                branchName: selectedBranch,
-                commitSha: commit.id,
-              })
-            }
+            onCreateBranchFromCommit={(commit) => {
+              setNewBranchName("");
+              setNewBranchSourceCommit({
+                sha: commit.id,
+                shortSha: commit.id.slice(0, 8),
+                message: commit.message || "(No commit message)",
+              });
+              setIsNewBranchOpen(true);
+            }}
           />
         </div>
       )}
@@ -1240,8 +1262,12 @@ function ServerVersioningPageInner() {
         branchName={newBranchName}
         onBranchNameChange={setNewBranchName}
         onSubmit={handleCreateBranch}
-        onClose={() => setIsNewBranchOpen(false)}
+        onClose={() => {
+          setIsNewBranchOpen(false);
+          setNewBranchSourceCommit(null);
+        }}
         isPending={mutations.createBranch.isPending}
+        sourceCommit={newBranchSourceCommit}
       />
 
       <CreateCommitModal

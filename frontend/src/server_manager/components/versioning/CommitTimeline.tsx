@@ -17,7 +17,7 @@ interface CommitTimelineProps {
   onTagCommit: (commitId: string) => void;
   onDiff: (from: string, to: string, parentIds?: string[]) => void;
   onRestoreToLive?: (commit: ServerCommit) => void;
-  onTestInSandbox?: (commit: ServerCommit) => void;
+  onCreateBranchFromCommit?: (commit: ServerCommit) => void;
 }
 
 export function CommitTimeline({
@@ -31,7 +31,7 @@ export function CommitTimeline({
   onTagCommit,
   onDiff,
   onRestoreToLive,
-  onTestInSandbox,
+  onCreateBranchFromCommit,
 }: CommitTimelineProps) {
   const headCommitId = commits[0]?.id ?? null;
 
@@ -229,14 +229,15 @@ export function CommitTimeline({
                       </button>
                     )}
 
-                    {canEdit && onTestInSandbox && selectedBranch !== "main" && (
+                    {canEdit && onCreateBranchFromCommit && (
                       <button
                         type="button"
-                        onClick={() => onTestInSandbox(commit)}
+                        title="Create a new branch starting from this commit"
+                        onClick={() => onCreateBranchFromCommit(commit)}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
                       >
-                        <Icon name="play" size={12} />
-                        <span>Test in Sandbox</span>
+                        <Icon name="version-branch" size={12} />
+                        <span>Create Branch Here</span>
                       </button>
                     )}
 

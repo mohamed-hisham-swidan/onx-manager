@@ -363,11 +363,20 @@ class GitBranchService:
         name: str,
         start_point: str = MAIN_BRANCH,
         *,
+        from_commit: str | None = None,
         fencing_verifier: Callable[[], None] | None = None,
     ) -> GitBranchInfo:
-        """Create a branch from an existing local branch and check it out."""
+        """Create a branch from a local branch or exact commit SHA and check it out."""
         segments = _validate_branch_path_name(name)
-        _validate_branch_path_name(start_point)
+        if from_commit is not None:
+            from_commit = from_commit.strip()
+            if not re.fullmatch(r"[0-9a-fA-F]{7,40}", from_commit):
+                raise ValidationError(
+                    "from_commit must be a 7-40 character hexadecimal commit SHA",
+                    field="from_commit",
+                )
+        else:
+            _validate_branch_path_name(start_point)
         root = validate_server_root(server_root)
         if name == MAIN_BRANCH:
             raise ConflictError(
@@ -376,13 +385,25 @@ class GitBranchService:
 
         runner = self._open_repository(server_id, root)
         runner.validate_branch_name(name)
-        runner.validate_branch_name(start_point)
+        if from_commit is None:
+            runner.validate_branch_name(start_point)
         if fencing_verifier is not None:
             fencing_verifier()
 
-        start_sha = self._resolve_branch(runner, start_point)
-        if start_sha is None:
-            raise NotFoundError(f"Start branch '{start_point}' not found")
+        if from_commit is not None:
+            rev_res = runner.run(
+                "rev-parse", "--verify", f"{from_commit}^{{commit}}", check=False
+            )
+            if rev_res.returncode != 0 or not rev_res.stdout.strip():
+                raise NotFoundError(f"Commit '{from_commit}' not found in repository")
+            start_sha = rev_res.stdout.strip()
+            start_ref = start_sha
+        else:
+            resolved = self._resolve_branch(runner, start_point)
+            if resolved is None:
+                raise NotFoundError(f"Start branch '{start_point}' not found")
+            start_sha = resolved
+            start_ref = start_point
 
         ref = f"refs/heads/{name}"
         if self._resolve_ref(runner, ref) is not None:
@@ -406,7 +427,7 @@ class GitBranchService:
 
         worktree_root = root / ".onx" / "worktrees"
         try:
-            runner.run("worktree", "add", "-b", name, str(target), start_point)
+            runner.run("worktree", "add", "-b", name, str(target), start_ref)
         except Exception:
             self._rollback_created_branch(runner, ref, start_sha, target, worktree_root)
             raise

@@ -71,7 +71,7 @@ export function ServerDetailPage() {
 
   const operations = useOperationStore((s) => s.operations);
   const hasActiveBranchUpgradeBoot = useMemo(() => {
-    if (!isBranchView || !branchCtx?.branch || !effectiveServerId) return false;
+    if (!isBranchView || !activeBranch || !effectiveServerId) return false;
     return Object.values(operations).some((op) => {
       if (op.type !== "SERVER_UPGRADE" || op.target_id !== effectiveServerId) {
         return false;
@@ -97,9 +97,9 @@ export function ServerDetailPage() {
         (typeof hgStep?.context?.branch === "string" && hgStep.context.branch) ||
         (typeof op.metadata?.branch === "string" && op.metadata.branch) ||
         null;
-      return opBranch === branchCtx.branch;
+      return opBranch === activeBranch;
     });
-  }, [operations, isBranchView, branchCtx?.branch, effectiveServerId]);
+  }, [operations, isBranchView, activeBranch, effectiveServerId]);
 
   const branchRuntimeQuery = useQuery({
     queryKey: queryKeys.versioning.branchRuntime(effectiveServerId, branchCtx?.branch ?? "main"),

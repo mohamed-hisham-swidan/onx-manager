@@ -463,6 +463,7 @@ export interface ServerBranch {
 export interface CreateBranchRequest {
   name: string;
   head_commit_id?: string | null;
+  from_commit?: string | null;
 }
 
 export interface CommitManifest {

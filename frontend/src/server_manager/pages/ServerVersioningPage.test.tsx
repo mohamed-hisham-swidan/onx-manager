@@ -499,39 +499,39 @@ describe("ServerVersioningPage", () => {
     });
   });
 
-  it("opens Test in Sandbox with commit_sha on non-main branches", async () => {
+  it("replaces Test in Sandbox with Create Branch Here and submits from_commit", async () => {
     const user = userEvent.setup();
     renderPage("/servers/srv-vers-1/versioning?tab=snapshots", {
       initialBranch: "feat-trial",
     });
 
-    const testBtns = await screen.findAllByRole("button", { name: "Test in Sandbox" });
-    await user.click(testBtns[0]);
-    const dialog = await screen.findByRole("dialog", { name: "Start Branch Run" });
-    expect(within(dialog).getByText(/Testing historical snapshot/i)).toBeInTheDocument();
-
-    mockApi.startBranchRun.mockResolvedValueOnce({
-      runtime_id: "rt-2",
-      server_id: "srv-vers-1",
-      branch_name: "feat-trial",
-      commit_sha: "c-111222333",
-      container_name: "onx-feat-trial",
-      container_id: "c-2",
-      port_set: { game_port: 25610, rcon_port: 25611 },
-      data_template_id: null,
-      allow_public_test_join: false,
-      uncommitted_changes_warning: false,
-      memory_max_mb: 2048,
-      cpu_cores: 2,
+    const createBranchBtns = await screen.findAllByRole("button", {
+      name: "Create Branch Here",
     });
-    await user.click(within(dialog).getByRole("button", { name: "Start Branch Run" }));
+    expect(createBranchBtns.length).toBeGreaterThan(0);
+    expect(
+      screen.queryByRole("button", { name: "Test in Sandbox" }),
+    ).not.toBeInTheDocument();
+
+    await user.click(createBranchBtns[0]);
+    const dialog = await screen.findByRole("dialog", { name: "Create New Branch" });
+    const sourceChip = within(dialog).getByTestId("create-branch-source-commit");
+    expect(sourceChip).toHaveTextContent("Starting from commit");
+    expect(sourceChip).toHaveTextContent("c-111222");
+
+    mockApi.createServerBranch.mockResolvedValueOnce({
+      success: true,
+      name: "hotfix-from-commit",
+    });
+    const input = within(dialog).getByLabelText("Branch Name");
+    await user.type(input, "hotfix-from-commit");
+    await user.click(within(dialog).getByRole("button", { name: "Create Branch" }));
 
     await waitFor(() => {
-      expect(mockApi.startBranchRun).toHaveBeenCalledWith(
-        "srv-vers-1",
-        "feat-trial",
-        expect.objectContaining({ commit_sha: "c-111222333" }),
-      );
+      expect(mockApi.createServerBranch).toHaveBeenCalledWith("srv-vers-1", {
+        name: "hotfix-from-commit",
+        from_commit: "c-111222333",
+      });
     });
   });
 

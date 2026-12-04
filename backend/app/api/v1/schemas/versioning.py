@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any, Literal
 
@@ -7,10 +8,25 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.api.v1.schemas.common import BaseResponse
 
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
 
 class CreateBranchRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     head_commit_id: str | None = None
+    from_commit: str | None = Field(default=None, max_length=64)
+
+    @field_validator("from_commit")
+    @classmethod
+    def _validate_from_commit(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if not _COMMIT_SHA_RE.fullmatch(stripped):
+            raise ValueError("from_commit must be a 7-40 character hexadecimal commit SHA")
+        return stripped
 
 
 class BranchResponse(BaseResponse):

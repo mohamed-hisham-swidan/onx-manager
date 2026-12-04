@@ -750,6 +750,7 @@ async def create_branch(
         server_id=server_id,
         name=body.name,
         head_commit_id=body.head_commit_id,
+        from_commit=body.from_commit,
     )
     res = await command_bus.send(cmd)
     return check_command_result(res)

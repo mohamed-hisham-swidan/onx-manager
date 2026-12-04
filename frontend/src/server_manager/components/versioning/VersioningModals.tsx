@@ -22,6 +22,12 @@ type AuthenticatedApi = ReturnType<typeof createAuthenticatedApi>;
 // ==========================================
 // 1. Create Branch Modal
 // ==========================================
+export interface CreateBranchSourceCommit {
+  sha: string;
+  shortSha: string;
+  message: string;
+}
+
 interface CreateBranchModalProps {
   isOpen: boolean;
   branchName: string;
@@ -29,6 +35,7 @@ interface CreateBranchModalProps {
   onSubmit: () => void;
   onClose: () => void;
   isPending?: boolean;
+  sourceCommit?: CreateBranchSourceCommit | null;
 }
 
 export function CreateBranchModal({
@@ -38,6 +45,7 @@ export function CreateBranchModal({
   onSubmit,
   onClose,
   isPending = false,
+  sourceCommit = null,
 }: CreateBranchModalProps) {
   const [touched, setTouched] = useState(false);
   const [prevIsOpen, setPrevIsOpen] = useState(isOpen);
@@ -91,6 +99,32 @@ export function CreateBranchModal({
         }}
         className="space-y-3"
       >
+        {sourceCommit && (
+          <div
+            data-testid="create-branch-source-commit"
+            className="flex items-start gap-2 rounded-lg border border-border-subtle bg-surface-muted px-3 py-2 text-xs text-text-secondary"
+          >
+            <Icon
+              name="version-branch"
+              size={14}
+              className="mt-0.5 shrink-0 text-accent-primary"
+            />
+            <div className="min-w-0 break-words">
+              <span className="font-medium text-text-muted">
+                Starting from commit{" "}
+              </span>
+              <code className="font-mono font-semibold text-text-primary">
+                {sourceCommit.shortSha}
+              </code>
+              {sourceCommit.message && (
+                <span className="text-text-secondary">
+                  {" — "}
+                  {sourceCommit.message}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
         <div>
           <label
             htmlFor="branch-name-input"
@@ -107,7 +141,7 @@ export function CreateBranchModal({
               onBranchNameChange(e.target.value);
             }}
             disabled={isPending}
-            placeholder="e.g. feat-mod-upgrade"
+            placeholder={sourceCommit ? "e.g. hotfix-1.21.4" : "e.g. feat-mod-upgrade"}
             className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-primary disabled:opacity-50"
           />
           <p className="mt-1 text-[11px] text-text-muted">

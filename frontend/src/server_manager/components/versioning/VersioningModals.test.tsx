@@ -7,6 +7,7 @@ import {
   InspectCommitModal,
   MergeBranchModal,
 } from "./VersioningModals";
+import { CommitTimeline } from "./CommitTimeline";
 import type { ServerBranch, ServerCommit } from "@/server_manager/types";
 
 const mockMergeServerCommits = vi.fn();
@@ -304,6 +305,74 @@ describe("VersioningModals accessibility and migration contracts", () => {
       expect(dirtyPanel).toHaveTextContent("Automatic discard is disabled for main");
       expect(screen.queryByTestId("merge-save-and-continue-btn")).not.toBeInTheDocument();
       expect(screen.queryByTestId("merge-discard-and-continue-btn")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("CommitTimeline & CreateBranchModal commit-pinned branching", () => {
+    it("renders Create Branch Here (and never Test in Sandbox) and shows source commit context in CreateBranchModal", async () => {
+      const user = userEvent.setup();
+      const onCreateBranchFromCommit = vi.fn();
+      const commit: ServerCommit = {
+        id: "70ff06ac1234567890abcdef1234567890abcdef",
+        server_id: "srv-1",
+        branch_id: "b-main",
+        parent_commit_id: null,
+        author_id: "admin",
+        message: "Prepare upgrade to 1.21.4",
+        manifest: {
+          configs: {},
+          mods: [],
+          env_vars: {},
+          java_args: "",
+          minecraft_version: "1.21.4",
+          server_type: "purpur",
+        },
+        world_snapshot_id: null,
+        created_at: "2026-12-04T10:00:00Z",
+      };
+
+      render(
+        <CommitTimeline
+          commits={[commit]}
+          tags={[]}
+          selectedBranch="main"
+          isLoading={false}
+          onTagCommit={vi.fn()}
+          onDiff={vi.fn()}
+          onCreateBranchFromCommit={onCreateBranchFromCommit}
+        />,
+      );
+
+      expect(
+        screen.queryByRole("button", { name: "Test in Sandbox" }),
+      ).not.toBeInTheDocument();
+      const createBtn = screen.getByRole("button", { name: "Create Branch Here" });
+      expect(createBtn).toHaveAttribute(
+        "title",
+        "Create a new branch starting from this commit",
+      );
+      await user.click(createBtn);
+      expect(onCreateBranchFromCommit).toHaveBeenCalledWith(commit);
+
+      render(
+        <CreateBranchModal
+          isOpen={true}
+          branchName="hotfix-1.21.4"
+          onBranchNameChange={vi.fn()}
+          onSubmit={vi.fn()}
+          onClose={vi.fn()}
+          sourceCommit={{
+            sha: commit.id,
+            shortSha: "70ff06ac",
+            message: commit.message,
+          }}
+        />,
+      );
+
+      const chip = screen.getByTestId("create-branch-source-commit");
+      expect(chip).toHaveTextContent(
+        "Starting from commit 70ff06ac — Prepare upgrade to 1.21.4",
+      );
     });
   });
 });

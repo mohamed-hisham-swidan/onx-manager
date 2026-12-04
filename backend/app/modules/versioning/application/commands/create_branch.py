@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from contextlib import suppress
 
@@ -14,12 +15,14 @@ from app.modules.versioning.domain.events import BranchCreatedEvent
 from app.modules.versioning.domain.repository import VersioningRepository
 
 MAX_DB_BRANCH_NAME_LENGTH = 64
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
 class CreateBranchCommand(Command):
     server_id: str
     name: str
     head_commit_id: str | None = None
+    from_commit: str | None = None
 
 
 class CreateBranchHandler(CommandHandler[CreateBranchCommand]):
@@ -109,19 +112,29 @@ class CreateBranchHandler(CommandHandler[CreateBranchCommand]):
 
         from app.modules.versioning.domain.value_objects import BranchStatus
 
+        from_commit = command.from_commit.strip() if command.from_commit else None
+        if from_commit is not None and not _COMMIT_SHA_RE.fullmatch(from_commit):
+            raise ValidationError(
+                "from_commit must be a 7-40 character hexadecimal commit SHA",
+                field="from_commit",
+            )
+
         git_context = git_branch_context(server)
+        resolved_head_sha: str | None = None
         if git_context is not None:
             if command.head_commit_id:
                 raise ValidationError(
                     "head_commit_id is not supported for Git-backed branches; "
-                    "branches start from main",
+                    "use from_commit to start from a specific commit SHA",
                     field="head_commit_id",
                 )
-            git_context.service.create_branch(
+            branch_info = git_context.service.create_branch(
                 command.server_id,
                 git_context.server_root,
                 command.name,
+                from_commit=from_commit,
             )
+            resolved_head_sha = branch_info.sha
             branch = ServerBranch(
                 id=str(uuid.uuid4()),
                 server_id=command.server_id,
@@ -137,15 +150,24 @@ class CreateBranchHandler(CommandHandler[CreateBranchCommand]):
                         command.server_id,
                         git_context.server_root,
                         command.name,
+                        force=True,
                     )
                 raise
         else:
+            effective_head = command.head_commit_id
+            if from_commit is not None:
+                found_commit = await versioning_repo.get_commit(from_commit)
+                if found_commit is None or found_commit.server_id != command.server_id:
+                    raise NotFoundError(
+                        f"Commit '{from_commit}' not found on server '{command.server_id}'"
+                    )
+                effective_head = found_commit.id
             branch = ServerBranch(
                 id=str(uuid.uuid4()),
                 server_id=command.server_id,
                 name=command.name,
-                head_commit_id=command.head_commit_id,
-                status=BranchStatus.ACTIVE if command.head_commit_id else BranchStatus.CREATED,
+                head_commit_id=effective_head,
+                status=BranchStatus.ACTIVE if effective_head else BranchStatus.CREATED,
             )
             await versioning_repo.save_branch(branch)
 
@@ -159,8 +181,15 @@ class CreateBranchHandler(CommandHandler[CreateBranchCommand]):
         elif self._event_bus is not None:
             await self._event_bus.publish(event)
 
+        details: dict[str, str] = {
+            "branch_id": branch.id,
+            "name": branch.name,
+            "server_id": command.server_id,
+        }
+        if resolved_head_sha is not None:
+            details["head_commit_sha"] = resolved_head_sha
         return CommandResult(
             success=True,
             entity_id=branch.id,
-            details={"branch_id": branch.id, "name": branch.name, "server_id": command.server_id},
+            details=details,
         )
