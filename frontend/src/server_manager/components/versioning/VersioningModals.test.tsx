@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   CreateBranchModal,
   CreateCommitModal,
+  DeployLiveModal,
   InspectCommitModal,
   MergeBranchModal,
 } from "./VersioningModals";
@@ -166,6 +167,110 @@ describe("VersioningModals accessibility and migration contracts", () => {
 
       fireEvent.keyDown(window, { key: "Escape" });
       expect(onClose).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("DeployLiveModal Health Gate", () => {
+    it("defaults unchecked for restore, resets on reopen/target change, and forwards the toggle", async () => {
+      const user = userEvent.setup();
+      const onConfirm = vi.fn().mockResolvedValue(undefined);
+      const onClose = vi.fn();
+      const { rerender } = render(
+        <DeployLiveModal
+          isOpen
+          targetCommit={mockCommit}
+          onConfirm={onConfirm}
+          onClose={onClose}
+        />
+      );
+
+      const dialog = screen.getByRole("dialog", {
+        name: "Restore Snapshot to Live Server",
+      });
+      const checkbox = within(dialog).getByLabelText(
+        /Run Health Gate boot verification/i
+      );
+      expect(checkbox).toBeVisible();
+      expect(checkbox).not.toBeChecked();
+
+      await user.click(checkbox);
+      expect(checkbox).toBeChecked();
+
+      // Closing and reopening resets the opt-in checkbox.
+      rerender(
+        <DeployLiveModal
+          isOpen={false}
+          targetCommit={mockCommit}
+          onConfirm={onConfirm}
+          onClose={onClose}
+        />
+      );
+      rerender(
+        <DeployLiveModal
+          isOpen
+          targetCommit={mockCommit}
+          onConfirm={onConfirm}
+          onClose={onClose}
+        />
+      );
+      const reopened = screen.getByRole("dialog", {
+        name: "Restore Snapshot to Live Server",
+      });
+      expect(
+        within(reopened).getByLabelText(/Run Health Gate boot verification/i)
+      ).not.toBeChecked();
+
+      // Switching the restore target while open also resets it.
+      const otherCommit = { ...mockCommit, id: "fedcba9876543210" };
+      rerender(
+        <DeployLiveModal
+          isOpen
+          targetCommit={otherCommit}
+          onConfirm={onConfirm}
+          onClose={onClose}
+        />
+      );
+      expect(
+        within(reopened).getByLabelText(/Run Health Gate boot verification/i)
+      ).not.toBeChecked();
+
+      await user.click(
+        within(reopened).getByRole("button", { name: "Restore to Live" })
+      );
+      expect(onConfirm).toHaveBeenCalledWith(
+        "until_confirm",
+        otherCommit.id,
+        false
+      );
+    });
+
+    it("forwards runHealthGate=true when the operator opts in", async () => {
+      const user = userEvent.setup();
+      const onConfirm = vi.fn().mockResolvedValue(undefined);
+      render(
+        <DeployLiveModal
+          isOpen
+          targetCommit={mockCommit}
+          onConfirm={onConfirm}
+          onClose={vi.fn()}
+        />
+      );
+
+      const dialog = screen.getByRole("dialog", {
+        name: "Restore Snapshot to Live Server",
+      });
+      await user.click(
+        within(dialog).getByLabelText(/Run Health Gate boot verification/i)
+      );
+      await user.click(
+        within(dialog).getByRole("button", { name: "Restore to Live" })
+      );
+
+      expect(onConfirm).toHaveBeenCalledWith(
+        "until_confirm",
+        mockCommit.id,
+        true
+      );
     });
   });
 

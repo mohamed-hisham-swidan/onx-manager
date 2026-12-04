@@ -866,6 +866,8 @@ export interface RollbackRefreshRequest {
   stop_timeout_seconds?: number;
   health_timeout_seconds?: number;
   background?: boolean;
+  /** Whether to boot the restored server and run Health Gate afterwards. */
+  run_health_gate?: boolean;
 }
 
 export interface ConfirmUpgradeRequest {

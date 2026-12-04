@@ -111,6 +111,19 @@ const mockBranches = [
     worktree_locked: true,
   },
   {
+    id: "b-test",
+    server_id: "srv-vers-1",
+    name: "test",
+    head_commit_id: "c-000111222",
+    created_at: "2026-09-14T11:15:00Z",
+    status: "active",
+    is_protected: false,
+    runtime_status: "stopped",
+    container_provisioned: false,
+    port_set: null,
+    worktree_locked: false,
+  },
+  {
     id: "b-cleanup",
     server_id: "srv-vers-1",
     name: "feat-cleanup",
@@ -472,19 +485,51 @@ describe("ServerVersioningPage", () => {
     const undoDialog = await screen.findByRole("dialog", {
       name: "Undo Last Live Deployment?",
     });
+    const undoHgCheckbox = within(undoDialog).getByLabelText(
+      /Run Health Gate boot verification/i,
+    );
+    expect(undoHgCheckbox).not.toBeChecked();
     await user.click(within(undoDialog).getByRole("button", { name: "Undo Last Deploy" }));
     await waitFor(() => {
       expect(mockApi.rollbackRefresh).toHaveBeenCalledWith("srv-vers-1", {
         journal_id: "j1",
         reason: "operator_requested",
         background: true,
+        run_health_gate: false,
       });
     });
   });
 
-  it("shows all commits without stripping ancestor commits and formats ServerType.PURPUR cleanly", async () => {
+  it("sends run_health_gate: true for Undo Last Deploy only when the operator opts in", async () => {
     const user = userEvent.setup();
-    renderPage("/servers/srv-vers-1/versioning?tab=snapshots");
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Undo Last Deploy" }));
+    const undoDialog = await screen.findByRole("dialog", {
+      name: "Undo Last Live Deployment?",
+    });
+    const undoHgCheckbox = within(undoDialog).getByLabelText(
+      /Run Health Gate boot verification/i,
+    );
+    await user.click(undoHgCheckbox);
+    expect(undoHgCheckbox).toBeChecked();
+    await user.click(within(undoDialog).getByRole("button", { name: "Undo Last Deploy" }));
+
+    await waitFor(() => {
+      expect(mockApi.rollbackRefresh).toHaveBeenCalledWith("srv-vers-1", {
+        journal_id: "j1",
+        reason: "operator_requested",
+        background: true,
+        run_health_gate: true,
+      });
+    });
+  });
+
+  it("shows all commits on a non-main 'test' branch and keeps the Restore Health Gate checkbox visible and unchecked", async () => {
+    const user = userEvent.setup();
+    renderPage("/servers/srv-vers-1/versioning?tab=snapshots", {
+      initialBranch: "test",
+    });
 
     expect(await screen.findByText("Initial baseline configuration")).toBeInTheDocument();
     expect(screen.getByText("Merged ancestor commit")).toBeInTheDocument();
@@ -511,6 +556,8 @@ describe("ServerVersioningPage", () => {
         target_main_sha: "c-000111222",
       });
     });
+    // Unchecked restore must stay on the versioning view.
+    expect(screen.queryByTestId("console-route")).not.toBeInTheDocument();
   });
 
   it("replaces Test in Sandbox with Create Branch Here and submits from_commit", async () => {

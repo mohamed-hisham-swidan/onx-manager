@@ -9,6 +9,7 @@ manual rollback metadata + ref synchronisation.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -594,9 +595,118 @@ class TestRefreshRouter:
         assert out.phase == "ROLLED_BACK"
         assert "300s" in (out.error or "")
 
+    async def test_background_refresh_propagates_run_health_gate_false(
+        self,
+        env: RefreshTestEnv,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        lock = _lock("1.21.4", sha="f" * 64, size=1)
+        (sha,) = _make_repo(env.layout, tmp_path, [lock])
+        captured: dict[str, Any] = {}
+
+        class _DummyService:
+            async def refresh(self, request: Any, **_kwargs: Any) -> Any:
+                captured["service_request"] = request
+                return SimpleNamespace(
+                    journal=SimpleNamespace(phase="COMPLETED"),
+                    rolled_back=False,
+                    health=None,
+                )
+
+        class _Op:
+            id = "op-bg-skip"
+
+        class _OpService:
+            async def create_operation(self, **kwargs: Any) -> _Op:
+                captured["metadata"] = kwargs.get("metadata")
+                return _Op()
+
+        async def _fake_build(*_a: Any, **_k: Any) -> _DummyService:
+            return _DummyService()
+
+        async def _fake_run_tracked_refresh(**kwargs: Any) -> None:
+            captured["request"] = kwargs["request"]
+            captured["op_id"] = kwargs["op_id"]
+
+        tasks: list[asyncio.Task[Any]] = []
+
+        def _run_now(
+            _op_service: Any, _op: Any, coro: Any, *, name: str
+        ) -> asyncio.Task[Any]:
+            captured["task_name"] = name
+            task = asyncio.ensure_future(coro)
+            tasks.append(task)
+            return task
+
+        monkeypatch.setattr(
+            "app.registration._build_live_refresh_service", _fake_build
+        )
+        monkeypatch.setattr(
+            "app.modules.operations.application.services.operation_service.get_operation_service",
+            lambda _bus: _OpService(),
+        )
+        monkeypatch.setattr(
+            "app.modules.versioning.application.refresh_operation.run_tracked_refresh",
+            _fake_run_tracked_refresh,
+        )
+        monkeypatch.setattr(
+            "app.modules.versioning.application.refresh_operation.new_background_task",
+            _run_now,
+        )
+
+        resp = SimpleNamespace(status_code=200)
+        out = await versioning_router.post_refresh(
+            SERVER_ID,
+            RefreshServerHttpRequest(
+                target_main_sha=sha, background=True, run_health_gate=False
+            ),
+            _CapturingBus(),  # type: ignore[arg-type]
+            {"user_id": "u1"},
+            resp,  # type: ignore[arg-type]
+            SimpleNamespace(),  # type: ignore[arg-type]
+        )
+
+        assert out.status == "accepted"
+        assert out.operation_id == "op-bg-skip"
+        assert resp.status_code == 202
+        assert tasks
+        await tasks[0]
+        assert captured["request"].run_health_gate is False
+        assert captured["metadata"]["run_health_gate"] is False
+        assert captured["op_id"] == "op-bg-skip"
+        assert captured["task_name"] == "live-refresh:op-bg-skip"
+
+    async def test_rollback_router_propagates_run_health_gate_toggle(
+        self, env: RefreshTestEnv
+    ) -> None:
+        bus = _CapturingBus()
+        await versioning_router.post_rollback(
+            SERVER_ID,
+            RollbackRefreshHttpRequest(journal_id="j-old", run_health_gate=False),
+            bus,  # type: ignore[arg-type]
+            {"user_id": "u1"},
+            SimpleNamespace(status_code=200),  # type: ignore[arg-type]
+            SimpleNamespace(),  # type: ignore[arg-type]
+        )
+        assert bus.commands[0].run_health_gate is False
+
+        bus = _CapturingBus()
+        await versioning_router.post_rollback(
+            SERVER_ID,
+            RollbackRefreshHttpRequest(journal_id="j-old"),
+            bus,  # type: ignore[arg-type]
+            {"user_id": "u1"},
+            SimpleNamespace(status_code=200),  # type: ignore[arg-type]
+            SimpleNamespace(),  # type: ignore[arg-type]
+        )
+        # Schema keeps True for older clients that omit the field.
+        assert bus.commands[0].run_health_gate is True
+
     def test_background_flag_defaults_false_for_backward_compat(self) -> None:
         assert RefreshServerHttpRequest().background is False
         assert RollbackRefreshHttpRequest().background is False
+        assert RollbackRefreshHttpRequest().run_health_gate is True
 
 
 # ----------------------------------------------------------------------
@@ -645,9 +755,10 @@ class TestRollbackFullSync:
                 check=True,
             )
 
+        runtime = _FakeRuntime()
         service = _live_service(
             env,
-            runtime=_FakeRuntime(),
+            runtime=runtime,
             backup=_RestoringBackup(),
             exporter=_FakeExporter(),
             reset_main_ref=_reset,
@@ -664,10 +775,13 @@ class TestRollbackFullSync:
         )
         done = await service.refresh(req)
         assert done.journal.phase == "COMPLETED"
+        runtime.events.clear()
 
         rolled = await service.rollback(SERVER_ID, done.journal.journal_id, reason="undo")
 
         assert rolled.journal.phase == "ROLLED_BACK"
+        # Default rollback leaves the restored server stopped; no Health Gate boot.
+        assert runtime.events == ["stop"]
         assert resets == [(SERVER_ID, old_sha)]
         head = _git("--git-dir", str(env.layout.repo_dir(SERVER_ID) / "repo.git"),
                     "rev-parse", "refs/heads/main")
@@ -681,3 +795,55 @@ class TestRollbackFullSync:
             assert row.minecraft_version == "1.21.4"
             assert row.server_type == "purpur"
         _ = json
+
+    async def test_rollback_run_health_gate_true_boots_restored_tree(
+        self,
+        refresh_env: RefreshTestEnv,  # noqa: F811
+        tmp_path: Path,
+    ) -> None:
+        env = refresh_env
+        old_lock = _lock("1.21.4", sha="f" * 64, size=1)
+        new_lock = _lock("1.21.11", sha="e" * 64, size=1)
+        root = env.servers_root / SERVER_ID
+        _populate_live_minimal(root)
+        await seed_server(
+            SERVER_ID,
+            "Survival",
+            root,
+            mode="advanced",
+            server_type="purpur",
+            minecraft_version="1.21.11",
+        )
+        old_sha, new_sha = _make_repo(env.layout, tmp_path, [old_lock, new_lock])
+        LockfileService(env.layout).write(SERVER_ID, new_lock)
+
+        runtime = _FakeRuntime()
+        service = _live_service(
+            env,
+            runtime=runtime,
+            backup=_FakeBackupService(),
+            exporter=_FakeExporter(),
+        )
+        req = LiveRefreshRequest(
+            server_id=SERVER_ID,
+            live_dir=root,
+            staging_dir=env.servers_root / STAGING_NAME,
+            export_bytes=0,
+            retention_policy="until_confirm",
+            previous_main_sha=old_sha,
+            target_main_sha=new_sha,
+            export_id="exp-hg-rollback",
+        )
+        done = await service.refresh(req)
+        assert done.journal.phase == "COMPLETED"
+        runtime.events.clear()
+
+        rolled = await service.rollback(
+            SERVER_ID,
+            done.journal.journal_id,
+            reason="undo",
+            run_health_gate=True,
+        )
+
+        assert rolled.journal.phase == "ROLLED_BACK"
+        assert runtime.events == ["stop", "start"]

@@ -432,9 +432,13 @@ export function DeployLiveModal({
   const [retention, setRetention] = useState(preferredDefault);
   const [runHealthGate, setRunHealthGate] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [prevIsOpen, setPrevIsOpen] = useState(isOpen);
-  if (isOpen !== prevIsOpen) {
-    setPrevIsOpen(isOpen);
+  // Reset every time the modal opens or the restore target changes. Without
+  // the target SHA in the key, re-opening on another commit while the modal is
+  // already mounted could keep a previously checked Health Gate value.
+  const openKey = `${isOpen ? "open" : "closed"}:${targetCommit?.id ?? "main"}`;
+  const [prevOpenKey, setPrevOpenKey] = useState(openKey);
+  if (openKey !== prevOpenKey) {
+    setPrevOpenKey(openKey);
     if (isOpen) {
       setError(null);
       setRetention(preferredDefault);
@@ -514,13 +518,42 @@ export function DeployLiveModal({
             <li>Stops the live server cleanly before swapping files.</li>
             <li>Creates a pinned full backup and live world/plugin data snapshot.</li>
             <li>Preserves your worlds, player data, and runtime exclusions intact.</li>
-            <li>Runs startup health checks and automatically rolls back on crash.</li>
+            <li>
+              {runHealthGate
+                ? "Boots the container and automatically rolls back on startup failure."
+                : "Skips booting; swaps cached files and finalizes immediately."}
+            </li>
           </ul>
           <p className="pt-1 text-text-secondary">
             Restores files from local cache (no re-download) with live step
             progress and automatic rollback protection.
           </p>
         </div>
+
+        <label
+          htmlFor="deploy-run-health-gate"
+          data-testid="deploy-run-health-gate-row"
+          className="flex items-start gap-2.5 rounded-lg border border-border-default bg-surface-page p-3 cursor-pointer"
+        >
+          <input
+            id="deploy-run-health-gate"
+            data-testid="deploy-run-health-gate"
+            type="checkbox"
+            checked={runHealthGate}
+            onChange={(e) => setRunHealthGate(e.target.checked)}
+            disabled={isPending}
+            className="mt-0.5 h-3.5 w-3.5 rounded border-border-default accent-accent-primary cursor-pointer"
+          />
+          <span className="space-y-0.5 text-xs">
+            <span className="block font-semibold text-text-primary">
+              Run Health Gate boot verification
+            </span>
+            <span className="block text-[11px] text-text-muted">
+              Off: swaps cached files immediately without booting. On: boots
+              container and auto-rolls back if startup fails.
+            </span>
+          </span>
+        </label>
 
         <div className="space-y-2">
           <label
@@ -546,29 +579,6 @@ export function DeployLiveModal({
             {RETENTION_POLICY_OPTIONS.find((o) => o.value === retention)?.description}
           </p>
         </div>
-
-        <label
-          htmlFor="deploy-run-health-gate"
-          className="flex items-start gap-2.5 rounded-lg border border-border-default bg-surface-page p-3 cursor-pointer"
-        >
-          <input
-            id="deploy-run-health-gate"
-            type="checkbox"
-            checked={runHealthGate}
-            onChange={(e) => setRunHealthGate(e.target.checked)}
-            disabled={isPending}
-            className="mt-0.5 h-3.5 w-3.5 rounded border-border-default accent-accent-primary cursor-pointer"
-          />
-          <span className="space-y-0.5 text-xs">
-            <span className="block font-semibold text-text-primary">
-              Run Health Gate boot verification
-            </span>
-            <span className="block text-[11px] text-text-muted">
-              Off: swaps cached files immediately without booting. On: boots
-              container and auto-rolls back if startup fails.
-            </span>
-          </span>
-        </label>
       </div>
     </Modal>
   );

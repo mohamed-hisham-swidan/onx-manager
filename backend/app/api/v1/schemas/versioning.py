@@ -443,6 +443,7 @@ class RollbackRefreshHttpRequest(BaseModel):
     stop_timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
     health_timeout_seconds: float = Field(default=60.0, ge=1.0, le=600.0)
     background: bool = False
+    run_health_gate: bool = True
 
 
 class RollbackRefreshResponse(BaseModel):

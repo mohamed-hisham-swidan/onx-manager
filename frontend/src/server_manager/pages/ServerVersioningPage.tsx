@@ -287,6 +287,7 @@ function ServerVersioningPageInner() {
   }>({ open: false, commit: null });
 
   const [showRollbackConfirm, setShowRollbackConfirm] = useState(false);
+  const [runRollbackHealthGate, setRunRollbackHealthGate] = useState(false);
 
   // Tracked live-refresh / rollback operation being watched (one-shot per id).
   const [trackedOp, setTrackedOp] = useState<{
@@ -818,7 +819,10 @@ function ServerVersioningPageInner() {
                   <button
                     type="button"
                     disabled={mutations.rollbackRefresh.isPending}
-                    onClick={() => setShowRollbackConfirm(true)}
+                    onClick={() => {
+                      setRunRollbackHealthGate(false);
+                      setShowRollbackConfirm(true);
+                    }}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-status-warning-border bg-surface-card px-3 py-1.5 font-semibold text-status-warning hover:bg-status-warning-bg disabled:opacity-50 cursor-pointer"
                   >
                     <Icon name="restart" size={12} />
@@ -1227,8 +1231,10 @@ function ServerVersioningPageInner() {
                 latestJournal?.journal_id,
               reason: "operator_requested",
               background: true,
+              run_health_gate: runRollbackHealthGate,
             });
             setShowRollbackConfirm(false);
+            setRunRollbackHealthGate(false);
             if (res?.operation_id) {
               setTrackedOp({
                 id: res.operation_id,
@@ -1241,13 +1247,42 @@ function ServerVersioningPageInner() {
             setActionSuccess("Reverted live server to previous deployment.");
           } catch (err: unknown) {
             setShowRollbackConfirm(false);
+            setRunRollbackHealthGate(false);
             setError(
               err instanceof Error ? err.message : "Undo deploy failed.",
             );
           }
         }}
-        onCancel={() => setShowRollbackConfirm(false)}
-      />
+        onCancel={() => {
+          setShowRollbackConfirm(false);
+          setRunRollbackHealthGate(false);
+        }}
+      >
+        <label
+          htmlFor="rollback-run-health-gate"
+          data-testid="rollback-run-health-gate-row"
+          className="flex items-start gap-2.5 rounded-lg border border-border-default bg-surface-page p-3 cursor-pointer"
+        >
+          <input
+            id="rollback-run-health-gate"
+            data-testid="rollback-run-health-gate"
+            type="checkbox"
+            checked={runRollbackHealthGate}
+            onChange={(e) => setRunRollbackHealthGate(e.target.checked)}
+            disabled={mutations.rollbackRefresh.isPending}
+            className="mt-0.5 h-3.5 w-3.5 rounded border-border-default accent-accent-primary cursor-pointer"
+          />
+          <span className="space-y-0.5 text-xs">
+            <span className="block font-semibold text-text-primary">
+              Run Health Gate boot verification
+            </span>
+            <span className="block text-[11px] text-text-muted">
+              Off: restores the previous files and leaves the server stopped. On:
+              boots the restored version and verifies startup.
+            </span>
+          </span>
+        </label>
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={Boolean(destroyConfirmBranch)}

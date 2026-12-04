@@ -1972,6 +1972,7 @@ async def post_rollback(
                 "targets_main": True,
                 "branch": "main",
                 "journal_id": body.journal_id,
+                "run_health_gate": body.run_health_gate,
             },
             initial_steps=ROLLBACK_STEPS,
         )
@@ -1982,7 +1983,10 @@ async def post_rollback(
                 op_service=op_service,
                 op_id=op.id,
                 rollback=lambda: service.rollback(
-                    server_id, body.journal_id, reason=body.reason
+                    server_id,
+                    body.journal_id,
+                    reason=body.reason,
+                    run_health_gate=body.run_health_gate,
                 ),
             ),
             name=f"live-rollback:{op.id}",
@@ -1997,7 +2001,10 @@ async def post_rollback(
         )
 
     cmd = RollbackRefreshCommand(
-        server_id=server_id, journal_id=body.journal_id, reason=body.reason
+        server_id=server_id,
+        journal_id=body.journal_id,
+        reason=body.reason,
+        run_health_gate=body.run_health_gate,
     )
     res = await command_bus.send(cmd)
     check_command_result(res)

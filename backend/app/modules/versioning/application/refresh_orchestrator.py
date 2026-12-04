@@ -2839,17 +2839,54 @@ class LiveRefreshService:
         journal_id: str | None = None,
         *,
         reason: str = "",
+        run_health_gate: bool = False,
     ) -> RollbackResult:
-        """Roll back while holding the lifecycle then repo lease."""
+        """Roll back while holding the lifecycle then repo lease.
+
+        ``run_health_gate`` is opt-in for direct callers; the HTTP schema keeps
+        its own default for older clients. When enabled, the restored tree is
+        booted and verified after the file/metadata rollback completes.
+        """
         _require_posix_live_refresh()
         segment = validate_server_segment(server_id)
         async with self._lease_context(segment) as lease:
-            return await self._rollback.rollback(
+            result = await self._rollback.rollback(
                 segment,
                 journal_id,
                 reason=reason,
                 fencing_token=lease.fencing_token,
             )
+            if not run_health_gate:
+                return result
+
+            runtime = self._require_runtime()
+            try:
+                started = await asyncio.to_thread(runtime.start)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(runtime.stop)
+                raise
+            if not started:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(runtime.stop)
+                raise ConflictError(
+                    "Server failed to start after rollback; live files were restored"
+                )
+            health = await self._evaluator(runtime).evaluate()
+            if not health.passed:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(runtime.stop)
+                reason_text = health.reason or health.failed_step or "unknown"
+                logger.warning(
+                    "Post-rollback Health Gate failed for %s: %s",
+                    segment,
+                    reason_text,
+                )
+                raise ConflictError(
+                    f"Health Gate failed after rollback: {reason_text}. "
+                    "The restored server was left stopped."
+                )
+            return result
 
     async def _load(self, server_id: str, journal_id: str | None) -> RefreshJournalRecord:
         if journal_id is None:
@@ -2895,6 +2932,7 @@ class RollbackRefreshCommand(Command):
     server_id: str
     journal_id: str | None = None
     reason: str = ""
+    run_health_gate: bool = False
 
 
 class ReleaseRefreshPinsCommand(Command):
@@ -2959,7 +2997,12 @@ class RollbackRefreshCommandHandler(CommandHandler[RollbackRefreshCommand]):
 
     async def __call__(self, command: RollbackRefreshCommand) -> RollbackResult:
         service = await _resolve_refresh_service(self._service, command.server_id)
-        return await service.rollback(command.server_id, command.journal_id, reason=command.reason)
+        return await service.rollback(
+            command.server_id,
+            command.journal_id,
+            reason=command.reason,
+            run_health_gate=command.run_health_gate,
+        )
 
 
 class ReleaseRefreshPinsCommandHandler(CommandHandler[ReleaseRefreshPinsCommand]):
