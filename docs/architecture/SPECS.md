@@ -5,7 +5,7 @@ repository shape, code statistics, structure, specs, and features.**
 
 > Companion docs: `docs/architecture/ARCHITECTURE.md` (design deep-dive),
 > `docs/API.md` (endpoint reference), `docs/architecture/DATABASE.md` (schema),
-> `docs/roadmap/ROADMAP.md` (public roadmap).
+> `docs/roadmap/README.md` (public roadmap).
 
 ---
 
@@ -15,7 +15,7 @@ repository shape, code statistics, structure, specs, and features.**
 |---|---|
 | Name | ONX Manager (Development & Self-Hosted Environment) |
 | Version | `0.1.0` (single source: `backend/pyproject.toml:3` via `app/core/version.py`) |
-| Status | `v0.1.0` Ready — P1–P7 Complete (`SPEC-2026-11-09-SIMPLE-ADVANCED-MODES-02` v8.7: Simple/Advanced Modes, Docker-only Runtime, Two-Tier Envelope-Encrypted Backups, Mode Conversion, Enterprise Branch Runtime, Native Git + Vaults, Branch Runtimes, GitHub Sync, Modpacks + LEC + Change Version, RBAC v2, Offline-First Mod Icons) — Public Roadmap: `docs/roadmap/ROADMAP.md` |
+| Status | `v0.1.0` Ready — P1–P7 Complete (`SPEC-2026-11-09-SIMPLE-ADVANCED-MODES-02` v8.7: Simple/Advanced Modes, Docker-only Runtime, Two-Tier Envelope-Encrypted Backups, Mode Conversion, Enterprise Branch Runtime, Native Git + Vaults, Branch Runtimes, GitHub Sync, Modpacks + LEC + Change Version, RBAC v2, Offline-First Mod Icons) — Public Roadmap: `docs/roadmap/README.md` |
 | License | GNU AGPL-3.0-only (`LICENSE`) |
 | Primary docs | `docs/architecture/ARCHITECTURE.md`, `docs/API.md`, `docs/architecture/DATABASE.md` |
 
@@ -198,7 +198,7 @@ docs/
 ├── design/              # SPEC-2026-11-09-SIMPLE-ADVANCED-MODES-02 v8.7 + frontend-overhaul/ design system
 ├── governance/          # GOVERNANCE.md
 ├── reference/           # module-map.md, event-catalog.md, dependency-graph.md, contract-registry.md
-├── roadmap/             # ROADMAP.md
+├── roadmap/             # README.md (hub), v0.1.1.md
 ├── runtime/             # lifecycle.md, providers.md, reconciliation.md, supervision.md, ownership.md, recovery.md
 API.md, DEPLOYMENT.md, DEVELOPMENT.md, README.md, VERSIONING.md, getting-started.md, testing.md
 ```

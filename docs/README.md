@@ -16,7 +16,7 @@ Welcome to the ONX Manager documentation (`v0.1.0`). Every active guide, archite
 | [Current System State](current-state.md) | Live v0.1.0 schema (`b1e2100000035`), exposure, Git & Versioning, Change Version, and modpacks summary. |
 | [REST & WebSocket API](API.md) | API reference across 20 router files (219 live routes) and `/ws` WebSocket protocols. |
 | [Versioning Policy](VERSIONING.md) | SemVer 2.0.0 rules, single source of truth (`0.1.0`), and fail-closed DB compatibility floor (`b1e2100000035`). |
-| [Roadmap](roadmap/ROADMAP.md) | Public post-launch roadmap placeholder. |
+| [Roadmap](roadmap/README.md) | Public roadmap hub: release index and tentative `v0.1.1` milestone. |
 
 ---
 
