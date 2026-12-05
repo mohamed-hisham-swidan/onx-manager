@@ -3,7 +3,7 @@
 **Date:** 2026-12-02  
 **Release:** `v0.1.0`  
 **Severity:** P0 (Launch Blocker)  
-**Linked Decision:** [ADR-0037](../decisions/0037-persistent-console-rcon-and-local-ws-auth-context.md)
+**Linked Decision:** [ADR-0013](../decisions/0013-local-zero-login-and-exposure-gate.md)
 
 ---
 

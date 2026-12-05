@@ -1,0 +1,19 @@
+# ADR-0019: Portable Installer Runtimes
+
+**Status:** Accepted
+**Date:** 2026-11-30
+**Author:** ONX Manager Maintainers
+
+## Context
+
+Native installations should not depend on users picking a Python version with compatible wheels or manually installing tools that can be provisioned locally.
+
+## Decision
+
+- Pin installers and the launcher to Python 3.12. Use `uv` to provision an isolated environment in native installs; package metadata remains `requires-python = ">=3.12"`.
+- Provision portable Node 22 by default when a suitable Node runtime is missing. Provision `cloudflared` on a best-effort basis when needed for tunnel support.
+
+## Consequences
+
+- The installed panel does not depend on a system-wide Python version change.
+- First-time setup may download runtimes. If automatic `cloudflared` provisioning fails, install it before using Cloudflare tunnels.

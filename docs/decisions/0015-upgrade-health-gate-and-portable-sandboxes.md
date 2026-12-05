@@ -1,0 +1,23 @@
+# ADR-0015: Upgrade Health Checks and Portable Sandboxes
+
+**Status:** Accepted
+**Date:** 2026-11-26
+**Author:** ONX Manager Maintainers
+
+## Context
+
+A container being up does not show that Minecraft is ready or that its world loaded. Sandboxes should not require a specific copy-on-write filesystem.
+
+## Decision
+
+- Use a bounded five-check gate: startup logs, local Minecraft Server List Ping (SLP), an RCON save when enabled, world metadata integrity, and an optional external reachability check. Use Python’s standard library for SLP rather than a bot runtime.
+- Use reflinks when supported and ordinary copies otherwise. Filesystem portability does not expand Advanced Mode beyond supported POSIX backends.
+
+## Consequences
+
+- Built-in health verification does not require bot credentials. An optional external reachability failure warns rather than failing otherwise successful local checks.
+- Without reflinks, isolated copies use more time and storage.
+
+## Related
+
+[ADR-0010: Simple and Advanced Server Modes](0010-simple-vs-advanced-mode.md).

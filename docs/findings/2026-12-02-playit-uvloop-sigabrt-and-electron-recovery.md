@@ -3,7 +3,7 @@
 **Date:** 2026-12-02  
 **Release:** `v0.1.0`  
 **Severity:** P0 (Launch Blocker)  
-**Linked Decision:** [ADR-0038](../decisions/0038-asyncio-loop-for-uvicorn-and-electron-backend-crash-recovery.md)
+**Linked Decision:** [ADR-0018](../decisions/0018-electron-desktop-shell-and-supervision.md)
 
 ---
 

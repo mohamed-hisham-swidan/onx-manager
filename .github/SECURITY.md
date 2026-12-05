@@ -22,4 +22,4 @@ Instead, report them privately using [GitHub Private Vulnerability Reporting](ht
 
 ## Security Architecture Reference
 
-For details on ONX Manager's authentication (RS256 JWT, Argon2id, SHA-256 API keys), authorization (global permissions and server-scoped RBAC via `contracts/permissions.yaml`), path-traversal sandboxing (`allowlist.py`), AES-256-GCM vaults, container hardening, and Docker-outside-of-Docker (DooD) considerations, see [docs/architecture/SECURITY.md](docs/architecture/SECURITY.md) and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+For details on ONX Manager's authentication (RS256 JWT, Argon2id, SHA-256 API keys), authorization (global permissions and server-scoped RBAC via `contracts/permissions.yaml`), path-traversal sandboxing (`allowlist.py`), AES-256-GCM vaults, container hardening, and Docker-outside-of-Docker (DooD) considerations, see [Security Architecture](../docs/architecture/SECURITY.md) and the [Deployment Guide](../docs/DEPLOYMENT.md).

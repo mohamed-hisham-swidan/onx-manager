@@ -1,14 +1,6 @@
 ﻿#Requires -Version 5.1
-# Windows equivalent of scripts/reverify (bash): a local one-shot runner
-# mirroring .github/workflows/verification-cadence.yml exactly —
-# all 5 check scripts + full backend pytest, then frontend
-# typecheck/lint/test/build.
-#
-# NOTE: this mirrors the CHECKS verification-cadence.yml runs. It does not
-# modify or replace that workflow (Linux-only, scheduled weekly). Keep this
-# script's step list in sync with verification-cadence.yml by hand if that
-# workflow's steps change — there is currently no single source both
-# generate from.
+# Windows counterpart to scripts/reverify: six repository checks, backend pytest,
+# and frontend typecheck, lint, test, and build. Stop at the first failing step.
 
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot

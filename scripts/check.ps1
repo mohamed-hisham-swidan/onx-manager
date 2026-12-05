@@ -5,8 +5,8 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location (Join-Path $repoRoot "backend")
 
-Write-Host "==> lint (ruff check .)" -ForegroundColor Cyan
-ruff check .
+Write-Host "==> lint (Ruff baseline)" -ForegroundColor Cyan
+python ../scripts/check-ruff-baseline
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "==> typecheck (pyright)" -ForegroundColor Cyan

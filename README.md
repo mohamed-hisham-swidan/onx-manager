@@ -26,7 +26,7 @@ Run Minecraft servers in containers, manage plugins, mods, and modpacks, and cha
 - **Network Exposure**: Use Playit.gg, Cloudflare Tunnel, or UPnP. Companion services include Bedrock Edition (Geyser, `19132/UDP`), Simple Voice Chat (`24454/UDP`), and BlueMap (`8100/TCP`).
 - **Backups & Desktop**: Schedule backups, configure local or S3 archive storage, and use the optional Electron app to manage a local backend or connect to a remote panel.
 
-> **Security:** Servers run in hardened non-root Docker containers with role-based access control and fail-closed credential checks before external exposure. See [Security Architecture](docs/architecture/SECURITY.md) and [SECURITY.md](SECURITY.md).
+> **Security:** Servers run in hardened non-root Docker containers with role-based access control and fail-closed credential checks before external exposure. See [Security Architecture](docs/architecture/SECURITY.md) and the [Security Policy](.github/SECURITY.md).
 
 ### In Action
 
@@ -101,13 +101,13 @@ Full documentation index: [docs/README.md](docs/README.md)
 - [Getting Started](docs/getting-started.md) · [Deployment Guide](docs/DEPLOYMENT.md) · [Development Guide](docs/DEVELOPMENT.md)
 - [Desktop Wrapper](desktop/README.md) · [API Reference](docs/API.md) · [Testing Guide](docs/testing.md)
 - [Architecture](docs/architecture/ARCHITECTURE.md) · [Database](docs/architecture/DATABASE.md) · [Security](docs/architecture/SECURITY.md)
-- [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
+- [Contributing](.github/CONTRIBUTING.md) · [Code of Conduct](.github/CODE_OF_CONDUCT.md) · [Security Policy](.github/SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## Community & Support
 
 - **Discord:** Join the [ONX Manager Discord](https://discord.gg/8AfQMv4CH) for help, feedback, and release updates.
 - **Issues & Feature Requests:** Open an issue on [GitHub Issues](https://github.com/mohamed-hisham-swidan/onx-manager/issues).
-- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md).
+- **Contributing:** See [CONTRIBUTING.md](.github/CONTRIBUTING.md) and our [Code of Conduct](.github/CODE_OF_CONDUCT.md).
 
 ## License
 

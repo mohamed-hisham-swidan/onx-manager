@@ -43,7 +43,7 @@ frontend/
 │   ├── App.tsx                  # Main router with code-splitting
 │   ├── index.css                # Semantic CSS custom property definitions & @theme
 │   └── main.tsx                 # Pre-paint DOM theme initialization & React entry
-docs/design/frontend-overhaul/
+docs/design/
 ├── README.md                    # This document (system overview)
 ├── TOKENS.md                    # Token taxonomy, surfaces, text, borders, motion
 ├── SKINS.md                     # Skin system guide & custom skin JSON validator contract

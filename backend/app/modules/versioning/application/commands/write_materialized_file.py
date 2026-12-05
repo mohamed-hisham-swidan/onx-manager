@@ -99,7 +99,7 @@ class WriteMaterializedFileHandler(CommandHandler[WriteMaterializedFileCommand])
         if norm_path.startswith("..") or os.path.isabs(command.path):
             raise ValidationError(f"Path escapes materialization root: {command.path}")
 
-        # Classification check: TRACKED files only (ADR-0016)
+        # Classification check: TRACKED files only (ADR-0011)
         classification = materialization.path_classification.get(norm_path)
         if classification is None:
             # Check if it starts with a persistent or generated directory
@@ -116,7 +116,7 @@ class WriteMaterializedFileHandler(CommandHandler[WriteMaterializedFileCommand])
         if classification != PathClassification.TRACKED:
             raise ValidationError(
                 f"Write to non-tracked path '{command.path}' rejected: "
-                f"classification '{classification}' (see ADR-0016)"
+                f"classification '{classification}' (see ADR-0011)"
             )
 
         dest_file = (Path(materialization.root_path) / norm_path).resolve()

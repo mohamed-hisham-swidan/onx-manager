@@ -330,7 +330,7 @@ See [Frontend Architecture](FRONTEND.md) for component-level detail.
 - `connectionsStore.js` — local/remote connection switching and last-mode persistence.
 - `launcher.html` / `launcher.js` — local/remote chooser and recovery surface.
 
-The desktop app can run a local supervised backend with `ONX_DEPLOYMENT_PROFILE=local`, or connect to a remote VPS panel without duplicating frontend code. Privileged IPC handlers reject non-launcher origins. Desktop packaging and crash-recovery behavior are recorded in ADR-0035 and ADR-0038.
+The desktop app can run a local supervised backend with `ONX_DEPLOYMENT_PROFILE=local`, or connect to a remote VPS panel without duplicating frontend code. Privileged IPC handlers reject non-launcher origins. See [ADR-0018](../decisions/0018-electron-desktop-shell-and-supervision.md) for desktop supervision and crash recovery.
 
 ---
 
@@ -371,8 +371,8 @@ See the [ADR index](../decisions/README.md) for decisions, their status, and lin
 
 ## Legacy & Residual Components
 
-- **Removed host runtimes:** `LocalLinuxProvider`/`tmux` and `LocalWindowsProvider` were removed; `DockerProvider` is the sole local runtime (ADR-0025).
-- **Removed queue stack:** the unused Arq/Redis queue and `aredis` dependency are gone; `InProcessQueue` is the only task queue (ADR-0006).
-- **Removed Promote flow:** `PromoteCommitHandler` was replaced by Clean Export + Live Refresh; atomic write primitives remain (ADR-0018/ADR-0027).
+- **Removed host runtimes:** `LocalLinuxProvider`/`tmux` and `LocalWindowsProvider` were removed; `DockerProvider` is the sole local runtime ([ADR-0009](../decisions/0009-docker-only-runtime-and-hardening.md)).
+- **Removed queue stack:** the unused Arq/Redis queue and `aredis` dependency are gone; `InProcessQueue` is the only task queue ([ADR-0004](../decisions/0004-in-process-task-queue.md)).
+- **Removed Promote flow:** `PromoteCommitHandler` was replaced by Clean Export + Live Refresh; atomic write primitives remain ([ADR-0011](../decisions/0011-host-state-isolation-and-journaled-swap.md)).
 - **Residual safety code:** `reconcile_orphans` retains legacy `tmux`/`/proc` ownership checks as fail-safe cleanup paths.
-- **Standalone plugin SDK:** `backend/plugins/sdk` is a plugin-side stdio JSON-RPC SDK; `v0.1.0` ships no host-side subprocess supervisor or Unix-socket bridge, so ADR-0003 remains accepted but unimplemented.
+- **Standalone plugin SDK:** `backend/plugins/sdk` is a plugin-side stdio JSON-RPC SDK. ONX Manager does not ship a host-side subprocess supervisor or Unix-socket bridge for it.

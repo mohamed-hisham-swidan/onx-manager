@@ -1,23 +1,20 @@
 # ADR-0002: Separate Command, Query, and Event Buses
 
-**Status**: Accepted
-**Date**: 2026-07-22
-**Author**: Architecture Review Board
+**Status:** Accepted
+**Date:** 2026-07-22
+**Author:** ONX Manager Maintainers
 
 ## Context
 
-Initial design used the Event Bus for everything. Commands (intent), events (facts), and queries (reads) were mixed.
+Writes, reads, and notifications have different responsibilities even when they run in one process.
 
 ## Decision
 
-Split into three buses:
-- **CommandBus**: synchronous, returns result, with transaction middleware
-- **QueryBus**: synchronous, returns data, with cache middleware
-- **EventBus**: asynchronous, fire-and-forget, with retry + dead letter queue
+Use separate in-process buses for commands, queries, and events. Command and query calls are asynchronous and return a result to the caller. Event publication awaits subscribers.
+
+Commands pass through idempotency, database-busy retry, and server lifecycle lease middleware. The unit of work owns transaction boundaries and publishes collected events after a successful commit.
 
 ## Consequences
 
-- Clear separation of concerns (CQRS at the bus level)
-- Idempotency applied only to commands (not queries or events)
-- Transactions only on commands (queries don't modify state)
-- More code, but clearer boundaries
+- Reads and writes can evolve independently without a network boundary.
+- Callers wait for event delivery. Retry handling does not turn delivery into a durable background job.

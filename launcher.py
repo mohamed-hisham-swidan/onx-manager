@@ -114,8 +114,6 @@ def backend_health_url(port: int) -> str:
     return f"http://127.0.0.1:{port}/health"
 
 
-BACKEND_HEALTH_URL = backend_health_url(BACKEND_PORT)
-SWAGGER_URL = f"http://localhost:{BACKEND_PORT}/docs"
 FRONTEND_URL = f"http://localhost:{FRONTEND_PORT}"
 POLL_INTERVAL = 0.5
 STARTUP_TIMEOUT = 120

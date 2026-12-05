@@ -7,9 +7,9 @@ Thanks for your interest in contributing to ONX Manager! This guide covers the d
 ## Getting Started
 
 1. Fork the repository and clone your fork.
-2. Run `./scripts/bootstrap` to set up the environment (venv, dependencies, migrations), or follow [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+2. Run `./scripts/bootstrap` from the repository root to set up the environment (venv, dependencies, migrations), or follow the [Development Guide](../docs/DEVELOPMENT.md).
 3. Start the dev environment via `python3 launcher.py --dev` (or run backend `uvicorn` + frontend `npm run dev` directly).
-4. Read the [System Architecture](docs/architecture/ARCHITECTURE.md) before making cross-module changes.
+4. Read the [System Architecture](../docs/architecture/ARCHITECTURE.md) before making cross-module changes.
 
 ---
 
@@ -33,7 +33,7 @@ Thanks for your interest in contributing to ONX Manager! This guide covers the d
 |---|---|
 | Linter | `eslint` — zero errors or warnings (`npm run lint` in `frontend/`) |
 | TypeScript | strict mode (`npm run typecheck`) |
-| Design Tokens | Use semantic CSS tokens and `components/ui/` primitives (see [docs/design/frontend-overhaul/README.md](docs/design/frontend-overhaul/README.md)) |
+| Design Tokens | Use semantic CSS tokens and `components/ui/` primitives (see the [Frontend Design System](../docs/design/README.md)) |
 | Testing | `vitest` + Testing Library |
 
 ### General
@@ -66,15 +66,15 @@ Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `perf`, `style`, `ci`
 ## Governance & Decision Process
 
 - **Routine fixes & small features**: Open a pull request against `master` with tests and passing quality gates.
-- **Significant architectural or contract changes**: Open an issue first to discuss design trade-offs. Accepted architectural decisions are documented as ADRs under [`docs/decisions/`](docs/decisions/README.md).
-- **Versioning**: Public releases follow SemVer 2.0.0 ([`docs/VERSIONING.md`](docs/VERSIONING.md)).
+- **Significant architectural or contract changes**: Open an issue first to discuss design trade-offs. Accepted architectural decisions are documented in the [ADR index](../docs/decisions/README.md).
+- **Versioning**: Public releases follow SemVer 2.0.0 (see the [Versioning Policy](../docs/VERSIONING.md)).
 
 
 ---
 
 ## Quality Gates
 
-Use the [Testing Guide](docs/testing.md) for the six repository CI gates and the backend, frontend, and desktop checks. Run the checks for the code you changed before submitting a PR.
+Use the [Testing Guide](../docs/testing.md) for the six repository CI gates and the backend, frontend, and desktop checks. Run the checks for the code you changed before submitting a PR.
 
 ### PR Checklist
 
@@ -87,6 +87,6 @@ Use the [Testing Guide](docs/testing.md) for the six repository CI gates and the
 
 ## Need Help?
 
-- Check [Getting Started](docs/getting-started.md) for environment setup
-- Check [Development Guide](docs/DEVELOPMENT.md) for common workflows
+- Check [Getting Started](../docs/getting-started.md) for environment setup
+- Check the [Development Guide](../docs/DEVELOPMENT.md) for common workflows
 - Review our [Code of Conduct](CODE_OF_CONDUCT.md) and [Security Policy](SECURITY.md)

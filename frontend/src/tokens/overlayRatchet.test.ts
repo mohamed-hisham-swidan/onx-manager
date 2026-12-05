@@ -126,7 +126,7 @@ describe("isOverlayClassList detector", () => {
   });
 });
 
-describe("Overlay Ratchet Test (ADR-0021 & F5d-3)", () => {
+describe("Overlay Ratchet Test (ADR-0007 & F5d-3)", () => {
   const allFiles = collectTsxFiles(SRC_ROOT);
   const foundOverlayFiles: { relPath: string; lineNumbers: number[] }[] = [];
 

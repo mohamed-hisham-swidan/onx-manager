@@ -27,7 +27,7 @@
 | [Server Lifecycle](architecture/LIFECYCLE.md) | Server status state machine and valid transitions. |
 | [Server Providers](architecture/PROVIDERS.md) | Runtime provider architecture and the Docker-only local execution model. |
 | [Plugins & Marketplace](architecture/plugins-and-marketplace.md) | Plugin lifecycle, disk reconciliation, and Modrinth catalog integration. |
-| [Frontend Design System](design/frontend-overhaul/README.md) | Design system index ([BRAND.md](design/frontend-overhaul/BRAND.md), [TOKENS.md](design/frontend-overhaul/TOKENS.md), [SKINS.md](design/frontend-overhaul/SKINS.md), [PRIMITIVES.md](design/frontend-overhaul/PRIMITIVES.md), [TEMPLATES.md](design/frontend-overhaul/TEMPLATES.md), [MINECRAFT-FLAVOR-GUARDRAILS.md](design/frontend-overhaul/MINECRAFT-FLAVOR-GUARDRAILS.md)). |
+| [Frontend Design System](design/README.md) | Design system index ([BRAND.md](design/BRAND.md), [TOKENS.md](design/TOKENS.md), [SKINS.md](design/SKINS.md), [PRIMITIVES.md](design/PRIMITIVES.md), [TEMPLATES.md](design/TEMPLATES.md), [MINECRAFT-FLAVOR-GUARDRAILS.md](design/MINECRAFT-FLAVOR-GUARDRAILS.md)). |
 
 ---
 
@@ -35,6 +35,6 @@
 
 | Document | Purpose |
 |---|---|
-| [Architecture Decision Records](decisions/README.md) | Index of ADRs `0001`–`0038`. |
+| [Architecture Decision Records](decisions/README.md) | Index of ADRs `0001`–`0019`. |
 | [Forensic Findings Archive](findings/README.md) | Permanent root-cause records of verified live runtime incidents. |
-| [Contributing & Governance](../CONTRIBUTING.md) | Development workflow, quality gates, and project decision/PR process. |
+| [Contributing & Governance](../.github/CONTRIBUTING.md) | Development workflow, quality gates, and project decision/PR process. |
