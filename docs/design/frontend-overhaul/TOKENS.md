@@ -21,15 +21,15 @@ Tokens are organized into functional tiers:
 
 Surfaces establish visual depth and hierarchy. The elevation ladder guarantees that containers resting on top of other surfaces are visually distinct and readable without reliance on harsh drop-shadows:
 
-| Surface Token | Purpose | Graphite Dark | Azure Dark |
-|---|---|---|---|
-| `--surface-page` | Main viewport background / base backdrop | `#141414` | `#0b1222` |
-| `--surface-card` | Content cards, table bodies, navigation shells | `#1a1a1a` | `#0f172a` |
-| `--surface-muted` | Muted containers, code blocks, secondary wells | `#1e1e1e` | `#131c31` |
-| `--surface-hover` | Interactive row or button hover overlay | `#222222` | `#1e293b` |
-| `--surface-elevated` | Modals, dropdown popovers, slide-overs | `#262626` | `#1e293b` |
-| `--surface-active` | Selected list items or pressed state | `#2b2b2b` | `#334155` |
-| `--surface-overlay` | Modal backdrop scrim | `rgba(0, 0, 0, 0.8)` | `rgba(0, 0, 0, 0.75)` |
+| Surface Token | Purpose |
+|---|---|
+| `--surface-page` | Main viewport background / base backdrop |
+| `--surface-card` | Content cards, table bodies, navigation shells |
+| `--surface-muted` | Muted containers, code blocks, secondary wells |
+| `--surface-hover` | Interactive row or button hover overlay |
+| `--surface-elevated` | Modals, dropdown popovers, slide-overs |
+| `--surface-active` | Selected list items or pressed state |
+| `--surface-overlay` | Modal backdrop scrim |
 
 ---
 
@@ -37,13 +37,13 @@ Surfaces establish visual depth and hierarchy. The elevation ladder guarantees t
 
 Text tokens are calibrated to satisfy WCAG AA contrast (minimum 4.5:1 against their respective surface backgrounds):
 
-| Text Token | Purpose | Graphite Dark | Azure Dark |
-|---|---|---|---|
-| `--text-primary` | Main titles, table headers, high-emphasis content | `#f0f0f0` | `#f8fafc` |
-| `--text-secondary` | Body text, descriptions, regular navigation items | `#b8b8b8` | `#cbd5e1` |
-| `--text-muted` | Metadata, timestamps, helper hints, placeholders | `#9e9e9e` | `#a0b4cc` |
-| `--text-inverse` | Text on solid accent or high-contrast surfaces | `#141414` | `#0b1222` |
-| `--text-accent` | Inline text links, highlighted terms | `#60a5fa` | `#38bdf8` |
+| Text Token | Purpose |
+|---|---|
+| `--text-primary` | Main titles, table headers, high-emphasis content |
+| `--text-secondary` | Body text, descriptions, regular navigation items |
+| `--text-muted` | Metadata, timestamps, helper hints, placeholders |
+| `--text-inverse` | Text for high-contrast surfaces |
+| `--text-accent` | Inline text links, highlighted terms |
 
 ---
 
@@ -95,48 +95,22 @@ Each status severity (Success, Warning, Danger, Info) consists of a semantic tri
 
 ---
 
-## 6. Density Control Tokens
+## 6. Layout Density
 
-Density is managed via CSS custom properties scoped to containers or toggled globally via `data-density="compact | comfortable"`:
-
-```css
-:root, [data-density="comfortable"] {
-  --density-padding-row: 0.75rem;
-  --density-padding-card: 1.25rem;
-  --density-font-size-base: 0.875rem;
-  --density-control-height: 2.5rem;   /* 40px */
-}
-
-[data-density="compact"] {
-  --density-padding-row: 0.375rem;
-  --density-padding-card: 0.875rem;
-  --density-font-size-base: 0.8125rem;
-  --density-control-height: 2.0rem;   /* 32px */
-}
-```
+Compact and comfortable are layout guidelines, not global skin settings. Choose spacing, text sizes, and control sizes appropriate to the view; see [page templates](TEMPLATES.md).
 
 ---
 
 ## 7. Motion & Animation Tokens
 
 Animations are kept restrained and respectful of system accessibility preferences:
-- `--motion-duration-fast`: `100ms` (hover states, button press)
-- `--motion-duration-normal`: `200ms` (modals, dropdowns, tab transitions)
-- `--motion-duration-slow`: `300ms` (drawer slide-overs, page transitions)
-- `--motion-ease-standard`: `cubic-bezier(0.16, 1, 0.3, 1)` (natural deceleration)
+- `--motion-duration-fast`: `150ms`
+- `--motion-duration-normal`: `250ms`
+- `--motion-duration-slow`: `350ms`
+- `--motion-ease-default`: `cubic-bezier(0.16, 1, 0.3, 1)`
 
 ### Reduced Motion Override
-When `@media (prefers-reduced-motion: reduce)` is active, all durations are collapsed to `0ms` and transition curves are disabled globally:
-```css
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
-}
-```
+When `prefers-reduced-motion: reduce` is active, the duration tokens become `0ms`. The global override also limits animations and transitions to `0.01ms` and disables smooth scrolling.
 
 ---
 

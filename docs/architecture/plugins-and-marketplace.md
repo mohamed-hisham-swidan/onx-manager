@@ -1,20 +1,16 @@
-# Plugins & Marketplace — Current Implementation
+# Plugins & Marketplace
 
-**Status:** ✅ **IMPLEMENTED** (backend + first-class `/marketplace` frontend + P5.5 modpacks).
-**Cross-references:** `docs/architecture/SPECS.md` · `docs/API.md`
+See [API Reference](../API.md) for routes and [Software Support](ARCHITECTURE.md#software-support) for creation, Change Version, and modpack compatibility.
 
 ---
 
-## 1. Two distinct concepts
+## 1. Add-on workflows
 
-This project has **two separate things** that are easy to confuse:
-
-| Concept | What it is | State |
-|---------|-----------|-------|
-| **Plugin management** | Managing the plugins already on a server — list, enable, disable, uninstall | Implemented; filesystem-reconciled |
-| **Marketplace** | Browsing/searching the Modrinth catalog and installing plugins/mods from it | Implemented (backend + `/marketplace` frontend) |
-
-They are deliberately separated in this document: plugin management operates on what's on disk; the marketplace operates on what's available to install. (Full `.mrpack` and CurseForge modpack archive installation & Change Version workflows are implemented under `backend/app/modules/versioning/`.)
+| Concept | What it does |
+|---------|--------------|
+| **Plugin and mod management** | Lists, enables, disables, or uninstalls add-ons on a server. |
+| **Marketplace** | Browses Modrinth and installs individual plugins or mods. Server-scoped views limit results to the applicable add-on type. |
+| **Install Modpack** | Inspects and installs a complete Modrinth or CurseForge archive; see the [Software Support matrix](ARCHITECTURE.md#software-support). |
 
 ---
 
@@ -23,16 +19,13 @@ They are deliberately separated in this document: plugin management operates on 
 `ReconcilePluginsHandler` (`backend/app/modules/plugin/application/commands/reconcile_plugins.py`)
 makes the `plugins` DB table reflect the actual filesystem state:
 
-- The **filesystem** (`<server_dir>/plugins/*.jar`) is the source of truth for
-  which plugins exist.
-- The **DB is a metadata cache** on top of it.
-- Every `GET /api/v1/servers/{server_id}/plugins` triggers a
-  `ReconcilePluginsCommand` before listing:
-  - `.jar` files on disk with no DB row → new `source="detected"` rows.
-  - DB rows whose file was removed from disk → pruned (unless pending deletion).
-- Rows track per-plugin `filename` and `source` (`detected` | `modrinth`).
-  These columns come from migrations `3a42d373bb05` (Modrinth source columns)
-  and `c4d5e6f7a8b9` (plugin filesystem-tracking columns).
+- The filesystem is the source of truth. Reconciliation scans `plugins/` and
+  `mods/` for `.jar` and `.jar.disabled` files, preferring the directory for
+  the server's software when both contain the same add-on.
+- The database keeps add-on metadata and catalog provenance.
+- `GET /api/v1/servers/{server_id}/plugins` reconciles before listing: missing
+  rows are created for discovered files and stale rows are pruned unless pending
+  deletion.
 - Plugin deletion is **deferred**: a `pending_deletion` flag is set so a
   running JVM never has its `.jar` removed out from under it; the file is
   removed on the next server start/restart.
@@ -42,7 +35,7 @@ makes the `plugins` DB table reflect the actual filesystem state:
 | Column | Meaning |
 |--------|---------|
 | `filename` | On-disk `.jar` filename (reconciliation key) |
-| `source` | `detected` (found on disk) or `modrinth` (installed via marketplace) |
+| `source` | Provenance, for example `detected` (found on disk), `upload`, or `modrinth` |
 | `external_project_id` / `external_version_id` | Modrinth IDs for marketplace-installed plugins |
 | `external_url` / `checksum` | Download URL + SHA-1/SHA-512 used at install |
 | `pending_deletion` | Set by uninstall; consumed on next server start/restart |
@@ -67,113 +60,54 @@ mirrors the `StorageBackend` pattern:
 Factory: `build_plugin_catalog_provider(name=None, settings=None)` — provider selection is
 **configuration-driven** via `ONX_PLUGIN_PROVIDERS` (or legacy `MCS_PLUGIN_PROVIDERS`, default `modrinth`); a value is validated at
 startup so an unknown, empty, **or multiple** configured providers fail fast.
-The only registered plugin-catalog provider today is `ModrinthProvider` (`api.modrinth.com/v2`), while CurseForge modpack archives and API lookups are handled by `curseforge_adapter.py` in P5.5.
+The only registered plugin-catalog provider today is `ModrinthProvider` (`api.modrinth.com/v2`), while CurseForge modpack archives and API lookups are handled by `curseforge_adapter.py`.
 
 ### 3.2 Modrinth quirks handled
 
 - Search hits report `project_type: "mod"` even for real plugins — the provider
   filters on `all_project_types` and uses bukkit-family loader facets
   (`bukkit`, `paper`, `purpur`, `spigot`, `folia`), not the top-level field.
-- Download/API calls retry with exponential backoff (2 retries, 30s timeout)
-  and verify SHA-1/SHA-512 hashes when the provider returns them.
+- API calls and downloads retry transient failures, and downloads verify the supplied SHA-1 and SHA-512 checksums.
 
 ### 3.3 Best-version selection
 
 `select_best_version()` (`backend/app/modules/plugin/application/services/version_selector.py`)
 ranks versions for a given server:
 
-1. **Exact game version + exact loader** — preferred.
-2. **Exact game version on the nearest compatible parent loader**
-   (purpur → paper → spigot → bukkit) — emits a `loader_fallback` notice.
-3. **Closest available game version** on a compatible loader — emits a
-   `version_mismatch` warning (**never blocks** the choice; the user can
-   override from the full list).
+1. **Exact game version on the native loader tier** — preferred; Paper and Purpur share a tier, as do Fabric and Quilt on Quilt.
+2. **Exact game version on the nearest compatible fallback tier** — emits a `loader_fallback` notice.
+3. **Closest game version on a compatible loader** — emits a `version_mismatch` warning and does not recommend Minecraft 26.x builds for older servers.
 
-Always returns the full version list sorted newest-first for manual override.
+The selector returns the full ranked list for manual selection. Installation still validates loader compatibility.
 
 ### 3.4 Install flow
 
 `InstallModrinthPluginHandler`
 (`backend/app/modules/plugin/application/commands/install_modrinth_plugin.py`):
 
-1. Resolves the server's deployment root; rejects servers that don't support
-   plugin installs from a catalog (`vanilla`, `fabric`, `forge` are manual-only).
-2. Resolves the version (explicit `version_id`, or best-version selection).
-3. Downloads the primary file with SHA-1/SHA-512 verification.
-4. Writes the `.jar` atomically into `<server_dir>/plugins/` (existing filename
-   → `FILE_CONFLICT`).
-5. Creates the `modrinth` plugin row and commits.
+1. Resolves the server's deployment root and rejects unsupported software such as Vanilla.
+2. Resolves the selected version or uses best-version selection and checks compatibility with the server's loader.
+3. Downloads the primary file and verifies available checksums.
+4. Writes the JAR atomically into `plugins/` or `mods/`, according to server software. A conflicting filename can return `FILE_CONFLICT`.
+5. Records Modrinth provenance in the add-on registry.
 
 ### 3.5 Routes
 
-Two route namespaces — a server-scoped one under
-`/api/v1/servers/{server_id}/plugins`, and a server-independent global catalog
-one under `/api/v1/marketplace` (K5 + SPEC-PLUGIN-DETAIL-TABS-001). See
-`docs/API.md` for the full reference.
+The [API Reference](../API.md) documents the server-scoped add-on and catalog
+routes (`/api/v1/servers/{server_id}/plugins`) and the global catalog
+(`/api/v1/marketplace`). Server-scoped reads use `server.{id}.plugins.view`;
+mutations and server-scoped catalog operations use `server.{id}.plugins`.
+The global catalog uses the `plugin:manage` guard, which also permits an assigned
+server administrator. See [Security](SECURITY.md) for authorization rules.
 
-Server-scoped (all under `/api/v1/servers/{server_id}/plugins`):
-
-| Method | Path | Permission | Notes |
-|--------|------|-----------|-------|
-| `GET` | `/plugins` | auth (list) | Triggers filesystem reconciliation first |
-| `GET` | `/plugins/marketplace/search` | `plugin:manage` | Modrinth catalog search |
-| `GET` | `/plugins/marketplace/projects/{project_id}/versions` | `plugin:manage` | Versions + best-version selection for the server |
-| `POST` | `/plugins/marketplace/install` | `plugin:manage` | Download + verify + atomic install |
-| `GET` | `/plugins/{plugin_id}` | auth (read) | |
-| `DELETE` | `/plugins/{plugin_id}` | `plugin:manage` | Sets `pending_deletion` |
-| `POST` | `/plugins/{plugin_id}/enable` | auth-only (K4) | **No `require_permission`** — Phase 4 gap |
-| `POST` | `/plugins/{plugin_id}/disable` | auth-only (K4) | **No `require_permission`** — Phase 4 gap |
-
-Server-independent (under `/api/v1/marketplace`, all `plugin:manage`):
-
-| Method | Path | Notes |
-|--------|------|-------|
-| `GET` | `/marketplace/search` | Global catalog search (K5, `useMarketplaceSearchGlobal`) |
-| `GET` | `/marketplace/projects/{project_id}` | Full project detail; nullable `wiki_url`/`source_url`; `client_side`/`server_side` (SPEC-PLUGIN-DETAIL-TABS-001) |
-| `GET` | `/marketplace/projects/{project_id}/versions` | All versions raw, `selected=null` always; Recommended computed client-side (2026-08-19) |
+Global project versions are returned without a server-specific recommendation;
+the client computes its Recommended version from the chosen server.
 
 ---
 
 ## 4. Frontend
 
-### 4.1 Plugin management page
-
-`PluginListPage` (`frontend/src/server_manager/pages/PluginListPage.tsx`):
-
-- Requires a selected server (`?server=` / dropdown).
-- Lists the reconciled plugins.
-- Enable / disable / uninstall (with deferred-deletion toast).
-- The **Install** button navigates to `/plugins/marketplace?server=<id>`.
-
-### 4.2 Marketplace page
-
-`PluginMarketplacePage` (`frontend/src/server_manager/pages/PluginMarketplacePage.tsx`):
-
-- Server selector, search box, results table (downloads, follows, icon).
-- Project detail → versions table with the best-version highlight and
-  loader-fallback / version-mismatch notices.
-- Install with confirmation dialog; toast on success/failure.
-
-### 4.3 Routing
-
-- `App.tsx`: `<Route path="plugins/marketplace" element={<PluginMarketplacePage />} />` (kept) plus
-  top-level `<Route path="marketplace" element={<PluginMarketplacePage />} />` — the same page now
-  serves both, using the global search when not deep-linked with `?server=`.
-- Sidebar (`components/layout/Sidebar.tsx`): **Marketplace entry added (K5, 2026-08-06)** — now
-  Dashboard / Servers / Backups / Plugins / **Marketplace** / Settings, with a `store` glyph from
-  `components/ui/Icon.tsx`.
-
-**Net frontend gap (K5): ✅ CLOSED (2026-08-06).** The marketplace is now a first-class section:
-its own sidebar entry and top-level `/marketplace` route, a global search endpoint
-(`GET /api/v1/marketplace/search`) separate from the server-scoped one, and a reworked install
-flow that lets the user pick a server at install time (pre-selecting by deep link → last-used
-server → first compatible → any server). Server-scoped `/plugins/marketplace` remains for
-installing within a specific server's context.
-
----
-
-## 5. Known items
-
-| ID | Item | Notes |
-|----|------|-------|
-| K16 | Multi-provider plugin catalog selection | `ONX_PLUGIN_PROVIDERS` currently validates a single plugin catalog provider (`modrinth`); CurseForge modpack installs are supported separately via `curseforge_adapter.py`. |
+- `PluginListPage` shows filesystem-reconciled add-ons for the selected server, with enable, disable, and uninstall actions.
+- `/marketplace` provides server-independent browsing. The operator picks a compatible server at install time.
+- The server-scoped Plugins and Mods views link to marketplace routes constrained to plugins and mods, respectively, and preserve server/branch context.
+- Project pages show version choices and compatibility notices before installation.

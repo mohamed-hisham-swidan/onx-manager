@@ -1,19 +1,19 @@
-# ONX Manager Frontend Design System & Overhaul
+# ONX Manager Frontend Design System
 
-Welcome to the comprehensive documentation for the **ONX Manager Frontend Overhaul**. This project modernizes the entire user interface and architecture of the ONX Minecraft Server Manager web application, transitioning from ad-hoc styling and monolithic views into a clean, token-driven, multi-skin design system.
+Welcome to the living design system reference for the **ONX Manager** frontend. It documents the token-driven, multi-skin design system that underpins the ONX Minecraft Server Manager web application: reusable primitives, semantic tokens, accessibility rules, and page templates.
 
 ---
 
 ## 1. Executive Summary & Goals
 
-The overhaul addresses fundamental UI/UX and architectural challenges identified during the Stage 2 UX/IA audit:
-1. **Unification & Consistency**: Replaced scattered inline patterns with 18 reusable, accessible UI primitives and standardized page templates.
-2. **Design Tokens & Skin Architecture**: Introduced a comprehensive semantic CSS variable layer with dark/light mode support and two complete first-class skins: **Graphite** (deep neutral black, 0% blue chroma across all neutral tokens) and **Azure** (modern slate blue).
-3. **Monolith Decomposition**: Decomposed massive single-file components (such as `ServerVersioningPage.tsx` from 1,280 LOC and `CreateServerPage.tsx` from 811 LOC) into focused, single-responsibility components with strict LOC budgets.
-4. **Information Architecture Overhaul**: Replaced the cluttered 10-card rainbow grid on the dashboard with a clean, density-aware Fleet Status Bar. Added client-side search and directory pagination to the File Browser.
+The design system addresses these interface and maintainability goals:
+1. **Unification & Consistency**: Shared, accessible UI primitives and standardized page templates.
+2. **Design Tokens & Skin Architecture**: Semantic CSS variables with dark and light modes for all six built-in skins.
+3. **Component Composition**: Focused, single-responsibility components for workflows such as server versioning and creation.
+4. **Information Architecture**: A density-aware Fleet Status Bar and a File Browser with search and directory pagination.
 5. **Brand & Visual Identity**: Established an original brand identity featuring a geometric vortex logo, abstract isometric voxel banners, and custom domain icons—strictly adhering to non-Mojang IP guardrails.
-6. **Accessibility & Contrast**: Enforced WCAG AA contrast ratios (>= 4.5:1 text, >= 3:1 UI boundaries) across all skins through automated programmatic testing, complete with visible focus rings and ARIA dialog semantics.
-7. **Production Performance**: Reduced main bundle size through route-level code-splitting with React `lazy` and `Suspense`.
+6. **Accessibility & Contrast**: Automated checks for WCAG AA text and UI boundary contrast, reduced motion, and accessible dialog semantics.
+7. **Production Performance**: Route-level code-splitting with React `lazy` and `Suspense`.
 
 ---
 
@@ -25,8 +25,9 @@ frontend/
 │   ├── components/
 │   │   ├── brand/               # Brand identity (BrandLogo, VoxelBanner, SplashScreen)
 │   │   ├── guards/              # Route protection (AuthGuard, SystemStatusGuard)
-│   │   ├── layout/              # App shells & navigation (AppShell, ServerShell, TopBar, Sidebar)
-│   │   └── ui/                  # 18 Reusable design primitives (Modal, Button, Table, etc.)
+│   │   ├── layout/              # Shared navigation (TopBar, Sidebar)
+│   │   └── ui/                  # Shared design primitives (Modal, Button, etc.)
+│   ├── layouts/                 # Application shells (AppShell, ServerShell)
 │   ├── operations/              # Global long-running background task drawer & stepper
 │   ├── server_manager/
 │   │   ├── components/          # Domain-specific components
@@ -47,7 +48,7 @@ docs/design/frontend-overhaul/
 ├── TOKENS.md                    # Token taxonomy, surfaces, text, borders, motion
 ├── SKINS.md                     # Skin system guide & custom skin JSON validator contract
 ├── TEMPLATES.md                 # 7 Standard page templates & layout guidelines
-├── PRIMITIVES.md                # 18 Shared UI primitives API & accessibility
+├── PRIMITIVES.md                # Shared UI primitives API & accessibility
 ├── BRAND.md                     # Logo lockup, typography, voxel art, legal disclaimers
 └── MINECRAFT-FLAVOR-GUARDRAILS.md# IP boundaries & abstract voxel guidelines
 ```

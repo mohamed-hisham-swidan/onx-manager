@@ -14,7 +14,7 @@ To eliminate ad-hoc layouts and fragmented design, the ONX Manager frontend orga
 | **4. Settings / Form** | `SettingsPage`, `ServerSettingsPage`, `ApiKeysPage` | Comfortable | Card Sections, Descriptive Form Groups, Toggle Switches, Save Banners |
 | **5. Step-by-Step Wizard** | `CreateServerPage`, `ImportServerPage` | Comfortable | Progress Stepper, Form Cards, Collapsible Disclosure Sections, Sticky Bottom Actions |
 | **6. Marketplace & Catalog** | `PluginMarketplacePage`, `PluginDetailPage` | Mixed | Search Filter Bar, Multi-column Cards Grid, Detail Readme Viewer |
-| **7. Authentication** | `LoginPage`, `RegisterPage` | Comfortable | Centered Auth Card, Vortex Brand Header, Clean Form Controls, Legal Disclaimer |
+| **7. Authentication** | `LoginPage`, `RegisterPage` | Comfortable | Centered Auth Card, Vortex Brand Header, Clean Form Controls |
 
 ---
 
@@ -112,7 +112,7 @@ Multi-phase onboarding and creation flows (e.g., creating a server from scratch 
 ## 6. Marketplace & Catalog Template
 
 ### Purpose
-Discovering, browsing, and installing plugins, mods, and add-ons from external ecosystems (SpigotMC, Modrinth, PaperMC).
+Discovering, browsing, and installing plugins and mods from the Modrinth marketplace.
 
 ### Structure
 1. **Search & Filter Header**: Platform toggle (Paper/Purpur vs Fabric/Forge), category filter chips, search input.
@@ -130,7 +130,7 @@ User login, initial instance registration, and invite token redemption.
 1. **Centering Viewport**: Minimalist backdrop centered both horizontally and vertically.
 2. **Brand Lockup**: Prominent vortex logo mark and "ONX Manager" wordmark.
 3. **Auth Card**: Elevated surface card with clean input fields, password reveal toggle, and primary submit button.
-4. **Legal Footer**: Official disclaimer notice: *"Unofficial. Not affiliated with or endorsed by Mojang or Microsoft."*
+4. **Legal Footer (design guideline)**: Use the standard disclaimer from the [branding guardrails](MINECRAFT-FLAVOR-GUARDRAILS.md#4-mandatory-legal-disclaimer) on public authentication screens.
 
 ---
 

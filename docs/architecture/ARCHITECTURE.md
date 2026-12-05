@@ -1,8 +1,8 @@
 # Architecture Overview
 
-**Version:** `0.1.0` · **Last verified:** `2026-12-05` against code commit `629cf75` · **Scope:** Runtime topology, backend modules, frontend, desktop shell, deployment, and quality gates.
+**Version:** `0.1.0` · **Scope:** Runtime topology, backend modules, frontend, desktop shell, deployment, and quality gates.
 
-Cross-references: [Database](DATABASE.md) · [Security](SECURITY.md) · [Frontend](FRONTEND.md) · [API](../API.md) · [Deployment](../DEPLOYMENT.md) · [Development](../DEVELOPMENT.md) · [ADR index](../decisions/README.md) · [Current state](../current-state.md)
+Cross-references: [Database](DATABASE.md) · [Security](SECURITY.md) · [Frontend](FRONTEND.md) · [API](../API.md) · [Access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matrix) · [Development](../DEVELOPMENT.md) · [Server Lifecycle](LIFECYCLE.md) · [Providers](PROVIDERS.md)
 
 `v0.1.0` is a single-process FastAPI application for managing Docker-hosted Minecraft servers, with a React SPA and an Electron shell. The route contract covers **219 routes**: **218 HTTP** routes and one WebSocket route (`/ws`). [`scripts/check-route-contract`](../../scripts/check-route-contract) verifies every live route against [`contracts/permissions.yaml`](../../contracts/permissions.yaml).
 
@@ -20,7 +20,7 @@ flowchart TB
         BUS["CommandBus / QueryBus / EventBus<br/>InProcessQueue + APScheduler"]
     end
 
-    DB["SQLite default<br/>PostgreSQL optional"]
+    DB["SQLite"]
     DOCKER["Docker Engine<br/>hardened Minecraft containers"]
     SD["Server data"]
     HS["Host-State (0700)<br/>repos · CAS · LEC · vaults · journals · locks · templates"]
@@ -38,7 +38,7 @@ flowchart TB
 
 Clients use HTTP for the REST API and WebSocket for `/ws`. Direct local access uses `http://` and `ws://`; deployments behind a TLS-terminating reverse proxy or tunnel expose the same endpoints as `https://` and `wss://`. The backend binds `127.0.0.1:8000` by default. The Compose frontend Nginx listens on port 80 and forwards `/api/`, `/ws`, and `/health`; TLS is terminated externally.
 
-SQLite is the default and Compose database (`sqlite+aiosqlite`). PostgreSQL is supported through `asyncpg` when explicitly configured. Minecraft execution is Docker-only: `DockerProvider` launches hardened containers, and no host `tmux` or Win32 server provider is active. Background work runs through `InProcessQueue` and APScheduler in the same async worker.
+SQLite is the deployment database (`sqlite+aiosqlite`); see [Database Architecture](DATABASE.md) for configuration and PostgreSQL limitations. Minecraft execution is Docker-only: `DockerProvider` launches hardened containers, and no host `tmux` or Win32 server provider is active. Background work runs through `InProcessQueue` and APScheduler in the same async worker.
 
 ---
 
@@ -94,7 +94,7 @@ backend/app/
 │   ├── plugin/                 # Minecraft plugin/mod marketplace domain
 │   ├── monitoring/             # Docker stats, psutil fallback, persistent RCON
 │   ├── exposure/               # playit.gg, Cloudflare, UPnP exposure
-│   ├── event_store/            # Flat support: append-only event persistence
+│   ├── event_store/            # Flat support: hash-chained event persistence
 │   ├── shared/                 # Flat support: shared domain primitives
 │   └── storage/                # Flat support: local/S3 storage adapters
 ├── services/
@@ -103,9 +103,11 @@ backend/app/
 └── websocket/                  # Endpoint, manager, dispatcher, auth, serializers
 ```
 
+The count covers `backend/app/modules/`: 10 layered modules and three flat support modules. Other packages such as `api`, `core`, `services`, `tasks`, and `websocket` are separate namespaces, not additional domain modules.
+
 The 20 router modules are `activity`, `auth`, `backups`, `conversion`, `exposure`, `files`, `health`, `invites`, `marketplace`, `modpacks_upgrades`, `monitoring`, `operations`, `plugins`, `schedules`, `servers`, `settings`, `setup`, `software`, `users`, and `versioning`.
 
-`main.py` registers **23 routers**: 22 from those 20 modules plus `/ws` from `websocket/endpoint.py`. Eighteen modules expose one `router`; `versioning.py` exposes `router` and `github_webhook_router`; `modpacks_upgrades.py` exposes `server_p55_router` and `lec_router`. The app also declares `/health`, `/metrics`, and `/.well-known/jwks.json` directly.
+`main.py` registers **23 routers**: 22 from those 20 modules plus `/ws` from `websocket/endpoint.py`. Versioning has separate routers for its main API and GitHub webhooks; modpack installation and Change Version share a router, with a separate Loader Environment Cache router. The app also declares `/health`, `/metrics`, and `/.well-known/jwks.json` directly.
 
 ### Layering and boundary rules
 
@@ -147,7 +149,7 @@ The lifecycle lease uses a **90-second TTL** and **25-second heartbeat**, with `
 
 ### Unit of Work and events
 
-All mutations run inside `UnitOfWork`. Domain events are collected during the transaction and published only after a successful commit. On rollback, no events are published.
+The `UnitOfWork` collects domain events and publishes them only after a successful database commit. On rollback, no events collected by the unit of work are published.
 
 ### Sagas
 
@@ -202,11 +204,23 @@ Runtime reconciliation covers server state, orphan safety checks, and stale bran
 
 ---
 
+## Software Support
+
+| Workflow | Software | Notes |
+|---|---|---|
+| Create a server | Vanilla, Paper, Purpur, Spigot, Fabric, Forge, NeoForge, Quilt | Installer-based Forge and NeoForge must be created in Simple Mode. Forge creation accepts Minecraft 1.17.1–1.20.1. |
+| Change Version | Paper, Purpur, Fabric, Forge, NeoForge, Quilt | Requires a POSIX backend. These are target choices, not a list of accepted source types. The wizard defaults Spigot, Bukkit, and Folia sources to Paper. |
+| Install a modpack | Fabric, Forge, NeoForge, Quilt | Requires a POSIX backend. Accepts ZIP-based Modrinth `.mrpack` and CurseForge `.zip` archives. |
+
+Start with Simple Mode for modpacks. Advanced Mode already has branch-aware install paths; fuller Advanced workflows are tentative for [v0.1.1](../roadmap/v0.1.1.md).
+
+---
+
 ## Domain Subsystems
 
 ### Simple vs. Advanced Modes & Git Versioning
 
-`ServerMode.SIMPLE` supports Git-free server operation. `ServerMode.ADVANCED` provides Git-backed declarative server engineering. The Advanced gate is POSIX-only in `v0.1.0`; Windows remains Simple-only and fail-closed. `main` is protected; environment promotion uses Clean Export plus Live Refresh instead of in-place mutation of live files.
+Simple Mode runs servers without Git. Advanced Mode adds Git-backed versioning and requires a POSIX backend in `v0.1.0`; a native Windows backend supports Simple Mode only. `main` is protected; environment promotion uses Clean Export plus Live Refresh instead of in-place mutation of live files.
 
 Key capabilities:
 
@@ -231,13 +245,15 @@ flowchart LR
     E -->|"fail"| G["Automatic triad rollback"]
 ```
 
+### Isolated Bot-Testing Subsystem
+
+Versioning test runs exercise a selected commit in an isolated branch runtime rather than on the live server. The Node.js Mineflayer harness connects as Minecraft clients; on supported Paper and Purpur runtimes, the FakePlayer-Next driver uses RCON to control server-side test players. The test pipeline collects logs and assertion results from the isolated run.
+
 ### Modpacks, Marketplace & Change Version
 
 Marketplace capabilities enforce a strict Plugins vs. Mods separation:
 
-- `.mrpack` and CurseForge parsers with archive quarantine.
-- Modpack installation is gated to modded loaders: `fabric`, `forge`, `neoforge`, and `quilt`. Paper and Purpur are rejected for modpack installation.
-- Change Version and the Loader Environment Cache (`lec_store.py` / `lec_builder.py`) support `paper`, `purpur`, `fabric`, `forge`, `neoforge`, and `quilt`.
+- Modrinth and CurseForge archive parsers with quarantine, and a Loader Environment Cache that supports Change Version. See [Software Support](#software-support) for supported formats and loaders.
 - CAS secondary hash index and concurrent download support.
 - **16 direct** HTTPS download hosts and **20 effective** hosts when the four GitHub-specific hosts are included; every redirect hop is validated.
 - Embedded JAR mod icons with a persistent disk cache and no database migration.
@@ -271,23 +287,17 @@ Two independent metric pipelines run side by side:
 
 `PersistentRCONClient` is shared by monitoring and the Docker provider, avoiding a connect/disconnect cycle on every collection tick. The `/metrics` endpoint exposes Prometheus metrics. Connection state is process-local; the single-worker deployment is the supported model.
 
-### Two-Tier Encrypted Backups
+### Two-Tier Backups
 
 - **Tier 1** — fast snapshots for routine rollback.
-- **Tier 2** — chunked AES-256-GCM envelope-encrypted archives with wrapped DEKs.
+- **Tier 2** — portable archives with chunked AES-256-GCM envelope encryption by default; encryption is required for archives containing Class C data or stored in S3.
 - **Pinned safety locks** — prevent deletion of backups protecting an active upgrade/rollback.
 
-### Auth, RBAC v2 & Exposure Security
+See [Master Key and Recovery](../DEPLOYMENT.md#master-key-and-recovery) for platform-specific key setup and [Security](SECURITY.md#data-protection) for data-protection details.
 
-- RS256 JWT access tokens with opaque refresh tokens.
-- Argon2id password hashing.
-- API keys are SHA-256 hashed. The generator emits the `mcs_` prefix; the verifier accepts `onx_` or `mcs_` tokens.
-- Canonical four-tier RBAC: `owner`, `admin`, `server_admin`, `viewer`; legacy `member` and `dev` inputs are normalized by the access policy. Per-user `denied_permissions` and multi-server invites are supported.
-- `ONX_DEPLOYMENT_PROFILE` accepts exactly `local` or `vps` and defaults to `vps`:
-  - `local` — intended for loopback-bound installs; when the panel is bound strictly to loopback and no password is configured, auth mode is `local_zero_login` and `local-admin` is provisioned automatically.
-  - `vps` — remote profile; JWT authentication; first-run setup defaults `access_mode` to invite-only `GLOBAL` on an explicit VPS profile or non-loopback bind.
-- The setup `access_mode` is a separate persisted policy: `LOCAL` permits open self-registration (new users receive `viewer`), while `GLOBAL` disables self-registration and requires invitations.
-- Fail-closed exposure gate: `PASSWORD_REQUIRED_FOR_EXPOSURE` blocks playit.gg, Cloudflare, UPnP, or `0.0.0.0` exposure when passwordless local mode would otherwise be exposed.
+### Authentication and Authorization
+
+The panel uses RS256 access tokens, opaque refresh tokens, and four-tier RBAC (`owner`, `admin`, `server_admin`, `viewer`), with scoped server access and per-user permission denials. See [Security](SECURITY.md) for authorization and exposure safeguards, and the [access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matrix) for deployment behavior.
 
 ---
 
@@ -329,104 +339,33 @@ The desktop app can run a local supervised backend with `ONX_DEPLOYMENT_PROFILE=
 ### Database
 
 - Default: SQLite via `sqlite+aiosqlite` (`data/onx.db`; Compose uses `/app/data/onx.db`).
-- Optional: PostgreSQL via `postgresql+asyncpg`.
+- The engine accepts `postgresql+asyncpg` URLs, but PostgreSQL is not an end-to-end deployment option in `v0.1.0`; see [Database Architecture](DATABASE.md).
 - ORM: SQLAlchemy 2.0 async with repository adapters.
 - Alembic: **55 revisions**; head and fail-closed startup floor are `b1e2100000035` (`backend/app/core/persistence/db_revision.py`).
 
 Python application startup never auto-runs migrations and fails closed below the floor. The shipped `backend/Dockerfile` entrypoint runs `alembic upgrade head` before starting `uvicorn`; this is a deployment-wrapper behavior, not application startup behavior.
 
-See [Database Architecture](DATABASE.md) and [Versioning & Migrations](../VERSIONING.md).
+See [Database Architecture](DATABASE.md) and [Database Migrations & Compatibility Floor](../DEPLOYMENT.md#database-migrations--compatibility-floor).
 
 ### Deployment modes
 
+- **Native installer** — recommended; the Linux VPS install uses systemd with direct host Docker access.
+- **Docker Compose with DooD** — the override lets the panel create sibling Minecraft containers. Base Compose alone is UI/API-only.
 - **Electron Desktop** — local supervised backend or remote panel client.
-- **Docker Compose with DooD** — `docker-compose.yml` + `docker-compose.dood.yml`; required for the panel to create sibling Minecraft containers on the host daemon. `docker-compose.yml` alone is UI/API-only and cannot start servers.
-- **Linux VPS** — native/systemd installation with host Docker access.
 
-Docker assets live at `backend/Dockerfile`, `frontend/Dockerfile`, and root `docker-compose.yml`. Configuration uses `ONX_*` variables with legacy `MCS_*` fallback. See [Deployment](../DEPLOYMENT.md) and [Security](SECURITY.md).
+Docker assets live at `backend/Dockerfile`, `frontend/Dockerfile`, and root `docker-compose.yml`. Configuration uses `ONX_*` variables with legacy `MCS_*` fallback. See the [access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matrix) and [Security](SECURITY.md).
 
 ---
 
 ## Testing & CI Quality Gates
 
-Run the suites directly:
-
-```bash
-# Backend
-cd backend && pytest
-
-# Frontend
-cd frontend && npm test
-
-# Desktop
-npm --prefix desktop test
-```
-
-Platform workflows:
-
-- `.github/workflows/ci-linux.yml`
-- `.github/workflows/ci-windows.yml`
-- `.github/workflows/ci-macos.yml`
-- `.github/workflows/ci-docker.yml`
-- `.github/workflows/release-desktop.yml` (desktop release packaging)
-
-Repository gates:
-
-- `scripts/check-version-propagation` — `0.1.0`
-- `scripts/check-db-revision` — `b1e2100000035`
-- `scripts/check-route-contract` — `219/219`
-- `scripts/check-ruff-baseline`
-- `scripts/check-ps1-bom`
-- `scripts/check-stray-db`
-
-CI is the authority for the release gate. Pyright runs locally as advisory analysis. See [Testing](../testing.md) and [Development](../DEVELOPMENT.md).
+See the [Testing Guide](../testing.md#quality-gates) for the six repository gates and CI jobs, and [Development](../DEVELOPMENT.md) for the local workflow.
 
 ---
 
 ## Architectural Decision Records
 
-Status values use the canonical forms in [`docs/decisions/README.md`](../decisions/README.md); each ADR carries the full decision text.
-
-| ADR | Date | Status | Title |
-|---|---|---|---|
-| [0001](../decisions/0001-modular-monolith.md) | 2026-07-22 | Accepted | Modular Monolith with Hexagonal Boundaries |
-| [0002](../decisions/0002-command-query-event-buses.md) | 2026-07-22 | Accepted | Separate Command, Query, and Event Buses |
-| [0003](../decisions/0003-plugin-subprocess-isolation.md) | 2026-07-22 | Accepted (Unimplemented in v0.1.0) | All Plugins Run as Subprocesses |
-| [0004](../decisions/0004-websocket-asyncio-lock.md) | 2026-07-22 | Accepted | WebSocket — asyncio.Lock, EventDispatcher, Channel Permissions, Cache Callbacks |
-| [0005](../decisions/0005-jwt-rs256-auth.md) | 2026-07-22 | Accepted | JWT RS256 Authentication — Refresh Tokens, Audit Chain, Permissions, Timestamps |
-| [0006](../decisions/0006-task-queue-dual-impl.md) | 2026-07-23 | Partially Superseded | Task Queue — Dual Implementation, Event Store Chain, DLQ, Metrics Retention |
-| [0007](../decisions/0007-core-persistence-rename.md) | 2026-07-27 | Accepted | Rename app/storage/ to app/core/persistence/ |
-| [0008](../decisions/0008-env-var-sandbox-isolation.md) | 2026-07-27 | Accepted | Environment-Variable-Driven Sandbox Isolation |
-| [0009](../decisions/0009-pydantic-field-validator-for-domain-values.md) | 2026-07-27 | Accepted | Pydantic Field Validators for Domain Value-Object Inputs |
-| [0010](../decisions/0010-commit-per-step-discipline.md) | 2026-07-27 | Accepted | Commit-per-Step Discipline for Structural Changes |
-| [0011](../decisions/0011-orphan-reconciliation-ownership-verification.md) | 2026-07-30 | Accepted (Amended) | Orphan Reconciliation Ownership Verification |
-| [0012](../decisions/0012-same-filesystem-staging-for-atomic-swaps.md) | 2026-08-04 | Accepted | Same-Filesystem Staging for Atomic File Swaps |
-| [0013](../decisions/0013-domain-model-first-for-stage-a-entities.md) | 2026-09-17 | Accepted | Domain-Model-First for Stage A Entities (Revision, Materialization, PersistentDataset) |
-| [0014](../decisions/0014-shared-commit-dag-migration-and-branch-lifecycle.md) | 2026-09-17 | Accepted | Shared Commit DAG Migration Strategy and Branch Lifecycle State Machine |
-| [0015](../decisions/0015-runtime-entity-and-server-provider-relationship.md) | 2026-09-17 | Superseded by ADR-0025 | Runtime Domain Entity and ServerProvider Infrastructure Relationship |
-| [0016](../decisions/0016-persistent-dataset-boundary-and-isolation.md) | 2026-09-17 | Accepted | PersistentDataset Boundary and Non-Mutation Isolation |
-| [0017](../decisions/0017-branch-head-cas.md) | 2026-10-20 | Accepted (Implemented) | Branch-Head Compare-and-Swap (CAS) for Versioning |
-| [0018](../decisions/0018-promote-atomicity-stop-guard.md) | 2026-10-20 | Superseded (in part) | Atomic Promote Config Writes and Durability (F1-2a) |
-| [0019](../decisions/0019-dynamic-backend-port.md) | 2026-10-20 | Accepted (Implemented) | Dynamic Backend Port Selection with Active-Port Reuse |
-| [0020](../decisions/0020-installer-python-312-pin.md) | 2026-11-02 | Accepted | Installer and launcher pin Python to exactly 3.12 |
-| [0021](../decisions/0021-frontend-ux-ia-overhaul-token-system.md) | 2026-11-04 | Accepted | Frontend UX/IA Overhaul and Design Token System |
-| [0022](../decisions/0022-brand-tokens-and-favicon.md) | — | Accepted (Amended) | Brand Tokens and Favicon Architecture |
-| [0023](../decisions/0023-corner-style-setting.md) | — | Accepted | Corner Style Setting and Radius Token Architecture |
-| [0024](../decisions/0024-agpl-3-0-only-license.md) | 2026-11-30 | Accepted (Implemented) | License Migration to GNU AGPL-3.0-only |
-| [0025](../decisions/0025-docker-only-runtime-and-container-hardening.md) | 2026-11-20 | Accepted (Implemented) | Docker-Only Server Runtime & Uniform Container Hardening |
-| [0026](../decisions/0026-simple-vs-advanced-mode-and-posix-gate.md) | 2026-11-20 | Accepted (Implemented) | Simple vs. Advanced Server Modes & POSIX-Only Advanced Gate |
-| [0027](../decisions/0027-allowlist-v23-host-state-and-journaled-swap.md) | 2026-11-18 | Accepted (Implemented) | Authoritative Host-State Layout, Allow-list v2.3 & Journaled Refresh/Rollback |
-| [0028](../decisions/0028-rbac-v2-four-tier-model-and-denied-overrides.md) | 2026-11-26 | Accepted (Implemented) | RBAC v2 4-Tier Role Model, `denied_permissions` & Multi-Server Invites |
-| [0029](../decisions/0029-local-zero-login-and-fail-closed-exposure-gate.md) | 2026-11-23 | Accepted (Implemented) | Loopback `local` Zero-Login Mode with Fail-Closed Exposure Gating |
-| [0030](../decisions/0030-modpack-cas-index-and-clean-replacement.md) | 2026-12-02 | Accepted (Implemented) | Modrinth/CurseForge Modpack CAS Secondary Hash Index, Lenient JSONC & Clean Replacement |
-| [0031](../decisions/0031-offline-first-mod-icons-zero-migration.md) | 2026-12-02 | Accepted (Implemented) | Offline-First Embedded JAR Mod Icons & Persistent Disk Cache (Zero DB Migrations) |
-| [0032](../decisions/0032-pure-python-slp-health-gate-and-portable-sandboxes.md) | 2026-11-26 | Accepted (Implemented) | Pure-Python SLP 5-Check Health Gate & Standard-FS Sandboxes |
-| [0033](../decisions/0033-capability-locked-marketplace-and-operator-terminology.md) | 2026-12-01 | Accepted (Implemented) | Strict Plugins/Mods Marketplace Separation, Version Ranking & Operator UX Naming |
-| [0034](../decisions/0034-two-tier-encrypted-backups-and-pinned-protection.md) | 2026-11-21 | Accepted (Implemented) | Two-Tier Backups, AES-256-GCM Envelope Encryption & Pinned Safety Locks |
-| [0035](../decisions/0035-electron-desktop-ipc-origin-lock-and-supervision.md) | 2026-11-23 | Accepted (Implemented) | Thin Electron Desktop Wrapper, IPC Origin Locking & Process-Group Teardown |
-| [0036](../decisions/0036-portable-installer-runtimes-and-unified-ci-gates.md) | 2026-11-30 | Accepted (Implemented) | Portable Installer Runtimes (`uv`/Node 22/`cloudflared`) & 4 Unified CI Gates |
-| [0037](../decisions/0037-persistent-console-rcon-and-local-ws-auth-context.md) | 2026-12-02 | Accepted (Implemented) | Persistent Console RCON Reuse & Local Zero-Login WebSocket Auth Context |
-| [0038](../decisions/0038-asyncio-loop-for-uvicorn-and-electron-backend-crash-recovery.md) | 2026-12-02 | Accepted (Implemented) | `uvicorn --loop asyncio`, Electron Backend Crash Recovery & Playit Disable Hygiene |
+See the [ADR index](../decisions/README.md) for decisions, their status, and links to the full records.
 
 ---
 

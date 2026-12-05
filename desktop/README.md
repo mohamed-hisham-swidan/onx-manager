@@ -11,8 +11,8 @@ Lightweight Electron wrapper around ONX Manager (`v0.1.0`) designed with strict 
 ## Prerequisites & Standalone Installers
 
 - **Remote Mode (Out of the Box):** The standalone `.exe` (Windows) or `.AppImage` (Linux) connects to any **Remote VPS** or shared ONX Manager URL immediately — no local Python runtime or backend setup is needed.
-- **Local Mode:** Requires running the one-time host installer first (`.\install.ps1` on Windows or `./install.sh --mode=local` on Linux/macOS).
-  - `install.ps1` automatically links `%LOCALAPPDATA%\onx-manager` (Windows) and `install.sh` automatically links `~/.local/share/onx-manager` (Linux/macOS), so the standalone Desktop App discovers your local backend automatically.
+- **Standalone Local Mode:** Install the host backend first (`.\install.ps1 -Mode local` on Windows or `./install.sh --mode=local` on Linux/macOS).
+  - The Desktop App looks for the local installation under `%LOCALAPPDATA%\onx-manager` (Windows) or `~/.local/share/onx-manager` (Linux/macOS). The installer uses that location or links a custom Local installation there.
   - If you open the Desktop App before installing a local backend, the launcher displays a **first-run setup card** with a **one-click copy** setup command for your platform (while still letting you connect to any Remote VPS immediately).
 - **Windows SmartScreen:** `v0.1.0` desktop binaries are unsigned, so Windows SmartScreen may show a warning on first launch (*More info → Run anyway*).
 
@@ -21,7 +21,7 @@ Lightweight Electron wrapper around ONX Manager (`v0.1.0`) designed with strict 
 ```bash
 cd desktop
 npm install
-npm run lint     # Syntax checks across all main/preload/helper/setup scripts
+npm run lint     # Syntax checks for Electron entry points and helpers
 npm test         # Unit tests via Node's built-in test runner
 npm start        # Self-heals Electron binary if needed and launches the desktop shell
 ```
@@ -44,6 +44,6 @@ Press `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) or select **Switch Connection** fr
 
 ```bash
 cd desktop
-npm run build:win     # Windows NSIS installer (.exe) in desktop/dist/
+npm run build:win     # Windows NSIS installer and portable .exe in desktop/dist/
 npm run build:linux   # Linux AppImage in desktop/dist/
 ```

@@ -1,6 +1,6 @@
 # ONX Manager — Public Roadmap
 
-> **Honest status notice:** ONX Manager has just launched **`v0.1.0`**, and the public roadmap is intentionally **not locked 100% yet**. Post-launch priorities will be shaped directly by real-world bug reports, GitHub Issues, and user feedback — not by rigid, speculative promises.
+`v0.1.0` is the current release. Future milestones are tentative and may change based on user reports.
 
 ## How releases are tracked
 
@@ -10,8 +10,8 @@ Each upcoming milestone gets its own dedicated file in this folder once its scop
 
 | Version | Status | Highlights |
 |---|---|---|
-| `v0.1.0` | **Released** | Baseline self-hosted Docker Minecraft panel — Simple Mode, POSIX Advanced Mode Git & Versioning, Change Version + Health Gate + Rollback, `.mrpack` / CurseForge modpacks in Simple Mode, encrypted backups, exposure tunnels, native installers, and the Electron desktop app. See [CHANGELOG](../../CHANGELOG.md) and [SPECS](../architecture/SPECS.md). |
-| [`v0.1.1`](./v0.1.1.md) | **Tentative / Forming** | Post-`v0.1.0` stability, incoming issue triage, and full Modpacks + Advanced Mode support. Scope is subject to change based on user issues and feedback. |
+| `v0.1.0` | Released | See the [changelog](../../CHANGELOG.md) for release notes and [Architecture](../architecture/ARCHITECTURE.md) for supported workflows. |
+| [`v0.1.1`](v0.1.1.md) | Tentative | Stabilization, compatibility cleanups, and fuller Advanced Mode modpack workflows. |
 
 ## Contribute / shape the roadmap
 

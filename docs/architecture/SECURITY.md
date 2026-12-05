@@ -1,6 +1,6 @@
 # Security Architecture
 
-This document describes the authentication, authorization, audit, data protection, rate limiting, and session management systems. Cross-reference: `contracts/permissions.yaml` for the full permission and role definitions.
+Authentication, authorization, audit, data protection, rate limiting, and session management. See the [permission contract](../../contracts/permissions.yaml) for route mappings and role definitions.
 
 ---
 
@@ -8,17 +8,22 @@ This document describes the authentication, authorization, audit, data protectio
 
 ### JWT RS256 (Asymmetric)
 
-Tokens use RS256 (RSA Signature with SHA-256). The private key signs tokens; the public key verifies them. This enables service separation — verification services never hold the signing key.
+The backend signs JWTs with an RSA private key; the public key verifies them.
 
 | Property | Value |
 |---|---|
 | Algorithm | RS256 |
 | Key size | 2048-bit RSA |
-| Key generation | Auto-generated in-process by default |
-| External keys | `set_private_key()` / `set_public_key()` for loading PEM files |
-| Production | Must load persistent keys — auto-generated keys are ephemeral |
+| Key generation | Generated on first boot if absent, then persisted to `config/jwt_private_key.pem` with `0600` permissions |
+| Key sources | `ONX_JWT_PRIVATE_KEY` (inline PEM) or `ONX_JWT_PRIVATE_KEY_PATH` (file), else the default `config/jwt_private_key.pem` |
+| Permission check | `ensure_private_key_permissions()` fails closed on insecure mode bits unless `allow_insecure_keys` is explicitly enabled |
+| External keys | `set_private_key()` / `set_public_key()` for loading PEM files in-process |
 
-**Design rationale**: RS256 was chosen over HS256 so that downstream services can verify tokens without holding the private key. Asymmetric signing adds slight computational overhead but enables key separation across services.
+The generated key is written through a temporary file in the same directory,
+`chmod 0600` on POSIX, and atomically replaced, so restarts reuse the same
+signing key instead of silently rotating it. Key material is never logged.
+
+**Design rationale:** Signing and verification run in the same backend process today. RS256 still separates the signing key from the public verification material published via JWKS, so clients that need to verify tokens do not need a shared secret. This is not an isolation boundary within the backend process.
 
 ### Token Format
 
@@ -26,6 +31,8 @@ Tokens use RS256 (RSA Signature with SHA-256). The private key signs tokens; the
 |---|---|---|---|
 | Access token | 15 minutes | Persisted in the frontend `authStore` (localStorage key `onx_auth`) | Short-lived, stateless |
 | Refresh token | 7 days | Returned in the login body and stored in the frontend `authStore`; DB keeps `token_hash`, `expires_at`, `is_revoked`, and `revoked_at` | Individually revocable, rotated on use |
+
+Both browser tokens are accessible to JavaScript in the panel origin. No HttpOnly cookie is used; XSS can expose either token.
 
 ### Refresh Token Rotation
 
@@ -37,18 +44,33 @@ Tokens use RS256 (RSA Signature with SHA-256). The private key signs tokens; the
 
 ### API Keys
 
-- Prefix: `mcs_`
+- Generation prefix: `mcs_` (`generate_api_key()` in `backend/app/core/security.py`)
+- Authentication accepts `onx_` and `mcs_`; changing the generation prefix to `onx_` is tentative for v0.1.1.
 - Storage: SHA-256 hash via `hash_api_key()` (`backend/app/core/security.py`) — **unsalted** (not currently salted or peppered)
 - Display: Shown once at creation, never retrievable afterward
+
+### Documentation & metrics exposure
+
+The four documentation paths are public contract entries. Runtime visibility is a separate check:
+
+- `/docs`, `/docs/oauth2-redirect`, `/redoc`, and `/openapi.json` return **404**
+  when `debug` is off **and** either `ONX_DEPLOYMENT_PROFILE=vps` or the request
+  is not a direct loopback caller. Otherwise they pass through without auth.
+- `/metrics` bypasses auth only for direct loopback callers. Non-loopback
+  callers must authenticate and hold `owner` or `admin`; anyone else gets
+  `403 PERMISSION_DENIED`. A direct loopback request is one whose socket address
+  is loopback and which carries no proxy forwarding headers
+  (`backend/app/api/v1/middleware/auth.py`).
+- The bundled Compose Nginx proxy on port 80 independently blocks `/docs`, `/docs/oauth2-redirect`, `/redoc`, `/openapi.json`, and `/metrics`. Compose publishes direct backend port `8000` on `0.0.0.0` by default, so these proxy rules do not protect direct requests. Firewall the backend port or publish it on loopback only to prevent remote requests from bypassing Nginx.
 
 ### Login Flow
 
 ```
-1. Client sends credentials → /auth/login
+1. Client sends `username` or `email` plus password to `/api/v1/auth/login`. A nonempty `username` wins; the chosen identifier is looked up as a username before email. The web UI posts `username` even for email input.
 2. Server validates credentials (Argon2id password verification)
 3. Server generates access token (RS256, 15 min TTL)
 4. Server generates opaque refresh token, stores SHA-256 hash in DB
-5. Returns access + refresh tokens in the response body; client persists both in `authStore` (localStorage) — **no httpOnly cookie is used**
+5. Returns access + refresh tokens in the response body for browser storage.
 6. Client uses access token for API calls (Authorization: Bearer <token>)
 7. On expiration, client calls /auth/refresh sending the refresh token in the JSON body
 8. Server rotates refresh token, issues new access token
@@ -67,41 +89,17 @@ database-backed authorization checks (`backend/app/core/authorization.py`).
 
 **Enforcement points** (all defined in `backend/app/api/deps.py`):
 
-1. `require_permission(...)` — checks global permission claims from the token
-   (with an `admin:full` bypass). Used for instance-wide operations:
-   `server:create`, `server:write`, `server:delete`, `server:read`
-   (host-wide runtime snapshot), `backup:*`, `plugin:manage`, `user:*`,
-   `settings:*`, `global.settings`.
-2. `require_server_permission(...)` — server-scoped RBAC. Resolves
-   `server_id` from the request (path/query/body; conflicting values return
-   `400`), verifies the server exists (`404` when the caller cannot see it),
-   then grants access to the server **owner** (`ServerModel.owner_id`), a
-   **member** whose `ServerMembershipModel` role includes the required node,
-   or any caller with a global bypass claim (`admin:full`, `global.*`,
-   `global.servers.manage`). Operates on dynamic nodes such as
-   `server.{id}.view`, `server.{id}.power`, `server.{id}.console`,
-   `server.{id}.files`, `server.{id}.settings`, `server.{id}.backup`,
-   `server.{id}.players`.
-3. `require_owner()` — Owner-only guard for access-mode changes. Satisfied
-   only by the `owner` role or a `global.*` permission claim; `admin:full`
-   alone is **not** sufficient.
+1. `require_permission(...)` checks effective global permissions with an `admin:full` bypass.
+2. `require_server_permission(...)` resolves `server_id` (conflicting values return `400`), then checks live roles, memberships, `owner_id`, capability denials, and all-server assignment. Missing or inaccessible servers may return `404`. A server owner does not bypass an explicit viewer role or capability denials.
+3. `require_owner()` checks the real Instance Owner in a database-resolved context. In the non-database compatibility path, the `owner` role or canonical `global:*` (legacy `global.*` accepted) can satisfy the guard; `admin:full` alone cannot.
 
-`PermissionEvaluator` (`backend/app/modules/auth/infrastructure/permissions.py`)
-evaluates role permissions and ABAC ownership rules when tokens are issued
-(login/refresh), and inactive users are rejected at evaluation time. Denials
-surface as `403 PERMISSION_DENIED` via `backend/app/api/errors.py`.
+Login and refresh compute global permissions from the assigned role and capability denials. Request-time checks resolve live authorization rather than treating JWT role claims as sufficient.
 
-The live route→permission matrix is the single source of truth:
-`contracts/permissions.yaml` (219 live routes), regenerated from
-runtime introspection of the route table and CI-enforced via
-`scripts/check-route-contract` (`.github/workflows/ci-linux.yml`).
+The [route contract](../../contracts/permissions.yaml) tracks 219 live routes (218 HTTP method/path pairs and one WebSocket). It includes four app-level docs endpoints marked `not-applicable-public`; the runtime visibility gate above still applies.
 
-> **Contract-tracked `missing` routes (10 of 219 routes, in-handler RBAC v2 checks).**
-> Ten routes in `contracts/permissions.yaml` are still marked `status: missing`
-> because they use `get_current_user` with in-handler authorization or filtering
-> rather than a declarative route-level `require_*` dependency:
+> **Ten contract routes marked `missing`.** These use `get_current_user` rather than a declarative route-level permission dependency:
 >
-> - **Self-service / own-account routes (legitimately auth-only):**
+> - **Self-service and account reads:**
 >   `POST /api/v1/auth/logout` (revokes own session), `GET /api/v1/auth/me`
 >   (own profile), `GET /api/v1/auth/api-keys` (filters strictly to the caller's
 >   own non-revoked keys), and `GET /api/v1/users/{user_id}` (in-handler check
@@ -116,13 +114,6 @@ runtime introspection of the route table and CI-enforced via
 > - **Role-checked host read:**
 >   `GET /api/v1/monitoring/host-resources` (in-handler check restricts access to
 >   `owner`, `admin`, or `server_admin`; `viewer` receives `403`).
->
-> Single-resource reads such as `GET /api/v1/servers/{server_id}`,
-> `GET /api/v1/users`, `GET /api/v1/backups/{backup_id}`,
-> `GET /api/v1/health/status/{server_id}`, and
-> `GET /api/v1/health/timeline/{server_id}` are enforced via explicit
-> `require_*` dependencies. Migrating the remaining non-self-service collection
-> reads to declarative dependencies remains a future hardening cleanup.
 
 ### Server-scoped files & the sensitive-file guard
 
@@ -140,38 +131,35 @@ editable by authorized server managers.
 
 ### Permission Strings
 
-Permission strings follow the `<resource>:<action>` format. Defined in `contracts/permissions.yaml`.
+Named permissions in the contract and live guards include both global capabilities and names mapped to scoped checks. Possessing a general read claim does not grant access to arbitrary server targets.
 
-Global permissions (checked by `require_permission`):
-
-| Permission | Description | Scope |
-|---|---|---|
-| `server:read` | View server details, status, host runtime snapshot | `global` |
-| `server:write` | Create/manage servers (config, import/scan, reconcile, runtime claim) | `global` |
-| `server:delete` | Delete a server | `global` |
-| `server:create` | Create a server (creator becomes `owner_id`) | `global` |
-| `backup:create` | Create backups | `global` |
-| `backup:restore` | Restore from backup | `global` |
-| `backup:delete` | Delete backups | `global` |
-| `backup:read` | Verify a backup | `global` |
-| `plugin:manage` | Enable/disable/uninstall plugins + marketplace | `global` |
-| `user:write` | Create/update users, manage API keys, issue invitations | `global` |
-| `user:delete` | Delete users | `global` |
-| `settings:read` | View system settings | `global` |
-| `settings:write` | Modify system settings | `global` |
-| `global.settings` | Modify schedules and alert-rule stubs | `global` |
-| `admin:full` | Unrestricted access | `global` |
+| Permission | Purpose |
+|---|---|
+| `server:read`, `server:write`, `server:start`, `server:stop`, `server:delete`, `server:create` | Server visibility and lifecycle. The contract declares `server:start` and `server:stop`, but the start, stop, and restart routes use `server.{id}.power`. Creating a server sets its `owner_id`. |
+| `backup:read`, `backup:create`, `backup:restore`, `backup:delete` | Backup reads and mutations; backup resource guards scope these to the owning server |
+| `plugin:read`, `plugin:install`, `plugin:manage` | The contract declares `plugin:install`, but server plugin installation uses `server.{id}.plugins`. Top-level marketplace routes list `plugin:manage`; the runtime also admits `admin:full` and `server_admin` with server access (membership, ownership, or all-server assignment) unless the latter has the `plugins` capability denied. |
+| `user:read`, `user:write`, `user:delete` | Read and manage user accounts; `user:write` also covers invitations and API key management |
+| `settings:read`, `settings:write` | Read and change settings. Schedule create/delete use `settings:write` in the contract; the runtime guard permits admin/Owner or `backups` access to the target server. Schedule reads use inline scope filtering. |
+| `exposure.credentials.manage`, `exposure.global.stop`, `exposure.panel.manage` | Manage agent credentials, stop exposures globally, or manage panel exposure; credential changes also have Owner guards |
+| `server:version:read`, `server:version:commit` | Versioning reads and writes, scoped where a server is targeted |
+| `server:test:execute`, `server:test:configure` | Run isolated tests and configure verification |
+| `server:version:branch:protect`, `server:version:branch:bypass_protection` | Configure or bypass branch protection |
+| `server:history:read`, `server.versioning.manage` | Read server history and manage versioning or mode conversion |
+| `admin:full` | Instance-wide administrative authority; not the same as Owner-only authority |
+| `global:*` | Canonical Owner wildcard (legacy `global.*` is accepted in compatibility checks) |
 
 Server-scoped permission nodes (checked by `require_server_permission`):
 
 | Node | Description |
 |---|---|
-| `server.{id}.view` | Read server detail, console, runtime diagnostics, health/metrics |
-| `server.{id}.power` | Start/stop/restart the server |
-| `server.{id}.console` | Send console commands |
-| `server.{id}.files` | List/read/write/upload/delete server files |
-| `server.{id}.settings` | Manage per-server alert rules |
-| `server.{id}.backup`, `server.{id}.players` | Reserved nodes (granted by `admin`/`dev` roles) |
+| `server.{id}.view`, `server.{id}.write`, `server.{id}.power` | Server reads, configuration writes, and lifecycle actions |
+| `server.{id}.console`, `server.{id}.console.view` | Send commands and read console output, respectively |
+| `server.{id}.files`, `server.{id}.files.read`, `server.{id}.files.logs` | File management, file reads, and log reads |
+| `server.{id}.settings`, `server.{id}.players` | Per-server settings and player access |
+| `server.{id}.backup`, `server.{id}.backups`, `server.{id}.backups.view` | Backup checks and scoped backup reads |
+| `server.{id}.plugins`, `server.{id}.plugins.view` | Plugin management and reads |
+| `server.{id}.exposure`, `server.{id}.exposure.view` | Exposure management and reads |
+| `server.{id}.versioning`, `server.{id}.versioning.view` | Versioning management and reads |
 
 ### Role Definitions
 
@@ -192,41 +180,71 @@ invitations; `SERVER_ROLE_PERMISSIONS` in `backend/app/api/deps.py`):
 |---|---|
 | `admin` | `server.{id}.*` (all) |
 | `server_admin` | `server.{id}.view\|write\|power\|console\|console.view\|files\|files.read\|files.logs\|backup\|backups\|backups.view\|players\|settings\|plugins\|plugins.view\|exposure\|exposure.view\|versioning\|versioning.view` |
-| `dev` *(legacy alias)* | Same as `server_admin`, with read-only `exposure.view` instead of `exposure` |
+| `dev` *(legacy alias)* | Same as `server_admin` |
 | `viewer` | `server.{id}.view\|players\|console.view\|files.logs\|backups.view\|plugins.view\|exposure.view\|versioning.view` |
 
-Owners bypass server-scoped checks entirely (`require_server_permission`
-short-circuits for `owner_id`, `admin:full`, `global.*`,
-`global.servers.manage`).
+Instance admins and Owners have fleet access; server ownership is one way of establishing a server assignment, not an instance-level bypass.
+
+### RBAC v2 per-user overrides
+
+- **`users.denied_permissions`** (JSON list) subtracts capability keys from a
+  role's effective permissions. Valid keys live in
+  `VALID_CAPABILITY_KEYS` in `backend/app/core/authorization.py`; denials are applied
+  by `PermissionEvaluator` when tokens are issued and by live authorization.
+- **`users.all_servers_access`** grants a user access to every server without
+  requiring a `server_memberships` row, subject to their role (`viewer` remains
+  read-only).
+- Invitations carry the same controls — `server_ids_json`,
+  `denied_permissions_json`, and `all_servers_access` — so multi-server and
+  overridden access is provisioned at registration.
+- Legacy `dev` resolves to `server_admin`. Legacy `member` resolves to `server_admin` only with an administrative server membership or server ownership in the live context; otherwise it resolves to `viewer`.
 
 ### Access mode & invitations
 
-The instance starts **uninitialized**; protected routes are blocked until
-`POST /api/v1/setup/bootstrap` creates the Owner (single-use; `409` once
-initialized). `GET /api/v1/setup/status` reports
-`initialized` / `access_mode` / `user_count` publicly for the setup wizard.
+JWT-mode instances need first-run Owner setup before guests can use protected routes. A loopback-only `local_zero_login` instance instead provisions its local Owner without a password. The public `GET /api/v1/setup/status` reports the current mode.
 
-- **`LOCAL`** (default): `POST /api/v1/users` allows open self-registration
-  (new users get the `viewer` role).
-- **`GLOBAL`**: open self-registration is disabled with `403`; users register
-  through invitations — `POST /api/v1/invites/accept` with a token from
-  `POST /api/v1/invites`.
+- **`LOCAL`**, the default for local loopback: `POST /api/v1/users` permits self-registration as `viewer`.
+- **`GLOBAL`**, the default for an explicitly selected `vps` profile or non-loopback binds: self-registration returns `403`; users register with `POST /api/v1/invites/accept` and an invitation token.
 
-The mode flips via `PUT /api/v1/setup/access-mode` (Owner/`global.*` only).
+See the [access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matrix). `GLOBAL` is an access mode, unrelated to the `global:*` privilege or legacy `global.*` spelling. `PUT /api/v1/setup/access-mode` requires Owner authority.
 Invitation tokens are stored as SHA-256 hashes (`invitations.token_hash`);
 lifecycle status is `ACTIVE` / `USED` / `REVOKED` / `EXPIRED`.
 
+### Local zero-login & fail-closed exposure gate
+
+When the `local` profile is bound to loopback and no Owner password is set, setup status reports `local_zero_login`. The HTTP middleware and WebSocket endpoint only grant local auto-auth when the instance is uninitialized or in `LOCAL` access mode and the request is strictly loopback:
+
+- the client socket address is a loopback IP literal (`127.0.0.0/8` or `::1`);
+- no proxy forwarding headers are present (`X-Forwarded-*`, `Forwarded`, etc.);
+- the `Host` header itself targets loopback (DNS-rebinding defence).
+
+Any request that fails one of those checks is treated as remote and must present
+a bearer token. Exposure actions also fail closed: enabling external tunnels or
+setting a non-loopback `panel_bind_host` while passwordless returns
+`403 PASSWORD_REQUIRED_FOR_EXPOSURE`
+(`backend/app/core/exceptions.py`, `backend/app/api/v1/routers/settings.py`).
+
+### One-time setup token
+
+Fresh installations require a one-time token for `/api/v1/setup/bootstrap` unless the panel is in the `local` profile and bound only to loopback. It expires after 30 minutes by default (configurable, minimum 60 seconds). See [setup token locations](../DEPLOYMENT.md#one-time-setup-token).
+
 ### ABAC Context Rules
 
-`PermissionEvaluator.evaluate_abac()` defines resource-ownership and
-scope-enforcement rules. In the current request path the server-scoped
-equivalents are enforced directly by `require_server_permission` (owner via
-`ServerModel.owner_id`, members via `ServerMembershipModel` roles) rather than
-through the generic evaluator.
+Scoped authorization uses the live `ServerModel.owner_id` and `ServerMembershipModel` grants, alongside capability denials and all-server assignment. Resource-specific guards resolve the server behind the target before applying those rules.
 
 ### WebSocket channel authorization
 
-The WebSocket handshake validates the JWT **before** `accept()` (`backend/app/websocket/endpoint.py:154-165`), and per-channel authorization is checked at subscribe time (`ChannelAuthorizer.can_subscribe`). Per-channel authorization enforces singular REST permissions (`server:read`, `backup:read`, etc.) with `admin:full` bypass. Frontend `WebSocketManager` manages active channel subscriptions on route change, and `MetricsBridgeHandler` flushes real-time metrics push events every ~2s over WebSocket.
+The handshake authenticates before accepting a socket. It takes an access JWT from `/ws?token=…`, or uses local zero-login for eligible tokenless requests. Use WSS for remote access, and omit query strings or redact `token` from `/ws` logs and traces, including at Nginx and the application server.
+
+At subscription, authorization refreshes the live user, server memberships, and ownership (`owner_id`). `server:{id}` and `metrics:{id}` require server `view`; `server:{id}:console` requires `console.view`. Instance admins and Owners may use valid wildcard streams (`operation:*` requires admin authority, `admin:full`); server-level ownership alone is not enough. For non-admin/Owner callers, `operation:{id}` must resolve to an operation targeting a server on which the caller has `view`. See [WebSocket channels](../API.md#channels) for the complete rules.
+
+The live admin/Owner predicate also recognizes a loaded legacy `global.servers.manage` grant, if present.
+
+### WebSocket token lifetime
+
+- The access JWT's `exp` sets the connection's authentication deadline. Standard access JWTs expire 15 minutes after issuance, not 15 minutes after connection. A JWT without `exp` uses a one-hour fallback from connection or token refresh.
+- An eligible tokenless `local_zero_login` connection uses a 365-day session window.
+- Clients can send `refresh_token` with a fresh access JWT for the same user to update the deadline; the message does not accept the opaque REST refresh token.
 
 ---
 
@@ -234,14 +252,13 @@ The WebSocket handshake validates the JWT **before** `accept()` (`backend/app/we
 
 ### Cryptographic Hash Chain
 
-The audit log uses a SHA-256 hash chain to ensure tamper evidence.
+The audit log uses a SHA-256 hash chain for tamper evidence.
 
 ```
-Row N-1: hash = SHA-256(JSON(content_{N-1}) + hash_{N-2})
-Row N:   hash = SHA-256(JSON(content_N) + hash_{N-1})
+row_hash = SHA-256(sorted-key JSON(audit_fields including previous_hash))
 ```
 
-Each row's hash includes the previous row's hash, computed over JSON-serialized content. This creates an immutable chain — altering any row breaks all subsequent hashes.
+Each row includes the preceding hash. This provides tamper evidence on verification, not immutability: a caller with database write access can rewrite history and recompute the chain.
 
 | Property | Detail |
 |---|---|
@@ -249,7 +266,7 @@ Each row's hash includes the previous row's hash, computed over JSON-serialized 
 | Chain method | Previous hash included in current hash computation |
 | Serialization | JSON (normalized via `_fmt_ts()` for consistent timestamps) |
 | Verification | `verify_chain()` recomputes all hashes and reports mismatches |
-| Detection | Tampering is detected but not prevented — hash collisions are infeasible with SHA-256 |
+| Detection | Verification can detect changes when the chain has not been recomputed |
 
 ### Timestamp Normalization
 
@@ -263,10 +280,11 @@ This ensures identical hashes across write and verification reads regardless of 
 
 - No database-level privilege restrictions exist: the default SQLite deployment has no per-user `UPDATE`/`DELETE` restrictions on audit tables, and no migration defines any
 - Chain integrity verification: `verify_chain()` exists (it recomputes all hashes and reports mismatches), but **nothing schedules or calls it** — there is currently no automatic periodic integrity check running
+- The scheduled cleanup job prunes old audit rows (30-day retention by default). Once pruning removes the beginning of the chain, default `verify_chain()` fails: it expects the first surviving row's `previous_hash` to be the all-zero genesis hash, but that row still references its deleted predecessor. HTTP request-summary logs are separate from the database chain.
 
 ### Query Format
 
-There is currently **no audit query endpoint** — the `audit_log` table and its writer exist, but no read API (`GET /audit` is not implemented in any router). A future endpoint could expose each log entry with its hash, previous hash, and chain position for independent verification.
+There is no audit query endpoint. Server activity views are not a read API for the `audit_log` hash chain.
 
 ---
 
@@ -276,9 +294,22 @@ There is currently **no audit query endpoint** — the `audit_log` table and its
 
 | Data | Method |
 |---|---|
-| Backups | AES-256-GCM |
+| Encrypted backups | AES-256-GCM; not all backup tiers are necessarily encrypted |
 | Passwords | Argon2id (memory-hard, GPU-resistant) |
 | API keys | SHA-256 hash (unsalted) via `hash_api_key()`, never stored in plaintext |
+| Master KEK (Class-C / secret vaults) | A 256-bit key wraps per-snapshot/secret data encryption keys |
+
+### Persistent key files
+
+Keys can be loaded from `config/` or configured paths. On POSIX the key files are expected to be private; the master KEK permission check does not allow an insecure override.
+
+| File | Purpose | Creation |
+|---|---|---|
+| `jwt_private_key.pem` | RS256 signing key | Auto-generated and persisted on first boot if absent (`backend/app/modules/auth/infrastructure/jwt.py`) |
+| `backup_encryption_key.bin` | 32-byte AES-256-GCM backup key | Auto-generated and persisted if absent (`backend/app/modules/storage/encryption.py`) |
+| `master_kek.key` (or `ONX_MASTER_KEK_FILE`) | 256-bit master KEK for Class-C/secret vaults and KEK-encrypted Tier 2 archives | See [Master Key and Recovery](../DEPLOYMENT.md#master-key-and-recovery) for provisioning |
+
+Back up both encryption keys: losing the master KEK makes vault snapshots, vault secrets, and KEK-encrypted archives unrecoverable; losing `backup_encryption_key.bin` makes backups encrypted with that key unrecoverable.
 
 ### TLS
 
@@ -286,9 +317,8 @@ TLS is not configured in the shipped Docker Compose stack (the bundled Nginx rev
 
 ### Secrets Management
 
-- Secrets are loaded from environment variables only (there is no HashiCorp Vault / `hvac` integration in the codebase)
-- **Never** hardcoded in source code, configuration files, or documentation
-- Production deployments must use persistent key material (see JWT keys above)
+- Secrets can come from environment variables or protected key files. The CurseForge key can also be set in the UI and stored encrypted in the panel secret vault. `config/settings.yaml` persists live settings; there is no HashiCorp Vault integration.
+- Keep real secret values out of source and documentation. Persist key files and back them up offline.
 
 ---
 
@@ -304,8 +334,6 @@ Rate limiting is a single `RateLimitMiddleware` keyed per `client_ip:path`:
 | WebSocket | Per-connection message rate | 50 messages/second (`WSRateLimiter`) |
 
 There are no `X-RateLimit-*` headers. On exceeding the limit the middleware returns `429 Too Many Requests` with a `Retry-After` header.
-
-The same behavior is described (and matches the implementation) in [`docs/API.md`](../API.md) — rate limiting. Earlier per-route tiers (e.g. 10/min for `/auth/*`, 100/min for API endpoints) and a reverse-proxy/nginx token-bucket layer do **not** exist in the current implementation.
 
 ---
 
@@ -324,12 +352,11 @@ The same behavior is described (and matches the implementation) in [`docs/API.md
 |---|---|---|
 | User logout | Current session | Revokes refresh token by hash lookup |
 | Admin force logout | All sessions for a user | Revokes all refresh tokens for that user |
-| Token rotation | Single refresh | Old token hash replaced by new token hash |
+| Token rotation | Single refresh | Revokes the old token and issues a replacement |
 
 ### Inactive Session Cleanup
 
 - Expired and revoked refresh tokens (`expires_at < now` or `is_revoked = 1`) are pruned automatically by `run_cleanup_task` (`backend/app/tasks/definitions/cleanup_task.py`), which is registered and scheduled idempotently on startup via `ensure_cleanup_cron_job()` (`backend/app/main.py`) as the daily cron job `system_cleanup_daily` (`interval:86400s`, `cleanup_refresh_tokens: True`)
-- No active session data survives token expiry
 
 ---
 
@@ -341,13 +368,42 @@ In standard Docker Compose deployments (`docker-compose.yml`), ONX Manager conta
 in an unprivileged, isolated sandbox:
 - The backend container runs as a non-root user (`app`, UID 1001, GID 1001).
 - No host sockets are mounted.
-- Persistent data is stored in Docker named volumes (`onx-db-data`, `onx-server-data`).
+- Named volumes persist the database, server data, and configuration (`onx-db-data`, `onx-server-data`, `onx-config`).
 - Containers cannot interact with the host Docker daemon or create sibling containers.
+
+### Container hardening defaults
+
+Every container spawn path (server runtime, installer, isolated test, and bot
+runner) uses `backend/app/core/container_hardening.py`, which enforces:
+
+- `--cap-drop=ALL`
+- `--security-opt=no-new-privileges:true`
+- `--pids-limit=2048`
+- `--user <uid>:<gid>` with a non-root fallback of `1000:1000`
+- exactly one bind mount, targeting `/data`, when server data is mounted
+- recursive `/data` ownership preparation before a non-root start; any failure
+  fails closed with `ContainerHardeningError`
+
+### Electron desktop IPC origin lock
+
+The desktop shell (`desktop/src/main.js`) locks privileged navigation and IPC to
+trusted origins:
+
+- `will-navigate` permits only the launcher file URL or the active panel target
+  origin; other `http(s)` URLs open in the system browser.
+- Privileged IPC handlers call `assertLauncherSender()` and reject any caller
+  whose frame URL is not `launcher.html`.
+- `setWindowOpenHandler` denies in-app popups and forwards external `http(s)`
+  links to the OS browser.
+- A `did-fail-load` for the active origin returns to the launcher screen instead
+  of leaving a blank failed page.
 
 ### Docker-outside-of-Docker (DooD) Opt-In Override (`docker-compose.dood.yml`)
 
 An opt-in override profile (`docker-compose.dood.yml`) is provided for environments where ONX Manager runs inside
 Docker and must control Minecraft containers on the host Docker daemon.
+
+DooD resolves RCON using the inspected container IP and internal port (normally `25575`). Native Docker, or DooD when no container IP is available, uses `127.0.0.1` and the published host port. `ONX_DOCKER_NETWORK` defaults to `bridge`; the DooD override defaults to `onx-dood`, shared by the backend and sibling containers.
 
 > [!CAUTION]
 > **Host Privilege Escalation Attack Surface:**
@@ -367,5 +423,5 @@ Docker and must control Minecraft containers on the host Docker daemon.
 
 ---
 
-See `docs/API.md` for endpoint security details and `docs/architecture/ARCHITECTURE.md` for system-level security boundaries.
+See the [API reference](../API.md) and [system architecture](ARCHITECTURE.md).
 

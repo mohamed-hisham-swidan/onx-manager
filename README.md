@@ -20,11 +20,11 @@ Run Minecraft servers in containers, manage plugins, mods, and modpacks, and cha
 
 ## What It Does
 
-- **Simple Mode & Git & Versioning**: Start fast in Simple Mode, or switch to Advanced Mode on Linux/macOS to test config, modpack, and plugin changes on isolated Git branches before going live.
-- **Change Version with Compatibility Checks & Automatic Rollback**: Verifies Modrinth compatibility across installed plugins and mods, snapshots your server, checks boot, ping, and world health, and automatically rolls back if anything breaks.
-- **Plugins, Mods & Modpacks**: Strict separation between plugin servers (Paper, Purpur, Spigot, Folia) and modded servers (Fabric, Forge, NeoForge, Quilt), with Modrinth search, dependency installs, `.mrpack` and CurseForge modpack `.zip` installation (with clean modpack replacement and content-addressed caching), offline-first mod icons, and fast app-wide search.
-- **Zero-Friction Network Exposure**: Expose your server with Playit.gg, Cloudflare Tunnels, or UPnP right from the panel, with companion ports (Voice Chat, Geyser, Dynmap) and reachability checks.
-- **Encrypted Backups & Web/Desktop UI**: Visual backup scheduling with local or S3 storage (AES-256-GCM) and a lightweight Electron desktop app that manages your local host or switches to a remote VPS (`Ctrl+Shift+K`).
+- **Simple Mode & Git & Versioning**: Start in Simple Mode, or switch to Advanced Mode on Linux/macOS to test config and plugin changes on isolated Git branches before going live.
+- **Change Version**: Checks Modrinth compatibility, snapshots the server, checks health, and rolls back on failure. See the [software support matrix](docs/architecture/ARCHITECTURE.md#software-support) for creation, upgrade, and modpack loaders.
+- **Plugins, Mods & Modpacks**: Search Modrinth, install dependencies, or import a `.mrpack` or CurseForge `.zip` on a supported POSIX host.
+- **Network Exposure**: Use Playit.gg, Cloudflare Tunnel, or UPnP. Companion services include Bedrock Edition (Geyser, `19132/UDP`), Simple Voice Chat (`24454/UDP`), and BlueMap (`8100/TCP`).
+- **Backups & Desktop**: Schedule backups, configure local or S3 archive storage, and use the optional Electron app to manage a local backend or connect to a remote panel.
 
 > **Security:** Servers run in hardened non-root Docker containers with role-based access control and fail-closed credential checks before external exposure. See [Security Architecture](docs/architecture/SECURITY.md) and [SECURITY.md](SECURITY.md).
 
@@ -50,67 +50,44 @@ Run Minecraft servers in containers, manage plugins, mods, and modpacks, and cha
 
 ## Quick Start
 
-**Prerequisites:**
-- **Docker** — Docker Engine on Linux, or **Docker Desktop** on macOS/Windows (required to run Minecraft servers).
-  - **Windows:** Requires **Windows 10 22H2 (build `19045+`)** or **Windows 11 23H2 (build `22631+`)** — **Windows LTSC/LTSB** editions are unsupported by Docker Desktop. When installing Docker Desktop, keep the default **Per-user installation** (without Windows Containers), click **Skip** on Docker sign-in, and ensure **Docker Desktop is installed and currently running** (if Docker Desktop is not installed or is stopped, ONX Manager shows Docker as offline).
-- **Git** — Simple Mode works without `git`; on **Linux & macOS**, **Advanced Mode (Git & Versioning)** requires `git` installed in `PATH` (`apt install git` / `xcode-select --install`). Not needed on Windows Simple Mode. Python and build dependencies are handled by the installer — see [Getting Started](docs/getting-started.md).
+1. **Native installer (recommended).** Install and start Docker, then use the tagged release:
 
-**Linux / macOS:**
+   ```bash
+   git clone --branch v0.1.0 --depth 1 https://github.com/mohamed-hisham-swidan/onx-manager.git
+   cd onx-manager
+   ./install.sh
+   ```
 
-```bash
-git clone https://github.com/mohamed-hisham-swidan/onx-manager.git && cd onx-manager
-./install.sh
-```
+   On Windows, see [Docker Desktop setup](docs/getting-started.md#windows-docker-desktop), extract the [`v0.1.0` ZIP](https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/tags/v0.1.0.zip), and run `powershell -ExecutionPolicy Bypass -File .\install.ps1` from `onx-manager-0.1.0`.
 
-**Windows (PowerShell — no Git required):**
+2. **Docker Compose with DooD.** Follow the [Compose setup and socket warning](docs/DEPLOYMENT.md#option-2-docker-compose-with-dood). The Compose service name for logs is `backend` (`docker compose logs backend`; use both Compose files for DooD).
 
-```powershell
-Invoke-WebRequest -Uri "https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/heads/master.zip" -OutFile "onx-manager.zip"
-Expand-Archive -Path "onx-manager.zip" -DestinationPath "." -Force
-cd onx-manager-master
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
+3. **Desktop App.** The [desktop wrapper](desktop/README.md) connects to a remote panel or uses a separately installed local backend.
 
-To install Docker Desktop automatically when it is missing, append `-InstallDocker`:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallDocker
-```
-
-> **VPS First-Run Security:** Fresh VPS installs bind for remote access, default to invite-only **`GLOBAL`** mode, and require a time-limited **One-Time Setup Token** (valid 30 minutes, printed in `onx logs` or `docker compose logs onx-backend`) to create the first Owner account on `/setup`.
-
-### Which install method?
-
-| Method | Best For | Guide |
-|---|---|---|
-| **Native Host** (`./install.sh` / `.\install.ps1`) | Recommended for VPS & local machines (no Docker socket mounted in a container) | [Getting Started](docs/getting-started.md) |
-| **Desktop App** (`.exe` / `.AppImage`) | Connects to any **Remote VPS** out of the box; **Local Mode** uses your local install | [Desktop Wrapper](desktop/README.md) |
-| **Docker Compose (DooD)** | Containerized panel using `docker-compose.dood.yml` (includes Docker socket security notes) | [Deployment Guide](docs/DEPLOYMENT.md) |
-
-> **Desktop App Note:** The standalone `.exe` / `.AppImage` connects to any **Remote VPS** right out of the box. **Local Mode** requires running the one-time `install.ps1` (Windows) or `install.sh` (Linux/macOS) setup first — if no local backend is installed yet, the launcher displays a setup card with a one-click copyable command. On Windows, `v0.1.0` binaries are unsigned, so **Windows SmartScreen** may prompt (*More info → Run anyway*).
+See [Getting Started](docs/getting-started.md) for prerequisites and [Access and First Run](docs/DEPLOYMENT.md#access-and-first-run-matrix) for setup tokens, bind addresses, and panel URLs.
 
 ---
 
 ## Platform Support & Roadmap
 
-- **Linux / macOS:** Full feature set — Simple Mode + Advanced Mode (**Git & Versioning**), branch sandboxes, `.mrpack` and CurseForge `.zip` modpack installs, and **Change Version** with automatic rollback (Docker Desktop required on macOS).
-- **Windows:** Runs Simple Mode natively (**Docker Desktop** must be installed and running on Windows 10 22H2 build `19045+` or Windows 11 23H2 build `22631+`; Windows LTSC/LTSB editions are unsupported). **Advanced Mode (Git & Versioning) is POSIX-only (`Linux`/`macOS`) in `v0.1.0`** — Windows Advanced Mode is planned for **`v2`**, or you can use the Desktop App as a remote client to manage a Linux VPS with full Advanced Mode.
-- **Modpacks & Upcoming Milestones:** `.mrpack` and CurseForge `.zip` modpack installation works today (recommended in **Simple Mode**). Full **Modpacks + Advanced Mode support** is tentatively targeted for **`v0.1.1`**, and the broader roadmap is actively forming from post-`v0.1.0` feedback — see [Roadmap](docs/roadmap/README.md).
+- **Linux / macOS:** Simple Mode and Advanced Mode (Git & Versioning). Use Docker Desktop on macOS.
+- **Native Windows:** Simple Mode; Windows Advanced Mode is for a future release. A Windows desktop client can manage a remote Linux panel in Advanced Mode.
+- **Modpacks:** Start with Simple Mode. Advanced Mode already has branch-aware installs on POSIX; fuller Advanced Mode modpack workflows are tentatively targeted for [`v0.1.1`](docs/roadmap/v0.1.1.md).
 
 ---
 
 ## Architecture
 
-ONX Manager runs as a single self-contained process: a **FastAPI** backend with **SQLite** (or PostgreSQL) and an in-process task queue (no Redis), serving a **React** SPA and an optional **Electron** desktop shell.
-All Minecraft servers run in isolated Docker containers managed through the host daemon.
-See [Architecture Overview](docs/architecture/ARCHITECTURE.md) for the full design, directory layout, and tech stack.
+ONX Manager is a FastAPI modular monolith with 13 backend modules (10 layered bounded contexts and 3 flat support modules), SQLite by default, and an in-process task queue. The native install serves the React SPA from the backend; the Electron shell is optional. Minecraft servers run in Docker containers managed by the host daemon.
+
+See [Architecture Overview](docs/architecture/ARCHITECTURE.md) for the runtime topology and module boundaries.
 
 ---
 
 ## Development & Testing
 
 ```bash
-./scripts/bootstrap && python3 launcher.py --dev
+./scripts/bootstrap && backend/.venv/bin/python launcher.py --dev
 ```
 
 For manual setup, `launcher.py` options, CI quality gates, and test suites, see the [Development Guide](docs/DEVELOPMENT.md) and [Testing Guide](docs/testing.md).

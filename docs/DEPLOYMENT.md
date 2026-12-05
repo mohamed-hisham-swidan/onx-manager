@@ -1,98 +1,84 @@
 # Deployment Guide
 
-ONX Manager supports three deployment topologies:
+1. **[Native installer](#option-1-native-installer)** (recommended): manage Minecraft containers directly through host Docker, without forwarding the socket into a panel container.
+2. **[Docker Compose with DooD](#option-2-docker-compose-with-dood)**: run the panel in containers with opt-in access to host Docker.
+3. **[Desktop App](#option-3-desktop-app)**: use a native window with a local or remote backend.
 
-1. **Bare-Metal VPS (`./install.sh --mode=vps`)** — Recommended primary VPS model: single-process `systemd` service with direct host Docker access (no Docker socket mounted inside a container)
-2. **Docker Compose with DooD (`docker-compose.yml` + `docker-compose.dood.yml`)** — **Required** when running ONX Manager inside Docker so the backend container can create and manage sibling Minecraft containers on the host daemon
-3. **Docker Compose UI/API Only (`docker-compose.yml` alone)** — Isolated panel UI/API without Docker socket access (**cannot** create or start Minecraft containers under the Docker-only runtime)
+## Access and First-Run Matrix
 
----
+These are fresh-install defaults for explicitly selected profiles. `ONX_DEPLOYMENT_PROFILE` is a panel setting, separate from each server's Simple/Advanced Mode. The configured and active bind must both be loopback-only for local auto-authentication, and requests must come directly from loopback.
 
-## Panel Deployment Profiles (`ONX_DEPLOYMENT_PROFILE`)
+| Profile | Bind address | Default access mode | Auth mode | One-Time Setup Token | Panel / API URL (default ports) |
+|---|---|---|---|---|---|
+| `local` | Loopback (`127.0.0.1` or `::1`) | `LOCAL` | `local_zero_login` only while uninitialized or in `LOCAL`, and only without a configured password; otherwise JWT | No | Same origin, e.g. `http://127.0.0.1:8000/` and `/api/v1/…` |
+| `local` | Non-loopback | `GLOBAL` | JWT | Required for first setup | Native panel/API on port `8000`; use HTTPS or an SSH tunnel |
+| `vps` | Loopback | `GLOBAL` | JWT | Required for first setup | Same origin, e.g. `http://127.0.0.1:8000/` and `/api/v1/…`; use a tunnel for remote administration |
+| `vps` | Non-loopback | `GLOBAL` | JWT | Required for first setup | Native panel/API on port `8000`. Compose publishes the panel and proxied API on `80`, and also publishes the direct backend on `8000`. |
 
-`ONX_DEPLOYMENT_PROFILE` controls the panel UX surface (separate from per-server `ServerMode` `simple` vs `advanced`):
+`LOCAL` permits self-registration as a Viewer; `GLOBAL` is invite-only. Updating access mode does not change the deployment profile. In `local_zero_login`, the panel opens without `/setup` or `/login`. Set Owner credentials before enabling external exposure or changing the bind to a non-loopback address. Attempting `LOCAL` → `GLOBAL` without a password returns `403 PASSWORD_REQUIRED_FOR_EXPOSURE` and leaves the mode unchanged, so it does not lock out the Owner.
 
-| Value | Default In | Behavior |
-|---|---|---|
-| `vps` | Docker, `./install.sh --mode=vps` | Exposes the full server panel: networking topology, multi-user invitations/RBAC, API keys, full diagnostics, and Advanced GitOps workflows. |
-| `local` | `./install.sh --mode=local`, `install.ps1`, Desktop App | Streamlines onboarding (`/setup`), keeps core server controls, console, mods/plugins, and quick sharing (Playit.gg / Cloudflare Tunnel) front-and-center, and collapses VPS-only sections behind an opt-in toggle. |
+If you start Uvicorn manually on loopback without setting a profile, the application settings default to `vps` (JWT and a setup token), but the initial access mode defaults to `LOCAL`. Set the profile explicitly to get the installer defaults above.
 
----
+### One-Time Setup Token
 
-## Option 1: Docker Compose (Containerized Panel + DooD)
+The token is single-use and expires after 30 minutes by default. Get it from `onx logs`, `journalctl -u onx-manager -n 40` on Linux with systemd, or `backend/config/.bootstrap_token` on the native host. In Compose use `docker compose -f docker-compose.yml -f docker-compose.dood.yml logs backend` (base-only: `docker compose logs backend`). Set `ONX_BOOTSTRAP_TOKEN` before first boot to supply your own. For a backend-generated token, restart the backend if it expires before setup.
 
-### Prerequisites
+## Option 1: Native Installer
 
-- **Docker** ≥ 24.0 (with Compose plugin ≥ v2.24 supporting long `env_file` syntax)
-- **Git** (optional on Windows — see the ZIP option below)
-
-> [!IMPORTANT]
-> **`docker-compose.yml` alone cannot start Minecraft servers.** Because ONX Manager uses a Docker-only runtime for Minecraft servers, `docker-compose.yml` without the DooD override runs the panel UI/API with no Docker socket access. To create and manage Minecraft containers from a containerized ONX panel, you **must** combine it with `docker-compose.dood.yml`.
-
-**Linux / macOS:**
+From a release checkout on Linux/macOS:
 
 ```bash
-git clone https://github.com/mohamed-hisham-swidan/onx-manager.git
+git clone --branch v0.1.0 --depth 1 https://github.com/mohamed-hisham-swidan/onx-manager.git
 cd onx-manager
-cp .env.example .env
-# ONX_HOST_DATA_DIR is required by docker-compose.dood.yml (no default)
-export ONX_HOST_DATA_DIR="$(pwd)/backend/data/servers"
-docker compose -f docker-compose.yml -f docker-compose.dood.yml up -d
+./install.sh --mode=vps --yes
 ```
 
-**Windows (PowerShell — no Git required):**
+With no flags, `./install.sh` prompts for a deployment profile (default: `vps`). With `--yes` or no usable terminal, it selects `vps` unless you supply `--mode`. When creating a new `.env`, `--mode=vps` writes `0.0.0.0` and `--mode=local` writes `127.0.0.1`; the installer leaves an existing bind setting unchanged.
 
-```powershell
-Invoke-WebRequest -Uri "https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/heads/master.zip" -OutFile "onx-manager.zip"
-Expand-Archive -Path "onx-manager.zip" -DestinationPath "." -Force
-cd onx-manager-master
-Copy-Item .env.example .env
-# Use forward slashes for the absolute host path on Docker Desktop (WSL2)
-$env:ONX_HOST_DATA_DIR = ((Get-Location).Path -replace '\\', '/') + "/backend/data/servers"
-docker compose -f docker-compose.yml -f docker-compose.dood.yml up -d
-```
+On Windows, extract the [`v0.1.0` ZIP](https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/tags/v0.1.0.zip) and run `powershell -ExecutionPolicy Bypass -File .\install.ps1` from `onx-manager-0.1.0`; see [Windows Docker Desktop setup](getting-started.md#windows-docker-desktop). Fetching the [tagged `install.sh`](https://raw.githubusercontent.com/mohamed-hisham-swidan/onx-manager/v0.1.0/install.sh) alone does not pin an install: the script fetches `master` by default when there is no local source checkout.
 
-Verify health and retrieve the **One-Time Setup Token** before opening `/setup`:
+The native installers provision Python 3.12 via `uv`, build the SPA for FastAPI to serve, and run `alembic upgrade head`. `install.sh --mode=vps` can install `onx-manager.service` on Linux with systemd. It sets `WorkingDirectory=${INSTALL_DIR}/backend` and, when creating `.env`, writes the absolute SQLite URL `ONX_DATABASE_URL=sqlite+aiosqlite:///${BACKEND_DIR}/data/onx.db`.
+
+On Linux/macOS: `onx start`, `onx stop`, `onx restart`, `onx status`, `onx logs`, `onx open`, `onx update`, and `onx version`. The Windows shim supports `start`, `stop`, `restart`, `status`, `logs`, and `open`.
+
+> [!WARNING]
+> Run the backend with **`--workers 1` only**. RCON clients, rate limits, `InProcessQueue`, and APScheduler are process-local. The systemd unit and Docker startup already use one worker.
+
+**Before submitting the Owner password at `/setup` on a VPS**, put HTTPS (for example, Nginx, Caddy, or Cloudflare Tunnel) or an SSH tunnel in front of port `8000`. Firewall direct access to unencrypted backend ports.
+
+## Option 2: Docker Compose with DooD
+
+Use Docker with Compose v2.24+ (the base file uses long `env_file` syntax). The panel builds from source; no prebuilt panel image is published for `v0.1.0`. The base `docker-compose.yml` alone runs the UI/API without host Docker access and cannot start Minecraft servers.
+
+Start from the tagged clone above or the [`v0.1.0` ZIP](https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/tags/v0.1.0.zip) extracted to `onx-manager-0.1.0`. Copy `.env.example` to `.env` if it does not already exist. Add `ONX_HOST_DATA_DIR` to `.env` with the **absolute host path** to the servers directory, e.g. `ONX_HOST_DATA_DIR=/opt/onx-manager/backend/data/servers`. In PowerShell with Docker Desktop, use forward slashes, e.g. `C:/onx-manager/backend/data/servers`. See the [copy/paste setup](getting-started.md#option-2-docker-compose-with-dood). Keeping the value in `.env` makes the override work from new terminals.
+
+> [!CAUTION]
+> DooD mounts `/var/run/docker.sock`: the backend container has root-equivalent access to the host. Keep the panel off untrusted networks unless protected by TLS, authentication, and network controls. Keep **`--workers 1`** if customizing startup.
+
+> [!WARNING]
+> `docker-compose.yml` publishes `${ONX_API_PORT:-8000}:8000` on all host interfaces (`0.0.0.0`), bypassing the frontend Nginx proxy on port `80`. On an exposed host, firewall port `8000` (or the configured API host port), or change the published mapping to `127.0.0.1:${ONX_API_PORT:-8000}:8000`.
 
 ```bash
-docker compose ps
-curl http://localhost:8000/health
-curl http://localhost:80/
-docker compose logs onx-backend
+docker compose -f docker-compose.yml -f docker-compose.dood.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.dood.yml ps
+curl -fsS http://127.0.0.1:8000/health
+docker compose -f docker-compose.yml -f docker-compose.dood.yml logs backend
 ```
 
-### Standard `docker-compose.yml` vs `docker-compose.dood.yml`
+The override mounts the host servers directory at `/app/data/servers` and `${ONX_HOST_DATA_DIR}/../host-state` at `/app/data/host-state` (override the latter with `ONX_HOST_STATE_HOST_DIR`). For remote setup, put HTTPS or an SSH tunnel in front of the panel before entering credentials.
 
-| Feature | `docker-compose.yml` (UI/API Only) | `docker-compose.yml` + `docker-compose.dood.yml` (DooD — Required to Run Servers) |
-|---|---|---|
-| **Use Case** | Isolated panel UI/API only (**cannot** create or start Minecraft containers) | Containerized panel spawning and managing sibling Minecraft & Branch Runtime containers on host Docker |
-| **Socket Access** | None (isolated) | Mounts `/var/run/docker.sock` (`user: root`) |
-| **Server Data & Host State** | Named volume `onx-server-data` | Required host bind mount `${ONX_HOST_DATA_DIR}` (no default); `/app/data/host-state` automatically aligns to `${ONX_HOST_DATA_DIR}/../host-state` (overridable via `ONX_HOST_STATE_HOST_DIR`) |
-| **RCON Networking** | Compose default network only | Shared `onx-dood` bridge network (`ONX_DOCKER_NETWORK`, default `onx-dood`) attaching `onx-backend` and sibling Minecraft containers |
-| **Security Footprint** | Least-privilege non-root container | **Opt-in root-equivalent host Docker access** — see security caution below |
+## Option 3: Desktop App
 
----
+The [desktop app](../desktop/README.md) connects to a remote panel without a local backend, or launches an existing native install in Local Mode. It does not replace either backend deployment path.
 
-## Option 2: Bare-Metal VPS (`./install.sh --mode=vps`)
+## Upgrading
 
-For Ubuntu/Debian/Fedora/Arch VPS hosts where you want zero container overhead for the panel itself and direct host Docker access for Minecraft servers:
+Stop the native backend and back up `backend/data` and `backend/config` first.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/mohamed-hisham-swidan/onx-manager/master/install.sh | bash -s -- --mode=vps --yes
-```
+- **Branch checkout:** `onx update` runs `git pull --ff-only` against the current branch's upstream, then re-runs the local installer.
+- **Detached release tag** (such as `v0.1.0`): fetch the new release tag, check it out, then re-run `./install.sh`. `onx update` does not switch tags.
 
-What this configures automatically:
-- Isolated **Python 3.12** virtual environment via `uv` (`backend/.venv`)
-- Compiled production SPA (`frontend/dist`) served directly by FastAPI on a single port (`ONX_STATIC_DIR`) — no Nginx or Node.js daemon needed
-- Auto-generated `0600` secrets in `backend/config/`: `jwt_private_key.pem`, `backup_encryption_key.bin`, and `master_kek.key`
-- Database schema migrated to head (`alembic upgrade head`)
-- Enabled `systemd` unit (`onx-manager.service`) + `onx` CLI (`onx start|stop|restart|status|logs|update`)
-
-Put Nginx, Caddy, or a Cloudflare Tunnel in front of port `8000` for HTTPS in production, or configure **Playit.gg**, **Cloudflare Tunnels**, or **UPnP** for Minecraft servers directly from the panel's **Network & Exposure** tab.
-
-![Playit.gg and network exposure setup](assets/media/exposure-tunnels.png)
-
----
+The native installers and Docker image run `alembic upgrade head` directly. `launcher.py` and Electron run the schema reconciler before launching the backend. See [Database Migrations & Compatibility Floor](#database-migrations--compatibility-floor).
 
 ## Environment Variables
 
@@ -100,30 +86,54 @@ Put Nginx, Caddy, or a Cloudflare Tunnel in front of port `8000` for HTTPS in pr
 |---|---|---|
 | `ONX_DEPLOYMENT_PROFILE` | `vps` | Panel UI profile (`vps` or `local`) |
 | `ONX_PANEL_PORT` / `ONX_API_PORT` | `80` / `8000` | Host port mappings used by `docker-compose.yml` |
-| `ONX_PANEL_BIND_HOST` / `ONX_PANEL_BIND_PORT` | `127.0.0.1` (`0.0.0.0` in Docker/VPS) / `8000` | Uvicorn bind address and port |
-| `ONX_STATIC_DIR` | *(auto-detects `frontend/dist`)* | Built SPA path for single-process serving (`off` disables static serving) |
-| `ONX_DATABASE_URL` | `sqlite+aiosqlite:///data/onx.db` (`/app/data/onx.db` in Docker) | SQLite or PostgreSQL (`postgresql+asyncpg://...`) URL |
-| `ONX_JWT_PRIVATE_KEY` / `ONX_JWT_PRIVATE_KEY_PATH` | *(auto-generated `0600`)* | RSA private key for JWT signing; auto-created on first boot if omitted |
-| `ONX_BACKUP_ENCRYPTION_KEY_PATH` | `config/backup_encryption_key.bin` *(auto-generated `0600`)* | 32-byte AES key for Encrypted backup encryption |
-| `ONX_MASTER_KEK` / `ONX_MASTER_KEK_FILE` | *(auto-generated `0600` at `config/master_kek.key` on POSIX)* | 256-bit Master KEK for live-state state snapshots and secret vault |
+| `ONX_PANEL_BIND_HOST` / `ONX_PANEL_BIND_PORT` | `127.0.0.1` / `8000` | Uvicorn bind address and port. A new installer `.env` uses `0.0.0.0` for `vps` and `127.0.0.1` for `local`; `docker-compose.yml` sets `0.0.0.0` inside the container. |
+| `ONX_STATIC_DIR` | Auto-detects `frontend/dist` when available | Path to built SPA; `off` disables backend static serving |
+| `ONX_DATABASE_URL` | `sqlite+aiosqlite:///data/onx.db` (`sqlite+aiosqlite:////app/data/onx.db` in Compose) | SQLite deployment URL. PostgreSQL URLs are recognized, but the release migration chain is SQLite-specific; see [Database Architecture](architecture/DATABASE.md). |
+| `ONX_JWT_PRIVATE_KEY` / `ONX_JWT_PRIVATE_KEY_PATH` | Auto-generated file if not configured | RSA signing key; generated files use mode `0600` on POSIX |
+| `ONX_BACKUP_ENCRYPTION_KEY_PATH` | `config/backup_encryption_key.bin` by default | 32-byte AES key, generated if missing (`0600` on POSIX) |
+| `ONX_MASTER_KEK` / `ONX_MASTER_KEK_FILE` | See [Master Key and Recovery](#master-key-and-recovery) | KEK for encrypted vault data and Tier 2 archives |
+| `ONX_STORAGE_BACKEND` | `local` | Set to `s3` for [S3 backup storage](#s3-backup-storage). |
+| `ONX_S3_BUCKET` | *(unset)* | Required when `ONX_STORAGE_BACKEND=s3`. |
+| `ONX_S3_REGION` | `us-east-1` | S3 bucket region. |
+| `ONX_S3_ACCESS_KEY_ID` / `ONX_S3_SECRET_ACCESS_KEY` | *(unset)* | Optional explicit S3 credentials. |
+| `ONX_S3_ENDPOINT_URL` / `ONX_S3_PREFIX` | *(unset)* | Optional endpoint URL and object-key prefix. |
 | `ONX_HOST_DATA_DIR` | *(required for DooD; no default)* | Absolute host path for sibling Minecraft container volume mounts in `docker-compose.dood.yml` |
 | `ONX_HOST_STATE_HOST_DIR` | `${ONX_HOST_DATA_DIR}/../host-state` *(in DooD)* | Optional override for the host path bind-mounted to `/app/data/host-state` |
-| `ONX_DOCKER_NETWORK` | `bridge` (`onx-dood` in DooD) | Shared Docker bridge network attached to `onx-backend` and sibling Minecraft containers for RCON reachability |
+| `ONX_DOCKER_NETWORK` | `bridge` in code; `onx-dood` in the DooD override | Docker network for managed containers; override via environment |
 | `ONX_BOOTSTRAP_TOKEN` / `ONX_BOOTSTRAP_TOKEN_TTL_SECONDS` | *(auto-generated)* / `1800` | Optional pre-set One-Time Setup Token (e.g. in `.env` for automated VPS/Docker bootstrap) and token TTL in seconds (default 30 minutes) |
 | `ONX_CURSEFORGE_API_KEY` | *(unset)* | Optional CurseForge API key (can also be set in Settings UI) |
-| `ONX_HOST_RAM_RESERVE_MB` / `ONX_HOST_CPU_RESERVE` | *(profile-derived)* | Override OS RAM reserve (MB) and CPU core reserve (`local` defaults to at least `4096 MB` / `25%` RAM; `vps` to `1024 MB` / `15%` RAM) |
+| `ONX_HOST_RAM_RESERVE_MB` / `ONX_HOST_CPU_RESERVE` | Profile-derived | Positive values override the [resource reserves](#resource-reserves) |
 | `ONX_DEBUG` / `ONX_LOG_LEVEL` | `false` / `INFO` | Debug flag and logging verbosity |
 
-> **Important Security Note on Auto-Generated Keys:** On first boot, ONX Manager generates `jwt_private_key.pem`, `backup_encryption_key.bin`, and (on POSIX) `master_kek.key` with strict `0600` permissions if not already configured. Always back up `onx-config` (Docker volume) or `backend/config/` — losing `backup_encryption_key.bin` or `master_kek.key` makes existing encrypted backups/snapshots unrecoverable.
+### S3 Backup Storage
 
----
+Set `ONX_STORAGE_BACKEND=s3` and `ONX_S3_BUCKET`, plus any optional S3 settings listed above. Configure these through the environment; there is no UI setting. Tier 1 snapshots remain on local disk; Tier 2 archives stored in S3 require encryption.
+
+### Master Key and Recovery
+
+On POSIX (Linux/macOS), backend startup creates the configured KEK file if missing (default `config/master_kek.key`, mode `0600`). An inline `ONX_MASTER_KEK` skips creation only when no file is configured; if both are set, the file wins. `install.sh` also creates `backend/config/master_kek.key` if absent. Docker Compose pins `/app/config/master_kek.key` on `onx-config`; the DooD override inherits it.
+
+On native Windows, neither startup nor `install.ps1` provisions a KEK. The default backup tier, `tier_1`, does not require it. Without `ONX_MASTER_KEK` or `ONX_MASTER_KEK_FILE`, an encrypted `tier_2` backup request (the default for that tier) returns `201` when queued but then fails in the background backup worker. Vault requests that require an unconfigured KEK return `503 MASTER_KEK_MISSING`. The Tier 2 worker can generate a KEK at an explicitly configured file path.
+
+Back up both encryption keys: losing the master KEK makes vault snapshots, vault secrets, and KEK-encrypted archives unrecoverable; losing `backup_encryption_key.bin` makes backups encrypted with that key unrecoverable.
+
+### Resource Reserves
+
+Let `R` be total host RAM in MiB and `C` total logical CPU cores (honoring Linux cgroup limits). A positive override takes precedence and is capped at the detected total; a positive live settings override takes precedence over the environment. Without a CPU override, the reserve is `0.0` when `C <= 1`.
+
+| Profile | RAM reserve (MiB) | CPU reserve (cores) |
+|---|---|---|
+| `local` | `min(max(4096, int(0.25 × R)), max(512, int(0.60 × R)))` | `round(min(max(1.0, round(0.25 × C, 2)), C - 1.0), 2)` |
+| `vps` | `min(max(1024, int(0.15 × R)), max(512, int(0.50 × R)))` | `round(min(max(0.5, round(0.10 × C, 2)), C - 1.0), 2)` |
+
+For `R < 512 MiB`, both default RAM formulas return `512 MiB`; only a positive explicit RAM override is clamped to `R`.
 
 ## Persistent Volumes (Docker)
 
 | Volume | Mount Point | Contents |
 |---|---|---|
-| `onx-db-data` | `/app/data/` | SQLite database (`onx.db`) |
-| `onx-server-data` | `/app/data/servers/` | Minecraft server files (worlds, JARs, plugins) |
+| `onx-db-data` | `/app/data/` | SQLite database (`onx.db`) and default local backup storage |
+| `onx-server-data` | `/app/data/servers/` | Base Compose server data; DooD replaces the mount with `ONX_HOST_DATA_DIR` |
 | `onx-config` | `/app/config/` | `jwt_private_key.pem`, `backup_encryption_key.bin`, `master_kek.key`, `settings.yaml` |
 
 ```bash
@@ -134,76 +144,21 @@ docker compose -f docker-compose.yml -f docker-compose.dood.yml logs -f       # 
 docker compose -f docker-compose.yml -f docker-compose.dood.yml build && docker compose -f docker-compose.yml -f docker-compose.dood.yml up -d
 ```
 
----
+## DooD RCON Networking
 
-## First-Boot Owner Bootstrap (`/setup`)
-
-- In **`vps`** profile (or any non-loopback deployment), every fresh deployment starts uninitialized, defaults to invite-only **`GLOBAL`** mode, and redirects browser visitors to `/setup`.
-- **One-Time Setup Token:** Fresh VPS / Docker deployments require a time-limited **One-Time Setup Token** (valid for **30 minutes** by default; restarting the backend regenerates a fresh token if expired). Retrieve it from `docker compose logs onx-backend` (Docker), `onx logs` / `journalctl -u onx-manager -n 40` (bare-metal), or `backend/config/.bootstrap_token`, or pre-set `ONX_BOOTSTRAP_TOKEN` in `.env` before first boot.
-- In **`local`** profile bound strictly to loopback (`127.0.0.1` / `::1`), `auth_mode` starts as `local_zero_login` (non-loopback requests or spoofed `X-Forwarded-For`/`Host` headers fail closed with `401`). External tunnels and non-loopback binding return `403 PASSWORD_REQUIRED_FOR_EXPOSURE` until credentials are set via `POST /api/v1/setup/credentials` or the UI exposure modal.
-
-You can bootstrap a `vps` instance in the browser GUI (recommended) or via API:
-
-```bash
-curl -s http://localhost:8000/api/v1/setup/status
-# {"initialized":false,"access_mode":"LOCAL","user_count":0,"version":"0.1.0","advanced_mode_enabled":true,"deployment_profile":"vps","password_configured":false,"auth_mode":"jwt","bootstrap_token_required":true}
-
-curl -X POST http://localhost:8000/api/v1/setup/bootstrap \
-  -H "Content-Type: application/json" \
-  -d '{
-    "username": "admin",
-    "password": "a-strong-password",
-    "access_mode": "GLOBAL",
-    "bootstrap_token": "<one-time-setup-token>"
-  }'
-```
-
----
+`DockerProvider` prefers the sibling container IP inspected on the configured bridge and connects to its container RCON port (default `25575`). The code defaults `ONX_DOCKER_NETWORK` to `bridge`; `docker-compose.dood.yml` sets `onx-dood` unless overridden. On native host Docker, or if no usable IP resolves, it uses `127.0.0.1:<host_rcon_port>` instead.
 
 ## Database Migrations & Compatibility Floor
 
 **ONX Manager 0.1.0 requires Alembic revision `b1e2100000035`** (enforced fail-closed at startup via `app.core.persistence.db_revision`).
 
-- Docker entrypoint and `./install.sh` run `alembic upgrade head` automatically.
-- For manual upgrades:
+- The Docker startup command and both native installers run `alembic upgrade head` before the app starts. For local backend startup, `launcher.py` and Electron run `app.core.persistence.reconciler`. Backend app startup itself checks the revision; it does not migrate it.
+- For manual upgrades, stop the app and use the backend virtual environment:
 
 ```bash
 cd backend
+source .venv/bin/activate
 alembic upgrade head
 alembic current
 ```
 
----
-
-## Docker-outside-of-Docker (DooD) Details
-
-`docker-compose.dood.yml` handles three requirements for containerized server management:
-
-1. **Required Host Servers Path (`ONX_HOST_DATA_DIR`):** Has **no default** — Compose fails fast unless `ONX_HOST_DATA_DIR` is set to an absolute host path so sibling Minecraft containers mount valid host directories.
-2. **Automatic Host-State Alignment:** Bind-mounts `${ONX_HOST_DATA_DIR}/../host-state` into `/app/data/host-state` automatically (optionally overridable via `ONX_HOST_STATE_HOST_DIR`).
-3. **Shared RCON Bridge Network (`ONX_DOCKER_NETWORK`):** Attaches `onx-backend` and every spawned Minecraft container to the shared `onx-dood` bridge network (default `onx-dood`, overridable via `ONX_DOCKER_NETWORK`) so the containerized backend can reach Minecraft containers over RCON.
-
-```bash
-git clone https://github.com/mohamed-hisham-swidan/onx-manager.git
-cd onx-manager
-cp .env.example .env
-
-# Required: export the absolute host path for sibling Minecraft container mounts
-# (/app/data/host-state aligns automatically to ${ONX_HOST_DATA_DIR}/../host-state)
-export ONX_HOST_DATA_DIR="$(pwd)/backend/data/servers"
-# Optional overrides:
-# export ONX_HOST_STATE_HOST_DIR="$(pwd)/backend/data/host-state"
-# export ONX_DOCKER_NETWORK="onx-dood"
-
-docker compose -f docker-compose.yml -f docker-compose.dood.yml up -d
-
-# Read the One-Time Setup Token (or pre-set ONX_BOOTSTRAP_TOKEN in .env)
-docker compose logs onx-backend
-```
-
-Open `http://<your-server-ip>/` (or `http://localhost/`) and paste the One-Time Setup Token to complete the `/setup` Owner wizard.
-
-> [!CAUTION]
-> **Host Privilege Escalation Risk:** Mounting `/var/run/docker.sock` grants the backend container root-equivalent access to the host Docker daemon. Never expose a DooD instance directly to untrusted networks without TLS, strong auth, and strict firewall rules. For native VPS installations, `./install.sh --mode=vps` avoids Docker socket forwarding altogether.
-
-On Windows with Docker Desktop (WSL2 backend), ensure Linux containers mode is enabled, download the repository ZIP if Git is not installed, and set `ONX_HOST_DATA_DIR` using forward slashes (e.g. `D:/onx-manager/backend/data/servers` or `/mnt/d/onx-manager/backend/data/servers`).

@@ -12,7 +12,7 @@
 | Global state | Zustand 5 |
 | Routing | React Router v7 |
 | Forms | Native React controlled components |
-| Charts | Custom components (Sparkline, ServerMetricsCharts) — no chart library |
+| Charts | Custom components (Sparkline) — no chart library |
 | Testing | Vitest + jsdom + @testing-library/react |
 
 UI primitives are raw Tailwind components — shadcn/ui is not used (intentional decision to avoid dependency overhead). See `frontend/package.json` for exact versions.
@@ -22,26 +22,31 @@ UI primitives are raw Tailwind components — shadcn/ui is not used (intentional
 ```
 frontend/src/
 ├── App.tsx                      # Router + providers + WS manager
-├── main.tsx                     # Entry point
-├── index.css                    # Tailwind imports
+├── main.tsx                     # Entry point + pre-paint theme stamping
+├── index.css                    # Tailwind imports + skin tokens
 ├── test-setup.ts                # Vitest setup (jsdom, mocks)
 ├── components/
 │   ├── layout/
 │   │   ├── Sidebar.tsx          # Navigation drawer
-│   │   └── TopNav.tsx           # Top bar (theme toggle, auth)
+│   │   └── TopBar.tsx           # Top bar (theme toggle, auth)
 │   ├── guards/
 │   │   ├── AuthGuard.tsx          # Route protection → /login
+│   │   ├── RequirePermission.tsx  # Permission-gated routes
 │   │   └── SystemStatusGuard.tsx  # Redirects uninitialized instances → /setup, blocks guest routes
-│   ├── EmptyState.tsx           # Empty state placeholder
+│   ├── ui/                       # Shared primitives (Button, Modal, States, …)
+│   ├── brand/                    # Splash screen and brand marks
+│   ├── auth/                     # Auth form pieces
+│   ├── CodeEditor.tsx
 │   ├── ErrorBoundary.tsx        # Error boundary with retry
 │   ├── Skeleton.tsx             # Loading skeletons + table skeleton
 │   └── WebSocketManager.tsx     # WS lifecycle + cache bridge
+├── layouts/
+│   ├── AppShell.tsx             # Global shell (sidebar + top bar)
+│   └── ServerShell.tsx          # Per-server shell
 ├── server_manager/
 │   ├── types.ts                 # Server-specific types
 │   ├── hooks/                   # Server-specific hooks
-│   ├── components/              # Server-specific components
-│   │   ├── CompatibilityCard.tsx # Loader + game-version + environment pills (marketplace sidebar, 2026-08-19)
-│   │   └── ProjectVersionsList.tsx # Versions tab; client-side Recommended badge from last-used server (2026-08-19)
+│   ├── components/              # Server-specific components (dashboard, console, files, backups, …)
 │   └── pages/                   # Feature pages
 │       ├── DashboardPage.tsx
 │       ├── ServersPage.tsx
@@ -50,29 +55,42 @@ frontend/src/
 │       ├── ServerDetailPage.tsx
 │       ├── ServerFilesPage.tsx
 │       ├── ServerModsPage.tsx
-│       ├── ServerVersioningPage.tsx    # Enterprise versioning, branches, commits, runs, tags
-│       ├── ServerActivityPage.tsx      # Server activity audit log
+│       ├── ServerVersioningPage.tsx    # Branches, commits, test runs, tags
+│       ├── ServerActivityPage.tsx      # Server activity feed
 │       ├── ServerSettingsPage.tsx      # Per-server settings & deletion
 │       ├── ServerExposurePage.tsx      # Network tunnels & exposure (Playit/Cloudflare)
 │       ├── BackupListPage.tsx
 │       ├── PluginListPage.tsx
-│       ├── PluginMarketplacePage.tsx   # Modrinth marketplace (2026-08-04)
-│       ├── PluginDetailPage.tsx        # Tabs: Description / Versions (+ disabled Changelog) + Compatibility sidebar (2026-08-19)
+│       ├── PluginMarketplacePage.tsx   # Modrinth marketplace
+│       ├── PluginDetailPage.tsx        # Description / Versions / Compatibility
 │       ├── SettingsPage.tsx
 │       └── ApiKeysPage.tsx
 ├── pages/
 │   ├── LoginPage.tsx
 │   ├── RegisterPage.tsx
 │   ├── SetupPage.tsx             # First-run Owner bootstrap wizard
-│   └── InvitePage.tsx            # Token-based registration (/invite/:token)
+│   ├── InvitePage.tsx            # Token-based registration (/invite/:token)
+│   └── NotFoundPage.tsx          # 404 catch-all
 ├── stores/
 │   ├── authStore.ts             # JWT + refresh token persistence
-│   ├── uiStore.ts               # Theme + sidebar state
-│   └── wsStore.ts               # WebSocket connection state
+│   ├── uiStore.ts               # Theme + skin/accent/corner/density + sidebar state
+│   ├── wsStore.ts               # WebSocket connection state
+│   └── …                        # activity, last-used server, marketplace source, provision progress, toasts
+├── operations/
+│   ├── stores/operationStore.ts # Multi-step operation state
+│   ├── components/
+│   └── types.ts
 ├── hooks/
-│   └── useWebSocket.ts          # WS client + handler lifecycle
+│   ├── useWebSocket.ts          # WS client + handler lifecycle
+│   ├── useAuthPermissions.ts    # Permission helpers for the UI
+│   ├── useBodyScrollLock.ts
+│   └── useDeploymentProfile.ts
+├── tokens/
+│   ├── storageKeys.ts           # Theme/Skin/Accent/Corner types + storage keys
+│   ├── skinValidator.ts         # Custom skin JSON validator
+│   └── *.test.ts                # contrast / neutrality / ratchet checks
 ├── services/
-│   ├── api.ts                   # Typed fetch API client (35+ endpoints)
+│   ├── api.ts                   # Typed fetch client for /api/v1/*
 │   └── queryClient.ts           # TanStack Query client + query keys
 ├── websocket/
 │   ├── types.ts                 # Message protocol types + enums
@@ -89,7 +107,7 @@ Three layers, each with a distinct responsibility:
 
 ### TanStack Query — Server Data
 
-All server-mutated data flows through TanStack Query. Query keys are defined centrally in `frontend/src/services/queryClient.ts:13`:
+Server state is cached in TanStack Query. Shared query keys are defined in `frontend/src/services/queryClient.ts`:
 
 ```typescript
 queryKeys = {
@@ -108,10 +126,10 @@ Default options: `staleTime: 10s`, `retry: 1`, `refetchOnWindowFocus: false`.
 
 ### Zustand — Client-Only State
 
-8 top-level stores plus a dedicated operations store, accessed via selector functions for optimal re-render:
+Zustand stores expose selectors so components can subscribe to the state they use:
 
-- **`authStore`** (`frontend/src/stores/authStore.ts`) — Access token, refresh token, `isAuthenticated`. Persisted to `localStorage` under `onx_auth`. Auto-detects expiry on load. Provides `login`, `logout`, `setTokens`, and `getAccessToken`.
-- **`uiStore`** (`frontend/src/stores/uiStore.ts`) — Theme (`light`/`dark`), curated skin engine (6 skins / 12 palettes), accent swatch, density mode (`comfortable`/`compact`), persisted to `localStorage` under `onx_theme`, `onx_skin`, `onx_accent`, `onx_density`, respects `prefers-color-scheme`, sidebar open/close state.
+- **`authStore`** (`frontend/src/stores/authStore.ts`) — Access token, refresh token, and auth state. Persists both tokens in `localStorage` under `onx_auth`, not in HttpOnly cookies; XSS in the panel origin can read them.
+- **`uiStore`** (`frontend/src/stores/uiStore.ts`) — Theme (`light`/`dark`), curated skin engine (6 skins / 12 palettes), accent swatch, corner style (`rounded`/`sharp`), and density mode (`comfortable`/`compact`). These preferences persist in `localStorage` under `onx_theme`, `onx_skin`, `onx_accent`, `onx_corner_style`, and `onx_density`, respectively. The store also tracks sidebar state and respects `prefers-color-scheme`.
 - **`wsStore`** (`frontend/src/stores/wsStore.ts`) — WebSocket `connectionState` and `connected` boolean.
 - **`activityStore`** (`frontend/src/stores/activityStore.ts`) — Server activity stream and notification logs.
 - **`lastUsedServerStore`** (`frontend/src/stores/lastUsedServerStore.ts`) — Remembers the active server context for marketplace searches and versioning.
@@ -122,16 +140,16 @@ Default options: `staleTime: 10s`, `retry: 1`, `refetchOnWindowFocus: false`.
 
 ### Forms
 
-All forms use native React controlled components through TanStack Query mutations.
+Forms use controlled React inputs and submit through the API client, often via TanStack Query mutations.
 
 ## Key Pages & Routes
 
 | Route | Page Component | Description |
 |---|---|---|
-| `/setup` | `SetupPage` | First-run Owner bootstrap wizard (shown while the instance is uninitialized) |
-| `/login` | `LoginPage` | Email/password + "Remember me" → redirect to `/` |
-| `/register` | `RegisterPage` | User registration (direct open registration in `LOCAL` mode) |
-| `/invite/:token` | `InvitePage` | Invitation-token registration (required in `GLOBAL` mode) |
+| `/setup` | `SetupPage` | First-run Owner bootstrap for JWT-mode instances |
+| `/login` | `LoginPage` | Username or email and password; posts the identifier as `username` |
+| `/register` | `RegisterPage` | Open self-registration as a viewer in `LOCAL`; disabled in `GLOBAL` |
+| `/invite/:token` | `InvitePage` | Invitation-token registration |
 | `/` (index) | `AppShell` → `DashboardPage` | Overview cards (total/online/offline), recent servers, alerts |
 | `/servers` | `AppShell` → `ServersPage` | Server list table, inline create, start/stop/delete |
 | `/servers/create` | `AppShell` → `CreateServerPage` | Server creation form |
@@ -143,7 +161,7 @@ All forms use native React controlled components through TanStack Query mutation
 | `/servers/:serverId/mods` | `ServerShell` → `ServerModsPage` | Mod management |
 | `/servers/:serverId/plugins` | `ServerShell` → `PluginListPage` | Plugin management |
 | `/servers/:serverId/versioning` | `ServerShell` → `ServerVersioningPage` | Branching, Git graph, isolated test runs, tags |
-| `/servers/:serverId/activity` | `ServerShell` → `ServerActivityPage` | Per-server activity audit log |
+| `/servers/:serverId/activity` | `ServerShell` → `ServerActivityPage` | Per-server activity feed |
 | `/servers/:serverId/settings` | `ServerShell` → `ServerSettingsPage` | Per-server settings & deletion |
 | `/backups` | `AppShell` → `BackupListPage` | Backup table, create/restore/schedule |
 | `/plugins` | `AppShell` → `PluginListPage` | Global plugin view, install/enable/disable |
@@ -155,48 +173,18 @@ All forms use native React controlled components through TanStack Query mutation
 | `/settings/api-keys` | `AppShell` → `ApiKeysPage` | API key management |
 | `*` | `AppShell` → `NotFoundPage` | 404 catch-all error page |
 
-Guest routes (`/setup`, `/login`, `/register`, `/invite/:token`) are wrapped in
-`SystemStatusGuard` (`frontend/src/components/guards/SystemStatusGuard.tsx`),
-which consults `GET /api/v1/setup/status` and:
-- shows `SetupPage` while the instance is **uninitialized**;
-- directs invitations to `InvitePage` when the token is valid;
-- otherwise lets users proceed to login/register.
+`SystemStatusGuard` checks `GET /api/v1/setup/status` for guest and protected routes. In JWT mode, it sends uninitialized instances to `/setup` and redirects `/setup` to `/login` once initialized. In `local_zero_login` mode, it redirects `/setup` and `/login` to `/`. The invitation page verifies its own token.
 
-All authenticated routes are wrapped in `AuthGuard` (`frontend/src/components/guards/AuthGuard.tsx`) which redirects to `/login` if `isAuthenticated` is false. Each page is wrapped in `ErrorBoundary` for isolated error handling.
+`AuthGuard` allows protected routes without a JWT in `local_zero_login` mode. Otherwise it uses the authenticated state, attempting refresh when a refresh token is available before redirecting to `/login`. `RequirePermission` gates UI routes; the backend independently authorizes requests. See the [access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matrix).
 
-### Route-by-Route State Matrix
+Exposure controls can prompt for Owner credentials when the backend returns `403 PASSWORD_REQUIRED_FOR_EXPOSURE`.
 
-| Route | Loading | Error | Empty | Stale/Refetch | Notes |
-|---|---|---|---|---|---|
-| `/login` | N/A — inline "Signing in..." button state | Inline red div (form submit) | N/A — static form | N/A | Inline error is an in-form submit error, not a full-page fetch error — intentional, not ErrorState |
-| `/register` | N/A — inline "Creating account..." button | Inline red div (form submit) | N/A — static form | N/A | Same intentional in-form pattern as `/login` |
-| `/` (index) | `Skeleton` header + dashboard cards | `ErrorState` | `EmptyState` (no servers) | Polls/refetches on navigation | Recent Activity section uses `EmptyState` when no events |
-| `/servers` | `TableSkeleton` (inside body, after PageHeader) | `ErrorState` | `EmptyState` (no servers yet) | TanStack Query refetch | PageHeader rendered unconditionally (reference pattern) |
-| `/servers/create` | Inline "Loading versions..." text for version step | `ErrorState` (failed to load versions) | "No versions available." inline text | N/A — wizard state | Multi-step wizard; loading/empty for versions step use inline text, not skeletons |
-| `/servers/import` | Inline "Scanning..."/"Importing..." button text | Inline red div (scan/import submit) | N/A — static form | N/A | Console-style form; inline errors only, no ErrorState/EmptyState |
-| `/servers/:serverId` | `Skeleton` header + detail cards | `ErrorState` (non-404) | Inline "Server not found" block (404) | Refetch on tab switch | 404 distinguishes a missing record from a backend failure; no EmptyState used |
-| `/backups` | `TableSkeleton` (after PageHeader) | `ErrorState` | `EmptyState` (no backups) | TanStack Query refetch | Filter that matches nothing also falls back to `EmptyState` |
-| `/plugins` | `TableSkeleton` (after server selected) | `ErrorState` | Two `EmptyState` variants: no server selected / no plugins installed | Refetch on server change | Server-gated; empty before a server is chosen |
-| `/plugins/marketplace` | `TableSkeleton` (search + versions) | `ErrorState` (search / versions) | Multiple `EmptyState` (search prompt, zero results, no versions, no servers) | Manual search submit | Multi-stage catalog (search → versions → target server) |
-| `/marketplace` | Same as `/plugins/marketplace` | Same as `/plugins/marketplace` | Same as `/plugins/marketplace` | Same as `/plugins/marketplace` | K5 alias; identical component and behavior |
-| `/settings` | `Skeleton` header + cards | `ErrorState` | `ErrorState` for `!settings` (post-fix `9c4e934`) | TanStack Query refetch | Missing/null payload now renders `ErrorState` — no legitimate empty state for a singleton config |
-| `/settings/api-keys` | `TableSkeleton` (inside body, after PageHeader) | `ErrorState` | `EmptyState` (no API keys) | TanStack Query refetch | PageHeader kept visible during loading (post-fix `564fc0a`) |
-
-The table above covers the primary fetch-driven routes. Guest routes
-(`/setup`, `/invite/:token`) and auth flows (`/login`, `/register`) use
-inline submit forms rather than the shared primitives, as do the
-wizard/console-style flows (`/servers/create`, `/servers/import`). The
-routes covered above that use the shared `ErrorState`/`EmptyState`/
-`TableSkeleton`/`Skeleton` primitives for their fetch-driven states are
-`/`, `/servers`, `/servers/:serverId`, `/backups`, `/plugins`,
-`/plugins/marketplace`, `/marketplace`, `/settings`, `/settings/api-keys`.
-This split informs workstream 2 (shared primitives) but is recorded here as
-an observation only, not a backlog item.
+For token-based setup, see [where to retrieve the setup token](../DEPLOYMENT.md#one-time-setup-token), including the Compose service name.
 
 ### UI Conventions
 
 - **Loading**: Skeleton screens (`Skeleton.tsx`, `TableSkeleton`) — no spinners
-- **Empty**: Helpful message + suggested action (`EmptyState.tsx`)
+- **Empty**: Helpful message + suggested action (`EmptyState` in `components/ui/States.tsx`)
 - **Error**: Error message + retry button (`ErrorBoundary.tsx`)
 - **Mutations**: Toast on success/failure (via TanStack Query callbacks)
 - **Destructive actions**: Confirmation dialog before execution
@@ -204,13 +192,6 @@ an observation only, not a backlog item.
 - **Theme**: Dark/light toggle persisted in localStorage, respects system preference
 
 ## WebSocket Integration
-
-> The frontend WebSocket client and the backend delivery pipeline are both
-> **functional**. Backend gaps K1 (per-channel authorization) and K2 (event
-> dispatch / real-time metrics push) were closed in Phase 3 (commits
-> `b98da77`, `d096f75`, `db1889d`). The client connects, subscribes to active
-> channels, and receives server-push data (state updates, domain events, and
-> batched real-time metrics).
 
 ### Architecture
 
@@ -221,11 +202,11 @@ flowchart TB
     HANDLER --> MANAGER["WebSocketManager<br/>TanStack Query bridge"]
 ```
 
-Connection lifecycle: connect on login → subscribe to channels → disconnect on logout.
+The manager connects for JWT-authenticated or eligible local zero-login sessions and subscribes to active channels.
 
 ### Client (`frontend/src/websocket/client.ts`)
 
-- Connects via `ws://<host>/ws?token=<jwt>` locally, or `wss://<host>/ws?token=<jwt>` behind a TLS-terminating proxy, with the access token as a query parameter
+- Connects to `/ws` with `?token=<access-jwt>` for JWT sessions, or without a token for local zero-login. Use `wss://` remotely and keep the query credential out of [upgrade logs and traces](../API.md#websocket-protocol).
 - Auto-reconnect with exponential backoff: base 1s, max 30s, max 10 retries
 - 30-second ping interval for keepalive
 - `auth_expired` server message triggers immediate disconnect
@@ -235,27 +216,7 @@ Connection lifecycle: connect on login → subscribe to channels → disconnect 
 
 ### Message Protocol
 
-**Server → Client:**
-
-| Type | Purpose |
-|---|---|
-| `state_sync` | Full state replay on reconnect |
-| `state` | Server state change (start/stop/restart) |
-| `metrics` | Single metric sample (tps, players, ram_mb) |
-| `metrics_batch` | Multiple metric samples for chart fill |
-| `event` | Domain event (server created/deleted, backup progress, etc.) |
-| `auth_expired` | Token expired, client must re-authenticate |
-| `error` | Server-side error notification |
-| `pong` | Keepalive response |
-
-**Client → Server:**
-
-| Type | Purpose |
-|---|---|
-| `subscribe` | Subscribe to channel(s) |
-| `unsubscribe` | Unsubscribe from channel(s) |
-| `refresh_token` | Update auth token mid-connection |
-| `ping` | Keepalive |
+See the [API WebSocket protocol](../API.md#websocket-protocol) for wire formats and channel authorization. The `state` and single-sample `metrics` serializer formats are not emitted on the live wire; the server uses `event` and `metrics_batch`. `console` carries server or test output lines; `exec_input` sends input to either target and returns `exec_result` on success. `exec_resize_ack` echoes the dimensions from `exec_resize`; it does not confirm an actual PTY resize.
 
 ### Cache Bridge
 
@@ -276,7 +237,7 @@ Invalidation events are derived from domain event types: `ServerCreated`/`Server
 
 - Valid prefix list (`VALID_CHANNEL_PREFIXES`): `server`, `test`, `backup`, `plugin`, `monitoring`, `metrics`, `auth`, `user`, `provision`, `operation` (matches backend `validate_channel` and authorization sets)
 - Max 50 simultaneous channels
-- Channel format: `<prefix>:<id>` or `<prefix>:*` for wildcard
+- Channel format: `<prefix>:<id>` or `<prefix>:*`; resource streams also use suffixes such as `server:<id>:console`
 - Wildcard, server, backup, plugin, and monitoring helpers for type checking (`isMonitoringChannel` covers both `monitoring:` and `metrics:`)
 
 ## API Client
@@ -286,22 +247,11 @@ Invalidation events are derived from domain event types: `ServerCreated`/`Server
 - Automatic Bearer token injection from `authStore`
 - Auto-refresh on 401 responses (deduplicated via `refreshing` promise guard)
 - Structured error handling: `ApiError` with status, code, message, detail
-- Covers 35+ endpoints across auth, servers, backups, plugins, monitoring, users, settings, software catalog, and schedules
+- Covers the REST surface under `/api/v1/*` across auth, servers, backups, plugins, monitoring, users, settings, software catalog, and schedules
 
-### Metrics snapshot ordering contract
+### Metrics snapshots
 
-`GET /api/v1/monitoring/metrics?server_id=...` (`getMetrics`) returns points in
-**newest-first** order — the backend query orders by `recorded_at DESC`
-(`backend/app/modules/monitoring/infrastructure/repository.py:get_series`).
-
-Consumers MUST NOT assume a fixed index (e.g. `[length - 1]`). The "current"
-value shown in the metric cards is derived in
-`ServerMetricsCharts.tsx` by selecting the point with the greatest `timestamp`
-via `reduce`, which is robust to either ordering. A past bug read
-`metrics[metrics.length - 1]` and displayed the *oldest* point in the window
-(all-zero defaults) instead of the newest live values.
-
-Regression coverage: `frontend/src/server_manager/components/ServerMetricsCharts.test.tsx`.
+The REST metrics endpoint returns newest-first samples. Consumers that also handle WebSocket updates should select the latest point by timestamp rather than by array position.
 
 ## Build Commands
 
@@ -326,7 +276,7 @@ Production builds use `window.location.host` for API and WS URLs.
 
 ## Testing
 
-137 frontend test files on disk (Vitest + jsdom). Test infrastructure:
+See the [testing guide](../testing.md) for frontend test commands and coverage. Test infrastructure:
 - `vitest.config.ts` — jsdom environment, `@/` path alias, globals enabled, `TZ: 'Africa/Cairo'`
 - `test-setup.ts` — jsdom, localStorage mock, matchMedia mock
 - Testing libraries: `@testing-library/react`, `@testing-library/user-event`, `@testing-library/jest-dom`
@@ -335,9 +285,10 @@ Production builds use `window.location.host` for API and WS URLs.
 
 ### CI
 
-Frontend CI (`.github/workflows/frontend-ci.yml`) runs on every push/PR to
-`master` and gates on: `npm run typecheck`, `npm run lint`, `npm test`
-(139 test files), and `npm run build`.
+Frontend checks in `.github/workflows/ci-linux.yml` run on eligible pushes to
+`master` and non-draft pull requests targeting `master`. Docs-only changes
+(Markdown files and paths under `docs/`) do not trigger CI for either event.
+The job gates on `npm run typecheck`, `npm run lint`, `npm test`, and `npm run build`.
 
 Key test areas: `authStore`, `uiStore`, `api.ts`, `wsStore`, `AuthGuard`, `LoginPage`, `Sidebar`, `TopBar`, `AppShell`, `WebSocketManager`, `ServersPage`, `DashboardPage`.
 
@@ -345,12 +296,10 @@ Key test areas: `authStore`, `uiStore`, `api.ts`, `wsStore`, `AuthGuard`, `Login
 
 The application version shown in `SettingsPage` (`{settings.app_name ?? "onx-manager"} {settings.version}`)
 is read from `GET /api/v1/settings` (`version` field), which the backend
-resolves via `backend/app/core/version.py:get_app_version()` from
-`backend/pyproject.toml`. `frontend/package.json` `version` is **build metadata
-only** — it is not the displayed product version (see `docs/VERSIONING.md`).
+resolves via `get_app_version()` from `backend/pyproject.toml`. The `frontend/package.json` version is build metadata only; see the [versioning guide](../VERSIONING.md).
 
 ## Cross-References
 
-- [Architecture](../architecture/ARCHITECTURE.md) — system context, backend module map
+- [Architecture](ARCHITECTURE.md) — system context, backend module map, and [software support](ARCHITECTURE.md#software-support)
 - [API docs](../API.md) — REST endpoints and WebSocket protocol reference
 - [Development guide](../DEVELOPMENT.md) — full setup instructions

@@ -16,11 +16,8 @@ All shared UI components reside in `frontend/src/components/ui/`. They are stric
 | `PageHeader` | `PageHeader.tsx` | Consistent layout header with title, subtitle, breadcrumbs, and right-aligned actions. |
 | `Pagination` | `Pagination.tsx` | Accessible page switcher with Prev/Next buttons, active page indicators, and ellipses. |
 | `Banner` | `Banner.tsx` | Contextual notification bar with success, warning, danger, and info variants. |
-| `Table` | `Table.tsx` | Semantic HTML table (`<table>`, `<thead>`, `<tbody>`, `<tr>`, `<th>`, `<td>`) supporting compact density. |
-| `Tabs` | `Tabs.tsx` | Accessible tab switcher with `role="tablist"`, `role="tab"`, and keyboard navigation. |
 | `Modal` | `Modal.tsx` | Accessible dialog with `role="dialog"`, `aria-modal="true"`, focus trap, and Escape key dismissal. |
 | `ConfirmDialog` | `ConfirmDialog.tsx` | Specialized confirmation modal with danger/warning/info variants and default cancel focus. |
-| `StatCard` | `StatCard.tsx` | Metric summary card displaying value, unit, change indicator, and optional sparkline. |
 | `LoadingBar` | `LoadingBar.tsx` | Indeterminate or progress-driven top loading indicator during asynchronous operations. |
 | `Toaster` | `Toaster.tsx` | Global toast notification container with auto-dismiss and stack management. |
 | `EmptyState` | `States.tsx` | Empty container placeholder with voxel/domain icon, title, description, and action button. |
@@ -28,6 +25,11 @@ All shared UI components reside in `frontend/src/components/ui/`. They are stric
 | `Skeleton` | `States.tsx` | Content placeholder skeleton with subtle pulse animation for loading states. |
 | `ForbiddenState` | `States.tsx` | 403 Forbidden screen informing users of insufficient permissions. |
 | `Icon` | `Icon.tsx` | Centralized SVG icon component with 40+ curated icons, including custom domain voxel icons. |
+| `HashBadge` | `HashBadge.tsx` | Monospace short-hash badge with optional click-to-copy of the full value. |
+| `RouteFallback` | `RouteFallback.tsx` | Lazy-route suspense fallback with a polite `role="status"` loading indicator. |
+| `SearchInput` | `SearchInput.tsx` | Search field with loading state, clear button, and default/terminal variants. |
+| `SidePanel` | `SidePanel.tsx` | Non-blocking right-hand panel with focus handling, scroll lock, and desktop content shift. |
+| `ViewModeToggle` | `ViewModeToggle.tsx` | Grid/list view switch with optional `localStorage` persistence. |
 
 ---
 
@@ -46,8 +48,8 @@ import { Button, IconButton } from "@/components/ui/Button";
 // Accessible icon-only button
 <IconButton icon="settings" aria-label="Open server settings" onClick={openSettings} />
 ```
-- **Variants**: `primary`, `secondary`, `danger`, `ghost`.
-- **Sizes**: `sm` (32px), `md` (40px), `lg` (48px).
+- **Variants**: `primary`, `secondary`, `outline`, `danger`, `ghost`.
+- **Sizes**: `xs`, `sm`, `md`, `lg`.
 - **Accessibility**: Includes `:focus-visible` ring with `var(--border-focus)`. `IconButton` mandates `aria-label`.
 
 ---
@@ -78,11 +80,11 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
   |---|---|---|---|
   | `open` | `boolean` | **Required** | Controls dialog visibility and mounts/unmounts the modal container. |
   | `onClose` | `() => void` | **Required** | Callback triggered on Escape, close button click, or backdrop click. |
-  | `title` | `ReactNode` | `undefined` | Header title string or element linked via `aria-labelledby`. |
-  | `description` | `ReactNode` | `undefined` | Subtitle description linked via `aria-describedby`. |
+  | `title` | `ReactNode` | `undefined` | Heading text or element. A string also provides the dialog's accessible name; for non-string titles, supply `ariaLabel` to avoid the fallback name `"Dialog"`. |
+  | `description` | `ReactNode` | `undefined` | Optional subtitle shown below the heading. |
   | `children` | `ReactNode` | **Required** | Dialog content and body controls. |
   | `footer` | `ReactNode` | `undefined` | Dialog footer containing primary/secondary actions. |
-  | `size` | `"sm" \| "md" \| "lg" \| "xl" \| "2xl"` | `"md"` | Max width constraint (`sm` max-w-sm, `md` max-w-md, `lg` max-w-lg, `xl` max-w-2xl, `2xl` max-w-3xl). |
+  | `size` | `"sm" \| "md" \| "lg" \| "xl" \| "2xl" \| "full"` | `"md"` | Max width constraint from `max-w-sm` through `max-w-4xl`. |
   | `closeOnBackdrop` | `boolean` | `true` | When `true`, clicking the backdrop invokes `onClose`. Set to `false` for multi-field forms or destructive flows where an accidental backdrop click would discard uncommitted user inputs. |
   | `closeOnEscape` | `boolean` | `true` | When `true`, pressing Escape key triggers `onClose`. Set to `false` (e.g. `closeOnEscape={!isPending}`) during active async mutations to guard against dismissal while an operation is in flight. |
   | `closeButtonAriaLabel`| `string` | `"Close dialog"` | Accessible name for the header close icon button (`aria-label`). |
@@ -95,7 +97,7 @@ When a mutation or asynchronous action is in-flight within a modal:
 1. **Escape Guard**: Set `closeOnEscape={!isPending}` (or `!isSubmitting`). Pressing Escape while a mutation is running must be ignored.
 2. **Backdrop Guard**: Set `closeOnBackdrop={!isPending}`. Clicking the backdrop while a mutation is running must not dismiss the modal.
 3. **Action Button Guard**: Disable cancel, close, and submit buttons (`disabled={isPending}`).
-4. **Header Close Button**: The header close button is disabled when `closeOnEscape` or `closeOnBackdrop` is guarded.
+4. **Header Close Button**: Set `showCloseButton={!isPending}`. Escape and backdrop guards do not disable the header button.
 
 #### Overlay Migration Protocol
 To migrate an ad-hoc overlay onto the `Modal` primitive:
@@ -132,41 +134,7 @@ import { StatusBadge } from "@/components/ui/StatusBadge";
 
 ---
 
-### 4. `Table`
-```tsx
-import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from "@/components/ui/Table";
-
-<Table density="compact">
-  <TableHeader>
-    <TableRow>
-      <TableHead>Server Name</TableHead>
-      <TableHead>Software</TableHead>
-      <TableHead>Port</TableHead>
-      <TableHead className="text-right">Actions</TableHead>
-    </TableRow>
-  </TableHeader>
-  <TableBody>
-    {servers.map((s) => (
-      <TableRow key={s.id}>
-        <TableCell className="font-medium text-text-primary">{s.name}</TableCell>
-        <TableCell>{s.loader}</TableCell>
-        <TableCell>{s.port}</TableCell>
-        <TableCell className="text-right">...</TableCell>
-      </TableRow>
-    ))}
-  </TableBody>
-</Table>
-```
-- **Density**: Supports `density="compact"` (32px row height) and `density="comfortable"` (48px row height).
-- **Semantics & Accessibility**:
-  - Uses standard HTML table tags (`<table>`, `<thead>`, `<tbody>`, `<tr>`, `<th>`, `<td>`).
-  - All header cells include `scope="col"`.
-  - Sortable headers expose `aria-sort="ascending" | "descending"` when active, and `aria-sort="none"` when inactive.
-  - Sortable headers are fully keyboard operable (`tabIndex={0}`, toggling sort on `Enter` and `Space`) with `:focus-visible` ring indicators. Non-sortable headers omit `tabIndex` and `aria-sort`.
-
----
-
-### 5. `Pagination`
+### 4. `Pagination`
 ```tsx
 import { Pagination } from "@/components/ui/Pagination";
 
@@ -182,29 +150,7 @@ import { Pagination } from "@/components/ui/Pagination";
 
 ---
 
-### 6. `Tabs`
-```tsx
-import { Tabs } from "@/components/ui/Tabs";
-
-<Tabs
-  value={activeTab}
-  onChange={setActiveTab}
-  items={[
-    { id: "overview", label: "Overview", icon: "dashboard" },
-    { id: "files", label: "Files", icon: "folder", count: 12 },
-    { id: "settings", label: "Settings", icon: "settings" },
-  ]}
-/>
-```
-- **Accessibility & Keyboard Navigation**:
-  - Encapsulated in container with `role="tablist"` and configurable `ariaLabel`.
-  - Individual tabs render `role="tab"` with `aria-selected` and roving `tabIndex` (`0` for selected tab, `-1` for unselected tabs).
-  - Fully keyboard operable: `ArrowRight` and `ArrowLeft` cycle between enabled tabs; `Home` and `End` jump directly to the first and last enabled tab.
-  - Omit dangling `aria-controls` references when consumer views manage their own panel transitions without coordinated ID tokens.
-
----
-
-### 7. `States` (`EmptyState`, `ErrorState`, `Skeleton`, `ForbiddenState`)
+### 5. `States` (`EmptyState`, `ErrorState`, `Skeleton`, `ForbiddenState`)
 ```tsx
 import { EmptyState, ErrorState, Skeleton, ForbiddenState } from "@/components/ui/States";
 
@@ -231,7 +177,7 @@ import { EmptyState, ErrorState, Skeleton, ForbiddenState } from "@/components/u
 
 ---
 
-### 7. `Icon` & Domain Icons
+### 6. `Icon` & Domain Icons
 ```tsx
 import { Icon } from "@/components/ui/Icon";
 

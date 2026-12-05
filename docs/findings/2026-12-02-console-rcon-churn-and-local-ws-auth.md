@@ -31,4 +31,4 @@ During live testing on a running Purpur Docker container in loopback `local` zer
 - Reused per-server `PersistentRCONClient` instances in `DockerProvider._rcon_clients` with credential-change invalidation and deterministic teardown on `start()` / `stop()` / `destroy()` / `_evict_rcon_state()`.
 - Released the SQLAlchemy `AsyncSession` in `_SendConsoleCommandImpl.handle()` before executing RCON network I/O.
 - Populated `live_ctx` via `load_user_model_with_roles()` + `load_user_auth_context()` (with a verified loopback fallback) in `websocket_endpoint()` before `handler.handle(...)`, while preserving fail-closed `WS_1008_POLICY_VIOLATION` rejection for non-loopback or spoofed connections.
-- Verified with `backend/tests/servers/test_console_rcon.py` and `backend/tests/realtime/test_websocket.py` (commit `e672bba`).
+- Verified with the console RCON and WebSocket regression tests.

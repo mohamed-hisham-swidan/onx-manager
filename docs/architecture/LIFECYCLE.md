@@ -1,6 +1,5 @@
 # Server Lifecycle State Machine
 
-**Status:** Living Reference (Synchronized with live codebase)  
 **Aggregate Root:** `Server` (`backend/app/modules/server/domain/aggregate.py`)  
 **Total States:** 10 `ServerStatus` states
 
@@ -12,18 +11,24 @@
 |---|---|---|
 | `CREATED` | `"created"` | Server record created in database; files provisioned on disk, ready to start. |
 | `PROVISIONING` | `"provisioning"` | Asynchronous Forge/NeoForge auto-installer running in background. |
-| `PROVISIONING_FAILED` | `"provisioning_failed"` | Auto-installation encountered error (transient network failure, corrupt download, or bad installer). |
-| `BROKEN` | `"broken"` | Installation or integrity validation failed; the server requires repair or reinstall. |
-| `STARTING` | `"starting"` | Launch command executed; supervisor waiting for port bind and "Done (" console confirmation. |
-| `RUNNING` | `"running"` | Process active, port bound, heartbeat verified by `RuntimeSupervisor`. |
-| `STOPPING` | `"stopping"` | Graceful `/stop` command issued; waiting for process exit within timeout. |
-| `STOPPED` | `"stopped"` | Process terminated cleanly; all OS resources released. |
-| `CRASHED` | `"crashed"` | Process died unexpectedly, PID lost, or heartbeat verification failed. |
+| `PROVISIONING_FAILED` | `"provisioning_failed"` | The background installer failed without invalidating the server record; retryability is recorded separately. |
+| `BROKEN` | `"broken"` | Installation or integrity validation failed fatally; the server requires repair or reinstall. |
+| `STARTING` | `"starting"` | The Docker container has been launched; startup readiness is still being checked. |
+| `RUNNING` | `"running"` | The Minecraft server has passed startup readiness or was recovered as running by reconciliation. |
+| `STOPPING` | `"stopping"` | A stop is in progress; the panel is waiting for the container to exit. |
+| `STOPPED` | `"stopped"` | No active runtime; the container stopped cleanly or the panel reconciled it as stopped. |
+| `CRASHED` | `"crashed"` | The panel detected an abnormal container exit or provider failure and recorded diagnostics when available. |
 | `RESTORING` | `"restoring"` | Backup restore in progress; resolves to `STOPPED` on success or `BROKEN` on failure. |
+
+Container liveness comes from Docker rather than a host PID. While the backend is running, its supervisor checks the container and uses startup logs and crash reports to determine readiness; a delayed boot can also be verified with a Server List Ping. A running container can therefore remain `STARTING`. On backend restart, reconciliation checks Docker state and can reattach supervision to a live container.
+
+See [Providers](PROVIDERS.md) for Docker status and RCON behavior and [Provisioning](PROVISIONING.md) for installer behavior.
 
 ---
 
 ## 2. State Transition Diagram
+
+This diagram shows permitted aggregate transitions. A permitted edge does not imply that every API command can trigger it.
 
 ```mermaid
 stateDiagram-v2
@@ -32,8 +37,8 @@ stateDiagram-v2
     CREATED --> PROVISIONING : Auto-install
     CREATED --> BROKEN : Validation failure
     CREATED --> RESTORING : Restore
-    PROVISIONING --> CREATED : Cancel
-    PROVISIONING --> STARTING : Install complete
+    PROVISIONING --> CREATED : Install complete or cancel
+    PROVISIONING --> STARTING : Begin start
     PROVISIONING --> BROKEN : Install failure
     PROVISIONING --> PROVISIONING_FAILED : Fail
     PROVISIONING_FAILED --> PROVISIONING : Retry
@@ -43,11 +48,11 @@ stateDiagram-v2
     BROKEN --> CREATED : Reset
     BROKEN --> PROVISIONING : Reinstall
     STARTING --> RUNNING : Ready
-    STARTING --> CRASHED : Process loss
+    STARTING --> CRASHED : Abnormal container exit or provider failure
     STARTING --> STOPPING : Stop
     STARTING --> STOPPED : Exit
     RUNNING --> STOPPING : Stop
-    RUNNING --> CRASHED : Unexpected death
+    RUNNING --> CRASHED : Abnormal container exit or provider failure
     RUNNING --> STOPPED : Exit
     STOPPING --> STOPPED : Exit
     STOPPING --> CRASHED : Failure

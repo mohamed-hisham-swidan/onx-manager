@@ -9,7 +9,7 @@ Thanks for your interest in contributing to ONX Manager! This guide covers the d
 1. Fork the repository and clone your fork.
 2. Run `./scripts/bootstrap` to set up the environment (venv, dependencies, migrations), or follow [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 3. Start the dev environment via `python3 launcher.py --dev` (or run backend `uvicorn` + frontend `npm run dev` directly).
-4. Read [docs/architecture/ARCHITECTURE.md](docs/architecture/ARCHITECTURE.md) and [docs/reference/dependency-graph.md](docs/reference/dependency-graph.md) before making cross-module changes.
+4. Read the [System Architecture](docs/architecture/ARCHITECTURE.md) before making cross-module changes.
 
 ---
 
@@ -74,18 +74,7 @@ Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `perf`, `style`, `ci`
 
 ## Quality Gates
 
-Before submitting a PR, verify all of the following:
-
-| Gate | Command | Requirement |
-|---|---|---|
-| Version Propagation | `python3 scripts/check-version-propagation` | All versions match `0.1.0` |
-| Database Revision | `python3 scripts/check-db-revision` | Database matches compatible head `b1e2100000035` |
-| Backend Lint Baseline | `python3 scripts/check-ruff-baseline` | Zero new violations beyond baseline |
-| Route/Permission Contract | `python3 scripts/check-route-contract` | 219 / 219 routes match `contracts/permissions.yaml` |
-| PowerShell UTF-8 BOM | `python3 scripts/check-ps1-bom` | All `.ps1` scripts have valid UTF-8 BOM |
-| Stray DB Check | `python3 scripts/check-stray-db` | No stray SQLite `.db` files at repo root or backend root |
-| Backend Tests | `cd backend && pytest` | All tests passing (`cd backend && .venv/bin/pytest tests/ -q`) |
-| Frontend Quality | `cd frontend && npm run typecheck && npm run lint && npm test && npm run build` | Typecheck, lint (0 warnings), tests, and production build passing |
+Use the [Testing Guide](docs/testing.md) for the six repository CI gates and the backend, frontend, and desktop checks. Run the checks for the code you changed before submitting a PR.
 
 ### PR Checklist
 
