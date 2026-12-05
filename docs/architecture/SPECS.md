@@ -143,7 +143,7 @@ Backend dev dependencies (`[project.optional-dependencies].dev`):
 backend/
 ├── app/
 │   ├── api/v1/
-│   │   ├── routers/          # 19 REST router files (219 live routes + WebSocket; 219/219 contract gate)
+│   │   ├── routers/          # 20 REST router files (218 HTTP + /ws; 219/219 contract gate)
 │   │   └── schemas/          # Pydantic response/request models
 │   ├── core/                 # settings, version, exceptions, buses, security, allowlist, host_state, container_hardening
 │   ├── modules/              # 13 DDD modules (server, versioning, activity, exposure,
@@ -318,7 +318,7 @@ API.md, DEPLOYMENT.md, DEVELOPMENT.md, README.md, VERSIONING.md, getting-started
 | Source files (backend + frontend) | **1,198** |
 | Python files / lines | 875 / 232,768 |
 | TS+TSX files / lines | 322 / 76,155 (+ 1 CSS file, 835 lines) |
-| REST endpoints / live routes | 219 live routes (19 router files + app routes; 219/219 contract gate) |
+| REST endpoints / live routes | 219 live routes (218 HTTP + `/ws`; 20 router files plus app routes; 219/219 contract gate) |
 | Alembic revisions | 55 (head `b1e2100000035`) |
 | DB tables | 56 ORM tables (`__tablename__`; 62 SQLite user tables) |
 | CI workflows | 4 unified platform gates (`ci-linux`, `ci-windows`, `ci-macos`, `ci-docker`) |

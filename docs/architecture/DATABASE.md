@@ -239,29 +239,30 @@ Introduced in `b1e2100000001` through `b1e2100000006`:
 
 ## Entity-Relationship Summary
 
-```
-servers 1──* backup_jobs
-servers 1──* plugins
-servers 1──* metric_points
-servers 1──* alert_rules
-servers 1──* server_memberships   (user_id + server_id + role)
-servers 1──* server_branches
-servers 1──* server_commits
-servers 1──* server_tags
-servers 1──* server_materializations
-servers 1──* server_import_reviews
-servers 1──* server_test_definitions
-servers 1──* server_runtimes
-servers 1──* server_test_runs
-users   1──* api_keys
-users   1──* refresh_tokens
-users   *──* roles        (via user_roles)
-users   1──* server_memberships
-users   1──* invitations   (issued invitations; token_hash unique)
-servers 1──0..* invitations (server_id nullable, for server-scoped invites)
-server_commits 1──* server_commit_parents
-server_runtimes 1──0..1 server_test_runs
-server_test_definitions 1──* server_test_runs
+```mermaid
+erDiagram
+    servers ||--o{ backup_jobs : "backup_jobs"
+    servers ||--o{ plugins : "plugins"
+    servers ||--o{ metric_points : "metric_points"
+    servers ||--o{ alert_rules : "alert_rules"
+    servers ||--o{ server_memberships : "server_id + role"
+    servers ||--o{ server_branches : "server_branches"
+    servers ||--o{ server_commits : "server_commits"
+    servers ||--o{ server_tags : "server_tags"
+    servers ||--o{ server_materializations : "materializations"
+    servers ||--o{ server_import_reviews : "import_reviews"
+    servers ||--o{ server_test_definitions : "test_definitions"
+    servers ||--o{ server_runtimes : "runtimes"
+    servers ||--o{ server_test_runs : "test_runs"
+    users ||--o{ api_keys : "api_keys"
+    users ||--o{ refresh_tokens : "refresh_tokens"
+    users }o--o{ roles : "user_roles"
+    users ||--o{ server_memberships : "user_id + role"
+    users ||--o{ invitations : "issued invitations"
+    servers |o--o{ invitations : "server-scoped (nullable)"
+    server_commits ||--o{ server_commit_parents : "parents"
+    server_runtimes |o--o{ server_test_runs : "runtime (nullable)"
+    server_test_definitions ||--o{ server_test_runs : "defines"
 ```
 
 ## Migration Strategy

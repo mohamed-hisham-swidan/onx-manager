@@ -4,34 +4,20 @@ The runtime system manages Minecraft server lifecycle, supervision, state reconc
 
 ## Architecture
 
-```
-                   ┌──────────────────────────┐
-                   │   RuntimeOwnershipManager  │
-                   │  (conflict detection &     │
-                   │   resource claiming)       │
-                   └──────────┬───────────────┘
-                              │ discover/claim
-                              v
-┌──────────────┐    ┌──────────────────┐    ┌──────────────────┐
-│   Commands   │───>│ RuntimeSupervisor │───>│  ServerProvider  │
-│ (start/stop/ │    │ (per-server async │    │ (local/docker/   │
-│  restart)    │    │  heartbeat loop)  │    │  ssh/cloud)      │
-└──────────────┘    └────────┬─────────┘    └──────────────────┘
-                    │  crash detection
-                    v
-                     ┌───────────────────────┐
-                     │   ReconciliationEngine │
-                     │  (DB ↔ OS state fixer, │
-                     │   orphan cleanup)      │
-                     └───────────────────────┘
-                              │ filesystem drift
-                              v
-                     ┌──────────────────────────┐
-                     │ FilesystemReconciliation │
-                     │ (DB ↔ disk sync,         │
-                     │  auto-import,            │
-                     │  stale record cleanup)    │
-                     └──────────────────────────┘
+```mermaid
+flowchart TB
+    OWN["RuntimeOwnershipManager<br/>conflict detection · resource claiming"]
+    CMD["Commands<br/>start · stop · restart"]
+    SUP["RuntimeSupervisor<br/>per-server async heartbeat loop"]
+    PROV["ServerProvider<br/>Docker · SSH"]
+    REC["ReconciliationEngine<br/>DB ↔ OS state fixer · orphan cleanup"]
+    FS["FilesystemReconciliation<br/>DB ↔ disk sync · auto-import · stale cleanup"]
+
+    OWN -->|"discover / claim"| CMD
+    CMD --> SUP
+    SUP --> PROV
+    SUP -->|"crash detection"| REC
+    REC -->|"filesystem drift"| FS
 ```
 
 ## Components

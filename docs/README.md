@@ -14,7 +14,7 @@ Welcome to the ONX Manager documentation (`v0.1.0`). Every active guide, archite
 | [Development Guide](DEVELOPMENT.md) | Local development workflow, `launcher.py`, preflight scripts, and troubleshooting. |
 | [Testing Guide](testing.md) | Backend (`pytest`) & frontend (`vitest`) suites and the 6 CI quality gates. |
 | [Current System State](current-state.md) | Live v0.1.0 schema (`b1e2100000035`), exposure, Git & Versioning, Change Version, and modpacks summary. |
-| [REST & WebSocket API](API.md) | API reference across 19 router files (219 live routes) and `/ws` WebSocket protocols. |
+| [REST & WebSocket API](API.md) | API reference across 20 router files (219 live routes) and `/ws` WebSocket protocols. |
 | [Versioning Policy](VERSIONING.md) | SemVer 2.0.0 rules, single source of truth (`0.1.0`), and fail-closed DB compatibility floor (`b1e2100000035`). |
 | [Roadmap](roadmap/ROADMAP.md) | Public post-launch roadmap placeholder. |
 
@@ -58,7 +58,7 @@ Welcome to the ONX Manager documentation (`v0.1.0`). Every active guide, archite
 | Document | Purpose |
 |---|---|
 | [Reference Portal](reference/README.md) | Index of live subsystem registries. |
-| [System Module Map](reference/module-map.md) | Directory map of 13 DDD modules, 19 REST router files (219 routes), and 23 routed frontend pages. |
+| [System Module Map](reference/module-map.md) | Directory map of 13 DDD modules, 20 REST router files (219 routes), and 23 routed frontend pages. |
 | [Domain Event Catalog](reference/event-catalog.md) | 87 domain event classes across 9 bounded contexts. |
 | [Dependency Graph](reference/dependency-graph.md) | Layering rules and hexagonal boundary constraints. |
 | [Contract Registry](reference/contract-registry.md) | Route permission contracts (`contracts/permissions.yaml`) and JSON/YAML schemas. |

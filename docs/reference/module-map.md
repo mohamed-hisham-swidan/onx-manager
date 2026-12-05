@@ -26,7 +26,7 @@
 
 ---
 
-## 2. API Routers (`backend/app/api/v1/routers/` — 19 Router Files)
+## 2. API Routers (`backend/app/api/v1/routers/` — 20 Router Files)
 
 | Router | Prefix | Responsibility |
 |---|---|---|
@@ -36,6 +36,7 @@
 | `invites.py` | `/api/v1/invites` | User invitation creation, token redemption, invite revocation |
 | `setup.py` | `/api/v1/setup` | First-run owner bootstrap, system initialization guard |
 | `servers.py` | `/api/v1/servers` | Server CRUD, mode, start/stop/restart/kill, console tail, command execution, retry-provisioning |
+| `conversion.py` | `/api/v1/servers/{id}/convert` | Simple ↔ Advanced mode conversion |
 | `software.py` | `/api/v1/software` | Minecraft server software list, version discovery, download metadata |
 | `plugins.py` | `/api/v1/servers/{id}/plugins` & `/api/v1/plugins` | Installed plugin management, enable/disable, local JAR install/uninstall |
 | `marketplace.py` | `/api/v1/marketplace` | Global & server-scoped plugin search, project details, version listing, Modrinth install |
@@ -48,7 +49,7 @@
 | `operations.py` | `/api/v1/operations` | Multi-step operation creation, status inspection, cooperative cancel, and retry |
 | `schedules.py` | `/api/v1/schedules` | Automated scheduled tasks (backups, restarts, commands) |
 | `settings.py` | `/api/v1/settings` | Live application settings inspection, runtime config updates, encrypted panel integration secrets |
-| `versioning.py` | `/api/v1/servers/{id}/versioning`, `/api/v1/servers/{id}/convert/*` & `/api/v1/webhooks/github` | Branches, protection, commits, merge, diff, tags, refresh/rollback, vaults, branch runtimes, data templates, Simple ↔ Advanced conversion, GitHub sync & webhook ingress, tests |
+| `versioning.py` | `/api/v1/servers/{id}/versioning` & `/api/v1/webhooks/github` | Branches, protection, commits, merge, diff, tags, refresh/rollback, vaults, branch runtimes, data templates, GitHub sync & webhook ingress, tests |
 
 *Total live routes: 219 across all routers + system/app routes (`/ws`, `/health`, `/metrics`, `/.well-known/jwks.json`, OpenAPI). Verified by `./scripts/check-route-contract` (219/219 PASS).*
 

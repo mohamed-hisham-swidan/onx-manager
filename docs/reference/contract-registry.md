@@ -9,7 +9,7 @@
 
 | Contract ID | Name | File Path | Scope & Purpose |
 |---|---|---|---|
-| **C-001** | `permissions.yaml` | `contracts/permissions.yaml` | Comprehensive RBAC/ABAC route contract mapping 219 live routes to roles & scopes across 19 router files. |
+| **C-001** | `permissions.yaml` | `contracts/permissions.yaml` | Comprehensive RBAC/ABAC route contract mapping 219 live routes to roles & scopes across 20 router files. |
 | **C-002** | `api.yaml` | `contracts/api.yaml` | OpenAPI contract specification outline for API v1. |
 | **C-003** | `events.yaml` | `contracts/events.yaml` | Domain event schema definitions and payload versioning. |
 | **C-004** | `plugin.yaml` | `contracts/plugin.yaml` | Plugin manifest contract and JSON-RPC subprocess bridge interface. |

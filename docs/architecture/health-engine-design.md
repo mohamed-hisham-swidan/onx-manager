@@ -23,50 +23,33 @@ The design introduces **one new aggregate** (`HealthStatus`), **five value objec
 
 ## 2. High-Level Architecture
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                     DISCOVERY & REGISTRATION                     │
-│  ┌────────────┐    ┌──────────────┐    ┌──────────────────┐     │
-│  │ Discovery  │───▶│ Registration │───▶│ Server Created   │     │
-│  │ Engine     │    │ Engine       │    │ (domain event)   │     │
-│  └────────────┘    └──────────────┘    └──────────────────┘     │
-└─────────────────────────────────────────────────────────────────┘
-                            │
-                            ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                       VALIDATION LAYER                          │
-│  ┌──────────────────┐    ┌───────────────┐    ┌───────────┐    │
-│  │ Integrity        │───▶│ Environment   │───▶│ Startup   │    │
-│  │ Validator        │    │ Scanner       │    │ Guard     │    │
-│  └──────────────────┘    └───────────────┘    └───────────┘    │
-└─────────────────────────────────────────────────────────────────┘
-                            │
-                            ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    RUNTIME MONITORING                           │
-│  ┌────────────────┐    ┌───────────────┐    ┌──────────────┐   │
-│  │ Runtime        │───▶│ Health        │───▶│ Notification │   │
-│  │ Monitor        │    │ Calculator    │    │ Engine       │   │
-│  └────────────────┘    └───────────────┘    └──────────────┘   │
-└─────────────────────────────────────────────────────────────────┘
-                            │
-                            ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                     CRASH & DIAGNOSTICS                         │
-│  ┌──────────────┐    ┌───────────────┐    ┌──────────────┐     │
-│  │ Evidence     │───▶│ Crash         │───▶│ Diagnostics  │     │
-│  │ Collector    │    │ Analyzer      │    │ Repository   │     │
-│  └──────────────┘    └───────────────┘    └──────────────┘     │
-└─────────────────────────────────────────────────────────────────┘
-                            │
-                            ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                   HEALTH PROJECTION                             │
-│  ┌──────────────┐    ┌───────────────┐    ┌──────────────┐     │
-│  │ Health       │───▶│ Health        │───▶│ Frontend     │     │
-│  │ Timeline     │    │ Reports       │    │ Projection   │     │
-│  └──────────────┘    └───────────────┘    └──────────────┘     │
-└─────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph S1["DISCOVERY & REGISTRATION"]
+        direction LR
+        D1["Discovery Engine"] --> D2["Registration Engine"] --> D3["Server Created<br/>(domain event)"]
+    end
+    subgraph S2["VALIDATION LAYER"]
+        direction LR
+        V1["Integrity Validator"] --> V2["Environment Scanner"] --> V3["Startup Guard"]
+    end
+    subgraph S3["RUNTIME MONITORING"]
+        direction LR
+        R1["Runtime Monitor"] --> R2["Health Calculator"] --> R3["Notification Engine"]
+    end
+    subgraph S4["CRASH & DIAGNOSTICS"]
+        direction LR
+        C1["Evidence Collector"] --> C2["Crash Analyzer"] --> C3["Diagnostics Repository"]
+    end
+    subgraph S5["HEALTH PROJECTION"]
+        direction LR
+        P1["Health Timeline"] --> P2["Health Reports"] --> P3["Frontend Projection"]
+    end
+
+    D3 --> V1
+    V3 --> R1
+    R3 --> C1
+    C3 --> P1
 ```
 
 ---
@@ -544,203 +527,96 @@ The design introduces **one new aggregate** (`HealthStatus`), **five value objec
 
 ### 4.1 Server Discovery → Registration → Validation
 
-```
-Filesystem timer tick
-        │
-        ▼
-Discovery Engine scans root directories
-        │
-        ├── No new directories ──▶ sleep until next tick
-        │
-        └── New directory found
-                │
-                ▼
-        Determine server type (heuristics)
-                │
-                ▼
-        Check against registered servers
-                │
-                ├── Already registered ──▶ skip
-                │
-                └── New ──▶ emit ServerDiscoveredEvent
-                                │
-                                ▼
-                Registration Engine (subscribes)
-                        │
-                        ▼
-                Create Server aggregate
-                        │
-                        ▼
-                Persist via ServerRepository
-                        │
-                        ▼
-                Emit ServerCreatedEvent
-                        │
-                        ▼
-                Integrity Validator (triggered)
-                        │
-                        ▼
-                Run integrity checks (full scope)
-                        │
-                        ├── All pass ──▶ emit IntegrityCheckPassedEvent
-                        │                       │
-                        │                       ▼
-                        │               Server READY for start
-                        │
-                        └── Failures ──▶ emit IntegrityCheckFailedEvent
-                                          │
-                                          ▼
-                                  Server REGISTERED but BROKEN
-                                    (operator notified)
+```mermaid
+flowchart TD
+    TICK["Filesystem timer tick"] --> SCAN["Discovery Engine scans root directories"]
+    SCAN --> NEW{"New directory found?"}
+    NEW -->|"no"| SLEEP["Sleep until next tick"]
+    NEW -->|"yes"| TYPE["Determine server type (heuristics)"]
+    TYPE --> REGISTERED{"Already registered?"}
+    REGISTERED -->|"yes"| SKIP["Skip"]
+    REGISTERED -->|"no"| DISCOVERED["Emit ServerDiscoveredEvent"]
+    DISCOVERED --> REGENG["Registration Engine (subscribes)"]
+    REGENG --> AGG["Create Server aggregate"]
+    AGG --> PERSIST["Persist via ServerRepository"]
+    PERSIST --> CREATED["Emit ServerCreatedEvent"]
+    CREATED --> VALIDATOR["Integrity Validator (triggered)"]
+    VALIDATOR --> CHECKS["Run integrity checks (full scope)"]
+    CHECKS --> RESULT{"All checks pass?"}
+    RESULT -->|"yes"| PASSED["Emit IntegrityCheckPassedEvent"]
+    PASSED --> READY["Server READY for start"]
+    RESULT -->|"no"| FAILED["Emit IntegrityCheckFailedEvent"]
+    FAILED --> BROKEN["Server REGISTERED but BROKEN<br/>(operator notified)"]
 ```
 
 ### 4.2 Start Request → Pre-flight → Running
 
-```
-Operator requests start (command)
-        │
-        ▼
-Start Command Handler
-        │
-        ▼
-Startup Guard (inserted before existing start logic)
-        │
-        ├── Run Integrity Validator (quick scope)
-        │       │
-        │       └── Result
-        │
-        ├── Run Environment Scanner
-        │       │
-        │       └── Result
-        │
-        ├── Check port availability
-        │
-        ├── BLOCKED ──▶ emit StartupValidationBlockedEvent
-        │                   │
-        │                   ▼
-        │               Command returns failure
-        │               (server NOT started)
-        │
-        └── PASSED ──▶ emit StartupValidationPassedEvent
-                            │
-                            ▼
-                    Existing StartServerHandler proceeds
-                            │
-                            ▼
-                    provider.start()
-                            │
-                            ▼
-                    Runtime Monitor begins (extended supervisor)
-                            │
-                            ▼
-                    Health Calculator receives "starting" signals
-                            │
-                            ▼
-                    HealthStatus becomes PENDING → HEALTHY
+```mermaid
+flowchart TD
+    OP["Operator requests start (command)"] --> HANDLER["Start Command Handler"]
+    HANDLER --> GUARD["Startup Guard<br/>(inserted before existing start logic)"]
+    GUARD --> INTEGRITY["Run Integrity Validator (quick scope)"]
+    INTEGRITY --> ENV["Run Environment Scanner"]
+    ENV --> PORT["Check port availability"]
+    PORT --> BLOCKED{"Startup validation blocked?"}
+    BLOCKED -->|"yes"| BLOCK_EVENT["Emit StartupValidationBlockedEvent"]
+    BLOCK_EVENT --> FAILURE["Command returns failure<br/>(server NOT started)"]
+    BLOCKED -->|"no"| PASSED["Emit StartupValidationPassedEvent"]
+    PASSED --> START["Existing StartServerHandler proceeds"]
+    START --> PROVIDER["provider.start()"]
+    PROVIDER --> MONITOR["Runtime Monitor begins<br/>(extended supervisor)"]
+    MONITOR --> CALC["Health Calculator receives starting signals"]
+    CALC --> STATUS["HealthStatus becomes PENDING → HEALTHY"]
 ```
 
 ### 4.3 Runtime → Health Monitoring
 
-```
-Runtime Monitor loop (every N seconds)
-        │
-        ├── Check process alive (existing)
-        ├── Check port listening
-        ├── Read latest.log tail (new)
-        ├── Sample process resource usage (new)
-        │
-        ▼
-        Emit RuntimeHealthSignalEvent
-                │
-                ▼
-        Health Calculator
-                │
-                ├── Sliding window (last 5 min)
-                ├── Weight by recency
-                ├── Apply thresholds
-                │
-                ├── No change ──▶ no event
-                │
-                └── Status changed ──▶ emit HealthStatusChangedEvent
-                                            │
-                                            ▼
-                                    Health Timeline (record)
-                                            │
-                                            ▼
-                                    Notification Engine
-                                            │
-                                            ▼
-                                    WebSocket → Frontend
+```mermaid
+flowchart TD
+    LOOP["Runtime Monitor loop<br/>(every N seconds)"] --> CHECKS["Check process alive (existing)<br/>Check port listening<br/>Read latest.log tail (new)<br/>Sample process resource usage (new)"]
+    CHECKS --> SIGNAL["Emit RuntimeHealthSignalEvent"]
+    SIGNAL --> CALC["Health Calculator"]
+    CALC --> WINDOW["Sliding window (last 5 min)<br/>Weight by recency<br/>Apply thresholds"]
+    WINDOW --> CHANGE{"Status changed?"}
+    CHANGE -->|"no"| NOEVENT["No event"]
+    CHANGE -->|"yes"| CHANGED["Emit HealthStatusChangedEvent"]
+    CHANGED --> TIMELINE["Health Timeline (record)"]
+    TIMELINE --> NOTIFY["Notification Engine"]
+    NOTIFY --> WS["WebSocket → Frontend"]
 ```
 
 ### 4.4 Crash → Evidence → Classification → Health Update
 
-```
-Supervisor detects process loss
-        │
-        ▼
-        provider.collect_diagnostics() (existing)
-        │
-        ▼
-        Server.crash() (existing — records exit_code + last_log_lines)
-        │
-        ▼
-        Emit ServerCrashedEvent (existing)
-                │
-                ▼
-        Crash Handler (new)
-                │
-                ├── Trigger Evidence Collector
-                │       │
-                │       ├── Read latest.log tail
-                │       ├── Read crash-reports
-                │       ├── Capture system state snapshot
-                │       └── Collect provider diagnostics
-                │               │
-                │               ▼
-                │       Emit EvidenceCollectedEvent
-                │               │
-                │               ▼
-                │       Crash Analyzer (subscribes)
-                │               │
-                │               ├── Parse latest.log for patterns
-                │               ├── Parse crash-reports
-                │               ├── Cross-reference exit code
-                │               ├── Match → FailureCode
-                │               │
-                │               ▼
-                │       Emit CrashClassifiedEvent
-                │               │
-                │               ▼
-                │       Health Calculator
-                │               │
-                │               ▼
-                │       HealthStatus → CRITICAL or BROKEN
-                │               │
-                │               ▼
-                │       Emit HealthStatusChangedEvent
-                │               │
-                │               ▼
-                │       Health Timeline records
-                │       Notification Engine routes to frontend
-                │
-                └── (Optionally) Trigger recovery pipeline
+```mermaid
+flowchart TD
+    DETECT["Supervisor detects process loss"] --> DIAG["provider.collect_diagnostics() (existing)"]
+    DIAG --> CRASH["Server.crash()<br/>records exit_code + last_log_lines"]
+    CRASH --> EVENT["Emit ServerCrashedEvent (existing)"]
+    EVENT --> HANDLER["Crash Handler (new)"]
+    HANDLER --> COLLECTOR["Trigger Evidence Collector"]
+    COLLECTOR --> EVIDENCE["Read latest.log tail<br/>Read crash-reports<br/>Capture system state snapshot<br/>Collect provider diagnostics"]
+    EVIDENCE --> COLLECTED["Emit EvidenceCollectedEvent"]
+    COLLECTED --> ANALYZER["Crash Analyzer (subscribes)"]
+    ANALYZER --> PATTERNS["Parse latest.log for patterns<br/>Parse crash-reports<br/>Cross-reference exit code<br/>Match → FailureCode"]
+    PATTERNS --> CLASSIFIED["Emit CrashClassifiedEvent"]
+    CLASSIFIED --> CALC["Health Calculator"]
+    CALC --> STATUS["HealthStatus → CRITICAL or BROKEN"]
+    STATUS --> CHANGED["Emit HealthStatusChangedEvent"]
+    CHANGED --> RECORD["Health Timeline records<br/>Notification Engine routes to frontend"]
+    HANDLER -.->|"optional"| RECOVERY["Trigger recovery pipeline"]
 ```
 
 ### 4.5 Recovery Pipeline
 
-```
-Crash classified ──▶ Recovery pipeline evaluates
-        │
-        ├── Can auto-restart?
-        │       ├── Rules: crash frequency < N/hour, uptime > M minutes before crash
-        │       ├── Yes ──▶ Auto-restart with escalation timer
-        │       └── No  ──▶ Notify operator
-        │
-        ├── Need operator intervention?
-        │       └── Escalate with CrashClassification evidence
-        │
-        └── Log recovery decision
+```mermaid
+flowchart TD
+    CLASSIFIED["Crash classified"] --> EVAL["Recovery pipeline evaluates"]
+    EVAL --> AUTO{"Can auto-restart?<br/>frequency under N/hour<br/>uptime over M minutes"}
+    AUTO -->|"yes"| RESTART["Auto-restart with escalation timer"]
+    AUTO -->|"no"| NOTIFY["Notify operator"]
+    EVAL --> INTERVENE{"Operator intervention needed?"}
+    INTERVENE -->|"yes"| ESCALATE["Escalate with CrashClassification evidence"]
+    INTERVENE -->|"no"| LOG["Log recovery decision"]
 ```
 
 ---

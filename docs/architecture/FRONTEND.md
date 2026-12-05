@@ -214,18 +214,18 @@ an observation only, not a backlog item.
 
 ### Architecture
 
+```mermaid
+flowchart TB
+    HOOK["useWebSocket() hook"] --> CLIENT["WSClient<br/>connection · reconnect · ping · message queue"]
+    CLIENT --> HANDLER["WSHandler<br/>message routing · state sync · cache bridge"]
+    HANDLER --> MANAGER["WebSocketManager<br/>TanStack Query bridge"]
 ```
-useWebSocket() hook
-    └─ WSClient (connection, reconnect, ping, message queue)
-         └─ WSHandler (message routing, state sync, cache bridge)
-              └─ WebSocketManager (TanStack Query bridge)
 
-Connection lifecycle: connect on login → subscribe to channels → disconnect on logout
-```
+Connection lifecycle: connect on login → subscribe to channels → disconnect on logout.
 
 ### Client (`frontend/src/websocket/client.ts`)
 
-- Connects via `wss://<host>/ws?token=<jwt>` with the access token as query parameter
+- Connects via `ws://<host>/ws?token=<jwt>` locally, or `wss://<host>/ws?token=<jwt>` behind a TLS-terminating proxy, with the access token as a query parameter
 - Auto-reconnect with exponential backoff: base 1s, max 30s, max 10 retries
 - 30-second ping interval for keepalive
 - `auth_expired` server message triggers immediate disconnect

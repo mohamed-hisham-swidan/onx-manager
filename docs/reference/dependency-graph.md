@@ -13,19 +13,11 @@ Modules communicate across strict boundaries:
 3. **Infrastructure Layer (`infrastructure/`):** Implements domain interfaces (SQL repositories, providers, HTTP clients).
 4. **API Layer (`api/v1/`):** Thin REST routing layer invoking Application Handlers via CommandBus / QueryBus.
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    API Routers (19 files)                   │
-└──────────────────────────────┬──────────────────────────────┘
-                               │ CommandBus / QueryBus
-┌──────────────────────────────v──────────────────────────────┐
-│                  Application Command/Query Handlers         │
-└──────────────┬──────────────────────────────┬───────────────┘
-               │                              │
-┌──────────────v──────────────┐┌──────────────v───────────────┐
-│     Domain Aggregates       ││   Infrastructure Adapters    │
-│  (Server, User, Backup...)  ││ (SQLAlchemy, LocalProvider)  │
-└─────────────────────────────┘└──────────────────────────────┘
+```mermaid
+flowchart TB
+    API["API Routers<br/>20 files"] -->|"CommandBus / QueryBus"| APP["Application Command / Query Handlers"]
+    APP --> DOM["Domain Aggregates<br/>Server · User · Backup · ..."]
+    APP --> INF["Infrastructure Adapters<br/>SQLAlchemy · DockerProvider"]
 ```
 
 ---

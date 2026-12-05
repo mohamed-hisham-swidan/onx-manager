@@ -89,23 +89,21 @@ async def _handle_crash(self, diag: RuntimeDiagnostics) -> None
 
 ## Supervision Loop
 
-```
-RUN LOOP
-│
-├── _verify_startup()
-│   ├── poll wait_ready() until deadline
-│   ├── if ready → continue to health checks
-│   ├── if process dies → _handle_crash() → exit
-│   └── if deadline passes but alive → continue
-│
-├── HEALTH CHECK LOOP (every _health_interval seconds)
-│   ├── verify_process()?
-│   │   ├── Yes → update _last_heartbeat, sleep
-│   │   └── No → status == STOPPED? → set stop event
-│   │              └→ else → _handle_crash() → exit
-│   └── on exception → log, continue
-│
-└── Cancelled / stop requested → exit cleanly
+```mermaid
+flowchart TB
+    RUN["RUN LOOP"] --> VERIFY["_verify_startup()<br/>poll wait_ready() until deadline"]
+    VERIFY -->|"ready"| HEALTH["HEALTH CHECK LOOP<br/>every _health_interval seconds"]
+    VERIFY -->|"process dies"| CRASH["_handle_crash() → exit"]
+    VERIFY -->|"deadline passes, process alive"| HEALTH
+    HEALTH --> PROCESS{"verify_process()?"}
+    PROCESS -->|"yes"| HEARTBEAT["update _last_heartbeat, sleep"]
+    HEARTBEAT --> HEALTH
+    PROCESS -->|"no"| STOPPED{"status == STOPPED?"}
+    STOPPED -->|"yes"| STOPEVENT["set stop event → exit"]
+    STOPPED -->|"no"| CRASH
+    HEALTH -->|"exception"| LOG["log, continue"]
+    LOG --> HEALTH
+    HEALTH -->|"cancelled / stop requested"| EXIT["exit cleanly"]
 ```
 
 ## Class-Level Registry

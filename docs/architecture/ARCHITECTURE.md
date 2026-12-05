@@ -1,531 +1,439 @@
 # Architecture Overview
 
-**Last updated**: 2026-11-22
-**Cross-references**: [ADR-0001](../decisions/0001-modular-monolith.md), [ADR-0002](../decisions/0002-command-query-event-buses.md), [ADR-0007](../decisions/0007-core-persistence-rename.md), `docs/current-state.md`
+**Version:** `0.1.0` · **Last verified:** `2026-12-05` against code commit `629cf75` · **Scope:** Runtime topology, backend modules, frontend, desktop shell, deployment, and quality gates.
+
+Cross-references: [Database](DATABASE.md) · [Security](SECURITY.md) · [Frontend](FRONTEND.md) · [API](../API.md) · [Deployment](../DEPLOYMENT.md) · [Development](../DEVELOPMENT.md) · [ADR index](../decisions/README.md) · [Current state](../current-state.md)
+
+`v0.1.0` is a single-process FastAPI application for managing Docker-hosted Minecraft servers, with a React SPA and an Electron shell. The route contract covers **219 routes**: **218 HTTP** routes and one WebSocket route (`/ws`). [`scripts/check-route-contract`](../../scripts/check-route-contract) verifies every live route against [`contracts/permissions.yaml`](../../contracts/permissions.yaml).
 
 ---
 
 ## System Context
 
-```
-┌─────────┐     ┌──────────────┐     ┌──────────────┐
-│ Browser ├────►│  FastAPI      │────►│  PostgreSQL  │
-│         │     │  (Backend)    │     │              │
-└─────────┘     │              │     └──────────────┘
-                │  ┌──────────┐│
-┌─────────┐     │  │ Command  ││     ┌──────────────┐
-│  CLI    ├────►│  │  Bus     ││────►│  SQLite      │
-│         │     │  ├──────────┤│     │ (data store) │
-└─────────┘     │  │ Query    ││     └──────────────┘
-                │  │  Bus     ││
-┌─────────┐     │  ├──────────┤│     ┌──────────────┐
-│ Plugins ├────►│  │ Event    ││────►│  Subprocess  │
-│ (proc)  │     │  │  Bus     ││     │  Plugins     │
-└─────────┘     │  └──────────┘│     └──────────────┘
-                └──────────────┘
+```mermaid
+flowchart TB
+    B["Browser SPA<br/>React + Vite"]
+    E["Electron Desktop App<br/>local backend or remote mode"]
+
+    subgraph FastAPI["FastAPI Backend (single async worker · uvicorn --loop asyncio)"]
+        API["FastAPI app<br/>HTTP REST + /ws"]
+        BUS["CommandBus / QueryBus / EventBus<br/>InProcessQueue + APScheduler"]
+    end
+
+    DB["SQLite default<br/>PostgreSQL optional"]
+    DOCKER["Docker Engine<br/>hardened Minecraft containers"]
+    SD["Server data"]
+    HS["Host-State (0700)<br/>repos · CAS · LEC · vaults · journals · locks · templates"]
+    EXT["External integrations<br/>Modrinth · CurseForge · GitHub<br/>Cloudflare Tunnel · playit.gg · UPnP"]
+
+    B -->|"HTTP(S) / WS(S)"| API
+    E -->|"HTTP(S) / WS(S)"| API
+    API --> BUS
+    BUS --> DB
+    BUS --> DOCKER
+    DOCKER -->|"/data bind mount"| SD
+    BUS --> HS
+    BUS -.-> EXT
 ```
 
-Three client types (browser, CLI, plugin subprocesses) interact with a FastAPI backend. The backend dispatches through Command, Query, and Event buses backed by PostgreSQL (primary) and subprocess-isolated plugins. SQLite is supported as an embedded/development fallback. There is no Redis cache or pub/sub: the task queue is in-process (`InProcessQueue`).
+Clients use HTTP for the REST API and WebSocket for `/ws`. Direct local access uses `http://` and `ws://`; deployments behind a TLS-terminating reverse proxy or tunnel expose the same endpoints as `https://` and `wss://`. The backend binds `127.0.0.1:8000` by default. The Compose frontend Nginx listens on port 80 and forwards `/api/`, `/ws`, and `/health`; TLS is terminated externally.
+
+SQLite is the default and Compose database (`sqlite+aiosqlite`). PostgreSQL is supported through `asyncpg` when explicitly configured. Minecraft execution is Docker-only: `DockerProvider` launches hardened containers, and no host `tmux` or Win32 server provider is active. Background work runs through `InProcessQueue` and APScheduler in the same async worker.
 
 ---
 
-## Module Architecture
+## Repository & Layered Architecture
 
-### Layered Structure
-
-```
+```text
 backend/app/
-├── main.py                    # FastAPI app factory + startup lifespan
-├── registration.py            # Module handler, middleware & event subscriber registration
-├── api/                       # Interface layer (REST + WebSocket)
-│   ├── deps.py                # FastAPI dependency injection & RBAC/ABAC guards
-│   ├── errors.py              # Global exception handlers
+├── main.py                     # App factory, lifespan, router registration, task wiring
+├── registration.py             # Command/query handlers, middleware, event subscribers
+├── api/
+│   ├── deps.py                 # Dependency injection and authorization guards
+│   ├── errors.py               # Global exception mapping
 │   └── v1/
-│       ├── middleware/        # Auth, audit, rate-limit, request-id
-│       ├── routers/           # 19 router files (219 live routes) + WebSocket
-│       └── schemas/           # Pydantic request/response schemas (BaseResponse UTC normalization)
-├── core/                      # Foundation layer
-│   ├── command_bus.py         # CQRS command bus + DatabaseBusyRetryMiddleware
-│   ├── query_bus.py           # CQRS query bus
-│   ├── event_bus.py           # Async event bus with retry + DLQ
-│   ├── persistence/           # Database engine, Base ORM, UoW, reconciler, db_revision
-│   ├── allowlist.py           # Allow-list v2.3 normative classifier & open_safe_path_fd
-│   ├── host_state.py          # Authoritative 0700 host-state layout & path validation
-│   ├── container_hardening.py # Shared Docker hardening (--cap-drop=ALL, non-root, pids-limit, /data-only)
-│   ├── saga.py                # Saga orchestrator
-│   ├── circuit_breaker.py     # Circuit breaker pattern
-│   ├── idempotency.py         # Idempotency keys
-│   ├── feature_flags.py       # Feature flag system
-│   ├── config.py              # Configuration (AppSettings, ONX_* / MCS_* sources)
-│   ├── settings_store.py      # Runtime dynamic settings store
-│   ├── identity.py            # Platform branding & path identity constants
-│   ├── timeutil.py            # UTC ISO-8601 time normalization
-│   ├── version.py             # Single-source app version
-│   ├── platform_lock.py       # FD CLOEXEC & cross-platform file locking
-│   ├── process_utils.py       # Cross-platform process inspection & tree kill
-│   ├── security.py            # Hashing, token validation
-│   ├── security_files.py      # Secret file permission guards (0600)
-│   ├── exceptions.py          # MCSError / ONXError hierarchy
-│   └── logging.py             # Structured logging
-├── modules/                   # 13 DDD modules (10 full DDD + 3 flat support modules)
-│   ├── server/                # Minecraft server domain, lifecycle leases, discovery, provisioners
-│   ├── versioning/            # Git-native branching, CAS, LEC, vaults, merge, branch runtimes, GitHub sync, modpacks & upgrades
-│   ├── operations/            # Multi-step asynchronous operations & recovery
-│   ├── activity/              # Per-server & per-branch activity & audit logs
-│   ├── backup/                # Backup/restore domain + pinned rollback protection
-│   ├── auth/                  # User & auth domain (JWT RS256, RBAC/ABAC, invites)
-│   ├── health/                # Health monitoring, evidence & crash diagnostics
-│   ├── plugin/                # Plugin system & Modrinth/CurseForge catalog domain
-│   ├── monitoring/            # Metrics, persistent RCON & alert rules
-│   ├── event_store/           # Event store module (flat support module)
-│   ├── shared/                # Shared value objects (flat support module)
-│   ├── storage/               # File storage backends (flat support module)
-│   └── exposure/              # Playit.gg / UPnP / Cloudflare network exposure domain
-├── services/                  # Cross-module orchestration (server, backup, deployment)
-├── tasks/                     # InProcessQueue task queue + APScheduler scheduling
-└── websocket/                 # WebSocket connection manager, console stream & serializers
+│       ├── middleware/         # auth, audit, rate-limit, request-id, SPA static
+│       ├── routers/            # 20 router modules
+│       └── schemas/            # Pydantic request/response models
+├── core/
+│   ├── authorization.py        # RBAC v2 live authorization and scope mapping
+│   ├── auth_utils.py           # Token parsing and live auth-context helpers
+│   ├── command_bus.py          # CommandBus, CommandResult, busy-retry middleware
+│   ├── query_bus.py            # QueryBus middleware and handler dispatch
+│   ├── event_bus.py            # Async EventBus with retry and dead-letter queue
+│   ├── exceptions.py           # Error hierarchy and HTTP mapping helpers
+│   ├── fs_utils.py             # Path-containment helpers
+│   ├── idempotency.py          # Idempotency middleware/store
+│   ├── persistence/            # Engine, Base ORM, UoW, reconciler, DB revision
+│   ├── allowlist.py            # Allow-list v2.3 and open_safe_path_fd
+│   ├── host_state.py           # Authoritative 0700 host-state layout
+│   ├── http_client.py          # Shared aiohttp client
+│   ├── container_hardening.py  # Shared Docker hardening and validation
+│   ├── resource_budget.py      # Profile-aware RAM/CPU admission budgeting
+│   ├── saga.py                 # Saga orchestration primitives
+│   ├── config.py               # AppSettings / ONX_* / MCS_* sources
+│   ├── settings_store.py       # Runtime dynamic settings
+│   ├── identity.py             # Branding, paths, process/database identities
+│   ├── local_auth.py           # Local zero-login and exposure gating
+│   ├── security.py             # Argon2id, hashing, API-key helpers
+│   ├── security_files.py       # Secret-file permission guards
+│   ├── process_utils.py        # Cross-platform process inspection/tree kill
+│   ├── platform_lock.py        # FD CLOEXEC and file locking
+│   ├── bootstrap_token.py      # Bootstrap-token lifecycle
+│   ├── logging.py              # Structured logging
+│   ├── timeutil.py             # UTC ISO-8601 normalization
+│   └── version.py              # Single-source application version
+├── modules/                    # 13 modules: 10 layered + 3 flat support
+│   ├── server/                 # Server domain, Docker provider, reconciliation
+│   ├── versioning/             # Git engine, CAS/LEC, refresh, branches, modpacks
+│   ├── operations/             # Tracked multi-step operations
+│   ├── activity/               # Per-server/per-branch activity and audit logs
+│   ├── backup/                 # Tier-1/Tier-2 backups and restore
+│   ├── auth/                   # Users, JWT, RBAC v2, invites, API keys
+│   ├── health/                 # Health evidence and crash diagnostics
+│   ├── plugin/                 # Minecraft plugin/mod marketplace domain
+│   ├── monitoring/             # Docker stats, psutil fallback, persistent RCON
+│   ├── exposure/               # playit.gg, Cloudflare, UPnP exposure
+│   ├── event_store/            # Flat support: append-only event persistence
+│   ├── shared/                 # Flat support: shared domain primitives
+│   └── storage/                # Flat support: local/S3 storage adapters
+├── services/
+│   └── backup_orchestrator.py  # Cross-module backup orchestration
+├── tasks/                      # InProcessQueue, scheduler, task definitions
+└── websocket/                  # Endpoint, manager, dispatcher, auth, serializers
 ```
 
-### Dependency Direction
+The 20 router modules are `activity`, `auth`, `backups`, `conversion`, `exposure`, `files`, `health`, `invites`, `marketplace`, `modpacks_upgrades`, `monitoring`, `operations`, `plugins`, `schedules`, `servers`, `settings`, `setup`, `software`, `users`, and `versioning`.
 
-Hexagonal (ports/adapters) architecture — verified against route contract:
+`main.py` registers **23 routers**: 22 from those 20 modules plus `/ws` from `websocket/endpoint.py`. Eighteen modules expose one `router`; `versioning.py` exposes `router` and `github_webhook_router`; `modpacks_upgrades.py` exposes `server_p55_router` and `lec_router`. The app also declares `/health`, `/metrics`, and `/.well-known/jwks.json` directly.
 
-```
-api/ ──► application/ ──► domain/
-  │                          │
-  └──────────────────────► infrastructure/
-                                │
-core/ ──────────────────────────┘
-```
+### Layering and boundary rules
 
-- **Domain** never imports from infrastructure, application, or API
-- **Application** never imports from API
-- **Infrastructure** never imports from API
-- Cross-module communication happens only through domain events (EventBus) or shared value objects (`app/modules/shared/`)
-- The `core/` layer provides reusable infrastructure consumed by all layers
-
-### Each DDD Module
-
-Standard DDD modules (`server`, `versioning`, `operations`, `activity`, `backup`, `auth`, `health`, `plugin`, `monitoring`, `exposure`) follow hexagonal boundaries:
-
-```
-module/
-├── domain/              # Core business logic
-│   ├── aggregate.py     # Aggregate roots, entities
-│   ├── events.py        # Domain events
-│   └── repository.py    # Repository interfaces (ports)
-├── application/         # Use cases
-│   ├── commands/        # Command handlers
-│   └── queries/         # Query handlers
-└── infrastructure/      # Adapters
-    ├── models.py        # SQLAlchemy ORM models
-    └── repository.py    # SQL repository implementations
+```mermaid
+flowchart LR
+    API["api/"] --> APP["application/"]
+    APP --> DOM["domain/"]
+    API --> INF["infrastructure/"]
+    INF --> DOM
+    CORE["core/"] -.-> API
+    CORE -.-> APP
+    CORE -.-> INF
+    CORE -.-> DOM
 ```
 
-*Note:* `event_store`, `shared`, and `storage` are flat support modules without layered subdirectories.
+Domain code does not import application, infrastructure, or API modules. Application code does not import API code, and infrastructure implements domain ports. Cross-module collaboration uses domain events or shared value objects. One pragmatic adapter exception exists: `BranchRuntimeService` imports server ORM models and the monitoring RCON client while orchestrating branch containers.
+
+`websocket/` owns the protocol and connection registry; Minecraft console streaming is implemented in `server/infrastructure/console_stream.py`.
 
 ---
 
-## Key Patterns
+## Core Backend Patterns & Guarantees
 
-### CQRS (ADR-0002)
+### CQRS and middleware order
 
-Commands and queries are segregated at the bus level:
+Commands, queries, and events use separate buses:
 
-```
-CommandBus          QueryBus           EventBus
-──────────          ────────           ────────
-Synchronous         Synchronous        Asynchronous
-Returns result      Returns data       Fire-and-forget
-With transaction    With cache         With retry + DLQ
-Idempotency keys    No idempotency     No idempotency
-```
+- `CommandBus` returns `CommandResult` and executes through ordered middleware.
+- `QueryBus` dispatches through ordered middleware.
+- `EventBus` is asynchronous, retries subscribers with backoff, and overflows failures into a bounded dead-letter queue.
 
-Every command handler returns `CommandResult(success, data, error, error_code)`. Every query handler returns `QueryResult(data, total)` for paginated queries.
+Command middleware order is fixed:
 
-`CommandBus` executes handlers through an ordered middleware pipeline (`backend/app/registration.py`):
-1. `IdempotencyMiddleware` — deduplicates retries by idempotency key
-2. `DatabaseBusyRetryMiddleware` — retries transient SQLite lock contention
-3. `ServerLifecycleLockMiddleware` — acquires DB-backed multi-worker server lifecycle leases (`server_lifecycle_leases`, 90s TTL, 25s heartbeat, reentrancy via `ContextVar`) before mutating server runtime state.
+1. `IdempotencyMiddleware` — deduplicates retried commands by idempotency key.
+2. `DatabaseBusyRetryMiddleware` — retries transient SQLite lock/busy failures.
+3. `ServerLifecycleLockMiddleware` — acquires the DB-backed server lifecycle lease.
 
-When both lifecycle and repository locks are held (e.g., during live refresh or rollback), the lock order is fixed: `ServerLifecycleLeaseManager` first, then `RepoLeaseManager` (host `flock` + monotonic `fencing_token`).
+The lifecycle lease uses a **90-second TTL** and **25-second heartbeat**, with `ContextVar` reentrancy for nested commands. When both lifecycle and repository locks are needed, the order is `ServerLifecycleLeaseManager` first, then `RepoLeaseManager` with a monotonic `fencing_token` and optional host `flock`.
 
-### Unit of Work
+### Unit of Work and events
 
-All mutations run inside a `UnitOfWork` context (`core/persistence/unit_of_work.py`). The UoW collects domain events during a transaction and publishes them to the EventBus after a successful commit. On failure, the session is rolled back and no events are published.
+All mutations run inside `UnitOfWork`. Domain events are collected during the transaction and published only after a successful commit. On rollback, no events are published.
 
-### Event Bus
+### Sagas
 
-Modules communicate exclusively via domain events dispatched through an in-process async event bus (ADR-0002). Events are delivered concurrently with retry (exponential backoff, 3 attempts) and overflow to a dead letter queue.
+`SagaOrchestrator` provides compensation-aware workflows for backup orchestration and refresh/rollback.
 
-### Saga Orchestration
+### Validation
 
-Multi-step operations (server provisioning, backup workflows) are managed by saga process managers with compensation actions. The `SagaOrchestrator` coordinates long-running workflows across bounded contexts.
+Validation has two layers:
 
-### Repository Pattern
+1. Pydantic v2 request schemas reject invalid input at the HTTP boundary with structured `422` details.
+2. Domain value-object constructors enforce invariants and raise `ValueError` or `InvalidValueError` before invalid state reaches persistence.
 
-Each aggregate root has a dedicated repository interface in its domain layer with a SQLAlchemy implementation in its infrastructure layer. The generic `BaseRepository[T]` (`core/persistence/base.py`) provides common CRUD operations.
+### Host-state and Allow-list v2.3
 
----
+Panel-owned artifacts live outside container-writable `/data` under an authoritative `0700` host-state root:
 
-## Validation Strategy (ADR-0009)
+- `server-meta/` — authoritative server host lockfiles (`onx-jars.lock.json`)
+- `cas/` — SHA-256 artifact content-addressed store
+- `lec/` — Loader Environment Cache
+- `class-c-vault/` — encrypted Class-C snapshots
+- `repos/` — native bare/worktree Git repositories
+- `locks/` — repository lease/write locks
+- `journal/` — refresh and directory-swap journals
+- `quarantine/` — rejected/untrusted artifacts
+- `data-templates/` — quiescent server data templates
 
-Input validation follows a two-layer defense:
+Allow-list v2.3 classifies paths into:
 
-1. **Pydantic schema layer** (HTTP boundary): `@field_validator` on request schemas in `api/v1/schemas/` ensures invalid input is rejected at HTTP 422 with a structured error detail list.
-2. **Handler safety-net** (domain boundary): Try/except around domain value-object constructors catches `ValueError` and raises `InvalidValueError` (MCSError subclass) for a consistent `VALIDATION_ERROR` code.
+- **Class A** — code/JARs; CAS plus `onx-jars.lock.json`
+- **Class B** — configuration; Git-tracked, with files over 1 MiB and up to 16 MiB routed to the CAS
+- **Class C** — runtime/world/player state; encrypted vault snapshots
+- **Class D** — ignored ephemeral files
+- **Class E** — forbidden/hostile paths
 
-This pattern was applied to `minecraft_version` (Batch 2.5) and `email` (Batch 4). Any future domain value object that validates input must have a matching Pydantic validator.
+Traversal uses `open_safe_path_fd` with descriptor-relative, no-follow semantics and `(st_dev, st_ino)` identity checks to avoid TOCTOU races.
 
----
+### Docker-only runtime, hardening, and reconciliation
 
-## Sandbox Isolation & Host State (ADR-0008, P2-1)
+`DockerProvider` is the sole local Minecraft runtime. Container spawns share the hardening contract:
 
-Testing and development are isolated from production via environment variables (`ONX_*` takes precedence with fallback to legacy `MCS_*`):
+- `--cap-drop=ALL`
+- `--security-opt=no-new-privileges:true`
+- `--pids-limit=2048`
+- non-root container UID/GID
+- a single `/data` bind mount
 
-| Variable | Purpose | Default |
-|----------|---------|---------|
-| `ONX_DATABASE_URL` / `MCS_DATABASE_URL` | Database connection | `sqlite+aiosqlite:///data/onx.db` |
-| `ONX_SERVERS_DATA_DIR` / `MCS_SERVERS_DATA_DIR` | Server file directory | `data/servers` |
-| `ONX_HOST_STATE_DIR` | Authoritative host-state layout (`0700` on POSIX) | `<data>/host-state` (derived) |
-| `ONX_HOST_STATE_HOST_DIR` | Host-visible bind path when panel runs containerized | `""` |
+`ResourceBudgetService` performs profile-aware host RAM/CPU admission (local desktop vs VPS server), preventing overcommit before a container starts.
 
-Both database and server data paths must be set together when running test/development backends. Because `setsid` drops environment variables, they must be passed in the same command invocation as the uvicorn process.
+`FilesystemReconciliationService` treats the filesystem as the source of truth and runs the pipeline methods `_scan_filesystem`, `_build_plan`, and `_execute_plan`. It supports dry-run planning, identity repair, write-ahead identity writes, and startup/refresh reconciliation.
 
----
-
-## Simple vs Advanced Modes & P1–P5.5 Architecture
-
-Guided by `SPEC-2026-11-09-SIMPLE-ADVANCED-MODES-02` (v8.7), ONX Manager separates standard server operation (`ServerMode.SIMPLE`) from Git-backed declarative server engineering (`ServerMode.ADVANCED`):
-
-- **Mode Gate & Platform Policy**: `mode_guard.py` and router dependencies enforce Simple vs Advanced boundaries across versioning commands and routes. Per owner decision `P2-6g` Option B, `advanced_mode_enabled` defaults to `os.name == "posix"`, keeping Windows Simple-only and fail-closed.
-- **Authoritative Host-State Layout (`core/host_state.py`)**: Isolates panel-owned artifacts outside container-writable `/data` under `<host_state_dir>/`: `server-meta/` (authoritative Simple lockfiles), `cas/` (SHA-256 Artifact CAS), `lec/` (Loader Environment Cache), `class-c-vault/` (AES-256-GCM encrypted Class-C snapshots), `repos/` (native bare/worktree Git repos), `locks/` (`RepoLeaseManager` + `RepoWriteLock`), `journal/` (swap/refresh journals), `quarantine/`, and `data-templates/`.
-- **Allow-list v2.3 (`core/allowlist.py`)**: Enforces TOCTOU-free descriptor-relative traversal (`open_safe_path_fd` with `O_DIRECTORY | O_NOFOLLOW` and `(st_dev, st_ino)` checks) and classifies every path into Class A (code/jars → CAS + `onx-jars.lock.json`), Class B (configs → Git; 1–16 MiB auto-routed to A-CAS), Class C (runtime/world/player state → encrypted Class-C vault), Class D (ignored ephemeral files), or Class E (forbidden/hostile paths).
-- **Clean Export, Journaled Swap & Triad Rollback (`refresh_orchestrator.py`)**: Builds a deterministic staged `/data` tree (`CleanExportService` + `.onx-complete.json`), carries complement Class-C state, performs a crash-safe journaled directory swap (`renameat2(..., RENAME_EXCHANGE)` or journaled `live -> live.prev` + `staging -> live` with `RefreshStartupReconciler` recovery), and triggers automatic triad rollback (Class A+B, Class-C snapshot, pinned Class-E backup) if the health gate fails.
-- **Protected `main`, Structured Merge & Vaults**: Enforces system-level `main` branch protection and removes Promote; provides key-level 3-way merge for YAML/TOML/JSON/Properties + `diff3` (`merge_engine.py`), `DynamicClassCRegistry`, AES-256-GCM Class-C snapshots (`format_version=2`, `ONX_MASTER_KEK`), `${ONX_SECRET_*}` secret vault (`server_secrets`), and Structured & Pattern Secret Scanner (`secret_scanner.py`).
-- **Isolated Branch Runtimes & Data Templates**: Runs branch/test containers in parallel with production via `BranchRuntimeService`, atomic `HostPortSet` allocation, ephemeral Class-C overlays (`white-list=true`, `enforce-whitelist=true`), quiescent `DataTemplates` (60s-capped RCON `save-off` with startup `save-on` recovery), and live RCON branch console.
-- **GitHub Sync & Webhook Queue**: `GitHubSyncService` provides fetch-first remote sync, non-fast-forward `main` guards, plain-jar gates, credential scrubbing, and an encrypted `GitHubVault`; `github_webhook_router` validates HMAC signatures and enqueues durable `github_webhook_deliveries`.
-- **Modpacks, LEC & Change Version**: `.mrpack` and CurseForge parsers with strict archive quarantine, loader gating (`fabric`, `forge`, `neoforge`, `quilt`), 19-host HTTPS download allow-list (`download_allowlist.py`), CAS secondary hash index + 8-way concurrent downloads, clean modpack replacement, `LoaderEnvCache` (`lec_store.py` / `lec_builder.py`) for Paper (Fill v3 pre-warm), Forge (`1.17.1`–`1.20.1` bounds & argfile launch), NeoForge, Fabric, and Quilt, hash-only Modrinth compatibility matrix + transitive dependency BFS (`upgrade_matrix.py`), NBT `level.dat` `DataVersion` verification (`nbt_reader.py`), and a 4-step race-free `UpgradeHealthGateEvaluator` (stdout regex, TCP + RCON `save-all flush`, NBT `DataVersion`, dimension smoke).
-- **Docker-Only Runtime, Resource Budgeting & Two-Tier Backups**: Runs all servers inside hardened Docker containers (`DockerProvider`) with profile-aware host RAM/CPU admission budgeting (`ResourceBudgetService`), Tier-1 snapshots (`tier1_snapshot.py`), chunked AES-256-GCM envelope-encrypted Tier-2 archives (`tier2_archive.py`, `envelope_crypto.py`), and Simple ↔ Advanced conversion endpoints (`/convert/to-advanced`, `/convert/to-simple`).
-- **Container Hardening (`core/container_hardening.py`)**: All 4 Docker spawn paths (server, installer, isolated test, bot pool) enforce `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--pids-limit=2048`, non-root `--user`, and a single `/data` bind mount.
+Runtime reconciliation covers server state, orphan safety checks, and stale branch runtimes. `reconcile_stale_branch_runtimes` checks Docker liveness before clearing or repairing branch-runtime rows, so dead containers do not leave ghost runtimes behind. Legacy `tmux`/`/proc` orphan checks remain as fail-safe cleanup paths even though host process providers were removed.
 
 ---
 
-## Technology Stack
+## Domain Subsystems
 
-### Backend
+### Simple vs. Advanced Modes & Git Versioning
 
-| Component | Choice |
-|-----------|--------|
-| Language | Python 3.12 (installer-pinned; `requires-python = ">=3.12"`; CI runs 3.12) |
-| Framework | FastAPI |
-| ORM | SQLAlchemy 2.0 (async) |
-| Migrations | Alembic (55 revisions, head `b1e2100000035`, floor `b1e2100000035`) |
-| Version source | `backend/pyproject.toml` → `backend/app/core/version.py:get_app_version()` (runtime, OpenAPI, settings, health) |
-| Validation | Pydantic v2 |
-| Logging | structlog |
-| Serialization | PyYAML, `tomli-w` (TOML merge), JSON |
-| Cryptography | `cryptography` (JWT RS256, backup AEAD, AES-256-GCM Class-C & secret vaults) |
-| Message Queue | InProcessQueue (in-process async queue; no Redis/Arq dependency) |
-| Event Bus | In-process async bus + dead letter queue |
-| WebSocket | FastAPI WebSocket + custom connection manager |
+`ServerMode.SIMPLE` supports Git-free server operation. `ServerMode.ADVANCED` provides Git-backed declarative server engineering. The Advanced gate is POSIX-only in `v0.1.0`; Windows remains Simple-only and fail-closed. `main` is protected; environment promotion uses Clean Export plus Live Refresh instead of in-place mutation of live files.
 
-### Frontend
+Key capabilities:
 
-| Component | Choice |
-|-----------|--------|
-| Language | TypeScript 5.5+ |
-| Framework | React 19+ (Vite 5.4+) |
-| Styling | TailwindCSS 4+ (multi-skin semantic token engine, raw Tailwind primitives, no shadcn/ui) |
-| Data Fetching | TanStack Query |
-| State | Zustand |
+- Native Git repositories and worktrees under host-state.
+- Clean Export builds a deterministic staged `/data` tree with `.onx-complete.json`.
+- Journaled atomic swap (`renameat2(RENAME_EXCHANGE)` or journaled `live → live.prev` / `staging → live`) with startup recovery.
+- Triad rollback across Class A+B files, Class-C snapshots, and Class-E paths, using the pinned pre-upgrade backup when Class-E restoration is required; the health gate can trigger rollback automatically.
+- Isolated branch runtimes via `BranchRuntimeService`, with atomic port-set allocation, ephemeral Class-C overlays, and stale-runtime reconciliation.
+- Quiescent `DataTemplates` with a 60-second cap on RCON `save-off` and startup `save-on` recovery.
+- Structured 3-way merge for YAML/TOML/JSON/Properties plus `diff3` (`merge_engine.py`).
+- AES-256-GCM Class-C snapshots and encrypted secret vaults, with secret scanning before commit.
+- GitHub sync, non-fast-forward `main` guards, credential scrubbing, `GitHubVault`, HMAC-verified webhooks, and durable `github_webhook_deliveries`.
 
-### Data Stores
-
-| Store | Purpose |
-|-------|---------|
-| PostgreSQL 16 | Primary database (design; see note) |
-| SQLite 3 | Default dev/test and current deployment store |
-
-### Containerization
-
-| Component | Details |
-|-----------|---------|
-| Dockerfile (backend) | Multi-stage: deps → app → runtime |
-| Dockerfile (frontend) | Build → nginx static serving |
-| docker-compose.yml | Backend + frontend services, health checks, volumes |
-
----
-
-## Production Deployment
-
-### Docker
-
-```
-docker compose up --build    # Full stack
-docker compose build         # Rebuild images
+```mermaid
+flowchart LR
+    A["Verify local CAS / LEC"] --> B["Build Clean Export stage"]
+    B --> C["Journaled swap"]
+    C --> D{"Health gate enabled?"}
+    D -->|"yes"| E["Run 5-check health gate"]
+    D -->|"no"| F["Finalize"]
+    E -->|"pass"| F
+    E -->|"fail"| G["Automatic triad rollback"]
 ```
 
-Both Dockerfiles and `docker-compose.yml` are at the repository root. The backend exposes port 8000; the frontend nginx proxy serves on port 80 and proxies `/api`, `/ws`, `/health`, `/docs` to the backend.
+### Modpacks, Marketplace & Change Version
 
-### Environment Variables (production)
+Marketplace capabilities enforce a strict Plugins vs. Mods separation:
 
-The application supports dual environment variable prefixes (`ONX_*` takes precedence with fallback to legacy `MCS_*`):
+- `.mrpack` and CurseForge parsers with archive quarantine.
+- Modpack installation is gated to modded loaders: `fabric`, `forge`, `neoforge`, and `quilt`. Paper and Purpur are rejected for modpack installation.
+- Change Version and the Loader Environment Cache (`lec_store.py` / `lec_builder.py`) support `paper`, `purpur`, `fabric`, `forge`, `neoforge`, and `quilt`.
+- CAS secondary hash index and concurrent download support.
+- **16 direct** HTTPS download hosts and **20 effective** hosts when the four GitHub-specific hosts are included; every redirect hop is validated.
+- Embedded JAR mod icons with a persistent disk cache and no database migration.
+- Hash-only Modrinth compatibility matrix with transitive dependency BFS.
+- NBT `level.dat` `DataVersion` verification.
 
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `ONX_DATABASE_URL` (or `MCS_DATABASE_URL`) | Yes | SQLite or PostgreSQL connection string |
-| `ONX_JWT_PRIVATE_KEY` (or `MCS_JWT_PRIVATE_KEY`) | Yes* | RSA private key PEM (*auto-generated if absent) |
-| `ONX_JWT_PRIVATE_KEY_PATH` (or `MCS_JWT_PRIVATE_KEY_PATH`) | No | Path to a PEM file to load instead of the env/auto-generated key |
-| `ONX_MASTER_KEK` / `ONX_MASTER_KEK_FILE` | No* | 32-byte master KEK for AES-256-GCM Class-C snapshots, `${ONX_SECRET_*}` vault, and panel integration secrets (*required for Advanced mode / encrypted snapshots) |
-| `ONX_CURSEFORGE_API_KEY` | No | Optional CurseForge API key (also configurable via encrypted panel secrets UI) |
-| `ONX_HOST_STATE_DIR` / `ONX_HOST_STATE_HOST_DIR` | No | Host-state directory override & container-visible host bind path |
-| `ONX_STORAGE_BACKEND` (or `MCS_STORAGE_BACKEND`) | No | `local` or `s3` (default: `local`) |
+The upgrade health gate is a **5-check** evaluator:
 
-The RSA public key is derived from the private key at runtime — no public-key
-env var is needed.
+1. Startup-log readiness.
+2. Pure-Python local Server List Ping (SLP).
+3. RCON `save-all flush`.
+4. World `level.dat` NBT `DataVersion` plus optional dimension smoke.
+5. Optional external network reachability (warning-only when checks 1–4 pass).
 
-Task queue: The runtime exclusively uses `InProcessQueue` (`backend/app/main.py`) in all environments. The legacy unused Arq/Redis queue (`tasks/arq_queue.py`) was removed in Batch 4 (F072) and the `aredis` dependency eliminated. There is no Arq/Redis deployment.
+### Unified Tracked Operations
 
----
+The `operations` module provides the shared long-running task model:
 
-## File Ownership & Conventions (ADR-0010)
+- Tables: `operations` and `operation_steps`.
+- Services: `OperationService`, `OperationExecutor`, and a startup recovery reconciler.
+- WebSocket projection streams step/log state into the frontend `OperationDrawer` and `OperationStepper`.
+- Tracked Refresh/Rollback operations verify local CAS/LEC state, expose ordered steps, and accept `run_health_gate` (default `true`).
+- Cancellation, retry, idempotency, and terminal-state recovery are handled by the operations subsystem.
 
-Every source file belongs to exactly one batch. No shared ownership. Changes are committed one logical step at a time — each commit is independently verifiable and has a clear message explaining the change, rationale, and verification results.
+### Monitoring & Persistent RCON
 
----
+Two independent metric pipelines run side by side:
 
-## Filesystem Reconciliation
+- **Container / host resource metrics (CPU, RAM, network, block I/O):** Docker container stats → `psutil` fallback → safe defaults.
+- **Game metrics (TPS, player count):** `PersistentRCONClient` (reused session) → safe defaults.
 
-A class-based service (`FilesystemReconciliationService` in
-`server/application/services/filesystem_reconciliation.py`) keeps the database
-in sync with the filesystem. It treats the disk as the single **Source of
-Truth** — any directory under `data/servers/` is real, and any DB record
-without a matching directory is stale.
+`PersistentRCONClient` is shared by monitoring and the Docker provider, avoiding a connect/disconnect cycle on every collection tick. The `/metrics` endpoint exposes Prometheus metrics. Connection state is process-local; the single-worker deployment is the supported model.
 
-The service implements a 6-stage pipeline with strict separation:
+### Two-Tier Encrypted Backups
 
-1. **FilesystemScanner** — list directories only
-2. **IdentityReader** — read/validate `.onx-manager/server.json` per dir (with `.mcsmanager/server.json` legacy fallback)
-3. **MinecraftDetector** — reuse `scan_server_directory()` with `ScanCategory`
-   (MINECRAFT_VALID / MINECRAFT_BROKEN / NOT_MINECRAFT / SCAN_FAILED)
-4. **ReconciliationPlanner** — pure logic, builds Plan, no I/O
-   (includes REPAIR_IDENTITY for self-healing corrupt identity files)
-5. **TransactionExecutor** — write identity first (write-ahead), then DB writes
-6. **IdentityWriter** — called during execution, not post-commit
+- **Tier 1** — fast snapshots for routine rollback.
+- **Tier 2** — chunked AES-256-GCM envelope-encrypted archives with wrapped DEKs.
+- **Pinned safety locks** — prevent deletion of backups protecting an active upgrade/rollback.
 
-Key properties:
-- Every directory gets a UID (even non-Minecraft dirs)
-- Identity files are written **before** each DB write (write-ahead safety)
-- If identity write fails → exception → session rollback → clean state
-- If DB write fails → identity file exists, idempotent on next reconciliation
-- Self-healing: corrupted identity files are repaired and directory re-scanned
-- Shared builder `_build_server_from_scan()` centralizes Server construction
-- Supports `dry_run` mode for previewing changes
-- All domain mutations go through aggregate methods, never private fields
+### Auth, RBAC v2 & Exposure Security
 
-- **Startup**: runs after runtime reconciliation in `main.py` lifespan
-- **Refresh**: `POST /api/v1/servers/refresh?dry_run=true` endpoint
-- **Auto-import**: new directories are imported with type/version detection
-- **Cleanup**: stale DB records are deleted when their directory is gone
-
-See [runtime/filesystem-reconciliation.md](../runtime/filesystem-reconciliation.md)
-for full details.
+- RS256 JWT access tokens with opaque refresh tokens.
+- Argon2id password hashing.
+- API keys are SHA-256 hashed. The generator emits the `mcs_` prefix; the verifier accepts `onx_` or `mcs_` tokens.
+- Canonical four-tier RBAC: `owner`, `admin`, `server_admin`, `viewer`; legacy `member` and `dev` inputs are normalized by the access policy. Per-user `denied_permissions` and multi-server invites are supported.
+- `ONX_DEPLOYMENT_PROFILE` accepts exactly `local` or `vps` and defaults to `vps`:
+  - `local` — intended for loopback-bound installs; when the panel is bound strictly to loopback and no password is configured, auth mode is `local_zero_login` and `local-admin` is provisioned automatically.
+  - `vps` — remote profile; JWT authentication; first-run setup defaults `access_mode` to invite-only `GLOBAL` on an explicit VPS profile or non-loopback bind.
+- The setup `access_mode` is a separate persisted policy: `LOCAL` permits open self-registration (new users receive `viewer`), while `GLOBAL` disables self-registration and requires invitations.
+- Fail-closed exposure gate: `PASSWORD_REQUIRED_FOR_EXPOSURE` blocks playit.gg, Cloudflare, UPnP, or `0.0.0.0` exposure when passwordless local mode would otherwise be exposed.
 
 ---
 
-## Task Queue & Scheduler
+## Frontend Architecture
 
-The task system is wired up in `main.py`'s `lifespan()` function, **not** in
-any module's startup — this was the root cause of the metrics pipeline being
-dead: the classes existed, but nothing ever instantiated or started them.
+`frontend/src/` is a React 19 + Vite 5.4 + TypeScript 5.5 SPA.
 
-### Wiring (main.py lifespan)
+- **Styling:** TailwindCSS 4 with local UI primitives.
+- **Data fetching:** TanStack Query (`services/queryClient.ts`).
+- **State:** Zustand stores, including `useUIStore`, `useOperationStore`, `useAuthStore`, and `useWSStore`.
+- **Realtime:** `websocket/client.ts`, `websocket/channels.ts`, and `websocket/handler.ts`. `WebSocketManager` derives `ws:` or `wss:` from `window.location.protocol`; the client connects to `/ws`.
+- **Shells:** `layouts/AppShell.tsx` and `layouts/ServerShell.tsx`.
+- **Feature area:** `server_manager/` contains dashboard, console, files, backups, versioning, settings, wizard, and upgrade components.
+- **Operations UI:** `operations/` contains `OperationDrawer`, `OperationStepper`, `OperationLogs`, and failure presentation.
+- **UI primitives:** `components/ui/` contains shared button, modal, side-panel, search, toast, loading, and pagination primitives; data tables are feature-local (`FilesTable`, `ServerListTable`).
 
-```
-InProcessQueue            ← instantiated, handlers registered
-  └─ register("run_metrics_collection", handler)
-MetricsCollector          ← instantiated, passed to init_collector()
-Scheduler                 ← instantiated, given queue, started
-  └─ start()              → loads cron_jobs from DB via _load_jobs()
-  └─ add_job()            → persists to DB + schedules in APScheduler
-```
+The semantic token system supports **six skins** (Graphite, Azure, Emerald, Amethyst, Amber, Crimson) in light and dark modes, plus rounded/sharp radius modes. Token correctness is guarded by contrast, skin-neutrality, palette-ratchet, overlay-ratchet, and token-class-existence tests under `src/tokens/`.
 
-### What breaks if this wiring is removed
-
-- No cron jobs fire (including `metrics_collect_every_0.5s` and
-  `integrity_scan_hourly`)
-- `run_metrics_collection_task` is never called → no rows in `metric_points`
-- The Prometheus metrics registry (`/metrics`) never updates
-- There is no second-chance wiring — if `lifespan()` doesn't do it, nothing
-  does.
-
-### Data Sources — Monitoring
-
-The `MetricsCollector.collect(server_id)` method consults three data sources
-in priority order, each with an honest fallback when unavailable:
-
-| Source | What it provides | When available | Fallback |
-|--------|-----------------|----------------|----------|
-| `psutil.Process(pid)` | RAM (RSS → MB), CPU % | When `server.runtime.pid` is set AND the process exists | `ram_used_mb=0.0, cpu_percent=0.0` |
-| RCON (`/tps`, `/list`) | TPS, player count | When `server.properties` has `enable-rcon=true` AND `rcon.password` is set | `tps=20.0, players=0` |
-| Hardcoded defaults | — | Always used as baseline | `tps=20.0, players=0, ram_used_mb=0.0, cpu_percent=0.0` |
-
-This means `metric_points` rows can contain **functionally default values**
-even though the pipeline runs correctly — the data source (PID, RCON) may
-simply not be reachable for a given server.
-
-### Persistent RCON connections
-
-Every RCON TCP session makes the Minecraft server spawn a thread ("Thread RCON
-Client started / shutting down" in the console). The original
-`AsyncRCONClient` was created, authenticated, and closed on **every**
-collection tick, producing one connect/disconnect cycle per minute per server.
-
-`PersistentRCONClient` (`backend/app/modules/monitoring/infrastructure/rcon_client.py`)
-reuses a single long-lived TCP session instead:
-
-- `MetricsCollector` keeps a `dict[server_id, PersistentRCONClient]` and reuses
-  the client across ticks; the pool is torn down in `close()` on shutdown.
-- `ensure_connected()` returns the live client or transparently reconnects
-  (creating a fresh `AsyncRCONClient`, clearing it on auth failure).
-- `send_command()` serializes requests under an `asyncio.Lock`, retries up to
-  `max_retries` with backoff, and re-establishes the connection between
-  retries so a server restart or dropped socket self-heals without waiting for
-  the next tick. Each response is validated against the request-id and packet
-  type; a mismatch (a desynced connection) raises instead of returning stale
-  data. If the task is cancelled mid-command (e.g. a collector timeout), the
-  connection is dropped before propagating the cancel so the desynced socket is
-  never reused.
-- `close()` and `_close_unlocked()` both release the socket exactly once.
-  `send_command` uses the unlocked variant to avoid re-acquiring the lock it
-  already holds — re-acquiring there caused a permanent deadlock (every cron
-  tick enqueued a task with `started_at` set but never completing).
-- The collector cache is invalidated when a server's RCON host/port/password
-  changes and evicted when RCON is disabled, so stale credentials never linger
-  on a long-lived connection.
-- `collect_all()` runs each server's collection concurrently with an
-  individual `per_server_timeout`, so one slow or broken server cannot delay
-  collection for healthy servers.
-
-Connection state is intentionally short-lived in scope: the persistent client
-only survives the lifetime of the worker process (uvicorn reload drops it),
-which matches the single-worker deployment.
+See [Frontend Architecture](FRONTEND.md) for component-level detail.
 
 ---
 
-## Orphan Reconciliation Ownership Verification
+## Electron Desktop Wrapper
 
-`reconcile_orphans()` in `runtime_reconciliation.py` cleans up stale OS resources
-(tmux sessions, Java processes) that belong to the project but have no matching
-DB record. To prevent killing untracked real Minecraft servers, it uses a
-**multi-factor ownership verification** system:
+`desktop/src/` is a thin Electron shell around the same SPA:
 
-### Factors (checked in order)
+- `main.js` — window lifecycle, navigation guards, and launcher-scoped IPC origin lock.
+- `preload.js` — narrow, validated IPC bridge.
+- `backendManager.js` — local Python backend supervision, health checks, crash recovery, and process-group teardown.
+- `connectionsStore.js` — local/remote connection switching and last-mode persistence.
+- `launcher.html` / `launcher.js` — local/remote chooser and recovery surface.
 
-1. **Positive ownership marker** — Legacy host processes spawned with `MCS_MANAGED=1` / `ONX_MANAGED=1` in `/proc/{pid}/environ` (note: local host-process providers were removed in P6 in favor of Docker-only execution, while orphan ownership verification remains active for safety).
-2. **cwd inside project data directory** — `/proc/{pid}/cwd` is resolved and
-   compared against `MCS_SERVERS_DATA_DIR`. If the process's working directory
-   is within the project's server data directory, it's treated as owned.
-3. **DB cross-reference** — PID/session name matched against running/starting
-   servers in the database (existing behavior from 3521d33).
-
-### Scope separation
-
-| Scope | Startup default | Behavior |
-|-------|----------------|----------|
-| `project_owned` | ✅ | Kills only if ≥1 ownership check passes AND not in DB as running/starting. Uncertain → skip (fail-safe). |
-| `system_wide` | ❌ (manual API only) | Legacy: kills any `mcs-*` tmux session or Minecraft Java PID not in DB. |
-
-### Fail-safe default
-
-If any ownership check cannot be completed with certainty (`PermissionError`,
-`OSError`, missing PID, etc.), the process is **not killed**, a warning is
-logged, and the scanner moves on. This ensures startup never kills an untracked
-server due to transient filesystem errors.
-
-### Audit logging
-
-Every kill decision produces a structured log line:
-```
-KILL_DECISION pid=12345 scope=project_owned marker=True cwd=/data/servers/abc start_time=98765 decision=KILL reason="orphan tmux session"
-KILL_DECISION pid=99999 scope=project_owned marker=None cwd=None decision=SKIP reason="not-project-owned"
-```
+The desktop app can run a local supervised backend with `ONX_DEPLOYMENT_PROFILE=local`, or connect to a remote VPS panel without duplicating frontend code. Privileged IPC handlers reject non-launcher origins. Desktop packaging and crash-recovery behavior are recorded in ADR-0035 and ADR-0038.
 
 ---
 
-## Known Issues
+## Data, Migrations & Deployment
 
-### Nested-directory root_path (`data/servers/server` vs `data/servers/<uuid>`)
+### Database
 
-Some servers have `root_path = "data/servers/server"` (a single flat directory
-name) instead of the expected UUID-based path `data/servers/<uuid>`. This was
-likely caused by an older import or reconciliation version.
+- Default: SQLite via `sqlite+aiosqlite` (`data/onx.db`; Compose uses `/app/data/onx.db`).
+- Optional: PostgreSQL via `postgresql+asyncpg`.
+- ORM: SQLAlchemy 2.0 async with repository adapters.
+- Alembic: **55 revisions**; head and fail-closed startup floor are `b1e2100000035` (`backend/app/core/persistence/db_revision.py`).
 
-**Impact on monitoring**: Since the metrics collector resolves
-`server.properties` via `deployment.properties_path()` →
-`os.path.join(root_path, "server.properties")`, a mismatched root_path means
-the properties file (and thus RCON config) is never found. This blocks TPS
-and player-count collection for affected servers even if RCON is enabled on
-disk.
+Python application startup never auto-runs migrations and fails closed below the floor. The shipped `backend/Dockerfile` entrypoint runs `alembic upgrade head` before starting `uvicorn`; this is a deployment-wrapper behavior, not application startup behavior.
 
-**Status**: Resolved — `MetricsCollector._resolve_server_properties_path` falls back to `AppSettings().servers_data_dir` when a legacy relative/nested `root_path` does not contain `server.properties`, and normalizes wildcard `rcon_host` addresses (`0.0.0.0`, `::`, `*`) to `127.0.0.1`.
+See [Database Architecture](DATABASE.md) and [Versioning & Migrations](../VERSIONING.md).
+
+### Deployment modes
+
+- **Electron Desktop** — local supervised backend or remote panel client.
+- **Docker Compose with DooD** — `docker-compose.yml` + `docker-compose.dood.yml`; required for the panel to create sibling Minecraft containers on the host daemon. `docker-compose.yml` alone is UI/API-only and cannot start servers.
+- **Linux VPS** — native/systemd installation with host Docker access.
+
+Docker assets live at `backend/Dockerfile`, `frontend/Dockerfile`, and root `docker-compose.yml`. Configuration uses `ONX_*` variables with legacy `MCS_*` fallback. See [Deployment](../DEPLOYMENT.md) and [Security](SECURITY.md).
 
 ---
 
-## Testing
+## Testing & CI Quality Gates
+
+Run the suites directly:
 
 ```bash
-pytest                          # Backend suite (5,318 passed, 7 skipped across 328 test_*.py files)
-pytest tests/ -x -q             # Quick run, stop on first failure
-npm test                        # Frontend suite (1,353 passed across 139 test files)
+# Backend
+cd backend && pytest
+
+# Frontend
+cd frontend && npm test
+
+# Desktop
+npm --prefix desktop test
 ```
 
-Test isolation: sandbox database + sandbox server directory, set via `ONX_DATABASE_URL` / `MCS_DATABASE_URL` and `ONX_SERVERS_DATA_DIR` / `MCS_SERVERS_DATA_DIR`.
+Platform workflows:
 
-### CI
+- `.github/workflows/ci-linux.yml`
+- `.github/workflows/ci-windows.yml`
+- `.github/workflows/ci-macos.yml`
+- `.github/workflows/ci-docker.yml`
+- `.github/workflows/release-desktop.yml` (desktop release packaging)
 
-- **4 Unified Platform Gates** (`.github/workflows/ci-linux.yml`, `ci-windows.yml`, `ci-macos.yml`, `ci-docker.yml`):
-  - Backend `pytest`, frontend (`typecheck`, `lint`, `test`, `build`), desktop (`lint`, `test`), and Docker build smoke.
-  - Repo quality gates: `scripts/check-version-propagation` (`0.1.0`), `scripts/check-db-revision` (minimum `b1e2100000035`), `scripts/check-route-contract` (219/219 live routes match `contracts/permissions.yaml`), `scripts/check-ruff-baseline`, `scripts/check-ps1-bom`, and `scripts/check-stray-db`.
+Repository gates:
 
-Pyright is **advisory / local only** — not a CI gate.
+- `scripts/check-version-propagation` — `0.1.0`
+- `scripts/check-db-revision` — `b1e2100000035`
+- `scripts/check-route-contract` — `219/219`
+- `scripts/check-ruff-baseline`
+- `scripts/check-ps1-bom`
+- `scripts/check-stray-db`
 
-### DB compatibility floor
-
-`0.1.0` pins minimum Alembic revision `b1e2100000035`
-(`backend/app/core/persistence/db_revision.py`, `RELEASE_MINIMUM_DB_REVISION`).
-Startup fails closed if the live DB is below the floor; the application never
-auto-runs migrations (see `docs/VERSIONING.md` §4.3).
+CI is the authority for the release gate. Pyright runs locally as advisory analysis. See [Testing](../testing.md) and [Development](../DEVELOPMENT.md).
 
 ---
 
 ## Architectural Decision Records
 
-Full decision records are maintained under [`docs/decisions/`](../decisions/README.md).
+Status values use the canonical forms in [`docs/decisions/README.md`](../decisions/README.md); each ADR carries the full decision text.
 
-| ADR | Date | Title |
-|-----|------|-------|
-| 0001 | 2026-07-22 | Modular Monolith with Hexagonal Boundaries |
-| 0002 | 2026-07-22 | Separate Command, Query, and Event Buses |
-| 0003 | 2026-07-22 | All Plugins Run as Subprocesses |
-| 0004 | 2026-07-22 | WebSocket — asyncio.Lock, EventDispatcher, Channel Permissions |
-| 0005 | 2026-07-22 | JWT RS256 Authentication |
-| 0006 | 2026-07-23 | Task Queue — Dual Implementation, Event Store Chain, DLQ |
-| 0007 | 2026-07-27 | Rename app/storage/ to app/core/persistence/ |
-| 0008 | 2026-07-27 | Environment-Variable-Driven Sandbox Isolation |
-| 0009 | 2026-07-27 | Pydantic Field Validators for Domain Value-Object Inputs |
-| 0010 | 2026-07-27 | Commit-per-Step Discipline for Structural Changes |
-| 0011 | 2026-07-27 | Orphan Reconciliation with Ownership Verification |
-| 0012 | 2026-08-04 | Same-Filesystem Staging for Atomic File Swaps |
-| 0013 | 2026-09-17 | Domain-Model-First for Stage A Entities |
-| 0014 | 2026-09-17 | Shared Commit DAG Migration Strategy and Branch Lifecycle |
-| 0015 | 2026-09-17 | Runtime Domain Entity and ServerProvider Relationship |
-| 0016 | 2026-09-17 | PersistentDataset Boundary and Non-Mutation Isolation |
-| 0017 | 2026-10-20 | Branch-Head Compare-and-Swap (CAS) for Versioning |
-| 0018 | 2026-10-20 | Atomic Promote Config Writes and Durability (F1-2a; Promote removed in P3-1) |
-| 0019 | 2026-10-20 | Dynamic Backend Port Selection with Active-Port Reuse |
-| 0020 | 2026-11-02 | Installer and Launcher Pin Python to Exactly 3.12 |
-| 0021 | 2026-11-04 | Frontend UX/IA Overhaul and Design Token System |
-| 0022 | 2026-11-08 | Brand Tokens and Favicon Architecture |
-| 0023 | 2026-11-08 | Corner Style Setting and Radius Token Architecture |
+| ADR | Date | Status | Title |
+|---|---|---|---|
+| [0001](../decisions/0001-modular-monolith.md) | 2026-07-22 | Accepted | Modular Monolith with Hexagonal Boundaries |
+| [0002](../decisions/0002-command-query-event-buses.md) | 2026-07-22 | Accepted | Separate Command, Query, and Event Buses |
+| [0003](../decisions/0003-plugin-subprocess-isolation.md) | 2026-07-22 | Accepted (Unimplemented in v0.1.0) | All Plugins Run as Subprocesses |
+| [0004](../decisions/0004-websocket-asyncio-lock.md) | 2026-07-22 | Accepted | WebSocket — asyncio.Lock, EventDispatcher, Channel Permissions, Cache Callbacks |
+| [0005](../decisions/0005-jwt-rs256-auth.md) | 2026-07-22 | Accepted | JWT RS256 Authentication — Refresh Tokens, Audit Chain, Permissions, Timestamps |
+| [0006](../decisions/0006-task-queue-dual-impl.md) | 2026-07-23 | Partially Superseded | Task Queue — Dual Implementation, Event Store Chain, DLQ, Metrics Retention |
+| [0007](../decisions/0007-core-persistence-rename.md) | 2026-07-27 | Accepted | Rename app/storage/ to app/core/persistence/ |
+| [0008](../decisions/0008-env-var-sandbox-isolation.md) | 2026-07-27 | Accepted | Environment-Variable-Driven Sandbox Isolation |
+| [0009](../decisions/0009-pydantic-field-validator-for-domain-values.md) | 2026-07-27 | Accepted | Pydantic Field Validators for Domain Value-Object Inputs |
+| [0010](../decisions/0010-commit-per-step-discipline.md) | 2026-07-27 | Accepted | Commit-per-Step Discipline for Structural Changes |
+| [0011](../decisions/0011-orphan-reconciliation-ownership-verification.md) | 2026-07-30 | Accepted (Amended) | Orphan Reconciliation Ownership Verification |
+| [0012](../decisions/0012-same-filesystem-staging-for-atomic-swaps.md) | 2026-08-04 | Accepted | Same-Filesystem Staging for Atomic File Swaps |
+| [0013](../decisions/0013-domain-model-first-for-stage-a-entities.md) | 2026-09-17 | Accepted | Domain-Model-First for Stage A Entities (Revision, Materialization, PersistentDataset) |
+| [0014](../decisions/0014-shared-commit-dag-migration-and-branch-lifecycle.md) | 2026-09-17 | Accepted | Shared Commit DAG Migration Strategy and Branch Lifecycle State Machine |
+| [0015](../decisions/0015-runtime-entity-and-server-provider-relationship.md) | 2026-09-17 | Superseded by ADR-0025 | Runtime Domain Entity and ServerProvider Infrastructure Relationship |
+| [0016](../decisions/0016-persistent-dataset-boundary-and-isolation.md) | 2026-09-17 | Accepted | PersistentDataset Boundary and Non-Mutation Isolation |
+| [0017](../decisions/0017-branch-head-cas.md) | 2026-10-20 | Accepted (Implemented) | Branch-Head Compare-and-Swap (CAS) for Versioning |
+| [0018](../decisions/0018-promote-atomicity-stop-guard.md) | 2026-10-20 | Superseded (in part) | Atomic Promote Config Writes and Durability (F1-2a) |
+| [0019](../decisions/0019-dynamic-backend-port.md) | 2026-10-20 | Accepted (Implemented) | Dynamic Backend Port Selection with Active-Port Reuse |
+| [0020](../decisions/0020-installer-python-312-pin.md) | 2026-11-02 | Accepted | Installer and launcher pin Python to exactly 3.12 |
+| [0021](../decisions/0021-frontend-ux-ia-overhaul-token-system.md) | 2026-11-04 | Accepted | Frontend UX/IA Overhaul and Design Token System |
+| [0022](../decisions/0022-brand-tokens-and-favicon.md) | — | Accepted (Amended) | Brand Tokens and Favicon Architecture |
+| [0023](../decisions/0023-corner-style-setting.md) | — | Accepted | Corner Style Setting and Radius Token Architecture |
+| [0024](../decisions/0024-agpl-3-0-only-license.md) | 2026-11-30 | Accepted (Implemented) | License Migration to GNU AGPL-3.0-only |
+| [0025](../decisions/0025-docker-only-runtime-and-container-hardening.md) | 2026-11-20 | Accepted (Implemented) | Docker-Only Server Runtime & Uniform Container Hardening |
+| [0026](../decisions/0026-simple-vs-advanced-mode-and-posix-gate.md) | 2026-11-20 | Accepted (Implemented) | Simple vs. Advanced Server Modes & POSIX-Only Advanced Gate |
+| [0027](../decisions/0027-allowlist-v23-host-state-and-journaled-swap.md) | 2026-11-18 | Accepted (Implemented) | Authoritative Host-State Layout, Allow-list v2.3 & Journaled Refresh/Rollback |
+| [0028](../decisions/0028-rbac-v2-four-tier-model-and-denied-overrides.md) | 2026-11-26 | Accepted (Implemented) | RBAC v2 4-Tier Role Model, `denied_permissions` & Multi-Server Invites |
+| [0029](../decisions/0029-local-zero-login-and-fail-closed-exposure-gate.md) | 2026-11-23 | Accepted (Implemented) | Loopback `local` Zero-Login Mode with Fail-Closed Exposure Gating |
+| [0030](../decisions/0030-modpack-cas-index-and-clean-replacement.md) | 2026-12-02 | Accepted (Implemented) | Modrinth/CurseForge Modpack CAS Secondary Hash Index, Lenient JSONC & Clean Replacement |
+| [0031](../decisions/0031-offline-first-mod-icons-zero-migration.md) | 2026-12-02 | Accepted (Implemented) | Offline-First Embedded JAR Mod Icons & Persistent Disk Cache (Zero DB Migrations) |
+| [0032](../decisions/0032-pure-python-slp-health-gate-and-portable-sandboxes.md) | 2026-11-26 | Accepted (Implemented) | Pure-Python SLP 5-Check Health Gate & Standard-FS Sandboxes |
+| [0033](../decisions/0033-capability-locked-marketplace-and-operator-terminology.md) | 2026-12-01 | Accepted (Implemented) | Strict Plugins/Mods Marketplace Separation, Version Ranking & Operator UX Naming |
+| [0034](../decisions/0034-two-tier-encrypted-backups-and-pinned-protection.md) | 2026-11-21 | Accepted (Implemented) | Two-Tier Backups, AES-256-GCM Envelope Encryption & Pinned Safety Locks |
+| [0035](../decisions/0035-electron-desktop-ipc-origin-lock-and-supervision.md) | 2026-11-23 | Accepted (Implemented) | Thin Electron Desktop Wrapper, IPC Origin Locking & Process-Group Teardown |
+| [0036](../decisions/0036-portable-installer-runtimes-and-unified-ci-gates.md) | 2026-11-30 | Accepted (Implemented) | Portable Installer Runtimes (`uv`/Node 22/`cloudflared`) & 4 Unified CI Gates |
+| [0037](../decisions/0037-persistent-console-rcon-and-local-ws-auth-context.md) | 2026-12-02 | Accepted (Implemented) | Persistent Console RCON Reuse & Local Zero-Login WebSocket Auth Context |
+| [0038](../decisions/0038-asyncio-loop-for-uvicorn-and-electron-backend-crash-recovery.md) | 2026-12-02 | Accepted (Implemented) | `uvicorn --loop asyncio`, Electron Backend Crash Recovery & Playit Disable Hygiene |
+
+---
+
+## Legacy & Residual Components
+
+- **Removed host runtimes:** `LocalLinuxProvider`/`tmux` and `LocalWindowsProvider` were removed; `DockerProvider` is the sole local runtime (ADR-0025).
+- **Removed queue stack:** the unused Arq/Redis queue and `aredis` dependency are gone; `InProcessQueue` is the only task queue (ADR-0006).
+- **Removed Promote flow:** `PromoteCommitHandler` was replaced by Clean Export + Live Refresh; atomic write primitives remain (ADR-0018/ADR-0027).
+- **Residual safety code:** `reconcile_orphans` retains legacy `tmux`/`/proc` ownership checks as fail-safe cleanup paths.
+- **Standalone plugin SDK:** `backend/plugins/sdk` is a plugin-side stdio JSON-RPC SDK; `v0.1.0` ships no host-side subprocess supervisor or Unix-socket bridge, so ADR-0003 remains accepted but unimplemented.
