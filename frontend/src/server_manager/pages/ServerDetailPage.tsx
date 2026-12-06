@@ -690,6 +690,8 @@ export function ServerDetailPage() {
         <ModpackInstallWizardModal
           serverId={serverId}
           branch={activeBranch}
+          serverStatus={server?.status}
+          serverMode={server?.mode}
           isOpen={isModpackWizardOpen}
           onClose={() => setIsModpackWizardOpen(false)}
         />

@@ -279,7 +279,7 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
 
     expect(
       await screen.findByTestId("upgrade-branch-policy-banner"),
-    ).toHaveTextContent("In-place branch upgrade: feat (offline)");
+    ).toHaveTextContent("In-place branch update: feat");
 
     const mcInput = screen.getByLabelText("Target Minecraft");
     await user.clear(mcInput);
@@ -370,7 +370,7 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
     await waitFor(() =>
       expect(
         screen.getByTestId("upgrade-branch-policy-banner"),
-      ).toHaveTextContent("Running branch protected: feat (online)"),
+      ).toHaveTextContent("Running branch protected: feat"),
     );
 
     await user.click(screen.getByTestId("plan-upgrade-btn"));
@@ -478,15 +478,15 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
     await user.clear(mcInput);
     await user.type(mcInput, "1.21.4");
     await user.click(screen.getByTestId("plan-upgrade-btn"));
-    await user.click(await screen.findByTestId("continue-upgrade-btn"));
 
-    const checkbox = await screen.findByLabelText(
-      /Boot & verify branch container \(Health Gate\)/i,
-    );
+    // Open collapsed Advanced Options on Step 2 and disable Health Gate
+    await user.click(await screen.findByTestId("upgrade-step2-advanced-options-toggle"));
+    const checkbox = await screen.findByTestId("upgrade-run-health-gate-toggle");
     expect(checkbox).toBeChecked();
     await user.click(checkbox);
     expect(checkbox).not.toBeChecked();
 
+    await user.click(await screen.findByTestId("continue-upgrade-btn"));
     await user.click(screen.getByTestId("apply-branch-upgrade-btn"));
     await waitFor(() => {
       expect(mockApi.applyServerUpgrade).toHaveBeenCalledWith(

@@ -467,8 +467,11 @@ describe("ModpackInstallWizardModal", () => {
       ),
     );
     expect(await screen.findByText("Test Pack 1.0")).toBeInTheDocument();
-    expect(screen.getByText("1.21.4")).toBeInTheDocument();
+    expect(screen.getByText("MC 1.21.4")).toBeInTheDocument();
+    // Open collapsed "Inspect pack files" disclosure to inspect mods & client-only tabs
+    await user.click(screen.getByTestId("modpack-inspect-files-toggle"));
     expect(screen.getAllByText("mods/example-mod.jar").length).toBeGreaterThan(0);
+    await user.click(screen.getByRole("tab", { name: /Filtered Client-Only/i }));
     expect(screen.getAllByText("mods/sodium.jar").length).toBeGreaterThan(0);
 
     await user.click(screen.getByTestId("confirm-install-modpack-btn"));
@@ -476,13 +479,13 @@ describe("ModpackInstallWizardModal", () => {
       expect(mockApi.installModpack).toHaveBeenCalledWith("srv-p55", {
         staged_pack_id: "staged-pack-1",
         build_lec: false,
-        async_mode: false,
+        async_mode: true,
       }),
     );
     expect(
-      await screen.findByText("Modpack installed successfully"),
+      await screen.findByText("Modpack installed"),
     ).toBeInTheDocument();
-    expect(screen.getByText("1 server files installed, 1 extra files added.")).toBeInTheDocument();
+    expect(screen.getByText(/1 server mods and 1 config\/override files installed/i)).toBeInTheDocument();
   });
 
   it("sends active branch, renders target branch badge, and invalidates branch queries", async () => {
@@ -524,9 +527,7 @@ describe("ModpackInstallWizardModal", () => {
     );
     await user.click(screen.getByTestId("inspect-modpack-btn"));
 
-    expect(await screen.findByTestId("modpack-target-branch")).toHaveTextContent(
-      "Target branch: add_modback",
-    );
+    expect(await screen.findByTestId("modpack-summary-header")).toBeInTheDocument();
 
     await user.click(screen.getByTestId("confirm-install-modpack-btn"));
     await waitFor(() =>
@@ -534,7 +535,7 @@ describe("ModpackInstallWizardModal", () => {
         staged_pack_id: "staged-pack-1",
         branch: "add_modback",
         build_lec: false,
-        async_mode: false,
+        async_mode: true,
       }),
     );
 
@@ -578,7 +579,7 @@ describe("ModpackInstallWizardModal", () => {
       await screen.findByTestId("curseforge-key-missing-alert"),
     ).toBeInTheDocument();
     const link = screen.getByRole("link", {
-      name: /Configure CurseForge API Key in Panel Settings/i,
+      name: /Configure CurseForge API Key/i,
     });
     expect(link).toHaveAttribute("href", "/settings?tab=integrations");
   });
@@ -611,7 +612,7 @@ describe("ModpackInstallWizardModal", () => {
     expect(await screen.findByTestId("modpack-manual-blockers")).toBeInTheDocument();
     expect(screen.getByTestId("confirm-install-modpack-btn")).toBeDisabled();
     expect(
-      screen.getByText("Upload all required files above to enable installation"),
+      screen.getByText("Upload required files above to continue"),
     ).toBeInTheDocument();
 
     await user.upload(
@@ -664,7 +665,7 @@ describe("ModpackInstallWizardModal", () => {
     expect(await screen.findByTestId("modpack-manual-blockers")).toBeInTheDocument();
     expect(
       screen.getByText(
-        "CurseForge requires a manual download. Upload the newly blocked file below to continue.",
+        "CurseForge requires a manual download. Upload the blocked file above to continue.",
       ),
     ).toBeInTheDocument();
   });
@@ -692,13 +693,11 @@ describe("ModpackInstallWizardModal", () => {
     );
     await user.click(screen.getByTestId("inspect-modpack-btn"));
 
-    const details = await screen.findByTestId("modpack-skipped-paths-details");
-    expect(details).toBeInTheDocument();
-    expect(details).not.toHaveAttribute("open");
+    const disclosure = await screen.findByTestId("modpack-inspect-files-disclosure");
+    expect(disclosure).toBeInTheDocument();
     expect(screen.queryByText("Inspection warnings")).not.toBeInTheDocument();
-    expect(
-      screen.getByText("Skipped non-server paths & notes (2)"),
-    ).toBeInTheDocument();
+    await user.click(screen.getByTestId("modpack-inspect-files-toggle"));
+    expect(screen.getByRole("tab", { name: "Warnings (2)" })).toBeInTheDocument();
   });
 
   it("opens operation drawer and shows live progress, current file, and logs in background mode", async () => {
@@ -774,14 +773,8 @@ describe("ModpackInstallWizardModal", () => {
     await user.click(screen.getByTestId("inspect-modpack-btn"));
     await screen.findByText("Test Pack 1.0");
 
-    expect(
-      screen.getByLabelText("Prepare server loader now (faster first start)"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByLabelText("Install in background (keep using the panel)"),
-    ).toBeInTheDocument();
-
-    await user.click(screen.getByTestId("modpack-async-checkbox"));
+    // No "Install in background" checkbox; always submits async_mode: true
+    expect(screen.queryByTestId("modpack-async-checkbox")).not.toBeInTheDocument();
     await user.click(screen.getByTestId("confirm-install-modpack-btn"));
 
     await waitFor(() =>
@@ -792,25 +785,25 @@ describe("ModpackInstallWizardModal", () => {
       }),
     );
 
-    // Stays in the single wizard panel instead of stacking OperationDrawer on top
+    // Stays in the single wizard modal instead of stacking OperationDrawer on top
     expect(useOperationStore.getState().activeDrawerId).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
 
     const progress = await screen.findByTestId("modpack-live-progress");
-    expect(progress).toHaveTextContent("Installing modpack files…");
-    expect(progress).not.toHaveTextContent("operations.steps.install_modpack");
-    expect(progress).toHaveTextContent("RUNNING · 45%");
-    expect(progress).toHaveTextContent("Downloading: mods/example-mod.jar");
+    expect(progress).toHaveTextContent("RUNNING");
+    expect(progress).toHaveTextContent("mods/example-mod.jar");
+
+    // Expand Activity Log
+    await user.click(screen.getByTestId("modpack-activity-log-toggle"));
     expect(screen.getByTestId("modpack-live-logs")).toHaveTextContent(
       "Downloading [1/2]: mods/example-mod.jar",
     );
     expect(
-      screen.queryByText(/Modpack installed successfully/i),
+      screen.queryByText(/^Modpack installed$/i),
     ).not.toBeInTheDocument();
 
-    // Clicking "View Progress" hands off cleanly to OperationDrawer and closes the wizard
-    await user.click(screen.getByTestId("open-modpack-op-drawer-btn"));
-    expect(useOperationStore.getState().activeDrawerId).toBe("op-bg-1");
+    // Clicking "Minimize to Background" closes the modal cleanly
+    await user.click(screen.getByTestId("minimize-modpack-install-btn"));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
@@ -889,20 +882,12 @@ describe("ModpackInstallWizardModal", () => {
     await user.click(screen.getByTestId("inspect-modpack-btn"));
     await screen.findByText("Test Pack 1.0");
 
-    expect(
-      screen.getByLabelText("Prepare server loader now (faster first start)"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByLabelText("Install in background (keep using the panel)"),
-    ).toBeInTheDocument();
-
-    await user.click(screen.getByTestId("modpack-async-checkbox"));
     await user.click(screen.getByTestId("confirm-install-modpack-btn"));
 
     expect(
       await screen.findByText("Download failed: HTTP 0 — Download timed out"),
     ).toBeInTheDocument();
-    expect(screen.getByTestId("confirm-install-modpack-btn")).toBeEnabled();
+    expect(screen.getByTestId("retry-modpack-install-btn")).toBeEnabled();
   });
 
   it("hydrates optional toggle from server upgrade settings, shows client-heavy warning banner, and lists skipped override/optional files", async () => {
@@ -926,6 +911,7 @@ describe("ModpackInstallWizardModal", () => {
       <ModpackInstallWizardModal serverId="srv-p55" isOpen onClose={vi.fn()} />,
     );
 
+    await user.click(screen.getByTestId("modpack-inspect-options-toggle"));
     const optionalCheckbox = (await screen.findByLabelText(
       /Include Optional Server Mods/i,
     )) as HTMLInputElement;
@@ -951,12 +937,9 @@ describe("ModpackInstallWizardModal", () => {
       "35 of 40 mods are client-only and will be skipped",
     );
 
-    expect(
-      screen.getByTestId("skipped-client-override-jars-details"),
-    ).toHaveTextContent("mods/override-client.jar");
-    expect(
-      screen.getByTestId("skipped-optional-files-details"),
-    ).toHaveTextContent("mods/opt-server.jar");
+    await user.click(screen.getByTestId("modpack-inspect-files-toggle"));
+    await user.click(screen.getByRole("tab", { name: /Filtered Client-Only/i }));
+    expect(screen.getByText("mods/override-client.jar")).toBeInTheDocument();
   });
 
   it("renders human-readable modpack replacement, runtime change, and world backup warnings without raw prefixes", async () => {
@@ -1047,9 +1030,9 @@ describe("SafeUpgradeWizardModal", () => {
       await screen.findByTestId("upgrade-compatibility-matrix"),
     ).toBeInTheDocument();
     expect(screen.getByText("No Compatible Build")).toBeInTheDocument();
-    expect(screen.getByText("Manual Upload Required")).toBeInTheDocument();
+    expect(screen.getByText("Manual Upload")).toBeInTheDocument();
     expect(
-      screen.getByText("Custom / Untracked (Carried)"),
+      screen.getByText("Custom (Carried)"),
     ).toBeInTheDocument();
     expect(screen.getByTestId("continue-upgrade-btn")).toBeDisabled();
 
@@ -1081,13 +1064,13 @@ describe("SafeUpgradeWizardModal", () => {
         {
           resolved_conflicts: {},
           async_mode: true,
-          verify_public_network: false,
+          run_health_gate: true,
         },
       ),
     );
     expect(
       await screen.findByText(
-        "Health Gate Passed — Upgrade Active & Rollback Snapshot Pinned",
+        "Health Gate Passed — Rollback Backup Pinned",
       ),
     ).toBeInTheDocument();
   });
@@ -1158,7 +1141,7 @@ describe("SafeUpgradeWizardModal", () => {
       expect(mockApi.prepareServerUpgradeTest).toHaveBeenCalledWith(
         "srv-p55",
         "upgrade-1",
-        { resolved_conflicts: {}, start_test: true },
+        { resolved_conflicts: {}, start_test: true, async_mode: true },
       ),
     );
     expect(
@@ -1166,7 +1149,7 @@ describe("SafeUpgradeWizardModal", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("onx-srv-p55-upgrade-test")).toBeInTheDocument();
     expect(
-      screen.getByText("game 25570 · rcon 25575 · query 25580"),
+      screen.getByText("game 25570 · rcon 25575"),
     ).toBeInTheDocument();
 
     await user.click(screen.getByTestId("apply-upgrade-live-btn"));
@@ -1175,7 +1158,7 @@ describe("SafeUpgradeWizardModal", () => {
     );
     expect(
       await screen.findByText(
-        "Health Gate Passed — Upgrade Active & Rollback Snapshot Pinned",
+        "Health Gate Passed — Rollback Backup Pinned",
       ),
     ).toBeInTheDocument();
   });
@@ -1355,7 +1338,7 @@ describe("SafeUpgradeWizardModal", () => {
     const alert = await screen.findByTestId("upgrade-auto-rollback-alert");
     expect(alert).toBeInTheDocument();
     expect(alert).toHaveTextContent(
-      /Health Gate Failed — Server Automatically Restored/,
+      /Health Gate failed — server restored/i,
     );
     expect(alert).not.toHaveTextContent(/Triad/i);
     expect(screen.getByText(/HEALTH_GATE_FAILED/)).toBeInTheDocument();
@@ -1455,7 +1438,7 @@ describe("SafeUpgradeWizardModal", () => {
 
     const alert = await screen.findByTestId("upgrade-auto-rollback-alert");
     expect(alert).toHaveTextContent(
-      /Health Gate Failed — Server Automatically Restored/,
+      /Health Gate failed — server restored/i,
     );
     expect(alert).not.toHaveTextContent(/Triad/i);
 
@@ -1819,7 +1802,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     await user.click(screen.getByTestId("prepare-upgrade-test-btn"));
     const prepareBanner = await screen.findByTestId("upgrade-error-banner");
     expect(prepareBanner).toHaveTextContent("No changes to commit");
-    expect(prepareBanner).toHaveTextContent(/Start Fresh/i);
+    expect(prepareBanner).toHaveTextContent(/fresh plan/i);
 
     await user.click(screen.getByTestId("apply-upgrade-live-btn"));
     const banners = await screen.findAllByTestId("upgrade-error-banner");
@@ -1865,7 +1848,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     await user.click(screen.getByTestId("apply-upgrade-live-btn"));
 
     const banner = await screen.findByTestId("upgrade-error-banner");
-    expect(banner).toHaveTextContent(/previous version change is still waiting for confirmation/i);
+    expect(banner).toHaveTextContent(/Confirm or roll back the previous version change/i);
     expect(banner).not.toHaveTextContent(/conflicting config files/i);
   });
 
@@ -1919,15 +1902,12 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       />,
     );
 
-    const panel = await screen.findByTestId("change-version-side-panel");
-    expect(panel).toBeInTheDocument();
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const modal = await screen.findByTestId("change-version-modal");
+    expect(modal).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
 
     await user.click(await screen.findByTestId("continue-upgrade-btn"));
-    const asyncCheckbox = screen.getByTestId(
-      "upgrade-async-checkbox",
-    ) as HTMLInputElement;
-    expect(asyncCheckbox.checked).toBe(true);
+    expect(screen.queryByTestId("upgrade-async-checkbox")).not.toBeInTheDocument();
 
     await user.click(screen.getByTestId("apply-upgrade-live-btn"));
 
@@ -1989,14 +1969,14 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       />,
     );
 
-    await screen.findByTestId("change-version-side-panel");
+    await screen.findByTestId("change-version-modal");
 
     await user.click(await screen.findByTestId("continue-upgrade-btn"));
     await user.click(screen.getByTestId("apply-upgrade-live-btn"));
 
     const banner = await screen.findByTestId("upgrade-error-banner");
     expect(banner).toHaveTextContent(
-      "A version change operation is already running in the background for this server.",
+      "A version change is already running in the background for this server.",
     );
     expect(banner).not.toHaveTextContent("Resolve the conflicting config files above");
 
@@ -2112,9 +2092,12 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
 
     const liveCard = await screen.findByTestId("upgrade-live-progress-card");
     expect(liveCard).toBeInTheDocument();
-    expect(
-      await screen.findByText(/Staging new server core, plugins & configs/),
-    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId("operation-step-STAGE_FILES")).toHaveAttribute(
+        "data-status",
+        "IN_PROGRESS",
+      );
+    });
 
     await user.click(await screen.findByTestId("open-operation-drawer-btn"));
     expect(useOperationStore.getState().activeDrawerId).toBe("op-bg-123");
@@ -2383,15 +2366,17 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       />,
     );
 
-    await user.click(await screen.findByTestId("continue-upgrade-btn"));
+    // Open collapsed Advanced Options on Step 2 to inspect External Network Verification
+    await user.click(await screen.findByTestId("upgrade-step2-advanced-options-toggle"));
     const toggle = (await screen.findByTestId(
       "verify-public-network-toggle",
     )) as HTMLInputElement;
     await waitFor(() => expect(toggle.checked).toBe(true));
     expect(screen.getByTestId("external-network-active-pill")).toHaveTextContent(
-      "Active: playit",
+      "playit",
     );
 
+    await user.click(await screen.findByTestId("continue-upgrade-btn"));
     await user.click(screen.getByTestId("apply-upgrade-live-btn"));
 
     await waitFor(() =>
@@ -2401,6 +2386,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
         {
           resolved_conflicts: {},
           async_mode: true,
+          run_health_gate: true,
           verify_public_network: true,
         },
       ),

@@ -206,6 +206,6 @@ describe("ServerSettingsPage", () => {
     );
 
     expect(await screen.findByTestId("server-settings-tab-lifecycle")).toBeInTheDocument();
-    expect(await screen.findByRole("complementary", { name: "Change Version" })).toBeInTheDocument();
+    expect(await screen.findByRole("dialog", { name: "Change Version" })).toBeInTheDocument();
   });
 });

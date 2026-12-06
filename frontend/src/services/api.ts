@@ -1434,7 +1434,7 @@ export function createApiClient(
       ),
 
     // Modpack inspect & install
-    inspectModpack: (
+    inspectModpack: async (
       serverId: string,
       file: File,
       options?: {
@@ -1442,8 +1442,11 @@ export function createApiClient(
         project_id?: string;
         version_id?: string;
         install_optional_server_files?: boolean;
+        branch?: string | null;
+        onUploadProgress?: (percent: number) => void;
+        signal?: AbortSignal;
       },
-    ) => {
+    ): Promise<ModpackInspectResponse> => {
       const formData = new FormData();
       formData.append("file", file);
       if (options?.format) formData.append("format", options.format);
@@ -1455,10 +1458,139 @@ export function createApiClient(
           options.install_optional_server_files ? "true" : "false",
         );
       }
-      return request<ModpackInspectResponse>(
-        `/api/v1/servers/${serverId}/modpacks/inspect`,
-        { method: "POST", body: formData },
-      );
+      if (options?.branch && options.branch.trim()) {
+        formData.append("branch", options.branch.trim());
+      }
+
+      const path = `/api/v1/servers/${serverId}/modpacks/inspect`;
+
+      if (typeof XMLHttpRequest !== "undefined") {
+        let token = getToken();
+        const shouldProactivelyRefresh = isTokenExpiring
+          ? isTokenExpiring(token)
+          : !token ||
+            isTokenExpiredOrNearExpiry(token, 30) ||
+            (useAuthStore.getState().isTokenExpiringSoon
+              ? useAuthStore.getState().isTokenExpiringSoon(30)
+              : false);
+
+        if (shouldProactivelyRefresh && onRefresh) {
+          const refreshed = await refreshAuth();
+          if (refreshed) {
+            token = getToken();
+          }
+        }
+
+        if (options?.signal?.aborted) {
+          throw new ApiError(0, "ABORTED", "Modpack upload cancelled.");
+        }
+
+        return new Promise<ModpackInspectResponse>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          const url = buildUrl(baseUrl, path);
+          xhr.open("POST", url);
+
+          if (token) {
+            xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+          }
+
+          const cleanupSignal = () => {
+            if (options?.signal) {
+              options.signal.removeEventListener("abort", handleAbort);
+            }
+          };
+
+          const handleAbort = () => {
+            xhr.abort();
+          };
+
+          if (options?.signal) {
+            options.signal.addEventListener("abort", handleAbort, { once: true });
+          }
+
+          if (xhr.upload && options?.onUploadProgress) {
+            xhr.upload.onprogress = (event) => {
+              if (event.lengthComputable && event.total > 0) {
+                const percent = Math.min(
+                  100,
+                  Math.max(0, Math.round((event.loaded / event.total) * 100)),
+                );
+                options.onUploadProgress?.(percent);
+              }
+            };
+          }
+
+          xhr.onload = () => {
+            cleanupSignal();
+            let json: Record<string, unknown>;
+            try {
+              json = JSON.parse(xhr.responseText);
+            } catch {
+              if (xhr.status >= 200 && xhr.status < 300) {
+                return reject(
+                  new ApiError(0, "PARSE_ERROR", "Invalid response from server"),
+                );
+              }
+              return reject(
+                new ApiError(
+                  xhr.status,
+                  "UNKNOWN",
+                  `Request failed with status ${xhr.status}`,
+                ),
+              );
+            }
+
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve(json as unknown as ModpackInspectResponse);
+            } else {
+              const nestedErr =
+                typeof json?.error === "object" && json.error !== null
+                  ? (json.error as Record<string, unknown>)
+                  : null;
+              const errCode =
+                (typeof nestedErr?.code === "string" && nestedErr.code) ||
+                (typeof json?.code === "string" && json.code) ||
+                (typeof json?.error_code === "string" && json.error_code) ||
+                "UPLOAD_FAILED";
+              const errMsg =
+                (typeof nestedErr?.message === "string" && nestedErr.message) ||
+                (typeof json?.message === "string" && json.message) ||
+                (typeof json?.detail === "string" ? json.detail : null) ||
+                (typeof json?.error === "string" ? json.error : null) ||
+                `Modpack inspect failed with status ${xhr.status}`;
+              const errDetail =
+                ((nestedErr?.details ??
+                  nestedErr?.detail ??
+                  json?.detail ??
+                  null) as Record<string, unknown> | unknown[] | string | null);
+              reject(new ApiError(xhr.status, errCode, errMsg, errDetail));
+            }
+          };
+
+          xhr.onerror = () => {
+            cleanupSignal();
+            reject(
+              new ApiError(
+                0,
+                "NETWORK_ERROR",
+                "Unable to reach server. Check your connection.",
+              ),
+            );
+          };
+
+          xhr.onabort = () => {
+            cleanupSignal();
+            reject(new ApiError(0, "ABORTED", "Modpack upload cancelled."));
+          };
+
+          xhr.send(formData);
+        });
+      }
+
+      return request<ModpackInspectResponse>(path, {
+        method: "POST",
+        body: formData,
+      });
     },
     installModpack: (serverId: string, body: ModpackInstallRequest) =>
       request<ModpackInstallResponse>(

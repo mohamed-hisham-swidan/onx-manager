@@ -610,7 +610,7 @@ describe("CreateServerPage Install Modpack creation mode", () => {
 
     expect(await screen.findByTestId("open-modpack-installer-btn")).toBeInTheDocument();
     expect(
-      await screen.findByRole("complementary", { name: "Install Modpack (.mrpack / CurseForge)" }),
+      await screen.findByRole("dialog", { name: "Install Modpack" }),
     ).toBeInTheDocument();
   });
 });

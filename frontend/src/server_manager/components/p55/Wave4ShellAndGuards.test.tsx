@@ -402,7 +402,7 @@ describe("Wave 4 — RBAC, Operation Hydration, Server Lock, Full-Area Drop & Co
       const mrpackFile = new File(["zipbytes"], "coolpack.mrpack", { type: "application/zip" });
       fireEvent.drop(container, createFileDragEvent([mrpackFile]));
       await waitFor(() => {
-        expect(screen.getByTestId("modpack-install-side-panel")).toBeInTheDocument();
+        expect(screen.getByTestId("modpack-install-modal")).toBeInTheDocument();
         expect(mockApi.inspectModpack).toHaveBeenCalledWith(
           "srv-wave4",
           mrpackFile,

@@ -5,12 +5,17 @@ import { Banner } from "@/components/ui/Banner";
 import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
-import { SidePanel } from "@/components/ui/SidePanel";
 import {
   HealthGateChecklist,
   OperationStepper,
 } from "@/operations/components/OperationStepper";
-import type { OperationHealthCheckItem } from "@/operations/types";
+import { useOperationPoller } from "@/operations/hooks/useOperationPoller";
+import { isOperationTerminalStatus } from "@/operations/hooks/useServerActiveOperation";
+import type {
+  OperationDetail,
+  OperationHealthCheckItem,
+  OperationStep,
+} from "@/operations/types";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
@@ -30,7 +35,18 @@ import type {
   PrepareUpgradeTestResponse,
   ServerMode,
   ServerUpgradeResponse,
+  UpgradeMergeConflictItem,
 } from "@/server_manager/types";
+import { AdvancedOptionsDisclosure } from "./AdvancedOptionsDisclosure";
+import {
+  LifecycleWizardModal,
+  type WizardStepDefinition,
+} from "./LifecycleWizardModal";
+import {
+  ManualBlockerUploadList,
+  getManualBlockerKey,
+} from "./ManualBlockerUploadList";
+import { TargetContextBanner } from "./TargetContextBanner";
 
 export interface SafeUpgradeWizardModalProps {
   serverId: string;
@@ -42,6 +58,15 @@ export interface SafeUpgradeWizardModalProps {
   stagedPackId?: string | null;
   onApplied?: (upgrade: ServerUpgradeResponse) => void;
 }
+
+type MatrixFilter = "all" | "blockers" | "updates" | "custom";
+
+const UPGRADE_WIZARD_STEPS: WizardStepDefinition[] = [
+  { step: 1, label: "Target" },
+  { step: 2, label: "Matrix" },
+  { step: 3, label: "Apply" },
+  { step: 4, label: "Complete" },
+];
 
 const LOADERS: P55LoaderId[] = [
   "fabric",
@@ -58,6 +83,31 @@ const TERMINAL_UPGRADE_STATUSES = new Set([
   "failed",
   "cancelled",
 ]);
+
+function buildDefaultStep(stepId: string, sequence: number): OperationStep {
+  return {
+    id: `seed-${stepId}`,
+    step_id: stepId,
+    sequence,
+    status: "PENDING",
+    progress: 0,
+    elapsed_ms: 0,
+    message_key: null,
+    safe_to_retry: true,
+    context: {},
+    started_at: null,
+    completed_at: null,
+  };
+}
+
+const DEFAULT_UPGRADE_STEPS: OperationStep[] = [
+  buildDefaultStep("PREPARE_AND_DOWNLOAD", 0),
+  buildDefaultStep("BACKUP_AND_MERGE", 1),
+  buildDefaultStep("STAGE_FILES", 2),
+  buildDefaultStep("SWAP_LIVE_TREE", 3),
+  buildDefaultStep("HEALTH_GATE", 4),
+  buildDefaultStep("FINALIZE", 5),
+];
 
 function readSavedUpgradeStep(upgradeId: string): 1 | 2 | 3 | null {
   try {
@@ -92,6 +142,7 @@ function formatLoaderName(loader: string | null | undefined): string {
   if (norm in LOADER_DISPLAY_NAMES) {
     return LOADER_DISPLAY_NAMES[norm as P55LoaderId];
   }
+  if (norm === "vanilla") return "Vanilla";
   return norm ? norm.charAt(0).toUpperCase() + norm.slice(1) : "Unknown";
 }
 
@@ -116,7 +167,6 @@ function defaultLoaderVersionFor(loader: P55LoaderId): string {
       return "0.16.10";
     case "paper":
     case "purpur":
-      return "latest";
     case "forge":
     case "neoforge":
       return "latest";
@@ -130,11 +180,11 @@ function loaderVersionPlaceholder(loader: P55LoaderId): string {
       return "e.g. 0.16.10";
     case "paper":
     case "purpur":
-      return "e.g. latest or build #";
+      return "latest (resolved automatically) or build #";
     case "forge":
-      return "e.g. 47.3.0 or latest";
+      return "latest or e.g. 47.3.0";
     case "neoforge":
-      return "e.g. 21.1.72 or latest";
+      return "latest or e.g. 21.1.72";
   }
 }
 
@@ -151,7 +201,11 @@ function isConcurrencyConflictError(
 }
 
 function extractOperationIdFromError(error: ApiError | null): string | null {
-  if (!error?.detail || typeof error.detail !== "object" || Array.isArray(error.detail)) {
+  if (
+    !error?.detail ||
+    typeof error.detail !== "object" ||
+    Array.isArray(error.detail)
+  ) {
     return null;
   }
   const candidate = (error.detail as Record<string, unknown>).operation_id;
@@ -166,7 +220,7 @@ function buildUpgradeRecoveryHint(
 ): string {
   const lower = `${code ?? ""} ${message}`.toLowerCase();
   if (isConcurrencyConflictError(message, code)) {
-    return "A version change operation is already running in the background for this server.";
+    return "A version change is already running in the background for this server.";
   }
   if (
     lower.includes("previous tree retained") ||
@@ -174,10 +228,10 @@ function buildUpgradeRecoveryHint(
     lower.includes("until_confirm") ||
     lower.includes(".prev")
   ) {
-    return "A previous version change is still waiting for confirmation (retaining its rollback backup). Confirm the previous upgrade or roll it back from the banner above before starting a new version change.";
+    return "Confirm or roll back the previous version change before starting a new one.";
   }
   if (lower.includes("no changes to commit")) {
-    return "The upgrade branch already matches the target lockfile. Retry Apply or click Start Fresh to re-plan.";
+    return "This branch already matches the target version. Retry or start a fresh plan.";
   }
   if (
     lower.includes("port") ||
@@ -185,7 +239,7 @@ function buildUpgradeRecoveryHint(
     lower.includes("docker") ||
     lower.includes("container")
   ) {
-    return "Check running test containers or host port availability, or click Discard Test and retry.";
+    return "Check running test containers or host ports, or discard the test and retry.";
   }
   if (
     lower.includes("404") ||
@@ -193,12 +247,12 @@ function buildUpgradeRecoveryHint(
     lower.includes("download") ||
     lower.includes("allowlist")
   ) {
-    return "Verify the target Minecraft version and loader build exist upstream, or choose another target version.";
+    return "Verify the target Minecraft and loader version exist upstream, or pick another version.";
   }
   if (lower.includes("conflict") || lower.includes("needs_resolution")) {
-    return "Resolve the conflicting config files above or click Start Fresh to re-plan from the current server state.";
+    return "Choose Keep Current or Use Incoming for each conflicting file above.";
   }
-  return "Review the error above, then retry or click Start Fresh / Discard Test to reset this plan.";
+  return "Review the error above, then retry or start a fresh plan.";
 }
 
 function parseNumericMcTuple(raw: string | null | undefined): number[] | null {
@@ -259,7 +313,7 @@ function resolveActionBadge(entry: MatrixEntryItem): {
   }
   if (entry.status === "carried" || labelKey === "will_upgrade") {
     return {
-      label: "Will Upgrade",
+      label: "Will Update",
       tone: "border-status-success-border bg-status-success-bg text-status-success",
     };
   }
@@ -274,13 +328,13 @@ function resolveActionBadge(entry: MatrixEntryItem): {
     labelKey === "unresolved_carried"
   ) {
     return {
-      label: "Custom / Untracked (Carried)",
+      label: "Custom (Carried)",
       tone: "border-status-warning-border bg-status-warning-bg text-status-warning",
     };
   }
   if (entry.status === "warning") {
     return {
-      label: "Advisory",
+      label: "Notice",
       tone: "border-status-warning-border bg-status-warning-bg text-status-warning",
     };
   }
@@ -289,7 +343,7 @@ function resolveActionBadge(entry: MatrixEntryItem): {
     labelKey === "manual_upload"
   ) {
     return {
-      label: "Manual Upload Required",
+      label: "Manual Upload",
       tone: "border-status-danger-border bg-status-danger-bg text-status-danger",
     };
   }
@@ -316,7 +370,7 @@ function resolveActionBadge(entry: MatrixEntryItem): {
   }
   if (entry.status === "blocker: untrusted_host") {
     return {
-      label: "Untrusted Download Host",
+      label: "Untrusted Host",
       tone: "border-status-danger-border bg-status-danger-bg text-status-danger",
     };
   }
@@ -326,10 +380,6 @@ function resolveActionBadge(entry: MatrixEntryItem): {
       ? "border-status-danger-border bg-status-danger-bg text-status-danger"
       : "border-border-default bg-surface-muted text-text-secondary",
   };
-}
-
-function blockerKey(blocker: ManualDownloadBlockerItem): string {
-  return `${blocker.path}|${blocker.file_id ?? "none"}`;
 }
 
 function recomputeMatrix(
@@ -358,21 +408,6 @@ function sameSortedList(a: string[], b: string[]): boolean {
   return sa.every((v, i) => v === sb[i]);
 }
 
-function SectionHeader({
-  title,
-  subtitle,
-}: {
-  title: string;
-  subtitle?: string;
-}) {
-  return (
-    <div className="space-y-0.5">
-      <h3 className="text-sm font-bold text-text-primary">{title}</h3>
-      {subtitle && <p className="text-xs text-text-muted">{subtitle}</p>}
-    </div>
-  );
-}
-
 const OPERATOR_DISCARD_RE =
   /operator\s+discarded|discarded\s+upgrade\s+plan|cancelled\s+by\s+operator|operator_discarded/i;
 
@@ -394,90 +429,76 @@ function isOperatorDiscardedOutcome(upgrade: {
   return OPERATOR_DISCARD_RE.test(reason);
 }
 
-const STEP_LABELS: Record<string, string> = {
-  PREPARE_AND_DOWNLOAD: "Preparing backup & downloading target artifacts",
-  STAGE_FILES: "Staging new server core, plugins & configs",
-  SWAP_LIVE_TREE: "Swapping live tree safely",
-  HEALTH_GATE: "Booting server & running 5-check Health Gate",
-  FINALIZE: "Finalizing version change",
-};
+interface NormalizedConflict {
+  path: string;
+  keyPath: string | null;
+  reason: string | null;
+  ours: unknown;
+  theirs: unknown;
+}
 
-function AutoRollbackAlert({
-  errorCode,
-  errorMessage,
-  sourceLabel,
-  isFailedOnly = false,
-  onDismiss,
-  onTryAgain,
-}: {
-  errorCode: string | null;
-  errorMessage: string | null;
-  sourceLabel?: string;
-  isFailedOnly?: boolean;
-  onDismiss?: () => void;
-  onTryAgain?: () => void;
-}) {
-  return (
-    <div
-      data-testid="upgrade-auto-rollback-alert"
-      className="rounded-xl border border-status-danger-border bg-status-danger-bg p-4 space-y-2.5"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-status-danger">
-          <Icon name="alert" size={18} />
-          <h4 className="text-sm font-bold">
-            {isFailedOnly
-              ? "Version Change Failed"
-              : "Health Gate Failed — Server Automatically Restored"}
-          </h4>
-        </div>
-        <span
-          data-testid="upgrade-outcome-badge"
-          className="inline-flex items-center rounded-full border border-status-danger-border bg-surface-card px-2 py-0.5 text-[10px] font-semibold text-status-danger"
-        >
-          {isFailedOnly ? "Version Change Failed" : "Rolled Back Automatically"}
-        </span>
-      </div>
-      <p className="text-xs text-text-secondary">
-        {isFailedOnly
-          ? "No unverified upgrade changes remain active."
-          : sourceLabel
-            ? `Your server was restored to ${sourceLabel} safely (server files, configs, and world backup intact).`
-            : "Your server was restored to its pre-upgrade state safely."}
-      </p>
-      <p className="font-mono text-[11px] text-status-danger break-words">
-        {errorCode ?? "HEALTH_GATE_FAILED"}
-        {errorMessage ? ` — ${errorMessage}` : ""}
-      </p>
-      {(onDismiss || onTryAgain) && (
-        <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-          {onDismiss && (
-            <Button
-              type="button"
-              data-testid="outcome-dismiss-btn"
-              size="sm"
-              variant="ghost"
-              onClick={onDismiss}
-            >
-              Dismiss
-            </Button>
-          )}
-          {onTryAgain && (
-            <Button
-              type="button"
-              data-testid="outcome-try-again-btn"
-              size="sm"
-              variant="primary"
-              icon="restart"
-              onClick={onTryAgain}
-            >
-              Try Again
-            </Button>
-          )}
-        </div>
-      )}
-    </div>
-  );
+function normalizeMergeConflicts(
+  raw: Array<UpgradeMergeConflictItem | string> | undefined,
+): NormalizedConflict[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const byPath = new Map<string, NormalizedConflict>();
+  for (const item of raw) {
+    if (typeof item === "string") {
+      const path = item.trim();
+      if (path && !byPath.has(path)) {
+        byPath.set(path, {
+          path,
+          keyPath: null,
+          reason: null,
+          ours: null,
+          theirs: null,
+        });
+      }
+    } else if (item && typeof item === "object" && typeof item.path === "string") {
+      const path = item.path.trim();
+      if (path && !byPath.has(path)) {
+        byPath.set(path, {
+          path,
+          keyPath: item.key_path ?? null,
+          reason: item.reason ?? null,
+          ours: item.ours ?? null,
+          theirs: item.theirs ?? null,
+        });
+      }
+    }
+  }
+  return Array.from(byPath.values());
+}
+
+function serializeConflictChoice(
+  conflict: NormalizedConflict,
+  choice: "ours" | "theirs",
+): string {
+  const value = choice === "ours" ? conflict.ours : conflict.theirs;
+  if (typeof value === "string" && value.length > 0) {
+    return value;
+  }
+  if (value !== null && value !== undefined) {
+    try {
+      return JSON.stringify(value, null, 2);
+    } catch {
+      return String(value);
+    }
+  }
+  return choice;
+}
+
+function formatSnippet(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") {
+    return value.length > 160 ? `${value.slice(0, 160)}…` : value;
+  }
+  try {
+    const str = JSON.stringify(value);
+    return str.length > 160 ? `${str.slice(0, 160)}…` : str;
+  } catch {
+    return String(value);
+  }
 }
 
 function SafeUpgradeWizardModalInner({
@@ -522,7 +543,7 @@ function SafeUpgradeWizardModalInner({
     [serverType],
   );
 
-  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [targetMc, setTargetMc] = useState(currentMc ?? "");
   const [targetLoaderId, setTargetLoaderId] = useState<P55LoaderId>(
     initialLoader.loader,
@@ -543,7 +564,11 @@ function SafeUpgradeWizardModalInner({
     staleTime: 2_000,
     refetchInterval: (query) => {
       const current = query.state.data?.active_upgrade;
-      return current?.status === "applying" ? 1_500 : false;
+      return current &&
+        current.kind !== "modpack_install" &&
+        current.status === "applying"
+        ? 1_500
+        : false;
     },
     retry: false,
   });
@@ -578,11 +603,16 @@ function SafeUpgradeWizardModalInner({
   );
   const exposureMethodLabel = exposureData?.method ?? "tunnel";
   const exposurePublicAddress = javaExposureTarget?.public_address ?? null;
+
+  // Step 2 options (Advanced Options)
   const [verifyPublicNetworkOverride, setVerifyPublicNetworkOverride] = useState<
     boolean | null
   >(null);
   const effectiveVerifyPublicNetwork =
     verifyPublicNetworkOverride ?? hasActiveExposure;
+  const [runHealthGate, setRunHealthGate] = useState(true);
+  const [timeoutSeconds, setTimeoutSeconds] = useState<number | null>(null);
+  const [matrixFilter, setMatrixFilter] = useState<MatrixFilter>("all");
 
   const [startedFresh, setStartedFresh] = useState(false);
   const [hydratedRunId, setHydratedRunId] = useState<string | null>(null);
@@ -592,14 +622,10 @@ function SafeUpgradeWizardModalInner({
   const [planError, setPlanError] = useState<string | null>(null);
   const [isPlanning, setIsPlanning] = useState(false);
 
-  const [manualUploadKey, setManualUploadKey] = useState<string | null>(null);
-  const [manualError, setManualError] = useState<string | null>(null);
-
-  const [resolvedConflicts, setResolvedConflicts] = useState<
-    Record<string, string>
+  // Interactive conflict picker selections: path -> "ours" | "theirs"
+  const [conflictChoices, setConflictChoices] = useState<
+    Record<string, "ours" | "theirs">
   >({});
-  const [conflictPath, setConflictPath] = useState("");
-  const [conflictBody, setConflictBody] = useState("");
 
   const [runtime, setRuntime] =
     useState<PrepareUpgradeTestResponse["runtime"]>(null);
@@ -607,17 +633,28 @@ function SafeUpgradeWizardModalInner({
   const [prepareError, setPrepareError] = useState<string | null>(null);
   const [isDiscarding, setIsDiscarding] = useState(false);
 
-  const [applyAsyncMode, setApplyAsyncMode] = useState(true);
-  const [runBranchHealthGate, setRunBranchHealthGate] = useState(true);
   const [isApplying, setIsApplying] = useState(false);
+  const [isCancellingOp, setIsCancellingOp] = useState(false);
+  const [isConfirming, setIsConfirming] = useState(false);
+  const [isRollingBack, setIsRollingBack] = useState(false);
+  const [confirmRollbackArm, setConfirmRollbackArm] = useState(false);
+  const [rollbackWasManual, setRollbackWasManual] = useState(false);
+  const [activeOperationId, setActiveOperationId] = useState<string | null>(
+    null,
+  );
   const [applyResult, setApplyResult] = useState<ServerUpgradeResponse | null>(
     null,
   );
   const [applyError, setApplyError] = useState<ApiError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [showActivityLogs, setShowActivityLogs] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [isRestartingAfterDone, setIsRestartingAfterDone] = useState(false);
   const [dismissedOutcomeKeys, setDismissedOutcomeKeys] = useState<Set<string>>(
     () => readDismissedUpgradeOutcomeIds(),
   );
+
+  const setOperation = useOperationStore((s) => s.setOperation);
 
   const upgradeTargetsMain = upgrade
     ? upgrade.targets_main !== false
@@ -627,97 +664,144 @@ function SafeUpgradeWizardModalInner({
     : activeBranch !== "main" && !activeBranchOnline;
   const upgradeSourceBranch = upgrade?.source_branch ?? activeBranch;
 
-  // Hydrate an active non-terminal run from backend state when reopening the panel
-  const activeRun = upgradesQuery.data?.active_upgrade ?? null;
+  // Filter out modpack_install rows when scanning active upgrades
+  const rawActiveRun = upgradesQuery.data?.active_upgrade ?? null;
+  const activeRun =
+    rawActiveRun && rawActiveRun.kind !== "modpack_install"
+      ? rawActiveRun
+      : null;
+
   const activeRunMatchesBranch =
     !activeRun ||
     activeRun.status === "active_pinned" ||
     !branchCtx?.gitBacked ||
     (activeRun.source_branch ?? "main") === activeBranch ||
     activeRun.upgrade_branch === activeBranch;
-  if (
-    !startedFresh &&
-    !upgrade &&
-    activeRun &&
-    activeRunMatchesBranch &&
-    !TERMINAL_UPGRADE_STATUSES.has(activeRun.status) &&
-    hydratedRunId !== activeRun.id
-  ) {
-    setHydratedRunId(activeRun.id);
-    setUpgrade(activeRun);
-    setTargetMc(activeRun.target_mc);
-    if (SUPPORTED_LOADER_SET.has(activeRun.target_loader_id)) {
-      setTargetLoaderId(activeRun.target_loader_id as P55LoaderId);
-    }
-    setTargetLoaderVersion(activeRun.target_loader_version);
-    setExcludedPaths(activeRun.matrix?.excluded_paths ?? []);
-    setKeepPaths(activeRun.matrix?.kept_paths ?? []);
-    const savedStep = readSavedUpgradeStep(activeRun.id);
-    if (activeRun.status === "active_pinned") {
-      setApplyResult(activeRun);
-      setStep(3);
-    } else if (
-      activeRun.status === "staging" ||
-      activeRun.status === "testing" ||
-      activeRun.status === "needs_resolution" ||
-      activeRun.status === "ready" ||
-      activeRun.status === "applying" ||
-      Boolean(activeRun.error_message) ||
-      (savedStep === 3 && !activeRun.matrix?.has_blockers)
-    ) {
-      setStep(3);
-    } else {
-      setStep(2);
-    }
-  }
 
-  // Keep local state in sync when a background apply finishes (active_pinned, rolled_back, or failed)
+  // Hydrate an active non-terminal run via useEffect (zero render-time setState!)
+  useEffect(() => {
+    if (
+      startedFresh ||
+      upgrade ||
+      !activeRun ||
+      !activeRunMatchesBranch ||
+      TERMINAL_UPGRADE_STATUSES.has(activeRun.status) ||
+      hydratedRunId === activeRun.id
+    ) {
+      return;
+    }
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      setHydratedRunId(activeRun.id);
+      setUpgrade(activeRun);
+      setTargetMc(activeRun.target_mc);
+      if (SUPPORTED_LOADER_SET.has(activeRun.target_loader_id)) {
+        setTargetLoaderId(activeRun.target_loader_id as P55LoaderId);
+      }
+      setTargetLoaderVersion(activeRun.target_loader_version);
+      setExcludedPaths(activeRun.matrix?.excluded_paths ?? []);
+      setKeepPaths(activeRun.matrix?.kept_paths ?? []);
+      if (activeRun.operation_id && activeRun.status === "applying") {
+        setActiveOperationId(activeRun.operation_id);
+      }
+      const savedStep = readSavedUpgradeStep(activeRun.id);
+      if (activeRun.status === "active_pinned") {
+        setApplyResult(activeRun);
+        setStep(4);
+      } else if (
+        activeRun.status === "staging" ||
+        activeRun.status === "testing" ||
+        activeRun.status === "needs_resolution" ||
+        activeRun.status === "ready" ||
+        activeRun.status === "applying" ||
+        Boolean(activeRun.error_message) ||
+        (savedStep === 3 && !activeRun.matrix?.has_blockers)
+      ) {
+        setStep(3);
+      } else {
+        setStep(2);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRun, activeRunMatchesBranch, hydratedRunId, startedFresh, upgrade]);
+
+  // Sync local state when a background apply finishes (via useEffect — zero render-time setState!)
   const matchedServerRun = upgrade
-    ? (upgradesQuery.data?.items?.find((item) => item.id === upgrade.id) ?? activeRun)
+    ? (upgradesQuery.data?.items?.find(
+        (item) => item.id === upgrade.id && item.kind !== "modpack_install",
+      ) ?? (activeRun?.id === upgrade.id ? activeRun : null))
     : null;
-  if (
-    upgrade &&
-    matchedServerRun &&
-    matchedServerRun.id === upgrade.id &&
-    upgrade.status === "applying" &&
-    (matchedServerRun.status === "active_pinned" ||
-      matchedServerRun.status === "rolled_back" ||
-      matchedServerRun.status === "failed" ||
-      matchedServerRun.status === "confirmed")
-  ) {
-    setUpgrade(matchedServerRun);
-    setApplyResult(matchedServerRun);
-  }
+
+  useEffect(() => {
+    if (!upgrade || !matchedServerRun || matchedServerRun.id !== upgrade.id) {
+      return;
+    }
+    if (
+      upgrade.status === "applying" &&
+      (matchedServerRun.status === "active_pinned" ||
+        matchedServerRun.status === "rolled_back" ||
+        matchedServerRun.status === "failed" ||
+        matchedServerRun.status === "confirmed")
+    ) {
+      let cancelled = false;
+      queueMicrotask(() => {
+        if (cancelled) return;
+        setUpgrade(matchedServerRun);
+        setApplyResult(matchedServerRun);
+        setIsRollingBack(false);
+        setStep(4);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [matchedServerRun, upgrade]);
 
   const trackedOpId =
+    activeOperationId ??
     (upgrade?.status === "applying" ? upgrade.operation_id : null) ??
     (activeRun?.status === "applying" ? activeRun.operation_id : null) ??
     null;
 
-  const liveOpQuery = useQuery({
-    queryKey: ["p55", "upgrade-operation", trackedOpId],
-    queryFn: async () => api.getOperation(trackedOpId!),
-    enabled: Boolean(trackedOpId) && typeof api.getOperation === "function",
-    refetchInterval: (query) => {
-      const st = query.state.data?.status;
-      if (st && ["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"].includes(st)) {
-        return false;
-      }
-      return 1_500;
-    },
-    retry: false,
-  });
+  const trackedOperation = useOperationStore((s) =>
+    trackedOpId ? s.operations[trackedOpId] : undefined,
+  );
+  const trackedOperationLogs = useOperationStore((s) =>
+    trackedOpId ? s.logs[trackedOpId] : undefined,
+  );
+
+  const isTrackedOpTerminal = Boolean(
+    trackedOperation && isOperationTerminalStatus(trackedOperation.status),
+  );
+
+  // Single reference-counted poller (Wave 4)
+  useOperationPoller(
+    trackedOpId,
+    Boolean(trackedOpId) && !isTrackedOpTerminal,
+  );
+
+  // Live 1s elapsed timer while operation is running
+  const isOpRunning = Boolean(trackedOpId && !isTrackedOpTerminal);
+  useEffect(() => {
+    if (!isOpRunning) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [isOpRunning]);
 
   const autoNavigatedOpIdRef = useRef<string | null>(null);
+  const handledTerminalOpRef = useRef<string | null>(null);
 
   useEffect(() => {
-    const op = liveOpQuery.data;
+    const op = trackedOperation;
     if (!op) return;
-    useOperationStore.getState().setOperation(op);
 
-    const hgStep = op.steps?.find((step) => step.step_id === "HEALTH_GATE");
+    const hgStep = op.steps?.find((s) => s.step_id === "HEALTH_GATE");
     const stepBranch =
-      typeof hgStep?.context?.branch === "string" && hgStep.context.branch.trim()
+      typeof hgStep?.context?.branch === "string" &&
+      hgStep.context.branch.trim()
         ? hgStep.context.branch.trim()
         : null;
     const metaBranch =
@@ -726,25 +810,41 @@ function SafeUpgradeWizardModalInner({
         : null;
     const consoleBranch = upgradeTargetsMain
       ? "main"
-      : stepBranch || upgrade?.upgrade_branch || metaBranch || activeBranch || "main";
+      : stepBranch ||
+        upgrade?.upgrade_branch ||
+        metaBranch ||
+        activeBranch ||
+        "main";
 
-    if (["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"].includes(op.status)) {
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.p55.upgrades(serverId),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.servers.detail(serverId),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branches(serverId),
-      });
-      if (!upgradeTargetsMain) {
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.servers.detail(serverId, consoleBranch),
-        });
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.versioning.branchRuntime(serverId, consoleBranch),
-        });
+    if (isOperationTerminalStatus(op.status)) {
+      if (handledTerminalOpRef.current !== op.id) {
+        handledTerminalOpRef.current = op.id;
+        setIsCancellingOp(false);
+        void invalidateServerMutationQueries(
+          queryClient,
+          serverId,
+          consoleBranch,
+        );
+        if (upgrade && typeof api.getServerUpgrade === "function") {
+          void Promise.resolve(api.getServerUpgrade(serverId, upgrade.id))
+            .then((fresh) => {
+              if (!fresh) return;
+              setUpgrade(fresh);
+              if (
+                fresh.status === "active_pinned" ||
+                fresh.status === "confirmed" ||
+                fresh.status === "rolled_back" ||
+                fresh.status === "failed"
+              ) {
+                setApplyResult(fresh);
+                setIsRollingBack(false);
+                setStep(4);
+              }
+            })
+            .catch(() => {
+              // Refetch via invalidation will reconcile
+            });
+        }
       }
       return;
     }
@@ -758,23 +858,19 @@ function SafeUpgradeWizardModalInner({
       );
 
     const healthGateSkipped =
-      op.metadata?.run_health_gate === false ||
-      (!upgradeTargetsMain && !runBranchHealthGate);
-    if (healthGateActive && !healthGateSkipped && autoNavigatedOpIdRef.current !== op.id) {
+      op.metadata?.run_health_gate === false || !runHealthGate;
+    if (
+      healthGateActive &&
+      !healthGateSkipped &&
+      autoNavigatedOpIdRef.current !== op.id
+    ) {
       autoNavigatedOpIdRef.current = op.id;
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.servers.detail(serverId),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branches(serverId),
-      });
+      void invalidateServerMutationQueries(
+        queryClient,
+        serverId,
+        consoleBranch,
+      );
       if (serverMode === "advanced" && branchCtx?.gitBacked) {
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.servers.detail(serverId, consoleBranch),
-        });
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.versioning.branchRuntime(serverId, consoleBranch),
-        });
         if (branchCtx.branch !== consoleBranch) {
           branchCtx.setBranch(consoleBranch);
         }
@@ -788,15 +884,16 @@ function SafeUpgradeWizardModalInner({
       );
     }
   }, [
-    liveOpQuery.data,
+    trackedOperation,
     queryClient,
     serverId,
     serverMode,
     branchCtx,
     activeBranch,
-    upgrade?.upgrade_branch,
+    upgrade,
     upgradeTargetsMain,
-    runBranchHealthGate,
+    runHealthGate,
+    api,
     onClose,
     navigate,
   ]);
@@ -808,16 +905,121 @@ function SafeUpgradeWizardModalInner({
     selectedVersionTypes.length > 0 ? selectedVersionTypes : ["release"];
 
   const matrix = upgrade?.matrix ?? null;
-  const entries = matrix?.entries ?? [];
+  const entries = useMemo(() => matrix?.entries ?? [], [matrix?.entries]);
   const hasBlockers = Boolean(matrix?.has_blockers);
   const needsResolution = upgrade?.status === "needs_resolution";
-  const showDowngradeAdvisory = isMcDowngrade(currentMc, targetMc);
+  const showDowngradeAdvisory =
+    isMcDowngrade(currentMc, targetMc) ||
+    Boolean(matrix?.downgrade_world_and_config_warning);
+  const showLoaderSwitchAdvisory =
+    !initialLoader.isUnsupportedSource &&
+    targetLoaderId !== initialLoader.loader;
+
+  const mergeConflicts = useMemo(
+    () =>
+      normalizeMergeConflicts(
+        upgrade?.merge_conflicts?.length
+          ? upgrade.merge_conflicts
+          : matrix?.merge_conflicts,
+      ),
+    [upgrade?.merge_conflicts, matrix?.merge_conflicts],
+  );
+
+  // Compute resolvedConflicts Record<string, string> from interactive picker choices
+  const resolvedConflictsPayload = useMemo(() => {
+    const out: Record<string, string> = {};
+    for (const conflict of mergeConflicts) {
+      const choice = conflictChoices[conflict.path];
+      if (choice) {
+        out[conflict.path] = serializeConflictChoice(conflict, choice);
+      }
+    }
+    return out;
+  }, [mergeConflicts, conflictChoices]);
+
+  const allConflictsResolved =
+    !needsResolution ||
+    mergeConflicts.length === 0 ||
+    mergeConflicts.every((c) => Boolean(conflictChoices[c.path]));
 
   const matrixSelectionDirty = Boolean(
     matrix &&
       (!sameSortedList(excludedPaths, matrix.excluded_paths ?? []) ||
         !sameSortedList(keepPaths, matrix.kept_paths ?? [])),
   );
+
+  // Manual upload blockers extracted from matrix entries + upgrade.manual_blockers
+  const matrixManualBlockers = useMemo(() => {
+    const byKey = new Map<string, ManualDownloadBlockerItem>();
+    for (const entry of entries) {
+      if (entry.manual_blocker) {
+        byKey.set(getManualBlockerKey(entry.manual_blocker), entry.manual_blocker);
+      }
+    }
+    for (const b of upgrade?.manual_blockers ?? []) {
+      const key = getManualBlockerKey(b);
+      if (!byKey.has(key)) byKey.set(key, b);
+    }
+    return Array.from(byKey.values());
+  }, [entries, upgrade?.manual_blockers]);
+
+  // Sorted & filtered matrix entries (blockers hoisted to top automatically)
+  const sortedEntries = useMemo(() => {
+    const rank = (entry: MatrixEntryItem): number => {
+      if (entry.is_blocker) return 0;
+      if (
+        entry.status === "warning" ||
+        entry.status === "warning: unresolved_carried"
+      ) {
+        return 1;
+      }
+      if (entry.status === "carried" || entry.status === "add") return 2;
+      if (entry.status === "unchanged") return 3;
+      return 4;
+    };
+    return [...entries].sort((a, b) => rank(a) - rank(b));
+  }, [entries]);
+
+  const filteredEntries = useMemo(() => {
+    if (matrixFilter === "all") return sortedEntries;
+    if (matrixFilter === "blockers") {
+      return sortedEntries.filter((e) => e.is_blocker);
+    }
+    if (matrixFilter === "updates") {
+      return sortedEntries.filter(
+        (e) => e.status === "carried" || e.status === "add",
+      );
+    }
+    // "custom": unresolved/carried, kept, or excluded
+    return sortedEntries.filter(
+      (e) =>
+        e.status === "warning: unresolved_carried" ||
+        e.status === "warning" ||
+        keepPaths.includes(e.path) ||
+        excludedPaths.includes(e.path),
+    );
+  }, [sortedEntries, matrixFilter, keepPaths, excludedPaths]);
+
+  const matrixCounts = useMemo(() => {
+    let updates = 0;
+    let compatible = 0;
+    let blockers = 0;
+    let custom = 0;
+    for (const e of entries) {
+      if (e.is_blocker) blockers += 1;
+      else if (e.status === "carried" || e.status === "add") updates += 1;
+      else if (e.status === "unchanged") compatible += 1;
+      if (
+        e.status === "warning: unresolved_carried" ||
+        e.status === "warning" ||
+        keepPaths.includes(e.path) ||
+        excludedPaths.includes(e.path)
+      ) {
+        custom += 1;
+      }
+    }
+    return { updates, compatible, blockers, custom };
+  }, [entries, keepPaths, excludedPaths]);
 
   function invalidateUpgradeQueries() {
     void invalidateServerMutationQueries(queryClient, serverId, activeBranch);
@@ -829,7 +1031,7 @@ function SafeUpgradeWizardModalInner({
       try {
         window.sessionStorage.removeItem(`onx.upgradeStep.${previous.id}`);
       } catch {
-        // ignore storage errors
+        // ignore
       }
     }
     if (
@@ -842,6 +1044,7 @@ function SafeUpgradeWizardModalInner({
       void Promise.resolve(
         api.rollbackServerUpgrade(serverId, previous.id, {
           reason: "operator started fresh plan",
+          async_mode: true,
         }),
       )
         .catch(() => null)
@@ -853,13 +1056,16 @@ function SafeUpgradeWizardModalInner({
     setUpgrade(null);
     setRuntime(null);
     setApplyResult(null);
+    setActiveOperationId(null);
     setExcludedPaths([]);
     setKeepPaths([]);
-    setResolvedConflicts({});
+    setConflictChoices({});
     setPlanError(null);
     setPrepareError(null);
     setApplyError(null);
     setNotice(null);
+    setConfirmRollbackArm(false);
+    setRollbackWasManual(false);
     setStep(1);
   }
 
@@ -880,7 +1086,7 @@ function SafeUpgradeWizardModalInner({
     if (typeof api.planServerUpgrade !== "function") return;
     setPlanError(null);
     if (!targetMc.trim() || !targetLoaderVersion.trim()) {
-      setPlanError("Target MC version and loader version are required.");
+      setPlanError("Target Minecraft version and loader version are required.");
       return;
     }
     setIsPlanning(true);
@@ -900,6 +1106,7 @@ function SafeUpgradeWizardModalInner({
       setUpgrade(response);
       setExcludedPaths(response.matrix?.excluded_paths ?? excludedPaths);
       setKeepPaths(response.matrix?.kept_paths ?? keepPaths);
+      setMatrixFilter("all");
       setStep(2);
       invalidateUpgradeQueries();
     } catch (error) {
@@ -954,15 +1161,13 @@ function SafeUpgradeWizardModalInner({
       if (!refreshed) return;
       if (refreshed.matrix?.has_blockers) {
         setPlanError(
-          "Compatibility blockers remain after re-evaluation. Resolve them before continuing to Apply.",
+          "Compatibility blockers remain. Resolve them before continuing.",
         );
         return;
       }
       writeSavedUpgradeStep(refreshed.id, 3);
     } else if (hasBlockers) {
-      setPlanError(
-        "Resolve all compatibility blockers before continuing to Apply.",
-      );
+      setPlanError("Resolve all compatibility blockers before continuing.");
       return;
     } else if (upgrade) {
       writeSavedUpgradeStep(upgrade.id, 3);
@@ -972,63 +1177,90 @@ function SafeUpgradeWizardModalInner({
 
   async function handleManualUpload(
     blocker: ManualDownloadBlockerItem,
-    uploadedFile: File | undefined,
-    entryPath: string,
+    uploadedFile: File,
   ) {
-    if (
-      !uploadedFile ||
-      !upgrade ||
-      typeof api.resolveUpgradeManualUpload !== "function"
-    ) {
+    if (!upgrade || typeof api.resolveUpgradeManualUpload !== "function") {
       return;
     }
-    const key = blockerKey(blocker);
-    setManualUploadKey(key);
-    setManualError(null);
-    try {
-      const response = await api.resolveUpgradeManualUpload(
-        serverId,
-        upgrade.id,
-        uploadedFile,
-        { file_id: blocker.file_id, path: blocker.path },
-      );
+    const response = await api.resolveUpgradeManualUpload(
+      serverId,
+      upgrade.id,
+      uploadedFile,
+      { file_id: blocker.file_id, path: blocker.path },
+    );
+
+    // Functional state update prevents stale-closure bugs on multi-file drops
+    setUpgrade((prev) => {
+      if (!prev) return response;
       if (response.matrix) {
-        setUpgrade(response);
-        setExcludedPaths(response.matrix.excluded_paths ?? excludedPaths);
-        setKeepPaths(response.matrix.kept_paths ?? keepPaths);
-      } else {
-        const resolved: ManualDownloadBlockerItem = {
-          ...blocker,
-          resolved: true,
-        };
-        const patchedEntries = entries.map((entry) =>
-          entry.path === entryPath || entry.path === blocker.path
-            ? {
-                ...entry,
-                status: "add" as const,
-                is_blocker: false,
-                manual_blocker: resolved,
-              }
-            : entry,
-        );
-        setUpgrade({
-          ...upgrade,
-          ...response,
-          matrix: matrix
-            ? recomputeMatrix(matrix, patchedEntries)
-            : response.matrix,
-        });
+        return response;
       }
-      invalidateUpgradeQueries();
-    } catch (error) {
-      setManualError(
-        error instanceof ApiError
-          ? error.message
-          : "Manual upload verification failed",
+      const prevMatrix = prev.matrix;
+      if (!prevMatrix) {
+        return { ...prev, ...response };
+      }
+      const resolvedItem: ManualDownloadBlockerItem = {
+        ...blocker,
+        resolved: true,
+      };
+      const patchedEntries = prevMatrix.entries.map((entry) =>
+        entry.path === blocker.path ||
+        (entry.manual_blocker &&
+          getManualBlockerKey(entry.manual_blocker) ===
+            getManualBlockerKey(blocker))
+          ? {
+              ...entry,
+              status: "add" as const,
+              is_blocker: false,
+              manual_blocker: resolvedItem,
+            }
+          : entry,
       );
-    } finally {
-      setManualUploadKey(null);
+      return {
+        ...prev,
+        ...response,
+        matrix: recomputeMatrix(prevMatrix, patchedEntries),
+      };
+    });
+    if (response.matrix) {
+      setExcludedPaths(response.matrix.excluded_paths ?? excludedPaths);
+      setKeepPaths(response.matrix.kept_paths ?? keepPaths);
     }
+    invalidateUpgradeQueries();
+  }
+
+  function seedOperationIfPresent(
+    opId: string | null | undefined,
+    opType: "SERVER_UPGRADE" | "BACKUP_RESTORE",
+  ) {
+    if (!opId) return;
+    handledTerminalOpRef.current = null;
+    const seeded: OperationDetail = {
+      id: opId,
+      type: opType,
+      status: "QUEUED",
+      target_type: "server",
+      target_id: serverId,
+      actor_id: null,
+      idempotency_key: null,
+      current_step_id: DEFAULT_UPGRADE_STEPS[0].step_id,
+      last_event_seq: 0,
+      failure_code: null,
+      error_message: null,
+      cancellation_requested: false,
+      timeout_seconds: timeoutSeconds ?? 900,
+      steps: DEFAULT_UPGRADE_STEPS,
+      created_at: new Date().toISOString(),
+      started_at: null,
+      finished_at: null,
+      elapsed_ms: 0,
+      metadata: {
+        branch: upgrade?.upgrade_branch ?? activeBranch,
+        run_health_gate: runHealthGate,
+      },
+    };
+    setOperation(seeded);
+    setActiveOperationId(opId);
   }
 
   async function handlePrepareTest() {
@@ -1041,36 +1273,25 @@ function SafeUpgradeWizardModalInner({
         serverId,
         upgrade.id,
         {
-          resolved_conflicts: resolvedConflicts,
+          resolved_conflicts: resolvedConflictsPayload,
           start_test: true,
+          async_mode: true,
+          ...(timeoutSeconds != null
+            ? { timeout_seconds: timeoutSeconds }
+            : {}),
         },
       );
       setUpgrade(response.upgrade);
       setRuntime(response.runtime);
-      invalidateUpgradeQueries();
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branches(serverId),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.servers.detail(serverId),
-      });
-      if (response.upgrade.upgrade_branch) {
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.servers.detail(
-            serverId,
-            response.upgrade.upgrade_branch,
-          ),
-        });
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.versioning.branchRuntime(
-            serverId,
-            response.upgrade.upgrade_branch,
-          ),
-        });
+      const opId = response.operation_id ?? response.upgrade.operation_id;
+      if (opId && response.upgrade.status === "applying") {
+        seedOperationIfPresent(opId, "SERVER_UPGRADE");
       }
+      invalidateUpgradeQueries();
+
       if (response.upgrade.status === "needs_resolution") {
         setNotice(
-          "Three-way merge conflicts must be resolved before the test can start.",
+          "Resolve the conflicting config files below before starting the test.",
         );
       } else if (
         response.upgrade.targets_main === false &&
@@ -1082,11 +1303,11 @@ function SafeUpgradeWizardModalInner({
         navigate(
           `/servers/${serverId}/console?branch=${encodeURIComponent(targetBranch)}`,
         );
-      } else {
+      } else if (!opId) {
         setNotice(
           response.upgrade.upgrade_branch
-            ? `Isolated test branch "${response.upgrade.upgrade_branch}" is ready in the branch switcher.`
-            : "Isolated test container prepared from the upgrade branch.",
+            ? `Test branch "${response.upgrade.upgrade_branch}" is ready in the branch switcher.`
+            : "Test container prepared from the upgrade branch.",
         );
       }
     } catch (error) {
@@ -1095,7 +1316,7 @@ function SafeUpgradeWizardModalInner({
           ? error.message
           : error instanceof Error
             ? error.message
-            : "Preparing the isolated test failed",
+            : "Preparing the test branch failed",
       );
       invalidateUpgradeQueries();
     } finally {
@@ -1134,7 +1355,9 @@ function SafeUpgradeWizardModalInner({
           targetBranch.startsWith("upgrade-")
         ) {
           try {
-            await api.deleteServerBranch(serverId, targetBranch, { force: true });
+            await api.deleteServerBranch(serverId, targetBranch, {
+              force: true,
+            });
           } catch {
             // best-effort cleanup
           }
@@ -1148,6 +1371,7 @@ function SafeUpgradeWizardModalInner({
         try {
           await api.rollbackServerUpgrade(serverId, upgrade.id, {
             reason: "operator discarded test branch",
+            async_mode: true,
           });
         } catch {
           // best-effort cleanup
@@ -1159,7 +1383,7 @@ function SafeUpgradeWizardModalInner({
       setPrepareError(
         error instanceof ApiError
           ? error.message
-          : "Failed to discard isolated test branch",
+          : "Failed to discard test branch",
       );
     } finally {
       setIsDiscarding(false);
@@ -1167,36 +1391,49 @@ function SafeUpgradeWizardModalInner({
   }
 
   async function handleApply() {
-    if (!upgrade || isApplying || upgrade.status === "applying" || typeof api.applyServerUpgrade !== "function") {
+    if (
+      !upgrade ||
+      isApplying ||
+      upgrade.status === "applying" ||
+      typeof api.applyServerUpgrade !== "function"
+    ) {
       return;
     }
     setIsApplying(true);
     setApplyError(null);
     setApplyResult(null);
     setNotice(null);
+    setRollbackWasManual(false);
     try {
       const response = await api.applyServerUpgrade(serverId, upgrade.id, {
-        resolved_conflicts: resolvedConflicts,
-        async_mode: upgradeTargetsMain ? applyAsyncMode : true,
-        ...(upgradeTargetsMain
+        resolved_conflicts: resolvedConflictsPayload,
+        async_mode: true,
+        run_health_gate: runHealthGate,
+        ...(upgradeTargetsMain && hasActiveExposure
           ? { verify_public_network: effectiveVerifyPublicNetwork }
-          : { run_health_gate: runBranchHealthGate }),
+          : {}),
+        ...(timeoutSeconds != null ? { timeout_seconds: timeoutSeconds } : {}),
       });
       setUpgrade(response);
-      setApplyResult(response);
-      setStep(3);
       invalidateUpgradeQueries();
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.servers.detail(serverId),
-      });
+
       if (response.status === "applying") {
-        setNotice(
-          upgradeTargetsMain
-            ? "Version change is running — follow live stages below or open the Operation Log drawer."
-            : runBranchHealthGate
-              ? "Branch upgrade is running — follow downloads & commit below; Console opens automatically when Health Gate boots."
-              : "Branch upgrade is running — files will be committed directly without booting a container.",
-        );
+        seedOperationIfPresent(response.operation_id, "SERVER_UPGRADE");
+        setStep(3);
+      } else if (response.status === "needs_resolution") {
+        setStep(3);
+        setNotice("Resolve the conflicting config files below to continue.");
+      } else if (
+        response.status === "active_pinned" ||
+        response.status === "confirmed" ||
+        response.status === "rolled_back" ||
+        response.status === "failed"
+      ) {
+        setApplyResult(response);
+        setStep(4);
+      } else {
+        setApplyResult(response);
+        setStep(3);
       }
       onApplied?.(response);
     } catch (error) {
@@ -1216,10 +1453,27 @@ function SafeUpgradeWizardModalInner({
     }
   }
 
+  async function handleCancelActiveOp() {
+    if (!trackedOpId || typeof api.cancelOperation !== "function") return;
+    setIsCancellingOp(true);
+    try {
+      const updated = await api.cancelOperation(trackedOpId);
+      setOperation(updated);
+    } catch (error) {
+      setApplyError(
+        error instanceof ApiError
+          ? error
+          : new ApiError(0, "UNKNOWN", "Failed to cancel operation"),
+      );
+      setIsCancellingOp(false);
+    }
+  }
+
   async function handleViewLiveOperation(preferredId?: string | null) {
     let opId =
       preferredId ||
       extractOperationIdFromError(applyError) ||
+      trackedOpId ||
       upgrade?.operation_id ||
       null;
     if (!opId && typeof api.listOperations === "function") {
@@ -1230,7 +1484,9 @@ function SafeUpgradeWizardModalInner({
           limit: 10,
         });
         const activeOp = ops.find((item) =>
-          ["QUEUED", "PREPARING", "RUNNING", "CANCEL_REQUESTED"].includes(item.status),
+          ["QUEUED", "PREPARING", "RUNNING", "CANCEL_REQUESTED"].includes(
+            item.status,
+          ),
         );
         opId = activeOp?.id ?? ops[0]?.id ?? null;
       } catch {
@@ -1241,57 +1497,80 @@ function SafeUpgradeWizardModalInner({
       useOperationStore.getState().openDrawer(opId);
       onClose();
     } else {
-      setNotice("Open the Operations panel from the top bar to inspect live progress.");
+      setNotice("Open the Operations panel from the top bar to view progress.");
     }
   }
 
   async function handleConfirm() {
-    if (!applyResult || typeof api.confirmServerUpgrade !== "function") return;
+    const target = applyResult ?? upgrade;
+    if (!target || typeof api.confirmServerUpgrade !== "function") return;
+    setIsConfirming(true);
+    setApplyError(null);
     try {
-      const response = await api.confirmServerUpgrade(
-        serverId,
-        applyResult.id,
-      );
+      const response = await api.confirmServerUpgrade(serverId, target.id);
       setApplyResult(response);
       setUpgrade(response);
+      setStep(4);
       invalidateUpgradeQueries();
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.servers.detail(serverId),
-      });
-      setNotice("Version change confirmed. The rollback backup pin was released.");
+      setNotice("Version change confirmed and rollback backup pin released.");
     } catch (error) {
       setApplyError(
         error instanceof ApiError
           ? error
           : new ApiError(0, "UNKNOWN", "Confirm failed"),
       );
+    } finally {
+      setIsConfirming(false);
     }
   }
 
-  function addConflictEntry() {
-    const path = conflictPath.trim();
-    if (!path) return;
-    setResolvedConflicts((previous) => ({
-      ...previous,
-      [path]: conflictBody,
-    }));
-    setConflictPath("");
-    setConflictBody("");
-  }
-
-  function removeConflictEntry(path: string) {
-    setResolvedConflicts((previous) => {
-      const next = { ...previous };
-      delete next[path];
-      return next;
-    });
+  async function handleRollbackPinned() {
+    const target = applyResult ?? upgrade;
+    if (!target || typeof api.rollbackServerUpgrade !== "function") return;
+    if (!confirmRollbackArm) {
+      setConfirmRollbackArm(true);
+      return;
+    }
+    setConfirmRollbackArm(false);
+    setIsRollingBack(true);
+    setApplyError(null);
+    setRollbackWasManual(true);
+    try {
+      const response = await api.rollbackServerUpgrade(serverId, target.id, {
+        reason: "operator rolled back version change",
+        async_mode: true,
+        run_health_gate: false,
+        ...(timeoutSeconds != null ? { timeout_seconds: timeoutSeconds } : {}),
+      });
+      setUpgrade(response);
+      if (response.status === "applying" && response.operation_id) {
+        seedOperationIfPresent(response.operation_id, "SERVER_UPGRADE");
+        setStep(3);
+      } else {
+        setApplyResult({
+          ...response,
+          status: response.status === "active_pinned" ? "rolled_back" : response.status,
+        });
+        setStep(4);
+      }
+      setNotice("Server rolled back to the previous version.");
+      invalidateUpgradeQueries();
+    } catch (error) {
+      setApplyError(
+        error instanceof ApiError
+          ? error
+          : new ApiError(0, "UNKNOWN", "Rollback failed"),
+      );
+    } finally {
+      setIsRollingBack(false);
+    }
   }
 
   const activePinnedUpgrade =
-    upgradesQuery.data?.items?.find((item) => item.status === "active_pinned") ??
-    (upgradesQuery.data?.active_upgrade?.status === "active_pinned"
-      ? upgradesQuery.data.active_upgrade
-      : null);
+    upgradesQuery.data?.items?.find(
+      (item) => item.status === "active_pinned" && item.kind !== "modpack_install",
+    ) ??
+    (activeRun?.status === "active_pinned" ? activeRun : null);
 
   async function handleUnblockConfirmPinned() {
     if (!activePinnedUpgrade || typeof api.confirmServerUpgrade !== "function") {
@@ -1301,7 +1580,7 @@ function SafeUpgradeWizardModalInner({
       await api.confirmServerUpgrade(serverId, activePinnedUpgrade.id);
       setApplyError(null);
       setPrepareError(null);
-      setNotice("Previous upgrade confirmed and rollback pin released. You may retry now.");
+      setNotice("Previous upgrade confirmed. You can retry now.");
       invalidateUpgradeQueries();
     } catch (error) {
       setApplyError(
@@ -1313,16 +1592,20 @@ function SafeUpgradeWizardModalInner({
   }
 
   async function handleUnblockRollbackPinned() {
-    if (!activePinnedUpgrade || typeof api.rollbackServerUpgrade !== "function") {
+    if (
+      !activePinnedUpgrade ||
+      typeof api.rollbackServerUpgrade !== "function"
+    ) {
       return;
     }
     try {
       await api.rollbackServerUpgrade(serverId, activePinnedUpgrade.id, {
         reason: "operator rolled back previous pinned upgrade",
+        async_mode: true,
       });
       setApplyError(null);
       setPrepareError(null);
-      setNotice("Previous upgrade rolled back. You may retry now.");
+      setNotice("Previous upgrade rolled back. You can retry now.");
       invalidateUpgradeQueries();
     } catch (error) {
       setApplyError(
@@ -1330,6 +1613,36 @@ function SafeUpgradeWizardModalInner({
           ? error
           : new ApiError(0, "UNKNOWN", "Rolling back previous upgrade failed"),
       );
+    }
+  }
+
+  async function handleRestartAfterDone() {
+    setIsRestartingAfterDone(true);
+    try {
+      if (
+        serverMode === "advanced" &&
+        !upgradeTargetsMain &&
+        typeof api.startBranchRun === "function"
+      ) {
+        const targetBranch = upgrade?.upgrade_branch ?? activeBranch;
+        await api.startBranchRun(serverId, targetBranch, {});
+        onClose();
+        navigate(
+          `/servers/${serverId}/console?branch=${encodeURIComponent(targetBranch)}`,
+        );
+      } else if (typeof api.startServer === "function") {
+        await api.startServer(serverId);
+        onClose();
+        navigate(`/servers/${serverId}/console`);
+      }
+    } catch (error) {
+      setApplyError(
+        error instanceof ApiError
+          ? error
+          : new ApiError(0, "UNKNOWN", "Failed to start server"),
+      );
+    } finally {
+      setIsRestartingAfterDone(false);
     }
   }
 
@@ -1365,47 +1678,341 @@ function SafeUpgradeWizardModalInner({
     (applyResult?.error_code === "HEALTH_GATE_FAILED" &&
       !isOperatorDiscardedOutcome(applyResult));
 
-  const failedOnly =
-    !rolledBack && outcomeRecord?.status === "failed";
+  const failedOnly = !rolledBack && outcomeRecord?.status === "failed";
 
   const isOperationInFlight =
     isApplying ||
+    isRollingBack ||
     upgrade?.status === "applying" ||
     activeRun?.status === "applying" ||
-    Boolean(
-      liveOpQuery.data &&
-        ["QUEUED", "PREPARING", "RUNNING", "CANCEL_REQUESTED"].includes(
-          liveOpQuery.data.status,
-        ),
-    );
+    isOpRunning;
 
-  const canHideWithEscape = !isApplying && !isPreparing && !isDiscarding;
+  const blockDismiss =
+    isApplying || isPreparing || isDiscarding || isConfirming || isRollingBack;
 
   useEffect(() => {
     useUIStore.getState().setChangeVersionOpen(true);
     return () => useUIStore.getState().setChangeVersionOpen(false);
   }, []);
 
+  const combinedLogs = useMemo(() => {
+    const live = (trackedOperationLogs ?? []).map((l) => l.line);
+    if (live.length > 0) return live;
+    const raw = trackedOperation?.metadata?.logs;
+    if (!Array.isArray(raw)) return [];
+    return raw.map((entry) =>
+      typeof entry === "string"
+        ? entry
+        : typeof entry === "object" && entry !== null && "line" in entry
+          ? String((entry as { line: unknown }).line)
+          : String(entry),
+    );
+  }, [trackedOperationLogs, trackedOperation?.metadata?.logs]);
+
+  const effectiveStep: 1 | 2 | 3 | 4 =
+    applyResult?.status === "active_pinned" ||
+    applyResult?.status === "confirmed" ||
+    rolledBack ||
+    failedOnly
+      ? 4
+      : step;
+
+  const step2AdvancedBadge = useMemo(() => {
+    const parts: string[] = [];
+    if (!runHealthGate) parts.push("Health Gate off");
+    if (timeoutSeconds != null && timeoutSeconds !== 900) {
+      parts.push(`${Math.round(timeoutSeconds / 60)}m timeout`);
+    }
+    if (hasActiveExposure && !effectiveVerifyPublicNetwork) {
+      parts.push("Network probe off");
+    }
+    return parts.length > 0 ? parts.join(" · ") : null;
+  }, [runHealthGate, timeoutSeconds, hasActiveExposure, effectiveVerifyPublicNetwork]);
+
+  const outcomeChecks: OperationHealthCheckItem[] =
+    (applyResult ?? outcomeRecord)?.matrix?.health_gate_checks ??
+    ((trackedOperation?.steps?.find((s) => s.step_id === "HEALTH_GATE")
+      ?.context?.checks as OperationHealthCheckItem[] | undefined) ??
+      []);
+
+  const persistentWarnings = (
+    <>
+      {showDowngradeAdvisory && effectiveStep < 4 && (
+        <div data-testid="downgrade-advisory-banner">
+          <Banner
+            variant="warning"
+            title="Minecraft downgrade notice"
+            description={
+              matrix?.downgrade_world_and_config_warning ||
+              "Downgrading Minecraft can break existing worlds — keep a backup first."
+            }
+          />
+        </div>
+      )}
+      {showLoaderSwitchAdvisory && effectiveStep < 4 && (
+        <p
+          data-testid="loader-switch-note"
+          className="flex items-center gap-2 rounded-lg border border-status-info-border bg-status-info-bg/50 px-3 py-2 text-xs font-medium text-status-info"
+        >
+          <Icon name="info" size={14} className="shrink-0" />
+          <span>
+            Switching loader:{" "}
+            {formatLoaderName(serverType || initialLoader.loader)} →{" "}
+            {formatLoaderName(targetLoaderId)}
+          </span>
+        </p>
+      )}
+    </>
+  );
+
+  // Sticky footer per step
+  const footer =
+    effectiveStep === 1 ? (
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Button type="button" variant="ghost" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button
+          type="button"
+          data-testid="plan-upgrade-btn"
+          variant="primary"
+          icon="activity"
+          loading={isPlanning}
+          onClick={() => void handlePlan()}
+        >
+          Run Compatibility Matrix
+        </Button>
+      </div>
+    ) : effectiveStep === 2 ? (
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Button
+          type="button"
+          variant="secondary"
+          icon="restart"
+          loading={isPlanning}
+          onClick={() => void handleReevaluate()}
+        >
+          Re-evaluate Matrix
+        </Button>
+        <div className="flex items-center gap-2">
+          <Button type="button" variant="ghost" onClick={() => setStep(1)}>
+            Back
+          </Button>
+          <Button
+            type="button"
+            data-testid="continue-upgrade-btn"
+            variant="primary"
+            icon="chevron-right"
+            iconPosition="right"
+            loading={isPlanning}
+            disabled={hasBlockers && !matrixSelectionDirty}
+            onClick={() => void handleContinueToApply()}
+          >
+            Continue to Apply
+          </Button>
+        </div>
+      </div>
+    ) : effectiveStep === 3 ? (
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {isOpRunning ? (
+          <>
+            <Button
+              type="button"
+              variant="danger"
+              data-testid="cancel-upgrade-op-btn"
+              loading={isCancellingOp}
+              disabled={isCancellingOp}
+              onClick={() => void handleCancelActiveOp()}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              data-testid="minimize-upgrade-op-btn"
+              onClick={onClose}
+            >
+              Minimize to Background
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={isOperationInFlight}
+              onClick={() => {
+                if (upgrade) writeSavedUpgradeStep(upgrade.id, 2);
+                setStep(2);
+              }}
+            >
+              Back to Matrix
+            </Button>
+            <Button type="button" variant="secondary" onClick={onClose}>
+              Close
+            </Button>
+          </>
+        )}
+      </div>
+    ) : (
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {applyResult?.status === "active_pinned" && !rolledBack ? (
+          <>
+            {typeof api.rollbackServerUpgrade === "function" && (
+              <Button
+                type="button"
+                data-testid="wizard-rollback-pinned-btn"
+                variant="danger"
+                icon="restart"
+                loading={isRollingBack}
+                disabled={isConfirming || isRollingBack}
+                onBlur={() => {
+                  if (confirmRollbackArm) setConfirmRollbackArm(false);
+                }}
+                onClick={() => void handleRollbackPinned()}
+              >
+                {confirmRollbackArm
+                  ? "Confirm Rollback?"
+                  : `Rollback to ${applyResult.source_mc || currentMc || "Previous"}`}
+              </Button>
+            )}
+            <Button
+              type="button"
+              data-testid="confirm-upgrade-unpin-btn"
+              variant="primary"
+              icon="check"
+              loading={isConfirming}
+              disabled={isConfirming || isRollingBack}
+              onClick={() => void handleConfirm()}
+            >
+              Confirm &amp; Keep MC {applyResult.target_mc}
+            </Button>
+            <Button type="button" variant="ghost" onClick={onClose}>
+              Close
+            </Button>
+          </>
+        ) : applyResult?.status === "confirmed" ? (
+          <>
+            {serverMode === "advanced" && !upgradeTargetsMain ? (
+              <>
+                <Button
+                  type="button"
+                  variant="primary"
+                  icon="terminal"
+                  data-testid="upgrade-done-console-btn"
+                  onClick={() => {
+                    const targetBranch =
+                      applyResult.upgrade_branch ?? activeBranch;
+                    onClose();
+                    navigate(
+                      `/servers/${serverId}/console?branch=${encodeURIComponent(targetBranch)}`,
+                    );
+                  }}
+                >
+                  Open Branch Console
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  data-testid="upgrade-done-mods-btn"
+                  onClick={() => {
+                    const targetBranch =
+                      applyResult.upgrade_branch ?? activeBranch;
+                    onClose();
+                    navigate(
+                      `/servers/${serverId}/mods?branch=${encodeURIComponent(targetBranch)}`,
+                    );
+                  }}
+                >
+                  View Mods/Plugins
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  data-testid="upgrade-done-git-btn"
+                  onClick={() => {
+                    const targetBranch =
+                      applyResult.upgrade_branch ?? activeBranch;
+                    onClose();
+                    navigate(
+                      `/servers/${serverId}/settings?tab=versioning&branch=${encodeURIComponent(targetBranch)}`,
+                    );
+                  }}
+                >
+                  Open Git &amp; Versioning
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button
+                  type="button"
+                  variant="primary"
+                  icon="terminal"
+                  data-testid="upgrade-done-console-btn"
+                  onClick={() => {
+                    onClose();
+                    navigate(`/servers/${serverId}/console`);
+                  }}
+                >
+                  Open Console
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  icon="play"
+                  data-testid="upgrade-done-start-btn"
+                  loading={isRestartingAfterDone}
+                  onClick={() => void handleRestartAfterDone()}
+                >
+                  Start / Restart Server
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  data-testid="upgrade-done-mods-btn"
+                  onClick={() => {
+                    onClose();
+                    navigate(`/servers/${serverId}/mods`);
+                  }}
+                >
+                  View Mods/Plugins
+                </Button>
+              </>
+            )}
+            <Button type="button" variant="ghost" onClick={onClose}>
+              Close
+            </Button>
+          </>
+        ) : (
+          <Button type="button" variant="secondary" onClick={onClose}>
+            Close
+          </Button>
+        )}
+      </div>
+    );
+
   return (
-    <SidePanel
+    <LifecycleWizardModal
       open
       onClose={onClose}
+      icon="restart"
       title="Change Version"
-      description="Plan version, review addons, test or apply in the background without blocking the workspace."
-      panelTestId="change-version-side-panel"
-      closeButtonTestId="hide-upgrade-panel-btn"
-      closeButtonAriaLabel="Hide Change Version panel"
-      closeButtonTitle="Hide panel (keeps active plan & background tasks running)"
-      closeOnBackdrop={canHideWithEscape}
-      closeOnEscape={canHideWithEscape}
-      disableClose={!canHideWithEscape}
-      bodyClassName="space-y-4"
+      subtitle="Update or switch Minecraft and loader versions while checking your mods and plugins."
+      steps={UPGRADE_WIZARD_STEPS}
+      currentStep={effectiveStep}
+      blockDismiss={blockDismiss}
+      footer={footer}
+      modalTestId="change-version-modal"
     >
-        {upgrade && !TERMINAL_UPGRADE_STATUSES.has(upgrade.status) && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-subtle bg-surface-muted px-3.5 py-2.5 text-xs">
+      {/* Active plan bar */}
+      {upgrade &&
+        !TERMINAL_UPGRADE_STATUSES.has(upgrade.status) &&
+        effectiveStep < 4 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-subtle bg-surface-muted px-3.5 py-2 text-xs">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
               <span className="font-semibold text-text-primary">
-                Active Plan: MC {upgrade.target_mc} ({upgrade.target_loader_id})
+                Plan: MC {upgrade.target_mc} (
+                {formatLoaderName(upgrade.target_loader_id)})
               </span>
               <span className="inline-flex items-center rounded-full border border-border-default bg-surface-card px-2 py-0.5 font-mono text-[10px] font-medium text-text-secondary">
                 {formatUpgradeStatus(upgrade.status)}
@@ -1425,1029 +2032,731 @@ function SafeUpgradeWizardModalInner({
           </div>
         )}
 
-        {applyResult?.status === "active_pinned" && !rolledBack ? (
-          (() => {
-            const pinnedChecks: OperationHealthCheckItem[] =
-              applyResult.matrix?.health_gate_checks ??
-              ((liveOpQuery.data?.steps?.find((s) => s.step_id === "HEALTH_GATE")
-                ?.context?.checks as OperationHealthCheckItem[] | undefined) ??
-                []);
-            const pinnedWarnings =
-              applyResult.matrix?.health_gate_warnings ??
-              pinnedChecks
-                .filter((c) => c.status === "warned" && c.detail)
-                .map((c) => String(c.detail));
-            const hasWarning = pinnedWarnings.length > 0;
-            return (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="inline-flex items-center rounded-full border border-status-success-border bg-status-success-bg px-2.5 py-0.5 text-[11px] font-semibold text-status-success">
-                    Waiting for Confirmation
-                  </span>
-                  {hasWarning && (
-                    <span
-                      data-testid="wizard-network-warning-badge"
-                      className="inline-flex items-center rounded-full border border-status-warning-border bg-status-warning-bg px-2.5 py-0.5 text-[11px] font-semibold text-status-warning"
-                    >
-                      Public Network Warning
-                    </span>
-                  )}
-                </div>
-                <Banner
-                  variant="success"
-                  title="Health Gate Passed — Upgrade Active & Rollback Snapshot Pinned"
-                  description={`Live server is now running MC ${applyResult.target_mc} (${applyResult.target_loader_id} ${applyResult.target_loader_version}). Pre-upgrade backup ${applyResult.pre_upgrade_backup_id ?? "pinned"} remains available until confirmation.`}
-                />
-                {hasWarning && (
-                  <div data-testid="wizard-health-warning-banner">
-                    <Banner
-                      variant="warning"
-                      title="Public Network / Tunnel Unreachable"
-                      description={pinnedWarnings.join(" ")}
-                    />
-                  </div>
-                )}
-                {pinnedChecks.length > 0 && (
-                  <div className="space-y-1.5">
-                    <p className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
-                      Health Gate Verification Summary
-                    </p>
-                    <HealthGateChecklist checks={pinnedChecks} parentTerminal />
-                  </div>
-                )}
-                <div className="flex flex-wrap justify-end gap-2">
-                  <Button
-                    type="button"
-                    data-testid="confirm-upgrade-unpin-btn"
-                    variant="primary"
-                    icon="check"
-                    onClick={handleConfirm}
-                  >
-                    Confirm &amp; Keep MC {applyResult.target_mc}
-                  </Button>
-                  {typeof api.rollbackServerUpgrade === "function" && (
-                    <Button
-                      type="button"
-                      data-testid="wizard-rollback-pinned-btn"
-                      variant="danger"
-                      icon="restart"
-                      onClick={() => void handleUnblockRollbackPinned()}
-                    >
-                      Rollback to {applyResult.source_mc || currentMc || "Previous"}
-                    </Button>
-                  )}
-                  <Button type="button" variant="secondary" onClick={onClose}>
-                    Hide
-                  </Button>
-                </div>
-                {notice && <Banner variant="info" title={notice} />}
-              </div>
-            );
-          })()
-        ) : (
-          <>
-            {(rolledBack || failedOnly) && (
-              <AutoRollbackAlert
-                errorCode={
-                  applyError?.code ??
-                  outcomeRecord?.error_code ??
-                  applyResult?.error_code ??
-                  liveOpQuery.data?.failure_code ??
-                  null
-                }
-                errorMessage={
-                  applyError?.message ??
-                  outcomeRecord?.error_message ??
-                  applyResult?.error_message ??
-                  liveOpQuery.data?.error_message ??
-                  null
-                }
-                sourceLabel={
-                  outcomeRecord?.source_mc
-                    ? `${outcomeRecord.source_loader_id ?? serverType ?? ""} ${outcomeRecord.source_mc}`.trim()
-                    : currentMc
-                      ? `${serverType ?? ""} ${currentMc}`.trim()
-                      : undefined
-                }
-                isFailedOnly={failedOnly}
-                onDismiss={() => {
-                  const targetId = (outcomeRecord ?? upgrade)?.id;
-                  if (targetId) {
-                    writeDismissedUpgradeOutcomeId(targetId);
-                    setDismissedOutcomeKeys((prev) => {
-                      const next = new Set(prev);
-                      next.add(targetId);
-                      return next;
-                    });
-                  }
-                  setApplyResult(null);
-                  setApplyError(null);
-                  handleStartFresh(true);
-                }}
-                onTryAgain={() => {
-                  const targetId = (outcomeRecord ?? upgrade)?.id;
-                  if (targetId) {
-                    writeDismissedUpgradeOutcomeId(targetId);
-                    setDismissedOutcomeKeys((prev) => {
-                      const next = new Set(prev);
-                      next.add(targetId);
-                      return next;
-                    });
-                  }
-                  setApplyResult(null);
-                  setApplyError(null);
-                  handleStartFresh(true);
-                }}
-              />
-            )}
+      {/* Shared Target Context Banner across Steps 1, 2, 3 */}
+      {effectiveStep < 4 && (
+        <TargetContextBanner
+          serverMode={serverMode}
+          branch={activeBranch}
+          isGitBacked={Boolean(branchCtx?.gitBacked)}
+          branchOnline={activeBranchOnline}
+          inPlace={upgradeInPlace}
+          workflow="upgrade"
+          onSwitchBranch={() => {
+            onClose();
+            navigate(`/servers/${serverId}/settings?tab=versioning`);
+          }}
+        />
+      )}
 
-            <div className="flex items-center gap-2">
-              {[1, 2, 3].map((item) => (
-                <span
-                  key={item}
-                  className={`inline-flex h-6 w-6 items-center justify-center rounded-full text-[11px] font-bold ${
-                    step === item
-                      ? "bg-accent-primary text-accent-contrast-text"
-                      : step > item
-                        ? "bg-status-success-bg text-status-success border border-status-success-border"
-                        : "bg-surface-muted text-text-muted border border-border-subtle"
-                  }`}
-                >
-                  {item}
-                </span>
-              ))}
-              <span className="text-xs font-semibold text-text-secondary">
-                {step === 1
-                  ? "Select target"
-                  : step === 2
-                    ? "Compatibility matrix"
-                    : serverMode === "advanced"
-                      ? upgradeTargetsMain
-                        ? "Test branch & live merge"
-                        : upgradeInPlace
-                          ? `Upgrade branch "${upgradeSourceBranch}" in-place`
-                          : `Stage off "${upgradeSourceBranch}"`
-                      : "Backup, upgrade & Health Gate"}
-              </span>
+      {persistentWarnings}
+
+      {/* STEP 1: Target Version & Loader Selection */}
+      {effectiveStep === 1 && (
+        <div className="space-y-4">
+          {isGitAdvanced && activeBranch !== "main" && (
+            <div data-testid="upgrade-branch-policy-banner">
+              <Banner
+                variant={activeBranchOnline ? "warning" : "info"}
+                title={
+                  activeBranchOnline
+                    ? `Running branch protected: ${activeBranch}`
+                    : `In-place branch update: ${activeBranch}`
+                }
+                description={
+                  activeBranchOnline
+                    ? `"${activeBranch}" is running, so changes will stage on a new upgrade branch without touching main.`
+                    : `"${activeBranch}" is offline, so changes will commit directly onto it without touching main.`
+                }
+              />
+            </div>
+          )}
+
+          {initialLoader.isUnsupportedSource && (
+            <Banner
+              variant="warning"
+              title={`Source type "${serverType}" does not auto-map to a managed loader`}
+              description="Select a target loader below to plan your version change."
+            />
+          )}
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="upgrade-target-mc"
+                className="mb-1 block text-xs font-medium text-text-secondary"
+              >
+                Target Minecraft
+              </label>
+              <input
+                id="upgrade-target-mc"
+                list="upgrade-mc-versions-list"
+                value={targetMc}
+                onChange={(event) => setTargetMc(event.target.value)}
+                placeholder={availableMcVersions[0] ?? "1.21.4"}
+                className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary placeholder:text-text-muted focus:border-accent-primary focus:outline-none focus:ring-1 focus:ring-accent-primary"
+              />
+              {availableMcVersions.length > 0 && (
+                <datalist id="upgrade-mc-versions-list">
+                  {availableMcVersions.slice(0, 30).map((ver) => (
+                    <option key={ver} value={ver} />
+                  ))}
+                </datalist>
+              )}
             </div>
 
-            {step === 1 && (
-              <div className="space-y-4">
-                {isGitAdvanced && activeBranch !== "main" && (
-                  <div data-testid="upgrade-branch-policy-banner">
-                    <Banner
-                      variant={activeBranchOnline ? "warning" : "info"}
-                      title={
-                        activeBranchOnline
-                          ? `Running branch protected: ${activeBranch} (online)`
-                          : `In-place branch upgrade: ${activeBranch} (offline)`
-                      }
-                      description={
-                        activeBranchOnline
-                          ? `Because "${activeBranch}" is currently running, ONX will spawn a new upgrade-* staging branch off it and boot an isolated container. Production main will not be touched.`
-                          : `"${activeBranch}" is offline. Upgrading will commit directly onto "${activeBranch}" and boot its isolated container with a fresh export. Production main will not be touched.`
-                      }
-                    />
-                  </div>
-                )}
-                {initialLoader.isUnsupportedSource && (
-                  <Banner
-                    variant="warning"
-                    title={`Source server type "${serverType}" does not auto-map to a managed mod/plugin loader`}
-                    description="Change Version plans compatibility matrices for Fabric, Quilt, Forge, NeoForge, Paper, and Purpur. Select a target loader below to plan a migration."
-                  />
-                )}
-                {showDowngradeAdvisory && (
-                  <div data-testid="downgrade-advisory-banner">
-                    <Banner
-                      variant="warning"
-                      title="Minecraft world downgrade advisory"
-                      description={`Changing from MC ${currentMc} down to MC ${targetMc} is an older target version. Minecraft worlds do not support lossless downgrading of chunk or player NBT data — test in an isolated branch and verify backups before touching live worlds.`}
-                    />
-                  </div>
-                )}
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                  <div className="sm:col-span-2">
-                    <label
-                      htmlFor="upgrade-target-mc"
-                      className="mb-1 block text-[11px] font-medium text-text-muted"
-                    >
-                      Target Minecraft
-                    </label>
-                    <input
-                      id="upgrade-target-mc"
-                      list="upgrade-mc-versions-list"
-                      value={targetMc}
-                      onChange={(event) => setTargetMc(event.target.value)}
-                      placeholder={availableMcVersions[0] ?? "1.21.4"}
-                      className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-sm text-text-primary placeholder:text-text-muted focus:border-accent-primary focus:outline-none focus:ring-1 focus:ring-accent-primary"
-                    />
-                    {availableMcVersions.length > 0 && (
-                      <datalist id="upgrade-mc-versions-list">
-                        {availableMcVersions.slice(0, 30).map((ver) => (
-                          <option key={ver} value={ver} />
-                        ))}
-                      </datalist>
-                    )}
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="upgrade-target-loader"
-                      className="mb-1 block text-[11px] font-medium text-text-muted"
-                    >
-                      Target Loader
-                    </label>
-                    <select
-                      id="upgrade-target-loader"
-                      value={targetLoaderId}
-                      onChange={(event) => {
-                        const nextLoader = event.target.value as P55LoaderId;
-                        setTargetLoaderId(nextLoader);
-                        setTargetLoaderVersion(
-                          defaultLoaderVersionFor(nextLoader),
-                        );
-                      }}
-                      className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-sm text-text-primary focus:border-accent-primary focus:outline-none focus:ring-1 focus:ring-accent-primary"
-                    >
-                      {LOADERS.map((loader) => (
-                        <option key={loader} value={loader}>
-                          {loader}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="upgrade-target-loader-version"
-                      className="mb-1 block text-[11px] font-medium text-text-muted"
-                    >
-                      Target Loader Version
-                    </label>
-                    <input
-                      id="upgrade-target-loader-version"
-                      value={targetLoaderVersion}
-                      onChange={(event) =>
-                        setTargetLoaderVersion(event.target.value)
-                      }
-                      placeholder={loaderVersionPlaceholder(targetLoaderId)}
-                      className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-sm text-text-primary placeholder:text-text-muted focus:border-accent-primary focus:outline-none focus:ring-1 focus:ring-accent-primary"
-                    />
-                  </div>
-                </div>
-
-                {!initialLoader.isUnsupportedSource &&
-                  targetLoaderId !== initialLoader.loader && (
-                    <p
-                      data-testid="loader-switch-note"
-                      className="text-xs font-medium text-status-info"
-                    >
-                      Switching loader:{" "}
-                      {formatLoaderName(serverType || initialLoader.loader)} →{" "}
-                      {formatLoaderName(targetLoaderId)}
-                    </p>
-                  )}
-
-                <div className="space-y-1.5">
-                  <p className="text-[11px] font-medium text-text-muted">
-                    Release Channels
-                  </p>
-                  <div className="flex flex-wrap gap-3">
-                    {(["release", "beta", "alpha"] as const).map((type) => (
-                      <label
-                        key={type}
-                        className="inline-flex items-center gap-2 text-xs text-text-secondary"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={versionTypes[type]}
-                          onChange={(event) =>
-                            setVersionTypes((previous) => ({
-                              ...previous,
-                              [type]: event.target.checked,
-                            }))
-                          }
-                          className="h-4 w-4 rounded border-border-default"
-                        />
-                        {type}
-                      </label>
-                    ))}
-                  </div>
-                </div>
-
-                {stagedPackId && (
-                  <p className="text-xs text-text-muted">
-                    Planning from staged modpack{" "}
-                    <span className="font-mono text-text-secondary">
-                      {stagedPackId}
-                    </span>
-                    .
-                  </p>
-                )}
-
-                {planError && <Banner variant="danger" title={planError} />}
-
-                <div className="flex justify-end">
-                  <Button
-                    type="button"
-                    data-testid="plan-upgrade-btn"
-                    variant="primary"
-                    icon="activity"
-                    loading={isPlanning}
-                    onClick={handlePlan}
-                  >
-                    Run Compatibility Matrix
-                  </Button>
-                </div>
-              </div>
-            )}
-
-            {step === 2 && upgrade && (
-              <div
-                className="space-y-4"
-                data-testid="upgrade-compatibility-matrix"
+            <div>
+              <label
+                htmlFor="upgrade-target-loader"
+                className="mb-1 block text-xs font-medium text-text-secondary"
               >
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <SectionHeader
-                    title={`Compatibility Matrix — MC ${matrix?.target_mc ?? targetMc} · ${matrix?.target_loader.id ?? targetLoaderId} ${matrix?.target_loader.version ?? targetLoaderVersion}`}
-                    subtitle={`Source MC ${matrix?.source_mc ?? upgrade.source_mc ?? "unknown"} → target ${matrix?.target_mc ?? targetMc}`}
-                  />
-                  <LoaderBadge loader={upgrade.target_loader_id} />
-                </div>
+                Target Loader
+              </label>
+              <select
+                id="upgrade-target-loader"
+                value={targetLoaderId}
+                onChange={(event) => {
+                  const nextLoader = event.target.value as P55LoaderId;
+                  setTargetLoaderId(nextLoader);
+                  setTargetLoaderVersion(defaultLoaderVersionFor(nextLoader));
+                }}
+                className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:border-accent-primary focus:outline-none focus:ring-1 focus:ring-accent-primary"
+              >
+                {LOADERS.map((loader) => (
+                  <option key={loader} value={loader}>
+                    {formatLoaderName(loader)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
 
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                  {[
-                    ["Total Entries", entries.length],
-                    ["Blockers", matrix?.blockers_count ?? 0],
-                    ["Warnings", matrix?.warnings_count ?? 0],
-                    ["Dependency Depth", matrix?.bfs_depth_reached ?? 0],
-                    ["Projects Resolved", matrix?.bfs_projects_resolved ?? 0],
-                  ].map(([label, value]) => (
-                    <div
-                      key={String(label)}
-                      className="rounded-lg border border-border-subtle bg-surface-muted p-2.5"
+          <AdvancedOptionsDisclosure
+            title="Advanced Options"
+            showTimeoutControl={false}
+            testId="upgrade-step1-advanced-options"
+            summaryBadge={
+              targetLoaderVersion !== defaultLoaderVersionFor(targetLoaderId) ||
+              versionTypes.beta ||
+              versionTypes.alpha
+                ? `${targetLoaderVersion} · ${effectiveVersionTypes.join("/")}`
+                : null
+            }
+          >
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="upgrade-target-loader-version"
+                  className="mb-1 block text-xs font-medium text-text-secondary"
+                >
+                  Target Loader Version
+                </label>
+                <input
+                  id="upgrade-target-loader-version"
+                  value={targetLoaderVersion}
+                  onChange={(event) =>
+                    setTargetLoaderVersion(event.target.value)
+                  }
+                  placeholder={loaderVersionPlaceholder(targetLoaderId)}
+                  className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-sm text-text-primary placeholder:text-text-muted focus:border-accent-primary focus:outline-none focus:ring-1 focus:ring-accent-primary"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <p className="text-xs font-medium text-text-secondary">
+                  Release Channels
+                </p>
+                <div className="flex flex-wrap gap-3 pt-1">
+                  {(["release", "beta", "alpha"] as const).map((type) => (
+                    <label
+                      key={type}
+                      className="inline-flex items-center gap-1.5 text-xs text-text-secondary cursor-pointer capitalize"
                     >
-                      <p className="text-[10px] uppercase tracking-wider text-text-muted">
-                        {label}
-                      </p>
-                      <p className="mt-0.5 font-mono text-sm font-bold text-text-primary">
-                        {value}
-                      </p>
-                    </div>
+                      <input
+                        type="checkbox"
+                        checked={versionTypes[type]}
+                        onChange={(event) =>
+                          setVersionTypes((prev) => ({
+                            ...prev,
+                            [type]: event.target.checked,
+                          }))
+                        }
+                        className="h-4 w-4 rounded border-border-default accent-accent-primary"
+                      />
+                      {type}
+                    </label>
                   ))}
                 </div>
+              </div>
+            </div>
+          </AdvancedOptionsDisclosure>
 
-                {matrix?.has_blockers && (
-                  <Banner
-                    variant="danger"
-                    title="Version change blocked by compatibility matrix"
-                    description="Choose Keep Current (carry existing JAR into test), Exclude, or upload the required file before continuing."
-                  />
-                )}
+          {stagedPackId && (
+            <p className="text-xs text-text-muted">
+              Planning from staged modpack{" "}
+              <span className="font-mono text-text-secondary">
+                {stagedPackId}
+              </span>
+              .
+            </p>
+          )}
 
-                {needsResolution && (
-                  <Banner
-                    variant="warning"
-                    title="3-way merge conflicts need resolution"
-                    description="Provide clean resolved content for every conflicting file before preparing the test or applying."
-                  />
-                )}
+          {planError && <Banner variant="danger" title={planError} />}
+        </div>
+      )}
 
-                <div className="overflow-x-auto rounded-xl border border-border-default">
-                  <table className="w-full table-fixed text-xs">
-                    <thead>
-                      <tr className="border-b border-border-subtle bg-surface-muted text-left text-[11px] text-text-muted">
-                        <th className="w-[25%] px-2.5 py-2 font-medium">Path</th>
-                        <th className="w-[22%] px-2 py-2 font-medium">Status</th>
-                        <th className="w-[20%] px-2 py-2 font-medium">Detail</th>
-                        <th className="w-[33%] px-2 py-2 font-medium">Action</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {entries.length === 0 ? (
-                        <tr>
-                          <td
-                            colSpan={4}
-                            className="px-3 py-4 text-xs text-text-muted"
-                          >
-                            No matrix entries returned.
-                          </td>
-                        </tr>
-                      ) : (
-                        entries.map((entry) => {
-                          const badge = resolveActionBadge(entry);
-                          const isAddon =
-                            entry.path.startsWith("mods/") ||
-                            entry.path.startsWith("plugins/");
-                          const isKept = keepPaths.includes(entry.path);
-                          const isExcluded = excludedPaths.includes(entry.path);
-                          const currentAction: "auto" | "keep" | "exclude" =
-                            isExcluded
-                              ? "exclude"
-                              : isKept
-                                ? "keep"
-                                : "auto";
-                          return (
-                            <tr
-                              key={entry.path}
-                              className="border-b border-border-subtle last:border-b-0 align-top"
-                            >
-                              <td className="px-2.5 py-2 min-w-0">
-                                <span
-                                  title={entry.path}
-                                  className="block truncate font-mono text-[11px] text-text-primary"
-                                >
-                                  {entry.path}
-                                </span>
-                                {entry.required_by.length > 0 && (
-                                  <p
-                                    title={entry.required_by.join(", ")}
-                                    className="mt-0.5 truncate text-[10px] text-text-muted"
-                                  >
-                                    required by {entry.required_by.join(", ")}
-                                  </p>
-                                )}
-                              </td>
-                              <td className="px-2 py-2 whitespace-nowrap">
-                                <span
-                                  title={
-                                    badge.label === "Compatible"
-                                      ? "Compatible (No Change)"
-                                      : badge.label
-                                  }
-                                  className={`inline-flex shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badge.tone}`}
-                                >
-                                  {badge.label}
-                                </span>
-                              </td>
-                              <td className="px-2 py-2 text-[11px] text-text-muted min-w-0">
-                                <p
-                                  title={entry.detail || undefined}
-                                  className="line-clamp-2 break-words"
-                                >
-                                  {entry.detail || "—"}
-                                </p>
-                                {entry.status ===
-                                  "blocker: manual_download_required" &&
-                                  entry.manual_blocker && (
-                                    <div className="mt-1.5 space-y-1">
-                                      <p
-                                        title={entry.manual_blocker.filename || entry.path}
-                                        className="truncate font-mono text-[10px]"
-                                      >
-                                        {entry.manual_blocker.filename ||
-                                          entry.path}
-                                      </p>
-                                      {entry.manual_blocker.webpage_url && (
-                                        <a
-                                          href={
-                                            entry.manual_blocker.webpage_url
-                                          }
-                                          target="_blank"
-                                          rel="noopener noreferrer"
-                                          className="text-accent-primary hover:underline"
-                                        >
-                                          Open download page
-                                        </a>
-                                      )}
-                                      <input
-                                        data-testid={`upgrade-manual-upload-${entry.manual_blocker.file_id ?? entry.manual_blocker.path}`}
-                                        type="file"
-                                        onChange={(event) => {
-                                          void handleManualUpload(
-                                            entry.manual_blocker as ManualDownloadBlockerItem,
-                                            event.target.files?.[0],
-                                            entry.path,
-                                          );
-                                          event.target.value = "";
-                                        }}
-                                        className="block w-full text-[10px] text-text-secondary file:mr-2 file:rounded-md file:border-0 file:bg-surface-elevated file:px-2 file:py-0.5 file:text-[10px] file:font-medium file:text-text-primary"
-                                      />
-                                      {manualUploadKey ===
-                                        blockerKey(entry.manual_blocker) && (
-                                        <span className="text-[10px] text-text-muted">
-                                          Verifying…
-                                        </span>
-                                      )}
-                                    </div>
-                                  )}
-                              </td>
-                              <td className="px-2 py-2">
-                                {isAddon ? (
-                                  <div
-                                    role="group"
-                                    aria-label={`Action for ${entry.path}`}
-                                    className="inline-flex flex-nowrap gap-0.5 whitespace-nowrap rounded-lg border border-border-subtle bg-surface-muted p-0.5 text-[10px] font-medium"
-                                  >
-                                    <button
-                                      type="button"
-                                      data-testid={`auto-entry-${entry.path}`}
-                                      onClick={() =>
-                                        setEntryMode(entry.path, "auto")
-                                      }
-                                      className={`rounded-md px-1.5 py-0.5 transition-colors cursor-pointer ${
-                                        currentAction === "auto"
-                                          ? "bg-surface-card text-text-primary shadow-2xs"
-                                          : "text-text-muted hover:text-text-primary"
-                                      }`}
-                                    >
-                                      Auto
-                                    </button>
-                                    <button
-                                      type="button"
-                                      data-testid={`keep-entry-${entry.path}`}
-                                      title="Keep Current"
-                                      aria-label="Keep Current"
-                                      onClick={() =>
-                                        setEntryMode(entry.path, "keep")
-                                      }
-                                      className={`rounded-md px-1.5 py-0.5 transition-colors cursor-pointer whitespace-nowrap ${
-                                        currentAction === "keep"
-                                          ? "bg-accent-primary text-accent-contrast-text shadow-2xs"
-                                          : "text-text-muted hover:text-text-primary"
-                                      }`}
-                                    >
-                                      Keep
-                                    </button>
-                                    <button
-                                      type="button"
-                                      data-testid={`exclude-entry-${entry.path}`}
-                                      onClick={() =>
-                                        setEntryMode(entry.path, "exclude")
-                                      }
-                                      className={`rounded-md px-1.5 py-0.5 transition-colors cursor-pointer ${
-                                        currentAction === "exclude"
-                                          ? "bg-status-danger-bg text-status-danger border border-status-danger-border"
-                                          : "text-text-muted hover:text-text-primary"
-                                      }`}
-                                    >
-                                      Exclude
-                                    </button>
-                                  </div>
-                                ) : (
-                                  <span className="text-[10px] text-text-muted">
-                                    —
-                                  </span>
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                </div>
+      {/* STEP 2: Responsive Compatibility Matrix & Collapsed Advanced Options */}
+      {effectiveStep === 2 && upgrade && (
+        <div
+          className="space-y-4"
+          data-testid="upgrade-compatibility-matrix"
+        >
+          {/* Compact Summary Header + 3-Stat Strip */}
+          <div className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-text-primary">
+                  MC {matrix?.source_mc ?? upgrade.source_mc ?? "Current"} → MC{" "}
+                  {matrix?.target_mc ?? targetMc}
+                </h3>
+                <p className="text-xs text-text-muted">
+                  {formatLoaderName(
+                    matrix?.target_loader.id ?? targetLoaderId,
+                  )}{" "}
+                  {matrix?.target_loader.version ?? targetLoaderVersion}
+                </p>
+              </div>
+              <LoaderBadge loader={upgrade.target_loader_id} />
+            </div>
 
-                {manualError && (
-                  <div data-testid="upgrade-error-banner">
-                    <Banner
-                      variant="danger"
-                      title={manualError}
-                      description={buildUpgradeRecoveryHint(manualError)}
-                    />
-                  </div>
-                )}
-                {planError && (
-                  <div data-testid="upgrade-error-banner">
-                    <Banner
-                      variant="danger"
-                      title={planError}
-                      description={buildUpgradeRecoveryHint(planError)}
-                    />
-                  </div>
-                )}
+            <div className="grid grid-cols-3 gap-2 border-t border-border-subtle pt-2.5">
+              <div className="rounded-lg bg-surface-muted/70 px-3 py-2">
+                <p className="text-[11px] text-text-muted">Will Update</p>
+                <p className="font-mono text-sm font-bold text-text-primary">
+                  {matrixCounts.updates}
+                </p>
+              </div>
+              <div className="rounded-lg bg-surface-muted/70 px-3 py-2">
+                <p className="text-[11px] text-text-muted">Compatible</p>
+                <p className="font-mono text-sm font-bold text-text-primary">
+                  {matrixCounts.compatible}
+                </p>
+              </div>
+              <div className="rounded-lg bg-surface-muted/70 px-3 py-2">
+                <p className="text-[11px] text-text-muted">Blockers</p>
+                <p
+                  className={`font-mono text-sm font-bold ${
+                    matrixCounts.blockers > 0
+                      ? "text-status-danger"
+                      : "text-text-primary"
+                  }`}
+                >
+                  {matrixCounts.blockers}
+                </p>
+              </div>
+            </div>
+          </div>
 
-                {matrixSelectionDirty && (
-                  <p className="text-xs text-status-warning font-medium">
-                    Per-addon selections changed — click Re-evaluate Matrix or
-                    Continue to Apply to refresh compatibility status.
-                  </p>
-                )}
+          {matrix?.has_blockers && (
+            <Banner
+              variant="danger"
+              title="Compatibility blockers found"
+              description="Choose Keep, Exclude, or upload the required files below, then continue."
+            />
+          )}
 
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    icon="restart"
-                    loading={isPlanning}
-                    onClick={() => void handleReevaluate()}
+          {/* Shared Manual Blocker Upload List */}
+          {matrixManualBlockers.length > 0 && (
+            <ManualBlockerUploadList
+              blockers={matrixManualBlockers}
+              onUploadFile={handleManualUpload}
+              title="Manual Uploads Required"
+              description="Download these files, then drop them anywhere on this list or pick them per row."
+              testId="upgrade-manual-blockers"
+              inputTestIdPrefix="upgrade-manual-upload-"
+            />
+          )}
+
+          {/* Filter Chips */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                ["all", `All (${entries.length})`],
+                ["blockers", `Blockers (${matrixCounts.blockers})`],
+                ["updates", `Updates (${matrixCounts.updates})`],
+                ["custom", `Custom (${matrixCounts.custom})`],
+              ] as Array<[MatrixFilter, string]>
+            ).map(([filterId, label]) => (
+              <button
+                key={filterId}
+                type="button"
+                data-testid={`matrix-filter-${filterId}`}
+                onClick={() => setMatrixFilter(filterId)}
+                className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                  matrixFilter === filterId
+                    ? "border-accent-primary bg-accent-primary/10 text-accent-primary"
+                    : "border-border-subtle bg-surface-card text-text-secondary hover:bg-surface-hover"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {/* Spacious Responsive Matrix Rows (Blockers Hoisted First) */}
+          <div className="rounded-xl border border-border-default bg-surface-card divide-y divide-border-subtle max-h-80 overflow-y-auto">
+            {filteredEntries.length === 0 ? (
+              <p className="px-4 py-5 text-center text-xs text-text-muted">
+                No entries match this filter.
+              </p>
+            ) : (
+              filteredEntries.map((entry) => {
+                const badge = resolveActionBadge(entry);
+                const isAddon =
+                  entry.path.startsWith("mods/") ||
+                  entry.path.startsWith("plugins/");
+                const isKept = keepPaths.includes(entry.path);
+                const isExcluded = excludedPaths.includes(entry.path);
+                const currentAction: "auto" | "keep" | "exclude" = isExcluded
+                  ? "exclude"
+                  : isKept
+                    ? "keep"
+                    : "auto";
+
+                return (
+                  <div
+                    key={entry.path}
+                    data-testid={`matrix-row-${entry.path}`}
+                    className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
                   >
-                    Re-evaluate Matrix
-                  </Button>
-                  <div className="flex items-center gap-2">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          title={entry.path}
+                          className="font-mono text-xs font-medium text-text-primary break-all"
+                        >
+                          {entry.path}
+                        </span>
+                        <span
+                          className={`inline-flex shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badge.tone}`}
+                        >
+                          {badge.label}
+                        </span>
+                      </div>
+                      {entry.detail && (
+                        <p className="text-xs text-text-muted break-words">
+                          {entry.detail}
+                        </p>
+                      )}
+                      {entry.required_by.length > 0 && (
+                        <p className="text-[11px] text-text-muted">
+                          Required by {entry.required_by.join(", ")}
+                        </p>
+                      )}
+                    </div>
+
+                    {isAddon && (
+                      <div
+                        role="group"
+                        aria-label={`Action for ${entry.path}`}
+                        className="inline-flex shrink-0 flex-nowrap gap-0.5 self-start sm:self-center rounded-lg border border-border-subtle bg-surface-muted p-0.5 text-[11px] font-medium"
+                      >
+                        <button
+                          type="button"
+                          data-testid={`auto-entry-${entry.path}`}
+                          title="Automatic — update to a compatible version"
+                          onClick={() => setEntryMode(entry.path, "auto")}
+                          className={`rounded-md px-2 py-1 transition-colors cursor-pointer ${
+                            currentAction === "auto"
+                              ? "bg-surface-card text-text-primary shadow-2xs"
+                              : "text-text-muted hover:text-text-primary"
+                          }`}
+                        >
+                          Auto
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`keep-entry-${entry.path}`}
+                          title="Keep Current — keep existing JAR file as-is"
+                          aria-label="Keep Current"
+                          onClick={() => setEntryMode(entry.path, "keep")}
+                          className={`rounded-md px-2 py-1 transition-colors cursor-pointer whitespace-nowrap ${
+                            currentAction === "keep"
+                              ? "bg-accent-primary text-accent-contrast-text shadow-2xs"
+                              : "text-text-muted hover:text-text-primary"
+                          }`}
+                        >
+                          Keep
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`exclude-entry-${entry.path}`}
+                          title="Exclude — remove this addon from the target version"
+                          onClick={() => setEntryMode(entry.path, "exclude")}
+                          className={`rounded-md px-2 py-1 transition-colors cursor-pointer ${
+                            currentAction === "exclude"
+                              ? "bg-status-danger-bg text-status-danger border border-status-danger-border"
+                              : "text-text-muted hover:text-text-primary"
+                          }`}
+                        >
+                          Exclude
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {matrixSelectionDirty && (
+            <p className="text-xs font-medium text-status-warning">
+              Selections changed — click Re-evaluate Matrix or Continue to Apply.
+            </p>
+          )}
+
+          {/* Collapsed Advanced Options (Timeout + Health Gate + External Network) */}
+          <AdvancedOptionsDisclosure
+            title="Advanced Options"
+            summaryBadge={step2AdvancedBadge}
+            timeoutSeconds={timeoutSeconds}
+            onTimeoutSecondsChange={setTimeoutSeconds}
+            disabled={isPlanning || isOperationInFlight}
+            testId="upgrade-step2-advanced-options"
+          >
+            <div className="space-y-3">
+              <label className="flex items-start gap-2.5 text-xs text-text-secondary cursor-pointer">
+                <input
+                  type="checkbox"
+                  id="upgrade-run-health-gate"
+                  data-testid="upgrade-run-health-gate-toggle"
+                  checked={runHealthGate}
+                  disabled={isOperationInFlight}
+                  onChange={(e) => setRunHealthGate(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-border-default accent-accent-primary"
+                />
+                <span>
+                  <span className="block font-semibold text-text-primary">
+                    Run Health Gate
+                  </span>
+                  <span className="block text-[11px] text-text-muted">
+                    {runHealthGate
+                      ? "Boots the updated server to verify startup and rolls back automatically if checks fail."
+                      : "Skipping Health Gate applies changes with the server stopped and no automatic rollback."}
+                  </span>
+                </span>
+              </label>
+
+              {hasActiveExposure && upgradeTargetsMain && (
+                <label className="flex items-start gap-2.5 text-xs text-text-secondary cursor-pointer border-t border-border-subtle pt-3">
+                  <input
+                    type="checkbox"
+                    data-testid="verify-public-network-toggle"
+                    checked={effectiveVerifyPublicNetwork}
+                    disabled={isOperationInFlight}
+                    onChange={(event) =>
+                      setVerifyPublicNetworkOverride(event.target.checked)
+                    }
+                    className="mt-0.5 h-4 w-4 rounded border-border-default accent-accent-primary"
+                  />
+                  <span>
+                    <span className="flex flex-wrap items-center gap-2 font-semibold text-text-primary">
+                      <span>Verify external network</span>
+                      <span
+                        data-testid="external-network-active-pill"
+                        className="inline-flex items-center rounded-full border border-status-info-border bg-status-info-bg px-2 py-0.5 text-[10px] font-semibold text-status-info"
+                      >
+                        {exposureMethodLabel}
+                      </span>
+                    </span>
+                    <span className="block text-[11px] text-text-muted">
+                      Checks reachability via{" "}
+                      {exposurePublicAddress ?? "your public tunnel"}.
+                    </span>
+                  </span>
+                </label>
+              )}
+            </div>
+          </AdvancedOptionsDisclosure>
+
+          {planError && (
+            <div data-testid="upgrade-error-banner">
+              <Banner
+                variant="danger"
+                title={planError}
+                description={buildUpgradeRecoveryHint(planError)}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* STEP 3: Always-Async Execution, Optional Test Sandbox & Interactive Conflict Picker */}
+      {effectiveStep === 3 && upgrade && (
+        <div className="space-y-4">
+          {/* Interactive Merge Conflict Picker */}
+          {needsResolution && (
+            <div
+              data-testid="upgrade-conflict-picker"
+              className="rounded-xl border border-status-warning-border bg-status-warning-bg/40 p-4 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-bold text-text-primary">
+                    Resolve Config Conflicts ({mergeConflicts.length})
+                  </h4>
+                  <p className="text-xs text-text-secondary">
+                    Choose which version to keep for each conflicting file before continuing.
+                  </p>
+                </div>
+                {mergeConflicts.length > 1 && (
+                  <div className="flex items-center gap-1.5">
                     <Button
                       type="button"
-                      variant="ghost"
-                      onClick={() => setStep(1)}
+                      size="sm"
+                      variant="secondary"
+                      data-testid="conflict-keep-all-current-btn"
+                      onClick={() => {
+                        const all: Record<string, "ours" | "theirs"> = {};
+                        for (const c of mergeConflicts) all[c.path] = "ours";
+                        setConflictChoices(all);
+                      }}
                     >
-                      Back
+                      Keep All Current
                     </Button>
                     <Button
                       type="button"
-                      data-testid="continue-upgrade-btn"
-                      variant="primary"
-                      icon="chevron-right"
-                      iconPosition="right"
-                      loading={isPlanning}
-                      disabled={hasBlockers && !matrixSelectionDirty}
-                      onClick={() => void handleContinueToApply()}
+                      size="sm"
+                      variant="secondary"
+                      data-testid="conflict-use-all-incoming-btn"
+                      onClick={() => {
+                        const all: Record<string, "ours" | "theirs"> = {};
+                        for (const c of mergeConflicts) all[c.path] = "theirs";
+                        setConflictChoices(all);
+                      }}
                     >
-                      Continue to Apply
+                      Use All Incoming
                     </Button>
                   </div>
-                </div>
-                {hasBlockers && (
-                  <p className="text-right text-xs text-text-muted">
-                    Choose Keep Current / Exclude or upload manual files, then
-                    Re-evaluate Matrix to continue.
-                  </p>
                 )}
               </div>
-            )}
 
-            {step === 3 && upgrade && (
-              <div className="space-y-4">
-                {needsResolution && (
-                  <div className="rounded-xl border border-status-warning-border bg-status-warning-bg/40 p-4 space-y-3">
-                    <SectionHeader
-                      title="3-Way Merge Conflict Resolver"
-                      subtitle="Provide clean, conflict-free content for each file before retrying."
-                    />
-                    <div className="space-y-2">
-                      {Object.entries(resolvedConflicts).map(([path, body]) => (
-                        <div
-                          key={path}
-                          className="rounded-lg border border-border-subtle bg-surface-card p-3 space-y-1"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono text-[11px] text-text-primary break-all">
-                              {path}
-                            </span>
-                            <button
-                              type="button"
-                              aria-label={`Remove resolution for ${path}`}
-                              onClick={() => removeConflictEntry(path)}
-                              className="rounded p-0.5 text-text-muted hover:bg-surface-hover hover:text-text-primary"
-                            >
-                              <Icon name="x" size={12} />
-                            </button>
-                          </div>
-                          <p className="text-[10px] text-text-muted">
-                            {body.length} characters of resolved content staged.
-                          </p>
-                        </div>
-                      ))}
-                    </div>
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_2fr_auto] sm:items-end">
-                      <div>
-                        <label
-                          htmlFor="conflict-path"
-                          className="mb-1 block text-[10px] font-medium text-text-muted"
-                        >
-                          Conflict File Path
-                        </label>
-                        <input
-                          id="conflict-path"
-                          value={conflictPath}
-                          onChange={(event) =>
-                            setConflictPath(event.target.value)
-                          }
-                          placeholder="config/example.toml"
-                          className="w-full rounded-lg border border-border-default bg-surface-page px-2.5 py-1 text-xs text-text-primary placeholder:text-text-muted focus:border-accent-primary focus:outline-none"
-                        />
-                      </div>
-                      <div>
-                        <label
-                          htmlFor="conflict-body"
-                          className="mb-1 block text-[10px] font-medium text-text-muted"
-                        >
-                          Resolved Content
-                        </label>
-                        <textarea
-                          id="conflict-body"
-                          value={conflictBody}
-                          onChange={(event) =>
-                            setConflictBody(event.target.value)
-                          }
-                          rows={2}
-                          className="w-full rounded-lg border border-border-default bg-surface-page px-2.5 py-1 font-mono text-xs text-text-primary focus:border-accent-primary focus:outline-none"
-                        />
-                      </div>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="secondary"
-                        onClick={addConflictEntry}
-                      >
-                        Add Resolution
-                      </Button>
-                    </div>
-                  </div>
-                )}
-
-                {serverMode === "advanced" ? (
-                  <div className="space-y-4">
-                    {upgradeTargetsMain ? (
-                      <div
-                        data-testid="main-upgrade-test-card"
-                        className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3"
-                      >
-                        <SectionHeader
-                          title="Step 3A: Isolated Branch & Disposable World Test"
-                          subtitle="Prepare a selectable upgrade branch and test container on a separate host port set before touching main."
-                        />
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Button
-                            type="button"
-                            data-testid="prepare-upgrade-test-btn"
-                            variant="secondary"
-                            icon="server"
-                            loading={isPreparing}
-                            disabled={hasBlockers}
-                            onClick={handlePrepareTest}
-                          >
-                            Prepare upgrade-{upgrade.target_mc} Branch &amp; Start
-                            Test
-                          </Button>
-                          {upgrade.upgrade_branch && (
-                            <span className="font-mono text-[11px] text-text-secondary">
-                              Branch: {upgrade.upgrade_branch}
-                            </span>
-                          )}
-                        </div>
-
-                        {upgrade.upgrade_branch && (
-                          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border-subtle bg-surface-muted p-3">
-                            {branchCtx && (
-                              <Button
-                                type="button"
-                                data-testid="switch-to-upgrade-branch-btn"
-                                size="sm"
-                                variant="primary"
-                                icon="terminal"
-                                onClick={() => {
-                                  branchCtx.setBranch(upgrade.upgrade_branch!);
-                                  onClose();
-                                }}
-                              >
-                                Switch to Branch &amp; Inspect
-                              </Button>
-                            )}
-                            <Button
-                              type="button"
-                              data-testid="discard-upgrade-test-btn"
-                              size="sm"
-                              variant="danger"
-                              icon="x"
-                              loading={isDiscarding}
-                              disabled={isOperationInFlight}
-                              onClick={handleDiscardTest}
-                            >
-                              Discard Test
-                            </Button>
-                          </div>
-                        )}
-
-                        {prepareError && (
-                          <div data-testid="upgrade-error-banner">
-                            <Banner
-                              variant="danger"
-                              title={prepareError}
-                              description={buildUpgradeRecoveryHint(prepareError)}
-                            />
-                          </div>
-                        )}
-                        {!prepareError &&
-                          !applyError &&
-                          upgrade.error_message &&
-                          !rolledBack && (
-                            <div data-testid="upgrade-error-banner">
-                              <Banner
-                                variant="danger"
-                                title={upgrade.error_message}
-                                description={buildUpgradeRecoveryHint(
-                                  upgrade.error_message,
-                                  upgrade.error_code,
-                                )}
-                              />
-                            </div>
-                          )}
-                        {notice && <Banner variant="info" title={notice} />}
-                        {(runtime || upgrade.data_template_id) && (
-                          <dl className="grid grid-cols-1 gap-2 sm:grid-cols-3 text-xs">
-                            <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5">
-                              <dt className="text-[10px] uppercase tracking-wider text-text-muted">
-                                Data Template Clone
-                              </dt>
-                              <dd className="mt-0.5 font-mono text-[11px] break-all">
-                                {runtime?.data_template_id ??
-                                  upgrade.data_template_id ??
-                                  "—"}
-                              </dd>
-                            </div>
-                            <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5">
-                              <dt className="text-[10px] uppercase tracking-wider text-text-muted">
-                                Isolated Container
-                              </dt>
-                              <dd className="mt-0.5 font-mono text-[11px] break-all">
-                                {runtime?.container_name ?? "Not started"}
-                              </dd>
-                            </div>
-                            <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5">
-                              <dt className="text-[10px] uppercase tracking-wider text-text-muted">
-                                Host Port Set
-                              </dt>
-                              <dd className="mt-0.5 font-mono text-[11px]">
-                                {runtime
-                                  ? `game ${runtime.port_set.game_port} · rcon ${runtime.port_set.rcon_port} · query ${runtime.port_set.query_port ?? "—"}`
-                                  : "—"}
-                              </dd>
-                            </div>
-                          </dl>
-                        )}
-                      </div>
-                    ) : (
-                      <div
-                        data-testid="branch-scoped-upgrade-card"
-                        className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3"
-                      >
-                        <SectionHeader
-                          title={
-                            upgradeInPlace
-                              ? `Upgrade Branch "${upgrade.upgrade_branch ?? upgradeSourceBranch}" In-Place`
-                              : `Stage & Upgrade off "${upgradeSourceBranch}"`
-                          }
-                          subtitle={
-                            upgradeInPlace
-                              ? "Downloads target artifacts, commits directly onto this offline branch, then boots its isolated container under Health Gate without touching main."
-                              : `Downloads target artifacts, spawns a new upgrade-${upgrade.target_mc} branch off "${upgradeSourceBranch}" to protect the running branch, then boots under Health Gate without touching main.`
-                          }
-                        />
-                        <label
-                          htmlFor="branch-upgrade-run-health-gate"
-                          className="flex items-start gap-2.5 rounded-lg border border-border-subtle bg-surface-page p-2.5 cursor-pointer"
-                        >
-                          <input
-                            id="branch-upgrade-run-health-gate"
-                            type="checkbox"
-                            checked={runBranchHealthGate}
-                            onChange={(e) => setRunBranchHealthGate(e.target.checked)}
-                            disabled={isOperationInFlight}
-                            className="mt-0.5 h-3.5 w-3.5 rounded border-border-default accent-accent-primary cursor-pointer"
-                          />
-                          <span className="space-y-0.5 text-xs">
-                            <span className="block font-semibold text-text-primary">
-                              Boot &amp; verify branch container (Health Gate)
-                            </span>
-                            <span className="block text-[11px] text-text-muted">
-                              Uncheck to download artifacts and commit onto the branch without booting a container.
-                            </span>
-                          </span>
-                        </label>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Button
-                            type="button"
-                            data-testid="apply-branch-upgrade-btn"
-                            variant="primary"
-                            icon="download"
-                            loading={isOperationInFlight}
-                            disabled={hasBlockers || isOperationInFlight}
-                            onClick={handleApply}
-                          >
-                            {isApplying
-                              ? "Starting branch upgrade..."
-                              : isOperationInFlight
-                                ? "Upgrading branch..."
-                                : upgradeInPlace
-                                  ? `Upgrade Branch "${upgrade.upgrade_branch ?? upgradeSourceBranch}"`
-                                  : "Stage & Upgrade on New Branch"}
-                          </Button>
-                          <Button
-                            type="button"
-                            data-testid="discard-upgrade-test-btn"
-                            size="sm"
-                            variant="danger"
-                            icon="x"
-                            loading={isDiscarding}
-                            disabled={isOperationInFlight}
-                            onClick={handleDiscardTest}
-                          >
-                            Discard Plan
-                          </Button>
-                        </div>
-
-                        {!applyError && upgrade.error_message && !rolledBack && (
-                          <div data-testid="upgrade-error-banner">
-                            <Banner
-                              variant="danger"
-                              title={upgrade.error_message}
-                              description={buildUpgradeRecoveryHint(
-                                upgrade.error_message,
-                                upgrade.error_code,
-                              )}
-                            />
-                          </div>
-                        )}
-                        {notice && <Banner variant="info" title={notice} />}
-                      </div>
-                    )}
-
-                    {upgradeTargetsMain && (
-                    <div className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3">
-                      <SectionHeader
-                        title="Step 3B: Apply to Live (main)"
-                        subtitle="Stop the live server, create a rollback backup, merge into main, then run the 5-check Health Gate."
-                      />
-                      <div
-                        data-testid="external-network-verification-card"
-                        className="rounded-lg border border-border-subtle bg-surface-muted p-3 space-y-1.5"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <label className="inline-flex items-center gap-2 text-xs font-semibold text-text-primary cursor-pointer">
-                            <input
-                              type="checkbox"
-                              data-testid="verify-public-network-toggle"
-                              checked={effectiveVerifyPublicNetwork}
-                              disabled={isOperationInFlight || !hasActiveExposure}
-                              onChange={(event) =>
-                                setVerifyPublicNetworkOverride(event.target.checked)
-                              }
-                              className="h-4 w-4 rounded border-border-default"
-                            />
-                            External Network Verification
-                          </label>
-                          {hasActiveExposure && (
-                            <span
-                              data-testid="external-network-active-pill"
-                              className="inline-flex items-center rounded-full border border-status-info-border bg-status-info-bg px-2 py-0.5 text-[10px] font-semibold text-status-info"
-                            >
-                              Active: {exposureMethodLabel}
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-[11px] text-text-muted">
-                          {hasActiveExposure
-                            ? `Verifies players can reach the upgraded server through your public tunnel/IP${exposurePublicAddress ? ` (${exposurePublicAddress})` : ""}.`
-                            : "No active public tunnel or exposure on this server."}
-                        </p>
-                      </div>
-                      <Button
-                        type="button"
-                        data-testid="apply-upgrade-live-btn"
-                        variant="primary"
-                        icon="download"
-                        loading={isOperationInFlight}
-                        disabled={hasBlockers || isOperationInFlight}
-                        onClick={handleApply}
-                      >
-                        {isApplying
-                          ? "Starting version change..."
-                          : isOperationInFlight
-                            ? "Applying version change..."
-                            : "Apply to Live (main)"}
-                      </Button>
-                    </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3">
-                    <SectionHeader
-                      title="Step 3: Backup, Upgrade & Health Gate"
-                      subtitle="Rollback backup, upgrade server files around the live world, then the 5-check Health Gate."
-                    />
-                    <p className="text-xs text-text-secondary leading-relaxed">
-                      Simple Mode stops the server, creates a rollback backup, upgrades files around your worlds, boots with startup checks, and restores automatically if the Health Gate fails.
-                    </p>
+              <div className="space-y-2">
+                {mergeConflicts.map((conflict) => {
+                  const chosen = conflictChoices[conflict.path];
+                  const oursSnippet = formatSnippet(conflict.ours);
+                  const theirsSnippet = formatSnippet(conflict.theirs);
+                  return (
                     <div
-                      data-testid="external-network-verification-card"
-                      className="rounded-lg border border-border-subtle bg-surface-muted p-3 space-y-1.5"
+                      key={conflict.path}
+                      data-testid={`conflict-row-${conflict.path}`}
+                      className="rounded-lg border border-border-subtle bg-surface-card p-3 space-y-2"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="inline-flex items-center gap-2 text-xs font-semibold text-text-primary cursor-pointer">
-                          <input
-                            type="checkbox"
-                            data-testid="verify-public-network-toggle"
-                            checked={effectiveVerifyPublicNetwork}
-                            disabled={isOperationInFlight || !hasActiveExposure}
-                            onChange={(event) =>
-                              setVerifyPublicNetworkOverride(event.target.checked)
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-mono text-xs font-semibold text-text-primary break-all">
+                            {conflict.path}
+                          </p>
+                          {(conflict.keyPath || conflict.reason) && (
+                            <p className="text-[11px] text-text-muted">
+                              {[conflict.keyPath, conflict.reason]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            </p>
+                          )}
+                        </div>
+                        <div className="inline-flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid={`conflict-keep-current-${conflict.path}`}
+                            onClick={() =>
+                              setConflictChoices((prev) => ({
+                                ...prev,
+                                [conflict.path]: "ours",
+                              }))
                             }
-                            className="h-4 w-4 rounded border-border-default"
-                          />
-                          External Network Verification
-                        </label>
-                        {hasActiveExposure && (
-                          <span
-                            data-testid="external-network-active-pill"
-                            className="inline-flex items-center rounded-full border border-status-info-border bg-status-info-bg px-2 py-0.5 text-[10px] font-semibold text-status-info"
+                            className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                              chosen === "ours"
+                                ? "border-accent-primary bg-accent-primary text-accent-contrast-text"
+                                : "border-border-default bg-surface-page text-text-secondary hover:bg-surface-hover"
+                            }`}
                           >
-                            Active: {exposureMethodLabel}
-                          </span>
-                        )}
+                            Keep Current
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`conflict-use-incoming-${conflict.path}`}
+                            onClick={() =>
+                              setConflictChoices((prev) => ({
+                                ...prev,
+                                [conflict.path]: "theirs",
+                              }))
+                            }
+                            className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                              chosen === "theirs"
+                                ? "border-accent-primary bg-accent-primary text-accent-contrast-text"
+                                : "border-border-default bg-surface-page text-text-secondary hover:bg-surface-hover"
+                            }`}
+                          >
+                            Use Incoming
+                          </button>
+                        </div>
                       </div>
-                      <p className="text-[11px] text-text-muted">
-                        {hasActiveExposure
-                          ? `Verifies players can reach the upgraded server through your public tunnel/IP${exposurePublicAddress ? ` (${exposurePublicAddress})` : ""}.`
-                          : "No active public tunnel or exposure on this server."}
+
+                      {(oursSnippet || theirsSnippet) && (
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-[11px]">
+                          {oursSnippet && (
+                            <div className="rounded-md border border-border-subtle bg-surface-page p-2">
+                              <p className="text-[10px] font-semibold uppercase text-text-muted">
+                                Current
+                              </p>
+                              <pre className="mt-1 whitespace-pre-wrap break-all font-mono text-text-secondary">
+                                {oursSnippet}
+                              </pre>
+                            </div>
+                          )}
+                          {theirsSnippet && (
+                            <div className="rounded-md border border-border-subtle bg-surface-page p-2">
+                              <p className="text-[10px] font-semibold uppercase text-text-muted">
+                                Incoming
+                              </p>
+                              <pre className="mt-1 whitespace-pre-wrap break-all font-mono text-text-secondary">
+                                {theirsSnippet}
+                              </pre>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Action Cards (Advanced main / Advanced non-main / Simple Mode) */}
+          {serverMode === "advanced" ? (
+            <div className="space-y-4">
+              {upgradeTargetsMain ? (
+                <>
+                  <div
+                    data-testid="main-upgrade-test-card"
+                    className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3"
+                  >
+                    <div>
+                      <h4 className="text-sm font-bold text-text-primary">
+                        Test Sandbox (Optional)
+                      </h4>
+                      <p className="text-xs text-text-muted">
+                        Create an isolated branch and test container on separate ports before touching main.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        data-testid="prepare-upgrade-test-btn"
+                        variant="secondary"
+                        icon="server"
+                        loading={isPreparing}
+                        disabled={
+                          hasBlockers || isOperationInFlight || !allConflictsResolved
+                        }
+                        onClick={() => void handlePrepareTest()}
+                      >
+                        Prepare upgrade-{upgrade.target_mc} Branch &amp; Start Test
+                      </Button>
+                      {upgrade.upgrade_branch && (
+                        <span className="font-mono text-xs text-text-secondary">
+                          Branch: {upgrade.upgrade_branch}
+                        </span>
+                      )}
+                    </div>
+
+                    {upgrade.upgrade_branch && (
+                      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border-subtle bg-surface-muted p-3">
+                        {branchCtx && (
+                          <Button
+                            type="button"
+                            data-testid="switch-to-upgrade-branch-btn"
+                            size="sm"
+                            variant="primary"
+                            icon="terminal"
+                            onClick={() => {
+                              branchCtx.setBranch(upgrade.upgrade_branch!);
+                              onClose();
+                            }}
+                          >
+                            Switch to Branch &amp; Inspect
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          data-testid="discard-upgrade-test-btn"
+                          size="sm"
+                          variant="danger"
+                          icon="x"
+                          loading={isDiscarding}
+                          disabled={isOperationInFlight}
+                          onClick={() => void handleDiscardTest()}
+                        >
+                          Discard Test
+                        </Button>
+                      </div>
+                    )}
+
+                    {prepareError && (
+                      <div data-testid="upgrade-error-banner">
+                        <Banner
+                          variant="danger"
+                          title={prepareError}
+                          description={buildUpgradeRecoveryHint(prepareError)}
+                        />
+                      </div>
+                    )}
+
+                    {(runtime || upgrade.data_template_id) && (
+                      <dl className="grid grid-cols-1 gap-2 sm:grid-cols-3 text-xs">
+                        <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5">
+                          <dt className="text-[10px] uppercase text-text-muted">
+                            World Clone
+                          </dt>
+                          <dd className="mt-0.5 font-mono text-[11px] break-all">
+                            {runtime?.data_template_id ??
+                              upgrade.data_template_id ??
+                              "—"}
+                          </dd>
+                        </div>
+                        <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5">
+                          <dt className="text-[10px] uppercase text-text-muted">
+                            Container
+                          </dt>
+                          <dd className="mt-0.5 font-mono text-[11px] break-all">
+                            {runtime?.container_name ?? "Not started"}
+                          </dd>
+                        </div>
+                        <div className="rounded-lg border border-border-subtle bg-surface-muted p-2.5">
+                          <dt className="text-[10px] uppercase text-text-muted">
+                            Ports
+                          </dt>
+                          <dd className="mt-0.5 font-mono text-[11px]">
+                            {runtime
+                              ? `game ${runtime.port_set.game_port} · rcon ${runtime.port_set.rcon_port}`
+                              : "—"}
+                          </dd>
+                        </div>
+                      </dl>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3">
+                    <div>
+                      <h4 className="text-sm font-bold text-text-primary">
+                        Apply to Live (main)
+                      </h4>
+                      <p className="text-xs text-text-muted">
+                        {runHealthGate
+                          ? "Backs up the server, merges into main, and runs Health Gate verification."
+                          : "Backs up the server and merges into main without booting for Health Gate."}
                       </p>
                     </div>
                     <Button
@@ -2456,201 +2765,452 @@ function SafeUpgradeWizardModalInner({
                       variant="primary"
                       icon="download"
                       loading={isOperationInFlight}
-                      disabled={hasBlockers || isOperationInFlight}
-                      onClick={handleApply}
+                      disabled={
+                        hasBlockers || isOperationInFlight || !allConflictsResolved
+                      }
+                      onClick={() => void handleApply()}
                     >
                       {isApplying
-                        ? "Starting version change..."
+                        ? "Starting update…"
                         : isOperationInFlight
-                          ? "Applying version change..."
-                          : "Apply Change Version"}
+                          ? "Updating version…"
+                          : "Apply to Live (main)"}
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <div
+                  data-testid="branch-scoped-upgrade-card"
+                  className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3"
+                >
+                  <div>
+                    <h4 className="text-sm font-bold text-text-primary">
+                      {upgradeInPlace
+                        ? `Update Branch "${upgrade.upgrade_branch ?? upgradeSourceBranch}" In-Place`
+                        : `Stage & Update off "${upgradeSourceBranch}"`}
+                    </h4>
+                    <p className="text-xs text-text-muted">
+                      {upgradeInPlace
+                        ? "Downloads target files and commits directly onto this offline branch without touching main."
+                        : `Creates a new upgrade-${upgrade.target_mc} branch off "${upgradeSourceBranch}" so the running branch stays untouched.`}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      data-testid="apply-branch-upgrade-btn"
+                      variant="primary"
+                      icon="download"
+                      loading={isOperationInFlight}
+                      disabled={
+                        hasBlockers || isOperationInFlight || !allConflictsResolved
+                      }
+                      onClick={() => void handleApply()}
+                    >
+                      {isApplying
+                        ? "Starting branch update…"
+                        : isOperationInFlight
+                          ? "Updating branch…"
+                          : upgradeInPlace
+                            ? `Upgrade Branch "${upgrade.upgrade_branch ?? upgradeSourceBranch}"`
+                            : "Stage & Upgrade on New Branch"}
+                    </Button>
+                    <Button
+                      type="button"
+                      data-testid="discard-upgrade-test-btn"
+                      size="sm"
+                      variant="danger"
+                      icon="x"
+                      loading={isDiscarding}
+                      disabled={isOperationInFlight}
+                      onClick={() => void handleDiscardTest()}
+                    >
+                      Discard Plan
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3">
+              <div>
+                <h4 className="text-sm font-bold text-text-primary">
+                  Apply Version Change
+                </h4>
+                <p className="text-xs text-text-muted">
+                  {runHealthGate
+                    ? "Stops the server, creates a rollback backup, updates files around your worlds, and verifies startup with Health Gate."
+                    : "Stops the server, creates a rollback backup, and updates files around your worlds (server stays stopped)."}
+                </p>
+              </div>
+              <Button
+                type="button"
+                data-testid="apply-upgrade-live-btn"
+                variant="primary"
+                icon="download"
+                loading={isOperationInFlight}
+                disabled={
+                  hasBlockers || isOperationInFlight || !allConflictsResolved
+                }
+                onClick={() => void handleApply()}
+              >
+                {isApplying
+                  ? "Starting update…"
+                  : isOperationInFlight
+                    ? "Updating version…"
+                    : "Apply Change Version"}
+              </Button>
+            </div>
+          )}
+
+          {notice && <Banner variant="info" title={notice} />}
+
+          {/* Live Inline OperationStepper */}
+          {(isOperationInFlight || trackedOperation) && (
+            <div
+              data-testid="upgrade-live-progress-card"
+              className="rounded-xl border border-status-info-border bg-surface-muted p-4 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-text-primary">
+                  Live Progress
+                </h4>
+                <div className="flex items-center gap-2 shrink-0">
+                  {trackedOpId && (
+                    <Button
+                      type="button"
+                      data-testid="open-operation-drawer-btn"
+                      size="sm"
+                      variant="secondary"
+                      icon="activity"
+                      onClick={() => {
+                        useOperationStore.getState().openDrawer(trackedOpId);
+                        onClose();
+                      }}
+                    >
+                      View Live Logs
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              <OperationStepper
+                steps={
+                  trackedOperation?.steps && trackedOperation.steps.length > 0
+                    ? trackedOperation.steps
+                    : DEFAULT_UPGRADE_STEPS
+                }
+                currentStepId={trackedOperation?.current_step_id}
+                nowMs={nowMs}
+                operationStatus={trackedOperation?.status ?? "QUEUED"}
+              />
+
+              {combinedLogs.length > 0 && (
+                <div className="rounded-lg border border-border-subtle bg-surface-card overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setShowActivityLogs((prev) => !prev)}
+                    className="flex w-full items-center justify-between px-3 py-2 text-[11px] font-semibold text-text-secondary hover:bg-surface-hover cursor-pointer"
+                  >
+                    <span>Activity Log ({combinedLogs.length})</span>
+                    <Icon
+                      name={showActivityLogs ? "chevron-up" : "chevron-down"}
+                      size={12}
+                    />
+                  </button>
+                  {showActivityLogs && (
+                    <div
+                      data-testid="upgrade-inline-log-tail"
+                      className="max-h-36 overflow-y-auto border-t border-border-subtle p-2.5 font-mono text-[11px] text-text-secondary space-y-0.5"
+                    >
+                      {combinedLogs.map((line, idx) => (
+                        <p key={idx} className="break-all">
+                          {line}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Error Banner + Recovery Actions */}
+          {applyError && !rolledBack && (
+            <div data-testid="upgrade-error-banner" className="space-y-2">
+              <Banner
+                variant="danger"
+                title={applyError.message}
+                description={buildUpgradeRecoveryHint(
+                  applyError.message,
+                  applyError.code,
+                )}
+              />
+              {isConcurrencyConflictError(
+                applyError.message,
+                applyError.code,
+              ) && (
+                <Button
+                  type="button"
+                  data-testid="view-conflict-operation-btn"
+                  size="sm"
+                  variant="secondary"
+                  icon="activity"
+                  onClick={() =>
+                    void handleViewLiveOperation(
+                      extractOperationIdFromError(applyError),
+                    )
+                  }
+                >
+                  View Live Progress
+                </Button>
+              )}
+              {activePinnedUpgrade &&
+                (applyError.message
+                  .toLowerCase()
+                  .includes("previous tree retained") ||
+                  applyError.message
+                    .toLowerCase()
+                    .includes("until confirmation")) && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      data-testid="inline-confirm-prev-upgrade-btn"
+                      size="sm"
+                      variant="primary"
+                      icon="check"
+                      onClick={() => void handleUnblockConfirmPinned()}
+                    >
+                      Confirm Previous Upgrade
+                    </Button>
+                    <Button
+                      type="button"
+                      data-testid="inline-rollback-prev-upgrade-btn"
+                      size="sm"
+                      variant="danger"
+                      icon="restart"
+                      onClick={() => void handleUnblockRollbackPinned()}
+                    >
+                      Rollback Previous Upgrade
                     </Button>
                   </div>
                 )}
+            </div>
+          )}
+        </div>
+      )}
 
-                {(isOperationInFlight || liveOpQuery.data) && (
-                  <div
-                    data-testid="upgrade-live-progress-card"
-                    className="rounded-xl border border-status-info-border bg-surface-muted p-4 space-y-3"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <h4 className="text-xs font-bold uppercase tracking-wider text-text-primary">
-                          Live Execution Progress
-                        </h4>
-                        <p className="text-xs text-text-secondary mt-0.5">
-                          {liveOpQuery.data?.current_step_id
-                            ? STEP_LABELS[liveOpQuery.data.current_step_id] ??
-                              liveOpQuery.data.current_step_id
-                            : "Preparing version change operation…"}
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        {liveOpQuery.data?.elapsed_ms != null && (
-                          <span className="font-mono text-[11px] text-text-muted">
-                            {(liveOpQuery.data.elapsed_ms / 1000).toFixed(1)}s
-                          </span>
-                        )}
-                        {(trackedOpId || upgrade.operation_id) && (
-                          <Button
-                            type="button"
-                            data-testid="open-operation-drawer-btn"
-                            size="sm"
-                            variant="secondary"
-                            icon="activity"
-                            onClick={() => {
-                              const targetOpId = trackedOpId || upgrade.operation_id;
-                              if (targetOpId) {
-                                useOperationStore.getState().openDrawer(targetOpId);
-                                onClose();
-                              }
-                            }}
-                          >
-                            View Live Logs →
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                    {liveOpQuery.data?.steps && liveOpQuery.data.steps.length > 0 ? (
-                      <OperationStepper
-                        steps={liveOpQuery.data.steps}
-                        currentStepId={liveOpQuery.data.current_step_id}
-                        operationStatus={liveOpQuery.data.status}
+      {/* STEP 4: Dedicated Completion, Confirmation & Rollback Cards */}
+      {effectiveStep === 4 && (
+        <div className="space-y-4">
+          {applyResult?.status === "active_pinned" && !rolledBack ? (
+            (() => {
+              const pinnedWarnings =
+                applyResult.matrix?.health_gate_warnings ??
+                outcomeChecks
+                  .filter((c) => c.status === "warned" && c.detail)
+                  .map((c) => String(c.detail));
+              const hasWarning = pinnedWarnings.length > 0;
+              return (
+                <div
+                  data-testid="upgrade-pinned-confirmation-card"
+                  className="space-y-4"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center rounded-full border border-status-success-border bg-status-success-bg px-2.5 py-0.5 text-[11px] font-semibold text-status-success">
+                      Waiting for Confirmation
+                    </span>
+                    {hasWarning && (
+                      <span
+                        data-testid="wizard-network-warning-badge"
+                        className="inline-flex items-center rounded-full border border-status-warning-border bg-status-warning-bg px-2.5 py-0.5 text-[11px] font-semibold text-status-warning"
+                      >
+                        Public Network Warning
+                      </span>
+                    )}
+                  </div>
+                  <Banner
+                    variant="success"
+                    title={
+                      applyResult.health_gate_passed === false
+                        ? "Version Updated — Rollback Backup Pinned"
+                        : applyResult.health_gate_passed === null
+                          ? "Version Updated (Health Gate Skipped) — Rollback Backup Pinned"
+                          : "Health Gate Passed — Rollback Backup Pinned"
+                    }
+                    description={`Running MC ${applyResult.target_mc} (${formatLoaderName(applyResult.target_loader_id)} ${applyResult.target_loader_version}). Keep this version or roll back to ${applyResult.source_mc || currentMc || "the previous version"}.`}
+                  />
+                  {hasWarning && (
+                    <div data-testid="wizard-health-warning-banner">
+                      <Banner
+                        variant="warning"
+                        title="Public network unreachable"
+                        description={pinnedWarnings.join(" ")}
                       />
-                    ) : (
-                      <p className="text-xs text-text-muted">
-                        Initializing live upgrade steps…
+                    </div>
+                  )}
+                  {outcomeChecks.length > 0 && (
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
+                        Health Gate Checks
                       </p>
-                    )}
-                    {(() => {
-                      const rawLogs = liveOpQuery.data?.metadata?.logs;
-                      if (!Array.isArray(rawLogs) || rawLogs.length === 0) {
-                        return null;
-                      }
-                      const recentLines = rawLogs.slice(-4);
-                      return (
-                        <div
-                          data-testid="upgrade-inline-log-tail"
-                          className="rounded-lg border border-border-subtle bg-surface-card p-2.5 font-mono text-[11px] text-text-secondary space-y-0.5"
-                        >
-                          {recentLines.map((entry, idx) => {
-                            const lineText =
-                              typeof entry === "string"
-                                ? entry
-                                : typeof entry === "object" &&
-                                    entry !== null &&
-                                    "line" in entry
-                                  ? String((entry as { line: unknown }).line)
-                                  : String(entry);
-                            return (
-                              <p key={idx} className="truncate" title={lineText}>
-                                {lineText}
-                              </p>
-                            );
-                          })}
-                        </div>
-                      );
-                    })()}
-                  </div>
-                )}
-
-                {applyError && !rolledBack && (
-                  <div data-testid="upgrade-error-banner" className="space-y-2">
-                    <Banner
-                      variant="danger"
-                      title={applyError.message}
-                      description={buildUpgradeRecoveryHint(
-                        applyError.message,
-                        applyError.code,
-                      )}
-                    />
-                    {isConcurrencyConflictError(
-                      applyError.message,
-                      applyError.code,
-                    ) && (
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Button
-                          type="button"
-                          data-testid="view-conflict-operation-btn"
-                          size="sm"
-                          variant="secondary"
-                          icon="activity"
-                          onClick={() =>
-                            void handleViewLiveOperation(
-                              extractOperationIdFromError(applyError),
-                            )
-                          }
-                        >
-                          View Live Progress →
-                        </Button>
-                      </div>
-                    )}
-                    {activePinnedUpgrade &&
-                      (applyError.message.toLowerCase().includes("previous tree retained") ||
-                        applyError.message.toLowerCase().includes("until confirmation")) && (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Button
-                            type="button"
-                            data-testid="inline-confirm-prev-upgrade-btn"
-                            size="sm"
-                            variant="primary"
-                            icon="check"
-                            onClick={() => void handleUnblockConfirmPinned()}
-                          >
-                            Confirm Previous Upgrade
-                          </Button>
-                          <Button
-                            type="button"
-                            data-testid="inline-rollback-prev-upgrade-btn"
-                            size="sm"
-                            variant="danger"
-                            icon="restart"
-                            onClick={() => void handleUnblockRollbackPinned()}
-                          >
-                            Rollback Previous Upgrade
-                          </Button>
-                        </div>
-                      )}
-                  </div>
-                )}
-
-                {upgradeTargetsMain && (
-                  <label className="flex items-center gap-2 text-xs text-text-secondary">
-                    <input
-                      type="checkbox"
-                      data-testid="upgrade-async-checkbox"
-                      checked={applyAsyncMode}
-                      disabled={isOperationInFlight}
-                      onChange={(event) =>
-                        setApplyAsyncMode(event.target.checked)
-                      }
-                      className="h-4 w-4 rounded border-border-default"
-                    />
-                    Run apply in background operation
-                  </label>
-                )}
-
-                <div className="flex justify-between">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    disabled={isOperationInFlight}
-                    onClick={() => {
-                      if (upgrade) writeSavedUpgradeStep(upgrade.id, 2);
-                      setStep(2);
-                    }}
-                  >
-                    Back to Matrix
-                  </Button>
-                  <Button type="button" variant="secondary" onClick={onClose}>
-                    Hide
-                  </Button>
+                      <HealthGateChecklist checks={outcomeChecks} parentTerminal />
+                    </div>
+                  )}
+                  {notice && <Banner variant="info" title={notice} />}
+                  {applyError && (
+                    <Banner variant="danger" title={applyError.message} />
+                  )}
                 </div>
+              );
+            })()
+          ) : applyResult?.status === "confirmed" ? (
+            <div data-testid="upgrade-complete-card" className="space-y-4">
+              <Banner
+                variant="success"
+                title="Version updated"
+                description={`Updated to MC ${applyResult.target_mc} (${formatLoaderName(applyResult.target_loader_id)} ${applyResult.target_loader_version}).`}
+              />
+              <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-sm">
+                <div className="rounded-xl border border-border-subtle bg-surface-page p-3.5">
+                  <dt className="text-[11px] uppercase tracking-wider text-text-muted">
+                    Target Runtime
+                  </dt>
+                  <dd className="mt-1 flex flex-wrap items-center gap-2 font-semibold text-text-primary">
+                    <span>MC {applyResult.target_mc}</span>
+                    <LoaderBadge loader={applyResult.target_loader_id} />
+                    <span className="font-mono text-xs text-text-secondary">
+                      {formatLoaderName(applyResult.target_loader_id)}{" "}
+                      {applyResult.target_loader_version}
+                    </span>
+                  </dd>
+                </div>
+                {applyResult.upgrade_branch && (
+                  <div className="rounded-xl border border-border-subtle bg-surface-page p-3.5">
+                    <dt className="text-[11px] uppercase tracking-wider text-text-muted">
+                      Branch
+                    </dt>
+                    <dd className="mt-1 font-mono text-xs font-semibold text-text-primary">
+                      {applyResult.upgrade_branch}
+                    </dd>
+                  </div>
+                )}
+              </dl>
+              {notice && <Banner variant="info" title={notice} />}
+              {applyError && (
+                <Banner variant="danger" title={applyError.message} />
+              )}
+            </div>
+          ) : (
+            <div
+              data-testid="upgrade-auto-rollback-alert"
+              className="rounded-xl border border-status-danger-border bg-status-danger-bg p-4 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-status-danger">
+                  <Icon name="alert" size={18} />
+                  <h4 className="text-sm font-bold">
+                    {rollbackWasManual
+                      ? "Version rolled back"
+                      : failedOnly
+                        ? "Version change failed"
+                        : "Health Gate failed — server restored"}
+                  </h4>
+                </div>
+                <span
+                  data-testid="upgrade-outcome-badge"
+                  className="inline-flex items-center rounded-full border border-status-danger-border bg-surface-card px-2 py-0.5 text-[10px] font-semibold text-status-danger"
+                >
+                  {rollbackWasManual
+                    ? "Rolled Back"
+                    : failedOnly
+                      ? "Failed"
+                      : "Rolled Back Automatically"}
+                </span>
               </div>
-            )}
-          </>
-        )}
-    </SidePanel>
+              <p className="text-xs text-text-secondary">
+                {rollbackWasManual
+                  ? `Restored to ${outcomeRecord?.source_mc || currentMc || "the previous version"}.`
+                  : failedOnly
+                    ? "No unverified changes remain active."
+                    : `Restored to ${outcomeRecord?.source_mc || currentMc || "the previous version"} safely.`}
+              </p>
+              {!rollbackWasManual &&
+                (applyError?.message ||
+                  outcomeRecord?.error_message ||
+                  trackedOperation?.error_message) && (
+                  <p className="font-mono text-[11px] text-status-danger break-words">
+                    {applyError?.code ??
+                      outcomeRecord?.error_code ??
+                      trackedOperation?.failure_code ??
+                      "HEALTH_GATE_FAILED"}
+                    {" — "}
+                    {applyError?.message ??
+                      outcomeRecord?.error_message ??
+                      trackedOperation?.error_message}
+                  </p>
+                )}
+              {outcomeChecks.length > 0 && !rollbackWasManual && (
+                <div className="space-y-1.5 pt-1">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
+                    Health Gate Checks
+                  </p>
+                  <HealthGateChecklist checks={outcomeChecks} parentTerminal />
+                </div>
+              )}
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                <Button
+                  type="button"
+                  data-testid="outcome-dismiss-btn"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    const targetId = (outcomeRecord ?? upgrade)?.id;
+                    if (targetId) {
+                      writeDismissedUpgradeOutcomeId(targetId);
+                      setDismissedOutcomeKeys((prev) => {
+                        const next = new Set(prev);
+                        next.add(targetId);
+                        return next;
+                      });
+                    }
+                    setApplyResult(null);
+                    setApplyError(null);
+                    handleStartFresh(true);
+                  }}
+                >
+                  Dismiss
+                </Button>
+                <Button
+                  type="button"
+                  data-testid="outcome-try-again-btn"
+                  size="sm"
+                  variant="primary"
+                  icon="restart"
+                  onClick={() => {
+                    const targetId = (outcomeRecord ?? upgrade)?.id;
+                    if (targetId) {
+                      writeDismissedUpgradeOutcomeId(targetId);
+                      setDismissedOutcomeKeys((prev) => {
+                        const next = new Set(prev);
+                        next.add(targetId);
+                        return next;
+                      });
+                    }
+                    setApplyResult(null);
+                    setApplyError(null);
+                    handleStartFresh(true);
+                  }}
+                >
+                  Try Again
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </LifecycleWizardModal>
   );
 }
 

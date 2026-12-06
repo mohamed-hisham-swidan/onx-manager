@@ -189,13 +189,13 @@ describe("SafeUpgradeWizardModal — HEALTH_GATE auto-navigation & OperationDraw
       );
     });
 
-    // Subsequent refetches for the same operation must NOT re-trigger navigation or onClose
-    await queryClient.invalidateQueries({
-      queryKey: ["p55", "upgrade-operation", "op-simple-hg"],
+    // Subsequent operation store updates for the same operation must NOT re-trigger navigation or onClose
+    useOperationStore.getState().setOperation({
+      ...(makeHealthGateOp("op-simple-hg") as unknown as Parameters<
+        ReturnType<typeof useOperationStore.getState>["setOperation"]
+      >[0]),
+      last_event_seq: 4,
     });
-    await waitFor(() =>
-      expect(mockApi.getOperation).toHaveBeenCalledTimes(2),
-    );
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 

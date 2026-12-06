@@ -1011,6 +1011,8 @@ export function ServerModsPage() {
         <ModpackInstallWizardModal
           serverId={effectiveServerId}
           branch={activeBranch}
+          serverStatus={activeServer?.status}
+          serverMode={activeServer?.mode}
           isOpen={isModpackWizardOpen}
           initialFile={droppedPackFile}
           onClose={() => {

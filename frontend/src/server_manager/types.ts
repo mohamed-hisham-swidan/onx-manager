@@ -1467,6 +1467,8 @@ export interface ModpackInstallRequest {
   build_lec?: boolean;
   fabric_installer_version?: string;
   async_mode?: boolean;
+  excluded_paths?: string[];
+  timeout_seconds?: number | null;
 }
 
 export interface ModpackInstallResponse {
@@ -1508,6 +1510,15 @@ export interface MatrixEntryItem {
   is_blocker: boolean;
 }
 
+export interface UpgradeMergeConflictItem {
+  path: string;
+  key_path?: string | null;
+  reason?: string | null;
+  base?: unknown;
+  ours?: unknown;
+  theirs?: unknown;
+}
+
 export interface CompatibilityMatrixPayload {
   source_mc: string;
   target_mc: string;
@@ -1521,6 +1532,9 @@ export interface CompatibilityMatrixPayload {
   has_blockers: boolean;
   blockers_count: number;
   warnings_count: number;
+  warnings?: string[];
+  downgrade_world_and_config_warning?: string | null;
+  merge_conflicts?: Array<UpgradeMergeConflictItem | string>;
   health_gate_checks?: Array<{
     id: string;
     label: string;
@@ -1557,6 +1571,8 @@ export interface PrepareUpgradeTestRequest {
   requested_memory_mb?: number | null;
   requested_cpu_cores?: number | null;
   check_os_ports?: boolean;
+  async_mode?: boolean;
+  timeout_seconds?: number | null;
 }
 
 export interface ApplyUpgradeRequest {
@@ -1564,10 +1580,14 @@ export interface ApplyUpgradeRequest {
   async_mode?: boolean;
   verify_public_network?: boolean | null;
   run_health_gate?: boolean;
+  timeout_seconds?: number | null;
 }
 
 export interface RollbackUpgradeRequest {
   reason: string;
+  async_mode?: boolean;
+  run_health_gate?: boolean;
+  timeout_seconds?: number | null;
 }
 
 export interface ServerUpgradeResponse {
@@ -1596,9 +1616,10 @@ export interface ServerUpgradeResponse {
   data_template_id: string | null;
   plan: InstallPlanPayload | null;
   matrix: CompatibilityMatrixPayload | null;
+  merge_conflicts?: Array<UpgradeMergeConflictItem | string>;
   manual_blockers: ManualDownloadBlockerItem[] | null;
   pinned_until_confirm: boolean;
-  health_gate_passed: boolean;
+  health_gate_passed: boolean | null;
   reminder_72h_overdue: boolean;
   error_code: string | null;
   error_message: string | null;
@@ -1619,4 +1640,5 @@ export interface ServerUpgradeListResponse {
 export interface PrepareUpgradeTestResponse {
   upgrade: ServerUpgradeResponse;
   runtime: StartBranchRunResponse | null;
+  operation_id?: string | null;
 }

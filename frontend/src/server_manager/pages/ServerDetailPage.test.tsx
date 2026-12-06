@@ -216,12 +216,12 @@ describe("ServerDetailPage", () => {
       screen.queryByRole("complementary", { name: "Diagnostics & Runtime Info" }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("complementary", { name: "Install Modpack (.mrpack / CurseForge)" }),
+      screen.getByRole("dialog", { name: "Install Modpack" }),
     ).toBeInTheDocument();
 
-    await user.click(screen.getByTestId("hide-modpack-panel-btn"));
+    await user.click(screen.getByRole("button", { name: "Close Install Modpack" }));
     expect(
-      screen.queryByRole("complementary", { name: "Install Modpack (.mrpack / CurseForge)" }),
+      screen.queryByRole("dialog", { name: "Install Modpack" }),
     ).not.toBeInTheDocument();
   });
 
