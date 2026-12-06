@@ -9,6 +9,7 @@ to disk is done exclusively through ``open_safe_path_fd``.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -728,15 +729,19 @@ async def parse_mrpack(
 ) -> tuple[InstallPlan, dict[str, bytes]]:
     """Parse a ``.mrpack`` into an ``InstallPlan`` and surviving override blobs."""
     path = Path(archive_path)
-    try:
-        zf = zipfile.ZipFile(path, "r")
-    except (zipfile.BadZipFile, OSError) as exc:
-        raise ModpackFormatError(
-            f"Not a valid modpack ZIP archive: {path.name[:128]!r}",
-            field="archive",
-        ) from exc
 
-    with zf:
+    def _read_zip():
+        try:
+            zf = zipfile.ZipFile(path, "r")
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise ModpackFormatError(
+                f"Not a valid modpack ZIP archive: {path.name[:128]!r}",
+                field="archive",
+            ) from exc
+        with zf:
+            return _read_members(zf)
+
+    def _read_members(zf: zipfile.ZipFile):
         infos = validate_archive_quarantine(zf)
         index_info = next(
             (info for info in infos if info.filename == "modrinth.index.json"),
@@ -842,9 +847,9 @@ async def parse_mrpack(
         for removed in sorted(removed_index_paths):
             warnings.append(f"override_supersedes_index_file:{removed}")
 
-        override_members: list[tuple[str, zipfile.ZipInfo, str, str, bytes]] = []
+        override_members: list[tuple[str, str, str, str, bytes, str]] = []
         discarded_paths: list[str] = list(index_discarded_paths)
-        override_jar_digests: dict[str, str] = {}
+        override_jar_digests: set[str] = set()
         for relpath in sorted(effective):
             info, layer = effective[relpath]
             classification = classify_and_validate_target_path(relpath, info.file_size)
@@ -864,32 +869,40 @@ async def parse_mrpack(
                 max_bytes=max_bytes,
             )
             digest = hashlib.sha512(data).hexdigest()
-            override_members.append((relpath, info, layer, classification, data))
+            override_members.append((relpath, info.filename, layer, classification, data, digest))
             if _is_override_filter_jar(relpath):
-                override_jar_digests[digest] = relpath
+                override_jar_digests.add(digest)
 
         index_jar_digests = {
             f.sha512 for f in surviving_index_files if _is_override_filter_jar(f.path)
         }
-        combined_digests = sorted(index_jar_digests | set(override_jar_digests))
+        return (
+            payload.get("name"), index_sha256, mc_version, loader_id, loader_version,
+            surviving_index_files, override_members, discarded_paths, skipped_client,
+            raw_skipped_client_entries, skipped_optional, warnings,
+            {relpath.casefold() for relpath in effective},
+            sorted(index_jar_digests | override_jar_digests),
+        )
 
-        client_only_hashes: set[str] = set()
-        if combined_digests:
-            client = modrinth_client or ModrinthProvider()
-            try:
-                (
-                    client_only_hashes,
-                    _matched_versions,
-                    _matched_projects,
-                ) = await client.classify_client_only_jars_by_sha512(combined_digests)
-            except (DownloadError, DownloadTimeoutError) as exc:
-                logger.warning(
-                    "modrinth_client_check_unavailable error=%s",
-                    str(exc)[:200],
-                )
-                warnings.append("modrinth_client_check_unavailable")
+    (
+        raw_name, index_sha256, mc_version, loader_id, loader_version,
+        surviving_index_files, override_members, discarded_paths, skipped_client,
+        raw_skipped_client_entries, skipped_optional, warnings, effective_casefold,
+        combined_digests,
+    ) = await asyncio.to_thread(_read_zip)
 
-        effective_casefold = {relpath.casefold() for relpath in effective}
+    client_only_hashes: set[str] = set()
+    if combined_digests:
+        client = modrinth_client or ModrinthProvider()
+        try:
+            client_only_hashes, _, _ = await client.classify_client_only_jars_by_sha512(
+                combined_digests
+            )
+        except (DownloadError, DownloadTimeoutError) as exc:
+            logger.warning("modrinth_client_check_unavailable error=%s", str(exc)[:200])
+            warnings.append("modrinth_client_check_unavailable")
+
+    def _assemble() -> tuple[InstallPlan, dict[str, bytes]]:
         skipped_client_plan_entries: list[InstallPlanFile] = [
             InstallPlanFile(
                 path=f.path,
@@ -941,8 +954,7 @@ async def parse_mrpack(
         overrides: list[InstallPlanOverride] = []
         override_blobs: dict[str, bytes] = {}
         skipped_client_override_jars: list[str] = []
-        for relpath, info, layer, classification, data in override_members:
-            digest = hashlib.sha512(data).hexdigest()
+        for relpath, archive_name, layer, classification, data, digest in override_members:
             if digest in client_only_hashes:
                 skipped_client_override_jars.append(relpath)
                 logger.info("skipped_client_override_jar path=%s", relpath)
@@ -950,7 +962,7 @@ async def parse_mrpack(
             overrides.append(
                 InstallPlanOverride(
                     path=relpath,
-                    archive_path=info.filename,
+                    archive_path=archive_name,
                     source_layer=layer,
                     classification=classification,
                     sha256=hashlib.sha256(data).hexdigest(),
@@ -977,7 +989,7 @@ async def parse_mrpack(
                 f"client_heavy_modpack_detected:{skipped_client_mod_jars}/{total_mod_jars}"
             )
 
-        name = payload.get("name")
+        name = raw_name
         if not isinstance(name, str) or not name.strip():
             name = f"{project_id}:{version_id}"
         else:
@@ -1005,6 +1017,8 @@ async def parse_mrpack(
             warnings=tuple(warnings),
         )
         return plan, override_blobs
+
+    return await asyncio.to_thread(_assemble)
 
 
 def _is_posix_host() -> bool:

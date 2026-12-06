@@ -6,13 +6,20 @@ import os
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import case, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.event_bus import EventBus
 from app.core.persistence.db import database
+from app.modules.operations.domain.aggregate import Operation
 from app.modules.operations.domain.enums import OperationStatus, StepStatus
-from app.modules.operations.domain.events import OperationFailedEvent
+from app.modules.operations.domain.events import (
+    OperationFailedEvent,
+    OperationLogEvent,
+    OperationStepEvent,
+)
 from app.modules.operations.infrastructure.models import OperationModel, OperationStepModel
+from app.modules.operations.infrastructure.repository import SQLOperationRepository
 
 logger = logging.getLogger(__name__)
 
@@ -21,21 +28,78 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+async def get_operation_for_update(session: AsyncSession, operation_id: str) -> Operation | None:
+    # SQLite has no SELECT FOR UPDATE. Take the write lock before reading the
+    # aggregate so concurrent progress, cancellation and timeout cannot save
+    # stale steps, metadata or status over one another.
+    await session.execute(
+        update(OperationModel)
+        .where(OperationModel.id == operation_id)
+        .values(last_event_seq=OperationModel.last_event_seq)
+        .execution_options(synchronize_session=False)
+    )
+    return await SQLOperationRepository(session).get(operation_id)
+
+
+async def reconcile_applying_upgrade(session: AsyncSession, op: Operation) -> None:
+    if not op.is_terminal:
+        return
+    from app.modules.versioning.infrastructure.models import ServerUpgradeModel
+
+    # Only change the journal row still owned by this worker. Compensation or
+    # a newer operation may already have taken ownership.
+    values: dict[str, Any] = {
+        "updated_at": op.finished_at or _utcnow(),
+        "error_code": op.failure_code,
+        "error_message": (op.error_message or "")[:512],
+    }
+    if op.status == OperationStatus.CANCELLED:
+        values.update(
+            status=case((ServerUpgradeModel.journal_id.is_(None), "planned"), else_="cancelled"),
+            error_message="Operation cancelled by operator",
+        )
+    elif op.status in (OperationStatus.FAILED, OperationStatus.TIMED_OUT):
+        values["status"] = "failed"
+    else:
+        return
+    await session.execute(
+        update(ServerUpgradeModel)
+        .where(
+            ServerUpgradeModel.operation_id == op.id,
+            ServerUpgradeModel.status == "applying",
+        )
+        .values(**values)
+    )
+
+
 class OperationExecutor:
     def __init__(self, event_bus: EventBus | None = None) -> None:
         self._running_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._server_tasks: dict[str, str] = {}
         self._registered_operation_ids: set[str] = set()
         self._timeout_watchers: dict[str, asyncio.Task[Any]] = {}
+        self._expiring_watchers: set[asyncio.Task[Any]] = set()
+        self._warning_publishers: set[asyncio.Task[None]] = set()
+        self._shutting_down = False
         self._event_bus = event_bus
 
-    def register_task(self, operation_id: str, task: asyncio.Task[Any]) -> None:
+    def register_task(
+        self, operation_id: str, task: asyncio.Task[Any], *, server_id: str | None = None
+    ) -> None:
         self._registered_operation_ids.add(operation_id)
         self._running_tasks[operation_id] = task
+        if server_id is not None:
+            self._server_tasks[server_id] = operation_id
 
-        def _cleanup(_task: asyncio.Task[Any]) -> None:
-            self._running_tasks.pop(operation_id, None)
-            watcher = self._timeout_watchers.pop(operation_id, None)
-            if watcher is not None and not watcher.done():
+        def _cleanup(done: asyncio.Task[Any]) -> None:
+            if self._running_tasks.get(operation_id) is not done:
+                return
+            self._running_tasks.pop(operation_id)
+            if server_id is not None and self._server_tasks.get(server_id) == operation_id:
+                self._server_tasks.pop(server_id)
+            watcher = self._timeout_watchers.get(operation_id)
+            if watcher is not None and watcher not in self._expiring_watchers:
+                self._timeout_watchers.pop(operation_id)
                 watcher.cancel()
 
         task.add_done_callback(_cleanup)
@@ -44,6 +108,30 @@ class OperationExecutor:
         """Return True when the operation has an active, non-done asyncio Task."""
         task = self._running_tasks.get(operation_id)
         return task is not None and not task.done()
+
+    def get_task(self, operation_id: str) -> asyncio.Task[Any] | None:
+        """Return the currently registered asyncio Task for an operation, if any."""
+        return self._running_tasks.get(operation_id)
+
+    def live_server_operation(self, server_id: str) -> str | None:
+        operation_id = self._server_tasks.get(server_id)
+        if operation_id is not None and self.has_live_task(operation_id):
+            return operation_id
+        return None
+
+    async def wait_for_task(self, operation_id: str, *, timeout_seconds: float) -> bool:
+        """Wait for unwind without propagating worker errors or cancelling the worker."""
+        task = self.get_task(operation_id)
+        if task is None or task.done():
+            return True
+        if task is asyncio.current_task():
+            return False
+        done, _ = await asyncio.wait((task,), timeout=timeout_seconds)
+        return bool(done)
+
+    @property
+    def shutting_down(self) -> bool:
+        return self._shutting_down
 
     def was_task_registered_and_exited(self, operation_id: str) -> bool:
         """Return True if a task was previously registered in this process and is no longer live."""
@@ -55,69 +143,216 @@ class OperationExecutor:
     def cancel_task(self, operation_id: str) -> bool:
         task = self._running_tasks.get(operation_id)
         if task and not task.done():
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
             return True
         return False
 
     def schedule_timeout_watch(
-        self, operation_id: str, timeout_seconds: float | None
+        self,
+        operation_id: str,
+        timeout_seconds: float | None,
+        *,
+        soft_warn_seconds: float | None = None,
     ) -> asyncio.Task[Any] | None:
         """Arm the designed per-operation timeout watcher (Stage A §5.4).
 
-        The watcher sleeps for ``timeout_seconds`` then invokes
-        :meth:`_handle_timeout`, whose atomic conditional update guarantees
-        "first committed transition wins" against a concurrent cancellation.
-        The watcher is cancelled automatically when the operation task
-        completes (via the ``register_task`` done-callback) or at shutdown.
+        An explicit ``soft_warn_seconds`` schedules one non-blocking warning.
+        Existing callers that omit it only get the hard deadline. A warning
+        at the hard deadline itself is emitted immediately before timeout.
         """
-        if timeout_seconds is None or timeout_seconds <= 0:
+        if self._shutting_down or timeout_seconds is None or timeout_seconds <= 0:
             return None
         existing = self._timeout_watchers.get(operation_id)
         if existing is not None and not existing.done():
             return existing
+
+        hard = float(timeout_seconds)
+        soft = (
+            float(soft_warn_seconds)
+            if soft_warn_seconds is not None and 0 < soft_warn_seconds <= hard
+            else None
+        )
+
         try:
             watcher = asyncio.get_running_loop().create_task(
-                self._timeout_watch(operation_id, float(timeout_seconds))
+                self._timeout_watch(operation_id, hard, soft_warn_seconds=soft)
             )
         except RuntimeError:
             return None
         self._timeout_watchers[operation_id] = watcher
 
-        def _forget(_task: asyncio.Task[Any]) -> None:
-            self._timeout_watchers.pop(operation_id, None)
+        def _forget(done: asyncio.Task[Any]) -> None:
+            if self._timeout_watchers.get(operation_id) is done:
+                self._timeout_watchers.pop(operation_id)
+            self._expiring_watchers.discard(done)
 
         watcher.add_done_callback(_forget)
-
-        op_task = self._running_tasks.get(operation_id)
-        if op_task is not None and op_task is not watcher:
-
-            def _cancel_watcher(_task: asyncio.Task[Any]) -> None:
-                w = self._timeout_watchers.pop(operation_id, None)
-                if w is not None and not w.done():
-                    w.cancel()
-
-            op_task.add_done_callback(_cancel_watcher)
         return watcher
 
-    async def _timeout_watch(self, operation_id: str, timeout_seconds: float) -> None:
+    async def _timeout_watch(
+        self,
+        operation_id: str,
+        timeout_seconds: float,
+        *,
+        soft_warn_seconds: float | None = None,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
         try:
-            await asyncio.sleep(timeout_seconds)
+            if soft_warn_seconds is not None:
+                await asyncio.sleep(soft_warn_seconds)
+                try:
+                    await self._emit_soft_warning(
+                        operation_id,
+                        elapsed_seconds=soft_warn_seconds,
+                        timeout_seconds=timeout_seconds,
+                    )
+                except Exception:
+                    logger.exception("Soft timeout warning failed for operation %s", operation_id)
+            await asyncio.sleep(max(0.0, deadline - loop.time()))
+            watcher = asyncio.current_task()
+            assert watcher is not None
+            self._expiring_watchers.add(watcher)
+            worker = self.get_task(operation_id)
+            timed_out = await self._handle_timeout(operation_id, timeout_seconds=timeout_seconds)
+            if timed_out and worker is not None:
+                await asyncio.wait((worker,))
+                async with database.session_factory() as session:
+                    op = await get_operation_for_update(session, operation_id)
+                    if op is not None and op.status == OperationStatus.TIMED_OUT:
+                        await reconcile_applying_upgrade(session, op)
+                    await session.commit()
         except asyncio.CancelledError:
             return
-        try:
-            await self._handle_timeout(operation_id)
         except Exception:
             logger.exception("Timeout handling failed for operation %s", operation_id)
 
-    async def _handle_timeout(self, operation_id: str) -> bool:
+    async def _emit_soft_warning(
+        self,
+        operation_id: str,
+        *,
+        elapsed_seconds: float,
+        timeout_seconds: float,
+    ) -> bool:
+        """Emit a calm, non-blocking slow-step warning without aborting the operation."""
+        try:
+            session_factory = database.session_factory
+        except RuntimeError:
+            return False
+
+        step_evt: OperationStepEvent | None = None
+        log_evt: OperationLogEvent | None = None
+        try:
+            async with session_factory() as session:
+                op = await get_operation_for_update(session, operation_id)
+                if (
+                    op is None
+                    or op.status not in (OperationStatus.PREPARING, OperationStatus.RUNNING)
+                    or op.metadata.get("slow_warning")
+                ):
+                    return False
+                active_step = next(
+                    (s for s in op.steps if s.status == StepStatus.IN_PROGRESS),
+                    None,
+                )
+                active_step_id = (
+                    active_step.step_id if active_step is not None else op.current_step_id
+                )
+                step_label = (active_step_id or "operation setup").replace("_", " ").lower()
+                now = _utcnow()
+                now_ts = now.timestamp()
+                warn_msg = f"Taking longer than usual on {step_label} — still working."
+                if active_step is not None:
+                    active_step.context.update(
+                        {
+                            "slow_warning": True,
+                            "active_step_id": active_step.step_id,
+                            "slow_warning_step": active_step.step_id,
+                            "slow_warning_message": warn_msg,
+                            "slow_warning_elapsed_seconds": int(elapsed_seconds),
+                            "timeout_seconds": int(timeout_seconds),
+                        }
+                    )
+                    op.next_event_seq()
+                    step_seq = op.last_event_seq
+                else:
+                    step_seq = None
+
+                logs = list(op.metadata.get("logs") or [])
+                logs.append(
+                    {
+                        "level": "warning",
+                        "line": warn_msg,
+                        "step_id": active_step_id,
+                        "timestamp": now_ts,
+                    }
+                )
+                op.metadata["logs"] = logs[-200:]
+                op.metadata["slow_warning"] = True
+                op.next_event_seq()
+                log_seq = op.last_event_seq
+                await SQLOperationRepository(session).save(op)
+                await session.commit()
+
+                if self._event_bus:
+                    server_id = op.target_id if op.target_type == "server" else None
+                    if active_step is not None and step_seq is not None:
+                        step_evt = OperationStepEvent(
+                            operation_id=op.id,
+                            event_seq=step_seq,
+                            server_id=server_id,
+                            step_id=active_step.step_id,
+                            sequence=active_step.sequence,
+                            status=active_step.status.value,
+                            progress=active_step.progress,
+                            elapsed_ms=active_step.elapsed_ms,
+                            message_key=active_step.message_key,
+                            safe_to_retry=active_step.safe_to_retry,
+                            context=dict(active_step.context),
+                        )
+                    log_evt = OperationLogEvent(
+                        operation_id=op.id,
+                        event_seq=log_seq,
+                        server_id=server_id,
+                        step_id=active_step_id,
+                        level="warning",
+                        message=warn_msg,
+                        timestamp=now_ts,
+                    )
+        except Exception:
+            logger.debug("Soft warning persistence failed for %s", operation_id, exc_info=True)
+            return False
+
+        if step_evt is not None or log_evt is not None:
+            publisher = asyncio.create_task(self._publish_warning(step_evt, log_evt))
+            self._warning_publishers.add(publisher)
+            publisher.add_done_callback(self._warning_publishers.discard)
+        return True
+
+    async def _publish_warning(
+        self, step_evt: OperationStepEvent | None, log_evt: OperationLogEvent | None
+    ) -> None:
+        if self._event_bus is None:
+            return
+        for evt in (step_evt, log_evt):
+            if evt is not None:
+                try:
+                    await self._event_bus.publish(evt)
+                except Exception:
+                    logger.exception(
+                        "Failed publishing soft warning for operation %s", evt.operation_id
+                    )
+
+    async def _handle_timeout(
+        self, operation_id: str, *, timeout_seconds: float | None = None
+    ) -> bool:
         """Designed timeout path (Stage A §5.4): atomic TIMED_OUT wins or yields.
 
         Returns True when this call committed the TIMED_OUT transition,
         False when cancellation/completion won the race (rowcount == 0) or
         when persistence is unavailable.
         """
-        from app.modules.operations.infrastructure.repository import SQLOperationRepository
-
         try:
             session_factory = database.session_factory
         except RuntimeError:
@@ -128,50 +363,55 @@ class OperationExecutor:
             async with session_factory() as session:
                 repo = SQLOperationRepository(session)
                 won = await repo.atomic_timeout(operation_id)
+                if not won:
+                    return False
                 op = await repo.get(operation_id)
-                if won and op is not None:
+                if op is not None:
                     now = op.finished_at or _utcnow()
-                    timeout_err = op.error_message or "Operation exceeded configured timeout limit"
+                    active_step = next(
+                        (s for s in op.steps if s.status == StepStatus.IN_PROGRESS),
+                        None,
+                    )
+                    active_step_id = (
+                        active_step.step_id if active_step is not None else op.current_step_id
+                    )
+                    elapsed_ms = max(
+                        0, int((now - (op.started_at or op.created_at)).total_seconds() * 1000)
+                    )
+                    elapsed_seconds = elapsed_ms / 1000
+                    limit = op.timeout_seconds if timeout_seconds is None else timeout_seconds
+                    location = f" during step '{active_step_id}'" if active_step_id else ""
+                    timeout_err = (
+                        f"Operation timed out after {elapsed_seconds:.1f}s{location} "
+                        f"(configured limit: {limit:g}s)"
+                    )
+                    op.error_message = timeout_err
+                    if active_step_id:
+                        op.current_step_id = active_step_id
                     for step in op.steps:
                         if step.status == StepStatus.IN_PROGRESS:
-                            step.fail(at=now, context={"error": timeout_err})
+                            step.fail(
+                                at=now,
+                                context={"error": timeout_err, "timeout_elapsed_ms": elapsed_ms},
+                            )
                     # Keep the per-operation sequence monotonic for the
                     # timeout event published below.
                     op.last_event_seq += 1
                     op = await repo.save(op)
-                    if op.type == "SERVER_UPGRADE":
-                        upgrade_id = (op.metadata or {}).get("upgrade_id")
-                        if upgrade_id:
-                            from app.modules.versioning.infrastructure.models import (
-                                ServerUpgradeModel,
-                            )
-
-                            await session.execute(
-                                update(ServerUpgradeModel)
-                                .where(
-                                    ServerUpgradeModel.id == str(upgrade_id),
-                                    ServerUpgradeModel.status == "applying",
-                                )
-                                .values(
-                                    status="failed",
-                                    error_code="OPERATION_TIMEOUT",
-                                    error_message=timeout_err[:512],
-                                    updated_at=now,
-                                )
-                            )
+                    if not self.has_live_task(operation_id):
+                        await reconcile_applying_upgrade(session, op)
                 await session.commit()
         except Exception:
             logger.exception("Timeout persistence failed for operation %s", operation_id)
             return False
 
-        if not won:
-            # Cancellation committed first (or the operation already reached a
-            # terminal state): timeout yields, leaving it intact.
-            return False
-
-        # Timeout won: cooperatively cancel the running task (if any) so the
-        # worker aborts at its next safe boundary, then emit the failure event.
+        # Commit the winning status before signalling; disconnect handlers
+        # must see TIMED_OUT and preserve it while they clean up.
         self.cancel_task(operation_id)
+        await self._publish_timeout(op)
+        return True
+
+    async def _publish_timeout(self, op: Operation | None) -> None:
         if self._event_bus and op is not None:
             try:
                 evt = OperationFailedEvent(
@@ -182,82 +422,55 @@ class OperationExecutor:
                     server_id=op.target_id if op.target_type == "server" else None,
                     type=op.type,
                     failure_code="OPERATION_TIMEOUT",
-                    error_message="Operation exceeded configured timeout limit",
+                    error_message=op.error_message
+                    or "Operation exceeded configured timeout limit",
+                    failed_step_id=op.current_step_id,
                     elapsed_ms=op.elapsed_ms,
                 )
                 await self._event_bus.publish(evt)
             except Exception:
                 logger.exception(
-                    "Failed publishing timeout event for operation %s", operation_id
+                    "Failed publishing timeout event for operation %s", op.id
                 )
-        return True
 
     async def shutdown(self, grace_seconds: float = 10.0) -> None:
         """Graceful shutdown of running operations during server lifespan shutdown."""
-        for watcher in list(self._timeout_watchers.values()):
-            if not watcher.done():
-                watcher.cancel()
-        self._timeout_watchers.clear()
-
-        if not self._running_tasks:
+        self._shutting_down = True
+        workers = dict(self._running_tasks)
+        background = (*self._timeout_watchers.values(), *self._warning_publishers)
+        for task in background:
+            task.cancel()
+        if background:
+            await asyncio.gather(*background, return_exceptions=True)
+        if not workers:
             return
-
         logger.info(
             "Shutting down OperationExecutor with %d running tasks (grace period %.1fs)",
-            len(self._running_tasks),
+            len(workers),
             grace_seconds,
         )
 
-        tasks = list(self._running_tasks.values())
-        op_ids = list(self._running_tasks.keys())
+        for operation_id in workers:
+            self.cancel_task(operation_id)
+        await asyncio.wait(tuple(workers.values()), timeout=grace_seconds)
 
-        # Signal cancellation
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-
-        # Wait up to grace_seconds
-        done, pending = await asyncio.wait(tasks, timeout=grace_seconds)
-
-        # Mark any remaining running operations as FAILED with SERVER_SHUTDOWN in DB
         async with database.session_factory() as session:
+            repo = SQLOperationRepository(session)
             now = _utcnow()
-            for op_id in op_ids:
-                stmt = (
-                    update(OperationModel)
-                    .where(
-                        OperationModel.id == op_id,
-                        OperationModel.status.in_(
-                            [
-                                OperationStatus.PREPARING.value,
-                                OperationStatus.RUNNING.value,
-                                OperationStatus.CANCEL_REQUESTED.value,
-                            ]
-                        ),
+            for operation_id in workers:
+                op = await get_operation_for_update(session, operation_id)
+                if op is None:
+                    continue
+                if not op.is_terminal:
+                    op.fail(
+                        "SERVER_SHUTDOWN",
+                        "Operation interrupted by server shutdown",
+                        at=now,
                     )
-                    .values(
-                        status=OperationStatus.FAILED.value,
-                        failure_code="SERVER_SHUTDOWN",
-                        error_message="Operation interrupted by server shutdown",
-                        finished_at=now,
-                    )
-                )
-                await session.execute(stmt)
-                step_stmt = (
-                    update(OperationStepModel)
-                    .where(
-                        OperationStepModel.operation_id == op_id,
-                        OperationStepModel.status == StepStatus.IN_PROGRESS.value,
-                    )
-                    .values(
-                        status=StepStatus.FAILED.value,
-                        completed_at=now,
-                    )
-                )
-                await session.execute(step_stmt)
+                    op.next_event_seq()
+                    await repo.save(op)
+                await reconcile_applying_upgrade(session, op)
             await session.commit()
-
-        self._running_tasks.clear()
 
 
 class OperationRecoveryReconciler:

@@ -118,6 +118,7 @@ class _FakeOpService:
         self.step_context: dict[str, dict[str, Any]] = {}
         self.failed_steps: list[str] = []
         self.completed_steps: list[str] = []
+        self.skipped_steps: list[str] = []
         self.started_steps: list[str] = []
         self.op_status: str | None = None
         self.failure_code: str | None = None
@@ -127,6 +128,12 @@ class _FakeOpService:
 
     async def complete_step(self, op_id: str, step_id: str, *a: Any, **k: Any) -> None:
         self.completed_steps.append(step_id)
+
+    async def skip_step(self, op_id: str, step_id: str, **kwargs: Any) -> None:
+        self.skipped_steps.append(step_id)
+
+    async def is_cancellation_requested(self, op_id: str) -> bool:
+        return False
 
     async def fail_step(self, op_id: str, step_id: str, *a: Any, **k: Any) -> None:
         self.failed_steps.append(step_id)
@@ -388,7 +395,7 @@ class TestTrackedRefreshPipeline:
         assert result.rolled_back is False
         assert "start" not in runtime.events
         assert "HEALTH_GATE" not in ops.started_steps
-        assert "HEALTH_GATE" in ops.completed_steps
+        assert ops.skipped_steps == ["HEALTH_GATE"]
         assert "FINALIZE" in ops.completed_steps
         assert ops.op_status == "COMPLETED"
         assert any("Health Gate skipped by user" in m for m in ops.logs)
@@ -396,21 +403,35 @@ class TestTrackedRefreshPipeline:
     async def test_tracked_rollback_steps(self) -> None:
         ops = _FakeOpService()
 
-        async def _ok() -> str:
+        async def _ok(_on_stage) -> str:
             return "done"
 
         assert await run_tracked_rollback(op_service=ops, op_id="op-4", rollback=_ok) == "done"
         assert ops.started_steps == ["SWAP_LIVE_TREE", "FINALIZE"]
+        assert ops.skipped_steps == ["HEALTH_GATE"]
         assert ops.op_status == "COMPLETED"
 
         bad = _FakeOpService()
 
-        async def _boom() -> str:
+        async def _boom(_on_stage) -> str:
             raise RuntimeError("nope")
 
         await run_tracked_rollback(op_service=bad, op_id="op-5", rollback=_boom)
         assert bad.failed_steps == ["SWAP_LIVE_TREE"]
         assert bad.op_status == "FAILED"
+
+    async def test_tracked_rollback_gate_failure_is_attributed_to_health_gate(self) -> None:
+        ops = _FakeOpService()
+
+        async def _rollback(on_stage) -> None:
+            await on_stage("HEALTH_GATE")
+            raise RuntimeError("restored server did not boot")
+
+        await run_tracked_rollback(op_service=ops, op_id="op-6", rollback=_rollback)
+        assert ops.completed_steps == ["SWAP_LIVE_TREE"]
+        assert ops.failed_steps == ["HEALTH_GATE"]
+        assert "FINALIZE" not in ops.started_steps
+        assert ops.op_status == "FAILED"
 
 
 # ----------------------------------------------------------------------

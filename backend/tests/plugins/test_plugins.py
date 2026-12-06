@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import os
 import zipfile
@@ -65,6 +66,7 @@ from app.modules.plugin.infrastructure.addon_fs import (
     sanitize_addon_filename,
     toggle_addon_file,
 )
+from app.modules.plugin.infrastructure.providers.modrinth import ModrinthProvider
 from app.modules.plugin.infrastructure.repository import SQLPluginRepository
 from app.modules.server.domain.aggregate import Server
 from app.modules.server.domain.value_objects import (
@@ -536,6 +538,68 @@ class TestReconcilePlugins:
         assert removed.data["removed"] == ["MyPlugin.jar"]
         async with database.session_factory() as session:
             assert await SQLPluginRepository(session).list_all_by_server(ServerId("rec-det")) == []
+
+    async def test_reconciliation_leaves_sqlite_writable_during_modrinth_lookup(
+        self, event_bus: EventBus, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        server_id = "rec-concurrent"
+        srv_dir = tmp_path / server_id
+        plugins_dir = srv_dir / "plugins"
+        plugins_dir.mkdir(parents=True)
+        for filename in ("First.jar", "Second.jar"):
+            (plugins_dir / filename).write_bytes(
+                _create_jar_bytes({"plugin.yml": f"name: {filename}\nversion: 1.0.0\n"})
+            )
+        await _create_server(server_id, str(srv_dir))
+
+        request_started = asyncio.Event()
+        complete_request = asyncio.Event()
+        icon_url = "https://cdn.modrinth.com/project/concurrent/icon.png"
+
+        async def respond(_method, path, *, json_body=None, **_kwargs):
+            if path == "/version_files":
+                request_started.set()
+                await complete_request.wait()
+                assert json_body is not None
+                return {
+                    digest: {"id": "catalog-v1", "project_id": "catalog-project"}
+                    for digest in json_body["hashes"]
+                }
+            assert path == "/projects"
+            return [{"id": "catalog-project", "icon_url": icon_url}]
+
+        client = ModrinthProvider()
+        monkeypatch.setattr(client, "_request_json_with_ratelimit", respond)
+        handler = ReconcilePluginsHandler(event_bus, modrinth_client=client)
+        reconcile = asyncio.create_task(
+            handler.handle(ReconcilePluginsCommand(server_id=server_id))
+        )
+        try:
+            await asyncio.wait_for(request_started.wait(), timeout=2)
+            async with database.session_factory() as session:
+                connection = await session.connection()
+                await connection.exec_driver_sql("PRAGMA busy_timeout = 0")
+                repo = SQLPluginRepository(session)
+                plugin = Plugin.install(
+                    plugin_id=PluginId("concurrent-plugin"),
+                    server_id=ServerId(server_id),
+                    name="Concurrent catalog install",
+                    version=PluginVersion.parse("2.0.0"),
+                    filename="First.jar",
+                    source="modrinth",
+                )
+                await repo.save(plugin)
+                await session.commit()
+        finally:
+            complete_request.set()
+            result = await asyncio.wait_for(reconcile, timeout=2)
+
+        assert result.data["added"] == ["Second.jar"]
+        async with database.session_factory() as session:
+            rows = await SQLPluginRepository(session).list_all_by_server(ServerId(server_id))
+        assert sorted(
+            (row.filename, row.display_version, row.icon_url) for row in rows
+        ) == [("First.jar", "2.0.0", None), ("Second.jar", "1.0.0", icon_url)]
 
     async def test_preserves_pending_deletion_and_no_filename_rows(
         self, event_bus: EventBus, tmp_path: Path

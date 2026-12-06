@@ -863,7 +863,9 @@ class _FakeLecBuilder:
     def __init__(self, lec_store: LecStore) -> None:
         self._store = lec_store
 
-    async def ensure_lec(self, lec_key: str) -> LecBuildResult:
+    async def ensure_lec(self, lec_key: str, *, on_log=None) -> LecBuildResult:
+        if on_log is not None:
+            await on_log(f"Building {lec_key}")
         staging = self._store.create_staging_dir(lec_key)
         lib = staging / "libraries" / "net" / "fabricmc" / "fabric-loader" / "loader.jar"
         lib.parent.mkdir(parents=True, exist_ok=True)
@@ -875,6 +877,7 @@ class _FakeLecBuilder:
             file_count=meta.file_count,
             total_bytes=meta.total_bytes,
             java_major=meta.java_major,
+            metadata=meta,
             unix_args_relpath=None,
         )
 
@@ -1106,6 +1109,9 @@ async def p55_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
             fc, tb = clean_export._measure_export(dest)
             clean_export._write_marker(dest, fc, tb, export_id)
 
+        def _reset_main(sid: str, sha: str) -> None:
+            router_mod._reset_main_ref_and_sync_state(layout, adv_root, sid, sha)
+
         return LiveRefreshService(
             layout,
             repository=journal_repo,
@@ -1115,6 +1121,7 @@ async def p55_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
             stage_export=_adv_stage if server_id == ADV_SERVER_ID else None,
             repo_lease=repo_lease,
             servers_data_dir=tmp_path / "servers",
+            reset_main_ref=_reset_main if server_id == ADV_SERVER_ID else None,
         )
 
     def _health_gate_factory(_upgrade: Any, _server: ServerModel) -> _FakeHealthGate:
@@ -5439,7 +5446,9 @@ class TestUpgradeOrchestration:
             on_stage=_record_stage,
         )
         assert res.rolled_back is False
-        assert stages_seen == ["STAGE_FILES", "SWAP_LIVE_TREE", "HEALTH_GATE", "FINALIZE"]
+        assert stages_seen == [
+            "BACKUP_AND_MERGE", "STAGE_FILES", "SWAP_LIVE_TREE", "HEALTH_GATE", "FINALIZE"
+        ]
         assert (server_root / "server.jar").read_bytes() == new_server_jar
         assert (server_root / "plugins" / "veinminer-paper-2.7.0.jar").read_bytes() == (
             new_plugin_bytes
@@ -5812,24 +5821,18 @@ class TestModpackUpgradeApi:
             assert str(srv_after.minecraft_version) == orig_mc
             assert str(srv_after.server_type) == orig_loader
 
-        # 3. Re-installing the exact same modpack onto add_modback succeeds idempotently
-        insp_retry = await api.client.post(
-            f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/inspect",
-            files={"file": ("pack.mrpack", mrpack, "application/zip")},
-            headers=api.headers,
-        )
-        assert insp_retry.status_code == 200, insp_retry.text
+        # 3. Replaying the confirmed staged pack is rejected without another commit.
         retry_res = await api.client.post(
             f"/api/v1/servers/{ADV_SERVER_ID}/modpacks/install",
             json={
-                "staged_pack_id": insp_retry.json()["staged_pack_id"],
+                "staged_pack_id": insp_br.json()["staged_pack_id"],
                 "branch": "add_modback",
             },
             headers=api.headers,
         )
-        assert retry_res.status_code == 200, retry_res.text
-        assert retry_res.json()["status"] == "confirmed"
-        assert retry_res.json()["commit_sha"] == br_after.sha
+        assert retry_res.status_code == 409, retry_res.text
+        br_retry = branch_svc.get_branch(ADV_SERVER_ID, api.adv_root, "add_modback")
+        assert br_retry is not None and br_retry.sha == br_after.sha
 
     @pytest.mark.asyncio
     async def test_live_root_modpack_install_overwrites_server_jar_and_clean_export_stays_strict(
@@ -7847,6 +7850,7 @@ class TestModpackUpgradeApi:
         assert "expected >= 4671 for MC 1.21.11" in (op["error_message"] or "")
         assert [s["step_id"] for s in op["steps"]] == [
             "PREPARE_AND_DOWNLOAD",
+            "BACKUP_AND_MERGE",
             "STAGE_FILES",
             "SWAP_LIVE_TREE",
             "HEALTH_GATE",

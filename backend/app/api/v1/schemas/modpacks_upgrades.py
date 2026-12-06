@@ -198,6 +198,16 @@ class ModpackInstallRequest(BaseModel):
     build_lec: bool = False
     fabric_installer_version: str = Field(default="1.0.1", min_length=1, max_length=64)
     async_mode: bool = False
+    excluded_paths: list[str] = Field(default_factory=list, max_length=500)
+    timeout_seconds: int | None = Field(default=None, ge=60, le=7200)
+
+    @field_validator("excluded_paths")
+    @classmethod
+    def _validate_excluded_paths(cls, paths: list[str]) -> list[str]:
+        try:
+            return [validate_canonical_relpath(path) for path in paths]
+        except (ValueError, ValidationError) as exc:
+            raise ValueError(str(exc)) from exc
 
     @field_validator("branch")
     @classmethod
@@ -265,6 +275,8 @@ class PrepareUpgradeTestRequest(BaseModel):
     requested_memory_mb: int | None = Field(default=None, ge=256, le=262144)
     requested_cpu_cores: int | None = Field(default=None, ge=1, le=256)
     check_os_ports: bool = True
+    async_mode: bool = False
+    timeout_seconds: int | None = Field(default=None, ge=60, le=7200)
 
 
 class ApplyUpgradeRequest(BaseModel):
@@ -274,6 +286,7 @@ class ApplyUpgradeRequest(BaseModel):
     async_mode: bool = False
     verify_public_network: bool | None = None
     run_health_gate: bool = True
+    timeout_seconds: int | None = Field(default=None, ge=60, le=7200)
 
 
 class RollbackUpgradeRequest(BaseModel):
@@ -282,6 +295,9 @@ class RollbackUpgradeRequest(BaseModel):
     reason: str = Field(
         default="operator emergency rollback", min_length=1, max_length=500
     )
+    async_mode: bool = False
+    run_health_gate: bool = False
+    timeout_seconds: int | None = Field(default=None, ge=60, le=7200)
 
 
 class ServerUpgradeResponse(BaseResponse):
@@ -333,3 +349,4 @@ class ServerUpgradeListResponse(BaseResponse):
 class PrepareUpgradeTestResponse(BaseResponse):
     upgrade: ServerUpgradeResponse
     runtime: StartBranchRunResponse | None = None
+    operation_id: str | None = None

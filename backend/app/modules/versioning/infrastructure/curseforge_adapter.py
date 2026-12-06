@@ -14,7 +14,7 @@ import json
 import logging
 import zipfile
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import aiohttp
@@ -53,6 +53,7 @@ from app.modules.versioning.infrastructure.modpack_parser import (
     validate_archive_quarantine,
     validate_forge_mc_version,
 )
+from app.modules.versioning.infrastructure.transfer_telemetry import TransferTelemetry
 
 logger = logging.getLogger(__name__)
 
@@ -338,6 +339,103 @@ def _load_override_members(
     return effective
 
 
+@dataclass(slots=True)
+class _CurseForgeArchive:
+    version_name: object
+    index_sha256: str
+    mc_version: MinecraftVersion
+    loader_id: str
+    loader_version: str
+    files: list[tuple[int, int, bool]]
+    override_paths: tuple[str, ...]
+    overrides: list[tuple[InstallPlanOverride, bytes]]
+    override_jar_hashes: set[str]
+    discarded_paths: list[str]
+    warnings: list[str]
+
+
+def _read_curseforge_archive(path: Path) -> _CurseForgeArchive:
+    try:
+        zf = zipfile.ZipFile(path, "r")
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise ModpackFormatError(
+            f"Not a valid modpack ZIP archive: {path.name[:128]!r}",
+            field="archive",
+        ) from exc
+
+    with zf:
+        infos = validate_archive_quarantine(zf)
+        manifest_info = next(
+            (info for info in infos if info.filename == "manifest.json"), None
+        )
+        if manifest_info is None:
+            raise ModpackFormatError(
+                "CurseForge archive is missing manifest.json",
+                field="manifest.json",
+            )
+        manifest_bytes = read_zip_member_bounded(
+            zf, manifest_info, max_bytes=MAX_INDEX_BYTES
+        )
+        manifest = _manifest_dict(manifest_bytes)
+        mc_version, loader_id, loader_version = _parse_loader(manifest)
+        overrides_prefix = _parse_overrides_prefix(manifest)
+        files = _parse_manifest_files(manifest)
+        effective = _load_override_members(infos, overrides_prefix)
+        overrides: list[tuple[InstallPlanOverride, bytes]] = []
+        override_jar_hashes: set[str] = set()
+        discarded_paths: list[str] = []
+        warnings: list[str] = []
+        for relpath in sorted(effective):
+            info, layer = effective[relpath]
+            classification = classify_and_validate_target_path(relpath, info.file_size)
+            if classification in ("DISCARD", "SKIP"):
+                discarded_paths.append(relpath)
+                if classification == "SKIP":
+                    warnings.append(f"skipped_path:{relpath}")
+                continue
+            max_bytes = (
+                MAX_CLASS_B_ROUTED_BYTES
+                if classification in ("B", "B-ROUTED-CAS")
+                else None
+            )
+            data = read_zip_member_bounded(zf, info, max_bytes=max_bytes)
+            if classification not in ("A-JAR", "A-CAS", "B-ROUTED-CAS", "B"):
+                continue
+            digest = hashlib.sha512(data).hexdigest()
+            overrides.append(
+                (
+                    InstallPlanOverride(
+                        path=relpath,
+                        archive_path=info.filename,
+                        source_layer=layer,
+                        classification=classification,
+                        sha256=hashlib.sha256(data).hexdigest(),
+                        sha512=digest,
+                        sha1=hashlib.sha1(data).hexdigest(),
+                        size=len(data),
+                    ),
+                    data,
+                )
+            )
+            lower = relpath.lower()
+            if lower.startswith(("mods/", "plugins/")) and lower.endswith(".jar"):
+                override_jar_hashes.add(digest)
+
+    return _CurseForgeArchive(
+        version_name=manifest.get("name"),
+        index_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+        mc_version=mc_version,
+        loader_id=loader_id,
+        loader_version=loader_version,
+        files=files,
+        override_paths=tuple(effective),
+        overrides=overrides,
+        override_jar_hashes=override_jar_hashes,
+        discarded_paths=discarded_paths,
+        warnings=warnings,
+    )
+
+
 async def parse_curseforge_zip(
     archive_path: str | Path,
     *,
@@ -353,235 +451,153 @@ async def parse_curseforge_zip(
     if not api_key or not api_key.strip():
         raise CurseForgeApiKeyMissingError()
 
-    path = Path(archive_path)
-    try:
-        zf = zipfile.ZipFile(path, "r")
-    except (zipfile.BadZipFile, OSError) as exc:
-        raise ModpackFormatError(
-            f"Not a valid modpack ZIP archive: {path.name[:128]!r}",
-            field="archive",
-        ) from exc
+    archive = await asyncio.to_thread(_read_curseforge_archive, Path(archive_path))
+    session = cf_http_client or get_http_client()
+    metadata = await _fetch_file_metadata(
+        api_key.strip(),
+        [file_id for _project_id, file_id, _required in archive.files],
+        client=session,
+    )
 
-    with zf:
-        infos = validate_archive_quarantine(zf)
-        manifest_info = next(
-            (info for info in infos if info.filename == "manifest.json"),
-            None,
-        )
-        if manifest_info is None:
+    plan_files: list[InstallPlanFile] = []
+    blockers: list[ManualDownloadBlocker] = []
+    skipped_optional: list[str] = []
+    discarded_paths: list[str] = []
+    warnings: list[str] = []
+    seen_paths: dict[str, str] = {}
+
+    for cf_project_id, file_id, required in archive.files:
+        meta = metadata.get(file_id)
+        if meta is None:
             raise ModpackFormatError(
-                "CurseForge archive is missing manifest.json",
-                field="manifest.json",
+                f"CurseForge file metadata is missing for fileID {file_id}",
+                field="curseforge.response",
             )
-        manifest_bytes = read_zip_member_bounded(
-            zf, manifest_info, max_bytes=MAX_INDEX_BYTES
-        )
-        index_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
-        manifest = _manifest_dict(manifest_bytes)
-        mc_version, loader_id, loader_version = _parse_loader(manifest)
-        overrides_prefix = _parse_overrides_prefix(manifest)
-        manifest_files = _parse_manifest_files(manifest)
-
-        session = cf_http_client or get_http_client()
-        metadata = await _fetch_file_metadata(
-            api_key.strip(),
-            [file_id for _project_id, file_id, _required in manifest_files],
-            client=session,
-        )
-
-        plan_files: list[InstallPlanFile] = []
-        blockers: list[ManualDownloadBlocker] = []
-        skipped_optional: list[str] = []
-        discarded_paths: list[str] = []
-        warnings: list[str] = []
-        seen_paths: dict[str, str] = {}
-
-        for cf_project_id, file_id, required in manifest_files:
-            meta = metadata.get(file_id)
-            if meta is None:
+        raw_name, file_length, sha1 = _curseforge_file_fields(meta)
+        target_path = f"mods/{raw_name}"
+        if not required and not install_optional_server_files:
+            skipped_optional.append(target_path)
+            continue
+        classification = classify_and_validate_target_path(target_path, file_length)
+        if classification in ("DISCARD", "SKIP"):
+            discarded_paths.append(target_path)
+            if classification == "SKIP":
+                warnings.append(f"skipped_path:{target_path}")
+            continue
+        casefold_path = target_path.casefold()
+        previous = seen_paths.get(casefold_path)
+        if previous is not None:
+            if previous == target_path:
                 raise ModpackFormatError(
-                    f"CurseForge file metadata is missing for fileID {file_id}",
-                    field="curseforge.response",
+                    f"Duplicate CurseForge file path: {target_path[:128]!r}",
+                    field="curseforge.files",
                 )
-            raw_name, file_length, sha1 = _curseforge_file_fields(meta)
-            target_path = f"mods/{raw_name}"
-            if not required and not install_optional_server_files:
-                skipped_optional.append(target_path)
-                continue
-            classification = classify_and_validate_target_path(target_path, file_length)
-            if classification in ("DISCARD", "SKIP"):
-                discarded_paths.append(target_path)
-                if classification == "SKIP":
-                    warnings.append(f"skipped_path:{target_path}")
-                continue
-            casefold_path = target_path.casefold()
-            previous = seen_paths.get(casefold_path)
-            if previous is not None:
-                if previous == target_path:
-                    raise ModpackFormatError(
-                        f"Duplicate CurseForge file path: {target_path[:128]!r}",
-                        field="curseforge.files",
-                    )
-                raise CaseCollisionError(
-                    "Casefold collision between CurseForge files",
-                    path_a=previous,
-                    path_b=target_path,
-                )
-            seen_paths[casefold_path] = target_path
-
-            download_url = meta.get("downloadUrl")
-            if not isinstance(download_url, str) or not download_url:
-                blockers.append(
-                    ManualDownloadBlocker(
-                        path=target_path,
-                        filename=raw_name,
-                        project_id=cf_project_id,
-                        file_id=file_id,
-                        webpage_url=(
-                            f"https://www.curseforge.com/projects/{cf_project_id}"
-                            f"/files/{file_id}"
-                        ),
-                        expected_size=file_length,
-                        expected_sha1=sha1,
-                        required=required,
-                        reason="download_url_null",
-                    )
-                )
-                continue
-            validate_download_url(
-                download_url, extra_allowed_hosts=extra_allowed_hosts
+            raise CaseCollisionError(
+                "Casefold collision between CurseForge files",
+                path_a=previous,
+                path_b=target_path,
             )
-            plan_files.append(
-                InstallPlanFile(
+        seen_paths[casefold_path] = target_path
+
+        download_url = meta.get("downloadUrl")
+        if not isinstance(download_url, str) or not download_url:
+            blockers.append(
+                ManualDownloadBlocker(
                     path=target_path,
-                    sha1=sha1,
-                    size=file_length,
-                    downloads=(download_url,),
-                    env_server=(
-                        EnvServer.REQUIRED.value
-                        if required
-                        else EnvServer.OPTIONAL.value
+                    filename=raw_name,
+                    project_id=cf_project_id,
+                    file_id=file_id,
+                    webpage_url=(
+                        f"https://www.curseforge.com/projects/{cf_project_id}"
+                        f"/files/{file_id}"
                     ),
-                    optional=not required,
-                    origin=Origin.CURSEFORGE_UNCLASSIFIED,
-                    source_layer="curseforge",
-                    curseforge_project_id=cf_project_id,
-                    curseforge_file_id=file_id,
+                    expected_size=file_length,
+                    expected_sha1=sha1,
+                    required=required,
+                    reason="download_url_null",
                 )
             )
-
-        effective = _load_override_members(infos, overrides_prefix)
-        index_by_casefold = {f.path.casefold(): f.path for f in plan_files}
-        removed_paths: set[str] = set()
-        for relpath in effective:
-            index_path = index_by_casefold.get(relpath.casefold())
-            if index_path is None:
-                continue
-            if index_path != relpath:
-                raise CaseCollisionError(
-                    "Casefold collision between CurseForge files and overrides",
-                    path_a=index_path,
-                    path_b=relpath,
-                )
-            removed_paths.add(index_path)
-        if removed_paths:
-            plan_files = [f for f in plan_files if f.path not in removed_paths]
-            for removed in sorted(removed_paths):
-                warnings.append(f"override_supersedes_curseforge_file:{removed}")
-
-        override_members: list[tuple[str, object, str, bytes]] = []
-        override_jar_digests: dict[str, str] = {}
-        for relpath in sorted(effective):
-            info, layer = effective[relpath]
-            classification = classify_and_validate_target_path(
-                relpath, info.file_size  # type: ignore[attr-defined]
+            continue
+        validate_download_url(download_url, extra_allowed_hosts=extra_allowed_hosts)
+        plan_files.append(
+            InstallPlanFile(
+                path=target_path,
+                sha1=sha1,
+                size=file_length,
+                downloads=(download_url,),
+                env_server=(
+                    EnvServer.REQUIRED.value if required else EnvServer.OPTIONAL.value
+                ),
+                optional=not required,
+                origin=Origin.CURSEFORGE_UNCLASSIFIED,
+                source_layer="curseforge",
+                curseforge_project_id=cf_project_id,
+                curseforge_file_id=file_id,
             )
-            if classification in ("DISCARD", "SKIP"):
-                discarded_paths.append(relpath)
-                if classification == "SKIP":
-                    warnings.append(f"skipped_path:{relpath}")
-                continue
-            max_bytes = (
-                MAX_CLASS_B_ROUTED_BYTES
-                if classification in ("B", "B-ROUTED-CAS")
-                else None
-            )
-            data = read_zip_member_bounded(
-                zf,
-                info,  # type: ignore[arg-type]
-                max_bytes=max_bytes,
-            )
-            if classification in ("A-JAR", "A-CAS", "B-ROUTED-CAS", "B"):
-                digest = hashlib.sha512(data).hexdigest()
-                override_members.append((relpath, info, layer, data))
-                if relpath.lower().startswith(("mods/", "plugins/")) and relpath.lower().endswith(
-                    ".jar"
-                ):
-                    override_jar_digests[digest] = relpath
-
-        client_only_hashes: set[str] = set()
-        matched_versions: Mapping[str, object] = {}
-        if override_jar_digests:
-            client = modrinth_client or ModrinthProvider()
-            (
-                client_only_hashes,
-                matched_versions,
-                _matched_projects,
-            ) = await client.classify_client_only_jars_by_sha512(
-                sorted(override_jar_digests)
-            )
-
-        overrides: list[InstallPlanOverride] = []
-        override_blobs: dict[str, bytes] = {}
-        skipped_client_override_jars: list[str] = []
-        for relpath, info, layer, data in override_members:
-            digest = hashlib.sha512(data).hexdigest()
-            if digest in client_only_hashes:
-                skipped_client_override_jars.append(relpath)
-                logger.info("skipped_client_override_jar path=%s", relpath)
-                continue
-            overrides.append(
-                InstallPlanOverride(
-                    path=relpath,
-                    archive_path=info.filename,  # type: ignore[attr-defined]
-                    source_layer=layer,
-                    classification=classify_and_validate_target_path(
-                        relpath, len(data)
-                    ),
-                    sha256=hashlib.sha256(data).hexdigest(),
-                    sha512=digest,
-                    sha1=hashlib.sha1(data).hexdigest(),
-                    size=len(data),
-                )
-            )
-            override_blobs[relpath] = data
-
-        raw_name = manifest.get("name")
-        version_label = (
-            str(raw_name).strip()[:256]
-            if isinstance(raw_name, str) and raw_name.strip()
-            else f"{project_id}:{version_id}"
         )
-        plan = InstallPlan(
-            source="curseforge",
-            project_id=project_id,
-            version_id=version_id,
-            version_label=version_label,
-            index_sha256=index_sha256,
-            mc_version=str(mc_version),
-            loader_id=loader_id,
-            loader_version=loader_version,
-            files=tuple(sorted(plan_files, key=lambda f: f.path)),
-            overrides=tuple(sorted(overrides, key=lambda o: o.path)),
-            manual_blockers=tuple(
-                sorted(blockers, key=lambda b: (b.path, b.file_id or -1))
-            ),
-            skipped_optional_files=tuple(sorted(skipped_optional)),
-            skipped_client_override_jars=tuple(sorted(skipped_client_override_jars)),
-            discarded_paths=tuple(sorted(set(discarded_paths))),
-            warnings=tuple(warnings),
+
+    index_by_casefold = {f.path.casefold(): f.path for f in plan_files}
+    removed_paths: set[str] = set()
+    for relpath in archive.override_paths:
+        index_path = index_by_casefold.get(relpath.casefold())
+        if index_path is None:
+            continue
+        if index_path != relpath:
+            raise CaseCollisionError(
+                "Casefold collision between CurseForge files and overrides",
+                path_a=index_path,
+                path_b=relpath,
+            )
+        removed_paths.add(index_path)
+    if removed_paths:
+        plan_files = [f for f in plan_files if f.path not in removed_paths]
+        for removed in sorted(removed_paths):
+            warnings.append(f"override_supersedes_curseforge_file:{removed}")
+    discarded_paths.extend(archive.discarded_paths)
+    warnings.extend(archive.warnings)
+
+    client_only_hashes: set[str] = set()
+    if archive.override_jar_hashes:
+        client = modrinth_client or ModrinthProvider()
+        client_only_hashes, _, _ = await client.classify_client_only_jars_by_sha512(
+            sorted(archive.override_jar_hashes)
         )
-        return plan, override_blobs
+
+    overrides: list[InstallPlanOverride] = []
+    override_blobs: dict[str, bytes] = {}
+    skipped_client_override_jars: list[str] = []
+    for override, data in archive.overrides:
+        if override.sha512 in client_only_hashes:
+            skipped_client_override_jars.append(override.path)
+            logger.info("skipped_client_override_jar path=%s", override.path)
+            continue
+        overrides.append(override)
+        override_blobs[override.path] = data
+
+    raw_name = archive.version_name
+    version_label = (
+        raw_name.strip()[:256]
+        if isinstance(raw_name, str) and raw_name.strip()
+        else f"{project_id}:{version_id}"
+    )
+    plan = InstallPlan(
+        source="curseforge",
+        project_id=project_id,
+        version_id=version_id,
+        version_label=version_label,
+        index_sha256=archive.index_sha256,
+        mc_version=str(archive.mc_version),
+        loader_id=archive.loader_id,
+        loader_version=archive.loader_version,
+        files=tuple(sorted(plan_files, key=lambda f: f.path)),
+        overrides=tuple(overrides),
+        manual_blockers=tuple(sorted(blockers, key=lambda b: (b.path, b.file_id or -1))),
+        skipped_optional_files=tuple(sorted(skipped_optional)),
+        skipped_client_override_jars=tuple(sorted(skipped_client_override_jars)),
+        discarded_paths=tuple(sorted(set(discarded_paths))),
+        warnings=tuple(warnings),
+    )
+    return plan, override_blobs
 
 
 _DEFAULT_CF_DOWNLOAD_CONCURRENCY = 8
@@ -647,6 +663,7 @@ async def download_curseforge_plan_files(
     modrinth_client: ModrinthProvider | None = None,
     http_client: aiohttp.ClientSession | None = None,
     max_concurrency: int = _DEFAULT_CF_DOWNLOAD_CONCURRENCY,
+    transfer: TransferTelemetry | None = None,
 ) -> tuple[InstallPlan, dict[str, VerifiedDownloadResult]]:
     """Download every plan file, converting CDN 401/403 into manual blockers."""
     downloaded: dict[str, VerifiedDownloadResult] = {}
@@ -661,10 +678,16 @@ async def download_curseforge_plan_files(
     for plan_file in plan.files:
         if not plan_file.downloads:
             continue
+        if transfer is not None:
+            await transfer.checkpoint()
         cached_result = await _lookup_cf_cas_hit(cas, plan_file)
         if cached_result is not None:
             results_by_path[plan_file.path] = cached_result
+            if transfer is not None:
+                await transfer.complete(plan_file.path, cached_result.size, cached=True)
         else:
+            if transfer is not None:
+                await transfer.checkpoint()
             uncached.append(plan_file)
 
     if uncached:
@@ -672,6 +695,10 @@ async def download_curseforge_plan_files(
 
         async def _fetch_cf_one(plan_file: InstallPlanFile) -> None:
             async with sem:
+                progress_kwargs = {}
+                if transfer is not None:
+                    await transfer.checkpoint()
+                    progress_kwargs["on_progress"] = transfer.byte_callback(plan_file.path)
                 try:
                     result = await download_verified_to_cas(
                         plan_file.downloads[0],
@@ -680,6 +707,7 @@ async def download_curseforge_plan_files(
                         expected_sha1=plan_file.sha1,
                         extra_allowed_hosts=extra_allowed_hosts,
                         client=http_client,
+                        **progress_kwargs,
                     )
                 except DownloadError as exc:
                     if exc.status in (401, 403):
@@ -706,9 +734,13 @@ async def download_curseforge_plan_files(
                             blocker,
                             f"manual_download_required:{plan_file.path}:cdn_http_{exc.status}",
                         )
+                        if transfer is not None:
+                            await transfer.checkpoint()
                         return
                     raise
                 results_by_path[plan_file.path] = result
+                if transfer is not None:
+                    await transfer.complete(plan_file.path, result.size)
 
         tasks: list[asyncio.Task[None]] = [
             asyncio.create_task(_fetch_cf_one(pf)) for pf in uncached
@@ -722,6 +754,9 @@ async def download_curseforge_plan_files(
                     t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
+
+    if transfer is not None:
+        await transfer.finish()
 
     for plan_file in plan.files:
         if not plan_file.downloads:
@@ -754,6 +789,8 @@ async def download_curseforge_plan_files(
         ) = await client.classify_client_only_jars_by_sha512(
             [result.sha512 for result in downloaded.values()]
         )
+        if transfer is not None:
+            await transfer.checkpoint()
 
     final_files: list[InstallPlanFile] = []
     skipped_client: list[str] = list(plan.skipped_client_files)

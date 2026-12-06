@@ -82,7 +82,7 @@ async def wave2_env(
     monkeypatch.setattr(
         ModpackUpgradeService,
         "_ensure_cas_and_lec",
-        AsyncMock(return_value=[]),
+        AsyncMock(return_value=([], None)),
     )
 
     await seed_system_state()
@@ -741,8 +741,8 @@ async def test_background_apply_non_main_branch_skip_health_gate_commits_without
     assert final_op["status"] == "COMPLETED", final_op
     start_mock.assert_not_awaited()
     hg_step = next(s for s in final_op["steps"] if s["step_id"] == "HEALTH_GATE")
-    assert hg_step["status"] == "COMPLETED"
-    assert hg_step["context"].get("skipped") is True
+    assert hg_step["status"] == "SKIPPED"
+    assert hg_step["context"]["checks"][0]["status"] == "skipped"
     assert parse_lockfile((feat_wt / "onx-jars.lock.json").read_bytes()).mc == "1.21.4"
     main_after = git_branches.get_branch(SERVER_ID, root, "main")
     assert main_after is not None and main_after.sha == main_before.sha

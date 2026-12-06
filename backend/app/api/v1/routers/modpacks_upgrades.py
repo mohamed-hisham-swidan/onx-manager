@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 import uuid
 import zipfile
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -66,6 +67,7 @@ from app.core.exceptions import (
     DownloadError,
     InfrastructureError,
     InvalidJarError,
+    LecMissingError,
     ManualDownloadRequiredError,
     ModpackFormatError,
     NotFoundError,
@@ -79,9 +81,13 @@ from app.core.host_state import (
 )
 from app.core.persistence.db import database
 from app.modules.operations.application.services.operation_service import (
+    OperationService,
     get_operation_service,
 )
-from app.modules.operations.domain.enums import OperationType
+from app.modules.operations.domain.aggregate import Operation
+from app.modules.operations.domain.enums import OperationStatus, OperationType
+from app.modules.operations.domain.exceptions import OperationTerminalConflictError
+from app.modules.plugin.application.commands.reconcile_plugins import reconcile_server_plugins
 from app.modules.plugin.infrastructure.jar_metadata_parser import parse_jar_metadata
 from app.modules.server.infrastructure.models import ServerModel
 from app.modules.server.infrastructure.signal_detection import poll_boot_signals
@@ -96,6 +102,7 @@ from app.modules.versioning.application.modpack_upgrade_service import (
     _write_safe_file,
     extract_upgrade_branch_policy,
 )
+from app.modules.versioning.application.refresh_operation import ROLLBACK_STEPS
 from app.modules.versioning.application.refresh_orchestrator import (
     LiveRefreshService,
     Tier1BackupServiceAdapter,
@@ -169,6 +176,7 @@ from app.modules.versioning.infrastructure.modpack_parser import (
 from app.modules.versioning.infrastructure.panel_secret_store import resolve_curseforge_api_key
 from app.modules.versioning.infrastructure.refresh_journal import RefreshJournalRepository
 from app.modules.versioning.infrastructure.secret_scanner import scan_bytes
+from app.modules.versioning.infrastructure.transfer_telemetry import TransferTelemetry
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +206,119 @@ _MAX_MANUAL_UPLOAD_BYTES = 512 * 1024 * 1024
 _REMINDER_OVERDUE_DELTA = timedelta(hours=72)
 _TERMINAL_UPGRADE_STATUSES = frozenset({"confirmed", "rolled_back", "failed", "cancelled"})
 MODPACK_SUPPORTED_LOADERS = frozenset({"fabric", "forge", "neoforge", "quilt"})
+
+_UPGRADE_TIMEOUT_SECONDS = 900
+_UPGRADE_SOFT_WARNING_SECONDS = 600
+_UNAPPLICABLE_UPGRADE_STATUSES = {
+    "confirmed", "active_pinned", "rolled_back", "cancelled", "applying",
+}
+_MODPACK_INSTALL_STEPS = (
+    ("PREPARE_PLAN", "Prepare & validate plan"),
+    ("DOWNLOAD_MODS", "Download & verify mods"),
+    ("FILTER_AND_RESCUE", "Filter client-only mods & rescue dependencies"),
+    ("PREPARE_LOADER", "Prepare server loader cache"),
+    ("APPLY_AND_COMMIT", "Apply files & commit"),
+    ("FINALIZE", "Finalize metadata & reconcile plugins"),
+)
+
+
+def _operation_steps(*stages: tuple[str, str]) -> list[dict[str, Any]]:
+    return [
+        {"step_id": step_id, "sequence": sequence, "message_key": label}
+        for sequence, (step_id, label) in enumerate(stages, 1)
+    ]
+
+
+async def _operation_checkpoint(op_service: OperationService, operation_id: str) -> None:
+    op = await op_service.get_operation(operation_id)
+    if op.cancellation_requested or op.is_terminal:
+        raise asyncio.CancelledError
+
+
+async def _run_disk_step[T](work: Callable[[Callable[[], None]], T]) -> T:
+    """Drain a cancelled disk worker before unwinding its surrounding lease."""
+    stopped = threading.Event()
+
+    def checkpoint() -> None:
+        if stopped.is_set():
+            raise asyncio.CancelledError
+
+    def run() -> T:
+        checkpoint()
+        return work(checkpoint)
+
+    worker = asyncio.create_task(asyncio.to_thread(run))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        stopped.set()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.shield(worker)
+        raise
+
+
+async def _run_upgrade_worker[T](
+    op_service: OperationService,
+    op: Operation,
+    run: Callable[[], Awaitable[T]],
+    accepted: T,
+    *,
+    async_mode: bool,
+    response: Response,
+) -> T:
+    async def worker() -> T:
+        try:
+            await _operation_checkpoint(op_service, op.id)
+            return await run()
+        except asyncio.CancelledError:
+            await op_service.handle_cancelled_error(op.id)
+            raise
+        except Exception as exc:
+            with contextlib.suppress(OperationTerminalConflictError):
+                await op_service.fail_operation(
+                    op.id, str(getattr(exc, "code", "INTERNAL_ERROR")), str(exc)[:500]
+                )
+            raise
+
+    def consume_result(task: asyncio.Task[T]) -> None:
+        if not task.cancelled():
+            task.exception()
+
+    task = asyncio.create_task(worker(), name=f"{op.type}:{op.id}")
+    task.add_done_callback(consume_result)
+    executor = op_service.executor
+    executor.register_task(op.id, task, server_id=op.target_id)
+    hard_timeout = op.timeout_seconds
+    soft_warning = (
+        _UPGRADE_SOFT_WARNING_SECONDS
+        if hard_timeout >= _UPGRADE_SOFT_WARNING_SECONDS
+        else hard_timeout * 67 // 100
+    )
+    executor.schedule_timeout_watch(op.id, hard_timeout, soft_warn_seconds=soft_warning)
+    if async_mode:
+        response.status_code = 202
+        return accepted
+
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if asyncio.current_task().cancelling():
+            executor.cancel_task(op.id)
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(task)
+            await op_service.handle_cancelled_error(op.id)
+            raise
+        stopped = await op_service.get_operation(op.id)
+        if stopped.status == OperationStatus.TIMED_OUT:
+            raise HTTPException(status_code=504, detail=stopped.error_message) from None
+        if stopped.status == OperationStatus.CANCELLED:
+            raise ConflictError("Operation was cancelled") from None
+        raise
+
+
+def _assert_upgrade_can_apply(row: Any) -> None:
+    if str(row.status) in _UNAPPLICABLE_UPGRADE_STATUSES:
+        raise ConflictError(f"Upgrade cannot be applied while its status is '{row.status}'")
 
 
 def _assert_modpack_supported_loader(server: ServerModel) -> None:
@@ -1008,20 +1129,29 @@ async def _download_modrinth_plan_files(
     extra_allowed_hosts: Iterable[str],
     downloader: Callable[..., Awaitable[VerifiedDownloadResult]],
     on_progress: Callable[[int, int, str, bool], Awaitable[None]] | None = None,
+    transfer: TransferTelemetry | None = None,
     max_concurrency: int = _DEFAULT_DOWNLOAD_CONCURRENCY,
 ) -> dict[str, VerifiedDownloadResult]:
     downloaded: dict[str, VerifiedDownloadResult] = {}
     total = len(plan.files)
     if total == 0:
+        if transfer is not None:
+            await transfer.finish()
         return downloaded
 
     completed = 0
     uncached: list[InstallPlanFile] = []
     for f in plan.files:
+        if transfer is not None:
+            await transfer.checkpoint()
         cached_result = await _lookup_cas_hit(cas, f)
+        if transfer is not None:
+            await transfer.checkpoint()
         if cached_result is not None:
             downloaded[f.path] = cached_result
             completed += 1
+            if transfer is not None:
+                await transfer.complete(f.path, cached_result.size, cached=True)
             if on_progress is not None:
                 await on_progress(completed, total, f.path, True)
             continue
@@ -1032,6 +1162,8 @@ async def _download_modrinth_plan_files(
         uncached.append(f)
 
     if not uncached:
+        if transfer is not None:
+            await transfer.finish()
         return downloaded
 
     sem = asyncio.Semaphore(max(1, int(max_concurrency)))
@@ -1043,6 +1175,10 @@ async def _download_modrinth_plan_files(
             last_exc: Exception | None = None
             result: VerifiedDownloadResult | None = None
             for url in f.downloads:
+                options: dict[str, Any] = {}
+                if transfer is not None:
+                    await transfer.checkpoint()
+                    options["on_progress"] = transfer.byte_callback(f.path)
                 try:
                     result = await downloader(
                         url,
@@ -1051,6 +1187,7 @@ async def _download_modrinth_plan_files(
                         expected_sha512=f.sha512,
                         expected_sha1=f.sha1,
                         extra_allowed_hosts=extra_allowed_hosts,
+                        **options,
                     )
                     last_exc = None
                     break
@@ -1063,6 +1200,8 @@ async def _download_modrinth_plan_files(
             downloaded[f.path] = result
             completed += 1
             cur = completed
+        if transfer is not None:
+            await transfer.complete(f.path, result.size, cached=False)
         if on_progress is not None:
             await on_progress(cur, total, f.path, False)
         return f.path, result
@@ -1080,6 +1219,8 @@ async def _download_modrinth_plan_files(
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
 
+    if transfer is not None:
+        await transfer.finish()
     return downloaded
 
 
@@ -1328,6 +1469,7 @@ async def _rescue_skipped_client_dependencies(
     override_blobs: Mapping[str, bytes],
     extra_allowed_hosts: Iterable[str],
     downloader: Callable[..., Awaitable[VerifiedDownloadResult]],
+    checkpoint: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[InstallPlan, dict[str, VerifiedDownloadResult], list[tuple[str, str]]]:
     """Transitively rescue skipped client-tagged Fabric/Quilt JARs required by server mods."""
     loader_id = (plan.loader_id or "").strip().lower()
@@ -1338,27 +1480,33 @@ async def _rescue_skipped_client_dependencies(
     provided_ids: set[str] = set(_BUILTIN_MOD_IDS)
     required_ids: set[str] = set()
 
+    def _inspect_cas_jar(sha256: str) -> tuple[set[str], set[str]]:
+        with cas.open_blob(sha256) as fh:
+            return _inspect_fabric_quilt_jar_deps(fh.read())
+
     for plan_file in plan.files:
+        if checkpoint is not None:
+            await checkpoint()
         if not _is_addon_jar_path(plan_file.path):
             continue
         verified = downloaded_out.get(plan_file.path)
         sha256 = verified.sha256 if verified is not None else plan_file.sha256
-        if not sha256 or not cas.has(sha256):
+        if not sha256:
             continue
         with contextlib.suppress(Exception):
-            with cas.open_blob(sha256) as fh:
-                jar_bytes = fh.read()
-            prov, req = _inspect_fabric_quilt_jar_deps(jar_bytes)
+            prov, req = await asyncio.to_thread(_inspect_cas_jar, sha256)
             provided_ids |= prov
             required_ids |= req
 
     for override in plan.overrides:
+        if checkpoint is not None:
+            await checkpoint()
         if not _is_addon_jar_path(override.path):
             continue
         blob = override_blobs.get(override.path)
         if not blob:
             continue
-        prov, req = _inspect_fabric_quilt_jar_deps(blob)
+        prov, req = await asyncio.to_thread(_inspect_fabric_quilt_jar_deps, blob)
         provided_ids |= prov
         required_ids |= req
 
@@ -1413,6 +1561,8 @@ async def _rescue_skipped_client_dependencies(
 
         # Pass A: Inspect CAS-cached entries first (zero network I/O).
         for entry in remaining_entries:
+            if checkpoint is not None:
+                await checkpoint()
             unsatisfied = required_ids - provided_ids
             if not unsatisfied:
                 next_remaining.append(entry)
@@ -1420,11 +1570,11 @@ async def _rescue_skipped_client_dependencies(
             cached_info = inspected_cache.get(entry.path)
             if cached_info is None:
                 cas_hit = await _lookup_cas_hit(cas, entry)
-                if cas_hit is not None and cas.has(cas_hit.sha256):
+                if cas_hit is not None:
                     with contextlib.suppress(Exception):
-                        with cas.open_blob(cas_hit.sha256) as fh:
-                            jar_bytes = fh.read()
-                        cand_prov, cand_req = _inspect_fabric_quilt_jar_deps(jar_bytes)
+                        cand_prov, cand_req = await asyncio.to_thread(
+                            _inspect_cas_jar, cas_hit.sha256
+                        )
                         cached_info = (cand_prov, cand_req, cas_hit)
                         inspected_cache[entry.path] = cached_info
             if cached_info is not None:
@@ -1444,6 +1594,8 @@ async def _rescue_skipped_client_dependencies(
         # Pass B: Download ONLY filename/slug-matched uncached candidates and verify descriptor.
         next_remaining = []
         for entry in remaining_entries:
+            if checkpoint is not None:
+                await checkpoint()
             unsatisfied = required_ids - provided_ids
             if (
                 not unsatisfied
@@ -1460,6 +1612,8 @@ async def _rescue_skipped_client_dependencies(
 
             verified_dl: VerifiedDownloadResult | None = None
             for url in entry.downloads:
+                if checkpoint is not None:
+                    await checkpoint()
                 try:
                     verified_dl = await downloader(
                         url,
@@ -1477,15 +1631,15 @@ async def _rescue_skipped_client_dependencies(
                         url,
                         exc,
                     )
-            if verified_dl is None or not cas.has(verified_dl.sha256):
+            if verified_dl is None:
                 failed_downloads.add(entry.path)
                 next_remaining.append(entry)
                 continue
 
             try:
-                with cas.open_blob(verified_dl.sha256) as fh:
-                    jar_bytes = fh.read()
-                cand_prov, cand_req = _inspect_fabric_quilt_jar_deps(jar_bytes)
+                cand_prov, cand_req = await asyncio.to_thread(
+                    _inspect_cas_jar, verified_dl.sha256
+                )
             except Exception as exc:
                 logger.debug(
                     "Rescue candidate metadata inspection failed for %s (%s: %s)",
@@ -2025,12 +2179,12 @@ async def _resolve_server_jar_entry_for_modpack(
                 resolve_branch_lockfile,
             )
 
-            existing_lockfile = resolve_branch_lockfile(
-                server_id, server_root, target_branch, layout=layout
+            existing_lockfile = await asyncio.to_thread(
+                resolve_branch_lockfile, server_id, server_root, target_branch, layout=layout
             )
     if existing_lockfile is None:
         with contextlib.suppress(Exception):
-            existing_lockfile = LockfileService(layout).read(server_id)
+            existing_lockfile = await asyncio.to_thread(LockfileService(layout).read, server_id)
 
     existing_server_jar: LockfileFile | None = None
     same_mc_and_loader = False
@@ -2049,21 +2203,24 @@ async def _resolve_server_jar_entry_for_modpack(
             and existing_lockfile.loader.version == plan.loader_version
         )
 
-    if exact_match and existing_server_jar is not None and cas.has(existing_server_jar.sha256):
+    if (
+        exact_match and existing_server_jar is not None
+        and await asyncio.to_thread(cas.has, existing_server_jar.sha256)
+    ):
         return existing_server_jar
 
     # If a ready Fabric LEC already cached the launcher jar for this exact MC+loader,
     # ingest it into CAS directly without a network fetch.
     if loader_id == "fabric" and effective_lec_key:
         lec_fabric_dir = layout.lec / effective_lec_key / ".fabric" / "server"
-        if lec_fabric_dir.is_dir():
+
+        def _ingest_cached_launcher() -> LockfileFile | None:
             for cand in sorted(lec_fabric_dir.glob("fabric-server-mc.*.jar")):
                 if cand.is_file() and not cand.is_symlink():
                     data = cand.read_bytes()
-                    sha256 = cas.put_bytes(data)
                     return LockfileFile(
                         path="server.jar",
-                        sha256=sha256,
+                        sha256=cas.put_bytes(data),
                         size=len(data),
                         optional=False,
                         env_server=EnvServer.REQUIRED,
@@ -2071,6 +2228,11 @@ async def _resolve_server_jar_entry_for_modpack(
                         sha512=hashlib.sha512(data).hexdigest(),
                         sha1=hashlib.sha1(data).hexdigest(),
                     )
+            return None
+
+        cached = await asyncio.to_thread(_ingest_cached_launcher)
+        if cached is not None:
+            return cached
 
     try:
         return await upgrade_service._ensure_target_server_jar(
@@ -2082,7 +2244,7 @@ async def _resolve_server_jar_entry_for_modpack(
         if (
             same_mc_and_loader
             and existing_server_jar is not None
-            and cas.has(existing_server_jar.sha256)
+            and await asyncio.to_thread(cas.has, existing_server_jar.sha256)
         ):
             logger.warning(
                 "Could not fetch server.jar for %s %s (%s: %s); reusing existing %s %s server.jar",
@@ -2531,6 +2693,46 @@ def _collect_modpack_inspect_warnings(
     return warnings
 
 
+def _modpack_archive_format(
+    archive_path: Path, requested: Literal["auto", "mrpack", "curseforge"]
+) -> str:
+    try:
+        with zipfile.ZipFile(archive_path, "r") as archive:
+            names = set(archive.namelist())
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise ModpackFormatError("Not a valid modpack ZIP archive", field="archive") from exc
+    if requested != "auto":
+        return requested
+    if "modrinth.index.json" in names:
+        return "mrpack"
+    if "manifest.json" in names:
+        return "curseforge"
+    raise ModpackFormatError(
+        "Modpack archive must contain modrinth.index.json or manifest.json", field="format"
+    )
+
+
+def _write_staged_modpack_plan(
+    staged_dir: Path,
+    plan: InstallPlan,
+    override_blobs: Mapping[str, bytes],
+    checkpoint: Callable[[], None],
+) -> dict[str, Any]:
+    plan_dict = cast(dict[str, Any], plan.to_dict())
+    atomic_write_private(
+        staged_dir / "plan.json",
+        json.dumps(plan_dict, sort_keys=True).encode("utf-8"),
+        mode=0o600,
+        fsync_parent=True,
+    )
+    overrides_dir = staged_dir / "overrides"
+    overrides_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for relpath, blob in sorted(override_blobs.items()):
+        checkpoint()
+        _write_safe_file(overrides_dir, relpath, blob)
+    return plan_dict
+
+
 @server_p55_router.post("/modpacks/inspect", response_model=ModpackInspectResponse)
 async def inspect_modpack(
     server_id: str,
@@ -2558,120 +2760,77 @@ async def inspect_modpack(
         source_mc: str | None = str(srv.minecraft_version) if srv.minecraft_version else None
         source_loader: str | None = str(srv.server_type) if srv.server_type else None
 
-        staged_pack_id = str(uuid.uuid4())
-        staged_dir = _staged_pack_dir(layout, server_id, staged_pack_id)
+        raw_root = getattr(srv, "root_path", None)
+        primary_world = getattr(srv, "primary_world", None)
+
+    staged_pack_id = str(uuid.uuid4())
+    staged_dir = _staged_pack_dir(layout, server_id, staged_pack_id)
+    archive_path = staged_dir / "archive.zip"
+    max_mb = int(getattr(settings, "import_max_zip_size_mb", 0) or 0)
+    max_bytes = max_mb * 1024 * 1024 if max_mb > 0 else 0
+
+    def _stage_archive(checkpoint: Callable[[], None]) -> None:
         staged_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        archive_path = staged_dir / "archive.zip"
+        total_bytes = 0
+        with archive_path.open("wb") as fh:
+            while chunk := file.file.read(_UPLOAD_CHUNK_BYTES):
+                checkpoint()
+                total_bytes += len(chunk)
+                if max_bytes and total_bytes > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Uploaded archive exceeds maximum size of {max_mb} MB",
+                    )
+                fh.write(chunk)
 
-        max_mb = int(getattr(settings, "import_max_zip_size_mb", 0) or 0)
-        max_bytes = max_mb * 1024 * 1024 if max_mb > 0 else 0
+    try:
+        await _run_disk_step(_stage_archive)
 
-        try:
-            total_bytes = 0
-            with open(archive_path, "wb") as fh:
-                while chunk := await file.read(_UPLOAD_CHUNK_BYTES):
-                    total_bytes += len(chunk)
-                    if max_bytes > 0 and total_bytes > max_bytes:
-                        raise HTTPException(
-                            status_code=413,
-                            detail=(
-                                f"Uploaded archive exceeds maximum size of {max_mb} MB"
-                            ),
-                        )
-                    fh.write(chunk)
-
-            try:
-                with zipfile.ZipFile(archive_path, "r") as zf:
-                    names = set(zf.namelist())
-            except (zipfile.BadZipFile, OSError) as exc:
-                raise ModpackFormatError(
-                    "Not a valid modpack ZIP archive",
-                    field="archive",
-                ) from exc
-
-            detected: str
-            if format == "mrpack":
-                detected = "mrpack"
-            elif format == "curseforge":
-                detected = "curseforge"
-            elif "modrinth.index.json" in names:
-                detected = "mrpack"
-            elif "manifest.json" in names:
-                detected = "curseforge"
-            else:
-                raise ModpackFormatError(
-                    "Modpack archive must contain modrinth.index.json or manifest.json",
-                    field="format",
-                )
-
-            if detected == "mrpack":
-                plan, override_blobs = await parse_mrpack(
-                    archive_path,
-                    install_optional_server_files=optional_flag,
-                    extra_allowed_hosts=extra_hosts,
-                    project_id=project_id,
-                    version_id=version_id,
-                )
-            else:
+        detected = await asyncio.to_thread(_modpack_archive_format, archive_path, format)
+        if detected == "mrpack":
+            plan, override_blobs = await parse_mrpack(
+                archive_path,
+                install_optional_server_files=optional_flag,
+                extra_allowed_hosts=extra_hosts,
+                project_id=project_id,
+                version_id=version_id,
+            )
+        else:
+            async with database.session_factory() as session:
                 api_key = await resolve_curseforge_api_key(
                     session, layout=layout, settings=settings
                 )
-                if not api_key:
-                    raise CurseForgeApiKeyMissingError()
-                plan, override_blobs = await parse_curseforge_zip(
-                    archive_path,
-                    api_key=api_key,
-                    install_optional_server_files=optional_flag,
-                    extra_allowed_hosts=extra_hosts,
-                    project_id=project_id,
-                    version_id=version_id,
-                )
-
-            raw_root = getattr(srv, "root_path", None)
-            inspect_server_root = Path(os.path.abspath(str(raw_root))) if raw_root else None
-            extra_warnings = _collect_modpack_inspect_warnings(
-                layout,
-                server_id=server_id,
-                server_root=inspect_server_root,
-                source_mc=source_mc,
-                source_loader=source_loader,
-                plan=plan,
-                primary_world=getattr(srv, "primary_world", None),
+            if not api_key:
+                raise CurseForgeApiKeyMissingError()
+            plan, override_blobs = await parse_curseforge_zip(
+                archive_path,
+                api_key=api_key,
+                install_optional_server_files=optional_flag,
+                extra_allowed_hosts=extra_hosts,
+                project_id=project_id,
+                version_id=version_id,
             )
-            if extra_warnings:
-                plan = replace_plan(plan, warnings=[*plan.warnings, *extra_warnings])
 
-            plan_dict = cast(dict[str, Any], plan.to_dict())
-            atomic_write_private(
-                staged_dir / "plan.json",
-                json.dumps(plan_dict, sort_keys=True).encode("utf-8"),
-                mode=0o600,
-                fsync_parent=True,
+        extra_warnings = await asyncio.to_thread(
+            _collect_modpack_inspect_warnings,
+            layout,
+            server_id=server_id,
+            server_root=Path(os.path.abspath(str(raw_root))) if raw_root else None,
+            source_mc=source_mc,
+            source_loader=source_loader,
+            plan=plan,
+            primary_world=primary_world,
+        )
+        if extra_warnings:
+            plan = replace_plan(plan, warnings=[*plan.warnings, *extra_warnings])
+        plan_dict = await _run_disk_step(
+            lambda checkpoint: _write_staged_modpack_plan(
+                staged_dir, plan, override_blobs, checkpoint
             )
-            overrides_dir = staged_dir / "overrides"
-            overrides_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            for relpath, blob in sorted(override_blobs.items()):
-                norm = validate_canonical_relpath(relpath)
-                fd = open_safe_path_fd(
-                    str(overrides_dir),
-                    norm,
-                    flags=os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                    mode=0o644,
-                    allow_create_parents=True,
-                )
-                try:
-                    offset = 0
-                    view = memoryview(blob)
-                    while offset < len(blob):
-                        written = os.write(fd, view[offset:])
-                        if written <= 0:
-                            raise OSError("short write")
-                        offset += written
-                finally:
-                    os.close(fd)
-        except BaseException:
-            shutil.rmtree(staged_dir, ignore_errors=True)
-            raise
+        )
+    except BaseException:
+        await asyncio.to_thread(shutil.rmtree, staged_dir, ignore_errors=True)
+        raise
 
     await upgrade_service._upgrade_repo.create(
         upgrade_id=staged_pack_id,
@@ -2766,7 +2925,24 @@ async def install_modpack(
             f"Staged modpack '{body.staged_pack_id}' not found for server '{server_id}'"
         )
 
+    _assert_upgrade_can_apply(row)
     plan = _install_plan_from_dict(cast(dict[str, Any], row.plan_json))
+    if body.excluded_paths:
+        excluded = {path.casefold() for path in body.excluded_paths}
+        plan = replace_plan(
+            plan,
+            files=[item for item in plan.files if item.path.casefold() not in excluded],
+            overrides=[item for item in plan.overrides if item.path.casefold() not in excluded],
+            manual_blockers=[
+                item for item in plan.manual_blockers if item.path.casefold() not in excluded
+            ],
+            skipped_client_files=[
+                path for path in plan.skipped_client_files if path.casefold() not in excluded
+            ],
+            skipped_client_entries=[
+                item for item in plan.skipped_client_entries if item.path.casefold() not in excluded
+            ],
+        )
     if plan.has_unresolved_blockers:
         _raise_for_unresolved_blocker(plan)
 
@@ -2782,179 +2958,131 @@ async def install_modpack(
         target_id=server_id,
         actor_id=actor_id,
         metadata=op_metadata,
-        initial_steps=[
-            {
-                "step_id": "INSTALL_MODPACK",
-                "sequence": 1,
-                "message_key": "operations.steps.install_modpack",
-            }
-        ],
-    )
-    await upgrade_service._upgrade_repo.update_status(
-        body.staged_pack_id,
-        str(row.status),
-        operation_id=op.id,
+        timeout_seconds=body.timeout_seconds or _UPGRADE_TIMEOUT_SECONDS,
+        initial_steps=_operation_steps(*_MODPACK_INSTALL_STEPS),
     )
 
-    async def _emit_progress(
-        pct: float,
-        message: str,
-        *,
-        level: str = "info",
-        context: dict[str, Any] | None = None,
-    ) -> None:
-        with contextlib.suppress(Exception):
-            await op_service.record_step_progress(
-                op.id,
-                "INSTALL_MODPACK",
-                pct,
-                context=context,
-            )
-        with contextlib.suppress(Exception):
-            await op_service.emit_log(
-                op.id,
-                message,
-                level=level,
-                step_id="INSTALL_MODPACK",
-            )
+    current_step = "PREPARE_PLAN"
+
+    async def _checkpoint() -> None:
+        await _operation_checkpoint(op_service, op.id)
+
+    last_transfer_check = float("-inf")
+
+    async def _transfer_checkpoint() -> None:
+        nonlocal last_transfer_check
+        now = asyncio.get_running_loop().time()
+        if now - last_transfer_check >= 0.25:
+            last_transfer_check = now
+            await _checkpoint()
+
+    async def _advance(next_step: str, *, skip_current: str | None = None) -> None:
+        nonlocal current_step
+        await _checkpoint()
+        if skip_current:
+            await op_service.skip_step(op.id, current_step, message=skip_current)
+        else:
+            await op_service.complete_step(op.id, current_step)
+        current_step = next_step
+        await op_service.start_step(op.id, current_step)
+
+    async def _emit_transfer(progress: float, context: dict[str, object]) -> None:
+        await op_service.record_step_progress(op.id, "DOWNLOAD_MODS", progress, context=context)
+
+    async def _emit_log(message: str, *, level: str = "info") -> None:
+        await op_service.emit_log(op.id, message, level=level, step_id=current_step)
 
     async def _run_install() -> ModpackInstallResponse:
-        await op_service.start_step(op.id, "INSTALL_MODPACK")
+        latest = await upgrade_service._upgrade_repo.get(body.staged_pack_id)
+        if latest is None:
+            raise NotFoundError(f"Staged modpack '{body.staged_pack_id}' no longer exists")
+        _assert_upgrade_can_apply(latest)
+        await upgrade_service._upgrade_repo.update_status(
+            body.staged_pack_id, "applying", operation_id=op.id
+        )
         cas = upgrade_service._cas
         try:
-            await _emit_progress(
-                5.0,
-                f"Starting modpack installation ({len(plan.files)} server files, "
-                f"{len(plan.overrides)} overrides)...",
-                context={"stage": "preparing", "total": len(plan.files), "current": 0},
+            await op_service.start_step(op.id, current_step)
+            await _emit_log(
+                f"Preparing {len(plan.files)} server files and {len(plan.overrides)} overrides."
             )
-            override_blobs = _read_override_blobs_from_dir(
-                staged_dir / "overrides", plan
+            override_blobs = await asyncio.to_thread(
+                _read_override_blobs_from_dir, staged_dir / "overrides", plan
             )
             current_plan = plan
-            downloaded: dict[str, VerifiedDownloadResult] = {}
-            if current_plan.source == "curseforge":
-                await _emit_progress(
-                    15.0,
-                    f"Downloading CurseForge server files ({len(current_plan.files)} total)...",
-                    context={
-                        "stage": "downloading",
-                        "total": len(current_plan.files),
-                        "current": 0,
-                    },
-                )
-                updated_plan, downloaded = await download_curseforge_plan_files(
+            await _advance("DOWNLOAD_MODS")
+            is_curseforge = current_plan.source == "curseforge"
+            transfer = TransferTelemetry(
+                (f for f in current_plan.files if not is_curseforge or f.downloads),
+                on_progress=_emit_transfer,
+                checkpoint=_transfer_checkpoint,
+            )
+            if is_curseforge:
+                current_plan, downloaded = await download_curseforge_plan_files(
                     current_plan,
                     cas,
                     extra_allowed_hosts=extra_hosts,
                     modrinth_client=upgrade_service._modrinth_client,
+                    transfer=transfer,
                 )
-                if updated_plan.has_unresolved_blockers:
+                if current_plan.has_unresolved_blockers:
                     await upgrade_service._upgrade_repo.update_status(
                         body.staged_pack_id,
                         "awaiting_manual_uploads",
-                        plan_json=cast(dict[str, Any], updated_plan.to_dict()),
+                        plan_json=cast(dict[str, Any], current_plan.to_dict()),
                         manual_blockers_json=[
-                            cast(dict[str, Any], b.to_dict())
-                            for b in updated_plan.manual_blockers
+                            cast(dict[str, Any], b.to_dict()) for b in current_plan.manual_blockers
                         ],
                     )
-                    _raise_for_unresolved_blocker(updated_plan)
-                current_plan = updated_plan
+                    _raise_for_unresolved_blocker(current_plan)
             else:
-                emit_lock = asyncio.Lock()
-                last_emit_at = 0.0
-                last_emit_idx = 0
-                cached_hits = 0
-
-                async def _on_file(idx: int, total: int, fpath: str, cached: bool) -> None:
-                    nonlocal last_emit_at, last_emit_idx, cached_hits
-                    async with emit_lock:
-                        if cached:
-                            cached_hits += 1
-                        now_mono = asyncio.get_running_loop().time()
-                        should_emit = (
-                            idx == 1
-                            or idx == total
-                            or (idx - last_emit_idx) >= 5
-                            or (now_mono - last_emit_at) >= 0.5
-                        )
-                        if not should_emit:
-                            return
-                        last_emit_at = now_mono
-                        last_emit_idx = idx
-                        ratio = idx / max(1, total)
-                        pct = round(10.0 + ratio * 65.0, 1)
-                        if cached and idx == total and cached_hits == total:
-                            msg = f"Reused {cached_hits}/{total} cached artifacts from CAS"
-                        elif cached:
-                            msg = f"Cached ({idx}/{total}, {cached_hits} reused): {fpath}"
-                        else:
-                            msg = f"Downloaded ({idx}/{total}): {fpath}"
-                        await _emit_progress(
-                            pct,
-                            msg,
-                            context={
-                                "stage": "downloading",
-                                "current": idx,
-                                "total": total,
-                                "cached": cached_hits,
-                                "current_file": fpath,
-                            },
-                        )
-
                 downloaded = await _download_modrinth_plan_files(
                     current_plan,
                     cas,
                     extra_allowed_hosts=extra_hosts,
                     downloader=upgrade_service._download_to_cas,
-                    on_progress=_on_file,
+                    transfer=transfer,
                 )
 
-            current_plan, dropped_client_jars = _filter_downloaded_client_only_jars(
-                current_plan,
-                cas,
-                downloaded,
+            await _advance("FILTER_AND_RESCUE")
+            current_plan, dropped_client_jars = await asyncio.to_thread(
+                _filter_downloaded_client_only_jars, current_plan, cas, downloaded
             )
             for dropped_path in dropped_client_jars:
-                await _emit_progress(
-                    82.0,
-                    f"Skipped client-only mod JAR: {dropped_path}",
-                    level="warning",
-                    context={"stage": "filtering", "skipped_file": dropped_path},
-                )
+                await _emit_log(f"Skipped client-only mod JAR: {dropped_path}", level="warning")
 
-            current_plan, downloaded, rescued_deps = (
-                await _rescue_skipped_client_dependencies(
-                    current_plan,
-                    cas=cas,
-                    downloaded=downloaded,
-                    override_blobs=override_blobs,
-                    extra_allowed_hosts=extra_hosts,
-                    downloader=upgrade_service._download_to_cas,
-                )
+            current_plan, downloaded, rescued_deps = await _rescue_skipped_client_dependencies(
+                current_plan,
+                cas=cas,
+                downloaded=downloaded,
+                override_blobs=override_blobs,
+                extra_allowed_hosts=extra_hosts,
+                downloader=upgrade_service._download_to_cas,
+                checkpoint=_checkpoint,
             )
             for rescued_mod_id, rescued_path in rescued_deps:
-                rescue_msg = (
+                await _emit_log(
                     f"Rescued client-tagged dependency '{rescued_mod_id}' "
                     f"({Path(rescued_path).name}) required by server mod(s)"
                 )
-                logger.info(
-                    "rescued_client_tagged_dependency mod_id=%s path=%s",
-                    rescued_mod_id,
-                    rescued_path,
-                )
-                await _emit_progress(
-                    83.0,
-                    rescue_msg,
-                    level="info",
-                    context={
-                        "stage": "rescuing_dependencies",
-                        "mod_id": rescued_mod_id,
-                        "rescued_file": rescued_path,
-                    },
-                )
 
+            (
+                current_plan,
+                override_blobs,
+                downloaded,
+                sanitize_warnings,
+                sanitized_plan_mutated,
+            ) = await asyncio.to_thread(
+                _sanitize_install_plan_class_b,
+                current_plan,
+                cas=cas,
+                override_blobs=override_blobs,
+                downloaded=downloaded,
+            )
+            for _, warn_msg in sanitize_warnings:
+                await _emit_log(warn_msg, level="warning")
+
+            await _advance("PREPARE_LOADER")
             candidate_lec_key = _default_lec_key(
                 current_plan,
                 explicit_lec_key=body.lec_key,
@@ -3001,78 +3129,39 @@ async def install_modpack(
             has_target_unix = bool(
                 target_unix_args_rel and (server_root / target_unix_args_rel).is_file()
             )
+            verified_lec = None
+            with contextlib.suppress(LecMissingError, ValidationError, OSError):
+                verified_lec = await asyncio.to_thread(lec_store.verify_entry, candidate_lec_key)
             needs_argfile_loader = (
                 current_plan.loader_id in ("forge", "neoforge", "quilt")
-                and not lec_store.is_ready(candidate_lec_key)
                 and not has_target_unix
                 and (
                     loader_or_mc_changed
-                    or _has_stale_loader_dirs(server_root, target_unix_args_rel)
-                )
-            )
-
-            if body.build_lec and not lec_store.is_ready(candidate_lec_key):
-                await _emit_progress(
-                    80.0,
-                    f"Preparing Loader Environment Cache ({candidate_lec_key})...",
-                    context={"stage": "lec", "lec_key": candidate_lec_key},
-                )
-                await lec_builder.ensure_lec(candidate_lec_key)
-            elif needs_argfile_loader:
-                await _emit_progress(
-                    80.0,
-                    (
-                        f"Preparing {current_plan.loader_id} {current_plan.mc_version} "
-                        f"loader runtime ({candidate_lec_key})..."
-                    ),
-                    context={"stage": "lec", "lec_key": candidate_lec_key},
-                )
-                try:
-                    await lec_builder.ensure_lec(candidate_lec_key)
-                except Exception as exc:
-                    logger.warning(
-                        "Best-effort LEC build for %s failed during modpack install (%s: %s)",
-                        candidate_lec_key,
-                        type(exc).__name__,
-                        exc,
+                    or await asyncio.to_thread(
+                        _has_stale_loader_dirs, server_root, target_unix_args_rel
                     )
-            effective_lec_key = (
-                candidate_lec_key if lec_store.is_ready(candidate_lec_key) else None
-            )
-
-            (
-                current_plan,
-                override_blobs,
-                downloaded,
-                sanitize_warnings,
-                sanitized_plan_mutated,
-            ) = _sanitize_install_plan_class_b(
-                current_plan,
-                cas=cas,
-                override_blobs=override_blobs,
-                downloaded=downloaded,
-            )
-            for sanitized_path, warn_msg in sanitize_warnings:
-                logger.warning(
-                    "modpack_class_b_sanitized path=%s detail=%s",
-                    sanitized_path,
-                    warn_msg,
                 )
-                await _emit_progress(
-                    84.0,
-                    warn_msg,
-                    level="warning",
-                    context={"stage": "sanitizing", "path": sanitized_path},
-                )
+            )
+            skip_loader: str | None = None
+            if verified_lec is not None:
+                skip_loader = "Loader cache is already ready."
+            elif body.build_lec or needs_argfile_loader:
+                try:
+                    build = await lec_builder.ensure_lec(candidate_lec_key, on_log=_emit_log)
+                    verified_lec = build.metadata
+                except Exception as exc:
+                    if body.build_lec:
+                        raise
+                    await _emit_log(f"Couldn't prepare the loader cache: {exc}", level="warning")
+            else:
+                skip_loader = "No loader cache build is needed."
+            effective_lec_key = verified_lec.lec_key if verified_lec is not None else None
 
-            await _emit_progress(
-                85.0,
-                (
-                    f"Committing verified mods and overrides to branch '{target_branch}'..."
-                    if is_working_branch_install
-                    else "Writing verified mods and overrides to server directory..."
-                ),
-                context={"stage": "writing"},
+            await _advance("APPLY_AND_COMMIT", skip_current=skip_loader)
+            await _emit_log(
+                f"Applying modpack to branch '{target_branch}'."
+                if is_working_branch_install
+                else "Applying modpack to the server directory."
             )
 
             server_jar_entry = await _resolve_server_jar_entry_for_modpack(
@@ -3087,7 +3176,8 @@ async def install_modpack(
                 target_branch=target_branch,
             )
 
-            lockfile = build_lockfile_from_install_plan(
+            lockfile = await asyncio.to_thread(
+                build_lockfile_from_install_plan,
                 current_plan,
                 cas=cas,
                 downloaded_files=downloaded,
@@ -3107,39 +3197,22 @@ async def install_modpack(
             commit_sha: str | None = None
             if is_working_branch_install:
                 assert target_branch is not None
-                commit_sha, commit_warnings, idempotent = await asyncio.to_thread(
-                    _commit_advanced_modpack_to_branch,
-                    layout,
-                    server_id=server_id,
-                    server_root=server_root,
-                    branch_name=target_branch,
-                    lockfile=lockfile,
-                    class_b_blobs=class_b_blobs,
-                    version_label=current_plan.version_label,
+                await _checkpoint()
+                commit_sha, commit_warnings, idempotent = await _run_disk_step(
+                    lambda _: _commit_advanced_modpack_to_branch(
+                        layout,
+                        server_id=server_id,
+                        server_root=server_root,
+                        branch_name=target_branch,
+                        lockfile=lockfile,
+                        class_b_blobs=class_b_blobs,
+                        version_label=current_plan.version_label,
+                    )
                 )
                 if idempotent:
-                    await _emit_progress(
-                        95.0,
-                        (
-                            f"Modpack files already match branch '{target_branch}'; "
-                            "no new commit required"
-                        ),
-                        level="info",
-                        context={"stage": "committing", "idempotent": True},
-                    )
+                    await _emit_log(f"Modpack files already match branch '{target_branch}'.")
                 for warn_msg in commit_warnings:
-                    logger.warning(
-                        "modpack_install_commit_warning server_id=%s branch=%s detail=%s",
-                        server_id,
-                        target_branch,
-                        warn_msg,
-                    )
-                    await _emit_progress(
-                        92.0,
-                        warn_msg,
-                        level="warning",
-                        context={"stage": "committing"},
-                    )
+                    await _emit_log(warn_msg, level="warning")
             else:
                 from app.modules.server.application.lifecycle_lock import (
                     ServerLifecycleLockTimeoutError,
@@ -3173,84 +3246,81 @@ async def install_modpack(
                                     "Stop the server first and try again."
                                 )
 
-                        server_root.mkdir(parents=True, exist_ok=True)
-                        prev_lockfile: LockfileV21 | None = None
-                        with contextlib.suppress(Exception):
-                            prev_lockfile = LockfileService(layout).read(server_id)
-                        if prev_lockfile is None:
-                            prev_lockfile = _read_lockfile_at(
-                                server_root / ".onx-manager" / "onx-jars.lock.json"
-                            )
+                        await _checkpoint()
 
-                        class_a_paths = {f.path.casefold() for f in lockfile.files}
-                        shadowed = sorted(
-                            p for p in class_b_blobs if p.casefold() in class_a_paths
-                        )
-                        if shadowed:
-                            raise ConflictError(
-                                f"Modpack Class-B override collides with Class-A CAS entry: "
-                                f"{shadowed[0][:128]}"
-                            )
-
-                        _prune_previous_live_modpack_artifacts(
-                            server_root,
-                            prev_lockfile=prev_lockfile,
-                            new_lockfile=lockfile,
-                            new_class_b_paths=set(class_b_blobs.keys()),
-                            loader_or_mc_changed=loader_or_mc_changed,
-                        )
-
-                        for relpath, blob in class_b_blobs.items():
-                            write_blob = blob
-                            if relpath.casefold() == "server.properties":
-                                write_blob = _merge_modpack_server_properties_preserving_class_d(
-                                    server_root, blob
+                        def _apply_live(checkpoint: Callable[[], None]) -> None:
+                            checkpoint()
+                            server_root.mkdir(parents=True, exist_ok=True)
+                            prev_lockfile = None
+                            with contextlib.suppress(Exception):
+                                prev_lockfile = LockfileService(layout).read(server_id)
+                            if prev_lockfile is None:
+                                prev_lockfile = _read_lockfile_at(
+                                    server_root / ".onx-manager" / "onx-jars.lock.json"
                                 )
-                            _write_safe_file(server_root, relpath, write_blob)
+                            class_a_paths = {f.path.casefold() for f in lockfile.files}
+                            collisions = class_a_paths.intersection(
+                                path.casefold() for path in class_b_blobs
+                            )
+                            if collisions:
+                                raise ConflictError(
+                                    "Modpack override collides with a verified artifact: "
+                                    f"{min(collisions)[:128]}"
+                                )
+                            _prune_previous_live_modpack_artifacts(
+                                server_root,
+                                prev_lockfile=prev_lockfile,
+                                new_lockfile=lockfile,
+                                new_class_b_paths=set(class_b_blobs),
+                                loader_or_mc_changed=loader_or_mc_changed,
+                            )
+                            for relpath, blob in class_b_blobs.items():
+                                checkpoint()
+                                if relpath.casefold() == "server.properties":
+                                    blob = _merge_modpack_server_properties_preserving_class_d(
+                                        server_root, blob
+                                    )
+                                _write_safe_file(server_root, relpath, blob)
+                            CleanExportService(layout, cas=cas)._materialize_class_a(
+                                server_root, lockfile, overwrite=True, checkpoint=checkpoint
+                            )
+                            checkpoint()
+                            if lockfile.lec is not None:
+                                lec_store.attach_to_target(
+                                    lockfile.lec.key, server_root, verified=verified_lec
+                                )
+                            elif loader_or_mc_changed:
+                                _prune_stale_loader_dirs(server_root, target_unix_args_rel)
+                            LockfileService(layout).write(server_id, lockfile)
+                            _write_safe_file(
+                                server_root,
+                                ".onx-manager/onx-jars.lock.json",
+                                dump_lockfile(lockfile),
+                            )
 
-                        CleanExportService(layout, cas=cas)._materialize_class_a(
-                            server_root, lockfile, overwrite=True
-                        )
-                        if lockfile.lec is not None:
-                            lec_store.attach_to_target(lockfile.lec.key, server_root)
-                        elif loader_or_mc_changed:
-                            _prune_stale_loader_dirs(server_root, target_unix_args_rel)
-
-                        LockfileService(layout).write(server_id, lockfile)
-                        _write_safe_file(
-                            server_root,
-                            ".onx-manager/onx-jars.lock.json",
-                            dump_lockfile(lockfile),
-                        )
+                        await _run_disk_step(_apply_live)
                 except ServerLifecycleLockTimeoutError as exc:
                     raise ConflictError(
                         "Server is busy with another lifecycle operation. Please try again shortly."
                     ) from exc
 
                 if server_mode == "advanced":
-                    commit_sha, commit_warnings = await asyncio.to_thread(
-                        _commit_advanced_modpack_install,
-                        layout,
-                        server_id=server_id,
-                        server_root=server_root,
-                        staged_pack_id=body.staged_pack_id,
-                        lockfile=lockfile,
-                        class_b_blobs=class_b_blobs,
-                        version_label=current_plan.version_label,
+                    await _checkpoint()
+                    commit_sha, commit_warnings = await _run_disk_step(
+                        lambda _: _commit_advanced_modpack_install(
+                            layout,
+                            server_id=server_id,
+                            server_root=server_root,
+                            staged_pack_id=body.staged_pack_id,
+                            lockfile=lockfile,
+                            class_b_blobs=class_b_blobs,
+                            version_label=current_plan.version_label,
+                        )
                     )
                     for warn_msg in commit_warnings:
-                        logger.warning(
-                            "modpack_install_commit_warning server_id=%s detail=%s",
-                            server_id,
-                            warn_msg,
-                        )
-                        await _emit_progress(
-                            92.0,
-                            warn_msg,
-                            level="warning",
-                            context={"stage": "committing"},
-                        )
+                        await _emit_log(warn_msg, level="warning")
 
+                await _advance("FINALIZE")
                 async with database.session_factory() as session:
                     srv = await _load_server(session, server_id)
                     writable_srv = cast(Any, srv)
@@ -3299,23 +3369,11 @@ async def install_modpack(
                             writable_srv.launch_config_json = json.dumps(existing_lc)
                     await session.commit()
 
-                if server_mode == "simple":
-                    try:
-                        from app.modules.plugin.application.commands.reconcile_plugins import (
-                            ReconcilePluginsCommand,
-                            ReconcilePluginsHandler,
-                        )
-
-                        await ReconcilePluginsHandler(
-                            event_bus,
-                            modrinth_client=upgrade_service._modrinth_client,
-                        ).handle(ReconcilePluginsCommand(server_id=server_id))
-                    except Exception as exc:
-                        logger.debug(
-                            "Post-modpack plugin reconciliation skipped (%s: %s)",
-                            type(exc).__name__,
-                            exc,
-                        )
+                await reconcile_server_plugins(
+                    server_id, event_bus=event_bus, modrinth_client=upgrade_service._modrinth_client
+                )
+            if is_working_branch_install:
+                await _advance("FINALIZE")
 
             update_fields: dict[str, Any] = {
                 "target_lec_key": effective_lec_key,
@@ -3327,7 +3385,7 @@ async def install_modpack(
                 update_fields["upgrade_branch"] = target_branch
             else:
                 update_fields["target_main_sha"] = commit_sha
-            if dropped_client_jars or sanitized_plan_mutated:
+            if body.excluded_paths or dropped_client_jars or rescued_deps or sanitized_plan_mutated:
                 update_fields["plan_json"] = cast(
                     dict[str, Any], current_plan.to_dict()
                 )
@@ -3341,15 +3399,12 @@ async def install_modpack(
                 exclude_upgrade_id=body.staged_pack_id,
                 reason="operator discarded upgrade plan (superseded by modpack install)",
             )
-            shutil.rmtree(staged_dir, ignore_errors=True)
-
-            await _emit_progress(
-                100.0,
+            await asyncio.to_thread(shutil.rmtree, staged_dir, ignore_errors=True)
+            await _emit_log(
                 f"Modpack installation complete ({len(lockfile.files)} files, "
-                f"{len(lockfile.base_overrides)} overrides).",
-                context={"stage": "complete"},
+                f"{len(lockfile.base_overrides)} overrides)."
             )
-            await op_service.complete_step(op.id, "INSTALL_MODPACK")
+            await op_service.complete_step(op.id, current_step)
             await op_service.complete_operation(op.id)
 
             await event_bus.publish(
@@ -3382,26 +3437,7 @@ async def install_modpack(
                 commit_sha=commit_sha,
                 operation_id=op.id,
             )
-        except asyncio.CancelledError:
-            with contextlib.suppress(Exception):
-                await op_service.confirm_cancellation(op.id)
-            with contextlib.suppress(Exception):
-                await upgrade_service._upgrade_repo.update_status(
-                    body.staged_pack_id,
-                    "cancelled",
-                    error_code="CANCELLED",
-                    error_message="Modpack installation cancelled",
-                )
-            raise
-        except BaseException as exc:
-            with contextlib.suppress(Exception):
-                await op_service.fail_step(op.id, "INSTALL_MODPACK", error=str(exc)[:500])
-                await op_service.fail_operation(
-                    op.id,
-                    getattr(exc, "code", "INTERNAL_ERROR"),
-                    str(exc)[:500],
-                    failed_step_id="INSTALL_MODPACK",
-                )
+        except Exception as exc:
             if not isinstance(exc, ManualDownloadRequiredError):
                 with contextlib.suppress(Exception):
                     await upgrade_service._upgrade_repo.update_status(
@@ -3412,18 +3448,11 @@ async def install_modpack(
                     )
             raise
 
-    if body.async_mode:
-
-        async def _background() -> None:
-            with contextlib.suppress(BaseException):
-                await _run_install()
-
-        task = asyncio.create_task(_background(), name=f"modpack-install:{op.id}")
-        with contextlib.suppress(Exception):
-            op_service.executor.register_task(op.id, task)
-            op_service.executor.schedule_timeout_watch(op.id, op.timeout_seconds)
-        response.status_code = 202
-        return ModpackInstallResponse(
+    return await _run_upgrade_worker(
+        op_service,
+        op,
+        _run_install,
+        ModpackInstallResponse(
             server_id=server_id,
             upgrade_id=body.staged_pack_id,
             status="installing",
@@ -3431,9 +3460,10 @@ async def install_modpack(
             loader_id=plan.loader_id,
             loader_version=plan.loader_version,
             operation_id=op.id,
-        )
-
-    return await _run_install()
+        ),
+        async_mode=body.async_mode,
+        response=response,
+    )
 
 
 # ── 1-Click Safe Upgrade endpoints ──────────────────────────────────────────
@@ -3538,8 +3568,12 @@ async def plan_server_upgrade(
         src_overrides = _staged_pack_dir(layout, server_id, body.staged_pack_id) / "overrides"
         if src_overrides.is_dir():
             dst_overrides = _staged_upgrade_overrides_dir(layout, server_id, str(row_any.id))
-            dst_overrides.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            shutil.copytree(src_overrides, dst_overrides, dirs_exist_ok=True)
+            await asyncio.to_thread(
+                dst_overrides.parent.mkdir, parents=True, exist_ok=True, mode=0o700
+            )
+            await asyncio.to_thread(
+                shutil.copytree, src_overrides, dst_overrides, dirs_exist_ok=True
+            )
 
     await event_bus.publish(
         UpgradePlannedEvent(
@@ -3653,6 +3687,7 @@ async def resolve_upgrade_manual_upload(
 async def prepare_upgrade_test(
     server_id: str,
     upgrade_id: str,
+    response: Response,
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     upgrade_service: Annotated[ModpackUpgradeService, Depends(get_modpack_upgrade_service)],
     current_user: Annotated[dict, Depends(require_server_permission("server.{id}.write"))],
@@ -3666,12 +3701,16 @@ async def prepare_upgrade_test(
         extra_hosts = _server_allowlist(srv)
         server_mode = str(getattr(srv, "mode", "simple") or "simple").lower()
         raw_root: str | None = str(srv.root_path) if srv.root_path else None
-        server_provider = srv.provider
-        memory_max_mb = srv.memory_max_mb
-        cpu_cores = srv.cpu_cores
-        max_branch_runs = srv.max_concurrent_branch_runs
-        java_args = str(srv.java_args or "")
-        startup_jar = str(srv.startup_jar or "server.jar")
+        start_kwargs = {
+            "server_provider": srv.provider,
+            "allow_public_test_join": req.allow_public_test_join,
+            "requested_memory_mb": req.requested_memory_mb or srv.memory_max_mb,
+            "requested_cpu_cores": req.requested_cpu_cores or (srv.cpu_cores or None),
+            "max_concurrent_branch_runs": srv.max_concurrent_branch_runs,
+            "jvm_args": str(srv.java_args or ""),
+            "startup_jar": str(srv.startup_jar or "server.jar"),
+            "check_os_ports": req.check_os_ports,
+        }
 
     if server_mode != "advanced":
         raise ServerModeVersioningDisabledError(
@@ -3687,105 +3726,143 @@ async def prepare_upgrade_test(
     if row is None or str(row.server_id) != server_id:
         raise NotFoundError(f"Server upgrade '{upgrade_id}' not found")
 
-    target_overrides: dict[str, bytes] = {}
-    if row.plan_json:
-        plan = _install_plan_from_dict(cast(dict[str, Any], row.plan_json))
-        overrides_dir = _staged_upgrade_overrides_dir(layout, server_id, upgrade_id)
-        target_overrides = _read_override_blobs_from_dir(overrides_dir, plan)
-
-    prepared = cast(
-        Any,
-        await upgrade_service.prepare_advanced_upgrade_branch(
-            upgrade_id,
-            server_root=server_root,
-            target_overrides=target_overrides,
-            resolved_conflicts={
-                k: v.encode("utf-8") for k, v in req.resolved_conflicts.items()
-            },
-            extra_allowed_hosts=extra_hosts,
-            target_slug=req.target_slug,
+    _assert_upgrade_can_apply(row)
+    actor_id = _actor_id_from_user(current_user)
+    op_service = get_operation_service(event_bus)
+    op = await op_service.create_operation(
+        type=OperationType.PREPARE_UPGRADE_TEST.value,
+        target_id=server_id,
+        actor_id=actor_id,
+        timeout_seconds=req.timeout_seconds or _UPGRADE_TIMEOUT_SECONDS,
+        metadata={"upgrade_id": upgrade_id},
+        initial_steps=_operation_steps(
+            ("PREPARE_AND_DOWNLOAD", "Prepare and download target artifacts"),
+            ("STAGE_FILES", "Prepare the upgrade branch"),
+            ("START_TEST", "Start the test server"),
         ),
     )
-    actor_id = _actor_id_from_user(current_user)
-    await event_bus.publish(
-        UpgradeBranchPreparedEvent(
-            server_id=server_id,
-            upgrade_id=upgrade_id,
-            branch_name=str(prepared.upgrade_branch or ""),
-            target_mc=str(prepared.target_mc),
-            status=str(prepared.status),
-            commit_sha=str(prepared.target_main_sha) if prepared.target_main_sha else None,
-            actor_type="user",
-            actor_id=actor_id,
-        )
-    )
 
-    runtime_resp: StartBranchRunResponse | None = None
-    if req.start_test and str(prepared.status) != "needs_resolution":
-        start_kwargs: dict[str, Any] = {
-            "server_provider": server_provider,
-            "allow_public_test_join": req.allow_public_test_join,
-            "requested_memory_mb": req.requested_memory_mb or memory_max_mb,
-            "requested_cpu_cores": req.requested_cpu_cores or (cpu_cores or None),
-            "max_concurrent_branch_runs": max_branch_runs,
-            "jvm_args": java_args,
-            "startup_jar": startup_jar,
-            "check_os_ports": req.check_os_ports,
-        }
-        try:
-            start_res = await upgrade_service.start_advanced_upgrade_test(
+    async def _run_prepare() -> PrepareUpgradeTestResponse:
+        current_step = "PREPARE_AND_DOWNLOAD"
+        await op_service.start_step(op.id, current_step)
+
+        async def _stage(_: str) -> None:
+            nonlocal current_step
+            await _operation_checkpoint(op_service, op.id)
+            if current_step == "PREPARE_AND_DOWNLOAD":
+                await op_service.complete_step(op.id, current_step)
+                current_step = "STAGE_FILES"
+                await op_service.start_step(op.id, current_step)
+
+        async def _log(line: str) -> None:
+            await op_service.emit_log(op.id, line, step_id=current_step)
+
+        async def _progress(progress: float, context: dict[str, Any]) -> None:
+            if current_step == "PREPARE_AND_DOWNLOAD":
+                await op_service.record_step_progress(op.id, current_step, progress, context)
+
+        target_overrides: dict[str, bytes] = {}
+        if row.plan_json:
+            plan = _install_plan_from_dict(cast(dict[str, Any], row.plan_json))
+            overrides_dir = _staged_upgrade_overrides_dir(layout, server_id, upgrade_id)
+            target_overrides = await asyncio.to_thread(
+                _read_override_blobs_from_dir, overrides_dir, plan
+            )
+        prepared = cast(
+            Any,
+            await upgrade_service.prepare_advanced_upgrade_branch(
                 upgrade_id,
                 server_root=server_root,
-                start_request_kwargs=start_kwargs,
+                target_overrides=target_overrides,
+                resolved_conflicts={
+                    k: v.encode("utf-8") for k, v in req.resolved_conflicts.items()
+                },
+                extra_allowed_hosts=extra_hosts,
+                target_slug=req.target_slug,
+                on_stage=_stage,
+                on_log=_log,
+                on_progress=_progress,
+            ),
+        )
+        await _stage("STAGE_FILES")
+        await op_service.complete_step(op.id, current_step)
+        branch = str(prepared.upgrade_branch or "")
+        await event_bus.publish(
+            UpgradeBranchPreparedEvent(
+                server_id=server_id,
+                upgrade_id=upgrade_id,
+                branch_name=branch,
+                target_mc=str(prepared.target_mc),
+                status=str(prepared.status),
+                commit_sha=str(prepared.target_main_sha) if prepared.target_main_sha else None,
+                actor_type="user",
+                actor_id=actor_id,
             )
-        except Exception as exc:
-            with contextlib.suppress(Exception):
+        )
+        runtime_resp = None
+        if req.start_test and str(prepared.status) != "needs_resolution":
+            await _operation_checkpoint(op_service, op.id)
+            await op_service.start_step(op.id, "START_TEST")
+            try:
+                start_res = await upgrade_service.start_advanced_upgrade_test(
+                    upgrade_id, server_root=server_root, start_request_kwargs=start_kwargs
+                )
+            except Exception as exc:
                 await upgrade_service._upgrade_repo.update_status(
                     upgrade_id,
                     str(prepared.status),
                     error_code=getattr(exc, "code", "TEST_START_FAILED"),
                     error_message=str(exc)[:500],
                 )
-            raise
-        refreshed = await upgrade_service._upgrade_repo.get(upgrade_id)
-        if refreshed is not None:
-            prepared = refreshed
-        await event_bus.publish(
-            UpgradeTestStartedEvent(
-                server_id=server_id,
-                upgrade_id=upgrade_id,
-                branch_name=str(prepared.upgrade_branch or ""),
-                runtime_id=start_res.runtime_id,
-                data_template_id=start_res.data_template_id,
-                actor_type="user",
-                actor_id=actor_id,
+                raise
+            prepared = await upgrade_service._upgrade_repo.get(upgrade_id) or prepared
+            await event_bus.publish(
+                UpgradeTestStartedEvent(
+                    server_id=server_id,
+                    upgrade_id=upgrade_id,
+                    branch_name=branch,
+                    runtime_id=start_res.runtime_id,
+                    data_template_id=start_res.data_template_id,
+                    actor_type="user",
+                    actor_id=actor_id,
+                )
             )
-        )
-        if start_res.port_set is None:
-            raise InfrastructureError("Port set unavailable for branch runtime")
-        port_data = (
-            start_res.port_set.to_dict()
-            if hasattr(start_res.port_set, "to_dict")
-            else dict(cast(Any, start_res.port_set))
-        )
-        runtime_resp = StartBranchRunResponse(
-            runtime_id=start_res.runtime_id,
-            server_id=server_id,
-            branch_name=str(prepared.upgrade_branch or ""),
-            commit_sha=start_res.commit_sha,
-            container_name=start_res.container_name,
-            container_id=start_res.container_id,
-            port_set=PortSetSchema(**port_data),
-            data_template_id=start_res.data_template_id,
-            allow_public_test_join=start_res.allow_public_test_join,
-            uncommitted_changes_warning=start_res.uncommitted_changes_warning,
-            memory_max_mb=start_res.memory_max_mb,
-            cpu_cores=start_res.cpu_cores,
+            if start_res.port_set is None:
+                raise InfrastructureError("Port set unavailable for branch runtime")
+            port_data = (
+                start_res.port_set.to_dict()
+                if hasattr(start_res.port_set, "to_dict")
+                else dict(cast(Any, start_res.port_set))
+            )
+            runtime_resp = StartBranchRunResponse(
+                runtime_id=start_res.runtime_id,
+                server_id=server_id,
+                branch_name=branch,
+                commit_sha=start_res.commit_sha,
+                container_name=start_res.container_name,
+                container_id=start_res.container_id,
+                port_set=PortSetSchema(**port_data),
+                data_template_id=start_res.data_template_id,
+                allow_public_test_join=start_res.allow_public_test_join,
+                uncommitted_changes_warning=start_res.uncommitted_changes_warning,
+                memory_max_mb=start_res.memory_max_mb,
+                cpu_cores=start_res.cpu_cores,
+            )
+            await op_service.complete_step(op.id, "START_TEST")
+        else:
+            await op_service.skip_step(op.id, "START_TEST", message="No test server was started.")
+        await op_service.complete_operation(op.id)
+        return PrepareUpgradeTestResponse(
+            upgrade=_upgrade_to_response(prepared), runtime=runtime_resp, operation_id=op.id
         )
 
-    return PrepareUpgradeTestResponse(
-        upgrade=_upgrade_to_response(prepared),
-        runtime=runtime_resp,
+    return await _run_upgrade_worker(
+        op_service,
+        op,
+        _run_prepare,
+        PrepareUpgradeTestResponse(upgrade=_upgrade_to_response(row), operation_id=op.id),
+        async_mode=req.async_mode,
+        response=response,
     )
 
 
@@ -3885,6 +3962,7 @@ async def apply_server_upgrade(
     row = cast(Any, await upgrade_service._upgrade_repo.get(upgrade_id))
     if row is None or str(row.server_id) != server_id:
         raise NotFoundError(f"Server upgrade '{upgrade_id}' not found")
+    _assert_upgrade_can_apply(row)
     branch_policy = extract_upgrade_branch_policy(row.matrix_json)
     targets_main = bool(branch_policy["targets_main"])
     in_place_branch_upgrade = bool(branch_policy["in_place"])
@@ -3892,57 +3970,23 @@ async def apply_server_upgrade(
     actor_id = _actor_id_from_user(current_user)
     op_service = get_operation_service(event_bus)
     is_branch_scoped_upgrade = server_mode == "advanced" and not targets_main
+    download_stage = ("PREPARE_AND_DOWNLOAD", "Download target server core, loader & addons")
     if is_branch_scoped_upgrade:
-        upgrade_steps = [
-            {
-                "step_id": "PREPARE_AND_DOWNLOAD",
-                "sequence": 1,
-                "message_key": "Downloading target server core, runtime cache & addons",
-            },
-            {
-                "step_id": "STAGE_FILES",
-                "sequence": 2,
-                "message_key": "Updating branch lockfile, configs & committing",
-            },
-            {
-                "step_id": "HEALTH_GATE",
-                "sequence": 3,
-                "message_key": "Booting isolated branch container & verifying readiness",
-            },
-            {
-                "step_id": "FINALIZE",
-                "sequence": 4,
-                "message_key": "Finalizing branch version change",
-            },
-        ]
+        upgrade_steps = _operation_steps(
+            download_stage,
+            ("STAGE_FILES", "Update branch lockfile and configs"),
+            ("HEALTH_GATE", "Verify the isolated test server"),
+            ("FINALIZE", "Finalize branch version change"),
+        )
     else:
-        upgrade_steps = [
-            {
-                "step_id": "PREPARE_AND_DOWNLOAD",
-                "sequence": 1,
-                "message_key": "Preparing backup & downloading target artifacts",
-            },
-            {
-                "step_id": "STAGE_FILES",
-                "sequence": 2,
-                "message_key": "Staging new server core, plugins & configs",
-            },
-            {
-                "step_id": "SWAP_LIVE_TREE",
-                "sequence": 3,
-                "message_key": "Swapping live tree safely",
-            },
-            {
-                "step_id": "HEALTH_GATE",
-                "sequence": 4,
-                "message_key": "Booting server & running 5-check Health Gate",
-            },
-            {
-                "step_id": "FINALIZE",
-                "sequence": 5,
-                "message_key": "Finalizing version change",
-            },
-        ]
+        upgrade_steps = _operation_steps(
+            download_stage,
+            ("BACKUP_AND_MERGE", "Back up the server and merge changes"),
+            ("STAGE_FILES", "Stage server core, plugins & configs"),
+            ("SWAP_LIVE_TREE", "Swap live files"),
+            ("HEALTH_GATE", "Verify server health"),
+            ("FINALIZE", "Finalize version change"),
+        )
     boot_timeout_val = int(getattr(server, "health_gate_boot_timeout_seconds", 300) or 300)
     effective_run_health_gate = True if targets_main else bool(req.run_health_gate)
     op_metadata: dict[str, Any] = {
@@ -3962,17 +4006,9 @@ async def apply_server_upgrade(
         target_type="server",
         target_id=server_id,
         actor_id=actor_id,
-        timeout_seconds=max(600, boot_timeout_val + 300),
+        timeout_seconds=req.timeout_seconds or _UPGRADE_TIMEOUT_SECONDS,
         metadata=op_metadata,
         initial_steps=upgrade_steps,
-    )
-    row = cast(
-        Any,
-        await upgrade_service._upgrade_repo.update_status(
-            upgrade_id,
-            "applying" if req.async_mode else str(row.status),
-            operation_id=op.id,
-        ),
     )
 
     async def _set_server_runtime_identity(mc_ver: str, loader_id: str) -> None:
@@ -3999,6 +4035,7 @@ async def apply_server_upgrade(
             await session.commit()
 
     stage_log_messages: dict[str, str] = {
+        "BACKUP_AND_MERGE": "Preparing backup and merging version changes...",
         "STAGE_FILES": "Staging server core, plugins & configs...",
         "SWAP_LIVE_TREE": "Swapping live directory atomically...",
         "HEALTH_GATE": (
@@ -4011,7 +4048,17 @@ async def apply_server_upgrade(
     async def _run_apply() -> ServerUpgradeResponse:
         current_step_id = "PREPARE_AND_DOWNLOAD"
         identity_updated = False
-        await op_service.start_step(op.id, "PREPARE_AND_DOWNLOAD")
+        test_branch: str | None = None
+        health_gate: UpgradeHealthGateEvaluator | None = None
+        latest = await upgrade_service._upgrade_repo.get(upgrade_id)
+        if latest is None:
+            raise NotFoundError(f"Server upgrade '{upgrade_id}' no longer exists")
+        _assert_upgrade_can_apply(latest)
+        original_status = str(latest.status)
+        await upgrade_service._upgrade_repo.update_status(
+            upgrade_id, "applying", operation_id=op.id
+        )
+        await op_service.start_step(op.id, current_step_id)
 
         async def _emit_log(message: str, *, level: str = "info") -> None:
             with contextlib.suppress(Exception):
@@ -4022,28 +4069,52 @@ async def apply_server_upgrade(
         async def _record_prepare_progress(
             progress: float, context: dict[str, Any]
         ) -> None:
+            if current_step_id != "PREPARE_AND_DOWNLOAD":
+                return
+            await _operation_checkpoint(op_service, op.id)
             with contextlib.suppress(Exception):
                 await op_service.record_step_progress(
                     op.id, "PREPARE_AND_DOWNLOAD", progress, context
                 )
 
+        async def _record_backup_progress(progress: float, context: dict[str, Any]) -> None:
+            if current_step_id == "BACKUP_AND_MERGE":
+                await op_service.record_step_progress(op.id, current_step_id, progress, context)
+
         async def _record_health_checks(
             checks: list[dict[str, Any]], progress: float
         ) -> None:
+            if current_step_id != "HEALTH_GATE":
+                return
             with contextlib.suppress(Exception):
                 await op_service.record_step_progress(
                     op.id, "HEALTH_GATE", progress, {"checks": checks}
                 )
 
-        async def _advance_stage(next_step_id: str) -> None:
+        async def _advance_stage(
+            next_step_id: str, *, skipped_health_checks: list[dict[str, Any]] | None = None
+        ) -> None:
             nonlocal current_step_id, identity_updated
+            await _operation_checkpoint(op_service, op.id)
             if next_step_id == current_step_id:
                 return
-            with contextlib.suppress(Exception):
-                await op_service.complete_step(op.id, current_step_id)
+            if current_step_id == "HEALTH_GATE":
+                result = getattr(health_gate, "last_result", None)
+                if result is not None and result.warnings:
+                    await op_service.record_step_progress(
+                        op.id, current_step_id, 1.0,
+                        {"checks": list(result.checks), "warnings": list(result.warnings)},
+                    )
+            await op_service.complete_step(op.id, current_step_id)
+            if next_step_id == "FINALIZE" and current_step_id != "HEALTH_GATE":
+                await op_service.skip_step(
+                    op.id,
+                    "HEALTH_GATE",
+                    message="Health Gate not run.",
+                    context={"checks": skipped_health_checks} if skipped_health_checks else None,
+                )
             current_step_id = next_step_id
-            with contextlib.suppress(Exception):
-                await op_service.start_step(op.id, next_step_id)
+            await op_service.start_step(op.id, next_step_id)
             if next_step_id == "HEALTH_GATE" and not identity_updated and targets_main:
                 # Reflect target MC/loader right before Health Gate boot so Docker
                 # selects the exact target Java runtime (e.g. Java 21 or Java 25).
@@ -4054,6 +4125,17 @@ async def apply_server_upgrade(
             stage_msg = stage_log_messages.get(next_step_id)
             if stage_msg:
                 await _emit_log(stage_msg)
+
+        async def _complete_with_conflicts() -> None:
+            await op_service.complete_step(op.id, current_step_id)
+            sequence = next(
+                step["sequence"] for step in upgrade_steps if step["step_id"] == current_step_id
+            )
+            for step in upgrade_steps[sequence:]:
+                await op_service.skip_step(
+                    op.id, step["step_id"], message="Waiting for conflict resolution."
+                )
+            await op_service.complete_operation(op.id)
 
         try:
             target_label = f"{str(row.target_loader_id).capitalize()} {row.target_mc}"
@@ -4163,8 +4245,7 @@ async def apply_server_upgrade(
                     )
                 )
                 if str(prepared_any.status) == "needs_resolution":
-                    await op_service.complete_step(op.id, current_step_id)
-                    await op_service.complete_operation(op.id)
+                    await _complete_with_conflicts()
                     return _upgrade_to_response(prepared_any)
 
                 await _advance_stage("STAGE_FILES")
@@ -4178,17 +4259,6 @@ async def apply_server_upgrade(
                             "detail": "Skipped by user",
                         }
                     ]
-                    with contextlib.suppress(Exception):
-                        await op_service.complete_step(
-                            op.id,
-                            "HEALTH_GATE",
-                            context={
-                                "branch": target_branch,
-                                "skipped": True,
-                                "reason": "Skipped by user",
-                                "checks": list(branch_checks),
-                            },
-                        )
                     await _emit_log(
                         f"Branch '{target_branch}' Health Gate skipped by user."
                     )
@@ -4222,6 +4292,7 @@ async def apply_server_upgrade(
                         "startup_jar": startup_jar,
                         "check_os_ports": True,
                     }
+                    test_branch = target_branch
                     start_res = await upgrade_service.start_advanced_upgrade_test(
                         upgrade_id,
                         server_root=server_root,
@@ -4319,7 +4390,10 @@ async def apply_server_upgrade(
                             {"branch": target_branch, "checks": list(branch_checks)},
                         )
 
-                await _advance_stage("FINALIZE")
+                await _advance_stage(
+                    "FINALIZE",
+                    skipped_health_checks=branch_checks if not effective_run_health_gate else None,
+                )
                 latest_row = await upgrade_service._upgrade_repo.get(upgrade_id)
                 enriched_ok = dict(
                     getattr(latest_row, "matrix_json", None)
@@ -4335,7 +4409,9 @@ async def apply_server_upgrade(
                         "confirmed",
                         confirmed_at=_utcnow(),
                         pinned_until_confirm=False,
-                        health_gate_passed=True,
+                        health_gate_passed=bool(
+                            branch_checks and branch_checks[0]["status"] == "passed"
+                        ),
                         matrix_json=enriched_ok,
                         error_code=None,
                         error_message=None,
@@ -4351,29 +4427,33 @@ async def apply_server_upgrade(
 
             if server_mode == "advanced":
                 if (
-                    not row.upgrade_branch
-                    or str(row.status) == "needs_resolution"
+                    not latest.upgrade_branch
+                    or original_status == "needs_resolution"
                     or resolved_bytes
                 ):
                     await _emit_log("Preparing isolated upgrade branch...")
                     try:
-                        await upgrade_service.prepare_advanced_upgrade_branch(
+                        prepared = await upgrade_service.prepare_advanced_upgrade_branch(
                             upgrade_id,
                             server_root=server_root,
                             target_overrides=target_overrides,
                             resolved_conflicts=resolved_bytes,
                             extra_allowed_hosts=extra_hosts,
+                            on_stage=_advance_stage,
                             on_log=_emit_log,
                             on_progress=_record_prepare_progress,
                         )
                     except TypeError:
-                        await upgrade_service.prepare_advanced_upgrade_branch(
+                        prepared = await upgrade_service.prepare_advanced_upgrade_branch(
                             upgrade_id,
                             server_root=server_root,
                             target_overrides=target_overrides,
                             resolved_conflicts=resolved_bytes,
                             extra_allowed_hosts=extra_hosts,
                         )
+                    if str(prepared.status) == "needs_resolution":
+                        await _complete_with_conflicts()
+                        return _upgrade_to_response(prepared)
                 try:
                     res = await upgrade_service.apply_advanced_upgrade_to_live(
                         upgrade_id,
@@ -4382,6 +4462,7 @@ async def apply_server_upgrade(
                         health_gate=health_gate,
                         on_stage=_advance_stage,
                         on_log=_emit_log,
+                        on_backup_progress=_record_backup_progress,
                     )
                 except TypeError:
                     res = await upgrade_service.apply_advanced_upgrade_to_live(
@@ -4396,7 +4477,7 @@ async def apply_server_upgrade(
                     _read_panel_properties,
                 )
 
-                live_panel_props = _read_panel_properties(Path(server_root))
+                live_panel_props = await asyncio.to_thread(_read_panel_properties, server_root)
                 try:
                     res = await upgrade_service.execute_simple_upgrade(
                         upgrade_id,
@@ -4411,6 +4492,7 @@ async def apply_server_upgrade(
                         on_stage=_advance_stage,
                         on_log=_emit_log,
                         on_progress=_record_prepare_progress,
+                        on_backup_progress=_record_backup_progress,
                     )
                 except TypeError:
                     res = await upgrade_service.execute_simple_upgrade(
@@ -4447,16 +4529,6 @@ async def apply_server_upgrade(
                         str(updated.status),
                         matrix_json=enriched_matrix,
                     )
-                    if last_gate_res.warnings:
-                        await op_service.record_step_progress(
-                            op.id,
-                            "HEALTH_GATE",
-                            1.0,
-                            {
-                                "checks": list(last_gate_res.checks),
-                                "warnings": list(last_gate_res.warnings),
-                            },
-                        )
 
             if res.rolled_back:
                 if identity_updated:
@@ -4518,30 +4590,37 @@ async def apply_server_upgrade(
             await op_service.complete_operation(op.id)
             return _upgrade_to_response(updated)
         except asyncio.CancelledError:
-            if identity_updated:
+            op_state = await op_service.get_operation(op.id)
+            latest = await upgrade_service._upgrade_repo.get(upgrade_id)
+            if (
+                targets_main
+                and latest is not None
+                and str(latest.status) == "active_pinned"
+                and latest.operation_id == op.id
+                and op_state.status != OperationStatus.COMPLETED
+            ):
+                try:
+                    await upgrade_service.emergency_rollback_upgrade(
+                        upgrade_id,
+                        refresh_service=await refresh_factory(server_id),
+                        reason="Upgrade interrupted before finalization",
+                    )
+                except Exception:
+                    logger.exception("Could not roll back interrupted upgrade %s", upgrade_id)
+            elif identity_updated:
                 with contextlib.suppress(Exception):
                     await _set_server_runtime_identity(orig_mc, orig_loader)
-            with contextlib.suppress(Exception):
-                await op_service.emit_log(
-                    op.id,
-                    "Upgrade cancelled by operator.",
-                    level="warning",
-                    step_id=current_step_id,
-                )
-            with contextlib.suppress(Exception):
-                current_row = await upgrade_service._upgrade_repo.get(upgrade_id)
-                if current_row is not None and str(current_row.status) == "applying":
-                    next_status = "planned" if not current_row.journal_id else "cancelled"
-                    await upgrade_service._upgrade_repo.update_status(
-                        upgrade_id,
-                        next_status,
-                        error_code=None,
-                        error_message="Upgrade cancelled by operator",
+            if test_branch is not None and upgrade_service._branch_runtime_service is not None:
+                with contextlib.suppress(Exception):
+                    await upgrade_service._branch_runtime_service.stop_branch_runtime(
+                        server_id, server_root, test_branch
                     )
-            with contextlib.suppress(Exception):
-                await op_service.confirm_cancellation(op.id)
             raise
-        except BaseException as exc:
+        except Exception as exc:
+            latest = await upgrade_service._upgrade_repo.get(upgrade_id)
+            if latest is not None and str(latest.status) == "needs_resolution":
+                await _complete_with_conflicts()
+                raise
             if identity_updated:
                 with contextlib.suppress(Exception):
                     await _set_server_runtime_identity(orig_mc, orig_loader)
@@ -4559,29 +4638,20 @@ async def apply_server_upgrade(
                     error_code=str(getattr(exc, "code", "INTERNAL_ERROR"))[:64],
                     error_message=str(exc)[:512],
                 )
-                await op_service.fail_step(op.id, current_step_id, error=str(exc)[:500])
-                await op_service.fail_operation(
-                    op.id,
-                    getattr(exc, "code", "INTERNAL_ERROR"),
-                    str(exc)[:500],
-                    failed_step_id=current_step_id,
-                )
+                if test_branch is not None and upgrade_service._branch_runtime_service is not None:
+                    await upgrade_service._branch_runtime_service.stop_branch_runtime(
+                        server_id, server_root, test_branch
+                    )
             raise
 
-    if req.async_mode:
-
-        async def _background() -> None:
-            with contextlib.suppress(BaseException):
-                await _run_apply()
-
-        task = asyncio.create_task(_background(), name=f"server-upgrade:{op.id}")
-        with contextlib.suppress(Exception):
-            op_service.executor.register_task(op.id, task)
-            op_service.executor.schedule_timeout_watch(op.id, op.timeout_seconds)
-        response.status_code = 202
-        return _upgrade_to_response(row)
-
-    return await _run_apply()
+    return await _run_upgrade_worker(
+        op_service,
+        op,
+        _run_apply,
+        _upgrade_to_response(row).model_copy(update={"status": "applying", "operation_id": op.id}),
+        async_mode=req.async_mode,
+        response=response,
+    )
 
 
 @server_p55_router.post(
@@ -4634,6 +4704,7 @@ async def confirm_server_upgrade(
 async def rollback_server_upgrade(
     server_id: str,
     upgrade_id: str,
+    response: Response,
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     upgrade_service: Annotated[ModpackUpgradeService, Depends(get_modpack_upgrade_service)],
     refresh_factory: Annotated[
@@ -4652,48 +4723,91 @@ async def rollback_server_upgrade(
     if row is None or str(row.server_id) != server_id:
         raise NotFoundError(f"Server upgrade '{upgrade_id}' not found")
 
-    row_status = str(row.status)
-    is_pre_apply_draft = row_status in DISCARDABLE_PRE_APPLY_STATUSES
-    had_journal = bool(row.journal_id) and not is_pre_apply_draft
-    if row_status == "applying" and row.operation_id:
-        with contextlib.suppress(Exception):
-            await get_operation_service(event_bus).request_cancellation(str(row.operation_id))
-    refresh_service = None if is_pre_apply_draft else await refresh_factory(server_id)
-    await upgrade_service.emergency_rollback_upgrade(
-        upgrade_id,
-        refresh_service=refresh_service,
-        reason=req.reason,
-    )
-    updated = cast(Any, await upgrade_service._upgrade_repo.get(upgrade_id))
-    if updated is None:
-        raise NotFoundError(f"Server upgrade '{upgrade_id}' not found")
-
-    rollback_policy = extract_upgrade_branch_policy(
-        getattr(updated, "matrix_json", None)
-    )
-    if (
-        had_journal
-        and bool(rollback_policy["targets_main"])
-        and bool(updated.source_mc)
-        and bool(updated.source_loader_id)
+    op_service = get_operation_service(event_bus)
+    if str(row.status) == "applying" or (
+        row.operation_id and op_service.executor.has_live_task(str(row.operation_id))
     ):
-        async with database.session_factory() as session:
-            srv = await _load_server(session, server_id)
-            writable_srv = cast(Any, srv)
-            writable_srv.minecraft_version = str(updated.source_mc)
-            writable_srv.server_type = str(updated.source_loader_id)
-            await session.commit()
-
-    await event_bus.publish(
-        UpgradeRolledBackEvent(
-            server_id=server_id,
-            upgrade_id=upgrade_id,
-            target_mc=str(updated.target_mc),
-            journal_id=str(updated.journal_id) if updated.journal_id else None,
-            reason=str(updated.error_message or req.reason),
-            automatic=False,
-            actor_type="user",
-            actor_id=_actor_id_from_user(current_user),
+        raise ConflictError(
+            "Cancel the active upgrade and wait for it to stop before rolling back."
         )
+
+    actor_id = _actor_id_from_user(current_user)
+    op = await op_service.create_operation(
+        type=OperationType.ROLLBACK_UPGRADE.value,
+        target_id=server_id,
+        actor_id=actor_id,
+        timeout_seconds=req.timeout_seconds or _UPGRADE_TIMEOUT_SECONDS,
+        metadata={"upgrade_id": upgrade_id, "run_health_gate": req.run_health_gate},
+        initial_steps=ROLLBACK_STEPS,
     )
-    return _upgrade_to_response(updated)
+
+    async def _run_rollback() -> ServerUpgradeResponse:
+        current_step = "SWAP_LIVE_TREE"
+        await op_service.start_step(op.id, current_step)
+
+        async def _stage(next_step: str) -> None:
+            nonlocal current_step
+            await _operation_checkpoint(op_service, op.id)
+            if next_step == current_step:
+                return
+            await op_service.complete_step(op.id, current_step)
+            if next_step == "FINALIZE" and current_step != "HEALTH_GATE":
+                await op_service.skip_step(op.id, "HEALTH_GATE", message="Health Gate not run.")
+            current_step = next_step
+            await op_service.start_step(op.id, current_step)
+
+        latest = await upgrade_service._upgrade_repo.get(upgrade_id)
+        if latest is None:
+            raise NotFoundError(f"Server upgrade '{upgrade_id}' not found")
+        is_draft = str(latest.status) in DISCARDABLE_PRE_APPLY_STATUSES
+        had_journal = bool(latest.journal_id) and not is_draft
+        refresh_service = None if is_draft else await refresh_factory(server_id)
+        await upgrade_service.emergency_rollback_upgrade(
+            upgrade_id,
+            refresh_service=refresh_service,
+            reason=req.reason,
+            run_health_gate=req.run_health_gate,
+            on_stage=_stage,
+        )
+        await _stage("FINALIZE")
+        updated = await upgrade_service._upgrade_repo.get(upgrade_id)
+        if updated is None:
+            raise NotFoundError(f"Server upgrade '{upgrade_id}' not found")
+
+        policy = extract_upgrade_branch_policy(updated.matrix_json)
+        if (
+            had_journal
+            and policy["targets_main"]
+            and updated.source_mc
+            and updated.source_loader_id
+        ):
+            async with database.session_factory() as session:
+                srv = cast(Any, await _load_server(session, server_id))
+                srv.minecraft_version = str(updated.source_mc)
+                srv.server_type = str(updated.source_loader_id)
+                await session.commit()
+
+        await event_bus.publish(
+            UpgradeRolledBackEvent(
+                server_id=server_id,
+                upgrade_id=upgrade_id,
+                target_mc=str(updated.target_mc),
+                journal_id=str(updated.journal_id) if updated.journal_id else None,
+                reason=str(updated.error_message or req.reason),
+                automatic=False,
+                actor_type="user",
+                actor_id=actor_id,
+            )
+        )
+        await op_service.complete_step(op.id, current_step)
+        await op_service.complete_operation(op.id)
+        return _upgrade_to_response(updated).model_copy(update={"operation_id": op.id})
+
+    return await _run_upgrade_worker(
+        op_service,
+        op,
+        _run_rollback,
+        _upgrade_to_response(row).model_copy(update={"operation_id": op.id}),
+        async_mode=req.async_mode,
+        response=response,
+    )

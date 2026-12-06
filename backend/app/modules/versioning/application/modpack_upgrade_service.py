@@ -25,6 +25,7 @@ import shutil
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -72,6 +73,8 @@ from app.modules.versioning.application.refresh_orchestrator import (
     LiveRefreshResult,
     LiveRefreshService,
     RollbackResult,
+    _finish_before_cancelling,
+    run_thread_shielded,
 )
 from app.modules.versioning.application.upgrade_health_gate import (
     UpgradeHealthGateEvaluator,
@@ -117,7 +120,7 @@ from app.modules.versioning.infrastructure.git_merge import GitMergeService
 from app.modules.versioning.infrastructure.git_repository import validate_server_root
 from app.modules.versioning.infrastructure.git_save_commit import GitSaveCommitService
 from app.modules.versioning.infrastructure.lec_builder import LecBuilder
-from app.modules.versioning.infrastructure.lec_store import LecStore
+from app.modules.versioning.infrastructure.lec_store import LecEntryMetadata, LecStore
 from app.modules.versioning.infrastructure.models import (
     ServerBranchModel,
     ServerDataTemplateModel,
@@ -430,6 +433,7 @@ class SimpleStagingExporter:
         deleted_class_b: Iterable[str] = (),
         cas: ArtifactCas | None = None,
         lec_store: LecStore | None = None,
+        verified_lec: LecEntryMetadata | None = None,
         panel_properties: Mapping[str, str] | None = None,
         jvm_args: str = "",
         secrets: Mapping[str, str] | None = None,
@@ -440,6 +444,7 @@ class SimpleStagingExporter:
         self._deleted_class_b = frozenset(deleted_class_b)
         self._cas = cas or ArtifactCas(layout.cas)
         self._lec_store = lec_store or LecStore(layout)
+        self._verified_lec = verified_lec
         self._panel_properties = dict(panel_properties or {})
         self._jvm_args = jvm_args
         self._secrets = dict(secrets or {})
@@ -490,7 +495,7 @@ class SimpleStagingExporter:
             # Step 4: attach target LEC (st_nlink == 1)
             if self._target_lockfile.lec is not None:
                 self._lec_store.attach_to_target(
-                    self._target_lockfile.lec.key, destination
+                    self._target_lockfile.lec.key, destination, verified=self._verified_lec
                 )
 
             # Step 5: inject Class D LAST (eula.txt, user_jvm_args.txt, panel properties, secrets)
@@ -750,9 +755,27 @@ class ModpackUpgradeService:
         )
         self._download_to_cas = download_to_cas
 
-    def _read_cas_bytes(self, digest: str) -> bytes:
+    def _cas_file_details(
+        self, digest: str, sha512: str | None, sha1: str | None, size: int | None
+    ) -> tuple[str, str, int]:
+        if sha512 is not None and sha1 is not None and size is not None:
+            return sha512, sha1, size
         with self._cas.open_blob(digest) as fh:
-            return fh.read()
+            if size is None:
+                size = os.fstat(fh.fileno()).st_size
+            h512 = hashlib.sha512() if sha512 is None else None
+            h1 = hashlib.sha1() if sha1 is None else None
+            if h512 is not None or h1 is not None:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    if h512 is not None:
+                        h512.update(chunk)
+                    if h1 is not None:
+                        h1.update(chunk)
+        return (
+            h512.hexdigest() if h512 is not None else cast(str, sha512),
+            h1.hexdigest() if h1 is not None else cast(str, sha1),
+            size,
+        )
 
     async def _require_upgrade(self, upgrade_id: str) -> Any:
         upgrade = await self._upgrade_repo.get(upgrade_id)
@@ -845,8 +868,8 @@ class ModpackUpgradeService:
         branch_name: str,
     ) -> bool:
         if server_root is not None:
-            git_info = self._git_branch_service.get_branch(
-                server_id, server_root, branch_name
+            git_info = await asyncio.to_thread(
+                self._git_branch_service.get_branch, server_id, server_root, branch_name
             )
             if git_info is not None and getattr(git_info, "worktree_locked", False):
                 return True
@@ -914,8 +937,8 @@ class ModpackUpgradeService:
             source_branch = (branch or "main").strip() or "main"
             if source_branch != "main":
                 if server_root is not None:
-                    git_info = self._git_branch_service.get_branch(
-                        segment, server_root, source_branch
+                    git_info = await asyncio.to_thread(
+                        self._git_branch_service.get_branch, segment, server_root, source_branch
                     )
                     if git_info is None:
                         raise NotFoundError(
@@ -935,14 +958,14 @@ class ModpackUpgradeService:
                     await ensure_baseline_fn(segment)
                 else:
                     await ensure_simple_baseline_lockfile(segment, reconcile_addons=True)
-                current_lockfile = self._lockfile_service.read(segment)
+                current_lockfile = await asyncio.to_thread(self._lockfile_service.read, segment)
                 if current_lockfile is None:
                     raise NotFoundError(
                         f"Authoritative host lockfile missing for Simple server '{segment}'"
                     )
             else:
-                current_lockfile = self._read_branch_lockfile(
-                    segment, server_root, source_branch
+                current_lockfile = await asyncio.to_thread(
+                    self._read_branch_lockfile, segment, server_root, source_branch
                 )
 
         matrix = await build_compatibility_matrix(
@@ -1061,10 +1084,13 @@ class ModpackUpgradeService:
         policy = extract_upgrade_branch_policy(upgrade.matrix_json)
         if current_lockfile is None:
             if upgrade.mode == "simple":
-                current_lockfile = self._lockfile_service.read(upgrade.server_id)
+                current_lockfile = await asyncio.to_thread(
+                    self._lockfile_service.read, upgrade.server_id
+                )
             else:
-                current_lockfile = self._read_branch_lockfile(
-                    upgrade.server_id, server_root, policy["source_branch"]
+                current_lockfile = await asyncio.to_thread(
+                    self._read_branch_lockfile, upgrade.server_id, server_root,
+                    policy["source_branch"],
                 )
         if current_lockfile is None:
             raise NotFoundError(
@@ -1133,7 +1159,7 @@ class ModpackUpgradeService:
         target_loader: LoaderRef | None = None,
         on_log: Callable[[str], Awaitable[None]] | None = None,
         on_progress: Callable[[float, dict[str, Any]], Awaitable[None]] | None = None,
-    ) -> list[LockfileFile]:
+    ) -> tuple[list[LockfileFile], LecEntryMetadata | None]:
         current_by_path = {f.path: f for f in current_lockfile.files}
         plan_by_path = {f.path: f for f in plan.files} if plan is not None else {}
         target_files: list[LockfileFile] = []
@@ -1267,7 +1293,7 @@ class ModpackUpgradeService:
                 in (MatrixStatus.UNCHANGED, MatrixStatus.WARNING_UNRESOLVED_CARRIED)
                 or getattr(entry, "kept_by_operator", False)
             ) and cur_file is not None:
-                if not self._cas.has(cur_file.sha256):
+                if not await asyncio.to_thread(self._cas.has, cur_file.sha256):
                     raise ValidationError(
                         f"Current CAS blob missing for '{cur_file.path}'",
                         field="cas",
@@ -1282,12 +1308,14 @@ class ModpackUpgradeService:
                 continue
 
             if entry.download_url:
-                if entry.target_sha256 and self._cas.has(entry.target_sha256):
-                    blob = await asyncio.to_thread(self._read_cas_bytes, entry.target_sha256)
+                if entry.target_sha256 and await asyncio.to_thread(
+                    self._cas.has, entry.target_sha256
+                ):
                     sha256 = entry.target_sha256
-                    sha512 = entry.target_sha512 or hashlib.sha512(blob).hexdigest()
-                    sha1 = entry.target_sha1 or hashlib.sha1(blob).hexdigest()
-                    size = entry.target_size if entry.target_size is not None else len(blob)
+                    sha512, sha1, size = await asyncio.to_thread(
+                        self._cas_file_details, sha256, entry.target_sha512, entry.target_sha1,
+                        entry.target_size,
+                    )
                     if art_item is not None:
                         art_item["status"] = "cached"
                         art_item["progress_pct"] = 100
@@ -1345,17 +1373,19 @@ class ModpackUpgradeService:
                         art_item["bytes_done"] = size
                         art_item["bytes_total"] = size
                         await _emit_artifact_progress()
-            elif entry.target_sha256 and self._cas.has(entry.target_sha256):
-                blob = await asyncio.to_thread(self._read_cas_bytes, entry.target_sha256)
+            elif entry.target_sha256 and await asyncio.to_thread(
+                self._cas.has, entry.target_sha256
+            ):
                 sha256 = entry.target_sha256
-                sha512 = entry.target_sha512 or hashlib.sha512(blob).hexdigest()
-                sha1 = entry.target_sha1 or hashlib.sha1(blob).hexdigest()
-                size = entry.target_size if entry.target_size is not None else len(blob)
+                sha512, sha1, size = await asyncio.to_thread(
+                    self._cas_file_details, sha256, entry.target_sha512, entry.target_sha1,
+                    entry.target_size,
+                )
                 if art_item is not None:
                     art_item["status"] = "cached"
                     art_item["progress_pct"] = 100
                     await _emit_artifact_progress()
-            elif cur_file is not None and self._cas.has(cur_file.sha256):
+            elif cur_file is not None and await asyncio.to_thread(self._cas.has, cur_file.sha256):
                 sha256 = cur_file.sha256
                 sha512 = cur_file.sha512
                 sha1 = cur_file.sha1
@@ -1414,27 +1444,30 @@ class ModpackUpgradeService:
 
         target_lec_key = await _normalize_target_lec_key(target_lec_key)
         lec_item = artifact_by_key.get("lec")
-        if target_lec_key and not self._lec_store.is_ready(target_lec_key):
-            if self._lec_builder is not None:
+        verified_lec = None
+        if target_lec_key:
+            try:
+                verified_lec = await asyncio.to_thread(self._lec_store.verify_entry, target_lec_key)
+            except (LecMissingError, ValidationError, OSError):
+                if self._lec_builder is None:
+                    raise LecMissingError(lec_key=target_lec_key) from None
+            if verified_lec is None:
                 if lec_item is not None:
                     lec_item["status"] = "patching"
                     lec_item["progress_pct"] = 25
                     await _emit_artifact_progress()
                 if on_log is not None:
                     await on_log(f"Patching runtime cache for {target_lec_key}...")
-                try:
-                    await self._lec_builder.ensure_lec(target_lec_key, on_log=on_log)
-                except TypeError:
-                    await self._lec_builder.ensure_lec(target_lec_key)
-            if not self._lec_store.is_ready(target_lec_key):
-                raise LecMissingError(lec_key=target_lec_key)
+                assert self._lec_builder is not None
+                built = await self._lec_builder.ensure_lec(target_lec_key, on_log=on_log)
+                verified_lec = built.metadata
+                if verified_lec.lec_key != target_lec_key:
+                    raise LecMissingError(lec_key=target_lec_key)
+                state = "ready"
+            else:
+                state = "cached"
             if lec_item is not None:
-                lec_item["status"] = "ready"
-                lec_item["progress_pct"] = 100
-                await _emit_artifact_progress()
-        elif target_lec_key:
-            if lec_item is not None:
-                lec_item["status"] = "cached"
+                lec_item["status"] = state
                 lec_item["progress_pct"] = 100
                 await _emit_artifact_progress()
             if on_log is not None:
@@ -1480,7 +1513,7 @@ class ModpackUpgradeService:
             await _emit_artifact_progress()
 
         target_files.sort(key=lambda item: item.path)
-        return target_files
+        return target_files, verified_lec
 
     async def _ensure_target_server_jar(
         self,
@@ -1658,11 +1691,11 @@ class ModpackUpgradeService:
         in_place = bool(policy["in_place"])
 
         plan = _install_plan_from_dict(upgrade.plan_json) if upgrade.plan_json else None
-        current_lockfile = self._read_branch_lockfile(
-            upgrade.server_id, server_root, source_branch
+        current_lockfile = await asyncio.to_thread(
+            self._read_branch_lockfile, upgrade.server_id, server_root, source_branch
         )
 
-        target_files = await self._ensure_cas_and_lec(
+        target_files, _ = await self._ensure_cas_and_lec(
             matrix,
             current_lockfile=current_lockfile,
             target_lec_key=upgrade.target_lec_key,
@@ -1678,7 +1711,7 @@ class ModpackUpgradeService:
         )
 
         if on_stage is not None:
-            await on_stage("STAGE_FILES")
+            await on_stage("BACKUP_AND_MERGE" if policy["targets_main"] else "STAGE_FILES")
 
         if in_place:
             branch_name = (upgrade.upgrade_branch or source_branch).strip()
@@ -1687,8 +1720,8 @@ class ModpackUpgradeService:
                     "In-place upgrade cannot target 'main'",
                     field="branch",
                 )
-            existing_branch = self._git_branch_service.get_branch(
-                upgrade.server_id, server_root, branch_name
+            existing_branch = await asyncio.to_thread(
+                self._git_branch_service.get_branch, upgrade.server_id, server_root, branch_name
             )
             if existing_branch is None:
                 raise NotFoundError(
@@ -1719,8 +1752,8 @@ class ModpackUpgradeService:
                 base_branch = f"upgrade-{slug}"[:63].rstrip("._-")
                 branch_name = base_branch
                 suffix_idx = 0
-                while self._git_branch_service.get_branch(
-                    upgrade.server_id, server_root, branch_name
+                while await asyncio.to_thread(
+                    self._git_branch_service.get_branch, upgrade.server_id, server_root, branch_name
                 ) is not None or await self._branch_row_exists(
                     upgrade.server_id, branch_name
                 ):
@@ -1734,15 +1767,18 @@ class ModpackUpgradeService:
                         f"{base_branch[: 62 - len(short_tag)].rstrip('._-')}-{short_tag}"
                     )
 
-            existing_branch = self._git_branch_service.get_branch(
-                upgrade.server_id, server_root, branch_name
+            existing_branch = await asyncio.to_thread(
+                self._git_branch_service.get_branch, upgrade.server_id, server_root, branch_name
             )
             if existing_branch is None:
-                branch_info = self._git_branch_service.create_branch(
-                    upgrade.server_id,
-                    server_root,
-                    branch_name,
-                    start_point=source_branch,
+                branch_info = await run_thread_shielded(
+                    partial(
+                        self._git_branch_service.create_branch,
+                        upgrade.server_id,
+                        server_root,
+                        branch_name,
+                        start_point=source_branch,
+                    )
                 )
             else:
                 branch_info = existing_branch
@@ -1750,8 +1786,8 @@ class ModpackUpgradeService:
             if branch_info.worktree_path is None:
                 raise ConflictError(f"Branch '{branch_name}' has no active worktree")
 
-            src_branch = self._git_branch_service.get_branch(
-                upgrade.server_id, server_root, source_branch
+            src_branch = await asyncio.to_thread(
+                self._git_branch_service.get_branch, upgrade.server_id, server_root, source_branch
             )
             ours_source = (
                 src_branch.worktree_path
@@ -1766,40 +1802,43 @@ class ModpackUpgradeService:
                     f"{upgrade.target_loader_id} {upgrade.target_mc}"
                 )
             )
-        ours_files = _collect_class_b_from_dir(ours_source)
 
-        merge_result = merge_upgrade_configs(
-            cas=self._cas,
-            current_lockfile=current_lockfile,
-            ours_files=ours_files,
-            theirs_overrides=target_overrides,
-            resolved_conflicts=resolved_conflicts,
-        )
+        def _merge_and_stage_configs() -> Any:
+            ours_files = _collect_class_b_from_dir(ours_source)
+            merge_result = merge_upgrade_configs(
+                cas=self._cas,
+                current_lockfile=current_lockfile,
+                ours_files=ours_files,
+                theirs_overrides=target_overrides,
+                resolved_conflicts=resolved_conflicts,
+            )
+            worktree = branch_info.worktree_path
+            if any(_is_root_jar_path(item.path) for item in target_files):
+                for root_entry in worktree.iterdir():
+                    if (
+                        root_entry.is_file()
+                        and not root_entry.is_symlink()
+                        and root_entry.name.lower().endswith(".jar")
+                    ):
+                        root_entry.unlink()
+            for relpath, content in sorted(merge_result.merged_files.items()):
+                _write_safe_file(worktree, relpath, content)
+            for relpath in merge_result.deleted_files:
+                candidate = worktree / relpath
+                if candidate.exists() and not candidate.is_symlink():
+                    candidate.unlink()
 
-        worktree = branch_info.worktree_path
-        if any(_is_root_jar_path(item.path) for item in target_files):
-            for root_entry in list(worktree.iterdir()):
-                if (
-                    root_entry.is_file()
-                    and not root_entry.is_symlink()
-                    and root_entry.name.lower().endswith(".jar")
-                ):
-                    root_entry.unlink()
-        for relpath, content in sorted(merge_result.merged_files.items()):
-            _write_safe_file(worktree, relpath, content)
-        for relpath in merge_result.deleted_files:
-            candidate = worktree / relpath
-            if candidate.exists() and not candidate.is_symlink():
-                candidate.unlink()
+            target_lockfile = self._build_target_lockfile(
+                upgrade,
+                current_lockfile=current_lockfile,
+                target_files=target_files,
+                new_base_overrides=merge_result.new_base_overrides,
+                plan=plan,
+            )
+            _write_safe_file(worktree, "onx-jars.lock.json", dump_lockfile(target_lockfile))
+            return merge_result
 
-        target_lockfile = self._build_target_lockfile(
-            upgrade,
-            current_lockfile=current_lockfile,
-            target_files=target_files,
-            new_base_overrides=merge_result.new_base_overrides,
-            plan=plan,
-        )
-        _write_safe_file(worktree, "onx-jars.lock.json", dump_lockfile(target_lockfile))
+        merge_result = await run_thread_shielded(_merge_and_stage_configs)
 
         updated_matrix_json = dict(upgrade.matrix_json)
         updated_matrix_json["branch_policy"] = {
@@ -1816,12 +1855,15 @@ class ModpackUpgradeService:
             )
 
         try:
-            commit_res = self._git_save_service.save(
-                upgrade.server_id,
-                server_root,
-                branch_name,
-                commit_message,
-                strict_config_parse=False,
+            commit_res = await run_thread_shielded(
+                partial(
+                    self._git_save_service.save,
+                    upgrade.server_id,
+                    server_root,
+                    branch_name,
+                    commit_message,
+                    strict_config_parse=False,
+                )
             )
             head_commit_id: str | None = commit_res.commit_id
         except ConflictError as exc:
@@ -1836,7 +1878,7 @@ class ModpackUpgradeService:
         )
         return await self._upgrade_repo.update_status(
             upgrade_id,
-            "staging",
+            "applying" if upgrade.status == "applying" else "staging",
             upgrade_branch=branch_name,
             target_main_sha=head_commit_id,
             matrix_json=updated_matrix_json,
@@ -1921,24 +1963,35 @@ class ModpackUpgradeService:
                 field="branch_runtime_service",
             )
 
-        branch = self._git_branch_service.get_branch(
-            upgrade.server_id, server_root, upgrade.upgrade_branch
+        branch = await asyncio.to_thread(
+            self._git_branch_service.get_branch,
+            upgrade.server_id, server_root, upgrade.upgrade_branch,
         )
         if branch is None or branch.worktree_path is None:
             raise NotFoundError(f"Upgrade branch '{upgrade.upgrade_branch}' worktree not found")
-        assert_tree_ready_for_upgrade_export(branch.worktree_path)
+        await asyncio.to_thread(assert_tree_ready_for_upgrade_export, branch.worktree_path)
 
         template_id = f"upg-{upgrade.id[:8]}-{uuid.uuid4().hex[:6]}"
-        async with self._session_factory() as session:
-            await self._data_template_service.clone(
-                upgrade.server_id,
-                server_root,
-                template_id,
-                source_commit_sha=upgrade.target_main_sha or branch.sha,
-                source_branch_name=upgrade.upgrade_branch,
-                session=session,
+
+        async def _prepare_template() -> None:
+            async with self._session_factory() as session:
+                await self._data_template_service.clone(
+                    upgrade.server_id,
+                    server_root,
+                    template_id,
+                    source_commit_sha=upgrade.target_main_sha or branch.sha,
+                    source_branch_name=upgrade.upgrade_branch,
+                    session=session,
+                )
+                await session.commit()
+
+        try:
+            await _finish_before_cancelling(_prepare_template())
+        except asyncio.CancelledError:
+            await _finish_before_cancelling(
+                self._remove_disposable_template(upgrade.server_id, template_id)
             )
-            await session.commit()
+            raise
 
         req_kwargs: dict[str, Any] = {
             "server_id": upgrade.server_id,
@@ -1956,7 +2009,7 @@ class ModpackUpgradeService:
         )
         await self._upgrade_repo.update_status(
             upgrade_id,
-            "testing",
+            "applying" if upgrade.status == "applying" else "testing",
             data_template_id=template_id,
         )
         return start_res
@@ -1976,23 +2029,22 @@ class ModpackUpgradeService:
                 )
 
         if upgrade.data_template_id:
-            template_dir = (
-                self._layout.data_templates_dir(server_id) / upgrade.data_template_id
-            )
-            if template_dir.exists() and not template_dir.is_symlink():
-                shutil.rmtree(template_dir, ignore_errors=True)
-            async with self._session_factory() as session:
-                await session.execute(
-                    delete(ServerDataTemplateModel).where(
-                        ServerDataTemplateModel.id == upgrade.data_template_id
-                    )
-                )
-                await session.commit()
+            await self._remove_disposable_template(server_id, upgrade.data_template_id)
             await self._upgrade_repo.update_status(
                 upgrade.id,
                 upgrade.status,
                 data_template_id=None,
             )
+
+    async def _remove_disposable_template(self, server_id: str, template_id: str) -> None:
+        template_dir = self._layout.data_templates_dir(server_id) / template_id
+        if template_dir.exists() and not template_dir.is_symlink():
+            await run_thread_shielded(partial(shutil.rmtree, template_dir, ignore_errors=True))
+        async with self._session_factory() as session:
+            await session.execute(
+                delete(ServerDataTemplateModel).where(ServerDataTemplateModel.id == template_id)
+            )
+            await session.commit()
 
     async def _reclaim_orphaned_until_confirm_journals(
         self,
@@ -2068,7 +2120,7 @@ class ModpackUpgradeService:
                             field="previous_path",
                             details={"path": str(path)[:256]},
                         )
-                    await asyncio.to_thread(shutil.rmtree, path)
+                    await run_thread_shielded(partial(shutil.rmtree, path))
 
             if getattr(record, "previous_tree_retained", False):
                 with contextlib.suppress(Exception):
@@ -2102,6 +2154,7 @@ class ModpackUpgradeService:
         target_lockfile: LockfileV21 | None = None,
         on_stage: Callable[[str], Awaitable[None]] | None = None,
         on_log: Callable[[str], Awaitable[None]] | None = None,
+        on_backup_progress: Callable[[float, dict[str, Any]], Awaitable[None]] | None = None,
         export_bytes: int = 1,
         backup_bytes: int = 0,
         class_c_snapshot_bytes: int = 0,
@@ -2122,28 +2175,35 @@ class ModpackUpgradeService:
         if not upgrade.upgrade_branch:
             raise ValidationError("Upgrade has no prepared branch", field="upgrade_branch")
 
-        branch = self._git_branch_service.get_branch(
-            upgrade.server_id, server_root, upgrade.upgrade_branch
+        branch = await asyncio.to_thread(
+            self._git_branch_service.get_branch,
+            upgrade.server_id, server_root, upgrade.upgrade_branch,
         )
         if branch is None or branch.worktree_path is None:
             raise NotFoundError(f"Upgrade branch '{upgrade.upgrade_branch}' worktree not found")
-        assert_tree_ready_for_upgrade_export(branch.worktree_path)
+        await asyncio.to_thread(assert_tree_ready_for_upgrade_export, branch.worktree_path)
 
+        if on_stage is not None:
+            await on_stage("BACKUP_AND_MERGE")
         await self._discard_disposable_template(upgrade.server_id, server_root, upgrade)
 
-        main_branch = self._git_branch_service.get_branch(
-            upgrade.server_id, server_root, "main"
+        main_branch = await asyncio.to_thread(
+            self._git_branch_service.get_branch, upgrade.server_id, server_root, "main"
         )
         if main_branch is None or not main_branch.sha:
             raise NotFoundError(f"Branch 'main' not found for server '{upgrade.server_id}'")
         previous_main_sha = main_branch.sha
 
         if deployed_lockfile is None:
-            deployed_lockfile = self._read_main_lockfile(upgrade.server_id, server_root)
+            deployed_lockfile = await asyncio.to_thread(
+                self._read_main_lockfile, upgrade.server_id, server_root
+            )
         if target_lockfile is None:
             wt_lock_path = branch.worktree_path / "onx-jars.lock.json"
             if wt_lock_path.is_file() and not wt_lock_path.is_symlink():
-                target_lockfile = parse_lockfile(wt_lock_path.read_bytes())
+                target_lockfile = await asyncio.to_thread(
+                    lambda: parse_lockfile(wt_lock_path.read_bytes())
+                )
 
         live_dir = Path(os.path.abspath(str(server_root)))
         staging_dir = live_dir.with_name(f"{live_dir.name}.staging")
@@ -2202,9 +2262,13 @@ class ModpackUpgradeService:
             await on_log("Creating pre-upgrade backup & merging upgrade branch into main...")
         res = await refresh_service.refresh(
             req,
-            pre_stage_hook=lambda journal: asyncio.to_thread(_merge_upgrade_into_main, journal),
+            pre_stage_hook=lambda journal: run_thread_shielded(
+                partial(_merge_upgrade_into_main, journal)
+            ),
             health_gate=health_gate,
             on_stage=on_stage,
+            on_backup_progress=on_backup_progress,
+            on_log=on_log,
         )
 
         if res.rolled_back:
@@ -2254,6 +2318,7 @@ class ModpackUpgradeService:
         on_stage: Callable[[str], Awaitable[None]] | None = None,
         on_log: Callable[[str], Awaitable[None]] | None = None,
         on_progress: Callable[[float, dict[str, Any]], Awaitable[None]] | None = None,
+        on_backup_progress: Callable[[float, dict[str, Any]], Awaitable[None]] | None = None,
         export_bytes: int = 1,
         backup_bytes: int = 0,
         class_c_snapshot_bytes: int = 0,
@@ -2283,7 +2348,7 @@ class ModpackUpgradeService:
                 _read_panel_properties,
             )
 
-            panel_properties = _read_panel_properties(Path(server_root))
+            panel_properties = await asyncio.to_thread(_read_panel_properties, Path(server_root))
 
         # Enforce Class-D RCON keys so upgrades never propagate enable-rcon=false
         panel_properties = dict(panel_properties or {})
@@ -2298,7 +2363,7 @@ class ModpackUpgradeService:
             panel_properties["rcon.password"] = generate_rcon_password()
 
         plan = _install_plan_from_dict(upgrade.plan_json) if upgrade.plan_json else None
-        target_files = await self._ensure_cas_and_lec(
+        target_files, verified_lec = await self._ensure_cas_and_lec(
             matrix,
             current_lockfile=previous_lockfile,
             target_lec_key=upgrade.target_lec_key,
@@ -2313,6 +2378,8 @@ class ModpackUpgradeService:
             on_progress=on_progress,
         )
 
+        if on_stage is not None:
+            await on_stage("BACKUP_AND_MERGE")
         if on_log is not None:
             await on_log("Merging server configurations & saving pre-upgrade lockfile...")
         live_dir = Path(os.path.abspath(str(server_root)))
@@ -2358,6 +2425,7 @@ class ModpackUpgradeService:
             deleted_class_b=merge_result.deleted_files,
             cas=self._cas,
             lec_store=self._lec_store,
+            verified_lec=verified_lec,
             panel_properties=panel_properties,
             jvm_args=jvm_args,
             secrets=secrets,
@@ -2387,6 +2455,8 @@ class ModpackUpgradeService:
                 health_gate=health_gate,
                 stage_export=exporter,
                 on_stage=on_stage,
+                on_backup_progress=on_backup_progress,
+                on_log=on_log,
             )
         except BaseException:
             await asyncio.to_thread(
@@ -2496,6 +2566,8 @@ class ModpackUpgradeService:
         *,
         refresh_service: LiveRefreshService | None = None,
         reason: str = "operator emergency rollback",
+        run_health_gate: bool = False,
+        on_stage: Callable[[str], Awaitable[None]] | None = None,
     ) -> RollbackResult | None:
         """Roll back the full atomic triad, or discard a pre-apply non-terminal upgrade plan."""
         upgrade = await self._require_upgrade(upgrade_id)
@@ -2547,28 +2619,35 @@ class ModpackUpgradeService:
                 field="journal_id",
             )
 
-        res = await refresh_service.rollback(
+        async def _finalize_rollback() -> None:
+            if upgrade.mode == "simple":
+                backup_lock_path = self._pre_upgrade_lockfile_backup_path(
+                    upgrade.server_id, upgrade.id
+                )
+
+                def _restore_lockfile() -> None:
+                    if backup_lock_path.is_file() and not backup_lock_path.is_symlink():
+                        previous_lockfile = parse_lockfile(backup_lock_path.read_bytes())
+                        self._lockfile_service.write(upgrade.server_id, previous_lockfile)
+
+                await asyncio.to_thread(_restore_lockfile)
+            await self._upgrade_repo.update_status(
+                upgrade_id,
+                "rolled_back",
+                pinned_until_confirm=False,
+                rolled_back_at=_utcnow(),
+                error_message=reason[:512],
+            )
+            await self._unpin_pre_upgrade_backup(upgrade.pre_upgrade_backup_id)
+
+        return await refresh_service.rollback(
             upgrade.server_id,
             upgrade.journal_id,
             reason=reason,
+            run_health_gate=run_health_gate,
+            on_stage=on_stage,
+            on_restored=_finalize_rollback,
         )
-        if upgrade.mode == "simple":
-            backup_lock_path = self._pre_upgrade_lockfile_backup_path(
-                upgrade.server_id, upgrade.id
-            )
-            if backup_lock_path.is_file() and not backup_lock_path.is_symlink():
-                previous_lockfile = parse_lockfile(backup_lock_path.read_bytes())
-                self._lockfile_service.write(upgrade.server_id, previous_lockfile)
-
-        await self._upgrade_repo.update_status(
-            upgrade_id,
-            "rolled_back",
-            pinned_until_confirm=False,
-            rolled_back_at=_utcnow(),
-            error_message=reason[:512],
-        )
-        await self._unpin_pre_upgrade_backup(upgrade.pre_upgrade_backup_id)
-        return res
 
 
 __all__ = [

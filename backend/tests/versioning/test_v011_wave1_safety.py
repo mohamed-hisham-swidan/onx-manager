@@ -448,7 +448,7 @@ async def test_cv05_forge_to_fabric_materializes_server_jar_without_existing_roo
         "_ensure_target_server_jar",
         new=AsyncMock(return_value=fake_jar_entry),
     ) as mock_ensure_jar:
-        target_files = await service._ensure_cas_and_lec(
+        target_files, _ = await service._ensure_cas_and_lec(
             matrix=matrix,
             current_lockfile=current_lockfile,
             target_lec_key=None,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from functools import partial
 from typing import Any
 
 from sqlalchemy.exc import OperationalError
@@ -19,6 +20,7 @@ from app.modules.activity.domain.entities import ServerActivityLog
 from app.modules.activity.domain.repository import ActivityRepository
 from app.modules.server.domain.repository import ServerRepository
 from app.modules.versioning.application.git_branch_adapter import git_branch_context
+from app.modules.versioning.application.refresh_orchestrator import run_thread_shielded
 from app.modules.versioning.domain.dag import check_cycle
 from app.modules.versioning.domain.entities import BranchProtectionPolicy, ServerCommit
 from app.modules.versioning.domain.events import CommitCreatedEvent, MergeCommitCreatedEvent
@@ -129,7 +131,7 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
             raise NotFoundError(f"Server '{command.server_id}' not found") from exc
 
         # 2. Native-Git vs DB-only dispatch
-        git_context = git_branch_context(server)
+        git_context = await asyncio.to_thread(git_branch_context, server)
         if git_context is not None:
             return await self._execute_native_git(
                 command, server, git_context, versioning_repo, activity_repo, events
@@ -312,11 +314,14 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
         # audit written after successful merge (below)
 
         # load dynamic class c
-        dyn_service = DynamicClassCService(git_context.layout)
-        try:
-            dynamic_class_c = dyn_service.list_paths(command.server_id)
-        finally:
-            dyn_service.close()
+        def _load_dynamic_class_c() -> frozenset[str]:
+            dyn_service = DynamicClassCService(git_context.layout)
+            try:
+                return dyn_service.list_paths(command.server_id)
+            finally:
+                dyn_service.close()
+
+        dynamic_class_c = await asyncio.to_thread(_load_dynamic_class_c)
 
         # Optional pre-merge dirty worktree resolution (strictly unlocked non-main source branch).
         on_dirty = (command.on_dirty or "reject").strip().lower()
@@ -326,18 +331,21 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
                 server=server,
                 git_context=git_context,
                 versioning_repo=versioning_repo,
-                dynamic_class_c=set(dynamic_class_c),
+                dynamic_class_c=dynamic_class_c,
                 mode=on_dirty,
             )
 
         git_merge = GitMergeService(git_context.layout)
-        merge_result = git_merge.merge(
-            server_id=command.server_id,
-            server_root=git_context.server_root,
-            target_branch_name=command.target_branch_name,
-            parent_commit_ids=command.parent_commit_ids,
-            message=command.message,
-            dynamic_class_c=dynamic_class_c,
+        merge_result = await run_thread_shielded(
+            partial(
+                git_merge.merge,
+                server_id=command.server_id,
+                server_root=git_context.server_root,
+                target_branch_name=command.target_branch_name,
+                parent_commit_ids=command.parent_commit_ids,
+                message=command.message,
+                dynamic_class_c=dynamic_class_c,
+            )
         )
 
         if _bypass and activity_repo is not None:
@@ -437,15 +445,17 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
         if not source_ref or source_ref == MAIN_BRANCH:
             return
 
-        runner = git_context.service.open_runner(command.server_id, git_context.server_root)
-        ref_check = runner.run(
-            "rev-parse", "--verify", "--quiet", f"refs/heads/{source_ref}", check=False
+        runner = await asyncio.to_thread(
+            git_context.service.open_runner, command.server_id, git_context.server_root
+        )
+        ref_check = await asyncio.to_thread(
+            runner.run, "rev-parse", "--verify", "--quiet", f"refs/heads/{source_ref}", check=False
         )
         if ref_check.returncode != 0:
             return
 
-        source_info = git_context.service.get_branch(
-            command.server_id, git_context.server_root, source_ref
+        source_info = await asyncio.to_thread(
+            git_context.service.get_branch, command.server_id, git_context.server_root, source_ref
         )
         if source_info is None or source_info.worktree_path is None:
             return
@@ -453,7 +463,8 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
         if not source_wt.is_dir() or source_wt.is_symlink():
             return
 
-        status_res = runner.run(
+        status_res = await asyncio.to_thread(
+            runner.run,
             "status",
             "--porcelain=v1",
             "-z",
@@ -498,11 +509,14 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
         if mode == "commit":
             save_msg = f"chore(merge): save uncommitted changes on {source_ref}"
             try:
-                save_res = GitSaveCommitService(git_context.layout).save(
-                    command.server_id,
-                    git_context.server_root,
-                    source_ref,
-                    save_msg,
+                save_res = await run_thread_shielded(
+                    partial(
+                        GitSaveCommitService(git_context.layout).save,
+                        command.server_id,
+                        git_context.server_root,
+                        source_ref,
+                        save_msg,
+                    )
                 )
             except ConflictError as exc:
                 if "no changes to commit" in str(exc).lower():
@@ -531,7 +545,7 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
                 await versioning_repo.save_branch(source_db)
             return
 
-        if mode == "discard":
+        def _discard_changes() -> None:
             if tracked_dirty:
                 runner.run("reset", "--hard", "HEAD", cwd=source_wt)
             wt_real = os.path.realpath(source_wt)
@@ -566,3 +580,5 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
                         except OSError:
                             break
                         parent = parent.parent
+
+        await run_thread_shielded(_discard_changes)

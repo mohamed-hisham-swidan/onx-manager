@@ -8,6 +8,7 @@ copy under a per-device storage lock (OD-v8.4-2, OD-v8.6-8).
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
 import hashlib
@@ -128,8 +129,8 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def _read_fd(fd: int, max_bytes: int = 64 * 1024 * 1024) -> bytes:
-    chunks: list[bytes] = []
+def _hash_fd(fd: int, max_bytes: int = 64 * 1024 * 1024) -> str:
+    digest = hashlib.sha256()
     total = 0
     while True:
         chunk = os.read(fd, _CHUNK_SIZE)
@@ -138,8 +139,8 @@ def _read_fd(fd: int, max_bytes: int = 64 * 1024 * 1024) -> bytes:
         total += len(chunk)
         if total > max_bytes:
             raise OSError(errno.EFBIG, "file exceeds size limit")
-        chunks.append(chunk)
-    return b"".join(chunks)
+        digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _unix_args_relpath(parts: LecKeyParts) -> str:
@@ -219,8 +220,22 @@ class LecStore:
         return True
 
     def verify_entry(self, lec_key: str) -> LecEntryMetadata:
+        metadata = self._read_entry_metadata(lec_key)
+        parts = parse_lec_key(metadata.lec_key)
+        payload = self._validate_payload(
+            self._layout.lec / metadata.lec_key, parts, require_marker=True
+        )
+        if metadata.complete_manifest_sha256 != payload.complete_manifest_sha256:
+            raise ValidationError("LEC manifest hash mismatch", field="lec")
+        if metadata.file_count != payload.file_count:
+            raise ValidationError("LEC file count mismatch", field="lec")
+        if metadata.total_bytes != payload.total_bytes:
+            raise ValidationError("LEC total bytes mismatch", field="lec")
+        return metadata
+
+    def _read_entry_metadata(self, lec_key: str) -> LecEntryMetadata:
         norm = validate_canonical_relpath(lec_key)
-        parts = parse_lec_key(norm)
+        parse_lec_key(norm)
         entry = self._layout.lec / norm
         if entry.is_symlink() or not entry.is_dir():
             raise LecMissingError(lec_key=norm)
@@ -236,23 +251,26 @@ class LecStore:
         if marker.get("lec_key") != norm:
             raise ValidationError("LEC completion marker key mismatch", field="lec")
 
-        payload = self._validate_payload(entry, parts, require_marker=True)
-        if marker.get("complete_manifest_sha256") != payload.complete_manifest_sha256:
-            raise ValidationError("LEC manifest hash mismatch", field="lec")
-        if marker.get("file_count") != payload.file_count:
-            raise ValidationError("LEC file count mismatch", field="lec")
-        if marker.get("total_bytes") != payload.total_bytes:
-            raise ValidationError("LEC total bytes mismatch", field="lec")
+        manifest = marker.get("complete_manifest_sha256")
+        file_count = marker.get("file_count")
+        total_bytes = marker.get("total_bytes")
         completed_at = marker.get("completed_at")
         java_major = marker.get("java_major")
-        if not isinstance(completed_at, str) or not isinstance(java_major, int):
+        if (
+            not isinstance(manifest, str)
+            or not _SHA256_RE.fullmatch(manifest)
+            or type(file_count) is not int
+            or type(total_bytes) is not int
+            or not isinstance(completed_at, str)
+            or type(java_major) is not int
+        ):
             raise ValidationError("LEC completion marker is invalid", field="lec")
         return LecEntryMetadata(
             lec_key=norm,
             java_major=java_major,
-            file_count=payload.file_count,
-            total_bytes=payload.total_bytes,
-            complete_manifest_sha256=payload.complete_manifest_sha256,
+            file_count=file_count,
+            total_bytes=total_bytes,
+            complete_manifest_sha256=manifest,
             completed_at=completed_at,
         )
 
@@ -300,7 +318,7 @@ class LecStore:
                     raise ValidationError("LEC payload boundary violated", field="lec")
                 fd = open_safe_path_fd(str(entry), rel, flags=os.O_RDONLY)
                 try:
-                    digest = _sha256_bytes(_read_fd(fd))
+                    digest = _hash_fd(fd)
                 finally:
                     os.close(fd)
                 lines.append(f"{rel}:{digest}")
@@ -437,15 +455,49 @@ class LecStore:
     ) -> LecEntryMetadata:
         norm = validate_canonical_relpath(lec_key)
         parts = parse_lec_key(norm)
-        staging = Path(staging_dir)
+        timestamp = completed_at or _utc_now()
+        # Publication must finish before a cancelled caller removes its staging tree.
+        worker = asyncio.create_task(
+            asyncio.to_thread(
+                self._publish_staged_entry, Path(staging_dir), norm, parts, java_major, timestamp
+            )
+        )
+        try:
+            payload = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            while not worker.done():
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await asyncio.shield(worker)
+            if not worker.cancelled():
+                worker.exception()
+            raise
+        if session is not None:
+            await self._upsert_row(
+                session,
+                lec_key=norm,
+                parts=parts,
+                java_major=java_major,
+                payload=payload,
+                last_used_at=timestamp,
+            )
+        return LecEntryMetadata(
+            lec_key=norm,
+            java_major=int(java_major),
+            file_count=payload.file_count,
+            total_bytes=payload.total_bytes,
+            complete_manifest_sha256=payload.complete_manifest_sha256,
+            completed_at=_iso(timestamp),
+        )
+
+    def _publish_staged_entry(
+        self, staging: Path, norm: str, parts: LecKeyParts, java_major: int, timestamp: datetime
+    ) -> _Payload:
         if staging.is_symlink() or not staging.is_dir():
             raise ValidationError("LEC staging directory is missing", field="lec")
-
         with self._key_lock(norm):
             self._purge_builder_root(staging, parts)
             payload = self._validate_payload(staging, parts, require_marker=False)
             self._fsync_tree(staging)
-            timestamp = completed_at or _utc_now()
             self._write_marker(
                 staging,
                 lec_key=norm,
@@ -473,24 +525,7 @@ class LecStore:
             if displaced is not None:
                 _remove_tree(displaced)
 
-        if session is not None:
-            await self._upsert_row(
-                session,
-                lec_key=norm,
-                parts=parts,
-                java_major=java_major,
-                payload=payload,
-                last_used_at=timestamp,
-            )
-
-        return LecEntryMetadata(
-            lec_key=norm,
-            java_major=int(java_major),
-            file_count=payload.file_count,
-            total_bytes=payload.total_bytes,
-            complete_manifest_sha256=payload.complete_manifest_sha256,
-            completed_at=_iso(timestamp),
-        )
+        return payload
 
     async def _upsert_row(
         self,
@@ -554,17 +589,28 @@ class LecStore:
                     fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
-    def attach_to_target(self, lec_key: str, target_dir: str | Path) -> int:
+    def attach_to_target(
+        self,
+        lec_key: str,
+        target_dir: str | Path,
+        *,
+        verified: LecEntryMetadata | None = None,
+    ) -> int:
+        """Attach a published entry; reuse verification from this operation if unchanged."""
         norm = validate_canonical_relpath(lec_key)
+        with self._key_lock(norm):
+            if verified is None or self._read_entry_metadata(norm) != verified:
+                verified = self.verify_entry(norm)
+            return self._attach_verified_entry(verified, Path(target_dir))
+
+    def _attach_verified_entry(self, verified: LecEntryMetadata, target: Path) -> int:
+        norm = verified.lec_key
         parts = parse_lec_key(norm)
-        self.verify_entry(norm)
         entry = self._layout.lec / norm
         trees = ALLOWED_LEC_TREES[parts.loader]
-        target = Path(target_dir)
         target.mkdir(parents=True, exist_ok=True)
 
-        required = 0
-        sources: list[tuple[str, Path]] = []
+        sources: list[tuple[str, int]] = []
         for tree in trees:
             source = entry / tree
             if source.is_symlink():
@@ -579,8 +625,7 @@ class LecStore:
                             "LEC tree must not contain symlinks", field="lec"
                         )
                     rel = _relative_to(entry, file_path)
-                    sources.append((rel, file_path))
-                    required += file_path.lstat().st_size
+                    sources.append((rel, file_path.lstat().st_size))
         if not sources:
             raise LecMissingError(
                 lec_key=norm,
@@ -589,6 +634,7 @@ class LecStore:
 
         copied = 0
         st_dev = target.stat().st_dev
+        required = verified.total_bytes
         with self._copy_lock(st_dev):
             free = shutil.disk_usage(target).free
             if free < int(required * _COPY_HEADROOM) + 1:
@@ -608,7 +654,7 @@ class LecStore:
                     for child in list(base_dir.iterdir()):
                         if f"{base_rel}/{child.name}/unix_args.txt" != expected_unix:
                             _remove_tree(child)
-            for rel, source in sources:
+            for rel, size in sources:
                 dest = target / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 if dest.exists() or dest.is_symlink():
@@ -623,7 +669,7 @@ class LecStore:
                         allow_create_parents=True,
                     )
                     try:
-                        self._copy_fd(src_fd, dst_fd, source.lstat().st_size)
+                        self._copy_fd(src_fd, dst_fd, size)
                         if os.fstat(dst_fd).st_nlink != 1:
                             raise ValidationError(
                                 "Attached LEC files must not be hardlinked", field="lec"

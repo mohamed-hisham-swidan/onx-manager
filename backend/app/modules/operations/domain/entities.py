@@ -49,6 +49,10 @@ class OperationStep:
         )
 
     def start(self, at: datetime | None = None) -> None:
+        if self.is_terminal:
+            self.progress = None
+            self.elapsed_ms = 0
+            self.completed_at = None
         self.status = StepStatus.IN_PROGRESS
         self.started_at = _normalize_dt(at) or _utcnow()
 
@@ -57,8 +61,8 @@ class OperationStep:
         progress: float | None,
         context: dict[str, Any] | None = None,
     ) -> None:
-        if progress is not None:
-            self.progress = max(0.0, min(1.0, float(progress)))
+        if progress is not None and not self.is_terminal:
+            self.progress = max(self.progress or 0.0, min(float(progress), 1.0))
         if context:
             self.context.update(context)
         start = _normalize_dt(self.started_at)
@@ -101,5 +105,16 @@ class OperationStep:
         if start is not None:
             self.elapsed_ms = max(0, int((now - start).total_seconds() * 1000))
 
-    def skip(self) -> None:
+    def skip(
+        self,
+        at: datetime | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> None:
+        now = _normalize_dt(at) or _utcnow()
         self.status = StepStatus.SKIPPED
+        self.completed_at = now
+        start = _normalize_dt(self.started_at)
+        if start is not None:
+            self.elapsed_ms = max(0, int((now - start).total_seconds() * 1000))
+        if context:
+            self.context.update(context)

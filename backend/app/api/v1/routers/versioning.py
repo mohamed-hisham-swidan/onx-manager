@@ -585,7 +585,9 @@ async def _execute_live_data_template_clone(
     from app.modules.versioning.infrastructure.data_templates import DataTemplateService
 
     props = _read_server_properties(server_root)
-    rcon_port = _read_persisted_rcon_port(server_root) or int(props.get("rcon.port", "25575") or 25575)
+    rcon_port = _read_persisted_rcon_port(server_root) or int(
+        props.get("rcon.port", "25575") or 25575
+    )
     rcon_password = props.get("rcon.password", "")
     container_name = _server_container_name(server, server_id)
     status_text = str(getattr(server.status, "value", server.status)).upper()
@@ -798,7 +800,9 @@ async def set_branch_protection(
     name: str,
     body: SetBranchProtectionRequest,
     command_bus: Annotated[CommandBus, Depends(get_command_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:branch:protect"))],
+    _current_user: Annotated[
+        dict, Depends(require_versioning_permission("server:version:branch:protect"))
+    ],
 ) -> BranchProtectionResponse:
     policy_dict = body.policy.model_dump() if body.policy else None
     cmd = SetBranchProtectionCommand(
@@ -821,7 +825,9 @@ async def remove_branch_protection(
     server_id: str,
     name: str,
     command_bus: Annotated[CommandBus, Depends(get_command_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:branch:protect"))],
+    _current_user: Annotated[
+        dict, Depends(require_versioning_permission("server:version:branch:protect"))
+    ],
 ) -> BranchProtectionResponse:
     cmd = RemoveBranchProtectionCommand(server_id=server_id, branch_name=name)
     res = await command_bus.send(cmd)
@@ -1745,17 +1751,16 @@ async def post_refresh(
                 lease.previous_tree_retention if lease is not None else "until_health_gate"
             )
 
-    export_bytes = 0
-    if staging_dir.exists():
-        for root, _, files in os.walk(staging_dir):
-            for f in files:
+    def _measure_export() -> int:
+        total = 0
+        source_dir = staging_dir if staging_dir.exists() else live_dir
+        for root, _, files in os.walk(source_dir):
+            for name in files:
                 with contextlib.suppress(OSError):
-                    export_bytes += (Path(root) / f).stat().st_size
-    elif live_dir.exists():
-        for root, _, files in os.walk(live_dir):
-            for f in files:
-                with contextlib.suppress(OSError):
-                    export_bytes += (Path(root) / f).stat().st_size
+                    total += (Path(root) / name).stat().st_size
+        return total
+
+    export_bytes = await asyncio.to_thread(_measure_export)
 
     deployed_lockfile = None
     target_lockfile = None
@@ -1982,11 +1987,12 @@ async def post_rollback(
             run_tracked_rollback(
                 op_service=op_service,
                 op_id=op.id,
-                rollback=lambda: service.rollback(
+                rollback=lambda on_stage: service.rollback(
                     server_id,
                     body.journal_id,
                     reason=body.reason,
                     run_health_gate=body.run_health_gate,
+                    on_stage=on_stage,
                 ),
             ),
             name=f"live-rollback:{op.id}",

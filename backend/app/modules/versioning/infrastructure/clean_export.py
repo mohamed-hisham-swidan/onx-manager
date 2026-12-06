@@ -249,13 +249,18 @@ def _parse_properties(data: bytes) -> dict[str, str]:
         line = raw_line.strip()
         if not line or line.startswith(("#", "!")):
             continue
-        if "=" not in line:
+        eq_idx = line.find("=")
+        colon_idx = line.find(":")
+        if eq_idx == -1 and colon_idx == -1:
             raise ValidationError(
-                "server.properties contains a line that is not key=value",
+                "server.properties contains a line without a key/value separator",
                 field="path",
                 details={"line": line[:128]},
             )
-        key, value = line.split("=", 1)
+        if eq_idx != -1 and (colon_idx == -1 or eq_idx < colon_idx):
+            key, value = line[:eq_idx], line[eq_idx + 1 :]
+        else:
+            key, value = line[:colon_idx], line[colon_idx + 1 :]
         key = key.strip()
         value = value.strip()
         if not key:
@@ -607,10 +612,13 @@ class CleanExportService:
         lockfile: LockfileV21,
         *,
         overwrite: bool = False,
+        checkpoint: Callable[[], None] | None = None,
     ) -> None:
         for relpath in lockfile.base_overrides:
             _validate_export_relpath(relpath)
         for entry in lockfile.files:
+            if checkpoint is not None:
+                checkpoint()
             self._materialize_one(destination, entry, overwrite=overwrite)
 
     def _materialize_one(

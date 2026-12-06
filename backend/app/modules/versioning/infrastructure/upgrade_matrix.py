@@ -8,6 +8,7 @@ or filename.
 
 from __future__ import annotations
 
+import asyncio
 import enum
 import hashlib
 from collections import deque
@@ -326,7 +327,7 @@ def _compute_entry_sha512(entry: LockfileFile, cas: ArtifactCas | None) -> str |
         return entry.sha512
     if cas is not None and cas.has(entry.sha256):
         with cas.open_blob(entry.sha256) as fh:
-            return hashlib.sha512(fh.read()).hexdigest()
+            return hashlib.file_digest(fh, "sha512").hexdigest()
     return None
 
 
@@ -573,8 +574,6 @@ async def _resolve_project_fallback_version(
             _coerce_version_record(item) for item in raw_items
         ]
 
-    loader_chain = compatible_loaders_for_server(target_loader_id)
-    loader_rank = {ldr: idx for idx, ldr in enumerate(loader_chain)}
     candidates: list[ModrinthVersionRecord] = []
     for rec in fallback_versions_cache[project_id]:
         if (
@@ -603,7 +602,7 @@ async def _resolve_project_fallback_version(
         vt_score = -version_type_rank(rec.version_type)
         return (exact_mc, best_tier, vt_score)
 
-    # Prefer exact MC match -> native loader tier -> release > beta > alpha -> newest date_published.
+    # Prefer exact MC, then native loader, then release channel, then newest date.
     candidates.sort(key=lambda r: r.date_published or "", reverse=True)
     candidates.sort(key=_rank)
     return candidates[0]
@@ -641,6 +640,17 @@ async def build_compatibility_matrix(
     active_root_records: list[tuple[str, ModrinthVersionRecord]] = []
 
     current_by_path: dict[str, LockfileFile] = {f.path: f for f in current_lockfile.files}
+    hashed_by_digest: dict[str, str | None] = {}
+
+    async def _source_sha512(entry: LockfileFile) -> str | None:
+        if entry.sha512 is not None or cas is None:
+            return entry.sha512
+        if entry.sha256 not in hashed_by_digest:
+            hashed_by_digest[entry.sha256] = await asyncio.to_thread(
+                _compute_entry_sha512, entry, cas
+            )
+        return hashed_by_digest[entry.sha256]
+
     for entry in current_lockfile.files:
         if entry.path in excluded_set:
             if entry.project_id:
@@ -650,7 +660,7 @@ async def build_compatibility_matrix(
                 status=MatrixStatus.REMOVE,
                 origin=entry.origin.value,
                 source_sha256=entry.sha256,
-                source_sha512=_compute_entry_sha512(entry, cas),
+                source_sha512=await _source_sha512(entry),
                 source_project_id=entry.project_id,
                 source_version_id=entry.version_id,
                 detail="Excluded by operator",
@@ -695,7 +705,7 @@ async def build_compatibility_matrix(
                 status=MatrixStatus.BLOCKER_MANUAL_DOWNLOAD_REQUIRED,
                 origin=Origin.CURSEFORGE.value,
                 source_sha256=cur.sha256 if cur else None,
-                source_sha512=_compute_entry_sha512(cur, cas) if cur else None,
+                source_sha512=await _source_sha512(cur) if cur else None,
                 source_project_id=cur.project_id if cur else None,
                 source_version_id=cur.version_id if cur else None,
                 target_sha512=blocker.expected_sha512,
@@ -732,7 +742,7 @@ async def build_compatibility_matrix(
                 download_url = plan_file.downloads[0] if plan_file.downloads else None
                 same_hash = False
                 if cur is not None:
-                    cur_sha512 = _compute_entry_sha512(cur, cas)
+                    cur_sha512 = await _source_sha512(cur)
                     if (
                         (cur_sha512 and plan_file.sha512 and cur_sha512 == plan_file.sha512)
                         or (cur.sha256 and plan_file.sha256 and cur.sha256 == plan_file.sha256)
@@ -748,7 +758,7 @@ async def build_compatibility_matrix(
                         status=MatrixStatus.UNCHANGED,
                         origin=plan_file.origin.value,
                         source_sha256=cur.sha256,
-                        source_sha512=_compute_entry_sha512(cur, cas),
+                        source_sha512=await _source_sha512(cur),
                         source_project_id=cur.project_id,
                         source_version_id=cur.version_id,
                         target_sha256=plan_file.sha256 or cur.sha256,
@@ -769,7 +779,7 @@ async def build_compatibility_matrix(
                             status=MatrixStatus.BLOCKER_UNTRUSTED_HOST,
                             origin=plan_file.origin.value,
                             source_sha256=cur.sha256 if cur else None,
-                            source_sha512=_compute_entry_sha512(cur, cas) if cur else None,
+                            source_sha512=await _source_sha512(cur) if cur else None,
                             source_project_id=cur.project_id if cur else None,
                             source_version_id=cur.version_id if cur else None,
                             target_sha256=plan_file.sha256,
@@ -783,7 +793,7 @@ async def build_compatibility_matrix(
                         )
                         continue
                 elif plan_file.sha256 is None or (
-                    cas is not None and not cas.has(plan_file.sha256)
+                    cas is not None and not await asyncio.to_thread(cas.has, plan_file.sha256)
                 ):
                     entries_by_path[path] = MatrixEntry(
                         path=path,
@@ -801,7 +811,7 @@ async def build_compatibility_matrix(
                     status=MatrixStatus.ADD,
                     origin=plan_file.origin.value,
                     source_sha256=cur.sha256 if cur else None,
-                    source_sha512=_compute_entry_sha512(cur, cas) if cur else None,
+                    source_sha512=await _source_sha512(cur) if cur else None,
                     source_project_id=cur.project_id if cur else None,
                     source_version_id=cur.version_id if cur else None,
                     target_sha256=plan_file.sha256,
@@ -817,14 +827,14 @@ async def build_compatibility_matrix(
             if override is not None:
                 same_hash = cur is not None and (
                     cur.sha256 == override.sha256
-                    or _compute_entry_sha512(cur, cas) == override.sha512
+                    or await _source_sha512(cur) == override.sha512
                 )
                 entries_by_path[path] = MatrixEntry(
                     path=path,
                     status=MatrixStatus.UNCHANGED if same_hash else MatrixStatus.ADD,
                     origin=Origin.OVERRIDE.value,
                     source_sha256=cur.sha256 if cur else None,
-                    source_sha512=_compute_entry_sha512(cur, cas) if cur else None,
+                    source_sha512=await _source_sha512(cur) if cur else None,
                     target_sha256=override.sha256,
                     target_sha512=override.sha512,
                     target_sha1=override.sha1,
@@ -838,7 +848,7 @@ async def build_compatibility_matrix(
                     status=MatrixStatus.REMOVE,
                     origin=cur.origin.value,
                     source_sha256=cur.sha256,
-                    source_sha512=_compute_entry_sha512(cur, cas),
+                    source_sha512=await _source_sha512(cur),
                     source_project_id=cur.project_id,
                     source_version_id=cur.version_id,
                     detail="Removed in target modpack",
@@ -869,7 +879,7 @@ async def build_compatibility_matrix(
                     status=MatrixStatus.UNCHANGED,
                     origin=entry.origin.value,
                     source_sha256=entry.sha256,
-                    source_sha512=_compute_entry_sha512(entry, cas),
+                    source_sha512=await _source_sha512(entry),
                     target_sha256=entry.sha256,
                     target_sha512=entry.sha512,
                     target_sha1=entry.sha1,
@@ -883,7 +893,7 @@ async def build_compatibility_matrix(
     unique_hashes: list[str] = []
     seen_hashes: set[str] = set()
     for entry in candidates:
-        digest512 = _compute_entry_sha512(entry, cas)
+        digest512 = await _source_sha512(entry)
         if digest512 is not None:
             sha512_by_path[entry.path] = digest512
             if digest512 not in seen_hashes:

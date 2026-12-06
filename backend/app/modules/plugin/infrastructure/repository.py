@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 
 from sqlalchemy import select
@@ -9,6 +10,16 @@ from app.modules.plugin.domain.aggregate import Plugin, PluginStatus
 from app.modules.plugin.domain.repository import PluginRepository
 from app.modules.plugin.infrastructure.models import PluginModel
 from app.modules.shared.value_objects import PluginId, PluginVersion, ServerId
+
+type PluginRevisions = dict[str, dict[str, datetime | None]]
+
+
+def _index_revisions(rows: Iterable[tuple[str | None, str, datetime | None]]) -> PluginRevisions:
+    revisions: PluginRevisions = {}
+    for filename, plugin_id, updated_at in rows:
+        if filename:
+            revisions.setdefault(filename, {})[plugin_id] = updated_at
+    return revisions
 
 
 class SQLPluginRepository(PluginRepository):
@@ -34,13 +45,29 @@ class SQLPluginRepository(PluginRepository):
         return [self._model_to_domain(m) for m in result.scalars().all()]
 
     async def list_all_by_server(self, server_id: ServerId) -> list[Plugin]:
+        return [self._model_to_domain(model) for model in await self._list_all_models(server_id)]
+
+    async def reconciliation_snapshot(
+        self, server_id: ServerId,
+    ) -> tuple[list[Plugin], PluginRevisions]:
+        models = await self._list_all_models(server_id)
+        revisions = _index_revisions((m.filename, m.id, m.updated_at) for m in models)
+        return [self._model_to_domain(model) for model in models], revisions
+
+    async def reconciliation_revisions(self, server_id: ServerId) -> PluginRevisions:
+        stmt = select(PluginModel.filename, PluginModel.id, PluginModel.updated_at).where(
+            PluginModel.server_id == str(server_id)
+        )
+        return _index_revisions(await self._session.execute(stmt))
+
+    async def _list_all_models(self, server_id: ServerId) -> Sequence[PluginModel]:
         stmt = (
             select(PluginModel)
             .where(PluginModel.server_id == str(server_id))
             .order_by(PluginModel.name)
         )
         result = await self._session.execute(stmt)
-        return [self._model_to_domain(m) for m in result.scalars().all()]
+        return result.scalars().all()
 
     async def list_pending_deletions(self, server_id: ServerId) -> list[Plugin]:
         stmt = (

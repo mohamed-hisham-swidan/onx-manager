@@ -5,11 +5,16 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.event_bus import EventBus
 from app.core.persistence.db import database
-from app.modules.operations.application.services.executor import OperationExecutor
+from app.modules.operations.application.services.executor import (
+    OperationExecutor,
+    get_operation_for_update,
+    reconcile_applying_upgrade,
+)
 from app.modules.operations.domain.aggregate import Operation
 from app.modules.operations.domain.entities import OperationStep
 from app.modules.operations.domain.enums import OperationStatus
@@ -66,6 +71,8 @@ LIVE_MUTATING_TYPES = {
     "UPDATE_SERVER",
     "MODPACK_INSTALL",
     "SERVER_UPGRADE",
+    "PREPARE_UPGRADE_TEST",
+    "ROLLBACK_UPGRADE",
 }
 
 
@@ -177,6 +184,14 @@ class OperationService:
             active_ops = await repo.get_active_for_target(target_type, target_id)
             # Filter out RUN_TEST operations if any
             blocking_ops = [op for op in active_ops if op.type != "RUN_TEST"]
+            tracked_id = self._executor.live_server_operation(target_id)
+            # Terminal timeout is visible immediately, but compensation can still use disk.
+            if (
+                tracked_id is not None
+                and not any(op.id == tracked_id for op in blocking_ops)
+                and (tracked_op := await repo.get(tracked_id)) is not None
+            ):
+                blocking_ops.append(tracked_op)
             now = datetime.now(UTC)
             still_blocking: list[Operation] = []
             for blocking_op in blocking_ops:
@@ -304,43 +319,31 @@ class OperationService:
         session: AsyncSession | None = None,
     ) -> Operation:
         if session is not None:
-            return await self._request_cancellation_with_session(session, operation_id)
-        async with database.session_factory() as sess:
-            op = await self._request_cancellation_with_session(sess, operation_id)
-            await sess.commit()
+            op, signal = await self._request_cancellation_with_session(session, operation_id)
+            if signal:
+                transaction = session.sync_session.get_transaction()
+
+                def _cancel_after_commit(committed_session: Any) -> None:
+                    if (
+                        committed_session.get_transaction() is transaction
+                        and not committed_session.in_nested_transaction()
+                    ):
+                        self._executor.cancel_task(operation_id)
+
+                event.listen(session.sync_session, "after_commit", _cancel_after_commit, once=True)
             return op
-
-    async def _release_applying_upgrade_row(
-        self,
-        session: AsyncSession,
-        op: Operation,
-    ) -> None:
-        if op.type != "SERVER_UPGRADE":
-            return
-        upgrade_id = (op.metadata or {}).get("upgrade_id")
-        if not upgrade_id:
-            return
-        try:
-            from app.modules.versioning.infrastructure.models import ServerUpgradeModel
-
-            row = await session.get(ServerUpgradeModel, str(upgrade_id))
-            if row is not None and str(row.status) == "applying":
-                row.status = "planned" if not row.journal_id else "cancelled"
-                row.error_code = None
-                row.error_message = "Upgrade cancelled by operator"
-                row.updated_at = _utcnow()
-        except Exception:
-            logger.debug(
-                "Best-effort upgrade status reset skipped for operation %s",
-                op.id,
-                exc_info=True,
-            )
+        async with database.session_factory() as sess:
+            op, signal = await self._request_cancellation_with_session(sess, operation_id)
+            await sess.commit()
+        if signal and not self._executor.cancel_task(operation_id):
+            return await self.confirm_cancellation(operation_id)
+        return op
 
     async def _request_cancellation_with_session(
         self,
         session: AsyncSession,
         operation_id: str,
-    ) -> Operation:
+    ) -> tuple[Operation, bool]:
         repo = SQLOperationRepository(session)
         won = await repo.atomic_request_cancellation(operation_id)
         op = await repo.get(operation_id)
@@ -348,26 +351,9 @@ class OperationService:
             raise OperationNotFoundError(operation_id)
 
         if won:
-            cancelled = self._executor.cancel_task(operation_id)
-            if not cancelled:
-                # If no task was actively running, conclude cancellation immediately
-                op.cancel()
-                op.next_event_seq()
-                op = await repo.save(op)
-                await self._release_applying_upgrade_row(session, op)
-
-            if self._event_bus:
-                evt = OperationCancelledEvent(
-                    operation_id=op.id,
-                    event_seq=op.last_event_seq,
-                    target_type=op.target_type,
-                    target_id=op.target_id,
-                    server_id=op.target_id if op.target_type == "server" else None,
-                    type=op.type,
-                    elapsed_ms=op.elapsed_ms,
-                )
-                await self._event_bus.publish(evt)
-            return op
+            if self._executor.has_live_task(operation_id):
+                return op, True
+            return await self._finish_cancellation(session, op), False
 
         # Lost the race or already terminal
         if op.status in (
@@ -380,7 +366,7 @@ class OperationService:
             )
 
         # Already CANCEL_REQUESTED or CANCELLED -> return idempotent
-        return op
+        return op, False
 
     async def confirm_cancellation(
         self,
@@ -407,21 +393,19 @@ class OperationService:
         session: AsyncSession,
         operation_id: str,
     ) -> Operation:
-        repo = SQLOperationRepository(session)
-        op = await repo.get(operation_id)
+        op = await get_operation_for_update(session, operation_id)
         if op is None:
             raise OperationNotFoundError(operation_id)
 
-        if op.status == OperationStatus.CANCELLED:
+        if op.status != OperationStatus.CANCEL_REQUESTED:
             return op
-        if op.status != OperationStatus.CANCEL_REQUESTED and not op.cancellation_requested:
-            # Timeout, completion, or failure won the race: leave it intact.
-            return op
+        return await self._finish_cancellation(session, op)
 
+    async def _finish_cancellation(self, session: AsyncSession, op: Operation) -> Operation:
         op.cancel()
         op.next_event_seq()
-        saved = await repo.save(op)
-        await self._release_applying_upgrade_row(session, saved)
+        saved = await SQLOperationRepository(session).save(op)
+        await reconcile_applying_upgrade(session, saved)
 
         if self._event_bus:
             evt = OperationCancelledEvent(
@@ -435,6 +419,79 @@ class OperationService:
             )
             await self._event_bus.publish(evt)
 
+        return saved
+
+    async def is_cancellation_requested(
+        self,
+        operation_id: str,
+        session: AsyncSession | None = None,
+    ) -> bool:
+        """Return True if operator cancellation or timeout has been triggered."""
+        try:
+            op = await self.get_operation(operation_id, session=session)
+        except OperationNotFoundError:
+            return False
+        return bool(
+            op.cancellation_requested
+            or op.status == OperationStatus.TIMED_OUT
+            or (self._executor.shutting_down and op.failure_code == "SERVER_SHUTDOWN")
+        )
+
+    async def handle_cancelled_error(
+        self,
+        operation_id: str,
+        *,
+        failed_step_id: str | None = None,
+        session: AsyncSession | None = None,
+    ) -> Operation:
+        """Finalize an operation when a worker catches ``asyncio.CancelledError``.
+
+        - If an explicit cancellation was requested, transitions to ``CANCELLED``.
+        - If the operation is already terminal (e.g. ``TIMED_OUT`` won the race),
+          returns it untouched.
+        - Otherwise (e.g. HTTP client disconnected during a synchronous call),
+          fails the operation with ``CLIENT_DISCONNECTED`` so it never strands
+          in ``RUNNING``.
+        """
+        if session is not None:
+            return await self._handle_cancelled_error_with_session(
+                session, operation_id, failed_step_id
+            )
+        async with database.session_factory() as sess:
+            op = await self._handle_cancelled_error_with_session(
+                sess, operation_id, failed_step_id
+            )
+            await sess.commit()
+            return op
+
+    async def _handle_cancelled_error_with_session(
+        self,
+        session: AsyncSession,
+        operation_id: str,
+        failed_step_id: str | None,
+    ) -> Operation:
+        op = await get_operation_for_update(session, operation_id)
+        if op is None:
+            raise OperationNotFoundError(operation_id)
+        if op.is_terminal:
+            await reconcile_applying_upgrade(session, op)
+            return op
+        if op.status == OperationStatus.CANCEL_REQUESTED:
+            return await self._finish_cancellation(session, op)
+        shutdown = self._executor.shutting_down
+        saved = await self._record_failure(
+            session,
+            op,
+            failure_code="SERVER_SHUTDOWN" if shutdown else "CLIENT_DISCONNECTED",
+            error_message=(
+                "Operation interrupted by server shutdown"
+                if shutdown
+                else "Client disconnected before operation completed"
+            ),
+            failed_step_id=failed_step_id or op.current_step_id,
+            at=None,
+        )
+        await reconcile_applying_upgrade(session, saved)
         return saved
 
     async def retry_operation(
@@ -455,9 +512,11 @@ class OperationService:
         operation_id: str,
     ) -> Operation:
         repo = SQLOperationRepository(session)
-        op = await repo.get(operation_id)
+        op = await get_operation_for_update(session, operation_id)
         if op is None:
             raise OperationNotFoundError(operation_id)
+        if self._executor.has_live_task(operation_id):
+            raise OperationTerminalConflictError(operation_id, op.status.value, action="retry")
 
         op.retry()
         op.next_event_seq()
@@ -500,9 +559,11 @@ class OperationService:
         at: datetime | None,
     ) -> OperationStep:
         repo = SQLOperationRepository(session)
-        op = await repo.get(operation_id)
+        op = await get_operation_for_update(session, operation_id)
         if op is None:
             raise OperationNotFoundError(operation_id)
+        if op.is_terminal and (step := op.get_step(step_id)) is not None:
+            return step
 
         if op.status == OperationStatus.QUEUED:
             op.prepare()
@@ -559,9 +620,11 @@ class OperationService:
         context: dict[str, Any] | None,
     ) -> OperationStep:
         repo = SQLOperationRepository(session)
-        op = await repo.get(operation_id)
+        op = await get_operation_for_update(session, operation_id)
         if op is None:
             raise OperationNotFoundError(operation_id)
+        if op.is_terminal and (step := op.get_step(step_id)) is not None:
+            return step
 
         step = op.update_step_progress(step_id, progress, context=context)
         op.next_event_seq()
@@ -613,11 +676,76 @@ class OperationService:
         context: dict[str, Any] | None,
     ) -> OperationStep:
         repo = SQLOperationRepository(session)
-        op = await repo.get(operation_id)
+        op = await get_operation_for_update(session, operation_id)
         if op is None:
             raise OperationNotFoundError(operation_id)
+        if op.is_terminal and (step := op.get_step(step_id)) is not None:
+            return step
 
         step = op.complete_step(step_id, at=at, context=context)
+        op.next_event_seq()
+        await repo.save(op)
+
+        if self._event_bus:
+            evt = OperationStepEvent(
+                operation_id=op.id,
+                event_seq=op.last_event_seq,
+                server_id=op.target_id if op.target_type == "server" else None,
+                step_id=step.step_id,
+                sequence=step.sequence,
+                status=step.status.value,
+                progress=step.progress,
+                elapsed_ms=step.elapsed_ms,
+                message_key=step.message_key,
+                safe_to_retry=step.safe_to_retry,
+                context=step.context,
+            )
+            await self._event_bus.publish(evt)
+
+        return step
+
+    async def skip_step(
+        self,
+        operation_id: str,
+        step_id: str,
+        message: str | None = None,
+        context: dict[str, Any] | None = None,
+        at: datetime | None = None,
+        session: AsyncSession | None = None,
+    ) -> OperationStep:
+        if session is not None:
+            return await self._skip_step_with_session(
+                session, operation_id, step_id, message, context, at
+            )
+        async with database.session_factory() as sess:
+            step = await self._skip_step_with_session(
+                sess, operation_id, step_id, message, context, at
+            )
+            await sess.commit()
+            return step
+
+    async def _skip_step_with_session(
+        self,
+        session: AsyncSession,
+        operation_id: str,
+        step_id: str,
+        message: str | None,
+        context: dict[str, Any] | None,
+        at: datetime | None,
+    ) -> OperationStep:
+        repo = SQLOperationRepository(session)
+        op = await get_operation_for_update(session, operation_id)
+        if op is None:
+            raise OperationNotFoundError(operation_id)
+        if (step := op.get_step(step_id)) is not None and (op.is_terminal or step.is_terminal):
+            return step
+
+        step_ctx = dict(context or {})
+        step_ctx.setdefault("skipped", True)
+        if message:
+            step_ctx.setdefault("reason", message)
+
+        step = op.skip_step(step_id, at=at, context=step_ctx)
         op.next_event_seq()
         await repo.save(op)
 
@@ -671,9 +799,11 @@ class OperationService:
         context: dict[str, Any] | None,
     ) -> OperationStep:
         repo = SQLOperationRepository(session)
-        op = await repo.get(operation_id)
+        op = await get_operation_for_update(session, operation_id)
         if op is None:
             raise OperationNotFoundError(operation_id)
+        if op.is_terminal and (step := op.get_step(step_id)) is not None:
+            return step
 
         step = op.fail_step(
             step_id, safe_to_retry=safe_to_retry, error=error, at=at, context=context
@@ -719,7 +849,7 @@ class OperationService:
         at: datetime | None,
     ) -> Operation:
         repo = SQLOperationRepository(session)
-        op = await repo.get(operation_id)
+        op = await get_operation_for_update(session, operation_id)
         if op is None:
             raise OperationNotFoundError(operation_id)
 
@@ -770,11 +900,24 @@ class OperationService:
         failed_step_id: str | None,
         at: datetime | None,
     ) -> Operation:
-        repo = SQLOperationRepository(session)
-        op = await repo.get(operation_id)
+        op = await get_operation_for_update(session, operation_id)
         if op is None:
             raise OperationNotFoundError(operation_id)
+        if op.status == OperationStatus.CANCEL_REQUESTED:
+            return await self._finish_cancellation(session, op)
+        return await self._record_failure(
+            session, op, failure_code, error_message, failed_step_id, at
+        )
 
+    async def _record_failure(
+        self,
+        session: AsyncSession,
+        op: Operation,
+        failure_code: str,
+        error_message: str,
+        failed_step_id: str | None,
+        at: datetime | None,
+    ) -> Operation:
         op.fail(
             failure_code=failure_code,
             error_message=error_message,
@@ -782,7 +925,7 @@ class OperationService:
             at=at,
         )
         op.next_event_seq()
-        saved = await repo.save(op)
+        saved = await SQLOperationRepository(session).save(op)
 
         if self._event_bus:
             evt = OperationFailedEvent(
@@ -816,23 +959,23 @@ class OperationService:
             "step_id": step_id,
             "timestamp": now_ts,
         }
-        if session is not None:
-            op = await self.get_operation(operation_id, session=session)
+
+        async def _record(active_session: AsyncSession) -> Operation:
+            op = await get_operation_for_update(active_session, operation_id)
+            if op is None:
+                raise OperationNotFoundError(operation_id)
             op.next_event_seq()
             logs = list(op.metadata.get("logs") or [])
             logs.append(log_entry)
             op.metadata["logs"] = logs[-200:]
-            repo = SQLOperationRepository(session)
-            await repo.save(op)
+            await SQLOperationRepository(active_session).save(op)
+            return op
+
+        if session is not None:
+            op = await _record(session)
         else:
             async with database.session_factory() as sess:
-                op = await self.get_operation(operation_id, session=sess)
-                op.next_event_seq()
-                logs = list(op.metadata.get("logs") or [])
-                logs.append(log_entry)
-                op.metadata["logs"] = logs[-200:]
-                repo = SQLOperationRepository(sess)
-                await repo.save(op)
+                op = await _record(sess)
                 await sess.commit()
 
         if self._event_bus:

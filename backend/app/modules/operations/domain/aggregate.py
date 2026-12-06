@@ -263,6 +263,25 @@ class Operation:
                 break
         return step
 
+    def skip_step(
+        self,
+        step_id: str,
+        at: datetime | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> OperationStep:
+        step = self.get_step(step_id)
+        if not step:
+            raise OperationStepError(
+                step_id, f"Step '{step_id}' does not exist on operation '{self.id}'"
+            )
+        step.skip(at=at, context=context)
+        if self.current_step_id == step_id:
+            self.current_step_id = next(
+                (s.step_id for s in self.steps if s.sequence > step.sequence and not s.is_terminal),
+                step_id,
+            )
+        return step
+
     def fail_step(
         self,
         step_id: str,

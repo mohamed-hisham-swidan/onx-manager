@@ -64,8 +64,13 @@ ROLLBACK_STEPS: list[dict[str, Any]] = [
         "message_key": "Restore Previous Live Tree",
     },
     {
-        "step_id": STEP_FINALIZE,
+        "step_id": STEP_HEALTH_GATE,
         "sequence": 2,
+        "message_key": "Health Gate",
+    },
+    {
+        "step_id": STEP_FINALIZE,
+        "sequence": 3,
         "message_key": "Finalize",
     },
 ]
@@ -176,6 +181,8 @@ async def run_tracked_refresh(
 
     async def _advance(next_step: str) -> None:
         nonlocal current
+        if await op_service.is_cancellation_requested(op_id):
+            raise asyncio.CancelledError
         if next_step == current:
             return
         with contextlib.suppress(Exception):
@@ -204,7 +211,7 @@ async def run_tracked_refresh(
         )
         with contextlib.suppress(Exception):
             await op_service.record_step_progress(
-                op_id, STEP_VERIFY_CACHE, 100.0, {"artifacts": artifacts}
+                op_id, STEP_VERIFY_CACHE, 1.0, {"artifacts": artifacts}
             )
         for art in artifacts:
             if art["status"] == "cached":
@@ -226,12 +233,15 @@ async def run_tracked_refresh(
         async def _on_stage(stage: str) -> None:
             nonlocal current
             if stage == STEP_FINALIZE and not request.run_health_gate:
+                if await op_service.is_cancellation_requested(op_id):
+                    raise asyncio.CancelledError
                 with contextlib.suppress(Exception):
                     await op_service.complete_step(op_id, current)
                 with contextlib.suppress(Exception):
-                    await op_service.complete_step(
+                    await op_service.skip_step(
                         op_id,
                         STEP_HEALTH_GATE,
+                        message="Skipped by user",
                         context={
                             "skipped": True,
                             "reason": "Skipped by user",
@@ -253,7 +263,7 @@ async def run_tracked_refresh(
                 return
             await _advance(stage)
 
-        result = await service.refresh(request, on_stage=_on_stage)
+        result = await service.refresh(request, on_stage=_on_stage, on_log=_log)
 
         phase = str(getattr(result.journal, "phase", "") or "")
         if result.rolled_back or phase not in SUCCESS_PHASES:
@@ -262,8 +272,6 @@ async def run_tracked_refresh(
                 or getattr(result.journal, "error", None)
                 or "Health Gate failed"
             )
-            if current != STEP_HEALTH_GATE:
-                await _advance(STEP_HEALTH_GATE)
             await _log(f"Health Gate failed: {reason}", "error")
             await _log(ROLLED_BACK_NOTE, "warning")
             with contextlib.suppress(Exception):
@@ -286,8 +294,8 @@ async def run_tracked_refresh(
         return result
     except asyncio.CancelledError:
         with contextlib.suppress(Exception):
-            await _log("Operation cancelled by operator.", "warning")
-            await op_service.confirm_cancellation(op_id)
+            await _log("Operation cancelled.", "warning")
+            await op_service.handle_cancelled_error(op_id, failed_step_id=current)
         raise
     except BaseException as exc:  # noqa: BLE001 - recorded on the operation
         code = str(getattr(exc, "code", "INTERNAL_ERROR") or "INTERNAL_ERROR")[:64]
@@ -306,14 +314,25 @@ async def run_tracked_rollback(
     *,
     op_service: Any,
     op_id: str,
-    rollback: Callable[[], Awaitable[Any]],
+    rollback: Callable[[Callable[[str], Awaitable[None]]], Awaitable[Any]],
 ) -> Any | None:
-    """Run a manual rollback as ``SWAP_LIVE_TREE`` -> ``FINALIZE``."""
+    """Run a manual rollback as ``SWAP_LIVE_TREE`` -> ``HEALTH_GATE`` -> ``FINALIZE``."""
     current = STEP_SWAP_LIVE_TREE
 
     async def _log(message: str, level: str = "info") -> None:
         with contextlib.suppress(Exception):
             await op_service.emit_log(op_id, message, level=level, step_id=current)
+
+    async def _on_stage(stage: str) -> None:
+        nonlocal current
+        if stage != STEP_HEALTH_GATE:
+            return
+        if await op_service.is_cancellation_requested(op_id):
+            raise asyncio.CancelledError
+        await op_service.complete_step(op_id, current)
+        current = STEP_HEALTH_GATE
+        await op_service.start_step(op_id, current)
+        await _log("Booting the restored server for Health Gate verification...")
 
     try:
         await op_service.start_step(op_id, STEP_SWAP_LIVE_TREE)
@@ -321,8 +340,21 @@ async def run_tracked_rollback(
             "Stopping server and restoring previous live tree, "
             "Class-C snapshot and backup..."
         )
-        res = await rollback()
-        await op_service.complete_step(op_id, STEP_SWAP_LIVE_TREE)
+        if await op_service.is_cancellation_requested(op_id):
+            raise asyncio.CancelledError
+        res = await rollback(_on_stage)
+        if current == STEP_HEALTH_GATE:
+            await _log("Post-rollback Health Gate verification passed.")
+        await op_service.complete_step(op_id, current)
+        if current == STEP_SWAP_LIVE_TREE:
+            with contextlib.suppress(Exception):
+                await op_service.skip_step(
+                    op_id,
+                    STEP_HEALTH_GATE,
+                    message="Skipped by user",
+                    context={"skipped": True, "reason": "Skipped by user"},
+                )
+            await _log("Post-rollback Health Gate skipped.")
         current = STEP_FINALIZE
         await op_service.start_step(op_id, STEP_FINALIZE)
         await _log("Previous live version restored; metadata and refs synchronized.")
@@ -331,7 +363,7 @@ async def run_tracked_rollback(
         return res
     except asyncio.CancelledError:
         with contextlib.suppress(Exception):
-            await op_service.confirm_cancellation(op_id)
+            await op_service.handle_cancelled_error(op_id, failed_step_id=current)
         raise
     except BaseException as exc:  # noqa: BLE001 - recorded on the operation
         code = str(getattr(exc, "code", "INTERNAL_ERROR") or "INTERNAL_ERROR")[:64]
@@ -357,9 +389,11 @@ def new_background_task(
     task = asyncio.ensure_future(coro)
     with contextlib.suppress(Exception):
         task.set_name(name)
-    with contextlib.suppress(Exception):
-        op_service.executor.register_task(op.id, task)
-        op_service.executor.schedule_timeout_watch(op.id, op.timeout_seconds)
+    op_service.executor.register_task(op.id, task, server_id=op.target_id)
+    timeout = op.timeout_seconds
+    op_service.executor.schedule_timeout_watch(
+        op.id, timeout, soft_warn_seconds=600 if timeout >= 600 else (67 * timeout) // 100
+    )
     return task
 
 

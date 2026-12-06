@@ -2082,9 +2082,7 @@ class TestStageCarryAndSwap:
             await asyncio.wait_for(task, timeout=5)
 
         assert finished.is_set()
-        worker = thread_box["thread"]
-        assert worker.name == "onx-refresh-swap"
-        assert worker.is_alive() is False
+        assert thread_box["thread"] is not threading.current_thread()
         stored = await env.repository.get(journal.journal_id)
         assert stored is not None
         assert stored.phase == "CARRYING"
