@@ -146,83 +146,58 @@ describe("CreateServerPage version step", () => {
   });
 });
 
-describe("CreateServerPage Forge modern/legacy chooser", () => {
+describe("CreateServerPage Forge version picker", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     listSoftwareMock.mockResolvedValue([
       { type: "forge", name: "Forge", description: "Mod loader" },
     ]);
     listSoftwareVersionsMock.mockResolvedValue([
-      "1.21.1",
-      "1.20.4",
+      "1.20.1",
+      "1.20",
+      "1.19.4",
+      "1.19.2",
+      "1.18.2",
       "1.17.1",
-      "1.16.5",
-      "1.12.2",
-      "1.8.9",
     ]);
     getAvailablePortMock.mockResolvedValue({ port: 25565 });
   });
 
-  it("offers a modern/legacy toggle when Forge is selected (defaults to modern)", async () => {
+  it("renders standard Main Versions / All Versions grid for Forge with no Legacy Forge toggle", async () => {
     const user = userEvent.setup();
     renderPage();
 
     await user.click(await screen.findByRole("button", { name: /Forge/i }));
 
-    expect(await screen.findByRole("button", { name: /Modern Forge \(1\.17\+\)/i })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("button", { name: /Legacy Forge \(< 1\.17\)/i })).toHaveAttribute("aria-pressed", "false");
-  });
-
-  it("filters the version grid by the selected edition", async () => {
-    const user = userEvent.setup();
-    renderPage();
-
-    await user.click(await screen.findByRole("button", { name: /Forge/i }));
-
-    // default modern: shows 1.17+ versions only
-    expect(await screen.findByText("1.21.1")).toBeInTheDocument();
+    expect(await screen.findByText("1.20.1")).toBeInTheDocument();
+    expect(screen.getByText("1.19.4")).toBeInTheDocument();
+    expect(screen.getByText("1.18.2")).toBeInTheDocument();
     expect(screen.getByText("1.17.1")).toBeInTheDocument();
-    expect(screen.queryByText("1.16.5")).not.toBeInTheDocument();
-    expect(screen.queryByText("1.12.2")).not.toBeInTheDocument();
-
-    // switch to legacy: shows < 1.17 versions only
-    await user.click(await screen.findByRole("button", { name: /Legacy Forge \(< 1\.17\)/i }));
-    expect(screen.queryByText("1.21.1")).not.toBeInTheDocument();
-    expect(screen.queryByText("1.17.1")).not.toBeInTheDocument();
-    expect(screen.getByText("1.16.5")).toBeInTheDocument();
-    expect(screen.getByText("1.8.9")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Main Versions/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /All Versions/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Modern Forge/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Legacy Forge/i })).not.toBeInTheDocument();
   });
 
-  it("shows the flow description for the active edition", async () => {
+  it("does not render a Forge Edition row on the review step", async () => {
+    listSoftwareVersionsMock.mockResolvedValue(["1.20.1", "1.19.4", "1.17.1"]);
     const user = userEvent.setup();
     renderPage();
 
     await user.click(await screen.findByRole("button", { name: /Forge/i }));
-
-    expect(await screen.findByText(/forge-installer\.jar and configures run\.sh/i)).toBeInTheDocument();
-
-    await user.click(await screen.findByRole("button", { name: /Legacy Forge \(< 1\.17\)/i }));
-    expect(screen.getByText(/forge-\{version\}-universal\.jar directly/i)).toBeInTheDocument();
-  });
-
-  it("shows the Forge Edition row on the review step when a legacy version is chosen", async () => {
-    listSoftwareVersionsMock.mockResolvedValue(["1.21.1", "1.16.5"]);
-    const user = userEvent.setup();
-    renderPage();
-
-    await user.click(await screen.findByRole("button", { name: /Forge/i }));
-    await user.click(await screen.findByRole("button", { name: /Legacy Forge \(< 1\.17\)/i }));
-    await user.click(await screen.findByRole("button", { name: "1.16.5" }));
+    await user.click(await screen.findByRole("button", { name: "1.20.1" }));
 
     const nameInput = await screen.findByPlaceholderText("Server");
     await user.clear(nameInput);
-    await user.type(nameInput, "Legacy Forge Server");
+    await user.type(nameInput, "Forge Server");
     await user.click(await screen.findByRole("button", { name: /^Next$/i }));
     await user.click(await screen.findByRole("button", { name: /^Next$/i }));
     await user.click(await screen.findByRole("button", { name: /^Next$/i }));
 
-    expect(await screen.findByText("Forge Edition")).toBeInTheDocument();
-    expect(screen.getByText("Legacy Forge (< 1.17)")).toBeInTheDocument();
+    expect(await screen.findByText("Review & Create")).toBeInTheDocument();
+    expect(screen.queryByText("Forge Edition")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Modern Forge/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Legacy Forge/i)).not.toBeInTheDocument();
   });
 });
 

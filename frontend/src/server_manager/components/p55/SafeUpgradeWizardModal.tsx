@@ -905,7 +905,26 @@ function SafeUpgradeWizardModalInner({
     selectedVersionTypes.length > 0 ? selectedVersionTypes : ["release"];
 
   const matrix = upgrade?.matrix ?? null;
-  const entries = useMemo(() => matrix?.entries ?? [], [matrix?.entries]);
+  const entries = useMemo(
+    () =>
+      (matrix?.entries ?? []).filter((entry) => {
+        if (entry.path.includes("#optional:")) return false;
+        if (
+          entry.status === "warning" &&
+          !entry.is_blocker &&
+          !entry.source_version_id &&
+          !entry.target_version_id &&
+          Boolean(
+            entry.detail &&
+              /^Optional dependency .+ is not installed$/i.test(entry.detail.trim()),
+          )
+        ) {
+          return false;
+        }
+        return true;
+      }),
+    [matrix?.entries],
+  );
   const hasBlockers = Boolean(matrix?.has_blockers);
   const needsResolution = upgrade?.status === "needs_resolution";
   const showDowngradeAdvisory =

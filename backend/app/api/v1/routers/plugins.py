@@ -393,7 +393,8 @@ async def search_marketplace(
                         if branch_lf.mc:
                             mc_ver = str(branch_lf.mc)
             server_family = "mod" if st in _MOD_FAMILY_LOADERS else "plugin"
-            effective_project_type = server_family
+            if effective_project_type != "modpack":
+                effective_project_type = server_family
             if effective_loader is None and st in (_MOD_FAMILY_LOADERS | _PLUGIN_FAMILY_LOADERS):
                 effective_loader = st
             if effective_game_version is None and mc_ver:

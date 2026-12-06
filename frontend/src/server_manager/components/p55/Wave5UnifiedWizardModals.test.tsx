@@ -772,6 +772,111 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
         screen.queryByText(/Health Gate Passed/i),
       ).not.toBeInTheDocument();
     });
+
+    it("filters synthetic uninstalled #optional: dependency notices out of matrix rows, counts, and action buttons", async () => {
+      const baseMatrixEntry = {
+        origin: "modrinth",
+        source_sha256: null,
+        source_sha512: null,
+        source_project_id: null,
+        source_version_id: null,
+        target_sha256: null,
+        target_sha512: null,
+        target_sha1: null,
+        target_size: null,
+        target_project_id: null,
+        target_version_id: null,
+        target_version_number: null,
+        download_url: null,
+        required_by: [] as string[],
+        detail: "",
+        manual_blocker: null,
+        excluded_by_operator: false,
+        is_blocker: false,
+      };
+      const plannedRun: ServerUpgradeResponse = {
+        ...UPGRADE_BASE,
+        status: "planned",
+        source_loader_id: "paper",
+        target_loader_id: "paper",
+        matrix: {
+          ...UPGRADE_BASE.matrix!,
+          source_mc: "1.21.1",
+          target_mc: "1.21.4",
+          source_loader: { id: "paper", version: "1.21.1" },
+          target_loader: { id: "paper", version: "1.21.4" },
+          has_blockers: false,
+          blockers_count: 0,
+          warnings_count: 2,
+          kept_paths: [],
+          excluded_paths: [],
+          entries: [
+            {
+              ...baseMatrixEntry,
+              path: "plugins/ViaVersion-5.12.3.jar#optional:NpvuJQoq",
+              status: "warning",
+              target_project_id: "NpvuJQoq",
+              detail: "Optional dependency NpvuJQoq is not installed",
+              required_by: ["plugins/ViaVersion-5.12.3.jar"],
+            },
+            {
+              ...baseMatrixEntry,
+              path: "plugins/ViaVersion-5.12.3.jar#optional:TbHIxhx5",
+              status: "warning",
+              target_project_id: "TbHIxhx5",
+              detail: "Optional dependency TbHIxhx5 is not installed",
+              required_by: ["plugins/ViaVersion-5.12.3.jar"],
+            },
+            {
+              ...baseMatrixEntry,
+              path: "plugins/ViaVersion-5.12.3.jar",
+              status: "carried",
+              source_version_id: "v1",
+              target_version_id: "v2",
+              target_project_id: "viaversion",
+              detail: "Updated for 1.21.4",
+            },
+          ],
+        },
+      };
+      mockApi.listServerUpgrades.mockResolvedValue({
+        server_id: "srv-w5",
+        items: [plannedRun],
+        active_upgrade: plannedRun,
+        banner_active: false,
+        reminder_72h_overdue: false,
+      });
+
+      renderWithProviders(
+        <SafeUpgradeWizardModal
+          serverId="srv-w5"
+          isOpen
+          onClose={vi.fn()}
+          serverMode="simple"
+          serverType="paper"
+          currentMc="1.21.1"
+        />,
+      );
+
+      expect(
+        await screen.findByTestId("matrix-row-plugins/ViaVersion-5.12.3.jar"),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByTestId("matrix-row-plugins/ViaVersion-5.12.3.jar#optional:NpvuJQoq"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("matrix-row-plugins/ViaVersion-5.12.3.jar#optional:TbHIxhx5"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("auto-entry-plugins/ViaVersion-5.12.3.jar#optional:NpvuJQoq"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("keep-entry-plugins/ViaVersion-5.12.3.jar#optional:NpvuJQoq"),
+      ).not.toBeInTheDocument();
+      expect(screen.getByTestId("matrix-filter-all")).toHaveTextContent("All (1)");
+      expect(screen.getByTestId("matrix-filter-updates")).toHaveTextContent("Updates (1)");
+      expect(screen.getByTestId("matrix-filter-custom")).toHaveTextContent("Custom (0)");
+    });
   });
 
   describe("ManualBlockerUploadList (Wave 5)", () => {

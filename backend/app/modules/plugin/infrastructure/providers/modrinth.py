@@ -132,6 +132,7 @@ _PLUGIN_LOADER_FACETS = (
 
 _MOD_CATEGORIES = ("fabric", "forge", "neoforge", "quilt")
 _MOD_FACET = '["project_type:mod"]'
+_MODPACK_FACET = '["project_type:modpack"]'
 _MOD_LOADER_FACETS = (
     '["categories:fabric","categories:forge","categories:neoforge","categories:quilt"]'
 )
@@ -175,6 +176,10 @@ class ModrinthProvider(PluginCatalogProvider):
             facet_type = _MOD_FACET
             facet_loaders = _MOD_LOADER_FACETS
             target_type = "mod"
+        elif pt == "modpack":
+            facet_type = _MODPACK_FACET
+            facet_loaders = _MOD_LOADER_FACETS
+            target_type = "modpack"
         else:
             facet_type = _PLUGIN_FACET
             facet_loaders = _PLUGIN_LOADER_FACETS
@@ -184,7 +189,9 @@ class ModrinthProvider(PluginCatalogProvider):
         # (e.g. purpur -> purpur|paper|spigot|bukkit) strictly within the requested
         # project_type family so project_type=plugin&loader=fabric never leaks mods.
         allowed_family_loaders = (
-            set(_MOD_CATEGORIES) if target_type == "mod" else set(_PLUGIN_CATEGORIES)
+            set(_MOD_CATEGORIES)
+            if target_type in ("mod", "modpack")
+            else set(_PLUGIN_CATEGORIES)
         )
         loader_token = (loader or "").strip().lower()
         if loader_token and re.fullmatch(r"[a-z0-9-]{1,50}", loader_token):
@@ -204,7 +211,7 @@ class ModrinthProvider(PluginCatalogProvider):
             )
 
         facet_groups = [facet_type, facet_loaders]
-        if target_type == "mod":
+        if target_type in ("mod", "modpack"):
             facet_groups.append('["server_side:required","server_side:optional"]')
         gv_token = (game_version or "").strip()
         if gv_token and _GAME_VERSION_RE.fullmatch(gv_token):

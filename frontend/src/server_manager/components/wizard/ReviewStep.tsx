@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
-import { FORGE_EDITION_LABELS, forgeEditionForVersion } from "@/server_manager/utils/forgeEdition";
 import { resolveJavaMajorForMcVersion } from "@/server_manager/utils/javaRuntime";
 import { serverModeLabel } from "@/server_manager/utils/serverMode";
 import { isModpackSupportedLoader } from "@/server_manager/utils/loaderCapabilities";
@@ -171,14 +170,6 @@ export function ReviewStep({
                 {data.minecraftVersion}
               </span>
             </div>
-            {data.serverType === "forge" && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-text-muted">Forge Edition</span>
-                <span className="font-medium text-text-primary">
-                  {FORGE_EDITION_LABELS[forgeEditionForVersion(data.minecraftVersion)].label}
-                </span>
-              </div>
-            )}
             <div className="flex items-center justify-between gap-2">
               <span className="text-text-muted">Java Version</span>
               <span className="font-mono font-medium text-text-primary">Java {javaMajor}</span>

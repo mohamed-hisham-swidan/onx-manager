@@ -2893,13 +2893,25 @@ async def inspect_modpack(
     server_id: str,
     upgrade_service: Annotated[ModpackUpgradeService, Depends(get_modpack_upgrade_service)],
     _current_user: Annotated[dict, Depends(require_server_permission("server.{id}.write"))],
-    file: Annotated[UploadFile, File(...)],
+    file: Annotated[UploadFile | None, File()] = None,
     format: Annotated[Literal["auto", "mrpack", "curseforge"], Form()] = "auto",
     project_id: Annotated[str, Form()] = "local",
     version_id: Annotated[str, Form()] = "local",
+    modrinth_version_id: Annotated[str | None, Form()] = None,
+    modrinth_project_id: Annotated[str | None, Form()] = None,
     install_optional_server_files: Annotated[bool | None, Form()] = None,
     branch: Annotated[str | None, Form()] = None,
 ) -> ModpackInspectResponse:
+    clean_modrinth_version_id = (modrinth_version_id or "").strip() or None
+    clean_modrinth_project_id = (modrinth_project_id or "").strip() or None
+    has_file = file is not None
+    has_modrinth = clean_modrinth_version_id is not None
+    if has_file == has_modrinth:
+        raise ValidationError(
+            "Provide either an uploaded modpack file or modrinth_version_id, not both.",
+            field="file" if not has_file else "modrinth_version_id",
+        )
+
     settings = AppSettings()
     layout = ensure_host_state_layout(settings)
 
@@ -2921,11 +2933,14 @@ async def inspect_modpack(
 
     staged_pack_id = str(uuid.uuid4())
     staged_dir = _staged_pack_dir(layout, server_id, staged_pack_id)
-    archive_path = staged_dir / "archive.zip"
+    archive_path = staged_dir / ("archive.mrpack" if has_modrinth else "archive.zip")
     max_mb = int(getattr(settings, "import_max_zip_size_mb", 0) or 0)
     max_bytes = max_mb * 1024 * 1024 if max_mb > 0 else 0
+    effective_project_id = project_id
+    effective_version_id = version_id
 
     def _stage_archive(checkpoint: Callable[[], None]) -> None:
+        assert file is not None
         staged_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         total_bytes = 0
         with archive_path.open("wb") as fh:
@@ -2939,17 +2954,69 @@ async def inspect_modpack(
                     )
                 fh.write(chunk)
 
-    try:
-        await _run_disk_step(_stage_archive)
+    def _write_downloaded_archive(payload: bytes, checkpoint: Callable[[], None]) -> None:
+        staged_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        checkpoint()
+        archive_path.write_bytes(payload)
 
-        detected = await asyncio.to_thread(_modpack_archive_format, archive_path, format)
+    try:
+        if clean_modrinth_version_id is not None:
+            from app.modules.plugin.infrastructure.providers.modrinth import ModrinthProvider
+
+            provider = ModrinthProvider()
+            version_info = await provider.get_version(clean_modrinth_version_id)
+            if (
+                clean_modrinth_project_id is not None
+                and version_info.project_id != clean_modrinth_project_id
+            ):
+                raise ValidationError(
+                    f"Modrinth version '{clean_modrinth_version_id}' does not belong to "
+                    f"project '{clean_modrinth_project_id}'",
+                    field="modrinth_project_id",
+                )
+            mrpack_files = [
+                f
+                for f in version_info.files
+                if (f.filename or "").strip().lower().endswith(".mrpack")
+            ]
+            target_file = next((f for f in mrpack_files if f.primary), None) or (
+                mrpack_files[0] if mrpack_files else None
+            )
+            if target_file is None or not target_file.url:
+                raise ValidationError(
+                    f"Modrinth version '{clean_modrinth_version_id}' does not contain a "
+                    ".mrpack archive",
+                    field="modrinth_version_id",
+                )
+            mrpack_bytes = await provider.download(
+                target_file.url,
+                expected_sha1=target_file.sha1 or None,
+                expected_sha512=target_file.sha512 or None,
+            )
+            if max_bytes and len(mrpack_bytes) > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Downloaded archive exceeds maximum size of {max_mb} MB",
+                )
+            await _run_disk_step(
+                lambda checkpoint: _write_downloaded_archive(mrpack_bytes, checkpoint)
+            )
+            effective_project_id = (
+                version_info.project_id or clean_modrinth_project_id or project_id
+            )
+            effective_version_id = version_info.version_id or clean_modrinth_version_id
+            detected = "mrpack"
+        else:
+            await _run_disk_step(_stage_archive)
+            detected = await asyncio.to_thread(_modpack_archive_format, archive_path, format)
+
         if detected == "mrpack":
             plan, override_blobs = await parse_mrpack(
                 archive_path,
                 install_optional_server_files=optional_flag,
                 extra_allowed_hosts=extra_hosts,
-                project_id=project_id,
-                version_id=version_id,
+                project_id=effective_project_id,
+                version_id=effective_version_id,
             )
         else:
             async with database.session_factory() as session:
@@ -2963,8 +3030,8 @@ async def inspect_modpack(
                 api_key=api_key,
                 install_optional_server_files=optional_flag,
                 extra_allowed_hosts=extra_hosts,
-                project_id=project_id,
-                version_id=version_id,
+                project_id=effective_project_id,
+                version_id=effective_version_id,
             )
 
         extra_warnings = await asyncio.to_thread(

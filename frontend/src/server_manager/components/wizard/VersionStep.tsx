@@ -2,11 +2,6 @@ import { useState, useMemo } from "react";
 import { ErrorState } from "@/components/ui/States";
 import { SearchInput } from "@/components/ui/SearchInput";
 import {
-  FORGE_EDITION_LABELS,
-  isModernForgeVersion,
-} from "@/server_manager/utils/forgeEdition";
-import type { ForgeEdition } from "@/server_manager/utils/forgeEdition";
-import {
   categorizeServerVersions,
   parseGameVersion,
 } from "@/server_manager/utils/compatibility";
@@ -25,7 +20,6 @@ interface VersionStepProps {
 }
 
 export function VersionStep({
-  serverType,
   versions,
   loading,
   error,
@@ -34,11 +28,6 @@ export function VersionStep({
   onBack,
   onRetry,
 }: VersionStepProps) {
-  const isForge = serverType === "forge";
-  const [edition, setEdition] = useState<ForgeEdition>(() => {
-    if (isForge && selected && !isModernForgeVersion(selected)) return "legacy";
-    return "modern";
-  });
   const [versionFilter, setVersionFilter] = useState<VersionFilterTab>(() => {
     if (selected) {
       const parsed = parseGameVersion(selected);
@@ -48,16 +37,9 @@ export function VersionStep({
   });
   const [search, setSearch] = useState("");
 
-  const visibleVersions = useMemo(() => {
-    if (!isForge) return versions;
-    return versions.filter((v) =>
-      edition === "modern" ? isModernForgeVersion(v) : !isModernForgeVersion(v),
-    );
-  }, [isForge, versions, edition]);
-
   const { mainVersions, snapshotAndDropVersions, allVersions } = useMemo(
-    () => categorizeServerVersions(visibleVersions, selected),
-    [visibleVersions, selected],
+    () => categorizeServerVersions(versions, selected),
+    [versions, selected],
   );
 
   const hasFilterTabs =
@@ -106,32 +88,6 @@ export function VersionStep({
   return (
     <div>
       <h3 className="text-lg font-semibold text-text-primary mb-4">Choose Minecraft Version</h3>
-      {isForge && (
-        <div className="mb-4">
-          <div className="inline-flex rounded-lg border border-border-subtle bg-surface-page p-1">
-            {(["modern", "legacy"] as const).map((ed) => {
-              const meta = FORGE_EDITION_LABELS[ed];
-              const isEdActive = edition === ed;
-              return (
-                <button
-                  type="button"
-                  key={ed}
-                  onClick={() => setEdition(ed)}
-                  aria-pressed={isEdActive}
-                  className={`px-4 py-2 rounded-md text-sm font-medium transition-colors cursor-pointer ${
-                    isEdActive
-                      ? "bg-accent-primary text-accent-contrast-text shadow-xs"
-                      : "text-text-secondary hover:bg-surface-hover"
-                  }`}
-                >
-                  {meta.label}
-                </button>
-              );
-            })}
-          </div>
-          <p className="mt-2 text-xs text-text-muted">{FORGE_EDITION_LABELS[edition].description}</p>
-        </div>
-      )}
 
       {!error && hasFilterTabs && (
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
@@ -218,9 +174,7 @@ export function VersionStep({
           <p className="text-text-muted">
             {search.trim()
               ? `No versions match "${search.trim()}".`
-              : isForge
-                ? `No ${edition} Forge versions available.`
-                : "No versions available."}
+              : "No versions available."}
           </p>
           {search.trim() && (
             <button
