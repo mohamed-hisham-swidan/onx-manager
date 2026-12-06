@@ -7,6 +7,7 @@ import { SafeUpgradeWizardModal } from "@/server_manager/components/p55/SafeUpgr
 import { ServerP55SettingsCard } from "@/server_manager/components/p55/ServerP55SettingsCard";
 import { ServerModeConversionCard } from "@/server_manager/components/ServerModeConversionCard";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
+import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { formatUpgradeStatus } from "@/server_manager/utils/versioningFormat";
@@ -17,17 +18,19 @@ export interface UpgradesModeTabProps {
   server: ServerDetailResponse;
   canWrite: boolean;
   canManageVersioning: boolean;
+  isWorktreeLocked?: boolean;
   initialChangeVersionOpen?: boolean;
   onChangeVersionConsumed?: () => void;
 }
 
-const TERMINAL_STATUSES = new Set(["confirmed", "rolled_back", "failed"]);
+const TERMINAL_STATUSES = new Set(["confirmed", "rolled_back", "failed", "cancelled"]);
 
 export function UpgradesModeTab({
   serverId,
   server,
   canWrite,
   canManageVersioning,
+  isWorktreeLocked = false,
   initialChangeVersionOpen = false,
   onChangeVersionConsumed,
 }: UpgradesModeTabProps) {
@@ -35,6 +38,7 @@ export function UpgradesModeTab({
   const branchCtx = useServerBranchContext();
   const activeBranch = branchCtx?.gitBacked ? branchCtx.branch : "main";
   const isNonMainBranch = Boolean(branchCtx?.gitBacked && activeBranch !== "main");
+  const { isServerLocked } = useServerActiveOperation(serverId);
   const [isDrawerOpen, setIsDrawerOpen] = useState(
     Boolean(initialChangeVersionOpen && canWrite),
   );
@@ -60,7 +64,11 @@ export function UpgradesModeTab({
     staleTime: 30_000,
   });
 
-  const activeUpgrade = upgradesQuery.data?.active_upgrade ?? null;
+  const rawActiveUpgrade = upgradesQuery.data?.active_upgrade ?? null;
+  const activeUpgrade =
+    rawActiveUpgrade && rawActiveUpgrade.kind !== "modpack_install"
+      ? rawActiveUpgrade
+      : null;
   const hasResumableUpgrade = Boolean(
     activeUpgrade && !TERMINAL_STATUSES.has(activeUpgrade.status),
   );
@@ -108,7 +116,14 @@ export function UpgradesModeTab({
               variant="primary"
               size="sm"
               icon="restart"
-              disabled={isDrawerOpen}
+              disabled={isDrawerOpen || isWorktreeLocked || isServerLocked}
+              title={
+                isWorktreeLocked
+                  ? "Stop the running branch container before changing versions."
+                  : isServerLocked
+                    ? "Another lifecycle operation is currently running on this server."
+                    : undefined
+              }
               onClick={() => setIsDrawerOpen(true)}
             >
               {isDrawerOpen
@@ -165,7 +180,7 @@ export function UpgradesModeTab({
       />
 
       <SafeUpgradeWizardModal
-        key={`${serverId}:${activeBranch}`}
+        key={serverId}
         serverId={serverId}
         isOpen={isDrawerOpen}
         onClose={() => setIsDrawerOpen(false)}

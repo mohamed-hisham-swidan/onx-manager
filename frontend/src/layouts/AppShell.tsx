@@ -1,5 +1,5 @@
-import { useEffect, Suspense } from "react";
-import { Outlet, useLocation } from "react-router-dom";
+import { useCallback, useEffect, Suspense } from "react";
+import { Outlet, useLocation, useNavigate } from "react-router-dom";
 import { TopBar } from "@/components/layout/TopBar";
 import { Sidebar } from "@/components/layout/Sidebar";
 import { LoadingBar } from "@/components/ui/LoadingBar";
@@ -19,7 +19,30 @@ export function AppShell() {
   const activeDrawerId = useOperationStore((s) => s.activeDrawerId);
   const closeDrawer = useOperationStore((s) => s.closeDrawer);
   const location = useLocation();
+  const navigate = useNavigate();
   const rightPanelOpen = Boolean(activeDrawerId) || changeVersionOpen || rightPanelCount > 0;
+
+  const handleRetryOperation = useCallback(
+    async (opId: string) => {
+      const op = useOperationStore.getState().operations[opId];
+      if (!op || op.target_type !== "server" || !op.target_id) return;
+      const opBranch =
+        typeof op.metadata?.branch === "string" && op.metadata.branch !== "main"
+          ? op.metadata.branch
+          : undefined;
+      closeDrawer();
+      if (op.type === "SERVER_UPGRADE") {
+        const branchParam = opBranch ? `&branch=${encodeURIComponent(opBranch)}` : "";
+        navigate(
+          `/servers/${op.target_id}/settings?tab=lifecycle&action=change-version${branchParam}`,
+        );
+      } else if (op.type === "MODPACK_INSTALL") {
+        const branchParam = opBranch ? `?branch=${encodeURIComponent(opBranch)}` : "";
+        navigate(`/servers/${op.target_id}/mods${branchParam}`);
+      }
+    },
+    [closeDrawer, navigate],
+  );
 
   useEffect(() => {
     setMobileSidebarOpen(false);
@@ -62,7 +85,13 @@ export function AppShell() {
           </ErrorBoundary>
         </div>
       </main>
-      {activeDrawerId && <OperationDrawer operationId={activeDrawerId} onClose={closeDrawer} />}
+      {activeDrawerId && (
+        <OperationDrawer
+          operationId={activeDrawerId}
+          onClose={closeDrawer}
+          onRetry={handleRetryOperation}
+        />
+      )}
       <Toaster />
     </div>
   );

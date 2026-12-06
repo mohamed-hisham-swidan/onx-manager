@@ -4,12 +4,20 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
 import { useOperationStore } from "@/operations/stores/operationStore";
+import { useOperationPoller } from "@/operations/hooks/useOperationPoller";
+import { isOperationTerminalStatus } from "@/operations/hooks/useServerActiveOperation";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
+import { useFleetPermissions } from "@/server_manager/components/servers/serversUtils";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
-import { queryKeys } from "@/services/queryClient";
+import { invalidateServerMutationQueries, queryKeys } from "@/services/queryClient";
 import { formatUpgradeStatus } from "@/server_manager/utils/versioningFormat";
 import { toast } from "@/stores/toastStore";
 import { useUIStore } from "@/stores/uiStore";
+import {
+  isUpgradeOutcomeDismissed,
+  readDismissedUpgradeOutcomeIds,
+  writeDismissedUpgradeOutcomeId,
+} from "./upgradeDismissal";
 
 export interface UpgradePinnedBannerProps {
   serverId: string;
@@ -29,13 +37,13 @@ const ATTENTION_STATUSES = new Set([
 
 const STEP_TITLES: Record<string, string> = {
   PREPARE_AND_DOWNLOAD: "Preparing backup & artifacts",
+  BACKUP_AND_MERGE: "Backing up & merging changes",
   STAGE_FILES: "Staging server core & plugins",
   SWAP_LIVE_TREE: "Swapping live tree safely",
   HEALTH_GATE: "Health Gate",
   FINALIZE: "Finalizing",
 };
 
-const DISMISSED_OUTCOMES_STORAGE_KEY = "onx_dismissed_upgrade_outcomes_v1";
 const TERMINAL_OUTCOME_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const OPERATOR_DISCARD_RE =
   /operator\s+discarded|discarded\s+upgrade\s+plan|cancelled\s+by\s+operator/i;
@@ -45,43 +53,6 @@ type TerminalOutcomeUpgrade = {
   completed_at?: string | null;
   created_at?: string | null;
 };
-
-function readDismissedOutcomeIds(): Set<string> {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) {
-      return new Set();
-    }
-    const raw = window.localStorage.getItem(DISMISSED_OUTCOMES_STORAGE_KEY);
-    if (!raw) {
-      return new Set();
-    }
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return new Set();
-    }
-    return new Set(parsed.filter((id): id is string => typeof id === "string"));
-  } catch {
-    return new Set();
-  }
-}
-
-function writeDismissedOutcomeId(upgradeId: string): void {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) {
-      return;
-    }
-    const ids = readDismissedOutcomeIds();
-    ids.add(upgradeId);
-    // Keep only the most recent entries so the stored list cannot grow forever.
-    const trimmed = Array.from(ids).slice(-100);
-    window.localStorage.setItem(
-      DISMISSED_OUTCOMES_STORAGE_KEY,
-      JSON.stringify(trimmed),
-    );
-  } catch {
-    // ignore storage errors
-  }
-}
 
 function isOperatorDiscardedOutcome(upgrade: {
   status?: string | null;
@@ -222,8 +193,18 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
   const navigate = useNavigate();
   const branchCtx = useServerBranchContext();
   const queryClient = useQueryClient();
+  const permissions = useFleetPermissions();
+  const canWrite = Boolean(serverId && permissions.canWrite(serverId));
   const changeVersionOpen = useUIStore((s) => s.changeVersionOpen);
   const hasUpgradeApi = typeof api.listServerUpgrades === "function";
+
+  const activeBranch =
+    branchCtx?.gitBacked && branchCtx.branch && branchCtx.branch !== "main"
+      ? branchCtx.branch
+      : undefined;
+  const changeVersionUrl = `/servers/${serverId}/settings?tab=lifecycle&action=change-version${
+    activeBranch ? `&branch=${encodeURIComponent(activeBranch)}` : ""
+  }`;
 
   const upgradesQuery = useQuery({
     queryKey: queryKeys.p55.upgrades(serverId),
@@ -242,7 +223,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
   const [isDiscarding, setIsDiscarding] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [dismissedOutcomeIds, setDismissedOutcomeIds] = useState<Set<string>>(() =>
-    readDismissedOutcomeIds(),
+    readDismissedUpgradeOutcomeIds(),
   );
 
   const data = upgradesQuery.data ?? null;
@@ -251,33 +232,22 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
   const applyingOpId =
     active?.status === "applying" ? (active.operation_id ?? null) : null;
 
-  const liveOpQuery = useQuery({
-    queryKey: ["p55", "banner-op", applyingOpId],
-    queryFn: async () => api.getOperation(applyingOpId!),
-    enabled: Boolean(applyingOpId) && typeof api.getOperation === "function",
-    refetchInterval: (query) => {
-      const status = query.state.data?.status;
-      if (status && ["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"].includes(status)) {
-        return false;
-      }
-      return 1_500;
-    },
-    retry: false,
-  });
+  // Read live operation state from useOperationStore and deduplicate polling via useOperationPoller.
+  const liveOp = useOperationStore((s) =>
+    applyingOpId ? s.operations[applyingOpId] : undefined,
+  );
+  const liveOpStatus = liveOp?.status;
+  useOperationPoller(
+    applyingOpId,
+    Boolean(applyingOpId) && !isOperationTerminalStatus(liveOpStatus),
+  );
 
-  const liveOpStatus = liveOpQuery.data?.status;
   useEffect(() => {
-    if (
-      !applyingOpId ||
-      !liveOpStatus ||
-      !["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"].includes(liveOpStatus)
-    ) {
+    if (!applyingOpId || !isOperationTerminalStatus(liveOpStatus)) {
       return;
     }
-    void queryClient.invalidateQueries({ queryKey: queryKeys.p55.upgrades(serverId) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branches(serverId) });
-  }, [applyingOpId, liveOpStatus, queryClient, serverId]);
+    void invalidateServerMutationQueries(queryClient, serverId, activeBranch);
+  }, [applyingOpId, liveOpStatus, queryClient, serverId, activeBranch]);
 
   const latestItem =
     data?.items?.find((item) => item.kind !== "modpack_install") ?? null;
@@ -288,7 +258,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
     !active &&
     latestItem &&
     isTerminalOutcome &&
-    !dismissedOutcomeIds.has(latestItem.id) &&
+    !isUpgradeOutcomeDismissed(dismissedOutcomeIds, latestItem) &&
     !isOperatorDiscardedOutcome(latestItem) &&
     !isTerminalOutcomeExpired(latestItem)
       ? latestItem
@@ -346,7 +316,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
               size="sm"
               variant="ghost"
               onClick={() => {
-                writeDismissedOutcomeId(recentOutcome.id);
+                writeDismissedUpgradeOutcomeId(recentOutcome.id);
                 setDismissedOutcomeIds((prev) => {
                   const next = new Set(prev);
                   next.add(recentOutcome.id);
@@ -356,20 +326,18 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
             >
               Dismiss
             </Button>
-            <Button
-              type="button"
-              data-testid="outcome-banner-retry-btn"
-              size="sm"
-              variant="primary"
-              icon="restart"
-              onClick={() =>
-                navigate(
-                  `/servers/${serverId}/settings?tab=lifecycle&action=change-version`,
-                )
-              }
-            >
-              Try Again
-            </Button>
+            {canWrite && (
+              <Button
+                type="button"
+                data-testid="outcome-banner-retry-btn"
+                size="sm"
+                variant="primary"
+                icon="restart"
+                onClick={() => navigate(changeVersionUrl)}
+              >
+                Try Again
+              </Button>
+            )}
           </div>
         </div>
       </div>
@@ -394,33 +362,32 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
     );
 
     async function handleBannerApplyLive() {
-      if (!active || typeof api.applyServerUpgrade !== "function") return;
+      if (!canWrite || !active || typeof api.applyServerUpgrade !== "function") return;
       setIsApplyingLive(true);
       setActionError(null);
       try {
-        await api.applyServerUpgrade(serverId, active.id, {
+        const applied = await api.applyServerUpgrade(serverId, active.id, {
           resolved_conflicts: {},
-          async_mode: false,
+          async_mode: true,
         });
         if (onUpgradeBranch && branchCtx) {
           branchCtx.setBranch("main");
         }
-        await Promise.all([
-          queryClient.invalidateQueries({
-            queryKey: queryKeys.p55.upgrades(serverId),
-          }),
-          queryClient.invalidateQueries({
-            queryKey: queryKeys.versioning.branches(serverId),
-          }),
-          queryClient.invalidateQueries({
-            queryKey: queryKeys.servers.detail(serverId),
-          }),
-        ]);
+        const opId =
+          applied && typeof applied === "object" && "operation_id" in applied
+            ? (applied.operation_id as string | null | undefined)
+            : null;
+        if (opId) {
+          useOperationStore.getState().openDrawer(opId);
+        }
+        await invalidateServerMutationQueries(queryClient, serverId, activeBranch);
         setShowApplyConfirm(false);
         toast(
           "success",
-          "Version change applied",
-          `Live server is now running MC ${active.target_mc} (${active.target_loader_id}).`,
+          opId ? "Applying version change" : "Version change applied",
+          opId
+            ? `Upgrading live server to MC ${active.target_mc} (${active.target_loader_id}) in the background.`
+            : `Live server is now running MC ${active.target_mc} (${active.target_loader_id}).`,
         );
       } catch (error) {
         setActionError(errorMessage(error));
@@ -430,7 +397,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
     }
 
     async function handleBannerDiscard() {
-      if (!active) return;
+      if (!canWrite || !active) return;
       setIsDiscarding(true);
       setActionError(null);
       try {
@@ -492,14 +459,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
             };
           },
         );
-        await Promise.all([
-          queryClient.invalidateQueries({
-            queryKey: queryKeys.p55.upgrades(serverId),
-          }),
-          queryClient.invalidateQueries({
-            queryKey: queryKeys.versioning.branches(serverId),
-          }),
-        ]);
+        await invalidateServerMutationQueries(queryClient, serverId, activeBranch);
         toast(
           "success",
           "Upgrade plan discarded",
@@ -516,19 +476,20 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
       }
     }
 
-    const opSteps = liveOpQuery.data?.steps ?? [];
-    const currentStepId = liveOpQuery.data?.current_step_id ?? null;
+    const opSteps = liveOp?.steps ?? [];
+    const currentStepId = liveOp?.current_step_id ?? null;
     const currentStepIdx = currentStepId
       ? Math.max(
           1,
           opSteps.findIndex((s) => s.step_id === currentStepId) + 1,
         )
       : 1;
+    const totalStepCount = opSteps.length > 0 ? opSteps.length : targetsMain ? 6 : 4;
     const liveProgressSummary =
       active.status === "applying"
         ? `Applying MC ${active.target_mc}${
             currentStepId
-              ? ` — Step ${currentStepIdx}/${Math.max(opSteps.length, 5)}: ${
+              ? ` — Step ${currentStepIdx}/${totalStepCount}: ${
                   STEP_TITLES[currentStepId] ?? currentStepId
                 }…`
               : " — Preparing…"
@@ -667,7 +628,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                     </Button>
                   )
                 )}
-                {canApplyDirect && (
+                {canWrite && canApplyDirect && (
                   <Button
                     type="button"
                     data-testid="banner-apply-live-btn"
@@ -680,23 +641,19 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                     Apply to Live
                   </Button>
                 )}
-                {!changeVersionOpen && (
+                {canWrite && !changeVersionOpen && (
                   <Button
                     type="button"
                     data-testid="banner-resume-upgrade-btn"
                     size="sm"
                     variant={canApplyDirect ? "secondary" : "primary"}
                     icon="restart"
-                    onClick={() =>
-                      navigate(
-                        `/servers/${serverId}/settings?tab=lifecycle&action=change-version`,
-                      )
-                    }
+                    onClick={() => navigate(changeVersionUrl)}
                   >
                     Resume
                   </Button>
                 )}
-                {active.status !== "applying" && (
+                {canWrite && active.status !== "applying" && (
                   <Button
                     type="button"
                     data-testid="banner-discard-upgrade-btn"
@@ -721,17 +678,12 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
   }
 
   async function handleConfirm() {
-    if (typeof api.confirmServerUpgrade !== "function") return;
+    if (!canWrite || typeof api.confirmServerUpgrade !== "function") return;
     setIsConfirming(true);
     setActionError(null);
     try {
       await api.confirmServerUpgrade(serverId, active!.id);
-      await queryClient.invalidateQueries({
-        queryKey: queryKeys.p55.upgrades(serverId),
-      });
-      await queryClient.invalidateQueries({
-        queryKey: queryKeys.servers.detail(serverId),
-      });
+      await invalidateServerMutationQueries(queryClient, serverId, activeBranch);
       toast(
         "success",
         "Upgrade confirmed",
@@ -745,19 +697,14 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
   }
 
   async function handleRollback() {
-    if (typeof api.rollbackServerUpgrade !== "function") return;
+    if (!canWrite || typeof api.rollbackServerUpgrade !== "function") return;
     setIsRollingBack(true);
     setActionError(null);
     try {
       await api.rollbackServerUpgrade(serverId, active!.id, {
         reason: rollbackReason.trim() || "operator emergency rollback",
       });
-      await queryClient.invalidateQueries({
-        queryKey: queryKeys.p55.upgrades(serverId),
-      });
-      await queryClient.invalidateQueries({
-        queryKey: queryKeys.servers.detail(serverId),
-      });
+      await invalidateServerMutationQueries(queryClient, serverId, activeBranch);
       setShowRollbackConfirm(false);
       toast(
         "success",
@@ -851,10 +798,10 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
               <p className="text-xs font-medium text-status-danger">{actionError}</p>
             )}
 
-            {showRollbackConfirm && (
+            {canWrite && showRollbackConfirm && (
               <div className="mt-2 rounded-lg border border-status-danger-border bg-surface-card p-3 space-y-2">
                 <p className="text-xs text-text-secondary">
-                  Server files, configs, and the pre-upgrade world backup will be restored. Active player sessions will be interrupted.
+                  Server files, configs, and the pre-upgrade world backup will be restored. Connected players will be disconnected while the server restarts.
                 </p>
                 <div className="flex flex-wrap items-center gap-2">
                   <label htmlFor="rollback-reason" className="sr-only">
@@ -891,30 +838,32 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
           </div>
         </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <Button
-            type="button"
-            data-testid="banner-confirm-upgrade-btn"
-            size="sm"
-            variant="primary"
-            icon="check"
-            loading={isConfirming}
-            onClick={handleConfirm}
-          >
-            Confirm &amp; Keep MC {active.target_mc}
-          </Button>
-          <Button
-            type="button"
-            data-testid="banner-emergency-rollback-btn"
-            size="sm"
-            variant="danger"
-            icon="restart"
-            disabled={isRollingBack}
-            onClick={() => setShowRollbackConfirm(true)}
-          >
-            Rollback to {active.source_mc || "Pre-Upgrade"}
-          </Button>
-        </div>
+        {canWrite && (
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              data-testid="banner-confirm-upgrade-btn"
+              size="sm"
+              variant="primary"
+              icon="check"
+              loading={isConfirming}
+              onClick={handleConfirm}
+            >
+              Confirm &amp; Keep MC {active.target_mc}
+            </Button>
+            <Button
+              type="button"
+              data-testid="banner-emergency-rollback-btn"
+              size="sm"
+              variant="danger"
+              icon="restart"
+              disabled={isRollingBack}
+              onClick={() => setShowRollbackConfirm(true)}
+            >
+              Rollback to {active.source_mc || "Pre-Upgrade"}
+            </Button>
+          </div>
+        )}
       </div>
     </div>
   );

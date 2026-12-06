@@ -1,5 +1,6 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useRef } from "react";
 import { Button } from "@/components/ui/Button";
+import { useOperationStore } from "@/operations/stores/operationStore";
 import { useUIStore } from "@/stores/uiStore";
 
 export interface SidePanelProps {
@@ -17,6 +18,8 @@ export interface SidePanelProps {
   closeButtonLabel?: string;
   closeOnBackdrop?: boolean;
   closeOnEscape?: boolean;
+  closeOnOperationDrawer?: boolean;
+  disableClose?: boolean;
   scrollable?: boolean;
   size?: "default" | "wide";
   bodyClassName?: string;
@@ -42,6 +45,8 @@ export function SidePanel({
   closeButtonLabel = "Hide",
   closeOnBackdrop = true,
   closeOnEscape = true,
+  closeOnOperationDrawer = false,
+  disableClose = false,
   scrollable = true,
   size = "default",
   bodyClassName = "",
@@ -49,6 +54,9 @@ export function SidePanel({
 }: SidePanelProps) {
   const acquireRightPanel = useUIStore((s) => s.acquireRightPanel);
   const releaseRightPanel = useUIStore((s) => s.releaseRightPanel);
+  const activeDrawerId = useOperationStore((s) => s.activeDrawerId);
+  const prevDrawerIdRef = useRef<string | null>(activeDrawerId);
+  const prevOpenRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
@@ -58,8 +66,31 @@ export function SidePanel({
     };
   }, [open, acquireRightPanel, releaseRightPanel]);
 
+  // Prevent OperationDrawer and SidePanel from z-stacking on top of each other.
   useEffect(() => {
-    if (!open || !closeOnEscape) return;
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!wasOpen && open && useOperationStore.getState().activeDrawerId) {
+      useOperationStore.getState().closeDrawer();
+    }
+  }, [open]);
+
+  useEffect(() => {
+    const prev = prevDrawerIdRef.current;
+    prevDrawerIdRef.current = activeDrawerId;
+    if (
+      closeOnOperationDrawer &&
+      open &&
+      !disableClose &&
+      activeDrawerId &&
+      activeDrawerId !== prev
+    ) {
+      onClose();
+    }
+  }, [closeOnOperationDrawer, open, disableClose, activeDrawerId, onClose]);
+
+  useEffect(() => {
+    if (!open || !closeOnEscape || disableClose) return;
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") {
         event.stopPropagation();
@@ -68,7 +99,7 @@ export function SidePanel({
     }
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, closeOnEscape, onClose]);
+  }, [open, closeOnEscape, disableClose, onClose]);
 
   if (!open) return null;
 
@@ -84,7 +115,7 @@ export function SidePanel({
       <div
         aria-hidden="true"
         onClick={() => {
-          if (closeOnBackdrop) onClose();
+          if (closeOnBackdrop && !disableClose) onClose();
         }}
         className="fixed inset-x-0 top-14 bottom-0 z-30 bg-black/50 backdrop-blur-xs lg:hidden"
       />
@@ -115,7 +146,10 @@ export function SidePanel({
             size="sm"
             variant="ghost"
             icon="panel-right-close"
-            onClick={onClose}
+            disabled={disableClose}
+            onClick={() => {
+              if (!disableClose) onClose();
+            }}
           >
             {closeButtonLabel}
           </Button>

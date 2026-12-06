@@ -3,7 +3,9 @@ import { useNavigate } from "react-router-dom";
 import { ApiError } from "@/services/api";
 import { Icon } from "@/components/ui/Icon";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { FullAreaDropOverlay } from "@/components/ui/FullAreaDropOverlay";
 import { LoadingBar } from "@/components/ui/LoadingBar";
+import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
 import { ErrorState, ForbiddenState } from "@/components/ui/States";
 import { PageSkeleton } from "@/components/Skeleton";
 import { FilesToolbar } from "@/server_manager/components/files/FilesToolbar";
@@ -32,6 +34,7 @@ export function ServerFilesPage() {
   const [isResizingSplit, setIsResizingSplit] = useState(false);
   const c = useServerFilesController();
   const { updateSplitRatio } = c;
+  const { isServerLocked } = useServerActiveOperation(c.serverId);
 
   useEffect(() => {
     if (!isResizingSplit) return;
@@ -129,7 +132,7 @@ export function ServerFilesPage() {
         editingFile={c.editingFile}
         activeBranch={c.activeBranch}
         isLiveState={c.activeEditorIsLiveState}
-        isReadOnly={c.activeEditorReadOnly}
+        isReadOnly={c.activeEditorReadOnly || isServerLocked}
         displayedContent={c.displayedContent}
         isDirty={c.isDirty}
         isContentLoading={activeLoading}
@@ -256,7 +259,7 @@ export function ServerFilesPage() {
           sortDirection={c.sortDirection}
           onSortChange={(field, dir) => { c.setSortField(field); c.setSortDirection(dir); c.setCurrentPage(1); }}
           isLiveState={c.isLiveState}
-          readOnly={c.readOnlyBranch}
+          readOnly={c.readOnlyBranch || isServerLocked}
           activeBranch={c.activeBranch}
           selectedCount={c.selectedPaths.size}
           onClearSelection={() => c.setSelectedPaths(new Set())}
@@ -283,10 +286,14 @@ export function ServerFilesPage() {
           searchQuery={c.searchQuery}
           onClearSearch={() => { c.setSearchQuery(""); c.setCurrentPage(1); }}
           isLiveState={c.isLiveState}
-          readOnly={c.isLiveState ? c.isNonMainLiveStateReadOnly : c.readOnlyBranch}
+          readOnly={(c.isLiveState ? c.isNonMainLiveStateReadOnly : c.readOnlyBranch) || isServerLocked}
           isAdvancedMode={c.isAdvancedMode}
           activeBranch={c.activeBranch}
-          dropBlockedReason={c.dropBlockedReason}
+          dropBlockedReason={
+            isServerLocked
+              ? "File uploads are locked while a server operation is running."
+              : c.dropBlockedReason
+          }
           activeFilePath={c.splitView ? (c.editingFile?.path ?? null) : null}
           embedded={embedded}
           selectedPaths={c.selectedPaths}
@@ -317,8 +324,22 @@ export function ServerFilesPage() {
     );
   };
 
+  const isFilesDropDisabled =
+    c.isLogsView ||
+    isServerLocked ||
+    (c.isLiveState ? c.isNonMainLiveStateReadOnly : c.readOnlyBranch) ||
+    Boolean(c.dropBlockedReason);
+
   return (
-    <div className="flex flex-col flex-1 min-h-0 space-y-4">
+    <FullAreaDropOverlay
+      containerTestId="files-full-area-drop-container"
+      overlayTestId="files-full-area-drop-overlay"
+      onDropFiles={c.handleUploadFiles}
+      disabled={isFilesDropDisabled}
+      title={c.currentPath ? `Drop files to upload to ${c.currentPath}` : "Drop files to upload"}
+      description="Files will be uploaded directly into the current directory."
+      className="flex flex-col flex-1 min-h-0 space-y-4"
+    >
       <input
         type="file"
         aria-label="Upload file"
@@ -551,6 +572,6 @@ export function ServerFilesPage() {
         onConfirm={() => c.fileToDelete && c.deleteMutation.mutate(c.fileToDelete.path)}
         onCancel={() => { if (!c.deleteMutation.isPending) c.setFileToDelete(null); }}
       />
-    </div>
+    </FullAreaDropOverlay>
   );
 }

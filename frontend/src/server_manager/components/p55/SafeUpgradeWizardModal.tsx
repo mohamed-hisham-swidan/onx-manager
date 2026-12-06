@@ -14,7 +14,12 @@ import type { OperationHealthCheckItem } from "@/operations/types";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
-import { queryKeys } from "@/services/queryClient";
+import { invalidateServerMutationQueries, queryKeys } from "@/services/queryClient";
+import {
+  isUpgradeOutcomeDismissed,
+  readDismissedUpgradeOutcomeIds,
+  writeDismissedUpgradeOutcomeId,
+} from "./upgradeDismissal";
 import { formatUpgradeStatus } from "@/server_manager/utils/versioningFormat";
 import { useUIStore } from "@/stores/uiStore";
 import type {
@@ -368,7 +373,6 @@ function SectionHeader({
   );
 }
 
-const DISMISSED_OUTCOME_STORAGE_PREFIX = "onx.dismissedUpgradeOutcome.v1.";
 const OPERATOR_DISCARD_RE =
   /operator\s+discarded|discarded\s+upgrade\s+plan|cancelled\s+by\s+operator|operator_discarded/i;
 
@@ -388,54 +392,6 @@ function isOperatorDiscardedOutcome(upgrade: {
     .filter(Boolean)
     .join(" ");
   return OPERATOR_DISCARD_RE.test(reason);
-}
-
-function outcomeDismissKey(
-  outcome: { id: string; updated_at?: string | null } | null | undefined,
-): string | null {
-  if (!outcome?.id) return null;
-  return outcome.updated_at ? `${outcome.id}:${outcome.updated_at}` : outcome.id;
-}
-
-function readDismissedOutcomeKeys(serverId: string): Set<string> {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) {
-      return new Set();
-    }
-    const raw = window.localStorage.getItem(
-      `${DISMISSED_OUTCOME_STORAGE_PREFIX}${serverId}`,
-    );
-    if (!raw) {
-      return new Set();
-    }
-    const parsed: unknown = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return new Set(parsed.filter((v): v is string => typeof v === "string"));
-    }
-    if (typeof parsed === "string" && parsed) {
-      return new Set([parsed]);
-    }
-    return new Set();
-  } catch {
-    return new Set();
-  }
-}
-
-function writeDismissedOutcomeKey(serverId: string, key: string): void {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) {
-      return;
-    }
-    const keys = readDismissedOutcomeKeys(serverId);
-    keys.add(key);
-    const trimmed = Array.from(keys).slice(-100);
-    window.localStorage.setItem(
-      `${DISMISSED_OUTCOME_STORAGE_PREFIX}${serverId}`,
-      JSON.stringify(trimmed),
-    );
-  } catch {
-    // ignore storage errors
-  }
 }
 
 const STEP_LABELS: Record<string, string> = {
@@ -660,7 +616,7 @@ function SafeUpgradeWizardModalInner({
   const [applyError, setApplyError] = useState<ApiError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [dismissedOutcomeKeys, setDismissedOutcomeKeys] = useState<Set<string>>(
-    () => readDismissedOutcomeKeys(serverId),
+    () => readDismissedUpgradeOutcomeIds(),
   );
 
   const upgradeTargetsMain = upgrade
@@ -864,12 +820,7 @@ function SafeUpgradeWizardModalInner({
   );
 
   function invalidateUpgradeQueries() {
-    void queryClient.invalidateQueries({
-      queryKey: queryKeys.p55.upgrades(serverId),
-    });
-    void queryClient.invalidateQueries({
-      queryKey: queryKeys.versioning.branches(serverId),
-    });
+    void invalidateServerMutationQueries(queryClient, serverId, activeBranch);
   }
 
   function handleStartFresh(skipAbandon = false) {
@@ -1385,7 +1336,6 @@ function SafeUpgradeWizardModalInner({
   const latestItem =
     upgradesQuery.data?.items?.find((item) => item.kind !== "modpack_install") ??
     null;
-  const latestDismissKey = outcomeDismissKey(latestItem);
   const recentTerminalOutcome =
     !upgrade &&
     !applyResult &&
@@ -1393,7 +1343,7 @@ function SafeUpgradeWizardModalInner({
     latestItem &&
     (latestItem.status === "rolled_back" || latestItem.status === "failed") &&
     !isOperatorDiscardedOutcome(latestItem) &&
-    (!latestDismissKey || !dismissedOutcomeKeys.has(latestDismissKey))
+    !isUpgradeOutcomeDismissed(dismissedOutcomeKeys, latestItem)
       ? latestItem
       : null;
 
@@ -1448,6 +1398,7 @@ function SafeUpgradeWizardModalInner({
       closeButtonTitle="Hide panel (keeps active plan & background tasks running)"
       closeOnBackdrop={canHideWithEscape}
       closeOnEscape={canHideWithEscape}
+      disableClose={!canHideWithEscape}
       bodyClassName="space-y-4"
     >
         {upgrade && !TERMINAL_UPGRADE_STATUSES.has(upgrade.status) && (
@@ -1580,12 +1531,12 @@ function SafeUpgradeWizardModalInner({
                 }
                 isFailedOnly={failedOnly}
                 onDismiss={() => {
-                  const targetDismissKey = outcomeDismissKey(outcomeRecord ?? upgrade);
-                  if (targetDismissKey) {
-                    writeDismissedOutcomeKey(serverId, targetDismissKey);
+                  const targetId = (outcomeRecord ?? upgrade)?.id;
+                  if (targetId) {
+                    writeDismissedUpgradeOutcomeId(targetId);
                     setDismissedOutcomeKeys((prev) => {
                       const next = new Set(prev);
-                      next.add(targetDismissKey);
+                      next.add(targetId);
                       return next;
                     });
                   }
@@ -1594,12 +1545,12 @@ function SafeUpgradeWizardModalInner({
                   handleStartFresh(true);
                 }}
                 onTryAgain={() => {
-                  const targetDismissKey = outcomeDismissKey(outcomeRecord ?? upgrade);
-                  if (targetDismissKey) {
-                    writeDismissedOutcomeKey(serverId, targetDismissKey);
+                  const targetId = (outcomeRecord ?? upgrade)?.id;
+                  if (targetId) {
+                    writeDismissedUpgradeOutcomeId(targetId);
                     setDismissedOutcomeKeys((prev) => {
                       const next = new Set(prev);
-                      next.add(targetDismissKey);
+                      next.add(targetId);
                       return next;
                     });
                   }

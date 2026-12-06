@@ -174,3 +174,46 @@ export const queryKeys = {
     versions: (softwareType: string) => ["software", "versions", softwareType] as const,
   },
 };
+
+/**
+ * Shared cache invalidation helper for server-mutating lifecycle operations
+ * (Modpack install, Change Version / Safe Upgrade, Live Refresh, Rollback).
+ */
+export async function invalidateServerMutationQueries(
+  client: QueryClient | null | undefined,
+  serverId: string,
+  branch?: string | null,
+): Promise<void> {
+  if (!client || !serverId) return;
+  const tasks: Array<Promise<unknown>> = [
+    client.invalidateQueries({ queryKey: queryKeys.servers.all }),
+    client.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) }),
+    client.invalidateQueries({ queryKey: ["plugins", "list", serverId] }),
+    client.invalidateQueries({ queryKey: queryKeys.versioning.branches(serverId) }),
+    client.invalidateQueries({ queryKey: ["versioning", "branch-runtime", serverId] }),
+    client.invalidateQueries({ queryKey: queryKeys.versioning.commits(serverId) }),
+    client.invalidateQueries({ queryKey: queryKeys.versioning.refresh(serverId) }),
+    client.invalidateQueries({ queryKey: ["versioning", "live-changes", serverId] }),
+    client.invalidateQueries({ queryKey: queryKeys.files.all }),
+    client.invalidateQueries({ queryKey: ["operations", "list"] }),
+    client.invalidateQueries({ queryKey: queryKeys.p55.upgrades(serverId) }),
+    client.invalidateQueries({ queryKey: queryKeys.p55.lecEntries() }),
+    client.invalidateQueries({ queryKey: queryKeys.activity.server(serverId) }),
+    client.invalidateQueries({ queryKey: queryKeys.backups.all }),
+  ];
+
+  if (branch && branch !== "main") {
+    tasks.push(
+      client.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId, branch) }),
+      client.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId, branch) }),
+      client.invalidateQueries({
+        queryKey: queryKeys.versioning.branchRuntime(serverId, branch),
+      }),
+      client.invalidateQueries({
+        queryKey: queryKeys.versioning.liveChanges(serverId, branch),
+      }),
+    );
+  }
+
+  await Promise.all(tasks);
+}

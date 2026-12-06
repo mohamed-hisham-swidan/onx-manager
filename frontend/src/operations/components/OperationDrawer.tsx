@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { createAuthenticatedApi } from "@/services/api";
-import { queryClient, queryKeys } from "@/services/queryClient";
+import { invalidateServerMutationQueries, queryClient } from "@/services/queryClient";
 import { useOperationStore } from "../stores/operationStore";
+import { useOperationPoller } from "../hooks/useOperationPoller";
 import { OperationStepper } from "./OperationStepper";
 import { OperationFailure } from "./OperationFailure";
 import { OperationLogs } from "./OperationLogs";
@@ -64,33 +65,8 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
     ? ["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"].includes(storeOp.status)
     : false;
 
-  // Poll GET /api/v1/operations/{id} every 1.5s while non-terminal so steps,
-  // durations, and persisted OPERATION OUTPUT logs always stay live even if a WS frame is missed.
-  useEffect(() => {
-    if (!operationId || typeof api.getOperation !== "function") return;
-    if (isTerminal) return;
-
-    let cancelled = false;
-    const fetchOp = async () => {
-      try {
-        const detail = await api.getOperation(operationId);
-        if (!cancelled && detail) {
-          setOperation(detail);
-        }
-      } catch {
-        // Ignore transient polling failures
-      }
-    };
-
-    void fetchOp();
-    const timer = window.setInterval(() => {
-      void fetchOp();
-    }, 1500);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [operationId, isTerminal, api, setOperation]);
+  // Single shared poller per active operation so Drawer, Banner, and Wizards never triple-poll.
+  useOperationPoller(operationId, Boolean(operationId) && !isTerminal);
 
   // Live ticking timer for the overall elapsed clock and active step duration.
   useEffect(() => {
@@ -103,7 +79,7 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
     };
   }, [operationId, isTerminal]);
 
-  // Immediately invalidate server, upgrade, and branch caches when an operation finishes.
+  // Immediately invalidate server, plugins, upgrade, and branch caches when an operation finishes.
   useEffect(() => {
     const prev = prevStatusRef.current;
     prevStatusRef.current = opStatus;
@@ -111,19 +87,15 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
     if (prev === opStatus) return;
 
     const targetId = storeOp?.target_type === "server" ? storeOp.target_id : null;
-    void queryClient.invalidateQueries({ queryKey: queryKeys.servers.all });
     if (targetId) {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.servers.detail(targetId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.p55.upgrades(targetId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branches(targetId) });
-      if (opStatus === "COMPLETED" && storeOp?.type === "MODPACK_INSTALL") {
-        void queryClient.invalidateQueries({ queryKey: ["plugins", "list", targetId] });
-        void queryClient.invalidateQueries({
-          queryKey: ["versioning", "branch-runtime", targetId],
-        });
-      }
+      const opBranch =
+        typeof storeOp?.metadata?.branch === "string" ? storeOp.metadata.branch : undefined;
+      void invalidateServerMutationQueries(queryClient, targetId, opBranch);
+    } else {
+      void queryClient.invalidateQueries({ queryKey: ["servers"] });
+      void queryClient.invalidateQueries({ queryKey: ["operations", "list"] });
     }
-  }, [opStatus, isTerminal, storeOp?.type, storeOp?.target_type, storeOp?.target_id]);
+  }, [opStatus, isTerminal, storeOp?.target_type, storeOp?.target_id, storeOp?.metadata?.branch]);
 
   const handleClose = useCallback(() => {
     if (onClose) onClose();

@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { SidePanel } from "./SidePanel";
+import { useOperationStore } from "@/operations/stores/operationStore";
 import { useUIStore } from "@/stores/uiStore";
 
 describe("SidePanel", () => {
   beforeEach(() => {
+    useOperationStore.getState().reset();
     useUIStore.setState({ rightPanelCount: 0 });
   });
 
@@ -59,5 +61,42 @@ describe("SidePanel", () => {
     expect(backdrop?.className).toContain("lg:hidden");
     fireEvent.click(backdrop!);
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("disables Hide button and blocks Escape and backdrop dismissal when disableClose is true", () => {
+    const onClose = vi.fn();
+    render(
+      <SidePanel
+        open
+        onClose={onClose}
+        title="Install Modpack"
+        closeButtonTestId="hide-panel-btn"
+        disableClose
+        closeOnEscape
+        closeOnBackdrop
+      >
+        <div>Body</div>
+      </SidePanel>,
+    );
+
+    const hideBtn = screen.getByTestId("hide-panel-btn");
+    expect(hideBtn).toBeDisabled();
+
+    fireEvent.click(hideBtn);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("closes an open OperationDrawer when SidePanel opens to prevent z-stacking", () => {
+    useOperationStore.setState({ activeDrawerId: "op-existing" });
+    const onClose = vi.fn();
+
+    render(
+      <SidePanel open onClose={onClose} title="Diagnostics">
+        <div>Content</div>
+      </SidePanel>,
+    );
+
+    expect(useOperationStore.getState().activeDrawerId).toBeNull();
   });
 });

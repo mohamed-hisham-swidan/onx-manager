@@ -13,6 +13,7 @@ import { SafeUpgradeWizardModal } from "./SafeUpgradeWizardModal";
 import { UpgradePinnedBanner } from "./UpgradePinnedBanner";
 
 const mockApi = {
+  getMe: vi.fn(),
   listServerUpgrades: vi.fn(),
   listSoftwareVersions: vi.fn(),
   getServerExposure: vi.fn(),
@@ -141,6 +142,19 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useOperationStore.getState().reset();
+    mockApi.getMe.mockResolvedValue({
+      user_id: "admin-1",
+      email: "admin@example.com",
+      display_name: "Admin",
+      roles: ["admin"],
+      permissions: ["*"],
+      is_active: true,
+      created_at: "2026-01-01T00:00:00Z",
+      last_login_at: null,
+      all_servers_access: true,
+      assigned_server_ids: [],
+      denied_permissions: [],
+    });
     mockApi.listServerUpgrades.mockResolvedValue({
       server_id: "srv-wave2",
       items: [],

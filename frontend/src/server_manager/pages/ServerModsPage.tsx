@@ -36,6 +36,8 @@ import { useOperationStore } from "@/operations/stores/operationStore";
 import { useLastUsedServerStore } from "@/stores/lastUsedServerStore";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { ModpackInstallWizardModal } from "@/server_manager/components/p55";
+import { FullAreaDropOverlay } from "@/components/ui/FullAreaDropOverlay";
+import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
 import type { PluginResponse } from "@/types";
 
 const PAGE_SIZE = 15;
@@ -432,6 +434,7 @@ export function ServerModsPage() {
   const [uninstallTarget, setUninstallTarget] = useState<PluginResponse | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [isModpackWizardOpen, setIsModpackWizardOpen] = useState(false);
+  const [droppedPackFile, setDroppedPackFile] = useState<File | null>(null);
   const [customIcons, setCustomIcons] = useState<Record<string, string>>(() =>
     loadCustomModIcons(),
   );
@@ -511,8 +514,13 @@ export function ServerModsPage() {
   const toggleMod = useToggleModState(effectiveServerId, activeBranch);
   const uninstallMod = useUninstallPlugin(effectiveServerId, activeBranch);
   const permissions = useFleetPermissions();
+  const { isServerLocked, lockLabel: activeLockLabel } =
+    useServerActiveOperation(effectiveServerId);
   const canManagePlugins = Boolean(
     effectiveServerId && permissions.canManagePlugins(effectiveServerId),
+  );
+  const canWrite = Boolean(
+    effectiveServerId && permissions.canWrite(effectiveServerId),
   );
   const hasUncommitted = Boolean(
     isWorkingBranch &&
@@ -538,7 +546,7 @@ export function ServerModsPage() {
   }
 
   function handleUpload(file: File) {
-    if (isMainProtected || !canManagePlugins) return;
+    if (isMainProtected || !canManagePlugins || isServerLocked) return;
     uploadMod.mutate(file, {
       onSuccess: () => {
         toast("success", "Mod uploaded", `"${file.name}" uploaded successfully.`);
@@ -547,6 +555,25 @@ export function ServerModsPage() {
         toast("error", "Upload failed", errorMessage(err));
       },
     });
+  }
+
+  function handleFullAreaDrop(files: File[]) {
+    if (isMainProtected || isServerLocked || isNonModdedServer) return;
+    const modpackFile = files.find((f) => {
+      const lower = f.name.toLowerCase();
+      return lower.endsWith(".mrpack") || lower.endsWith(".zip");
+    });
+    if (modpackFile && supportsModpacks && canWrite) {
+      useOperationStore.getState().closeDrawer();
+      setDroppedPackFile(modpackFile);
+      setIsModpackWizardOpen(true);
+      return;
+    }
+    if (!canManagePlugins) return;
+    const jarFiles = files.filter((f) => f.name.toLowerCase().endsWith(".jar"));
+    for (const jarFile of jarFiles) {
+      handleUpload(jarFile);
+    }
   }
 
   const { mutate: toggleModMutate } = toggleMod;
@@ -650,10 +677,28 @@ export function ServerModsPage() {
   }, [filteredMods, currentPage]);
 
   const trimmedSearchQuery = searchQuery.trim();
-  const isActionDisabled = isMainProtected || !canManagePlugins;
+  const isActionDisabled = isMainProtected || !canManagePlugins || isServerLocked;
+  const isDropDisabled =
+    !effectiveServerId ||
+    isNonModdedServer ||
+    isMainProtected ||
+    isServerLocked ||
+    (!canManagePlugins && !canWrite);
 
   return (
-    <div className="space-y-6">
+    <FullAreaDropOverlay
+      containerTestId="mods-full-area-drop-container"
+      overlayTestId="mods-full-area-drop-overlay"
+      onDropFiles={handleFullAreaDrop}
+      disabled={isDropDisabled}
+      title="Drop mods or modpack"
+      description={
+        supportsModpacks && canWrite
+          ? "Drop .jar mods to upload, or .mrpack / .zip to install a modpack."
+          : "Drop .jar mods anywhere here to upload."
+      }
+      className="space-y-6"
+    >
       <PageHeader
         title="Mods"
         description={
@@ -669,9 +714,15 @@ export function ServerModsPage() {
                 <button
                   type="button"
                   data-testid="open-modpack-wizard-btn"
-                  disabled={isMainProtected || !canManagePlugins}
+                  disabled={isMainProtected || !canWrite || isServerLocked}
+                  title={
+                    isServerLocked && activeLockLabel
+                      ? `Locked while ${activeLockLabel.toLowerCase()}`
+                      : undefined
+                  }
                   onClick={() => {
                     useOperationStore.getState().closeDrawer();
+                    setDroppedPackFile(null);
                     setIsModpackWizardOpen(true);
                   }}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 py-2 text-sm font-medium text-text-primary transition-colors hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
@@ -683,7 +734,7 @@ export function ServerModsPage() {
               {!isNonModdedServer && (
                 <button
                   type="button"
-                  disabled={isMainProtected || !canManagePlugins}
+                  disabled={isMainProtected || !canManagePlugins || isServerLocked}
                   onClick={handleBrowseMarketplace}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-sm font-medium text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shadow-xs"
                 >
@@ -816,7 +867,7 @@ export function ServerModsPage() {
               <button
                 type="button"
                 data-testid="mods-commit-btn"
-                disabled={!canManagePlugins || commitLockfileMutation.isPending}
+                disabled={!canManagePlugins || isServerLocked || commitLockfileMutation.isPending}
                 onClick={() => commitLockfileMutation.mutate()}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
               >
@@ -830,7 +881,7 @@ export function ServerModsPage() {
           <ModUploadZone
             onUpload={handleUpload}
             isUploading={uploadMod.isPending}
-            disabled={isMainProtected || !canManagePlugins || isNonModdedServer}
+            disabled={isMainProtected || !canManagePlugins || isNonModdedServer || isServerLocked}
           />
 
           {/* Search and Filters */}
@@ -961,7 +1012,11 @@ export function ServerModsPage() {
           serverId={effectiveServerId}
           branch={activeBranch}
           isOpen={isModpackWizardOpen}
-          onClose={() => setIsModpackWizardOpen(false)}
+          initialFile={droppedPackFile}
+          onClose={() => {
+            setIsModpackWizardOpen(false);
+            setDroppedPackFile(null);
+          }}
         />
       )}
 
@@ -981,7 +1036,7 @@ export function ServerModsPage() {
         onConfirm={handleConfirmUninstall}
         onCancel={() => setUninstallTarget(null)}
       />
-    </div>
+    </FullAreaDropOverlay>
   );
 }
 

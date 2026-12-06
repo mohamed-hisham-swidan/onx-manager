@@ -21,6 +21,7 @@ import { ServerBranchContext } from "@/server_manager/context/ServerBranchContex
 import { useOperationStore } from "@/operations/stores/operationStore";
 
 const mockApi = {
+  getMe: vi.fn(),
   getCurseForgeIntegrationStatus: vi.fn(),
   setCurseForgeIntegrationKey: vi.fn(),
   deleteCurseForgeIntegrationKey: vi.fn(),
@@ -73,6 +74,19 @@ function renderWithProviders(ui: React.ReactElement) {
 
 function resetApi() {
   for (const fn of Object.values(mockApi)) fn.mockReset();
+  mockApi.getMe.mockResolvedValue({
+    user_id: "admin-1",
+    email: "admin@example.com",
+    display_name: "Admin",
+    roles: ["admin"],
+    permissions: ["*"],
+    is_active: true,
+    created_at: "2026-01-01T00:00:00Z",
+    last_login_at: null,
+    all_servers_access: true,
+    assigned_server_ids: [],
+    denied_permissions: [],
+  });
 }
 
 const P55_SETTINGS: ServerP55SettingsResponse = {
@@ -1701,7 +1715,7 @@ describe("UpgradePinnedBanner", () => {
       expect(mockApi.applyServerUpgrade).toHaveBeenCalledWith(
         "srv-p55",
         "upg-live-test",
-        { resolved_conflicts: {}, async_mode: false },
+        { resolved_conflicts: {}, async_mode: true },
       ),
     );
     expect(setBranch).toHaveBeenCalledWith("main");

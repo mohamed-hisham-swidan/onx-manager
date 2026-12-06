@@ -29,6 +29,10 @@ export interface ServerVitalsRailProps {
   supportsModpacks: boolean;
   canConsole: boolean;
   canWrite: boolean;
+  isModpackDisabled?: boolean;
+  modpackDisabledTitle?: string;
+  isUpgradeDisabled?: boolean;
+  upgradeDisabledTitle?: string;
   onOpenDiagnostics: () => void;
   onOpenModpackWizard: () => void;
   onOpenSafeUpgradeWizard: () => void;
@@ -167,6 +171,10 @@ export function ServerVitalsRail({
   supportsModpacks,
   canConsole,
   canWrite,
+  isModpackDisabled = false,
+  modpackDisabledTitle,
+  isUpgradeDisabled = false,
+  upgradeDisabledTitle,
   onOpenDiagnostics,
   onOpenModpackWizard,
   onOpenSafeUpgradeWizard,
@@ -265,8 +273,8 @@ export function ServerVitalsRail({
         data-testid="connection-health-card"
         className="rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs space-y-3"
       >
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5 min-w-0">
             <Icon name="globe" size={14} className="text-accent-primary" />
             <span>Connection &amp; Health</span>
           </h3>
@@ -379,8 +387,8 @@ export function ServerVitalsRail({
         data-testid="live-performance-card"
         className="rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs space-y-3.5"
       >
-        <div className="flex items-center justify-between">
-          <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5 min-w-0">
             <Icon name="activity" size={14} className="text-accent-primary" />
             <span>Live Performance</span>
           </h3>
@@ -525,8 +533,10 @@ export function ServerVitalsRail({
           <button
             type="button"
             data-testid="detail-open-modpack-wizard-btn"
+            disabled={isModpackDisabled}
+            title={modpackDisabledTitle}
             onClick={onOpenModpackWizard}
-            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-3 py-2 text-xs font-medium text-text-primary shadow-2xs transition-colors hover:border-border-hover hover:bg-surface-hover cursor-pointer"
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-3 py-2 text-xs font-medium text-text-primary shadow-2xs transition-colors hover:border-border-hover hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
           >
             <Icon name="download" size={14} />
             <span>Install Modpack</span>
@@ -537,8 +547,10 @@ export function ServerVitalsRail({
           <button
             type="button"
             data-testid="detail-open-safe-upgrade-wizard-btn"
+            disabled={isUpgradeDisabled}
+            title={upgradeDisabledTitle}
             onClick={onOpenSafeUpgradeWizard}
-            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-3 py-2 text-xs font-medium text-text-primary shadow-2xs transition-colors hover:border-border-hover hover:bg-surface-hover cursor-pointer"
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-3 py-2 text-xs font-medium text-text-primary shadow-2xs transition-colors hover:border-border-hover hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
           >
             <Icon name="restart" size={14} />
             <span>Change Version</span>

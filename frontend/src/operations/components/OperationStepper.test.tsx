@@ -165,4 +165,84 @@ describe("OperationStepper — artifacts, 5-check health gate & terminal freeze"
     expect(screen.getByTestId("operation-step-HEALTH_GATE")).toHaveAttribute("data-status", "FAILED");
     expect(screen.getByTestId("operation-step-HEALTH_GATE_RUNNING")).toHaveAttribute("data-status", "FAILED");
   });
+
+  it("renders SKIPPED cleanly, clamps progress > 1, displays transfer summary & slow warning, and updates elapsed timer with nowMs", () => {
+    const startIso = "2026-11-25T10:00:00.000Z";
+    const steps: OperationStep[] = [
+      {
+        id: "s-dl",
+        step_id: "DOWNLOAD_MODS",
+        sequence: 1,
+        status: "IN_PROGRESS",
+        progress: 85, // legacy >1.0 record must clamp to 100%
+        elapsed_ms: 1000,
+        message_key: null,
+        safe_to_retry: false,
+        context: {
+          completed_files: 12,
+          total_files: 40,
+          bytes_done: 15 * 1024 * 1024,
+          bytes_total: 50 * 1024 * 1024,
+          speed_bps: 2.5 * 1024 * 1024,
+          current_file: "mods/sodium-fabric.jar",
+          slow_warning: true,
+        },
+        started_at: startIso,
+        completed_at: null,
+      },
+      {
+        id: "s-skip",
+        step_id: "HEALTH_GATE",
+        sequence: 2,
+        status: "SKIPPED",
+        progress: null,
+        elapsed_ms: 0,
+        message_key: null,
+        safe_to_retry: false,
+        context: {},
+        started_at: null,
+        completed_at: null,
+      },
+    ];
+
+    const { rerender } = render(
+      <OperationStepper
+        steps={steps}
+        currentStepId="DOWNLOAD_MODS"
+        nowMs={Date.parse("2026-11-25T10:00:05.500Z")}
+        operationStatus="RUNNING"
+      />,
+    );
+
+    // Clamped progress bar
+    const progressBar = screen.getByRole("progressbar");
+    expect(progressBar).toHaveAttribute("aria-valuenow", "100");
+
+    // Transfer strip & slow warning
+    const transfer = screen.getByTestId("step-transfer-summary-DOWNLOAD_MODS");
+    expect(transfer).toHaveTextContent("12 / 40 files");
+    expect(transfer).toHaveTextContent("15.0 MB / 50.0 MB");
+    expect(transfer).toHaveTextContent("2.5 MB/s");
+    expect(transfer).toHaveTextContent("mods/sodium-fabric.jar");
+    expect(screen.getByTestId("step-slow-warning-DOWNLOAD_MODS")).toHaveTextContent(
+      /Taking longer than usual/i,
+    );
+
+    // SKIPPED renders neutral skipped icon & badge (never green completed checkmark)
+    expect(screen.getByTestId("step-icon-skipped")).toBeInTheDocument();
+    expect(screen.getByTestId("step-skipped-badge-HEALTH_GATE")).toHaveTextContent("Skipped");
+    expect(screen.queryByTestId("step-icon-completed")).not.toBeInTheDocument();
+
+    // Live elapsed timer updates with nowMs
+    expect(screen.getByText("5.5s")).toBeInTheDocument();
+    rerender(
+      <OperationStepper
+        steps={steps}
+        currentStepId="DOWNLOAD_MODS"
+        nowMs={Date.parse("2026-11-25T10:00:12.000Z")}
+        operationStatus="RUNNING"
+      />,
+    );
+    expect(screen.getByText("12.0s")).toBeInTheDocument();
+  });
 });

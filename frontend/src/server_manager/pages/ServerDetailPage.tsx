@@ -27,7 +27,37 @@ import { queryKeys } from "@/services/queryClient";
 import { toast } from "@/stores/toastStore";
 import { isAttentionStatus, useAttentionAckStore } from "@/stores/attentionAckStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
+import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
 import { ModpackInstallWizardModal } from "@/server_manager/components/p55";
+
+const DISMISSED_INCOMPLETE_INSTALL_KEY = "onx_dismissed_incomplete_install_v1";
+
+function readDismissedIncompleteIds(): Set<string> {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return new Set();
+    const raw = window.localStorage.getItem(DISMISSED_INCOMPLETE_INSTALL_KEY);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((id): id is string => typeof id === "string"));
+  } catch {
+    return new Set();
+  }
+}
+
+function persistDismissedIncompleteId(opId: string): void {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    const ids = readDismissedIncompleteIds();
+    ids.add(opId);
+    window.localStorage.setItem(
+      DISMISSED_INCOMPLETE_INSTALL_KEY,
+      JSON.stringify(Array.from(ids).slice(-50)),
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function ServerDetailPage() {
   const { serverId } = useParams<{ serverId: string }>();
@@ -38,6 +68,9 @@ export function ServerDetailPage() {
   const permissions = useFleetPermissions();
 
   const effectiveServerId = serverId ?? "";
+  const isMainProtected = Boolean(branchCtx?.gitBacked && branchCtx.branch === "main");
+  const { isServerLocked, lockLabel: activeLockLabel } =
+    useServerActiveOperation(effectiveServerId);
   const canViewExposure = permissions.canViewExposure(effectiveServerId);
   const canConsole = permissions.canConsole(effectiveServerId);
   const canPower = permissions.canPower(effectiveServerId);
@@ -119,6 +152,69 @@ export function ServerDetailPage() {
   const [showDestroyConfirm, setShowDestroyConfirm] = useState(false);
   const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false);
   const [isModpackWizardOpen, setIsModpackWizardOpen] = useState(false);
+  const [dismissedIncompleteIds, setDismissedIncompleteIds] = useState<Set<string>>(() =>
+    readDismissedIncompleteIds(),
+  );
+
+  const serverOpsQuery = useQuery({
+    queryKey: ["operations", "list", "server", effectiveServerId],
+    queryFn: () =>
+      api.listOperations({
+        target_type: "server",
+        target_id: effectiveServerId,
+        limit: 10,
+      }),
+    enabled:
+      Boolean(effectiveServerId) &&
+      !isBranchView &&
+      typeof api.listOperations === "function",
+    staleTime: 15_000,
+    retry: false,
+  });
+
+  const incompleteModpackOp = useMemo(() => {
+    if (isBranchView || isServerLocked || !effectiveServerId) return null;
+    const storeOps = Object.values(operations).filter(
+      (op) =>
+        op.target_type === "server" &&
+        op.target_id === effectiveServerId &&
+        op.type === "MODPACK_INSTALL",
+    );
+    const listedOps = (serverOpsQuery.data ?? []).filter(
+      (op) => op.type === "MODPACK_INSTALL",
+    );
+    const combinedById = new Map<
+      string,
+      { id: string; status: string; created_at: string }
+    >();
+    for (const op of listedOps) {
+      combinedById.set(op.id, op);
+    }
+    for (const op of storeOps) {
+      combinedById.set(op.id, op);
+    }
+    const sorted = Array.from(combinedById.values()).sort(
+      (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at),
+    );
+    const latest = sorted[0];
+    if (!latest) return null;
+    if (
+      latest.status !== "CANCELLED" &&
+      latest.status !== "FAILED" &&
+      latest.status !== "TIMED_OUT"
+    ) {
+      return null;
+    }
+    if (dismissedIncompleteIds.has(latest.id)) return null;
+    return latest;
+  }, [
+    isBranchView,
+    isServerLocked,
+    effectiveServerId,
+    operations,
+    serverOpsQuery.data,
+    dismissedIncompleteIds,
+  ]);
 
   const invalidateBranchQueries = () => {
     if (!serverId || !branchCtx?.branch) return;
@@ -343,10 +439,41 @@ export function ServerDetailPage() {
         </div>
       )}
 
-      {/* 12-Column Terminal Cockpit Layout */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-0 lg:items-start">
-        {/* Left (col-span-8 or 9): IDE-Grade Console Terminal */}
-        <div className="lg:col-span-8 xl:col-span-9 flex flex-col min-h-0 gap-3.5">
+      {/* 12-Column Container-Responsive Terminal Cockpit Layout */}
+      <div className="grid grid-cols-1 @5xl:grid-cols-12 gap-4 min-h-0 @5xl:items-start">
+        {/* Left (col-span-8): IDE-Grade Console Terminal */}
+        <div className="@5xl:col-span-8 min-w-0 flex flex-col min-h-0 gap-3.5">
+          {incompleteModpackOp && (
+            <div
+              data-testid="incomplete-install-banner"
+              role="status"
+              className="flex items-center justify-between gap-3 rounded-xl border border-status-warning-border bg-status-warning-bg px-3.5 py-2.5 text-xs text-text-primary"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Icon name="alert" size={14} className="shrink-0 text-status-warning" />
+                <span className="text-text-secondary">
+                  Last modpack install didn&apos;t finish — some files may be incomplete.
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="dismiss-incomplete-install-btn"
+                aria-label="Dismiss incomplete install notice"
+                onClick={() => {
+                  persistDismissedIncompleteId(incompleteModpackOp.id);
+                  setDismissedIncompleteIds((prev) => {
+                    const next = new Set(prev);
+                    next.add(incompleteModpackOp.id);
+                    return next;
+                  });
+                }}
+                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-text-muted hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
+              >
+                <Icon name="x" size={14} />
+              </button>
+            </div>
+          )}
+
           {isBranchView && (
             <div
               data-testid="branch-console-lifecycle-card"
@@ -372,13 +499,22 @@ export function ServerDetailPage() {
                         ? "Isolated Container Running"
                         : branchStatus === "starting"
                           ? "Isolated Container Starting..."
-                          : "Isolated Container Stopped (Data Preserved)"}
+                          : branchStatus === "crashed"
+                            ? "Isolated Container Crashed"
+                            : "Isolated Container Stopped (Data Preserved)"}
                 </span>
                 {branchRuntime?.port_set && (
-                  <span className="font-mono text-[11px] text-text-muted">
-                    Ports: Game {branchRuntime.port_set.game_port} · RCON{" "}
-                    {branchRuntime.port_set.rcon_port} · Query{" "}
-                    {branchRuntime.port_set.query_port}
+                  <span
+                    data-testid="branch-console-ports"
+                    className="font-mono text-[11px] text-text-muted"
+                  >
+                    Ports: Game {branchRuntime.port_set.game_port}
+                    {branchRuntime.port_set.rcon_port != null
+                      ? ` · RCON ${branchRuntime.port_set.rcon_port}`
+                      : ""}
+                    {branchRuntime.port_set.query_port != null
+                      ? ` · Query ${branchRuntime.port_set.query_port}`
+                      : ""}
                   </span>
                 )}
               </div>
@@ -387,11 +523,13 @@ export function ServerDetailPage() {
                 <button
                   type="button"
                   data-testid="branch-console-destroy-btn"
-                  disabled={isBranchBusy || branchStatus === "running"}
+                  disabled={isBranchBusy || isServerLocked || branchStatus === "running" || branchStatus === "starting"}
                   title={
-                    branchStatus === "running"
+                    branchStatus === "running" || branchStatus === "starting"
                       ? "Stop the branch container before destroying it"
-                      : "Remove container, export directory, and release ports"
+                      : isServerLocked && activeLockLabel
+                        ? `Locked while ${activeLockLabel.toLowerCase()}`
+                        : "Remove container, export directory, and release ports"
                   }
                   onClick={() => setShowDestroyConfirm(true)}
                   className="inline-flex items-center gap-1 rounded-lg border border-status-danger-border bg-status-danger-bg px-2.5 py-1 text-xs font-medium text-status-danger hover:opacity-90 disabled:opacity-50 cursor-pointer"
@@ -444,7 +582,7 @@ export function ServerDetailPage() {
                     <button
                       type="button"
                       data-testid="branch-console-create-start-btn"
-                      disabled={isBranchBusy}
+                      disabled={isBranchBusy || isServerLocked}
                       onClick={() => branchStartMutation.mutate()}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer shadow-xs"
                     >
@@ -487,8 +625,8 @@ export function ServerDetailPage() {
           </div>
         </div>
 
-        {/* Right (col-span-4 or 3): Consolidated 4-Card Operational Vitals Rail */}
-        <div className="lg:col-span-4 xl:col-span-3">
+        {/* Right (col-span-4): Consolidated 4-Card Operational Vitals Rail */}
+        <div className="@5xl:col-span-4 min-w-0">
           <ServerVitalsRail
             server={server}
             serverId={serverId}
@@ -503,6 +641,20 @@ export function ServerDetailPage() {
             supportsModpacks={supportsModpacks}
             canConsole={canConsole}
             canWrite={canWrite}
+            isModpackDisabled={isMainProtected || isServerLocked}
+            modpackDisabledTitle={
+              isMainProtected
+                ? 'Branch "main" is protected. Switch to a working branch to install a modpack.'
+                : isServerLocked && activeLockLabel
+                  ? `Locked while ${activeLockLabel.toLowerCase()}`
+                  : undefined
+            }
+            isUpgradeDisabled={isServerLocked}
+            upgradeDisabledTitle={
+              isServerLocked && activeLockLabel
+                ? `Locked while ${activeLockLabel.toLowerCase()}`
+                : undefined
+            }
             onOpenDiagnostics={() => {
               setIsModpackWizardOpen(false);
               useOperationStore.getState().closeDrawer();
@@ -515,7 +667,11 @@ export function ServerDetailPage() {
             }}
             onOpenSafeUpgradeWizard={() =>
               navigate(
-                `/servers/${effectiveServerId}/settings?tab=lifecycle&action=change-version`,
+                `/servers/${effectiveServerId}/settings?tab=lifecycle&action=change-version${
+                  isBranchView && activeBranch
+                    ? `&branch=${encodeURIComponent(activeBranch)}`
+                    : ""
+                }`,
               )
             }
           />
@@ -533,6 +689,7 @@ export function ServerDetailPage() {
       {supportsModpacks && (
         <ModpackInstallWizardModal
           serverId={serverId}
+          branch={activeBranch}
           isOpen={isModpackWizardOpen}
           onClose={() => setIsModpackWizardOpen(false)}
         />

@@ -23,6 +23,11 @@ import { Button } from "@/components/ui/Button";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { OperationDrawer } from "@/operations/components/OperationDrawer";
 import { useOperationStore } from "@/operations/stores/operationStore";
+import {
+  isOperationActiveStatus,
+  useServerActiveOperation,
+} from "@/operations/hooks/useServerActiveOperation";
+import { useOperationPoller } from "@/operations/hooks/useOperationPoller";
 import { useUIStore } from "@/stores/uiStore";
 import { useClipboard } from "@/hooks/useClipboard";
 import { subscribeChannels, unsubscribeChannels } from "@/hooks/useWebSocket";
@@ -275,6 +280,8 @@ export function ServerShell() {
   const setMobileSidebarOpen = useUIStore((s) => s.setMobileSidebarOpen);
   const activeDrawerId = useOperationStore((s) => s.activeDrawerId);
   const closeDrawer = useOperationStore((s) => s.closeDrawer);
+  const openDrawer = useOperationStore((s) => s.openDrawer);
+  const setOperation = useOperationStore((s) => s.setOperation);
   const rightPanelOpen = Boolean(activeDrawerId) || changeVersionOpen || rightPanelCount > 0;
 
   useEffect(() => {
@@ -336,6 +343,71 @@ export function ServerShell() {
     subscribeChannels([channel]);
     return () => unsubscribeChannels([channel]);
   }, [serverId]);
+
+  // Hydrate active server operations on mount / server switch so F5 reload restores TopBar, lock, and Drawer.
+  useEffect(() => {
+    if (!serverId || typeof api.listOperations !== "function") return;
+    let cancelled = false;
+    void Promise.resolve(
+      api.listOperations({ target_type: "server", target_id: serverId, limit: 15 }),
+    )
+      .then((ops) => {
+        if (cancelled || !Array.isArray(ops)) return;
+        const activeOps = ops.filter((op) => isOperationActiveStatus(op.status));
+        for (const summary of activeOps) {
+          const existing = useOperationStore.getState().operations[summary.id];
+          if (!existing) {
+            setOperation({
+              id: summary.id,
+              type: summary.type,
+              target_type: summary.target_type,
+              target_id: summary.target_id,
+              actor_id: null,
+              status: summary.status,
+              idempotency_key: null,
+              current_step_id: summary.current_step_id,
+              last_event_seq: summary.last_event_seq,
+              failure_code: summary.failure_code,
+              error_message: summary.error_message,
+              cancellation_requested: summary.status === "CANCEL_REQUESTED",
+              timeout_seconds: 900,
+              created_at: summary.created_at,
+              started_at: summary.started_at,
+              finished_at: summary.finished_at,
+              elapsed_ms: summary.elapsed_ms,
+              steps: [],
+              metadata: {},
+            });
+          }
+          if (typeof api.getOperation === "function") {
+            void Promise.resolve(api.getOperation(summary.id))
+              .then((detail) => {
+                if (!cancelled && detail) {
+                  setOperation(detail);
+                }
+              })
+              .catch(() => {
+                // Best-effort detail hydration
+              });
+          }
+        }
+      })
+      .catch(() => {
+        // Non-blocking hydration
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, serverId, setOperation]);
+
+  const {
+    activeOperation: activeLifecycleOp,
+    isServerLocked,
+    lockLabel: activeLockLabel,
+  } = useServerActiveOperation(serverId);
+
+  // Single shared poller keeps hydrated active lifecycle ops fresh even when drawer is closed.
+  useOperationPoller(activeLifecycleOp?.id, Boolean(activeLifecycleOp));
 
   const branchStartMutation = useMutation({
     mutationFn: () => api.startBranchRun(serverId!, selectedBranch),
@@ -478,6 +550,7 @@ export function ServerShell() {
   const effectiveServerId = serverId || "";
   const serverName = server?.name || effectiveServerId || "Server";
   const canPowerServer = permissions.canPower(effectiveServerId);
+  const canWriteServer = permissions.canWrite(effectiveServerId);
   const canAccessFiles = permissions.canFiles(effectiveServerId);
   const canViewExposure = permissions.canViewExposure(effectiveServerId);
   const { exposure } = useServerExposure(
@@ -595,6 +668,31 @@ export function ServerShell() {
     !isNonMainBranch &&
     Boolean(pendingSettings && pendingSettings.status === "pending");
 
+  const handleRetryOperation = useCallback(
+    async (opId: string) => {
+      const op = useOperationStore.getState().operations[opId];
+      if (!op || op.target_type !== "server" || !op.target_id) return;
+      const opBranch =
+        typeof op.metadata?.branch === "string" && op.metadata.branch !== "main"
+          ? op.metadata.branch
+          : isNonMainBranch
+            ? selectedBranch
+            : undefined;
+      const branchParam = opBranch ? `&branch=${encodeURIComponent(opBranch)}` : "";
+      closeDrawer();
+      if (op.type === "SERVER_UPGRADE") {
+        navigate(
+          `/servers/${op.target_id}/settings?tab=lifecycle&action=change-version${branchParam}`,
+        );
+      } else if (op.type === "MODPACK_INSTALL") {
+        navigate(
+          `/servers/${op.target_id}/mods${opBranch ? `?branch=${encodeURIComponent(opBranch)}` : ""}`,
+        );
+      }
+    },
+    [closeDrawer, isNonMainBranch, navigate, selectedBranch],
+  );
+
   return (
     <div className="min-h-screen bg-surface-page text-text-primary transition-colors flex flex-col">
       <a
@@ -647,7 +745,7 @@ export function ServerShell() {
           sidebarOpen ? "lg:pl-56" : "lg:pl-0"
         } ${rightPanelOpen ? "lg:pr-[508px] xl:pr-[568px]" : ""}`}
       >
-        <div className="mx-auto w-full max-w-[1880px] p-4 sm:p-5 lg:px-7 lg:py-5 space-y-3.5 pb-12 flex flex-col flex-1 min-h-0">
+        <div className="@container mx-auto w-full max-w-[1880px] p-4 sm:p-5 lg:px-7 lg:py-5 space-y-3.5 pb-12 flex flex-col flex-1 min-h-0">
           {/* Breadcrumb Navigation */}
           <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-xs flex-wrap text-text-muted">
             <Link
@@ -852,61 +950,92 @@ export function ServerShell() {
                 </div>
               </div>
 
-              {/* Far-Right: Power Lifecycle Button Group (gated by canPower) */}
-              {canPowerServer && (
-                <div
-                  data-testid="server-header-power-actions"
-                  className="flex items-center gap-2 shrink-0"
-                >
-                  {canStop ? (
-                    <>
-                      {isRunning && (
+              {/* Far-Right: Active Operation Pill & Power Lifecycle Button Group */}
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                {activeLifecycleOp && activeLockLabel && (
+                  <button
+                    type="button"
+                    data-testid="server-active-op-pill"
+                    onClick={() => openDrawer(activeLifecycleOp.id)}
+                    title="View active operation progress"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-accent-primary/40 bg-accent-primary/10 px-2.5 py-1.5 text-xs font-semibold text-accent-primary hover:bg-accent-primary/15 transition-colors cursor-pointer"
+                  >
+                    <span className="h-2 w-2 rounded-full bg-accent-primary animate-pulse" />
+                    <span>{activeLockLabel}</span>
+                  </button>
+                )}
+
+                {canPowerServer && (
+                  <div
+                    data-testid="server-header-power-actions"
+                    className="flex items-center gap-2 shrink-0"
+                  >
+                    {canStop ? (
+                      <>
+                        {isRunning && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            icon="restart"
+                            disabled={isTransitioning || isServerLocked}
+                            title={
+                              isServerLocked && activeLockLabel
+                                ? `Locked while ${activeLockLabel.toLowerCase()}`
+                                : undefined
+                            }
+                            onClick={() =>
+                              isNonMainBranch
+                                ? branchRestartMutation.mutate()
+                                : restartMutation.mutate(serverId!)
+                            }
+                          >
+                            Restart
+                          </Button>
+                        )}
                         <Button
                           size="sm"
-                          variant="secondary"
-                          icon="restart"
-                          disabled={isTransitioning}
-                          onClick={() =>
-                            isNonMainBranch
-                              ? branchRestartMutation.mutate()
-                              : restartMutation.mutate(serverId!)
+                          variant="danger"
+                          icon="stop"
+                          disabled={
+                            isStopping ||
+                            isServerLocked ||
+                            (isNonMainBranch
+                              ? branchStopMutation.isPending
+                              : stopMutation.isPending)
                           }
+                          title={
+                            isServerLocked && activeLockLabel
+                              ? `Locked while ${activeLockLabel.toLowerCase()}`
+                              : undefined
+                          }
+                          onClick={() => setShowStopDialog(true)}
                         >
-                          Restart
+                          Stop
                         </Button>
-                      )}
+                      </>
+                    ) : (
                       <Button
                         size="sm"
-                        variant="danger"
-                        icon="stop"
-                        disabled={
-                          isStopping ||
-                          (isNonMainBranch
-                            ? branchStopMutation.isPending
-                            : stopMutation.isPending)
+                        variant="primary"
+                        icon="play"
+                        disabled={isTransitioning || isServerLocked || !server}
+                        title={
+                          isServerLocked && activeLockLabel
+                            ? `Locked while ${activeLockLabel.toLowerCase()}`
+                            : undefined
                         }
-                        onClick={() => setShowStopDialog(true)}
+                        onClick={() =>
+                          isNonMainBranch
+                            ? branchStartMutation.mutate()
+                            : startMutation.mutate(serverId!)
+                        }
                       >
-                        Stop
+                        Start
                       </Button>
-                    </>
-                  ) : (
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      icon="play"
-                      disabled={isTransitioning || !server}
-                      onClick={() =>
-                        isNonMainBranch
-                          ? branchStartMutation.mutate()
-                          : startMutation.mutate(serverId!)
-                      }
-                    >
-                      Start
-                    </Button>
-                  )}
-                </div>
-              )}
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Sub-Page Navigation Pills (Mobile/Tablet only) */}
@@ -961,7 +1090,7 @@ export function ServerShell() {
                   <button
                     type="button"
                     data-testid="pending-settings-restart-btn"
-                    disabled={isTransitioning}
+                    disabled={isTransitioning || isServerLocked}
                     onClick={() => restartMutation.mutate(effectiveServerId)}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-accent-primary text-accent-contrast-text font-semibold hover:bg-accent-hover disabled:opacity-50 transition-colors cursor-pointer"
                   >
@@ -995,8 +1124,8 @@ export function ServerShell() {
         }
         description={
           isNonMainBranch
-            ? `Are you sure you want to stop the isolated container for branch "${selectedBranch}"?`
-            : "Are you sure you want to stop this Minecraft server? Active player connections will be safely terminated."
+            ? `Stop the isolated container for branch "${selectedBranch}"?`
+            : "Stop this Minecraft server? Connected players will be disconnected while the server stops."
         }
         confirmLabel={isNonMainBranch ? "Stop Branch Container" : "Stop Server"}
         variant="danger"
@@ -1011,7 +1140,13 @@ export function ServerShell() {
         onCancel={() => setShowStopDialog(false)}
       />
 
-      {activeDrawerId && <OperationDrawer operationId={activeDrawerId} onClose={closeDrawer} />}
+      {activeDrawerId && (
+        <OperationDrawer
+          operationId={activeDrawerId}
+          onClose={closeDrawer}
+          onRetry={canWriteServer ? handleRetryOperation : undefined}
+        />
+      )}
       <Toaster />
     </div>
   );

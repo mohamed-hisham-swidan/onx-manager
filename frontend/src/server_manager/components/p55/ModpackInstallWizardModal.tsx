@@ -9,7 +9,7 @@ import { SidePanel } from "@/components/ui/SidePanel";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
-import { queryKeys } from "@/services/queryClient";
+import { invalidateServerMutationQueries } from "@/services/queryClient";
 import type {
   ManualDownloadBlockerItem,
   ModpackInspectResponse,
@@ -24,6 +24,7 @@ export interface ModpackInstallWizardModalProps {
   onInstalled?: (result: ModpackInstallResponse) => void;
   initialStagedPackId?: string | null;
   initialFormat?: "auto" | "mrpack" | "curseforge";
+  initialFile?: File | null;
 }
 
 type ModpackFormat = "auto" | "mrpack" | "curseforge";
@@ -256,6 +257,7 @@ function ModpackInstallWizardModalInner({
   onClose,
   onInstalled,
   initialFormat = "auto",
+  initialFile = null,
 }: ModpackInstallWizardModalProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
   const queryClient = useContext(QueryClientContext);
@@ -263,7 +265,8 @@ function ModpackInstallWizardModalInner({
   const effectiveBranch =
     branch ?? (branchCtx?.gitBacked ? branchCtx.branch : undefined);
 
-  const [file, setFile] = useState<File | null>(null);
+  const [file, setFile] = useState<File | null>(initialFile);
+  const autoInspectedFileRef = useRef<File | null>(null);
   const [format, setFormat] = useState<ModpackFormat>(initialFormat);
   const [includeOptional, setIncludeOptional] = useState(false);
   const optionalTouchedRef = useRef(false);
@@ -368,19 +371,7 @@ function ModpackInstallWizardModalInner({
           setIsInstalling(false);
           setInstallResult(completedResult);
           if (queryClient) {
-            void queryClient.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId) });
-            void queryClient.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) });
-            if (effectiveBranch) {
-              void queryClient.invalidateQueries({
-                queryKey: queryKeys.plugins.list(serverId, effectiveBranch),
-              });
-              void queryClient.invalidateQueries({
-                queryKey: queryKeys.versioning.branches(serverId),
-              });
-              void queryClient.invalidateQueries({
-                queryKey: queryKeys.versioning.branchRuntime(serverId, effectiveBranch),
-              });
-            }
+            void invalidateServerMutationQueries(queryClient, serverId, effectiveBranch);
           }
           onInstalled?.(completedResult);
         } else if (
@@ -430,12 +421,13 @@ function ModpackInstallWizardModalInner({
   const hasUnresolvedBlockers =
     inspection?.has_unresolved_blockers === true && unresolvedBlockers.length > 0;
 
-  async function handleInspect() {
-    if (!file || typeof api.inspectModpack !== "function") return;
+  async function handleInspect(overrideFile?: File) {
+    const targetFile = overrideFile ?? file;
+    if (!targetFile || typeof api.inspectModpack !== "function") return;
     setIsInspecting(true);
     setInspectError(null);
     try {
-      const response = await api.inspectModpack(serverId, file, {
+      const response = await api.inspectModpack(serverId, targetFile, {
         format,
         install_optional_server_files: includeOptional,
       });
@@ -457,6 +449,14 @@ function ModpackInstallWizardModalInner({
       setIsInspecting(false);
     }
   }
+
+  useEffect(() => {
+    if (!initialFile || autoInspectedFileRef.current === initialFile) return;
+    autoInspectedFileRef.current = initialFile;
+    setFile(initialFile);
+    void handleInspect(initialFile);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialFile]);
 
   async function handleManualUpload(
     blocker: ManualDownloadBlockerItem,
@@ -520,19 +520,7 @@ function ModpackInstallWizardModalInner({
 
       setInstallResult(result);
       if (queryClient) {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId) });
-        void queryClient.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) });
-        if (effectiveBranch) {
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.plugins.list(serverId, effectiveBranch),
-          });
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.versioning.branches(serverId),
-          });
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.versioning.branchRuntime(serverId, effectiveBranch),
-          });
-        }
+        void invalidateServerMutationQueries(queryClient, serverId, effectiveBranch);
       }
       onInstalled?.(result);
     } catch (error) {
@@ -588,6 +576,7 @@ function ModpackInstallWizardModalInner({
       scrollable={false}
       closeOnBackdrop={!blockModalDismiss}
       closeOnEscape={!blockModalDismiss}
+      disableClose={blockModalDismiss}
     >
       <div className="flex flex-1 flex-col min-h-0 min-w-0 overflow-x-hidden">
         {installResult ? (
@@ -729,7 +718,7 @@ function ModpackInstallWizardModalInner({
                 icon="search"
                 loading={isInspecting}
                 disabled={!file}
-                onClick={handleInspect}
+                onClick={() => void handleInspect()}
               >
                 Inspect Modpack
               </Button>

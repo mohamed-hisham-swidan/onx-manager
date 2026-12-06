@@ -160,7 +160,7 @@ export function ConsoleToolbar({
   ];
 
   return (
-    <div className="bg-terminal-surface border-b border-terminal-border select-none">
+    <div className="@container bg-terminal-surface border-b border-terminal-border select-none">
       {/* Row 1: Console Title, Stream Status & Actions */}
       <div className="flex items-center justify-between px-3.5 py-2 border-b border-terminal-border/60 text-xs flex-wrap gap-2">
         <div className="flex items-center gap-2 text-terminal-text font-sans font-medium text-xs flex-wrap">
@@ -296,7 +296,7 @@ export function ConsoleToolbar({
             </div>
           )}
 
-          <div className="h-3.5 w-px bg-terminal-border mx-0.5 hidden sm:block" />
+          <div className="h-3.5 w-px bg-terminal-border mx-0.5 hidden @md:block" />
 
           {/* ISO Timestamp Toggle */}
           <button
@@ -324,7 +324,7 @@ export function ConsoleToolbar({
             title="Copy visible console logs"
           >
             <Icon name="copy" size={12} />
-            <span className="hidden sm:inline">Copy</span>
+            <span className="hidden @md:inline">Copy</span>
           </button>
 
           {/* Download Logs */}
@@ -337,7 +337,7 @@ export function ConsoleToolbar({
             title="Download visible console logs"
           >
             <Icon name="download" size={12} />
-            <span className="hidden sm:inline">Download</span>
+            <span className="hidden @md:inline">Download</span>
           </button>
 
           {/* Open Logs & Crashes Tab */}
@@ -349,7 +349,7 @@ export function ConsoleToolbar({
               title="Open full Logs & Crashes viewer"
             >
               <Icon name="file" size={12} />
-              <span className="hidden sm:inline">Logs</span>
+              <span className="hidden @md:inline">Logs</span>
             </Link>
           ) : (
             <a
@@ -359,7 +359,7 @@ export function ConsoleToolbar({
               title="Open full Logs & Crashes viewer"
             >
               <Icon name="file" size={12} />
-              <span className="hidden sm:inline">Logs</span>
+              <span className="hidden @md:inline">Logs</span>
             </a>
           )}
 
@@ -380,7 +380,7 @@ export function ConsoleToolbar({
 
       {/* Row 2: Search, Level Filters & Follow Log */}
       <div className="flex items-center justify-between px-3 py-1.5 bg-terminal-bg/60 text-xs gap-2 flex-wrap">
-        <div className="flex items-center gap-2 flex-1 min-w-[200px] max-w-md">
+        <div className="flex items-center gap-2 flex-1 min-w-[160px] max-w-md">
           <SearchInput
             variant="terminal"
             size="xs"

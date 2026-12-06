@@ -671,6 +671,7 @@ export function ServerSettingsPage() {
                   server={server}
                   canWrite={canWrite}
                   canManageVersioning={canManageVersioning}
+                  isWorktreeLocked={isWorktreeLocked}
                   initialChangeVersionOpen={changeVersionRequested}
                   onChangeVersionConsumed={consumeChangeVersionAction}
                 />

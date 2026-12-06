@@ -174,6 +174,9 @@ describe("OperationDrawer", () => {
     expect(screen.getByText("Upgrade verified and active.")).toBeInTheDocument();
     expect(screen.getByTestId("operation-status-badge")).toHaveTextContent("COMPLETED");
     expect(invalidateSpy).toHaveBeenCalled();
+    const invalidatedKeys = invalidateSpy.mock.calls.map((c) => JSON.stringify(c[0]?.queryKey));
+    expect(invalidatedKeys).toContain(JSON.stringify(["plugins", "list", "srv-alpha"]));
+    expect(invalidatedKeys).toContain(JSON.stringify(["versioning", "branch-runtime", "srv-alpha"]));
     invalidateSpy.mockRestore();
   });
 
