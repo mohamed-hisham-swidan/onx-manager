@@ -141,30 +141,37 @@ def derive_loader_ref_from_parts(
         loader_id = "neoforge"
         version = None
         if server_root:
-            neo_dir = Path(server_root) / "libraries" / "net" / "neoforged" / "neoforge"
-            try:
-                if neo_dir.is_dir():
-                    candidates = sorted(
-                        [
-                            d.name
-                            for d in neo_dir.iterdir()
-                            if d.name and d.is_dir() and _is_valid_token(d.name)
-                        ]
-                    )
-                    if candidates:
-                        from app.modules.server.application.services.jar_service import (
-                            _neoforge_expected_prefix,
-                        )
+            from app.modules.server.application.services.jar_service import (
+                _neoforge_expected_prefix,
+            )
 
-                        prefix, _ = _neoforge_expected_prefix(mc_str)
-                        matched = (
-                            [c for c in candidates if prefix and c.startswith(prefix)]
-                            if prefix
-                            else []
-                        )
-                        version = matched[0] if matched else candidates[0]
-            except OSError:
-                pass
+            prefix, _ = _neoforge_expected_prefix(mc_str)
+            search_dirs = [
+                Path(server_root) / "libraries" / "net" / "neoforged" / "neoforge",
+                # NeoForge 1.20.1-* uses the legacy Forge Maven coordinates.
+                Path(server_root) / "libraries" / "net" / "minecraftforge" / "forge",
+            ]
+            candidates: list[str] = []
+            for search_dir in search_dirs:
+                try:
+                    if search_dir.is_dir():
+                        for d in sorted(search_dir.iterdir(), key=lambda p: p.name):
+                            if (
+                                d.name
+                                and d.is_dir()
+                                and _is_valid_token(d.name)
+                                and d.name not in candidates
+                            ):
+                                candidates.append(d.name)
+                except OSError:
+                    continue
+            if candidates:
+                matched = (
+                    [c for c in candidates if prefix and c.startswith(prefix)]
+                    if prefix
+                    else []
+                )
+                version = matched[0] if matched else candidates[0]
 
         if version is None:
             version = fallback_version

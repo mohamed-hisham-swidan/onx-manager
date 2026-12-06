@@ -378,12 +378,9 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
                     f"from {branch.head_commit_id!r} while the merge was being created."
                 )
 
-        if command.target_branch_name == "main":
-            from app.modules.plugin.application.branch_plugins import (
-                sync_main_lockfile_addons_to_server_root,
-            )
-
-            sync_main_lockfile_addons_to_server_root(server, layout=git_context.layout)
+        # Do NOT eagerly overwrite host-state LockfileService or live mods/ on merge
+        # to `main`: Live Refresh diffs deployed_lockfile vs target_lockfile to trigger
+        # is_full_upgrade + superseded_paths orphan cleanup cleanly.
 
         commit_event = CommitCreatedEvent(
             server_id=command.server_id,

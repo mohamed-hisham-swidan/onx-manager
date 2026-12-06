@@ -1946,6 +1946,7 @@ async def _sync_server_metadata_from_lockfile(
             prev_snapshot = {
                 "minecraft_version": writable.minecraft_version,
                 "server_type": writable.server_type,
+                "startup_jar": getattr(writable, "startup_jar", None),
                 "launch_config_json": writable.launch_config_json,
             }
             changed = False
@@ -1982,14 +1983,19 @@ async def _sync_server_metadata_from_lockfile(
                     existing_lc.setdefault("working_directory", "")
                     writable.launch_config_json = json.dumps(existing_lc)
                     changed = True
-            elif (
-                target_loader
-                and target_loader not in {"forge", "neoforge", "quilt"}
-                and "startup_command" in existing_lc
-            ):
-                existing_lc.pop("startup_command", None)
-                writable.launch_config_json = json.dumps(existing_lc)
-                changed = True
+            elif target_loader and target_loader not in {"forge", "neoforge", "quilt"}:
+                if (live_dir / "server.jar").is_file():
+                    if getattr(writable, "startup_jar", None) != "server.jar":
+                        writable.startup_jar = "server.jar"
+                        changed = True
+                    if existing_lc and existing_lc.get("startup_jar") != "server.jar":
+                        existing_lc["startup_jar"] = "server.jar"
+                        writable.launch_config_json = json.dumps(existing_lc)
+                        changed = True
+                if "startup_command" in existing_lc:
+                    existing_lc.pop("startup_command", None)
+                    writable.launch_config_json = json.dumps(existing_lc)
+                    changed = True
 
             if changed:
                 await session.commit()
@@ -2023,6 +2029,8 @@ async def _restore_server_metadata_snapshot(
             writable = cast(Any, srv)
             writable.minecraft_version = prev_snapshot["minecraft_version"]
             writable.server_type = prev_snapshot["server_type"]
+            if "startup_jar" in prev_snapshot and prev_snapshot["startup_jar"] is not None:
+                writable.startup_jar = prev_snapshot["startup_jar"]
             writable.launch_config_json = prev_snapshot["launch_config_json"]
             await session.commit()
 

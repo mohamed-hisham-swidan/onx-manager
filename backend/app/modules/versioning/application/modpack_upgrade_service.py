@@ -56,7 +56,10 @@ from app.modules.server.application.services.jar_service import (
     get_fabric_meta_bases,
     is_invalid_fabric_installer_version,
     resolve_fabric_installer_version,
+    resolve_forge_build,
+    resolve_neoforge_build,
     resolve_paper_build,
+    resolve_quilt_loader_version,
 )
 from app.modules.server.infrastructure.models import ServerModel
 from app.modules.versioning.application.baseline_adoption import (
@@ -534,6 +537,93 @@ def _default_target_lec_key(
     return None
 
 
+async def _resolve_purpur_latest_build(mc_version: str) -> str | None:
+    """Resolve the latest concrete Purpur build number for ``mc_version``."""
+    mc_clean = (mc_version or "").strip()
+    if not mc_clean:
+        return None
+    import aiohttp
+
+    url = f"https://api.purpurmc.org/v2/purpur/{mc_clean}"
+    timeout = aiohttp.ClientTimeout(total=10, connect=3, sock_connect=3, sock_read=8)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session, session.get(url) as resp:
+            if resp.status != 200:
+                return None
+            payload = await resp.json()
+            builds = payload.get("builds") if isinstance(payload, dict) else None
+            latest = builds.get("latest") if isinstance(builds, dict) else None
+            if latest is not None and str(latest).strip():
+                return str(latest).strip()
+    except Exception:
+        return None
+    return None
+
+
+async def _resolve_fabric_latest_loader_version(mc_version: str) -> str | None:
+    """Resolve the latest stable Fabric loader version for ``mc_version``."""
+    mc_clean = (mc_version or "").strip()
+    if not mc_clean:
+        return None
+    import aiohttp
+
+    timeout = aiohttp.ClientTimeout(total=10, connect=3, sock_connect=3, sock_read=8)
+    for base_url in get_fabric_meta_bases(include_community_mirror=False):
+        url = f"{base_url}/v2/versions/loader/{mc_clean}"
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session, session.get(url) as resp:
+                if resp.status != 200:
+                    continue
+                loaders = await resp.json()
+                if not isinstance(loaders, list) or not loaders:
+                    continue
+                chosen = next(
+                    (
+                        item
+                        for item in loaders
+                        if isinstance(item, dict)
+                        and isinstance(item.get("loader"), dict)
+                        and item["loader"].get("stable")
+                        and item["loader"].get("version")
+                    ),
+                    loaders[0],
+                )
+                if isinstance(chosen, dict) and isinstance(chosen.get("loader"), dict):
+                    ver = str(chosen["loader"].get("version") or "").strip()
+                    if ver:
+                        return ver
+        except Exception:
+            continue
+    return None
+
+
+async def _resolve_latest_loader_version(loader_id: str, mc_version: str) -> str | None:
+    """Resolve ``"latest"`` or empty loader version to a concrete build/version string."""
+    loader = (loader_id or "").strip().lower()
+    mc_clean = (mc_version or "").strip()
+    if not loader or not mc_clean:
+        return None
+    if loader == "paper":
+        resolution = await resolve_paper_build(mc_clean)
+        build_id = getattr(resolution, "build_id", None)
+        return str(build_id).strip() if build_id is not None else None
+    if loader == "purpur":
+        return await _resolve_purpur_latest_build(mc_clean)
+    if loader == "forge":
+        full_ver = await resolve_forge_build(mc_clean)
+        if not full_ver:
+            return None
+        prefix = f"{mc_clean}-"
+        return full_ver[len(prefix) :] if full_ver.startswith(prefix) else full_ver
+    if loader == "neoforge":
+        return await resolve_neoforge_build(mc_clean)
+    if loader == "quilt":
+        return await resolve_quilt_loader_version(mc_clean)
+    if loader == "fabric":
+        return await _resolve_fabric_latest_loader_version(mc_clean)
+    return None
+
+
 async def _normalize_target_lec_key(
     target_lec_key: str | None,
     *,
@@ -541,6 +631,26 @@ async def _normalize_target_lec_key(
     target_loader: LoaderRef | None = None,
 ) -> str | None:
     if target_lec_key:
+        raw_parts = target_lec_key.strip("/").split("/")
+        if len(raw_parts) >= 3:
+            loader = raw_parts[0].strip().lower()
+            mc_seg = raw_parts[1].strip()
+            ver_seg = raw_parts[2].strip()
+            if loader in ("paper", "purpur", "forge", "neoforge", "quilt", "fabric") and (
+                not ver_seg or ver_seg.lower() == "latest"
+            ):
+                resolved_ver = await _resolve_latest_loader_version(loader, mc_seg)
+                if resolved_ver:
+                    if loader == "fabric":
+                        raw_installer = raw_parts[3].strip() if len(raw_parts) >= 4 else ""
+                        if not raw_installer or is_invalid_fabric_installer_version(
+                            raw_installer, resolved_ver
+                        ):
+                            raw_installer = await resolve_fabric_installer_version()
+                            if is_invalid_fabric_installer_version(raw_installer, resolved_ver):
+                                raw_installer = DEFAULT_FABRIC_INSTALLER_VERSION
+                        return f"fabric/{mc_seg}/{resolved_ver}/{raw_installer}"
+                    return f"{loader}/{mc_seg}/{resolved_ver}"
         if target_lec_key.startswith("fabric/"):
             with contextlib.suppress(Exception):
                 parts = parse_lec_key(target_lec_key)
@@ -557,14 +667,23 @@ async def _normalize_target_lec_key(
         return None
 
     loader_id = (target_loader.id or "").strip().lower()
+    loader_ver = (target_loader.version or "").strip()
+    effective_loader = target_loader
+    if loader_id in ("paper", "purpur", "forge", "neoforge", "quilt", "fabric") and (
+        not loader_ver or loader_ver.lower() == "latest"
+    ):
+        resolved_ver = await _resolve_latest_loader_version(loader_id, target_mc)
+        if resolved_ver:
+            effective_loader = LoaderRef(id=loader_id, version=resolved_ver)
+
     if loader_id == "fabric":
         installer_ver = await resolve_fabric_installer_version()
         return _default_target_lec_key(
             target_mc,
-            target_loader,
+            effective_loader,
             fabric_installer_version=installer_ver,
         )
-    return _default_target_lec_key(target_mc, target_loader)
+    return _default_target_lec_key(target_mc, effective_loader)
 
 
 def _is_root_jar_path(relpath: str) -> bool:
@@ -867,6 +986,15 @@ class ModpackUpgradeService:
             target_mc=target_mc,
             target_loader=target_loader,
         )
+        resolved_target_loader_version = target_loader.version
+        if effective_lec_key and (
+            not resolved_target_loader_version
+            or resolved_target_loader_version.strip().lower() == "latest"
+        ):
+            with contextlib.suppress(Exception):
+                parsed_lec = parse_lec_key(effective_lec_key)
+                if parsed_lec.version:
+                    resolved_target_loader_version = parsed_lec.version
 
         await self.supersede_draft_upgrades(
             segment,
@@ -890,7 +1018,7 @@ class ModpackUpgradeService:
             source_loader_id=current_lockfile.loader.id,
             source_loader_version=current_lockfile.loader.version,
             target_loader_id=target_loader.id,
-            target_loader_version=target_loader.version,
+            target_loader_version=resolved_target_loader_version,
             target_lec_key=effective_lec_key,
             upgrade_branch=pre_upgrade_branch,
             operation_id=operation_id,
@@ -1093,7 +1221,6 @@ class ModpackUpgradeService:
             or (
                 loader_id in ("fabric", "vanilla")
                 and self._download_to_cas is download_verified_to_cas
-                and has_existing_root_jar
             )
         )
         if will_materialize_server_jar:

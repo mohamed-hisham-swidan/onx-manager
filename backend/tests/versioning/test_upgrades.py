@@ -5325,7 +5325,7 @@ class TestUpgradeOrchestration:
         upgrade_env.cas.put_bytes(old_server_jar)
         upgrade_env.cas.put_bytes(old_plugin_bytes)
 
-        lec_old, lec_new = "purpur/1.21.4/latest", "purpur/1.21.11/latest"
+        lec_old, lec_new = "purpur/1.21.4/latest", "purpur/1.21.11/2568"
         await _seed_ready_lec(upgrade_env, lec_old)
         await _seed_ready_lec(upgrade_env, lec_new)
         LockfileService(upgrade_env.layout).write(
@@ -5402,13 +5402,17 @@ class TestUpgradeOrchestration:
             ),  # type: ignore[arg-type]
             download_to_cas=fake_download_to_cas,
         )
-        upgrade, matrix = await svc.plan_upgrade(
-            server_id,
-            target_mc="1.21.11",
-            target_loader=LoaderRef(id="purpur", version="latest"),
-            mode="simple",
-            ensure_baseline_fn=lambda _sid: asyncio.sleep(0),
-        )
+        with patch(
+            "app.modules.versioning.application.modpack_upgrade_service._resolve_purpur_latest_build",
+            new=AsyncMock(return_value="2568"),
+        ):
+            upgrade, matrix = await svc.plan_upgrade(
+                server_id,
+                target_mc="1.21.11",
+                target_loader=LoaderRef(id="purpur", version="latest"),
+                mode="simple",
+                ensure_baseline_fn=lambda _sid: asyncio.sleep(0),
+            )
         assert str(upgrade.target_lec_key) == lec_new
         assert not matrix.has_blockers
 

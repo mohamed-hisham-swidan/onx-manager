@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
+import subprocess
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pydantic import Field
@@ -58,6 +61,57 @@ if TYPE_CHECKING:
     from app.modules.server.application.lifecycle_lock import ServerLifecycleLeaseManager
 
 logger = logging.getLogger(f"{IDENTITY.logger_prefix_new}.commands.start_server")
+
+
+async def _is_live_tree_diverged_from_main(server_id: str, server_root: Path) -> bool:
+    """Return True when the live deployed commit SHA differs from ``refs/heads/main``.
+
+    Prevents ``StartServerHandler`` from silently overwriting a historically
+    restored commit or an auto-rolled-back live tree with ``refs/heads/main``.
+    """
+    from app.core.host_state import resolve_host_state_layout
+    from app.modules.versioning.infrastructure.refresh_journal import (
+        RefreshJournalRepository,
+    )
+
+    layout = resolve_host_state_layout()
+    repo_git = layout.repo_dir(server_id) / "repo.git"
+    if not repo_git.is_dir():
+        return False
+
+    try:
+        rev_res = await asyncio.to_thread(
+            subprocess.run,
+            ["git", "--git-dir", str(repo_git), "rev-parse", "refs/heads/main"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if rev_res.returncode != 0:
+            return False
+        main_sha = rev_res.stdout.strip()
+        if not main_sha:
+            return False
+    except Exception:
+        return False
+
+    deployed_sha: str | None = None
+    marker = server_root / ".onx-complete.json"
+    if marker.is_file() and not marker.is_symlink():
+        with contextlib.suppress(Exception):
+            payload = json.loads(marker.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and payload.get("target_main_sha"):
+                deployed_sha = str(payload["target_main_sha"]).strip() or None
+
+    if deployed_sha is None:
+        with contextlib.suppress(Exception):
+            latest = await RefreshJournalRepository(layout).get_latest_deployed_for_server(
+                server_id
+            )
+            if latest is not None and getattr(latest, "target_main_sha", None):
+                deployed_sha = str(latest.target_main_sha).strip() or None
+
+    return bool(deployed_sha and deployed_sha != main_sha)
 
 
 class StartServerCommand(Command):
@@ -398,11 +452,21 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
 
             if str(getattr(server.mode, "value", server.mode)).lower() == "advanced":
                 try:
-                    from app.modules.plugin.application.branch_plugins import (
-                        sync_main_lockfile_addons_to_server_root,
-                    )
+                    live_root = Path(server.deployment.server_directory())
+                    diverged = await _is_live_tree_diverged_from_main(sid, live_root)
+                    if diverged:
+                        logger.info(
+                            'Skipping main branch plugin sync during start (live tree diverged '
+                            'from refs/heads/main) — server="%s" server_id=%s',
+                            server_name,
+                            sid,
+                        )
+                    else:
+                        from app.modules.plugin.application.branch_plugins import (
+                            sync_main_lockfile_addons_to_server_root,
+                        )
 
-                    sync_main_lockfile_addons_to_server_root(server, force_prune=True)
+                        sync_main_lockfile_addons_to_server_root(server, force_prune=True)
                 except Exception as exc:
                     logger.warning(
                         'Main branch plugin sync failed during start — server="%s" '

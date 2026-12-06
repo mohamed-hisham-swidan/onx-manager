@@ -346,7 +346,13 @@ class CleanExportService:
             file_count, total_bytes = self._measure_export(destination)
             if fencing_verifier is not None:
                 fencing_verifier()
-            marker_path = self._write_marker(destination, file_count, total_bytes, export_id)
+            marker_path = self._write_marker(
+                destination,
+                file_count,
+                total_bytes,
+                export_id,
+                target_main_sha=commit_sha,
+            )
             return CleanExportResult(
                 root=destination,
                 marker_path=marker_path,
@@ -1131,13 +1137,22 @@ class CleanExportService:
         return file_count, total_bytes
 
     @staticmethod
-    def _write_marker(root: Path, file_count: int, total_bytes: int, export_id: str) -> Path:
-        payload = {
+    def _write_marker(
+        root: Path,
+        file_count: int,
+        total_bytes: int,
+        export_id: str,
+        *,
+        target_main_sha: str | None = None,
+    ) -> Path:
+        payload: dict[str, object] = {
             "completed_at": _utc_now(),
             "total_bytes": total_bytes,
             "file_count": file_count,
             "export_id": export_id,
         }
+        if target_main_sha and str(target_main_sha).strip():
+            payload["target_main_sha"] = str(target_main_sha).strip()
         data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         try:
             fd = open_safe_path_fd(
@@ -1158,13 +1173,11 @@ class CleanExportService:
 
 
 def _unix_args_relpath(parts: LecKeyParts) -> str:
-    if parts.loader == "neoforge":
-        return f"libraries/net/neoforged/neoforge/{parts.version}/unix_args.txt"
-    if parts.loader == "forge":
-        return f"libraries/net/minecraftforge/forge/{parts.mc}-{parts.version}/unix_args.txt"
-    if parts.loader == "quilt":
-        return f"libraries/org/quiltmc/quilt-loader/{parts.version}/unix_args.txt"
-    raise ValidationError("Loader has no unix_args.txt contract", field="lec")
+    from app.modules.versioning.infrastructure.lec_store import (
+        _unix_args_relpath as lec_unix_args_relpath,
+    )
+
+    return lec_unix_args_relpath(parts)
 
 
 __all__ = [

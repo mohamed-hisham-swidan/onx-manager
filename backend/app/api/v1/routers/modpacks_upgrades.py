@@ -264,7 +264,7 @@ def get_modpack_upgrade_service(
 
 def _reset_main_ref_and_sync_state(
     layout: HostStateLayout,
-    server_root: Path,
+    server_root: Path | str,
     sid: str,
     target_sha: str,
 ) -> None:
@@ -275,6 +275,7 @@ def _reset_main_ref_and_sync_state(
     failed upgrade rollback rather than leaving the failed target lockfile
     behind.
     """
+    server_root = Path(server_root)
     from app.modules.versioning.infrastructure.git_repository import (
         LOCKFILE_RELPATH,
         MAIN_BRANCH,
@@ -443,7 +444,7 @@ async def build_p55_live_refresh_service(
     from app.modules.server.application.lifecycle_lock import get_lifecycle_lease_manager
 
     def _reset_main_ref_sync(sid: str, target_sha: str) -> None:
-        _reset_main_ref_and_sync_state(layout, server_root, sid, target_sha)
+        _reset_main_ref_and_sync_state(layout, Path(server_root), sid, target_sha)
 
     return LiveRefreshService(
         layout,
@@ -661,6 +662,42 @@ def build_p55_upgrade_health_gate(
             return []
         return out.splitlines()
 
+    async def _inspect_active_container_info() -> dict[str, Any] | None:
+        name, _ = await _active_container_and_start()
+        if not name:
+            return None
+        rc, out = await _run_docker("inspect", name)
+        if rc != 0 or not out.strip():
+            return None
+        with contextlib.suppress(ValueError, TypeError):
+            parsed = json.loads(out)
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                return cast(dict[str, Any], parsed[0])
+            if isinstance(parsed, dict):
+                return cast(dict[str, Any], parsed)
+        return None
+
+    async def _resolve_live_slp_endpoint() -> tuple[str, int]:
+        from app.modules.server.infrastructure.providers.docker import (
+            resolve_dood_rcon_endpoint,
+        )
+
+        container_game_port = game_port
+        with contextlib.suppress(Exception):
+            cur_props = _read_panel_properties(server_root)
+            raw_sp = cur_props.get("server-port")
+            if raw_sp:
+                parsed_sp = int(raw_sp)
+                if parsed_sp > 0:
+                    container_game_port = parsed_sp
+        inspect_info = await _inspect_active_container_info()
+        return resolve_dood_rcon_endpoint(
+            None,
+            container_game_port,
+            game_port,
+            inspect_info=inspect_info,
+        )
+
     class _LazyServerPropertiesRconClient:
         def __init__(self) -> None:
             self._client: Any = None
@@ -668,16 +705,31 @@ def build_p55_upgrade_health_gate(
         async def connect(self) -> None:
             from app.modules.monitoring.infrastructure.rcon_client import AsyncRCONClient
             from app.modules.server.infrastructure.providers.docker import (
+                _extract_host_rcon_port_from_inspect,
                 _read_persisted_rcon_port,
+                resolve_dood_rcon_endpoint,
             )
 
             cur_props = _read_panel_properties(server_root)
             pwd = cur_props.get("rcon.password", "")
-            rcon_port = _read_persisted_rcon_port(server_root)
-            if rcon_port is None:
-                with contextlib.suppress(ValueError, TypeError):
-                    rcon_port = int(cur_props.get("rcon.port", "25575"))
-            self._client = AsyncRCONClient("127.0.0.1", rcon_port or 25575, pwd)
+            container_rcon_port = 25575
+            with contextlib.suppress(ValueError, TypeError):
+                parsed_rcon = int(cur_props.get("rcon.port", "25575"))
+                if parsed_rcon > 0:
+                    container_rcon_port = parsed_rcon
+            inspect_info = await _inspect_active_container_info()
+            host_rcon_port = (
+                _read_persisted_rcon_port(server_root)
+                or _extract_host_rcon_port_from_inspect(inspect_info, container_rcon_port)
+                or container_rcon_port
+            )
+            rcon_host, rcon_port = resolve_dood_rcon_endpoint(
+                None,
+                container_rcon_port,
+                host_rcon_port,
+                inspect_info=inspect_info,
+            )
+            self._client = AsyncRCONClient(rcon_host, rcon_port, pwd)
             await self._client.connect()
 
         async def send_command(self, command: str) -> str:
@@ -707,9 +759,12 @@ def build_p55_upgrade_health_gate(
         ext_target: tuple[str, int, str] | None = None
         if verify_public_network is not False:
             ext_target = await _resolve_active_external_exposure(server_id)
+        slp_host, slp_port = await _resolve_live_slp_endpoint()
         return {
             "container_started_at": datetime.now(UTC) - timedelta(seconds=2),
             "rcon_client": _build_rcon_from_disk(),
+            "host": slp_host,
+            "game_port": slp_port,
             "external_target": ext_target,
         }
 
@@ -1563,6 +1618,46 @@ def _sanitize_modpack_class_b_bytes(
         )
 
     return sanitized, warn_msg
+
+
+def _merge_modpack_server_properties_preserving_class_d(
+    server_root: Path,
+    incoming_bytes: bytes,
+) -> bytes:
+    """Merge modpack ``server.properties`` while preserving panel-owned Class-D keys.
+
+    Strips any Class-D keys (``server-port``, ``rcon.*``, ``enable-rcon``,
+    ``query.port``, ``server-ip``, ``management-server-*``) from the incoming
+    modpack file and re-injects the server's existing live Class-D values so
+    panel networking and RCON credentials are never clobbered.
+    """
+    from app.core.allowlist import CLASS_D_PANEL_KEYS
+    from app.modules.versioning.infrastructure.clean_export import (
+        _parse_properties,
+        _render_properties,
+    )
+
+    protected_keys = frozenset(CLASS_D_PANEL_KEYS) | {"server-ip"}
+
+    try:
+        props = _parse_properties(incoming_bytes)
+    except ValidationError:
+        return incoming_bytes
+
+    for key in list(props):
+        if key in protected_keys or key.startswith("management-server-"):
+            del props[key]
+
+    existing_props: dict[str, str] = {}
+    live_props_path = server_root / "server.properties"
+    if live_props_path.is_file() and not live_props_path.is_symlink():
+        with contextlib.suppress(Exception):
+            existing_props = _parse_properties(live_props_path.read_bytes())
+    for key, value in existing_props.items():
+        if key in protected_keys or key.startswith("management-server-"):
+            props[key] = value
+
+    return _render_properties(props)
 
 
 def _sanitize_install_plan_class_b(
@@ -2624,6 +2719,7 @@ async def install_modpack(
         _assert_modpack_supported_loader(server)
         extra_hosts = _server_allowlist(server)
         server_mode = str(getattr(server, "mode", "simple") or "simple").lower()
+        server_status = str(getattr(server, "status", "stopped") or "stopped").lower()
         raw_root = getattr(server, "root_path", None)
         initial_server_mc = str(getattr(server, "minecraft_version", "") or "")
         initial_server_loader = str(getattr(server, "server_type", "") or "").lower()
@@ -2634,6 +2730,8 @@ async def install_modpack(
     server_root = Path(os.path.abspath(str(raw_root)))
 
     target_branch = body.branch
+    if server_mode == "advanced" and target_branch is None:
+        target_branch = "main"
     is_working_branch_install = (
         server_mode == "advanced"
         and target_branch is not None
@@ -2648,6 +2746,17 @@ async def install_modpack(
             server_id=server_id,
             server_root=server_root,
             branch_name=target_branch,
+        )
+
+    if not is_working_branch_install and server_status in (
+        "running",
+        "starting",
+        "restarting",
+        "stopping",
+    ):
+        raise ConflictError(
+            "Cannot install a modpack while the server is running. "
+            "Stop the server first and try again."
         )
 
     row_raw = await upgrade_service._upgrade_repo.get(body.staged_pack_id)
@@ -3032,50 +3141,91 @@ async def install_modpack(
                         context={"stage": "committing"},
                     )
             else:
-                server_root.mkdir(parents=True, exist_ok=True)
-                prev_lockfile: LockfileV21 | None = None
-                with contextlib.suppress(Exception):
-                    prev_lockfile = LockfileService(layout).read(server_id)
-                if prev_lockfile is None:
-                    prev_lockfile = _read_lockfile_at(
-                        server_root / ".onx-manager" / "onx-jars.lock.json"
-                    )
-
-                class_a_paths = {f.path.casefold() for f in lockfile.files}
-                shadowed = sorted(
-                    p for p in class_b_blobs if p.casefold() in class_a_paths
+                from app.modules.server.application.lifecycle_lock import (
+                    ServerLifecycleLockTimeoutError,
+                    get_lifecycle_lease_manager,
                 )
-                if shadowed:
+
+                try:
+                    lease_cm = get_lifecycle_lease_manager().acquire(
+                        server_id,
+                        holder=f"modpack_install:{op.id}",
+                        wait_timeout=10.0,
+                    )
+                except Exception:
+                    lease_cm = contextlib.nullcontext()
+
+                try:
+                    async with lease_cm:
+                        async with database.session_factory() as check_session:
+                            live_srv = await _load_server(check_session, server_id)
+                            live_status = str(
+                                getattr(live_srv, "status", "stopped") or "stopped"
+                            ).lower()
+                            if live_status in (
+                                "running",
+                                "starting",
+                                "restarting",
+                                "stopping",
+                            ):
+                                raise ConflictError(
+                                    "Cannot install a modpack while the server is running. "
+                                    "Stop the server first and try again."
+                                )
+
+                        server_root.mkdir(parents=True, exist_ok=True)
+                        prev_lockfile: LockfileV21 | None = None
+                        with contextlib.suppress(Exception):
+                            prev_lockfile = LockfileService(layout).read(server_id)
+                        if prev_lockfile is None:
+                            prev_lockfile = _read_lockfile_at(
+                                server_root / ".onx-manager" / "onx-jars.lock.json"
+                            )
+
+                        class_a_paths = {f.path.casefold() for f in lockfile.files}
+                        shadowed = sorted(
+                            p for p in class_b_blobs if p.casefold() in class_a_paths
+                        )
+                        if shadowed:
+                            raise ConflictError(
+                                f"Modpack Class-B override collides with Class-A CAS entry: "
+                                f"{shadowed[0][:128]}"
+                            )
+
+                        _prune_previous_live_modpack_artifacts(
+                            server_root,
+                            prev_lockfile=prev_lockfile,
+                            new_lockfile=lockfile,
+                            new_class_b_paths=set(class_b_blobs.keys()),
+                            loader_or_mc_changed=loader_or_mc_changed,
+                        )
+
+                        for relpath, blob in class_b_blobs.items():
+                            write_blob = blob
+                            if relpath.casefold() == "server.properties":
+                                write_blob = _merge_modpack_server_properties_preserving_class_d(
+                                    server_root, blob
+                                )
+                            _write_safe_file(server_root, relpath, write_blob)
+
+                        CleanExportService(layout, cas=cas)._materialize_class_a(
+                            server_root, lockfile, overwrite=True
+                        )
+                        if lockfile.lec is not None:
+                            lec_store.attach_to_target(lockfile.lec.key, server_root)
+                        elif loader_or_mc_changed:
+                            _prune_stale_loader_dirs(server_root, target_unix_args_rel)
+
+                        LockfileService(layout).write(server_id, lockfile)
+                        _write_safe_file(
+                            server_root,
+                            ".onx-manager/onx-jars.lock.json",
+                            dump_lockfile(lockfile),
+                        )
+                except ServerLifecycleLockTimeoutError as exc:
                     raise ConflictError(
-                        f"Modpack Class-B override collides with Class-A CAS entry: "
-                        f"{shadowed[0][:128]}"
-                    )
-
-                _prune_previous_live_modpack_artifacts(
-                    server_root,
-                    prev_lockfile=prev_lockfile,
-                    new_lockfile=lockfile,
-                    new_class_b_paths=set(class_b_blobs.keys()),
-                    loader_or_mc_changed=loader_or_mc_changed,
-                )
-
-                LockfileService(layout).write(server_id, lockfile)
-
-                for relpath, blob in class_b_blobs.items():
-                    _write_safe_file(server_root, relpath, blob)
-
-                CleanExportService(layout, cas=cas)._materialize_class_a(
-                    server_root, lockfile, overwrite=True
-                )
-                if lockfile.lec is not None:
-                    lec_store.attach_to_target(lockfile.lec.key, server_root)
-                elif loader_or_mc_changed:
-                    _prune_stale_loader_dirs(server_root, target_unix_args_rel)
-                _write_safe_file(
-                    server_root,
-                    ".onx-manager/onx-jars.lock.json",
-                    dump_lockfile(lockfile),
-                )
+                        "Server is busy with another lifecycle operation. Please try again shortly."
+                    ) from exc
 
                 if server_mode == "advanced":
                     commit_sha, commit_warnings = await asyncio.to_thread(
@@ -3134,10 +3284,15 @@ async def install_modpack(
                             writable_srv.launch_config_json = json.dumps(existing_lc)
                         elif (
                             current_plan.loader_id not in ("forge", "neoforge", "quilt")
-                            and existing_lc
+                            and (existing_lc or (server_root / "server.jar").is_file())
                         ):
-                            existing_lc.pop("startup_command", None)
-                            writable_srv.launch_config_json = json.dumps(existing_lc)
+                            if (server_root / "server.jar").is_file():
+                                writable_srv.startup_jar = "server.jar"
+                                if existing_lc:
+                                    existing_lc["startup_jar"] = "server.jar"
+                            if existing_lc:
+                                existing_lc.pop("startup_command", None)
+                                writable_srv.launch_config_json = json.dumps(existing_lc)
                         elif loader_or_mc_changed and existing_lc:
                             # Avoid booting a stale wrong-version unix_args.txt
                             existing_lc["startup_command"] = None
@@ -3826,6 +3981,21 @@ async def apply_server_upgrade(
             writable_srv = cast(Any, srv_obj)
             writable_srv.minecraft_version = mc_ver
             writable_srv.server_type = loader_id
+            srv_root_raw = getattr(writable_srv, "root_path", None)
+            if (
+                loader_id not in ("forge", "neoforge", "quilt")
+                and srv_root_raw
+                and (Path(str(srv_root_raw)) / "server.jar").is_file()
+            ):
+                writable_srv.startup_jar = "server.jar"
+                raw_lc = getattr(writable_srv, "launch_config_json", None)
+                if isinstance(raw_lc, str) and raw_lc.strip():
+                    with contextlib.suppress(ValueError, TypeError):
+                        parsed_lc = json.loads(raw_lc)
+                        if isinstance(parsed_lc, dict):
+                            parsed_lc["startup_jar"] = "server.jar"
+                            parsed_lc.pop("startup_command", None)
+                            writable_srv.launch_config_json = json.dumps(parsed_lc)
             await session.commit()
 
     stage_log_messages: dict[str, str] = {
