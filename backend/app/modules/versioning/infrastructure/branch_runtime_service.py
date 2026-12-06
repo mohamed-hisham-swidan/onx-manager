@@ -509,14 +509,20 @@ def build_branch_docker_create_args(*args: Any, **kwargs: Any) -> list[str]:
 
     out.extend(hardening_args(uid, gid))
 
-    # Safe env vars.
+    # Safe env vars + non-root /tmp HOME/XDG defaults (MP-14).
+    branch_env: dict[str, str] = {}
     if secrets:
         for k, v in secrets.items():
             if str(k).upper() in {"PUID", "PGID"}:
                 continue
-            out.extend(["-e", f"{k}={v}"])
+            branch_env[str(k)] = str(v)
     if "itzg" in str(image).lower():
-        out.extend(["-e", "EULA=TRUE"])
+        branch_env.setdefault("EULA", "TRUE")
+    from app.core.container_hardening import apply_non_root_tmp_env
+
+    apply_non_root_tmp_env(branch_env)
+    for k, v in branch_env.items():
+        out.extend(["-e", f"{k}={v}"])
 
     out.append(image)
     out.extend(list(cmd or []))
@@ -1229,6 +1235,9 @@ class BranchRuntimeService:
                     lockfile=lockfile,
                     panel_properties=port_set.to_panel_properties(rcon_password),
                     jvm_args=effective_jvm_args,
+                    memory_min_mb=memory_min_mb,
+                    memory_max_mb=memory_max_mb,
+                    cpu_cores=cpu_cores,
                     secrets=secrets,
                     data_template_dir=template_dir,
                     class_c_overlay_dir=overlay_dir,
@@ -1327,12 +1336,12 @@ class BranchRuntimeService:
             if rc != 0:
                 raise RuntimeError(f"docker start failed: {out}")
 
-            # transition DB
+            # transition DB (MP-15: start in "starting" until MC readiness confirms online)
             if self.session_factory is not None:
                 async with self.session_factory() as session:
                     rt = await session.get(ServerRuntimeModel, runtime_id)
                     if rt is not None:
-                        rt.status = "running"
+                        rt.status = "starting"
                         rt.container_id = container_id
                     import sqlalchemy as _sqlalchemy
 
@@ -1344,7 +1353,7 @@ class BranchRuntimeService:
                     )
                     branch_row = br.scalars().first()
                     if branch_row is not None:
-                        branch_row.runtime_status = "running"
+                        branch_row.runtime_status = "starting"
                     await session.commit()
 
             self._rcon_credentials[runtime_id] = (
@@ -1570,18 +1579,95 @@ class BranchRuntimeService:
                             check_os_ports=request.check_os_ports,
                         )
 
-            # Start existing container; if absent in Docker or ports collided,
-            # cleanly remove the stale container and recreate with free ports.
+            # Compute effective resume specs upfront so we can detect RAM/CPU/JVM/image/
+            # exposure changes that require recreating the stopped container (MP-17).
+            effective_mc = getattr(lockfile, "mc", None) or request.minecraft_version
+            target_image = validate_docker_image(
+                request.image or resolve_docker_image(minecraft_version=effective_mc)
+            )
+            overrides = rt_overrides or {}
+            eff_max_mem = (
+                request.requested_memory_mb
+                if request.requested_memory_mb is not None
+                else overrides.get("max_memory_mb")
+            )
+            eff_min_mem = (
+                overrides.get("min_memory_mb")
+                if overrides.get("min_memory_mb") is not None
+                else request.requested_memory_min_mb
+            )
+            eff_cores = (
+                request.requested_cpu_cores
+                if request.requested_cpu_cores is not None
+                else overrides.get("cpu_cores")
+            )
+            eff_aff = (
+                overrides.get("cpu_affinity")
+                if "cpu_affinity" in overrides
+                else request.cpu_affinity
+            )
+            eff_jvm_str = (
+                overrides.get("java_args")
+                if "java_args" in overrides
+                else request.jvm_args
+            )
+            eff_jvm_flags = (
+                shlex.split(eff_jvm_str)
+                if isinstance(eff_jvm_str, str) and eff_jvm_str.strip()
+                else None
+            )
+            memory_max_mb = int(eff_max_mem or 4096)
+            memory_min_mb = min(
+                int(eff_min_mem) if eff_min_mem is not None else 1024,
+                memory_max_mb,
+            )
+            cpu_cores = int(eff_cores if eff_cores is not None else 2)
+
+            needs_recreate = bool(
+                port_conflict
+                or bool(request.allow_public_test_join)
+                != bool(getattr(runtime, "allow_public_test_join", False))
+            )
+            if not needs_recreate:
+                with contextlib.suppress(Exception):
+                    rc_ins, out_ins = await self.docker_runner(
+                        [
+                            "inspect",
+                            "-f",
+                            "{{.Config.Image}}|{{.HostConfig.Memory}}|{{.HostConfig.NanoCpus}}|{{.HostConfig.CpusetCpus}}",
+                            container_name,
+                        ]
+                    )
+                    if rc_ins == 0 and out_ins and "|" in str(out_ins):
+                        ins_parts = str(out_ins).strip().split("|")
+                        if len(ins_parts) >= 3:
+                            cur_img = ins_parts[0].strip()
+                            cur_mem = int(ins_parts[1].strip() or "0")
+                            cur_nano = int(ins_parts[2].strip() or "0")
+                            cur_aff = ins_parts[3].strip() if len(ins_parts) > 3 else ""
+                            exp_mem = (memory_max_mb + 512) * 1024 * 1024
+                            exp_nano = int(cpu_cores * 1_000_000_000)
+                            if (
+                                (cur_img and cur_img != target_image)
+                                or (cur_mem > 0 and cur_mem != exp_mem)
+                                or (cur_nano > 0 and cur_nano != exp_nano)
+                                or (eff_aff and cur_aff != str(eff_aff))
+                            ):
+                                needs_recreate = True
+
+            # Start existing container; if absent in Docker or specs/ports changed,
+            # cleanly remove the stale container and recreate with updated config.
             container_id = str(getattr(runtime, "container_id", None) or "").strip()
             rc = 1
             out = ""
-            if not port_conflict:
+            if not needs_recreate:
                 rc, out = await self.docker_runner(["start", container_name])
                 if rc != 0 and (
                     "port is already allocated" in out.lower()
                     or "address already in use" in out.lower()
                 ):
                     port_conflict = True
+                    needs_recreate = True
                     if self.session_factory is not None:
                         from app.modules.versioning.infrastructure.port_allocator import (
                             allocate_port_set,
@@ -1596,7 +1682,7 @@ class BranchRuntimeService:
                                 check_os_ports=request.check_os_ports,
                             )
 
-            if port_conflict or rc != 0:
+            if needs_recreate or rc != 0:
                 # Remove any stale stopped container holding the old name/port bindings
                 with contextlib.suppress(Exception):
                     await self.docker_runner(["rm", "-f", container_name])
@@ -1611,50 +1697,25 @@ class BranchRuntimeService:
                             with contextlib.suppress(Exception):
                                 update_server_properties_key(str(props_path), prop_k, prop_v)
 
-                effective_mc = getattr(lockfile, "mc", None) or request.minecraft_version
-                image = request.image or resolve_docker_image(
-                    minecraft_version=effective_mc
-                )
-                image = validate_docker_image(image)
+                if export_root.is_dir():
+                    jvm_lines: list[str] = []
+                    raw_jvm = str(eff_jvm_str or "").strip()
+                    if "-Xms" not in raw_jvm:
+                        jvm_lines.append(f"-Xms{memory_min_mb}M")
+                    if "-Xmx" not in raw_jvm:
+                        jvm_lines.append(f"-Xmx{memory_max_mb}M")
+                    if cpu_cores > 0 and "-XX:ActiveProcessorCount" not in raw_jvm:
+                        jvm_lines.append(f"-XX:ActiveProcessorCount={cpu_cores}")
+                    if raw_jvm:
+                        jvm_lines.append(raw_jvm)
+                    with contextlib.suppress(OSError):
+                        (export_root / "user_jvm_args.txt").write_text(
+                            "\n".join(jvm_lines) + "\n", encoding="utf-8"
+                        )
+
+                image = target_image
                 uid, gid = resolve_non_root_user(request.uid, request.gid)
                 host_mount = resolve_host_mount_path(str(export_root))
-                overrides = rt_overrides or {}
-                eff_max_mem = (
-                    request.requested_memory_mb
-                    if request.requested_memory_mb is not None
-                    else overrides.get("max_memory_mb")
-                )
-                eff_min_mem = (
-                    overrides.get("min_memory_mb")
-                    if overrides.get("min_memory_mb") is not None
-                    else request.requested_memory_min_mb
-                )
-                eff_cores = (
-                    request.requested_cpu_cores
-                    if request.requested_cpu_cores is not None
-                    else overrides.get("cpu_cores")
-                )
-                eff_aff = (
-                    overrides.get("cpu_affinity")
-                    if "cpu_affinity" in overrides
-                    else request.cpu_affinity
-                )
-                eff_jvm_str = (
-                    overrides.get("java_args")
-                    if "java_args" in overrides
-                    else request.jvm_args
-                )
-                eff_jvm_flags = (
-                    shlex.split(eff_jvm_str)
-                    if isinstance(eff_jvm_str, str) and eff_jvm_str.strip()
-                    else None
-                )
-                memory_max_mb = int(eff_max_mem or 4096)
-                memory_min_mb = min(
-                    int(eff_min_mem) if eff_min_mem is not None else 1024,
-                    memory_max_mb,
-                )
-                cpu_cores = int(eff_cores if eff_cores is not None else 2)
                 cmd = None
                 if lockfile is not None and getattr(lockfile, "lec", None) is not None:
                     try:
@@ -1705,6 +1766,14 @@ class BranchRuntimeService:
                     host_ip=request.host_ip,
                     lockfile=lockfile,
                 )
+                await prepare_data_ownership(
+                    export_root,
+                    uid=uid,
+                    gid=gid,
+                    image=image,
+                    mount_source=host_mount,
+                    run_docker=self.docker_runner,
+                )
                 rc_c, out_c = await self.docker_runner(create_args)
                 if rc_c != 0:
                     raise RuntimeError(f"docker create failed: {out_c}")
@@ -1719,10 +1788,11 @@ class BranchRuntimeService:
 
                     rt = await session.get(ServerRuntimeModel, runtime_id)
                     if rt is not None:
-                        rt.status = "running"
+                        rt.status = "starting"
                         rt.commit_id = commit_sha
                         rt.port = port_set.game_port
                         rt.port_set_json = port_set.to_dict()
+                        rt.allow_public_test_join = bool(request.allow_public_test_join)
                         if container_id:
                             rt.container_id = container_id
                         rt.stopped_at = None
@@ -1734,7 +1804,7 @@ class BranchRuntimeService:
                     )
                     branch_row = br.scalars().first()
                     if branch_row is not None:
-                        branch_row.runtime_status = "running"
+                        branch_row.runtime_status = "starting"
                         branch_row.active_runtime_id = runtime_id
                         branch_row.active_commit_sha = commit_sha
                         branch_row.port_set_json = port_set.to_dict()
@@ -2304,6 +2374,67 @@ class BranchRuntimeService:
                     if refreshed_br is not None:
                         branch_row = refreshed_br
 
+        if (
+            runtime is not None
+            and getattr(runtime, "status", None) == "starting"
+            and container_liveness is True
+        ):
+            # MP-15: Promote "starting" -> "running" only once MC boot readiness is confirmed.
+            try:
+                from app.modules.server.infrastructure.signal_detection import (
+                    matches_boot_done_regex,
+                )
+
+                cname = build_branch_container_name(server_id, branch_name, runtime.id)
+                rc_log, out_log = await self.docker_runner(["logs", "--tail", "200", cname])
+                if rc_log == 0 and out_log and matches_boot_done_regex(str(out_log)):
+                    if self.session_factory is not None:
+                        async with self.session_factory() as session:
+                            rt_upd = await session.get(ServerRuntimeModel, runtime.id)
+                            if rt_upd is not None and rt_upd.status == "starting":
+                                rt_upd.status = "running"
+                                runtime = rt_upd
+                            res_br = await session.execute(
+                                select(ServerBranchModel).where(
+                                    ServerBranchModel.server_id == server_id,
+                                    ServerBranchModel.name == branch_name,
+                                )
+                            )
+                            br_upd = res_br.scalars().first()
+                            if br_upd is not None and br_upd.runtime_status == "starting":
+                                br_upd.runtime_status = "running"
+                                branch_row = br_upd
+                            await session.commit()
+                    else:
+                        runtime.status = "running"
+            except Exception:
+                pass
+
+        # CV-19: Surface active onx-test-* compatibility test containers cleanly.
+        active_test_run: dict[str, Any] | None = None
+        if self.session_factory is not None:
+            with contextlib.suppress(Exception):
+                from app.modules.versioning.infrastructure.models import ServerTestRunModel
+
+                async with self.session_factory() as session:
+                    tr_res = await session.execute(
+                        select(ServerTestRunModel)
+                        .where(
+                            ServerTestRunModel.server_id == server_id,
+                            ServerTestRunModel.status.in_(("PENDING", "BOOTING", "RUNNING")),
+                        )
+                        .order_by(ServerTestRunModel.created_at.desc())
+                    )
+                    tr_row = tr_res.scalars().first()
+                    if tr_row is not None:
+                        active_test_run = {
+                            "test_id": tr_row.id,
+                            "container_name": f"onx-test-{tr_row.id}",
+                            "status": str(tr_row.status).lower(),
+                            "commit_id": tr_row.commit_id,
+                            "runtime_id": tr_row.runtime_id,
+                        }
+
         worktree_locked = None
         worktree_lock_reason = None
         if resolved_root:
@@ -2316,12 +2447,8 @@ class BranchRuntimeService:
                 worktree_locked = None
                 worktree_lock_reason = None
 
-        if runtime is not None:
-            status = getattr(runtime, "status", None)
-        elif branch_row is not None:
-            status = getattr(branch_row, "runtime_status", None)
-        else:
-            status = None
+        # MP-15: Never fall back to stale branch_row.runtime_status when runtime is None.
+        status = getattr(runtime, "status", None) if runtime is not None else None
 
         active_commit_sha = None
         if runtime is not None:
@@ -2363,6 +2490,7 @@ class BranchRuntimeService:
             "port_set": port_set.to_dict() if port_set is not None else None,
             "worktree_locked": worktree_locked,
             "worktree_lock_reason": worktree_lock_reason,
+            "active_test_run": active_test_run,
         }
 
     async def get_branch_console_logs(
@@ -2375,6 +2503,7 @@ class BranchRuntimeService:
         if os.name != "posix":
             raise ServerModeVersioningDisabledError()
         runtime = None
+        active_test_container: tuple[str, str] | None = None
         if self.session_factory is not None:
             async with self.session_factory() as session:
                 from sqlalchemy import select as _select
@@ -2401,9 +2530,34 @@ class BranchRuntimeService:
                         cand = await session.get(ServerRuntimeModel, br.active_runtime_id)
                         if cand is not None and cand.status in ("starting", "running", "stopped"):
                             runtime = cand
-        if runtime is None:
+                if runtime is None:
+                    with contextlib.suppress(Exception):
+                        from app.modules.versioning.infrastructure.models import (
+                            ServerTestRunModel,
+                        )
+
+                        tr_res = await session.execute(
+                            _select(ServerTestRunModel)
+                            .where(
+                                ServerTestRunModel.server_id == server_id,
+                                ServerTestRunModel.status.in_(("PENDING", "BOOTING", "RUNNING")),
+                            )
+                            .order_by(ServerTestRunModel.created_at.desc())
+                        )
+                        tr_row = tr_res.scalars().first()
+                        if tr_row is not None:
+                            active_test_container = (
+                                tr_row.runtime_id or f"test-{tr_row.id}",
+                                f"onx-test-{tr_row.id}",
+                            )
+        if runtime is None and active_test_container is None:
             raise NotFoundError(f"No provisioned runtime for branch '{branch_name}'")
-        container_name = build_branch_container_name(server_id, branch_name, runtime.id)
+        if runtime is not None:
+            runtime_id_val = runtime.id
+            container_name = build_branch_container_name(server_id, branch_name, runtime.id)
+        else:
+            assert active_test_container is not None
+            runtime_id_val, container_name = active_test_container
         rc, out = await self.docker_runner(
             ["logs", "--tail", str(tail), container_name]
         )
@@ -2414,7 +2568,7 @@ class BranchRuntimeService:
         return {
             "server_id": server_id,
             "branch_name": branch_name,
-            "runtime_id": runtime.id,
+            "runtime_id": runtime_id_val,
             "container_name": container_name,
             "lines": out.splitlines() if out else [],
         }

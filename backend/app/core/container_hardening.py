@@ -163,6 +163,20 @@ def hardening_args(
     ]
 
 
+NON_ROOT_TMP_ENV: dict[str, str] = {
+    "HOME": "/tmp",
+    "XDG_CACHE_HOME": "/tmp/.cache",
+    "XDG_CONFIG_HOME": "/tmp/.config",
+}
+
+
+def apply_non_root_tmp_env(env: dict[str, str]) -> dict[str, str]:
+    """Ensure non-root containers have writable HOME and XDG cache/config dirs."""
+    for key, value in NON_ROOT_TMP_ENV.items():
+        env.setdefault(key, value)
+    return env
+
+
 def validate_docker_image(image: str) -> str:
     """Return a safe single Docker image token or raise ``ValidationError``.
 

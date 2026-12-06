@@ -867,6 +867,13 @@ class ModpackUpgradeService:
         server_root: str | Path | None,
         branch_name: str,
     ) -> bool:
+        if self._branch_runtime_service is not None and server_root is not None:
+            reconcile_fn = getattr(
+                self._branch_runtime_service, "_reconcile_stale_active_runtimes", None
+            )
+            if callable(reconcile_fn):
+                with contextlib.suppress(Exception):
+                    await reconcile_fn(server_id, server_root)
         if server_root is not None:
             git_info = await asyncio.to_thread(
                 self._git_branch_service.get_branch, server_id, server_root, branch_name
@@ -1031,6 +1038,77 @@ class ModpackUpgradeService:
             "in_place": in_place,
             "targets_main": targets_main,
         }
+
+        plan_warnings: list[str] = list(matrix_dict.get("warnings") or [])
+        bytecode_warnings: list[dict[str, Any]] = []
+
+        # CV-22: Backend downgrade warning when target_mc < source_mc.
+        def _mc_version_tuple(raw: str) -> tuple[int, ...] | None:
+            parts = [p for p in re.split(r"[^0-9]+", str(raw or "").strip()) if p]
+            if not parts:
+                return None
+            return tuple(int(p) for p in parts[:3])
+
+        src_ver = _mc_version_tuple(str(current_lockfile.mc))
+        tgt_ver = _mc_version_tuple(str(target_mc))
+        if src_ver is not None and tgt_ver is not None and tgt_ver < src_ver:
+            downgrade_msg = (
+                f"Downgrading Minecraft from {current_lockfile.mc} to {target_mc} "
+                "can break world NBT DataVersion or newer config schemas. Keep a backup first."
+            )
+            matrix_dict["downgrade_world_and_config_warning"] = downgrade_msg
+            if downgrade_msg not in plan_warnings:
+                plan_warnings.append(downgrade_msg)
+
+        # MP-23 / CV-22: MR-JAR-safe bytecode version scan on kept/existing JARs.
+        with contextlib.suppress(Exception):
+            from app.modules.plugin.infrastructure.jar_metadata_parser import (
+                detect_jar_required_java_version,
+            )
+            from app.modules.versioning.infrastructure.java_floor import (
+                resolve_java_floor_from_mc_version,
+            )
+
+            target_java = resolve_java_floor_from_mc_version(target_mc)
+            lf_by_path = {f.path: f for f in current_lockfile.files}
+            srv_root_path = Path(server_root) if server_root is not None else None
+            for entry in matrix.entries:
+                if not entry.path.lower().endswith(".jar"):
+                    continue
+                if entry.action not in ("keep", "unchanged", "compatible"):
+                    continue
+                lf_entry = lf_by_path.get(entry.path)
+                req_java: int | None = None
+                if lf_entry is not None and lf_entry.sha256 and self._cas.has(lf_entry.sha256):
+                    req_java = await asyncio.to_thread(
+                        detect_jar_required_java_version,
+                        self._cas.blob_path(lf_entry.sha256),
+                    )
+                elif srv_root_path is not None and (srv_root_path / entry.path).is_file():
+                    req_java = await asyncio.to_thread(
+                        detect_jar_required_java_version,
+                        srv_root_path / entry.path,
+                    )
+                if req_java is not None and req_java > target_java:
+                    msg = (
+                        f"{entry.path} requires Java {req_java}, "
+                        f"but Minecraft {target_mc} runs on Java {target_java}"
+                    )
+                    bytecode_warnings.append(
+                        {
+                            "path": entry.path,
+                            "required_java": req_java,
+                            "target_java": target_java,
+                            "message": msg,
+                        }
+                    )
+                    if msg not in plan_warnings:
+                        plan_warnings.append(msg)
+
+        if bytecode_warnings:
+            matrix_dict["bytecode_warnings"] = bytecode_warnings
+        if plan_warnings:
+            matrix_dict["warnings"] = plan_warnings
 
         row = await self._upgrade_repo.create(
             server_id=segment,
@@ -1636,11 +1714,15 @@ class ModpackUpgradeService:
         new_base_overrides: Mapping[str, str],
         plan: InstallPlan | None,
     ) -> LockfileV21:
-        lec_ref = (
-            LecRef(key=upgrade.target_lec_key)
-            if upgrade.target_lec_key
-            else current_lockfile.lec
-        )
+        target_loader_norm = str(upgrade.target_loader_id or "").strip().lower()
+        if target_loader_norm == "vanilla":
+            lec_ref = None
+        else:
+            lec_ref = (
+                LecRef(key=upgrade.target_lec_key)
+                if upgrade.target_lec_key
+                else current_lockfile.lec
+            )
         modpack_ref = (
             ModpackRef(
                 source=plan.source,
@@ -1847,12 +1929,14 @@ class ModpackUpgradeService:
         }
 
         if merge_result.status == "needs_resolution":
+            updated_matrix_json["merge_conflicts"] = [c.to_dict() for c in merge_result.conflicts]
             return await self._upgrade_repo.update_status(
                 upgrade_id,
                 "needs_resolution",
                 upgrade_branch=branch_name,
                 matrix_json=updated_matrix_json,
             )
+        updated_matrix_json.pop("merge_conflicts", None)
 
         try:
             commit_res = await run_thread_shielded(
@@ -2014,6 +2098,102 @@ class ModpackUpgradeService:
         )
         return start_res
 
+    async def _resolve_server_root(
+        self, server_id: str, server_root: str | Path | None = None
+    ) -> Path | None:
+        if server_root is not None:
+            return Path(os.path.abspath(str(server_root)))
+        if self._session_factory is not None:
+            with contextlib.suppress(Exception):
+                from app.modules.server.infrastructure.models import ServerModel
+
+                async with self._session_factory() as session:
+                    srv = await session.get(ServerModel, server_id)
+                    raw_root = getattr(srv, "root_path", None) if srv is not None else None
+                    if raw_root:
+                        return Path(os.path.abspath(str(raw_root)))
+        return None
+
+    async def _cleanup_upgrade_staging_dir(self, server_id: str, upgrade_id: str) -> None:
+        with contextlib.suppress(Exception):
+            segment = validate_server_segment(server_id)
+            staging_dir = self._layout.root / "staging" / "upgrades" / segment / upgrade_id
+            if staging_dir.exists() and not staging_dir.is_symlink():
+                await run_thread_shielded(partial(shutil.rmtree, staging_dir, ignore_errors=True))
+
+    async def _unlink_pre_upgrade_lockfile(self, server_id: str, upgrade_id: str) -> None:
+        with contextlib.suppress(Exception):
+            backup_lock_path = self._pre_upgrade_lockfile_backup_path(server_id, upgrade_id)
+            if backup_lock_path.exists() and not backup_lock_path.is_symlink():
+                await asyncio.to_thread(backup_lock_path.unlink)
+
+    async def _unpin_class_c_snapshot(
+        self,
+        server_id: str,
+        snapshot_id: str | None,
+        *,
+        refresh_service: Any = None,
+    ) -> None:
+        if not snapshot_id:
+            return
+        class_c = getattr(refresh_service, "_class_c", None) if refresh_service is not None else None
+        unpin_fn = getattr(class_c, "unpin_snapshot", None) if class_c is not None else None
+        if callable(unpin_fn):
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(unpin_fn, server_id, snapshot_id)
+            return
+        with contextlib.suppress(Exception):
+            from app.modules.versioning.infrastructure.class_c_snapshot import (
+                ClassCSnapshotService,
+            )
+
+            await asyncio.to_thread(
+                ClassCSnapshotService(self._layout).unpin_snapshot, server_id, snapshot_id
+            )
+
+    async def _cleanup_ephemeral_upgrade_branch(
+        self,
+        server_id: str,
+        server_root: str | Path | None,
+        upgrade: Any,
+    ) -> None:
+        """Delete an ephemeral ``upgrade-*`` branch + worktree ONLY when ``in_place=False``."""
+        branch_name = str(getattr(upgrade, "upgrade_branch", None) or "").strip()
+        if not branch_name or not branch_name.startswith("upgrade-"):
+            return
+        policy = extract_upgrade_branch_policy(getattr(upgrade, "matrix_json", None))
+        if policy.get("in_place"):
+            return
+        resolved_root = await self._resolve_server_root(server_id, server_root)
+        if resolved_root is None:
+            return
+        if self._branch_runtime_service is not None:
+            with contextlib.suppress(Exception):
+                await self._branch_runtime_service.stop_branch_runtime(
+                    server_id, resolved_root, branch_name
+                )
+        with contextlib.suppress(Exception):
+            await run_thread_shielded(
+                partial(
+                    self._git_branch_service.delete_branch,
+                    server_id,
+                    resolved_root,
+                    branch_name,
+                    force=True,
+                    force_worktree=True,
+                )
+            )
+        if self._session_factory is not None:
+            with contextlib.suppress(Exception):
+                async with self._session_factory() as session:
+                    await session.execute(
+                        delete(ServerBranchModel).where(
+                            ServerBranchModel.server_id == server_id,
+                            ServerBranchModel.name == branch_name,
+                        )
+                    )
+                    await session.commit()
+
     async def _discard_disposable_template(
         self,
         server_id: str,
@@ -2150,6 +2330,7 @@ class ModpackUpgradeService:
         server_root: str | Path,
         refresh_service: LiveRefreshService,
         health_gate: UpgradeHealthGateEvaluator | None = None,
+        run_health_gate: bool = True,
         deployed_lockfile: LockfileV21 | None = None,
         target_lockfile: LockfileV21 | None = None,
         on_stage: Callable[[str], Awaitable[None]] | None = None,
@@ -2181,7 +2362,30 @@ class ModpackUpgradeService:
         )
         if branch is None or branch.worktree_path is None:
             raise NotFoundError(f"Upgrade branch '{upgrade.upgrade_branch}' worktree not found")
+
+        # CV-20 / MP-18: Preflight dirty worktree, conflict markers, and unresolved
+        # ${ONX_SECRET_*} placeholders BEFORE stopping the live server or running Tier-1 backup.
+        is_dirty = await asyncio.to_thread(
+            self._git_branch_service.has_uncommitted_changes,
+            upgrade.server_id,
+            server_root,
+            upgrade.upgrade_branch,
+        )
+        if is_dirty:
+            raise ConflictError(
+                f"Upgrade branch '{upgrade.upgrade_branch}' has uncommitted changes. "
+                "Save or discard them before applying to live."
+            )
         await asyncio.to_thread(assert_tree_ready_for_upgrade_export, branch.worktree_path)
+        stage_exporter = getattr(refresh_service, "_stage_export", None)
+        preflight_secrets = getattr(stage_exporter, "assert_no_unresolved_secrets", None)
+        if callable(preflight_secrets) and branch.sha:
+            await asyncio.to_thread(
+                preflight_secrets,
+                upgrade.server_id,
+                Path(os.path.abspath(str(server_root))),
+                branch.sha,
+            )
 
         if on_stage is not None:
             await on_stage("BACKUP_AND_MERGE")
@@ -2254,22 +2458,48 @@ class ModpackUpgradeService:
             deployed_lockfile=deployed_lockfile,
             target_lockfile=target_lockfile,
             force_full_upgrade_path=True,
+            run_health_gate=run_health_gate,
         )
         await self._reclaim_orphaned_until_confirm_journals(
             upgrade.server_id, refresh_service=refresh_service
         )
         if on_log is not None:
             await on_log("Creating pre-upgrade backup & merging upgrade branch into main...")
-        res = await refresh_service.refresh(
-            req,
-            pre_stage_hook=lambda journal: run_thread_shielded(
-                partial(_merge_upgrade_into_main, journal)
-            ),
-            health_gate=health_gate,
-            on_stage=on_stage,
-            on_backup_progress=on_backup_progress,
-            on_log=on_log,
-        )
+        try:
+            res = await refresh_service.refresh(
+                req,
+                pre_stage_hook=lambda journal: run_thread_shielded(
+                    partial(_merge_upgrade_into_main, journal)
+                ),
+                health_gate=health_gate,
+                on_stage=on_stage,
+                on_backup_progress=on_backup_progress,
+                on_log=on_log,
+            )
+        except MergeConflictError as exc:
+            conflict_items = list(getattr(exc, "conflicts", None) or [])
+            if not conflict_items and isinstance(getattr(exc, "details", None), Mapping):
+                raw_c = exc.details.get("conflicts")
+                if isinstance(raw_c, list):
+                    conflict_items = raw_c
+            updated_mx = dict(upgrade.matrix_json or {})
+            updated_mx["merge_conflicts"] = conflict_items
+            await self._upgrade_repo.update_status(
+                upgrade_id,
+                "needs_resolution",
+                matrix_json=updated_mx,
+            )
+            raise
+        except BaseException:
+            await self._unpin_pre_upgrade_backup(upgrade.pre_upgrade_backup_id)
+            await self._unpin_class_c_snapshot(
+                upgrade.server_id,
+                upgrade.class_c_snapshot_id,
+                refresh_service=refresh_service,
+            )
+            await self._unlink_pre_upgrade_lockfile(upgrade.server_id, upgrade.id)
+            await self._cleanup_upgrade_staging_dir(upgrade.server_id, upgrade.id)
+            raise
 
         if res.rolled_back:
             error_code, diag = _build_rollback_diagnostic(upgrade, res)
@@ -2281,13 +2511,27 @@ class ModpackUpgradeService:
                 target_main_sha=res.journal.target_main_sha,
                 pre_upgrade_backup_id=res.pre_upgrade_backup_id,
                 class_c_snapshot_id=res.class_c_snapshot_id,
-                pinned_until_confirm=True,
+                pinned_until_confirm=False,
                 health_gate_passed=False,
                 rolled_back_at=_utcnow(),
                 error_code=error_code,
                 error_message=diag,
             )
+            await self._unpin_pre_upgrade_backup(res.pre_upgrade_backup_id)
+            await self._unpin_class_c_snapshot(
+                upgrade.server_id,
+                res.class_c_snapshot_id,
+                refresh_service=refresh_service,
+            )
+            await self._unlink_pre_upgrade_lockfile(upgrade.server_id, upgrade.id)
+            await self._cleanup_upgrade_staging_dir(upgrade.server_id, upgrade.id)
         else:
+            updated_mx = dict(upgrade.matrix_json or {})
+            updated_mx.pop("merge_conflicts", None)
+            if not run_health_gate:
+                updated_mx["health_gate_skipped"] = True
+            else:
+                updated_mx.pop("health_gate_skipped", None)
             await self._upgrade_repo.update_status(
                 upgrade_id,
                 "active_pinned",
@@ -2297,8 +2541,10 @@ class ModpackUpgradeService:
                 pre_upgrade_backup_id=res.pre_upgrade_backup_id,
                 class_c_snapshot_id=res.class_c_snapshot_id,
                 pinned_until_confirm=True,
-                health_gate_passed=True,
+                health_gate_passed=bool(run_health_gate),
+                matrix_json=updated_mx,
             )
+            await self._cleanup_upgrade_staging_dir(upgrade.server_id, upgrade.id)
         return res
 
     async def execute_simple_upgrade(
@@ -2308,6 +2554,7 @@ class ModpackUpgradeService:
         server_root: str | Path,
         refresh_service: LiveRefreshService,
         health_gate: UpgradeHealthGateEvaluator | None = None,
+        run_health_gate: bool = True,
         target_overrides: Mapping[str, bytes] = {},
         resolved_conflicts: Mapping[str, bytes] = {},
         extra_allowed_hosts: Iterable[str] = (),
@@ -2393,9 +2640,16 @@ class ModpackUpgradeService:
             resolved_conflicts=resolved_conflicts,
         )
         if merge_result.status == "needs_resolution":
-            await self._upgrade_repo.update_status(upgrade_id, "needs_resolution")
+            conflicts_payload = [c.to_dict() for c in merge_result.conflicts]
+            updated_mx = dict(upgrade.matrix_json or {})
+            updated_mx["merge_conflicts"] = conflicts_payload
+            await self._upgrade_repo.update_status(
+                upgrade_id,
+                "needs_resolution",
+                matrix_json=updated_mx,
+            )
             raise MergeConflictError(
-                conflicts=[c.to_dict() for c in merge_result.conflicts],
+                conflicts=conflicts_payload,
                 warnings=list(merge_result.warnings),
             )
 
@@ -2442,6 +2696,7 @@ class ModpackUpgradeService:
             deployed_lockfile=previous_lockfile,
             target_lockfile=target_lockfile,
             force_full_upgrade_path=True,
+            run_health_gate=run_health_gate,
         )
 
         try:
@@ -2462,6 +2717,14 @@ class ModpackUpgradeService:
             await asyncio.to_thread(
                 self._lockfile_service.write, upgrade.server_id, previous_lockfile
             )
+            await self._unpin_pre_upgrade_backup(upgrade.pre_upgrade_backup_id)
+            await self._unpin_class_c_snapshot(
+                upgrade.server_id,
+                upgrade.class_c_snapshot_id,
+                refresh_service=refresh_service,
+            )
+            await self._unlink_pre_upgrade_lockfile(upgrade.server_id, upgrade.id)
+            await self._cleanup_upgrade_staging_dir(upgrade.server_id, upgrade.id)
             raise
 
         if res.rolled_back:
@@ -2475,16 +2738,30 @@ class ModpackUpgradeService:
                 journal_id=res.journal.journal_id,
                 pre_upgrade_backup_id=res.pre_upgrade_backup_id,
                 class_c_snapshot_id=res.class_c_snapshot_id,
-                pinned_until_confirm=True,
+                pinned_until_confirm=False,
                 health_gate_passed=False,
                 rolled_back_at=_utcnow(),
                 error_code=error_code,
                 error_message=diag,
             )
+            await self._unpin_pre_upgrade_backup(res.pre_upgrade_backup_id)
+            await self._unpin_class_c_snapshot(
+                upgrade.server_id,
+                res.class_c_snapshot_id,
+                refresh_service=refresh_service,
+            )
+            await self._unlink_pre_upgrade_lockfile(upgrade.server_id, upgrade.id)
+            await self._cleanup_upgrade_staging_dir(upgrade.server_id, upgrade.id)
         else:
             await asyncio.to_thread(
                 self._lockfile_service.write, upgrade.server_id, target_lockfile
             )
+            updated_mx = dict(upgrade.matrix_json or {})
+            updated_mx.pop("merge_conflicts", None)
+            if not run_health_gate:
+                updated_mx["health_gate_skipped"] = True
+            else:
+                updated_mx.pop("health_gate_skipped", None)
             await self._upgrade_repo.update_status(
                 upgrade_id,
                 "active_pinned",
@@ -2492,8 +2769,10 @@ class ModpackUpgradeService:
                 pre_upgrade_backup_id=res.pre_upgrade_backup_id,
                 class_c_snapshot_id=res.class_c_snapshot_id,
                 pinned_until_confirm=True,
-                health_gate_passed=True,
+                health_gate_passed=bool(run_health_gate),
+                matrix_json=updated_mx,
             )
+            await self._cleanup_upgrade_staging_dir(upgrade.server_id, upgrade.id)
         return res
 
     async def confirm_upgrade_and_unpin(
@@ -2501,6 +2780,7 @@ class ModpackUpgradeService:
         upgrade_id: str,
         *,
         refresh_service: LiveRefreshService,
+        server_root: str | Path | None = None,
     ) -> ServerUpgradeModel:
         """Confirm upgrade, unpinning backup + Class-C snapshot and deleting previous tree."""
         upgrade = await self._require_upgrade(upgrade_id)
@@ -2510,12 +2790,11 @@ class ModpackUpgradeService:
         await refresh_service.confirm_upgrade_unpin(
             upgrade.server_id, upgrade.journal_id
         )
-        backup_lock_path = self._pre_upgrade_lockfile_backup_path(
-            upgrade.server_id, upgrade.id
+        await self._unlink_pre_upgrade_lockfile(upgrade.server_id, upgrade.id)
+        await self._cleanup_ephemeral_upgrade_branch(
+            upgrade.server_id, server_root, upgrade
         )
-        if backup_lock_path.exists() and not backup_lock_path.is_symlink():
-            with contextlib.suppress(OSError):
-                backup_lock_path.unlink()
+        await self._cleanup_upgrade_staging_dir(upgrade.server_id, upgrade.id)
 
         return await self._upgrade_repo.update_status(
             upgrade_id,
@@ -2530,8 +2809,9 @@ class ModpackUpgradeService:
         *,
         exclude_upgrade_id: str | None = None,
         reason: str = "operator discarded upgrade plan",
+        server_root: str | Path | None = None,
     ) -> int:
-        """Close any stale pre-apply draft rows for ``server_id``.
+        """Close any stale pre-apply draft/staging/testing rows for ``server_id``.
 
         Never touches ``active_pinned`` or ``applying`` rows.
         """
@@ -2541,13 +2821,18 @@ class ModpackUpgradeService:
         existing_rows = await list_fn(server_id)
         closed = 0
         now = _utcnow()
+        resolved_root = await self._resolve_server_root(server_id, server_root)
         for row in existing_rows:
             row_id = str(getattr(row, "id", ""))
             if exclude_upgrade_id and row_id == exclude_upgrade_id:
                 continue
             row_status = str(getattr(row, "status", ""))
-            if row_status not in PRE_APPLY_DRAFT_STATUSES:
+            if row_status not in DISCARDABLE_PRE_APPLY_STATUSES:
                 continue
+            if resolved_root is not None:
+                with contextlib.suppress(Exception):
+                    await self._discard_disposable_template(server_id, resolved_root, row)
+            await self._cleanup_ephemeral_upgrade_branch(server_id, resolved_root, row)
             await self._upgrade_repo.update_status(
                 row_id,
                 "cancelled",
@@ -2557,6 +2842,11 @@ class ModpackUpgradeService:
                 error_message=reason[:512],
             )
             await self._unpin_pre_upgrade_backup(getattr(row, "pre_upgrade_backup_id", None))
+            await self._unpin_class_c_snapshot(
+                server_id, getattr(row, "class_c_snapshot_id", None)
+            )
+            await self._unlink_pre_upgrade_lockfile(server_id, row_id)
+            await self._cleanup_upgrade_staging_dir(server_id, row_id)
             closed += 1
         return closed
 
@@ -2568,15 +2858,25 @@ class ModpackUpgradeService:
         reason: str = "operator emergency rollback",
         run_health_gate: bool = False,
         on_stage: Callable[[str], Awaitable[None]] | None = None,
+        server_root: str | Path | None = None,
     ) -> RollbackResult | None:
         """Roll back the full atomic triad, or discard a pre-apply non-terminal upgrade plan."""
         upgrade = await self._require_upgrade(upgrade_id)
         upgrade_status = str(getattr(upgrade, "status", ""))
+        resolved_root = await self._resolve_server_root(str(upgrade.server_id), server_root)
         if upgrade_status in DISCARDABLE_PRE_APPLY_STATUSES:
             discard_reason = (
                 reason[:512]
                 if reason and "discard" in reason.lower()
                 else "operator discarded upgrade plan"
+            )
+            if resolved_root is not None:
+                with contextlib.suppress(Exception):
+                    await self._discard_disposable_template(
+                        str(upgrade.server_id), resolved_root, upgrade
+                    )
+            await self._cleanup_ephemeral_upgrade_branch(
+                str(upgrade.server_id), resolved_root, upgrade
             )
             await self._upgrade_repo.update_status(
                 upgrade_id,
@@ -2587,15 +2887,29 @@ class ModpackUpgradeService:
                 error_message=discard_reason,
             )
             await self._unpin_pre_upgrade_backup(upgrade.pre_upgrade_backup_id)
+            await self._unpin_class_c_snapshot(
+                str(upgrade.server_id), upgrade.class_c_snapshot_id
+            )
+            await self._unlink_pre_upgrade_lockfile(str(upgrade.server_id), upgrade.id)
+            await self._cleanup_upgrade_staging_dir(str(upgrade.server_id), upgrade.id)
             await self.supersede_draft_upgrades(
                 str(upgrade.server_id),
                 exclude_upgrade_id=upgrade_id,
                 reason=discard_reason,
+                server_root=resolved_root,
             )
             return None
 
         if not upgrade.journal_id:
             if upgrade_status not in ("active_pinned", "confirmed", "rolled_back", "cancelled"):
+                if resolved_root is not None:
+                    with contextlib.suppress(Exception):
+                        await self._discard_disposable_template(
+                            str(upgrade.server_id), resolved_root, upgrade
+                        )
+                await self._cleanup_ephemeral_upgrade_branch(
+                    str(upgrade.server_id), resolved_root, upgrade
+                )
                 await self._upgrade_repo.update_status(
                     upgrade_id,
                     "cancelled",
@@ -2605,10 +2919,16 @@ class ModpackUpgradeService:
                     error_message=reason[:512],
                 )
                 await self._unpin_pre_upgrade_backup(upgrade.pre_upgrade_backup_id)
+                await self._unpin_class_c_snapshot(
+                    str(upgrade.server_id), upgrade.class_c_snapshot_id
+                )
+                await self._unlink_pre_upgrade_lockfile(str(upgrade.server_id), upgrade.id)
+                await self._cleanup_upgrade_staging_dir(str(upgrade.server_id), upgrade.id)
                 await self.supersede_draft_upgrades(
                     str(upgrade.server_id),
                     exclude_upgrade_id=upgrade_id,
                     reason="operator discarded upgrade plan",
+                    server_root=resolved_root,
                 )
                 return None
             raise ValidationError("Upgrade has no refresh journal id", field="journal_id")
@@ -2639,6 +2959,16 @@ class ModpackUpgradeService:
                 error_message=reason[:512],
             )
             await self._unpin_pre_upgrade_backup(upgrade.pre_upgrade_backup_id)
+            await self._unpin_class_c_snapshot(
+                str(upgrade.server_id),
+                upgrade.class_c_snapshot_id,
+                refresh_service=refresh_service,
+            )
+            await self._unlink_pre_upgrade_lockfile(str(upgrade.server_id), upgrade.id)
+            await self._cleanup_ephemeral_upgrade_branch(
+                str(upgrade.server_id), resolved_root, upgrade
+            )
+            await self._cleanup_upgrade_staging_dir(str(upgrade.server_id), upgrade.id)
 
         return await refresh_service.rollback(
             upgrade.server_id,

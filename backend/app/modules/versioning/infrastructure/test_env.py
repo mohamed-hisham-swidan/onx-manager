@@ -84,6 +84,9 @@ def build_test_container_env(
     if extra_env:
         env.update(extra_env)
 
+    from app.core.container_hardening import apply_non_root_tmp_env
+
+    apply_non_root_tmp_env(env)
     return env
 
 

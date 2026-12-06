@@ -199,6 +199,7 @@ async def test_install_reports_ordered_normalized_steps_and_byte_transfers(
         monkeypatch.setattr(curseforge_adapter, "download_verified_to_cas", stream)
     else:
         monkeypatch.setattr(api.upgrade_service, "_download_to_cas", stream)
+    await api.lec_builder.ensure_lec("fabric/1.20.4/0.16.0/1.0.1")
     monkeypatch.setattr(api.lec_builder, "ensure_lec", no_loader_build)
     pack_id = await _stage_pack(api, name, archive)
     response = await api.client.post(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -351,33 +352,85 @@ STAGING_MAX_AGE_SECONDS: int = 24 * 3600  # 24 hours
 def cleanup_old_staging_directories(
     staging_root: str | Path | None = None,
     max_age_seconds: int = STAGING_MAX_AGE_SECONDS,
+    *,
+    host_state_root: str | Path | None = None,
+    active_ids: set[str] | frozenset[str] = frozenset(),
 ) -> int:
-    """Delete staging directories older than max_age_seconds. Safe when dir missing."""
-    if staging_root is None:
-        from app.core.config import AppSettings
+    """Delete staging directories older than max_age_seconds. Safe when dir missing.
 
-        staging_root = Path(AppSettings().import_staging_dir)
-    root = Path(staging_root).resolve()
-    if not root.is_dir():
-        return 0
+    Also TTL-prunes stale ``<host_state>/staging/modpacks/<server>/<id>`` and
+    ``<host_state>/staging/upgrades/<server>/<id>`` directories while skipping
+    any directory whose ID is listed in ``active_ids``.
+    """
+    from app.core.config import AppSettings
+
+    settings: AppSettings | None = None
+    if staging_root is None:
+        settings = AppSettings()
+        staging_root = Path(settings.import_staging_dir)
 
     now = time.time()
     cleaned = 0
-    try:
-        entries = list(root.iterdir())
-    except OSError:
-        return 0
 
-    for entry in entries:
-        if not entry.is_dir():
-            continue
+    root = Path(staging_root).resolve()
+    if root.is_dir():
         try:
-            mtime = entry.stat().st_mtime
-            if (now - mtime) >= max_age_seconds:
-                local_fs.delete_dir(str(entry))
-                cleaned += 1
+            entries = list(root.iterdir())
         except OSError:
-            continue
+            entries = []
+        for entry in entries:
+            if not entry.is_dir() or entry.name in active_ids:
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+                if (now - mtime) >= max_age_seconds:
+                    local_fs.delete_dir(str(entry))
+                    cleaned += 1
+            except OSError:
+                continue
+
+    # MP-22 / CV-12: TTL-prune <host_state>/staging/modpacks/*/* and staging/upgrades/*/*
+    hs_root: Path | None = None
+    if host_state_root is not None:
+        hs_root = Path(host_state_root).resolve()
+    else:
+        with contextlib.suppress(Exception):
+            from app.core.host_state import (
+                ensure_host_state_layout,
+            )
+
+            if settings is None:
+                settings = AppSettings()
+            hs_root = ensure_host_state_layout(settings).root.resolve()
+
+    if hs_root is not None:
+        for bucket in ("modpacks", "upgrades"):
+            bucket_root = hs_root / "staging" / bucket
+            if not bucket_root.is_dir():
+                continue
+            try:
+                server_dirs = list(bucket_root.iterdir())
+            except OSError:
+                continue
+            for srv_dir in server_dirs:
+                if not srv_dir.is_dir() or srv_dir.is_symlink():
+                    continue
+                try:
+                    staged_entries = list(srv_dir.iterdir())
+                except OSError:
+                    continue
+                for staged in staged_entries:
+                    if not staged.is_dir() or staged.is_symlink():
+                        continue
+                    if staged.name in active_ids:
+                        continue
+                    try:
+                        mtime = staged.stat().st_mtime
+                        if (now - mtime) >= max_age_seconds:
+                            local_fs.delete_dir(str(staged))
+                            cleaned += 1
+                    except OSError:
+                        continue
     return cleaned
 
 

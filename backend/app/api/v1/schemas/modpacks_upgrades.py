@@ -326,9 +326,10 @@ class ServerUpgradeResponse(BaseResponse):
     data_template_id: str | None = None
     plan: dict[str, Any] | None = None
     matrix: dict[str, Any] | None = None
+    merge_conflicts: list[dict[str, Any]] = Field(default_factory=list)
     manual_blockers: list[dict[str, Any]] | None = None
     pinned_until_confirm: bool = False
-    health_gate_passed: bool = False
+    health_gate_passed: bool | None = None
     reminder_72h_overdue: bool = False
     error_code: str | None = None
     error_message: str | None = None

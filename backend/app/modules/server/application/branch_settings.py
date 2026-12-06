@@ -348,6 +348,8 @@ async def read_branch_settings_overlay(
             loader_id = (branch_lf.loader.id or "").strip().lower()
             if loader_id in ServerType.known_types():
                 overlay["server_type"] = loader_id
+            if branch_lf.loader.version:
+                overlay["loader_version"] = branch_lf.loader.version
 
     # ``main`` shows the LIVE deployed identity. A "Restore to Live" of a
     # historical commit (or an Undo) changes what is deployed without moving
@@ -364,6 +366,8 @@ async def read_branch_settings_overlay(
                 live_loader = (live_lf.loader.id or "").strip().lower()
                 if live_loader in ServerType.known_types():
                     overlay["server_type"] = live_loader
+                if live_lf.loader.version:
+                    overlay["loader_version"] = live_lf.loader.version
 
     return overlay
 

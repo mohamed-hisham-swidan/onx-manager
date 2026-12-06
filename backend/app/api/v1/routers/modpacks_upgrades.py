@@ -1010,6 +1010,18 @@ def _upgrade_to_response(row: Any) -> ServerUpgradeResponse:
         and (now - updated_at) >= _REMINDER_OVERDUE_DELTA
     )
     policy = extract_upgrade_branch_policy(getattr(row, "matrix_json", None))
+    raw_matrix = row.matrix_json if isinstance(row.matrix_json, dict) else {}
+    raw_conflicts = raw_matrix.get("merge_conflicts")
+    merge_conflicts = (
+        [c for c in raw_conflicts if isinstance(c, dict)]
+        if isinstance(raw_conflicts, list)
+        else []
+    )
+    hg_passed: bool | None = (
+        None
+        if raw_matrix.get("health_gate_skipped") and not row.health_gate_passed
+        else bool(row.health_gate_passed)
+    )
     return ServerUpgradeResponse(
         id=str(row.id),
         server_id=str(row.server_id),
@@ -1036,9 +1048,10 @@ def _upgrade_to_response(row: Any) -> ServerUpgradeResponse:
         data_template_id=row.data_template_id,
         plan=row.plan_json,
         matrix=row.matrix_json,
+        merge_conflicts=merge_conflicts,
         manual_blockers=row.manual_blockers_json,
         pinned_until_confirm=pinned,
-        health_gate_passed=bool(row.health_gate_passed),
+        health_gate_passed=hg_passed,
         reminder_72h_overdue=overdue,
         error_code=row.error_code,
         error_message=row.error_message,
@@ -1235,11 +1248,38 @@ def _filter_downloaded_client_only_jars(
     plan: InstallPlan,
     cas: ArtifactCas,
     downloaded: Mapping[str, VerifiedDownloadResult],
+    override_blobs: dict[str, bytes] | None = None,
 ) -> tuple[InstallPlan, list[str]]:
-    """Drop downloaded mod/plugin JARs whose JAR descriptor declares client-only."""
+    """Drop downloaded and override mod/plugin JARs whose JAR descriptor declares client-only.
+
+    Also checks each kept JAR's base Java bytecode version against the target MC
+    Java floor (MR-JAR safe) and appends structured warnings on mismatch.
+    """
+    from app.modules.versioning.infrastructure.java_floor import (
+        resolve_java_floor_from_mc_version,
+    )
+
+    target_java = resolve_java_floor_from_mc_version(plan.mc_version)
     kept_files: list[InstallPlanFile] = []
+    kept_overrides = list(plan.overrides)
     dropped_paths: list[str] = []
     skipped_client = list(plan.skipped_client_files)
+    skipped_override_jars = list(plan.skipped_client_override_jars)
+    skipped_client_entries = list(plan.skipped_client_entries)
+    seen_skipped_entries = {e.path.casefold() for e in skipped_client_entries}
+    warnings = list(plan.warnings)
+    warnings_added = False
+
+    def _check_bytecode(path: str, req_java: int | None) -> None:
+        nonlocal warnings_added
+        if req_java is not None and req_java > target_java:
+            warn = (
+                f"java_bytecode_mismatch:{path}:"
+                f"requires_java_{req_java}_runtime_java_{target_java}"
+            )
+            if warn not in warnings:
+                warnings.append(warn)
+                warnings_added = True
 
     for plan_file in plan.files:
         if not _is_addon_jar_path(plan_file.path):
@@ -1273,22 +1313,84 @@ def _filter_downloaded_client_only_jars(
             dropped_paths.append(plan_file.path)
             if plan_file.path not in skipped_client:
                 skipped_client.append(plan_file.path)
+            if plan_file.path.casefold() not in seen_skipped_entries:
+                skipped_client_entries.append(plan_file)
+                seen_skipped_entries.add(plan_file.path.casefold())
             logger.warning(
                 "skipped_client_jar_on_install path=%s mod_id=%s",
                 plan_file.path,
                 meta.mod_id,
             )
             continue
+        _check_bytecode(plan_file.path, meta.required_java_version)
         kept_files.append(plan_file)
 
-    if not dropped_paths:
+    if override_blobs:
+        filtered_overrides = []
+        for override in kept_overrides:
+            if not _is_addon_jar_path(override.path) or override.path not in override_blobs:
+                filtered_overrides.append(override)
+                continue
+            blob = override_blobs[override.path]
+            try:
+                meta = parse_jar_metadata(blob, preferred_server_type=plan.loader_id)
+            except InvalidJarError:
+                filtered_overrides.append(override)
+                continue
+            except Exception as exc:
+                logger.debug(
+                    "Override JAR metadata inspection skipped for %s (%s: %s)",
+                    override.path,
+                    type(exc).__name__,
+                    exc,
+                )
+                filtered_overrides.append(override)
+                continue
+            if meta.is_client_only:
+                dropped_paths.append(override.path)
+                override_blobs.pop(override.path, None)
+                if override.path not in skipped_client:
+                    skipped_client.append(override.path)
+                if override.path not in skipped_override_jars:
+                    skipped_override_jars.append(override.path)
+                if override.path.casefold() not in seen_skipped_entries:
+                    with contextlib.suppress(Exception):
+                        blob_sha256 = cas.put_bytes(blob)
+                        skipped_client_entries.append(
+                            InstallPlanFile(
+                                path=override.path,
+                                sha1=override.sha1,
+                                sha512=override.sha512,
+                                sha256=blob_sha256,
+                                size=len(blob),
+                                downloads=(),
+                                env_server="optional",
+                                optional=True,
+                            )
+                        )
+                        seen_skipped_entries.add(override.path.casefold())
+                logger.warning(
+                    "skipped_client_override_jar_on_install path=%s mod_id=%s",
+                    override.path,
+                    meta.mod_id,
+                )
+                continue
+            _check_bytecode(override.path, meta.required_java_version)
+            filtered_overrides.append(override)
+        kept_overrides = filtered_overrides
+
+    if not dropped_paths and not warnings_added:
         return plan, []
 
     return (
         replace_plan(
             plan,
             files=kept_files,
+            overrides=kept_overrides,
             skipped_client_files=skipped_client,
+            skipped_client_entries=skipped_client_entries,
+            skipped_client_override_jars=skipped_override_jars,
+            warnings=warnings,
         ),
         dropped_paths,
     )
@@ -2127,6 +2229,18 @@ def _commit_advanced_modpack_to_branch(
         server_root=server_root,
         branch_name=branch_name,
     )
+    # CV-20 / MP-18: Preflight dirty worktree and secrets BEFORE mutating any override files.
+    branch_service = GitBranchService(layout)
+    if branch_service.has_uncommitted_changes(server_id, server_root, branch_name):
+        raise ConflictError(
+            f"Branch '{branch_name}' has uncommitted changes. "
+            "Save or discard them before installing a modpack."
+        )
+    from app.modules.versioning.infrastructure.secret_scanner import assert_no_secrets
+
+    for relpath, data in sorted(class_b_blobs.items()):
+        assert_no_secrets(relpath, data)
+
     save_service = GitSaveCommitService(layout)
     worktree = branch_info.worktree_path
     assert worktree is not None
@@ -2592,18 +2706,22 @@ def _collect_modpack_inspect_warnings(
     source_loader: str | None,
     plan: InstallPlan,
     primary_world: str | None = None,
+    branch: str | None = None,
+    override_blobs: Mapping[str, bytes] | None = None,
 ) -> list[str]:
-    """Compute structured replacement / version-change / world-backup warnings for inspect."""
+    """Compute structured replacement / version-change / world-backup / bytecode warnings."""
+    from app.modules.plugin.infrastructure.jar_metadata_parser import (
+        detect_jar_required_java_version,
+    )
+    from app.modules.versioning.infrastructure.java_floor import (
+        resolve_java_floor_from_mc_version,
+    )
+
     warnings: list[str] = []
 
     existing_lf: LockfileV21 | None = None
-    with contextlib.suppress(Exception):
-        existing_lf = LockfileService(layout).read(server_id)
-    if existing_lf is None and server_root is not None:
-        existing_lf = _read_lockfile_at(
-            server_root / ".onx-manager" / "onx-jars.lock.json"
-        )
-    if existing_lf is None:
+    target_branch = (branch or "").strip() or None
+    if target_branch and target_branch != "main":
         repo_base = layout.repo_dir(server_id)
         repo_git = repo_base / "repo.git"
         if repo_git.exists():
@@ -2611,9 +2729,32 @@ def _collect_modpack_inspect_warnings(
                 from app.modules.versioning.infrastructure.git_runner import GitRunner
 
                 runner = GitRunner(repo_path=repo_git, config_path=repo_base / "gitconfig")
-                show_res = runner.run("show", "main:onx-jars.lock.json", check=False)
+                show_res = runner.run(
+                    "show", f"refs/heads/{target_branch}:onx-jars.lock.json", check=False
+                )
                 if show_res.returncode == 0 and show_res.stdout.strip():
                     existing_lf = parse_lockfile(show_res.stdout.encode("utf-8"))
+        if existing_lf is not None:
+            source_mc = existing_lf.mc
+            source_loader = existing_lf.loader.id
+    else:
+        with contextlib.suppress(Exception):
+            existing_lf = LockfileService(layout).read(server_id)
+        if existing_lf is None and server_root is not None:
+            existing_lf = _read_lockfile_at(
+                server_root / ".onx-manager" / "onx-jars.lock.json"
+            )
+        if existing_lf is None:
+            repo_base = layout.repo_dir(server_id)
+            repo_git = repo_base / "repo.git"
+            if repo_git.exists():
+                with contextlib.suppress(Exception):
+                    from app.modules.versioning.infrastructure.git_runner import GitRunner
+
+                    runner = GitRunner(repo_path=repo_git, config_path=repo_base / "gitconfig")
+                    show_res = runner.run("show", "main:onx-jars.lock.json", check=False)
+                    if show_res.returncode == 0 and show_res.stdout.strip():
+                        existing_lf = parse_lockfile(show_res.stdout.encode("utf-8"))
 
     existing_label: str | None = None
     lockfile_mod_count = 0
@@ -2690,6 +2831,20 @@ def _collect_modpack_inspect_warnings(
     if has_existing_world and (has_existing_mods or mc_or_loader_changed):
         warnings.append("existing_world_backup_recommended")
 
+    if override_blobs:
+        target_java = resolve_java_floor_from_mc_version(plan.mc_version)
+        for relpath, blob in sorted(override_blobs.items()):
+            if not _is_addon_jar_path(relpath):
+                continue
+            req_java = detect_jar_required_java_version(blob)
+            if req_java is not None and req_java > target_java:
+                warn = (
+                    f"java_bytecode_mismatch:{relpath}:"
+                    f"requires_java_{req_java}_runtime_java_{target_java}"
+                )
+                if warn not in warnings:
+                    warnings.append(warn)
+
     return warnings
 
 
@@ -2743,6 +2898,7 @@ async def inspect_modpack(
     project_id: Annotated[str, Form()] = "local",
     version_id: Annotated[str, Form()] = "local",
     install_optional_server_files: Annotated[bool | None, Form()] = None,
+    branch: Annotated[str | None, Form()] = None,
 ) -> ModpackInspectResponse:
     settings = AppSettings()
     layout = ensure_host_state_layout(settings)
@@ -2820,6 +2976,8 @@ async def inspect_modpack(
             source_loader=source_loader,
             plan=plan,
             primary_world=primary_world,
+            branch=branch,
+            override_blobs=override_blobs,
         )
         if extra_warnings:
             plan = replace_plan(plan, warnings=[*plan.warnings, *extra_warnings])
@@ -3046,10 +3204,17 @@ async def install_modpack(
 
             await _advance("FILTER_AND_RESCUE")
             current_plan, dropped_client_jars = await asyncio.to_thread(
-                _filter_downloaded_client_only_jars, current_plan, cas, downloaded
+                _filter_downloaded_client_only_jars,
+                current_plan,
+                cas,
+                downloaded,
+                override_blobs,
             )
             for dropped_path in dropped_client_jars:
                 await _emit_log(f"Skipped client-only mod JAR: {dropped_path}", level="warning")
+            for warn in current_plan.warnings:
+                if warn.startswith("java_bytecode_mismatch:"):
+                    await _emit_log(f"Java bytecode compatibility warning: {warn}", level="warning")
 
             current_plan, downloaded, rescued_deps = await _rescue_skipped_client_dependencies(
                 current_plan,
@@ -3132,11 +3297,18 @@ async def install_modpack(
             verified_lec = None
             with contextlib.suppress(LecMissingError, ValidationError, OSError):
                 verified_lec = await asyncio.to_thread(lec_store.verify_entry, candidate_lec_key)
-            needs_argfile_loader = (
-                current_plan.loader_id in ("forge", "neoforge", "quilt")
-                and not has_target_unix
+            # MP-13: Include fabric in best-effort auto-LEC, and for working-branch
+            # installs (or fresh installs missing target unix_args.txt) check LEC cache
+            # readiness directly instead of skipping because live server_root had unix_args.
+            auto_lec_loaders = ("forge", "neoforge", "quilt", "fabric")
+            needs_auto_lec = (
+                current_plan.loader_id in auto_lec_loaders
+                and verified_lec is None
                 and (
-                    loader_or_mc_changed
+                    is_working_branch_install
+                    or current_plan.loader_id == "fabric"
+                    or not has_target_unix
+                    or loader_or_mc_changed
                     or await asyncio.to_thread(
                         _has_stale_loader_dirs, server_root, target_unix_args_rel
                     )
@@ -3145,7 +3317,7 @@ async def install_modpack(
             skip_loader: str | None = None
             if verified_lec is not None:
                 skip_loader = "Loader cache is already ready."
-            elif body.build_lec or needs_argfile_loader:
+            elif body.build_lec or needs_auto_lec:
                 try:
                     build = await lec_builder.ensure_lec(candidate_lec_key, on_log=_emit_log)
                     verified_lec = build.metadata
@@ -3988,7 +4160,7 @@ async def apply_server_upgrade(
             ("FINALIZE", "Finalize version change"),
         )
     boot_timeout_val = int(getattr(server, "health_gate_boot_timeout_seconds", 300) or 300)
-    effective_run_health_gate = True if targets_main else bool(req.run_health_gate)
+    effective_run_health_gate = bool(req.run_health_gate)
     op_metadata: dict[str, Any] = {
         "upgrade_id": upgrade_id,
         "mode": server_mode,
@@ -4110,12 +4282,20 @@ async def apply_server_upgrade(
                 await op_service.skip_step(
                     op.id,
                     "HEALTH_GATE",
-                    message="Health Gate not run.",
+                    message=(
+                        "Skipped by operator"
+                        if not effective_run_health_gate
+                        else "Health Gate not run."
+                    ),
                     context={"checks": skipped_health_checks} if skipped_health_checks else None,
                 )
             current_step_id = next_step_id
             await op_service.start_step(op.id, next_step_id)
-            if next_step_id == "HEALTH_GATE" and not identity_updated and targets_main:
+            if (
+                next_step_id in ("HEALTH_GATE", "FINALIZE")
+                and not identity_updated
+                and targets_main
+            ):
                 # Reflect target MC/loader right before Health Gate boot so Docker
                 # selects the exact target Java runtime (e.g. Java 21 or Java 25).
                 await _set_server_runtime_identity(
@@ -4167,26 +4347,29 @@ async def apply_server_upgrade(
                 refreshed_server = await _load_server(session, server_id)
 
             refresh_service = await refresh_factory(server_id)
-            try:
-                health_gate = health_gate_factory(
-                    row,
-                    refreshed_server,
-                    verify_public_network=req.verify_public_network,
-                    on_check=_record_health_checks,
-                    on_log=_emit_log,
-                )
-            except TypeError:
-                health_gate = health_gate_factory(row, refreshed_server)
-                if health_gate is not None:
-                    if getattr(health_gate, "_on_check", None) is None:
-                        health_gate._on_check = _record_health_checks
-                    if getattr(health_gate, "_on_log", None) is None:
-                        health_gate._on_log = _emit_log
-                    if (
-                        req.verify_public_network is not None
-                        and getattr(health_gate, "_verify_public_network", None) is None
-                    ):
-                        health_gate._verify_public_network = req.verify_public_network
+            if effective_run_health_gate:
+                try:
+                    health_gate = health_gate_factory(
+                        row,
+                        refreshed_server,
+                        verify_public_network=req.verify_public_network,
+                        on_check=_record_health_checks,
+                        on_log=_emit_log,
+                    )
+                except TypeError:
+                    health_gate = health_gate_factory(row, refreshed_server)
+                    if health_gate is not None:
+                        if getattr(health_gate, "_on_check", None) is None:
+                            health_gate._on_check = _record_health_checks
+                        if getattr(health_gate, "_on_log", None) is None:
+                            health_gate._on_log = _emit_log
+                        if (
+                            req.verify_public_network is not None
+                            and getattr(health_gate, "_verify_public_network", None) is None
+                        ):
+                            health_gate._verify_public_network = req.verify_public_network
+            else:
+                health_gate = None
             resolved_bytes = {
                 k: v.encode("utf-8") for k, v in req.resolved_conflicts.items()
             }
@@ -4195,7 +4378,17 @@ async def apply_server_upgrade(
                 branch_label = str(
                     row.upgrade_branch or branch_policy["source_branch"]
                 )
+                branch_head_before: str | None = None
                 if in_place_branch_upgrade:
+                    with contextlib.suppress(Exception):
+                        pre_br = await asyncio.to_thread(
+                            upgrade_service._git_branch_service.get_branch,
+                            server_id,
+                            server_root,
+                            branch_label,
+                        )
+                        if pre_br is not None:
+                            branch_head_before = pre_br.sha
                     await _emit_log(
                         f"Upgrading offline branch '{branch_label}' in-place "
                         f"to {target_label}..."
@@ -4349,6 +4542,31 @@ async def apply_server_upgrade(
                                 server_id, server_root, target_branch
                             )
                         latest_row = await upgrade_service._upgrade_repo.get(upgrade_id)
+                        if latest_row is not None:
+                            with contextlib.suppress(Exception):
+                                await upgrade_service._discard_disposable_template(
+                                    server_id, server_root, latest_row
+                                )
+                        if in_place_branch_upgrade and branch_head_before:
+                            with contextlib.suppress(Exception):
+                                def _revert_in_place() -> None:
+                                    br_now = upgrade_service._git_branch_service.get_branch(
+                                        server_id, server_root, target_branch
+                                    )
+                                    if br_now is not None and br_now.worktree_path is not None:
+                                        runner = upgrade_service._git_branch_service.open_runner(
+                                            server_id, server_root
+                                        )
+                                        runner.run(
+                                            "reset",
+                                            "--hard",
+                                            branch_head_before,
+                                            cwd=br_now.worktree_path,
+                                            check=False,
+                                        )
+
+                                await asyncio.to_thread(_revert_in_place)
+                        await upgrade_service._cleanup_upgrade_staging_dir(server_id, upgrade_id)
                         enriched_failed = dict(
                             getattr(latest_row, "matrix_json", None)
                             or prepared_any.matrix_json
@@ -4395,6 +4613,12 @@ async def apply_server_upgrade(
                     skipped_health_checks=branch_checks if not effective_run_health_gate else None,
                 )
                 latest_row = await upgrade_service._upgrade_repo.get(upgrade_id)
+                if latest_row is not None:
+                    with contextlib.suppress(Exception):
+                        await upgrade_service._discard_disposable_template(
+                            server_id, server_root, latest_row
+                        )
+                await upgrade_service._cleanup_upgrade_staging_dir(server_id, upgrade_id)
                 enriched_ok = dict(
                     getattr(latest_row, "matrix_json", None)
                     or prepared_any.matrix_json
@@ -4402,6 +4626,10 @@ async def apply_server_upgrade(
                 )
                 if branch_checks:
                     enriched_ok["health_gate_checks"] = list(branch_checks)
+                if not effective_run_health_gate:
+                    enriched_ok["health_gate_skipped"] = True
+                else:
+                    enriched_ok.pop("health_gate_skipped", None)
                 updated = cast(
                     Any,
                     await upgrade_service._upgrade_repo.update_status(
@@ -4460,6 +4688,7 @@ async def apply_server_upgrade(
                         server_root=server_root,
                         refresh_service=refresh_service,
                         health_gate=health_gate,
+                        run_health_gate=effective_run_health_gate,
                         on_stage=_advance_stage,
                         on_log=_emit_log,
                         on_backup_progress=_record_backup_progress,
@@ -4484,6 +4713,7 @@ async def apply_server_upgrade(
                         server_root=server_root,
                         refresh_service=refresh_service,
                         health_gate=health_gate,
+                        run_health_gate=effective_run_health_gate,
                         panel_properties=live_panel_props,
                         target_overrides=target_overrides,
                         resolved_conflicts=resolved_bytes,
@@ -4781,11 +5011,28 @@ async def rollback_server_upgrade(
             and updated.source_mc
             and updated.source_loader_id
         ):
+            srv_root_path: Path | None = None
             async with database.session_factory() as session:
                 srv = cast(Any, await _load_server(session, server_id))
                 srv.minecraft_version = str(updated.source_mc)
                 srv.server_type = str(updated.source_loader_id)
+                raw_root = getattr(srv, "root_path", None)
+                if raw_root:
+                    srv_root_path = Path(os.path.abspath(str(raw_root)))
                 await session.commit()
+            from app.modules.versioning.application.refresh_orchestrator import (
+                _sync_server_metadata_from_lockfile,
+            )
+
+            if srv_root_path is not None:
+                with contextlib.suppress(Exception):
+                    await _sync_server_metadata_from_lockfile(
+                        upgrade_service._layout,
+                        server_id=server_id,
+                        live_dir=srv_root_path,
+                        target_main_sha=str(updated.previous_main_sha or ""),
+                        session_factory=database.session_factory,
+                    )
 
         await event_bus.publish(
             UpgradeRolledBackEvent(

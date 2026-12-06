@@ -124,7 +124,7 @@ def initialize_advanced_server(server: Server) -> AdvancedInitializationResult:
             quarantined=(),
         )
 
-    report = scan_server_tree(server_root)
+    report = scan_server_tree(server_root, prune_worlds=True)
     if report.truncated:
         raise ValidationError(
             "Server tree scan was truncated; cannot create a complete initial commit"

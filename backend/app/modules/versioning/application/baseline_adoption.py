@@ -233,7 +233,7 @@ def _ensure_baseline_from_disk(
             )
 
     # Step 7: scan server tree
-    report = scan_server_tree(server_root)
+    report = scan_server_tree(server_root, prune_worlds=True)
     if report.truncated:
         raise ValidationError(
             "Server tree scan was truncated due to limit thresholds; cannot adopt baseline"

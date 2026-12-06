@@ -349,7 +349,7 @@ def _stage_initial_files(
     stage_dir: Path,
     lockfile: LockfileV21,
 ) -> list[str]:
-    report = scan_server_tree(server_root)
+    report = scan_server_tree(server_root, prune_worlds=True)
     if report.truncated:
         raise GitRepositoryStateError(
             "Server-tree scan was truncated; refusing to create an incomplete initial commit"

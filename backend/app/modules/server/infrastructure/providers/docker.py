@@ -1094,6 +1094,9 @@ class DockerProvider(ServerProvider):
             # Panel-controlled and appended last so it cannot be overridden.
             env_vars["PUID"] = str(container_uid)
             env_vars["PGID"] = str(container_gid)
+        from app.core.container_hardening import apply_non_root_tmp_env
+
+        apply_non_root_tmp_env(env_vars)
         for k, v in env_vars.items():
             create_args.extend(["-e", f"{k}={v}"])
 

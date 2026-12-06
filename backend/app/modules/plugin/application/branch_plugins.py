@@ -190,7 +190,9 @@ def resolve_branch_lockfile(
     """Resolve the authoritative lockfile for ``branch_name`` (worktree -> Git ref -> host)."""
     eff_layout = layout or resolve_host_state_layout()
     branch_svc = GitBranchService(eff_layout)
-    git_info = branch_svc.get_branch(server_id, server_root, branch_name)
+    git_info = None
+    with contextlib.suppress(Exception):
+        git_info = branch_svc.get_branch(server_id, server_root, branch_name)
     if git_info is not None and git_info.worktree_path and git_info.worktree_path.is_dir():
         with contextlib.suppress(Exception):
             check_not_symlink_or_reparse(git_info.worktree_path)
@@ -212,7 +214,11 @@ def resolve_branch_lockfile(
             if res.returncode == 0 and res.stdout:
                 return parse_lockfile(res.stdout.encode("utf-8"))
 
-    return LockfileService(eff_layout).read(server_id)
+    # CV-24: Fail closed for non-main branches instead of silently leaking host
+    # main lockfile when the target branch lockfile is explicitly missing.
+    if branch_name == "main":
+        return LockfileService(eff_layout).read(server_id)
+    return None
 
 
 def sync_lockfile_addons_to_dir(

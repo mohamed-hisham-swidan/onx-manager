@@ -567,7 +567,7 @@ def _compute_upgrade_superseded_paths(
             "cache",
             "versions",
             "libraries",
-            ".fabric/server",
+            ".fabric",
             "plugins/.paper-remapped",
         ):
             superseded.add(cache_rel)
@@ -2008,6 +2008,11 @@ async def _sync_server_metadata_from_lockfile(
                     existing_lc.pop("startup_command", None)
                     writable.launch_config_json = json.dumps(existing_lc)
                     changed = True
+            elif "startup_command" in existing_lc:
+                # CV-23: Clear stale startup_command when target unix_args.txt is absent.
+                existing_lc.pop("startup_command", None)
+                writable.launch_config_json = json.dumps(existing_lc)
+                changed = True
 
             if changed:
                 await session.commit()

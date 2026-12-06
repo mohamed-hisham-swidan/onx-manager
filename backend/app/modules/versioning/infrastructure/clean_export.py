@@ -123,6 +123,9 @@ class CleanExportRequest:
     lockfile: LockfileV21
     panel_properties: Mapping[str, str] = field(default_factory=dict)
     jvm_args: str = ""
+    memory_min_mb: int | None = None
+    memory_max_mb: int | None = None
+    cpu_cores: int | None = None
     secrets: Mapping[str, str] = field(default_factory=dict)
     data_template_dir: str | os.PathLike[str] | None = None
     class_c_overlay_dir: str | os.PathLike[str] | None = None
@@ -951,7 +954,17 @@ class CleanExportService:
         props = {key: _substitute_secrets(value, request.secrets) for key, value in props.items()}
         self._write_export_file(destination, "server.properties", _render_properties(props))
         self._write_export_file(destination, "eula.txt", b"eula=true\n")
-        jvm_args = request.jvm_args
+        jvm_parts: list[str] = []
+        raw_jvm = (request.jvm_args or "").strip()
+        if request.memory_min_mb and "-Xms" not in raw_jvm:
+            jvm_parts.append(f"-Xms{int(request.memory_min_mb)}M")
+        if request.memory_max_mb and "-Xmx" not in raw_jvm:
+            jvm_parts.append(f"-Xmx{int(request.memory_max_mb)}M")
+        if request.cpu_cores and int(request.cpu_cores) > 0 and "-XX:ActiveProcessorCount" not in raw_jvm:
+            jvm_parts.append(f"-XX:ActiveProcessorCount={int(request.cpu_cores)}")
+        if raw_jvm:
+            jvm_parts.append(raw_jvm)
+        jvm_args = "\n".join(jvm_parts)
         if jvm_args and not jvm_args.endswith("\n"):
             jvm_args += "\n"
         self._write_export_file(

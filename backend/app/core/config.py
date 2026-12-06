@@ -58,7 +58,7 @@ class AppSettings(BaseSettings):
     panel_bind_port: int = 8000
     metrics_interval_seconds: float = 5.0
     post_running_grace_seconds: float = 30.0
-    import_max_zip_size_mb: int = 0
+    import_max_zip_size_mb: int = 1024
     files_max_upload_size_mb: int = 512
     import_staging_dir: str = "data/staging"
     docker_default_image: str = "eclipse-temurin:21-jre-jammy"

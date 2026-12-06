@@ -3756,8 +3756,18 @@ class TestTrackBBranchIsolation:
             headers=api.header,
         )
         assert mg.status_code == 201, mg.text
-        assert not (api.root / "plugins" / "BranchSpark-1.2.3.jar").exists()
-        assert (api.root / "plugins" / "BranchSpark-1.2.3.jar.disabled").is_file()
+        # Merge defers live plugins/ pruning to Live Refresh (MP-05/CV-06), while
+        # main's Git lockfile immediately records the disabled plugin state.
+        assert (api.root / "plugins" / "BranchSpark-1.2.3.jar").is_file()
+        main_items = (
+            await api.client.get(
+                f"/api/v1/servers/{api.server_id}/plugins?branch=main", headers=api.header
+            )
+        ).json()
+        assert any(
+            p["status"] == "disabled" and p["is_disabled_on_disk"] is True
+            for p in main_items
+        )
 
         # Toggle + delete on staging branch and auto-merge enabled addon into main
         br = "setup-initial-addons"
@@ -3815,7 +3825,15 @@ class TestTrackBBranchIsolation:
         assert (
             await api.client.delete(f"{api.versioning}/branches/{br}", headers=api.header)
         ).status_code == 200
-        assert (api.root / "plugins" / "InitialAddon-1.0.0.jar").is_file()
+        main_after_merge = (
+            await api.client.get(
+                f"/api/v1/servers/{api.server_id}/plugins?branch=main", headers=api.header
+            )
+        ).json()
+        assert any(
+            p["name"] == "InitialAddon" and p["status"] == "enabled"
+            for p in main_after_merge
+        )
 
         # Simple mode stays Git-free (409 on versioning) and accepts live plugin upload
         assert (

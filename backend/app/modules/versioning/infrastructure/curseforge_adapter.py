@@ -559,9 +559,17 @@ async def parse_curseforge_zip(
     client_only_hashes: set[str] = set()
     if archive.override_jar_hashes:
         client = modrinth_client or ModrinthProvider()
-        client_only_hashes, _, _ = await client.classify_client_only_jars_by_sha512(
-            sorted(archive.override_jar_hashes)
-        )
+        try:
+            client_only_hashes, _, _ = await client.classify_client_only_jars_by_sha512(
+                sorted(archive.override_jar_hashes)
+            )
+        except Exception as exc:
+            logger.warning(
+                "Modrinth client-only SHA-512 classification unavailable during CurseForge inspect: %s",
+                exc,
+            )
+            if "modrinth_client_filter_unavailable" not in warnings:
+                warnings.append("modrinth_client_filter_unavailable")
 
     overrides: list[InstallPlanOverride] = []
     override_blobs: dict[str, bytes] = {}
@@ -573,6 +581,26 @@ async def parse_curseforge_zip(
             continue
         overrides.append(override)
         override_blobs[override.path] = data
+
+    def _is_cf_mod_jar(relpath: str) -> bool:
+        lower = relpath.lower()
+        return lower.endswith(".jar") and (
+            lower.startswith("mods/") or lower.startswith("plugins/")
+        )
+
+    remaining_mod_jars = sum(1 for f in plan_files if _is_cf_mod_jar(f.path)) + sum(
+        1 for o in overrides if _is_cf_mod_jar(o.path)
+    )
+    skipped_client_mod_jars = sum(
+        1 for p in skipped_client_override_jars if _is_cf_mod_jar(p)
+    )
+    total_mod_jars = remaining_mod_jars + skipped_client_mod_jars
+    if total_mod_jars > 0 and (
+        skipped_client_mod_jars * 2 >= total_mod_jars or remaining_mod_jars == 0
+    ):
+        warnings.append(
+            f"client_heavy_modpack_detected:{skipped_client_mod_jars}/{total_mod_jars}"
+        )
 
     raw_name = archive.version_name
     version_label = (
@@ -782,18 +810,28 @@ async def download_curseforge_plan_files(
     matched_versions: Mapping[str, object] = {}
     if downloaded:
         client = modrinth_client or ModrinthProvider()
-        (
-            client_only_hashes,
-            matched_versions,
-            _matched_projects,
-        ) = await client.classify_client_only_jars_by_sha512(
-            [result.sha512 for result in downloaded.values()]
-        )
+        try:
+            (
+                client_only_hashes,
+                matched_versions,
+                _matched_projects,
+            ) = await client.classify_client_only_jars_by_sha512(
+                [result.sha512 for result in downloaded.values()]
+            )
+        except Exception as exc:
+            logger.warning(
+                "Modrinth client-only SHA-512 classification unavailable during CurseForge download: %s",
+                exc,
+            )
+            if "modrinth_client_filter_unavailable" not in warnings:
+                warnings.append("modrinth_client_filter_unavailable")
         if transfer is not None:
             await transfer.checkpoint()
 
     final_files: list[InstallPlanFile] = []
     skipped_client: list[str] = list(plan.skipped_client_files)
+    skipped_client_entries: list[InstallPlanFile] = list(plan.skipped_client_entries)
+    seen_skipped_entries = {e.path.casefold() for e in skipped_client_entries}
     skipped_override_jars: list[str] = list(plan.skipped_client_override_jars)
     for plan_file in kept_files:
         if not plan_file.downloads:
@@ -805,6 +843,16 @@ async def download_curseforge_plan_files(
         if result.sha512 in client_only_hashes:
             if plan_file.path not in skipped_client:
                 skipped_client.append(plan_file.path)
+            if plan_file.path.casefold() not in seen_skipped_entries:
+                skipped_client_entries.append(
+                    replace(
+                        plan_file,
+                        sha512=result.sha512,
+                        sha256=result.sha256,
+                        size=result.size,
+                    )
+                )
+                seen_skipped_entries.add(plan_file.path.casefold())
             if plan_file.path not in skipped_override_jars:
                 skipped_override_jars.append(plan_file.path)
             warning = f"skipped_client_override_jar:{plan_file.path}"
@@ -834,6 +882,28 @@ async def download_curseforge_plan_files(
                 )
             )
 
+    def _is_cf_mod_jar(relpath: str) -> bool:
+        lower = relpath.lower()
+        return lower.endswith(".jar") and (
+            lower.startswith("mods/") or lower.startswith("plugins/")
+        )
+
+    remaining_mod_jars = sum(1 for f in final_files if _is_cf_mod_jar(f.path)) + sum(
+        1 for o in plan.overrides if _is_cf_mod_jar(o.path)
+    )
+    skipped_mod_paths = {p.casefold() for p in skipped_client if _is_cf_mod_jar(p)} | {
+        p.casefold() for p in skipped_override_jars if _is_cf_mod_jar(p)
+    }
+    total_mod_jars = remaining_mod_jars + len(skipped_mod_paths)
+    if (
+        total_mod_jars > 0
+        and (len(skipped_mod_paths) * 2 >= total_mod_jars or remaining_mod_jars == 0)
+        and not any(w.startswith("client_heavy_modpack_detected:") for w in warnings)
+    ):
+        warnings.append(
+            f"client_heavy_modpack_detected:{len(skipped_mod_paths)}/{total_mod_jars}"
+        )
+
     blockers = list(plan.manual_blockers) + new_blockers
     return (
         replace_plan(
@@ -841,6 +911,7 @@ async def download_curseforge_plan_files(
             files=final_files,
             manual_blockers=blockers,
             skipped_client_files=skipped_client,
+            skipped_client_entries=skipped_client_entries,
             skipped_client_override_jars=skipped_override_jars,
             warnings=warnings,
         ),
@@ -895,11 +966,19 @@ async def resolve_manual_download_upload(
 
     matched_version = None
     if modrinth_client is not None:
-        (
-            client_only_hashes,
-            matched_versions,
-            _matched_projects,
-        ) = await modrinth_client.classify_client_only_jars_by_sha512([sha512])
+        client_only_hashes: set[str] = set()
+        matched_versions: Mapping[str, object] = {}
+        try:
+            (
+                client_only_hashes,
+                matched_versions,
+                _matched_projects,
+            ) = await modrinth_client.classify_client_only_jars_by_sha512([sha512])
+        except Exception as exc:
+            logger.warning(
+                "Modrinth client-only SHA-512 classification unavailable during manual upload: %s",
+                exc,
+            )
         if sha512 in client_only_hashes:
             resolved = replace(
                 blocker,

@@ -355,6 +355,7 @@ async def search_marketplace(
     ),
     game_version: str | None = Query(default=None, max_length=32),
     compatible_only: bool = Query(default=False),
+    branch: str | None = Query(default=None, max_length=128),
 ) -> PluginSearchResultsResponse:
     provider = build_plugin_catalog_provider()
     effective_project_type = (
@@ -373,12 +374,30 @@ async def search_marketplace(
                 if hasattr(server.server_type, "value")
                 else str(getattr(server, "server_type", "") or "").lower()
             )
+            mc_ver = str(server.minecraft_version) if server.minecraft_version else None
+            clean_branch = (branch or "").strip()
+            if clean_branch:
+                with contextlib.suppress(Exception):
+                    from app.modules.plugin.application.branch_plugins import (
+                        resolve_branch_lockfile,
+                    )
+
+                    branch_lf = resolve_branch_lockfile(
+                        server_id,
+                        server.deployment.server_dir,
+                        clean_branch,
+                    )
+                    if branch_lf is not None:
+                        if branch_lf.loader and branch_lf.loader.id:
+                            st = str(branch_lf.loader.id).strip().lower()
+                        if branch_lf.mc:
+                            mc_ver = str(branch_lf.mc)
             server_family = "mod" if st in _MOD_FAMILY_LOADERS else "plugin"
             effective_project_type = server_family
             if effective_loader is None and st in (_MOD_FAMILY_LOADERS | _PLUGIN_FAMILY_LOADERS):
                 effective_loader = st
-            if effective_game_version is None and server.minecraft_version:
-                effective_game_version = str(server.minecraft_version)
+            if effective_game_version is None and mc_ver:
+                effective_game_version = mc_ver
 
     try:
         page = await provider.search(
@@ -412,6 +431,7 @@ async def get_project_versions(
     project_id: str,
     limit: int = Query(default=20, ge=1, le=50),
     offset: int = Query(default=0, ge=0),
+    branch: str | None = Query(default=None, max_length=128),
     query_bus: QueryBus = Depends(get_query_bus),
 ) -> PluginVersionsResponse:
     server = await query_bus.ask(GetServerQuery(server_id=server_id))
@@ -429,9 +449,27 @@ async def get_project_versions(
     notice_kind = ""
     ordered_versions = versions
     if server is not None:
+        eff_server_type = server.server_type
+        eff_mc_version = server.minecraft_version
+        clean_branch = (branch or "").strip()
+        if clean_branch:
+            with contextlib.suppress(Exception):
+                from app.modules.plugin.application.branch_plugins import (
+                    resolve_branch_lockfile,
+                )
+
+                srv_agg = await _load_server_aggregate(server_id)
+                srv_dir = srv_agg.deployment.server_dir if srv_agg is not None else None
+                if srv_dir:
+                    branch_lf = resolve_branch_lockfile(server_id, srv_dir, clean_branch)
+                    if branch_lf is not None:
+                        if branch_lf.loader and branch_lf.loader.id:
+                            eff_server_type = str(branch_lf.loader.id).strip().lower()
+                        if branch_lf.mc:
+                            eff_mc_version = str(branch_lf.mc)
         selection = select_best_version(
-            server_type=server.server_type,
-            minecraft_version=server.minecraft_version,
+            server_type=eff_server_type,
+            minecraft_version=eff_mc_version,
             versions=versions,
         )
         if selection.selected is not None:

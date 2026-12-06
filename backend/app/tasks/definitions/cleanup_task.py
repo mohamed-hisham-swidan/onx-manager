@@ -80,5 +80,32 @@ async def run_cleanup_task(params: dict[str, Any]) -> dict[str, Any]:
 
         await session.commit()
 
+        # MP-22 / CV-12: TTL-prune expired staging/modpacks/* & staging/upgrades/* dirs
+        # while preserving any IDs referenced by active/non-terminal operations or upgrades.
+        active_ids: set[str] = set()
+        try:
+            res_upg = await session.execute(
+                text(
+                    "SELECT id FROM server_upgrades "
+                    "WHERE status NOT IN ('confirmed', 'rolled_back', 'failed', 'cancelled')"
+                )
+            )
+            active_ids.update(str(row[0]) for row in res_upg.fetchall() if row and row[0])
+        except Exception:
+            pass
+        try:
+            import asyncio
+
+            from app.modules.server.application.services.import_service import (
+                cleanup_old_staging_directories,
+            )
+
+            counts["staging_dirs_deleted"] = await asyncio.to_thread(
+                cleanup_old_staging_directories,
+                active_ids=active_ids,
+            )
+        except Exception as exc:
+            logger.debug("Staging directory TTL sweep skipped: %s", exc)
+
     logger.info("Cleanup task completed: %s", counts)
     return counts

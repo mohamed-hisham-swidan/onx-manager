@@ -2815,7 +2815,7 @@ class TestBranchRunsAndActivityAPI:
         res = await api.client.get(f"{_P43_VERSIONING}/branches/feat-a/runtime", headers=api.header)
         assert res.status_code == 200, res.text
         status = res.json()
-        assert status["runtime_status"] == "running"
+        assert status["runtime_status"] == "starting"
         assert status["runtime_id"] == runtime_id
         assert status["active_commit_sha"] == started["commit_sha"]
         assert status["port_set"]["rcon_port"] == started["port_set"]["rcon_port"]
@@ -3038,7 +3038,7 @@ class TestBranchRunsAndActivityAPI:
         assert res.status_code == 404
         async with database.session_factory() as session:
             runtime = await session.get(ServerRuntimeModel, b["runtime_id"])
-            assert runtime is not None and runtime.status == "running"
+            assert runtime is not None and runtime.status == "starting"
 
         await _p43_stop(api, "feat-b", runtime_id=b["runtime_id"])
         await _p43_stop(api, "feat-a", runtime_id=a["runtime_id"])

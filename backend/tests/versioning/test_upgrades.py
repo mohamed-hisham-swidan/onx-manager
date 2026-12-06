@@ -3294,7 +3294,7 @@ class TestNbtSlpAndHealthGate:
             _allow_test_timeout=True,
         ).evaluate()
         assert res_stale.passed is False
-        assert res_stale.failed_step == STEP_3_NBT_DATA_VERSION
+        assert res_stale.failed_step == STEP_2_TCP_RCON_FLUSH
 
         (tmp_path / "world" / "level.dat").write_bytes(b"not-valid-nbt")
         res_corrupt = await UpgradeHealthGateEvaluator(

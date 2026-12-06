@@ -710,6 +710,9 @@ class DockerTestExecutionRunner(TestExecutionRunner):
         # P2-6b hardening: non-root user, no caps, no privilege escalation, and
         # a bounded pid count. All flags precede IMAGE.
         docker_cmd.extend(hardening_args(container_uid, container_gid))
+        from app.core.container_hardening import apply_non_root_tmp_env
+
+        apply_non_root_tmp_env(container_env)
         for env_k, env_v in container_env.items():
             docker_cmd.extend(["-e", f"{env_k}={env_v}"])
 
