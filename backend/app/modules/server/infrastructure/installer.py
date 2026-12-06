@@ -37,8 +37,6 @@ _FORGE_STAGE_PATTERNS = [
     (re.compile(r"Downloading\s+forge", re.IGNORECASE), "downloading_forge"),
     (re.compile(r"Installing\s+profile", re.IGNORECASE), "installing_profile"),
     (re.compile(r"Installing\s+minecraft", re.IGNORECASE), "installing_minecraft"),
-    (re.compile(r"Success", re.IGNORECASE), "success"),
-    (re.compile(r"Failed|Error|Exception", re.IGNORECASE), "failed"),
 ]
 
 _PERCENT_PATTERN = re.compile(r"(\d{1,3})%")
@@ -164,9 +162,6 @@ class SubprocessInstallerRunner(InstallerRunner):
                 output="\n".join(all_output),
                 timed_out=True,
             )
-            yield ProgressLine(
-                stage="timeout", percent=None, message="Installation timed out", raw_line=""
-            )
             yield result
             return
 
@@ -188,15 +183,6 @@ class SubprocessInstallerRunner(InstallerRunner):
             await proc.wait()
 
         exit_code = proc.returncode
-        stage = "failed" if exit_code != 0 else "success"
-
-        # Yield final status
-        yield ProgressLine(
-            stage=stage,
-            percent=100 if exit_code == 0 else None,
-            message=f"Process exited with code {exit_code}",
-            raw_line="",
-        )
 
         result = InstallerResult(
             exit_code=exit_code,
@@ -328,12 +314,6 @@ class ContainerInstallerRunner(InstallerRunner):
                 output="\n".join(all_output),
                 timed_out=True,
             )
-            yield ProgressLine(
-                stage="timeout",
-                percent=None,
-                message="Installation timed out",
-                raw_line="",
-            )
             yield result
             return
 
@@ -352,14 +332,6 @@ class ContainerInstallerRunner(InstallerRunner):
             await proc.wait()
 
         exit_code = proc.returncode
-        stage = "failed" if exit_code != 0 else "success"
-
-        yield ProgressLine(
-            stage=stage,
-            percent=100 if exit_code == 0 else None,
-            message=f"Process exited with code {exit_code}",
-            raw_line="",
-        )
 
         result = InstallerResult(
             exit_code=exit_code,

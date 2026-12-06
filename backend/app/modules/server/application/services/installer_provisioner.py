@@ -267,7 +267,11 @@ class InstallerProvisioner(ABC):
                         )
                     server_dir = server.deployment.server_directory()
 
-                    tracker = await self._init_tracker(server, minecraft_version)
+                    tracker = await self._init_tracker(
+                        server,
+                        minecraft_version,
+                        new_attempt=(attempt > 0),
+                    )
                     with provisioning_tracker_context(tracker):
                         server = await self._install(
                             sid,
@@ -392,6 +396,8 @@ class InstallerProvisioner(ABC):
         self,
         server: Server,
         minecraft_version: str,
+        *,
+        new_attempt: bool = False,
     ) -> ProvisioningProgressTracker:
         tracker = ProvisioningProgressTracker(
             server_id=str(server.id),
@@ -400,6 +406,7 @@ class InstallerProvisioner(ABC):
             minecraft_version=minecraft_version,
             mode=server.mode.value,
             event_bus=self._event_bus,
+            new_attempt=new_attempt,
         )
         await tracker.complete_step(
             "prepare_workspace",

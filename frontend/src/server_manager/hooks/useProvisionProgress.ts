@@ -28,12 +28,12 @@ export function useProvisionProgress(
     serverId ? s.progress.get(serverId) : null,
   );
 
-  const isTerminal =
-    storeProgress?.stage === "success" ||
-    storeProgress?.stage === "failed" ||
-    storeProgress?.stage === "timeout" ||
-    storeProgress?.snapshot?.status === "completed" ||
-    storeProgress?.snapshot?.status === "failed";
+  const isTerminal = storeProgress?.snapshot
+    ? storeProgress.snapshot.status === "completed" ||
+      storeProgress.snapshot.status === "failed"
+    : storeProgress?.stage === "success" ||
+      storeProgress?.stage === "failed" ||
+      storeProgress?.stage === "timeout";
 
   // Subscribe/unsubscribe to provision channel
   useEffect(() => {
@@ -55,7 +55,10 @@ export function useProvisionProgress(
     if (typeof api.getServer !== "function") return;
 
     let cancelled = false;
+    let inFlight = false;
     const poll = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
       try {
         const detail = await api.getServer(serverId);
         if (cancelled || !detail) return;
@@ -67,12 +70,26 @@ export function useProvisionProgress(
           detail.status === "provisioning_failed" &&
           detail.provisioning_error
         ) {
-          useProvisionProgressStore.getState().setProgress(serverId, {
-            stage: "failed",
-            percent: null,
-            message: detail.provisioning_error,
-            timestamp: Date.now(),
-          });
+          const prev = useProvisionProgressStore.getState().getProgress(serverId);
+          if (prev?.snapshot) {
+            useProvisionProgressStore.getState().setSnapshot(serverId, {
+              ...prev.snapshot,
+              status: "failed",
+              error: detail.provisioning_error,
+              message: detail.provisioning_error,
+              revision:
+                typeof prev.snapshot.revision === "number"
+                  ? prev.snapshot.revision + 1
+                  : undefined,
+            });
+          } else {
+            useProvisionProgressStore.getState().setProgress(serverId, {
+              stage: "failed",
+              percent: null,
+              message: detail.provisioning_error,
+              timestamp: Date.now(),
+            });
+          }
         } else if (
           detail.status === "created" ||
           detail.status === "stopped" ||
@@ -80,28 +97,36 @@ export function useProvisionProgress(
         ) {
           const prev = useProvisionProgressStore.getState().getProgress(serverId);
           if (prev && prev.stage !== "success") {
-            useProvisionProgressStore.getState().setProgress(serverId, {
-              stage: "success",
-              percent: 100,
-              message: "Server created and ready to start",
-              timestamp: Date.now(),
-              snapshot: prev.snapshot
-                ? {
-                    ...prev.snapshot,
-                    status: "completed",
-                    percent: 100,
-                    steps: prev.snapshot.steps.map((st) =>
-                      st.status === "pending" || st.status === "running"
-                        ? { ...st, status: "completed" }
-                        : st,
-                    ),
-                  }
-                : null,
-            });
+            if (prev.snapshot) {
+              useProvisionProgressStore.getState().setSnapshot(serverId, {
+                ...prev.snapshot,
+                status: "completed",
+                percent: 100,
+                message: "Server created and ready to start",
+                revision:
+                  typeof prev.snapshot.revision === "number"
+                    ? prev.snapshot.revision + 1
+                    : undefined,
+                steps: prev.snapshot.steps.map((st) =>
+                  st.status === "pending" || st.status === "running"
+                    ? { ...st, status: "completed" }
+                    : st,
+                ),
+              });
+            } else {
+              useProvisionProgressStore.getState().setProgress(serverId, {
+                stage: "success",
+                percent: 100,
+                message: "Server created and ready to start",
+                timestamp: Date.now(),
+              });
+            }
           }
         }
       } catch {
         // Ignore transient polling failures
+      } finally {
+        inFlight = false;
       }
     };
 

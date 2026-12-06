@@ -108,6 +108,7 @@ class CreateServerHandler(CommandHandler[CreateServerCommand]):
         )
         from app.modules.server.application.services.provisioning_telemetry import (
             ProvisioningProgressTracker,
+            ProvisioningTelemetryStore,
             format_bytes_human,
             make_sync_or_async_progress_adapter,
         )
@@ -413,6 +414,9 @@ class CreateServerHandler(CommandHandler[CreateServerCommand]):
                 uow.add_event(event)
             await uow.commit()
 
+        if is_forge_installer or is_neoforge_installer:
+            tracker.retire()
+
         if is_forge_installer:
             from app.modules.server.application.services.forge_provisioner import (
                 provision_forge_server,
@@ -506,7 +510,10 @@ class CreateServerHandler(CommandHandler[CreateServerCommand]):
                 artifacts=artifacts,
             )
         else:
-            snapshot = tracker.snapshot()
+            snapshot = (
+                ProvisioningTelemetryStore.get_snapshot(str(server_id))
+                or tracker.snapshot()
+            )
 
         logger.info(
             'Server "%s" created — type=%s version=%s port=%d server_id=%s',

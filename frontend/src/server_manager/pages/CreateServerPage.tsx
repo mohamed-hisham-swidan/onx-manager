@@ -345,7 +345,7 @@ export function CreateServerPage() {
   };
 
   return (
-    <div className="max-w-3xl mx-auto">
+    <div className="w-full min-w-0 max-w-3xl mx-auto">
       <div className="flex items-center justify-between mb-6">
         <h2 className="text-xl font-semibold text-text-primary">Create Server</h2>
         <button

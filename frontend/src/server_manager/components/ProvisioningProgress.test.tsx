@@ -347,4 +347,145 @@ describe("ProvisioningProgress", () => {
     await user.click(screen.getByTestId("provisioning-retry-btn"));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
+
+  it("does not flash Creation Failed, Provisioning Failed, Retry, or Server Ready when running snapshot receives raw WS failed/success stage", () => {
+    const runningSnap = makeRunningSnapshot({
+      server_type: "forge",
+      status: "running",
+      revision: 4,
+      attempt: 1,
+      current_step_id: "verify_and_install",
+      message: "Cant Find Class: com/mojang/brigadier/exceptions/Dynamic4CommandExceptionType$Function",
+    });
+
+    useProvisionProgressStore.setState({
+      progress: new Map([
+        [
+          "srv-1",
+          {
+            serverId: "srv-1",
+            stage: "failed",
+            percent: 60,
+            message:
+              "Cant Find Class: com/mojang/brigadier/exceptions/Dynamic4CommandExceptionType$Function",
+            timestamp: Date.now(),
+            snapshot: runningSnap,
+          },
+        ],
+      ]),
+    });
+
+    const { rerender } = render(
+      <MemoryRouter>
+        <ProvisioningProgress serverId="srv-1" />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId("provisioning-status-badge")).toHaveTextContent("Creating Server...");
+    expect(screen.queryByTestId("provisioning-failure-summary")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("provisioning-retry-btn")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("provisioning-completion-summary")).not.toBeInTheDocument();
+
+    // Same for raw WS "success" stage while snapshot is still running
+    act(() => {
+      useProvisionProgressStore.setState({
+        progress: new Map([
+          [
+            "srv-1",
+            {
+              serverId: "srv-1",
+              stage: "success",
+              percent: 100,
+              message: "Success mid-stream",
+              timestamp: Date.now(),
+              snapshot: runningSnap,
+            },
+          ],
+        ]),
+      });
+    });
+
+    rerender(
+      <MemoryRouter>
+        <ProvisioningProgress serverId="srv-1" />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId("provisioning-status-badge")).toHaveTextContent("Creating Server...");
+    expect(screen.queryByTestId("provisioning-completion-summary")).not.toBeInTheDocument();
+  });
+
+  it("renders long unbroken class-path text cleanly, preserves activityExpanded state, and avoids force-scrolling when scrolled up", async () => {
+    const user = userEvent.setup();
+    const longLine =
+      "Cant Find Class: com/mojang/brigadier/exceptions/Dynamic4CommandExceptionType$Function";
+
+    const snap1 = makeRunningSnapshot({
+      revision: 1,
+      attempt: 1,
+      current_step_id: "verify_and_install",
+      message: longLine,
+      steps: [
+        { id: "prepare_workspace", label: "Prepare Workspace", status: "completed", elapsed_ms: 100 },
+        { id: "download_core", label: "Download Server Core", status: "completed", elapsed_ms: 300 },
+        {
+          id: "verify_and_install",
+          label: "Verify & Install",
+          status: "running",
+          detail: longLine,
+          elapsed_ms: 200,
+        },
+        { id: "prepare_runtime", label: "Prepare Runtime", status: "pending", elapsed_ms: 0 },
+        { id: "finalize", label: "Finalize", status: "pending", elapsed_ms: 0 },
+      ],
+      activity: [
+        { timestamp: "2026-12-06T12:00:00Z", message: "Started install", level: "info" },
+        { timestamp: "2026-12-06T12:00:01Z", message: longLine, level: "info" },
+      ],
+    });
+    useProvisionProgressStore.getState().setSnapshot("srv-1", snap1);
+
+    render(
+      <MemoryRouter>
+        <ProvisioningProgress serverId="srv-1" />
+      </MemoryRouter>,
+    );
+
+    const card = screen.getByTestId("provisioning-progress-card");
+    expect(card.className).toContain("w-full");
+    expect(card.className).toContain("min-w-0");
+
+    // Simulate user scrolling up in the Activity Log
+    const scrollEl = screen.getByTestId("provisioning-activity-scroll");
+    Object.defineProperty(scrollEl, "scrollHeight", { value: 400, configurable: true });
+    Object.defineProperty(scrollEl, "clientHeight", { value: 140, configurable: true });
+    scrollEl.scrollTop = 40;
+    scrollEl.dispatchEvent(new Event("scroll", { bubbles: true }));
+
+    // Append a new activity item: scrollTop must NOT be yanked to bottom (400)
+    act(() => {
+      useProvisionProgressStore.getState().setSnapshot("srv-1", {
+        ...snap1,
+        revision: 2,
+        activity: [
+          ...snap1.activity,
+          { timestamp: "2026-12-06T12:00:02Z", message: "Patching server jar", level: "info" },
+        ],
+      });
+    });
+    expect(scrollEl.scrollTop).toBe(40);
+
+    // Collapsing Activity Log must stay collapsed across subsequent snapshot updates
+    await user.click(screen.getByRole("button", { name: /Activity Log/i }));
+    expect(screen.queryByTestId("provisioning-activity-scroll")).not.toBeInTheDocument();
+
+    act(() => {
+      useProvisionProgressStore.getState().setSnapshot("srv-1", {
+        ...snap1,
+        revision: 3,
+        message: "Still installing...",
+      });
+    });
+    expect(screen.queryByTestId("provisioning-activity-scroll")).not.toBeInTheDocument();
+  });
 });

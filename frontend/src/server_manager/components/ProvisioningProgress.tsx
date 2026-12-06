@@ -301,21 +301,22 @@ export function ProvisioningProgress({
   const liveProgress = useProvisionProgress(serverId, { enablePollingFallback });
   const snapshot: ProvisioningSnapshot | null = liveProgress?.snapshot ?? initialSnapshot;
 
-  const effectiveStage =
-    liveProgress?.stage ??
-    (snapshot?.status === "completed"
-      ? "success"
-      : snapshot?.status === "failed"
-        ? "failed"
-        : snapshot?.current_step_id ?? "download_core");
-
-  const isCompleted =
-    snapshot?.status === "completed" || effectiveStage === "success";
-  const isFailed =
-    snapshot?.status === "failed" ||
-    effectiveStage === "failed" ||
-    effectiveStage === "timeout";
+  const hasSnapshot = snapshot !== null;
+  const isCompleted = hasSnapshot
+    ? snapshot.status === "completed"
+    : liveProgress?.stage === "success";
+  const isFailed = hasSnapshot
+    ? snapshot.status === "failed"
+    : liveProgress?.stage === "failed" || liveProgress?.stage === "timeout";
   const isTerminal = isCompleted || isFailed;
+
+  const effectiveStage = hasSnapshot
+    ? isCompleted
+      ? "success"
+      : isFailed
+        ? "failed"
+        : snapshot.current_step_id ?? "download_core"
+    : liveProgress?.stage ?? "download_core";
 
   const [mountStartEpoch] = useState(() => Date.now());
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -323,6 +324,7 @@ export function ProvisioningProgress({
   const [startingServer, setStartingServer] = useState(false);
   const [retryingLocal, setRetryingLocal] = useState(false);
   const activityListRef = useRef<HTMLDivElement | null>(null);
+  const shouldAutoScrollRef = useRef(true);
 
   const parsedStartedAt = snapshot?.started_at ? Date.parse(snapshot.started_at) : Number.NaN;
   const startedAtEpoch = !Number.isNaN(parsedStartedAt) ? parsedStartedAt : mountStartEpoch;
@@ -351,9 +353,17 @@ export function ProvisioningProgress({
           ]
         : [];
 
+  const handleActivityScroll = () => {
+    const el = activityListRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    shouldAutoScrollRef.current = distanceFromBottom <= 24;
+  };
+
   useEffect(() => {
-    if (activityListRef.current && activityExpanded) {
-      activityListRef.current.scrollTop = activityListRef.current.scrollHeight;
+    const el = activityListRef.current;
+    if (el && activityExpanded && shouldAutoScrollRef.current) {
+      el.scrollTop = el.scrollHeight;
     }
   }, [activityItems.length, activityExpanded]);
 
@@ -365,13 +375,16 @@ export function ProvisioningProgress({
 
   const percent = isCompleted
     ? 100
-    : liveProgress?.percent ?? snapshot?.percent ?? 0;
+    : hasSnapshot
+      ? snapshot.percent ?? liveProgress?.percent ?? 0
+      : liveProgress?.percent ?? 0;
   const stageLabel = getStageLabel(effectiveStage);
-  const displayMessage =
-    snapshot?.error ||
-    liveProgress?.message ||
-    snapshot?.message ||
-    "Preparing server files...";
+  const displayMessage = isFailed
+    ? snapshot?.error ||
+      liveProgress?.message ||
+      snapshot?.message ||
+      "An unexpected error occurred during setup."
+    : snapshot?.message || liveProgress?.message || "Preparing server files...";
 
   if (compact) {
     const transferPct =
@@ -504,11 +517,11 @@ export function ProvisioningProgress({
   return (
     <div
       data-testid="provisioning-progress-card"
-      className={`rounded-xl border border-border-default bg-surface-card p-5 shadow-xs space-y-5 text-left ${className}`}
+      className={`w-full min-w-0 rounded-xl border border-border-default bg-surface-card p-5 shadow-xs space-y-5 text-left ${className}`}
     >
       {/* 1. Header with Live Elapsed Stopwatch */}
       <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border-subtle pb-4">
-        <div className="min-w-0 space-y-1">
+        <div className="flex-1 min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-base font-bold text-text-primary truncate">
               {resolvedName}
@@ -529,7 +542,12 @@ export function ProvisioningProgress({
               {statusBadgeText}
             </span>
           </div>
-          <p className="text-xs text-text-muted">{displayMessage}</p>
+          <p
+            className="text-xs text-text-muted truncate"
+            title={displayMessage}
+          >
+            {displayMessage}
+          </p>
         </div>
 
         <div
@@ -551,18 +569,18 @@ export function ProvisioningProgress({
       {!isTerminal && (activeTransfer || liveProgress) && (
         <div
           data-testid="provisioning-transfer-banner"
-          className="rounded-xl border border-status-info-border bg-surface-muted p-4 space-y-2.5"
+          className="min-h-[96px] rounded-xl border border-status-info-border bg-surface-muted p-4 space-y-2.5"
         >
           {activeTransfer?.phase === "installing" ? (
             <>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2 min-w-0">
+              <div className="flex items-center justify-between gap-2 text-xs min-h-[1.25rem]">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
                   <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-status-info/30 border-t-status-info" />
                   <span className="font-semibold text-text-primary truncate">
                     Installing loader libraries...
                   </span>
                 </div>
-                <span className="font-mono text-[11px] text-text-muted tabular-nums">
+                <span className="shrink-0 font-mono text-[11px] text-text-muted tabular-nums">
                   {activeTransfer.percent != null
                     ? `${Math.round(activeTransfer.percent)}%`
                     : formatStopwatch(elapsedMs)}
@@ -585,14 +603,22 @@ export function ProvisioningProgress({
                   }}
                 />
               </div>
-              <p className="text-[11px] text-text-muted truncate">{displayMessage}</p>
+              <p
+                className="min-h-[1rem] text-[11px] text-text-muted truncate"
+                title={displayMessage}
+              >
+                {displayMessage}
+              </p>
             </>
           ) : (
             <>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2 min-w-0">
+              <div className="flex items-center justify-between gap-2 text-xs min-h-[1.25rem]">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
                   <Icon name="download" size={14} className="shrink-0 text-accent-primary" />
-                  <span className="font-mono font-semibold text-text-primary truncate">
+                  <span
+                    className="font-mono font-semibold text-text-primary truncate"
+                    title={activeTransfer?.filename || "Preparing server download..."}
+                  >
                     {activeTransfer?.filename || "Preparing server download..."}
                   </span>
                   {activeTransfer && activeTransfer.file_total > 1 && (
@@ -624,15 +650,15 @@ export function ProvisioningProgress({
                 />
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-text-muted tabular-nums">
-                <span>
+              <div className="flex items-center justify-between gap-2 min-h-[1rem] text-[11px] font-mono text-text-muted tabular-nums">
+                <span className="min-w-0 truncate" title={displayMessage}>
                   {activeTransfer
                     ? activeTransfer.total_bytes != null
                       ? `${formatMb(activeTransfer.bytes_downloaded)} / ${formatMb(activeTransfer.total_bytes)}`
                       : `${formatMb(activeTransfer.bytes_downloaded)} downloaded`
                     : displayMessage}
                 </span>
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-3 shrink-0">
                   {activeTransfer?.speed_bps != null && activeTransfer.speed_bps > 0 && (
                     <span>{formatSpeed(activeTransfer.speed_bps)}</span>
                   )}
@@ -683,7 +709,8 @@ export function ProvisioningProgress({
                   </div>
                   {step.detail && (
                     <p
-                      className={`mt-0.5 text-xs break-words ${
+                      title={step.detail}
+                      className={`mt-0.5 text-xs line-clamp-2 break-all ${
                         step.status === "failed"
                           ? "text-status-danger"
                           : "text-text-muted"
@@ -723,7 +750,9 @@ export function ProvisioningProgress({
           {activityExpanded && (
             <div
               ref={activityListRef}
-              className="max-h-36 overflow-y-auto border-t border-border-subtle px-3.5 py-2 font-mono text-[11px] space-y-1"
+              onScroll={handleActivityScroll}
+              data-testid="provisioning-activity-scroll"
+              className="max-h-36 overflow-y-auto [scrollbar-gutter:stable] border-t border-border-subtle px-3.5 py-2 font-mono text-[11px] space-y-1"
             >
               {activityItems.map((item, idx) => {
                 const timeStr = formatActivityTime(item.timestamp);
@@ -736,13 +765,13 @@ export function ProvisioningProgress({
                         ? "text-status-warning"
                         : "text-text-secondary";
                 return (
-                  <div key={`${item.timestamp}-${idx}`} className="flex items-start gap-2">
+                  <div key={`${item.timestamp}-${idx}`} className="flex items-start gap-2 min-w-0">
                     {timeStr && (
                       <span className="shrink-0 text-text-muted tabular-nums">
                         [{timeStr}]
                       </span>
                     )}
-                    <span className={`break-words ${msgColor}`}>{item.message}</span>
+                    <span className={`min-w-0 flex-1 break-all ${msgColor}`}>{item.message}</span>
                   </div>
                 );
               })}
@@ -814,7 +843,14 @@ export function ProvisioningProgress({
               <h4 className="text-xs font-bold uppercase tracking-wider">
                 Provisioning Failed
               </h4>
-              <p className="text-xs text-text-secondary break-words">
+              <p
+                title={
+                  snapshot?.error ||
+                  liveProgress?.message ||
+                  "An unexpected error occurred during setup."
+                }
+                className="text-xs text-text-secondary line-clamp-3 break-all"
+              >
                 {snapshot?.error || liveProgress?.message || "An unexpected error occurred during setup."}
               </p>
             </div>

@@ -57,6 +57,9 @@ export interface ProvisioningSnapshot {
   minecraft_version?: string;
   mode?: string;
   status: "running" | "completed" | "failed" | string;
+  revision?: number;
+  attempt?: number;
+  run_id?: string;
   started_at: string;
   finished_at?: string | null;
   elapsed_ms: number;

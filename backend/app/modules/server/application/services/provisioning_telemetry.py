@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import contextvars
 import time
+import uuid
 from collections import OrderedDict
 from datetime import UTC, datetime
 from typing import Any
@@ -36,6 +37,8 @@ _INSTALLER_STAGE_LABELS: dict[str, str] = {
     "installing": "Running loader installer...",
 }
 
+_TERMINAL_WS_STAGES = frozenset({"failed", "timeout", "success", "completed"})
+
 _MAX_SNAPSHOTS = 200
 _MAX_ACTIVITY_ITEMS = 60
 _WS_THROTTLE_SECONDS = 0.2
@@ -62,10 +65,63 @@ class ProvisioningTelemetryStore:
     """In-memory bounded store of latest server provisioning snapshots."""
 
     _snapshots: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    _revisions: dict[str, int] = {}
+    _attempts: dict[str, int] = {}
+    _active_run_ids: dict[str, str] = {}
 
     @classmethod
-    def set_snapshot(cls, server_id: str, snapshot: dict[str, Any]) -> None:
+    def claim_owner(cls, server_id: str, *, new_attempt: bool = False) -> tuple[str, int]:
+        """Register a new tracker as active owner and return ``(run_id, attempt)``."""
         sid = str(server_id)
+        existing = cls._snapshots.get(sid)
+        prev_attempt = cls._attempts.get(sid, 0)
+        if prev_attempt == 0:
+            attempt = 1
+        elif new_attempt or (
+            existing is not None and existing.get("status") in ("completed", "failed")
+        ):
+            attempt = prev_attempt + 1
+        else:
+            attempt = prev_attempt
+        cls._attempts[sid] = attempt
+        run_id = uuid.uuid4().hex[:12]
+        cls._active_run_ids[sid] = run_id
+        return run_id, attempt
+
+    @classmethod
+    def is_active_owner(cls, server_id: str, run_id: str) -> bool:
+        active = cls._active_run_ids.get(str(server_id))
+        return active is None or active == run_id
+
+    @classmethod
+    def next_revision(cls, server_id: str) -> int:
+        sid = str(server_id)
+        rev = cls._revisions.get(sid, 0) + 1
+        cls._revisions[sid] = rev
+        return rev
+
+    @classmethod
+    def set_snapshot(
+        cls,
+        server_id: str,
+        snapshot: dict[str, Any],
+        *,
+        run_id: str | None = None,
+    ) -> bool:
+        sid = str(server_id)
+        if run_id is not None and not cls.is_active_owner(sid, run_id):
+            return False
+
+        existing = cls._snapshots.get(sid)
+        if existing is not None:
+            existing_rev = existing.get("revision")
+            incoming_rev = snapshot.get("revision")
+            if isinstance(existing_rev, int) and isinstance(incoming_rev, int):
+                existing_key = (int(existing.get("attempt") or 1), existing_rev)
+                incoming_key = (int(snapshot.get("attempt") or 1), incoming_rev)
+                if incoming_key < existing_key:
+                    return False
+
         if sid in cls._snapshots:
             cls._snapshots.move_to_end(sid)
         cls._snapshots[sid] = snapshot
@@ -77,9 +133,16 @@ class ProvisioningTelemetryStore:
                     evict_key = k
                     break
             if evict_key is None:
-                cls._snapshots.popitem(last=False)
+                evicted_id, _ = cls._snapshots.popitem(last=False)
+                cls._revisions.pop(evicted_id, None)
+                cls._attempts.pop(evicted_id, None)
+                cls._active_run_ids.pop(evicted_id, None)
             else:
                 cls._snapshots.pop(evict_key, None)
+                cls._revisions.pop(evict_key, None)
+                cls._attempts.pop(evict_key, None)
+                cls._active_run_ids.pop(evict_key, None)
+        return True
 
     @classmethod
     def get_snapshot(cls, server_id: str) -> dict[str, Any] | None:
@@ -100,11 +163,18 @@ class ProvisioningTelemetryStore:
 
     @classmethod
     def clear_snapshot(cls, server_id: str) -> None:
-        cls._snapshots.pop(str(server_id), None)
+        sid = str(server_id)
+        cls._snapshots.pop(sid, None)
+        cls._revisions.pop(sid, None)
+        cls._attempts.pop(sid, None)
+        cls._active_run_ids.pop(sid, None)
 
     @classmethod
     def clear_all(cls) -> None:
         cls._snapshots.clear()
+        cls._revisions.clear()
+        cls._attempts.clear()
+        cls._active_run_ids.clear()
 
 
 class ProvisioningProgressTracker:
@@ -118,6 +188,8 @@ class ProvisioningProgressTracker:
         minecraft_version: str,
         mode: str = "simple",
         event_bus: EventBus | None = None,
+        *,
+        new_attempt: bool = False,
     ) -> None:
         self._server_id = str(server_id)
         self._server_name = server_name
@@ -125,6 +197,13 @@ class ProvisioningProgressTracker:
         self._minecraft_version = minecraft_version
         self._mode = mode
         self._event_bus = event_bus
+
+        self._run_id, self._attempt = ProvisioningTelemetryStore.claim_owner(
+            self._server_id,
+            new_attempt=new_attempt,
+        )
+        self._revision = 0
+        self._retired = False
 
         self._started_mono = time.monotonic()
         self._started_at = _utc_now_iso()
@@ -176,6 +255,9 @@ class ProvisioningProgressTracker:
             "minecraft_version": self._minecraft_version,
             "mode": self._mode,
             "status": self._status,
+            "revision": self._revision,
+            "attempt": self._attempt,
+            "run_id": self._run_id,
             "started_at": self._started_at,
             "finished_at": self._finished_at,
             "elapsed_ms": self._elapsed_ms,
@@ -193,9 +275,28 @@ class ProvisioningProgressTracker:
             snap["_started_mono"] = self._started_mono
         return snap
 
+    def retire(self) -> None:
+        """Retire this tracker so it can no longer overwrite newer store snapshots."""
+        self._retired = True
+
+    def _is_writable(self) -> bool:
+        return not self._retired and ProvisioningTelemetryStore.is_active_owner(
+            self._server_id,
+            self._run_id,
+        )
+
     def _persist_snapshot(self) -> dict[str, Any]:
+        if not self._is_writable():
+            return ProvisioningTelemetryStore.get_snapshot(self._server_id) or (
+                self._build_snapshot(include_internal=False)
+            )
+        self._revision = ProvisioningTelemetryStore.next_revision(self._server_id)
         internal = self._build_snapshot(include_internal=True)
-        ProvisioningTelemetryStore.set_snapshot(self._server_id, internal)
+        ProvisioningTelemetryStore.set_snapshot(
+            self._server_id,
+            internal,
+            run_id=self._run_id,
+        )
         public = dict(internal)
         public.pop("_started_mono", None)
         return public
@@ -211,6 +312,8 @@ class ProvisioningProgressTracker:
         *,
         force: bool = False,
     ) -> None:
+        if not self._is_writable():
+            return
         snap = self._persist_snapshot()
         if self._event_bus is None:
             return
@@ -384,8 +487,18 @@ class ProvisioningProgressTracker:
         *,
         installer_filename: str = "installer.jar",
     ) -> None:
+        raw_stage = (stage or "").strip().lower()
+        normalized_stage = (
+            "verify_and_install"
+            if not raw_stage or raw_stage == "unknown" or raw_stage in _TERMINAL_WS_STAGES
+            else raw_stage
+        )
         step = self._find_step("verify_and_install")
-        friendly = _INSTALLER_STAGE_LABELS.get(stage) or message or "Installing loader libraries..."
+        friendly = (
+            _INSTALLER_STAGE_LABELS.get(normalized_stage)
+            or (message.strip() if message else "")
+            or "Installing loader libraries..."
+        )
         if step is not None:
             if step["status"] == "pending":
                 await self.start_step("verify_and_install", friendly, detail=friendly)
@@ -409,12 +522,12 @@ class ProvisioningProgressTracker:
             clamped = max(0, min(100, int(percent)))
             self._percent = max(self._percent, int(low + ((high - low) * (clamped / 100.0))))
 
-        if stage and stage != "unknown" and stage != self._last_installer_stage:
-            self._last_installer_stage = stage
-            if stage in _INSTALLER_STAGE_LABELS:
-                self.add_activity(_INSTALLER_STAGE_LABELS[stage], level="info")
+        if normalized_stage != self._last_installer_stage:
+            self._last_installer_stage = normalized_stage
+            if normalized_stage in _INSTALLER_STAGE_LABELS:
+                self.add_activity(_INSTALLER_STAGE_LABELS[normalized_stage], level="info")
 
-        await self._publish_ws(stage or "verify_and_install", self._percent, friendly)
+        await self._publish_ws(normalized_stage, self._percent, friendly)
 
     async def complete(
         self,

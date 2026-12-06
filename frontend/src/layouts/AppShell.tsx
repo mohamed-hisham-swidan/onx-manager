@@ -50,7 +50,7 @@ export function AppShell() {
       <main
         id="main-content"
         tabIndex={-1}
-        className={`min-h-[calc(100vh-3.5rem)] pt-14 overflow-y-auto pb-16 transition-all duration-200 outline-hidden flex flex-col flex-1 min-h-0 ${
+        className={`min-h-[calc(100vh-3.5rem)] pt-14 overflow-y-auto [scrollbar-gutter:stable] pb-16 transition-all duration-200 outline-hidden flex flex-col flex-1 min-h-0 ${
           sidebarOpen ? "lg:pl-[var(--sidebar-width,14rem)]" : "lg:pl-0"
         } ${rightPanelOpen ? "lg:pr-[508px] xl:pr-[568px]" : ""}`}
       >
