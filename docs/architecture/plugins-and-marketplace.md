@@ -9,26 +9,19 @@ See [API Reference](../API.md) for routes and [Software Support](ARCHITECTURE.md
 | Concept | What it does |
 |---------|--------------|
 | **Plugin and mod management** | Lists, enables, disables, or uninstalls add-ons on a server. |
-| **Marketplace** | Browses Modrinth and installs individual plugins or mods. Server-scoped views limit results to the applicable add-on type. |
-| **Install Modpack** | Inspects and installs a complete Modrinth or CurseForge archive; see the [Software Support matrix](ARCHITECTURE.md#software-support). |
+| **Marketplace** | Browses Modrinth for Plugins, Mods and Modpacks globally; server-scoped catalogs lock the applicable add-on type. JAR installation and modpack application are different workflows. |
+| **Install Modpack** | Inspects and applies a Modrinth version or local Modrinth/CurseForge archive using the modpack wizard. The global Modpack card can hand a version to Create Server; installing into an existing server is available separately, including from Mods. |
 
 ---
 
-## 2. Filesystem is the source of truth
+## 2. Installed inventory: Simple and Advanced
 
 `ReconcilePluginsHandler` (`backend/app/modules/plugin/application/commands/reconcile_plugins.py`)
 makes the `plugins` DB table reflect the actual filesystem state:
 
-- The filesystem is the source of truth. Reconciliation scans `plugins/` and
-  `mods/` for `.jar` and `.jar.disabled` files, preferring the directory for
-  the server's software when both contain the same add-on.
-- The database keeps add-on metadata and catalog provenance.
-- `GET /api/v1/servers/{server_id}/plugins` reconciles before listing: missing
-  rows are created for discovered files and stale rows are pruned unless pending
-  deletion.
-- Plugin deletion is **deferred**: a `pending_deletion` flag is set so a
-  running JVM never has its `.jar` removed out from under it; the file is
-  removed on the next server start/restart.
+- In Simple mode, reconciliation scans `plugins/` and `mods/` for `.jar` and `.jar.disabled` files, preferring the directory for the server's software when both contain the same add-on. The database keeps metadata and catalog provenance.
+- Simple installed-list GET can reconcile before returning: it can create rows for discovered files and prune stale rows unless pending deletion. Simple uninstall can mark a JAR for deletion on next start/restart.
+- Advanced inventory reads the selected branch's lockfile. Edits target a writable branch/worktree, not the Simple live-directory registry; protected `main` and branch operation locks restrict writes.
 
 ### DB columns relevant to the plugin registry
 
@@ -68,6 +61,7 @@ The only registered plugin-catalog provider today is `ModrinthProvider` (`api.mo
   filters on `all_project_types` and uses bukkit-family loader facets
   (`bukkit`, `paper`, `purpur`, `spigot`, `folia`), not the top-level field.
 - API calls and downloads retry transient failures, and downloads verify the supplied SHA-1 and SHA-512 checksums.
+- Search supports text, one loader, one Minecraft version, type, sort and paging. Mod/pack queries also use provider server-side compatibility. Display-only category tags are not searchable facets, and upstream totals need not match post-filtered results.
 
 ### 3.3 Best-version selection
 
@@ -107,7 +101,8 @@ the client computes its Recommended version from the chosen server.
 
 ## 4. Frontend
 
-- `PluginListPage` shows filesystem-reconciled add-ons for the selected server, with enable, disable, and uninstall actions.
-- `/marketplace` provides server-independent browsing. The operator picks a compatible server at install time.
-- The server-scoped Plugins and Mods views link to marketplace routes constrained to plugins and mods, respectively, and preserve server/branch context.
-- Project pages show version choices and compatibility notices before installation.
+- `PluginListPage` and `ServerModsPage` expose installed inventory and its scope-specific actions. Global routes browse without a fixed server; JAR install chooses a target. Project detail is routed, not an overlay.
+- Scoped browsing requires management; routed detail admits view access even where recommendation endpoints require management. The browser keeps the branch for installed state and installation but omits it from scoped search and recommendations, although the server accepts it.
+- Compatible-only currently seeds missing filter choices; explicit choices can override them. Global Modpack cards correctly take the pack-version → Create path, but routed detail can infer a pack as a mod and open the JAR installer. This does not break the separate pack wizard or every catalog install.
+
+**D10 target, not shipped:** default scoped discovery to compatibility for the selected server **and branch**, with a visible override. Preserve branch and project type from search through detail, recommendation and submission, and never treat required pack files as optional. Global Modpacks should lead to Create Server with a separate, explicit install-into-existing-server choice.

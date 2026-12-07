@@ -18,3 +18,5 @@ Commands pass through idempotency, database-busy retry, and server lifecycle lea
 
 - Reads and writes can evolve independently without a network boundary.
 - Callers wait for event delivery. Retry handling does not turn delivery into a durable background job.
+
+The operation engine owns long-running lifecycle progress and results; awaiting a bus message is not a substitute for an operation record. See [ADR-0023](0023-https-ingress-private-api-and-async-operations.md).

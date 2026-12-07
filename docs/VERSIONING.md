@@ -48,6 +48,12 @@ and pushes the backend image as `${IMAGE_REPO}:<version>`; otherwise the image
 stays local. Only after the build and any image push succeed does it create an
 annotated Git tag and push the tag to `origin`.
 
+## Upgrade Compatibility
+
+The published `v0.1.0` installers and the current branch's `onx update` are not a safe release-upgrade mechanism. `v0.1.1` is planned as the first public release and a clean installation baseline, not a supported in-place migration from `v0.1.0`. Preserve existing data and config separately; do not point a clean installation at an existing database expecting a compatibility guarantee.
+
+The `/update` foundation for safe release upgrades and rollback starts at `v0.1.1`; it is planned, not shipped. The release workflow must preflight the target, preserve a recoverable copy of the database, config/keys and server data, apply migrations and verify health, with a documented recovery path on failure. The current [deployment commands](DEPLOYMENT.md#upgrading) do not provide these guarantees. This panel upgrade policy is separate from changing a Minecraft server's version.
+
 ## Database Compatibility
 
 The minimum database revision for `0.1.0` is `b1e2100000035`, also the current

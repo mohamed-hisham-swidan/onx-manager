@@ -4,12 +4,12 @@ The install commands below use the `v0.1.0` release. For changes in the current 
 
 ## Prerequisites
 
-- **Docker** — Docker Engine on Linux, or Docker Desktop on macOS/Windows. Minecraft servers always run in containers.
+- **Docker** — Docker Engine on Linux or Docker Desktop with WSL 2 and Linux containers on Windows. See [Deployment](DEPLOYMENT.md) for DooD and macOS validation limits.
 - **Python 3.12** — provisioned by the native installers via `uv`.
-- **Node.js 20+** — Node.js 22 LTS is recommended. Locked frontend test dependencies require `^20.19.0 || ^22.13.0 || >=24.0.0`.
+- **Node.js** — use Node 22.13+ within 22.x (or Node 20.19+ within 20.x); see [development prerequisites](DEVELOPMENT.md#prerequisites).
 - **Git** — needed for the clone commands below and for Advanced Mode; the Windows ZIP installer does not require it.
 
-Current native installers provision portable Node.js 22 LTS if system Node.js is missing or too old. For the tagged release below, install Node.js 22 LTS first if the system Node.js does not meet the build requirement.
+The current checkout's installers check for system Node major 20+ with npm and can provision portable Node 22. The `v0.1.0` tag checks only major 18+ with npm before skipping provisioning; install a compatible Node version first.
 
 ### Windows Docker Desktop
 
@@ -23,7 +23,7 @@ See [Docker's Windows requirements](https://docs.docker.com/desktop/setup/instal
 
 The installers provision dependencies, build the frontend, and migrate the database before startup. Use the release checkout rather than piping a script that fetches the default branch.
 
-**Linux / macOS:**
+**Linux (Bash):**
 
 ```bash
 git clone --branch v0.1.0 --depth 1 https://github.com/mohamed-hisham-swidan/onx-manager.git
@@ -58,7 +58,7 @@ Compose builds the panel from source; `v0.1.0` does not publish a prebuilt panel
 
 On first setup, add `ONX_HOST_DATA_DIR` once to `.env` using the absolute path to `backend/data/servers`. The snippets set it when creating `.env`; if `.env` already exists, set or update that entry directly.
 
-**Linux / macOS:**
+**Linux (reference DooD setup):**
 
 ```bash
 if [ ! -f .env ]; then
@@ -69,7 +69,7 @@ mkdir -p backend/data/servers
 docker compose -f docker-compose.yml -f docker-compose.dood.yml up -d --build
 ```
 
-**Windows (PowerShell, Docker Desktop with Linux containers):**
+**Windows (Docker Desktop with Linux containers; DooD bind/network parity unverified):**
 
 ```powershell
 if (-not (Test-Path .env)) {
@@ -81,11 +81,11 @@ New-Item -ItemType Directory -Force -Path backend/data/servers | Out-Null
 docker compose -f docker-compose.yml -f docker-compose.dood.yml up -d --build
 ```
 
-See [Deployment](DEPLOYMENT.md#option-2-docker-compose-with-dood) for health checks and setup logs.
+Open the frontend publish (port `80` by default), not `:8000` (the raw API, not the login UI). See [Deployment](DEPLOYMENT.md#option-2-docker-compose-with-dood) for health checks, `backend` service logs, and the published-port warning.
 
 ### Option 3: Desktop App
 
-Use the Linux `.AppImage` or Windows `.exe` from the [release](https://github.com/mohamed-hisham-swidan/onx-manager/releases/tag/v0.1.0). On macOS, run Electron from source. **Remote VPS** needs only a panel URL. **Local Panel** needs a native install; if it’s missing, the launcher shows a one-time setup command with **Copy Command**.
+Use the Linux `.AppImage` or Windows `.exe` from the [release](https://github.com/mohamed-hisham-swidan/onx-manager/releases/tag/v0.1.0). On macOS, only a source path or optional unsigned build is available. **Remote VPS** needs the protected panel's root URL. **Local Panel** needs a separate native install; if it’s missing, the launcher shows a one-time setup command with **Copy Command**. On Linux use `--mode=local` explicitly: the copied command may not specify it.
 
 In the current desktop launcher, **Start Local Panel automatically** is on by default and remembers your choice. **Stop** cancels startup or stops the Local Panel from the launcher, so you can switch to **Remote VPS**. See [Desktop App](../desktop/README.md) for commands and packaging.
 
@@ -93,35 +93,13 @@ In the current desktop launcher, **Start Local Panel automatically** is on by de
 
 ## Manual Developer Setup
 
-For backend reload and Vite hot updates, install the prerequisites above and run from the repository root:
-
-```bash
-./scripts/bootstrap
-backend/.venv/bin/python launcher.py --dev --profile local
-```
-
-`--dev` does not override `ONX_DEPLOYMENT_PROFILE`. Pass `--profile local` for loopback `local_zero_login` on a fresh, passwordless instance; without a configured profile, the backend defaults to `vps`.
-
-For two terminals, run `./scripts/bootstrap` first: it creates `backend/.venv`, installs backend and frontend dependencies, and applies database migrations. Then run:
-
-```bash
-# Terminal 1 — Backend
-cd backend
-source .venv/bin/activate
-ONX_DEPLOYMENT_PROFILE=local python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 --loop asyncio
-
-# Terminal 2 — Frontend
-cd frontend
-npm run dev
-```
-
-Dev UI runs at `http://localhost:5173` (proxying `/api` and `/ws` to `:8000`).
+Follow the [Development Guide](DEVELOPMENT.md#quick-start-automated) for the launcher, Windows helpers, and two-terminal setup. For frontend work, open Vite (default `http://localhost:5173`), which proxies API and WebSocket requests to the active backend.
 
 ---
 
 ## First-Run GUI Onboarding (`/setup`)
 
-Use the [access and first-run matrix](DEPLOYMENT.md#access-and-first-run-matrix) to find the panel URL and determine whether `/setup` needs a One-Time Setup Token. On remote deployments, put HTTPS or an SSH tunnel in place **before** submitting the Owner password.
+Use the [access and first-run matrix](DEPLOYMENT.md#access-and-first-run-matrix) to find the panel URL and determine whether `/setup` needs a One-Time Setup Token. Configure [protected ingress](DEPLOYMENT.md#remote-panel-ingress) **before** submitting the Owner password remotely.
 
 `LOCAL` access mode allows open self-registration as a `viewer`. An explicitly selected `vps` profile or a non-loopback bind defaults to invite-only `GLOBAL`. These access modes are separate from how users authenticate.
 

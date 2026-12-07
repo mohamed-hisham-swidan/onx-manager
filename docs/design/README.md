@@ -11,7 +11,7 @@ The design system addresses these interface and maintainability goals:
 2. **Design Tokens & Skin Architecture**: Semantic CSS variables with dark and light modes for all six built-in skins.
 3. **Component Composition**: Focused, single-responsibility components for workflows such as server versioning and creation.
 4. **Information Architecture**: A density-aware Fleet Status Bar and a File Browser with search and directory pagination.
-5. **Brand & Visual Identity**: Established an original brand identity featuring a geometric vortex logo, abstract isometric voxel banners, and custom domain icons—strictly adhering to non-Mojang IP guardrails.
+5. **Brand & Visual Identity**: The original X-and-ring mark, abstract voxel banners and domain icons follow the non-Mojang IP guardrails.
 6. **Accessibility & Contrast**: Automated checks for WCAG AA text and UI boundary contrast, reduced motion, and accessible dialog semantics.
 7. **Production Performance**: Route-level code-splitting with React `lazy` and `Suspense`.
 
@@ -42,7 +42,8 @@ frontend/
 │   ├── websocket/               # Real-time WebSocket event client and subscription hub
 │   ├── App.tsx                  # Main router with code-splitting
 │   ├── index.css                # Semantic CSS custom property definitions & @theme
-│   └── main.tsx                 # Pre-paint DOM theme initialization & React entry
+│   └── main.tsx                 # Validated preferences before the React mount
+├── index.html                   # Inline first-paint theme initializer
 docs/design/
 ├── README.md                    # This document (system overview)
 ├── TOKENS.md                    # Token taxonomy, surfaces, text, borders, motion
@@ -58,7 +59,7 @@ docs/design/
 ## 3. Core Design Principles
 
 ### Principle 1: Semantic Token First
-Raw Tailwind colors (`bg-gray-800`, `text-blue-500`, `#1a202c`) are forbidden in application code. All styling uses semantic tokens (`bg-surface-card`, `bg-surface-page`, `text-text-primary`, `border-border-default`, `text-accent-primary`). This enables dynamic runtime skinning, automated contrast verification, and zero regression during theme updates.
+Use semantic tokens (`bg-surface-card`, `text-text-primary`, `border-border-default`) instead of literal colors in application code. Tokens enable runtime skinning and shared contrast checks; component states still need verification.
 
 ### Principle 2: Respect Developer & Operator Focus
 ONX Manager is an administrative tool for server operators. The interface prioritizes density, clarity, and rapid status assessment over flashy animations. High-throughput views (Fleet, Files, Activity) default to **compact density**, while forms and wizards use **comfortable density**.
@@ -67,9 +68,9 @@ ONX Manager is an administrative tool for server operators. The interface priori
 All game-related imagery uses original geometric voxel artwork and custom SVG domain icons. No copyrighted textures, logos, mob faces, or tool assets are ever included.
 
 ### Principle 4: Rigorous Automated Verification
-Every aspect of the design system is guarded by tests:
-- WCAG AA contrast ratio computation across all skin/mode pairs (`contrast.test.ts`).
-- Palette ratchet test forbidding raw colors outside the token engine (`paletteRatchet.test.ts`).
+Automated checks cover selected invariants, not every component behavior:
+- Base contrast ratios for selected token pairs across all skin/mode pairs (`contrast.test.ts`).
+- The palette ratchet caps recognized literal hex and numbered utility classes in TypeScript sources; it does not inspect computed colors or every CSS, HTML and asset value (`paletteRatchet.test.ts`).
 - Motion and accessibility tests enforcing reduced-motion overrides and ARIA contracts (`accessibilityMotion.test.tsx`).
 - Schema validation for custom skins (`skinValidator.test.ts`).
 

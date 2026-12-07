@@ -2,9 +2,11 @@
 
 **Scope:** Runtime topology, backend modules, frontend, desktop shell, deployment, and quality gates.
 
+The baseline describes the current `v0.1.0`-based checkout, including unreleased changes on `master`; it does not imply that post-tag changes are part of `v0.1.0`. Accepted target changes are listed separately below.
+
 Cross-references: [Database](DATABASE.md) · [Security](SECURITY.md) · [Frontend](FRONTEND.md) · [API](../API.md) · [Access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matrix) · [Development](../DEVELOPMENT.md) · [Server Lifecycle](LIFECYCLE.md) · [Providers](PROVIDERS.md)
 
-ONX Manager is a single-process FastAPI application for managing Docker-hosted Minecraft servers, with a React SPA and an Electron shell. The route contract covers **219 routes**: **218 HTTP** routes and one WebSocket route (`/ws`). [`scripts/check-route-contract`](../../scripts/check-route-contract) verifies every live route against [`contracts/permissions.yaml`](../../contracts/permissions.yaml).
+ONX Manager is a single-process FastAPI application for managing Docker-hosted Minecraft servers, with a React SPA and an Electron shell. The baseline route inventory covers **219 routes**: **218 HTTP** routes and one WebSocket route (`/ws`). [`scripts/check-route-contract`](../../scripts/check-route-contract) verifies inventory shape against [`contracts/permissions.yaml`](../../contracts/permissions.yaml), not runtime authorization. See [contract ownership](../../contracts/README.md).
 
 ---
 
@@ -36,7 +38,7 @@ flowchart TB
     BUS -.-> EXT
 ```
 
-Clients use HTTP for the REST API and WebSocket for `/ws`. Direct local access uses `http://` and `ws://`; deployments behind a TLS-terminating reverse proxy or tunnel expose the same endpoints as `https://` and `wss://`. The backend binds `127.0.0.1:8000` by default. The Compose frontend Nginx listens on port 80 and forwards `/api/`, `/ws`, and `/health`; TLS is terminated externally.
+Direct local access uses `http://` and `ws://`. An outer TLS-terminating proxy can serve `https://` and `wss://`; Compose itself does not provide TLS. The native backend binds `127.0.0.1:8000` by default. In Compose, Nginx serves the SPA on port 80 and proxies `/api/`, `/ws`, and `/health` to `backend:8000`; the baseline also publishes the backend's port `8000` directly, bypassing Nginx. See [Deployment](../DEPLOYMENT.md) for the exposure risk and ingress guidance.
 
 SQLite is the deployment database (`sqlite+aiosqlite`); see [Database Architecture](DATABASE.md) for configuration and PostgreSQL limitations. Minecraft execution is Docker-only: `DockerProvider` launches hardened containers, and no host `tmux` or Win32 server provider is active. Background work runs through `InProcessQueue` and APScheduler in the same async worker.
 
@@ -94,7 +96,7 @@ backend/app/
 │   ├── plugin/                 # Minecraft plugin/mod marketplace domain
 │   ├── monitoring/             # Docker stats, psutil fallback, persistent RCON
 │   ├── exposure/               # playit.gg, Cloudflare, UPnP exposure
-│   ├── event_store/            # Flat support: hash-chained event persistence
+│   ├── event_store/            # Residual support package; no active event-store write pipeline
 │   ├── shared/                 # Flat support: shared domain primitives
 │   └── storage/                # Flat support: local/S3 storage adapters
 ├── services/
@@ -196,7 +198,7 @@ Traversal uses `open_safe_path_fd` with descriptor-relative, no-follow semantics
 - non-root container UID/GID
 - a single `/data` bind mount
 
-`ResourceBudgetService` performs profile-aware host RAM/CPU admission (local desktop vs VPS server), preventing overcommit before a container starts.
+`ResourceBudgetService` checks profile-aware host RAM/CPU before container start; it does not provide shared per-device peak disk reservations or complete cgroup headroom accounting.
 
 `FilesystemReconciliationService` treats the filesystem as the source of truth and runs the pipeline methods `_scan_filesystem`, `_build_plan`, and `_execute_plan`. It supports dry-run planning, identity repair, write-ahead identity writes, and startup/refresh reconciliation.
 
@@ -228,8 +230,8 @@ Key capabilities:
 
 - Native Git repositories and worktrees under host-state.
 - Clean Export builds a deterministic staged `/data` tree with `.onx-complete.json`.
-- Journaled atomic swap (`renameat2(RENAME_EXCHANGE)` or journaled `live → live.prev` / `staging → live`) with startup recovery.
-- Triad rollback across Class A+B files, Class-C snapshots, and Class-E paths, using the pinned pre-upgrade backup when Class-E restoration is required; the health gate can trigger rollback automatically.
+- Refresh uses a directory exchange when available or two journaled renames (`live → live.prev`, then `staging → live`); startup recovery does not cover every manual-restore journal.
+- Triad rollback spans Class A+B files, Class-C snapshots, and Class-E paths using the relevant pre-upgrade backup for Class E. A health-gate failure can trigger rollback; a job ID or recorded phase alone does not prove that the previous generation is recoverable.
 - Isolated branch runtimes via `BranchRuntimeService`, with atomic port-set allocation, ephemeral Class-C overlays, and stale-runtime reconciliation.
 - Quiescent `DataTemplates` with a 60-second cap on RCON `save-off` and startup `save-on` recovery.
 - Structured 3-way merge for YAML/TOML/JSON/Properties plus `diff3` (`merge_engine.py`).
@@ -280,7 +282,7 @@ The `operations` module provides the shared long-running task model:
 - WebSocket projection streams step/log state into the frontend `OperationDrawer` and `OperationStepper`.
 - Tracked Refresh/Rollback operations verify local CAS/LEC state, expose ordered steps, and accept `run_health_gate` (default `true`).
 - Change Version and modpack installs run as tracked operations. Live Change Version exposes six stages, with `BACKUP_AND_MERGE` before file staging; branch-only upgrades use a shorter path.
-- Cancellation, retry, idempotency, and terminal-state recovery are handled by the operations subsystem.
+- The subsystem tracks cancellation requests, retry, idempotency, and startup reconciliation. A `202` or WebSocket progress message is not a terminal outcome; query operation details over REST.
 
 ### Monitoring & Persistent RCON
 
@@ -334,7 +336,7 @@ See [Frontend Architecture](FRONTEND.md) for component-level detail.
 - `connectionsStore.js` — saved remote connections, last connection mode, and Local Panel auto-start preference.
 - `launcher.html` / `launcher.js` — Local Panel and Remote VPS chooser, startup/stop controls, and crash recovery.
 
-The desktop app can run a local supervised backend with `ONX_DEPLOYMENT_PROFILE=local`, or connect to a remote VPS panel without duplicating frontend code. Privileged IPC handlers reject non-launcher origins. See [ADR-0018](../decisions/0018-electron-desktop-shell-and-supervision.md) for desktop supervision and crash recovery.
+The desktop app can supervise a backend with `ONX_DEPLOYMENT_PROFILE=local`, or connect to a remote VPS without duplicating frontend code. Privileged IPC invokes have launcher URL checks; the baseline still shares the window, preload, and profile. See [ADR-0018](../decisions/0018-electron-desktop-shell-and-supervision.md).
 
 ---
 
@@ -371,6 +373,10 @@ See the [Testing Guide](../testing.md#quality-gates) for the six repository gate
 
 See the [ADR index](../decisions/README.md) for decisions, their status, and links to the full records.
 
+## Accepted v0.1.1 target — pending implementation
+
+See the [public roadmap](../roadmap/v0.1.1.md) for sequencing and exit evidence. The architecture changes are recorded in [ADR-0021: Transactional Recovery](../decisions/0021-transactional-recovery-and-fail-closed-liveness.md) (Waves 0–3), [ADR-0022: Cookie Sessions and WS Tickets](../decisions/0022-cookie-sessions-csrf-and-ws-tickets.md) (Wave 1), and [ADR-0023: HTTPS Ingress and Async Operations](../decisions/0023-https-ingress-private-api-and-async-operations.md) (Waves 0 and 3).
+
 ---
 
 ## Legacy & Residual Components
@@ -379,4 +385,4 @@ See the [ADR index](../decisions/README.md) for decisions, their status, and lin
 - **Removed queue stack:** the unused Arq/Redis queue and `aredis` dependency are gone; `InProcessQueue` is the only task queue ([ADR-0004](../decisions/0004-in-process-task-queue.md)).
 - **Removed Promote flow:** `PromoteCommitHandler` was replaced by Clean Export + Live Refresh; atomic write primitives remain ([ADR-0011](../decisions/0011-host-state-isolation-and-journaled-swap.md)).
 - **Residual safety code:** `reconcile_orphans` retains legacy `tmux`/`/proc` ownership checks as fail-safe cleanup paths.
-- **Standalone plugin SDK:** `backend/plugins/sdk` is a plugin-side stdio JSON-RPC SDK. ONX Manager does not ship a host-side subprocess supervisor or Unix-socket bridge for it.
+- **Dormant standalone plugin SDK:** `backend/plugins/sdk` is a plugin-side stdio JSON-RPC SDK with no host-side runtime bridge. It is distinct from Minecraft plugins.

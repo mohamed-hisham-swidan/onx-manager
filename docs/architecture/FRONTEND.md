@@ -129,7 +129,7 @@ Default options: `staleTime: 10s`, `retry: 1`, `refetchOnWindowFocus: false`.
 Zustand stores expose selectors so components can subscribe to the state they use:
 
 - **`authStore`** (`frontend/src/stores/authStore.ts`) — Access token, refresh token, and auth state. Persists both tokens in `localStorage` under `onx_auth`, not in HttpOnly cookies; XSS in the panel origin can read them.
-- **`uiStore`** (`frontend/src/stores/uiStore.ts`) — Theme (`light`/`dark`), curated skin engine (6 skins / 12 palettes), accent swatch, corner style (`rounded`/`sharp`), and density mode (`comfortable`/`compact`). These preferences persist in `localStorage` under `onx_theme`, `onx_skin`, `onx_accent`, `onx_corner_style`, and `onx_density`, respectively. The store also tracks sidebar state and respects `prefers-color-scheme`.
+- **`uiStore`** (`frontend/src/stores/uiStore.ts`) — Mode, six skins (12 base palettes), accent, corners and shell state. Appearance preferences persist as `onx_theme`, `onx_skin`, `onx_accent` and `onx_corner_style`; density is composition guidance, not a stored setting. The inline HTML initializer writes dark on first visit before the TypeScript initializer runs; account for it when adding CSP. See [skin initialization](../design/SKINS.md#pre-paint-initialization-flicker-prevention).
 - **`wsStore`** (`frontend/src/stores/wsStore.ts`) — WebSocket `connectionState` and `connected` boolean.
 - **`activityStore`** (`frontend/src/stores/activityStore.ts`) — Server activity stream and notification logs.
 - **`lastUsedServerStore`** (`frontend/src/stores/lastUsedServerStore.ts`) — Remembers the active server context for marketplace searches and versioning.
@@ -154,9 +154,9 @@ Forms use controlled React inputs and submit through the API client, often via T
 | `/` (index) | `AppShell` → `DashboardPage` | Overview cards (total/online/offline), recent servers, alerts |
 | `/servers` | `AppShell` → `ServersPage` | Server list table, inline create, start/stop/delete |
 | `/servers/create` | `AppShell` → `CreateServerPage` | Server creation, including a dedicated Modpack path |
-| `/servers/import` | `AppShell` → `ImportServerPage` | Import existing server from filesystem |
+| `/servers/import` | `AppShell` → `ImportServerPage` | Import a ZIP into a Simple server |
 | `/servers/:serverId` | `ServerShell` → `ServerDetailPage` | Server overview, console, live metrics, action buttons |
-| `/servers/:serverId/console` | `ServerShell` → `ServerDetailPage` | Direct link to server console tab |
+| `/servers/:serverId/console` | `ServerShell` → `ServerDetailPage` | Same page as the server index, with an explicit Console permission guard |
 | `/servers/:serverId/files` | `ServerShell` → `ServerFilesPage` | File browser (list/content/edit/delete/upload/mkdir) |
 | `/servers/:serverId/network` | `ServerShell` → `ServerExposurePage` | Network tunnels & port exposure (Playit/Cloudflare) |
 | `/servers/:serverId/mods` | `ServerShell` → `ServerModsPage` | Mod management |
@@ -167,9 +167,11 @@ Forms use controlled React inputs and submit through the API client, often via T
 | `/backups` | `AppShell` → `BackupListPage` | Backup table, create/restore/schedule |
 | `/plugins` | `AppShell` → `PluginListPage` | Global plugin view, install/enable/disable |
 | `/plugins/marketplace` | `AppShell` → `PluginMarketplacePage` | Modrinth catalog: Plugins, Mods, and Modpacks |
-| `/plugins/marketplace/:projectId` | `AppShell` → `PluginDetailPage` | Project details, versions, compatible add-on installs, or modpack install into a new server |
+| `/plugins/marketplace/:projectId` | `AppShell` → `PluginDetailPage` | Project details and JAR installation; the Modpack detail handoff is incomplete |
 | `/marketplace` | `AppShell` → `PluginMarketplacePage` | Alias for `/plugins/marketplace` |
 | `/marketplace/:projectId` | `AppShell` → `PluginDetailPage` | Alias for `/plugins/marketplace/:projectId` |
+| `/servers/:serverId/{mods,plugins}/marketplace` | `ServerShell` → `PluginMarketplacePage` | Type-locked scoped catalog; requires add-on management |
+| `/servers/:serverId/{mods,plugins}/marketplace/:projectId` | `ServerShell` → `PluginDetailPage` | Scoped detail admits viewers; scoped recommendation APIs can still require management |
 | `/settings` | `AppShell` → `SettingsPage` | Global application settings, access mode, invitations |
 | `/settings/api-keys` | `AppShell` → `ApiKeysPage` | API key management |
 | `*` | `AppShell` → `NotFoundPage` | 404 catch-all error page |
@@ -178,24 +180,30 @@ Forms use controlled React inputs and submit through the API client, often via T
 
 `AuthGuard` allows protected routes without a JWT in `local_zero_login` mode. Otherwise it uses the authenticated state, attempting refresh when a refresh token is available before redirecting to `/login`. `RequirePermission` gates UI routes; the backend independently authorizes requests. See the [access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matrix).
 
+`ServerShell` resolves URL or persisted branch context for Advanced servers. Working branches are not independent servers; catalog, installed inventory, files and runtime operations can use different scopes. Scoped Marketplace keeps branch for installed state and submission but does not pass it into search and recommendation requests today. See [Marketplace](plugins-and-marketplace.md#4-frontend). The Files route admits log viewers, but its current page/query checks still require Files access.
+
+**D13/D16 target:** replace browser token storage with coordinated, revocable cookie sessions; require explicit Login after successful remote bootstrap rather than issuing credentials that race the guard. See [ADR-0022](../decisions/0022-cookie-sessions-csrf-and-ws-tickets.md).
+
 Exposure controls can prompt for Owner credentials when the backend returns `403 PASSWORD_REQUIRED_FOR_EXPOSURE`.
 
 For token-based setup, see [where to retrieve the setup token](../DEPLOYMENT.md#one-time-setup-token), including the Compose service name.
 
 ### UI Conventions
 
-- **Loading**: Skeleton screens (`Skeleton.tsx`, `TableSkeleton`) — no spinners
+- **Loading**: Skeleton components and route-specific spinner/status states coexist.
 - **Empty**: Helpful message + suggested action (`EmptyState` in `components/ui/States.tsx`)
 - **Error**: Error message + retry button (`ErrorBoundary.tsx`)
 - **Mutations**: Toast on success/failure (via TanStack Query callbacks)
 - **Routine confirmations**: `<InlineConfirmButton>` changes to **Sure?** on the first click and executes on the second. Use it for Stop, add-on Uninstall, and backup schedule deletion.
 - **Lifecycle wizards**: Change Version and Install Modpack share `LifecycleWizardModal` on top of `<Modal>`. `<ModpackSourcePicker>` is shared by Install Modpack and Create Server for Modrinth browsing and local archive drops.
-- **Responsive**: Sidebar collapses on mobile (`ml-56` ↔ `ml-0`)
-- **Theme**: Dark/light toggle persisted in localStorage, respects system preference
+- **Responsive**: Fleet and contextual server navigation replace one another. Desktop fleet navigation resizes, but the current `AppShell` custom property can leave the main inset stale; mobile has an off-canvas sidebar.
+- **Theme**: See the stored preferences and first-paint behavior above.
 
 ### Unified Console
 
 Live and branch targets share `ServerConsole`. **Clear** advances the visible-log boundary without deleting history; **Show All Logs** restores it. **Copy** and **Download** use the active filters on the current stream.
+
+The shipped Console has a wide-screen vitals rail; the operation drawer reserves desktop width and may collapse the left nav. The [D08 terminal-first target](../design/TEMPLATES.md#2-server-console--live-overview-template) reverses that priority: full available terminal width by default at 1366px, dockable vitals, pinned identity/branch/power/readiness and a non-reflowing Inbox. Navigation-only search and profiling precede virtualization.
 
 ## WebSocket Integration
 
@@ -215,10 +223,12 @@ The manager connects for JWT-authenticated or eligible local zero-login sessions
 - Connects to `/ws` with `?token=<access-jwt>` for JWT sessions, or without a token for local zero-login. Use `wss://` remotely and keep the query credential out of [upgrade logs and traces](../API.md#websocket-protocol).
 - Auto-reconnect with exponential backoff: base 1s, max 30s, max 10 retries
 - 30-second ping interval for keepalive
-- `auth_expired` server message triggers immediate disconnect
+- `auth_expired` destroys the current socket client; ordinary transport closure can reconnect, reread credentials and resubscribe.
 - Message queue flushes on reconnect
 - Channel subscriptions automatically re-sent on reconnect
 - Binary type set to `arraybuffer` for binary frame support
+
+The client exposes in-band access JWT renewal, but ordinary HTTP rotation is not wired into it and may leave HTTP working while live updates stop. Initial and reconnected views also use REST fetches; WebSocket delivery is not proof of operation completion. **D15 target:** obtain a fresh one-use ticket on reconnect and recover authoritative operation state via REST, independently of Console delivery. See [ADR-0022](../decisions/0022-cookie-sessions-csrf-and-ws-tickets.md).
 
 ### Message Protocol
 

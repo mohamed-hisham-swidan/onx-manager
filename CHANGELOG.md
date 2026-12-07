@@ -35,7 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.0] - 2026-11-26
 
-Initial public release of **ONX Manager**.
+Tagged `v0.1.0` baseline. The first public release milestone is [`v0.1.1`](docs/roadmap/v0.1.1.md).
 
 ### Added
 
@@ -54,7 +54,7 @@ Initial public release of **ONX Manager**.
 - **Sandboxed File & Log Manager**: Directory browsing, live-state inspection, syntax-highlighted editor, upload/download, and strict symlink/path-traversal protection.
 - **Encrypted Backups & Visual Scheduling**: Local snapshots and chunked AES-256-GCM envelope-encrypted archives with SHA-256 verification, upgrade-pinned delete protection, local or S3-compatible storage, and a visual schedule picker.
 - **Network Exposure**: Built-in **Playit.gg** tunnel management (clearing stale tunnel IDs on disable and ignoring deleted-server orphan rows when computing agent desired state), **Cloudflare Named & Quick Tunnels** (with auto-provisioned portable `cloudflared`), **UPnP** port forwarding with CGNAT detection, companion ports (Voice Chat, Geyser, Dynmap), per-branch exposure isolation, and SSRF-safe live Minecraft SLP reachability probing.
-- **Security & Zero-Trust Access Control (RBAC v2)**: Username-based GUI `/setup` (`LOCAL` or invite-only `GLOBAL`), passwordless loopback `local` desktop mode with fail-closed password gating before external tunnels or `0.0.0.0` binding, RS256 JWT, Argon2id passwords, scoped `onx_` API keys, 4-tier RBAC (`owner`, `admin`, `server_admin`, `viewer`) with per-user permission overrides (`denied_permissions`) and multi-server invites, verified across **219 live routes** (`contracts/permissions.yaml`).
+- **Security & Zero-Trust Access Control (RBAC v2)**: Username-based GUI `/setup` (`LOCAL` or invite-only `GLOBAL`), passwordless loopback `local` desktop mode with password gating before external tunnels or `0.0.0.0` binding, RS256 JWT, Argon2id passwords, scoped `mcs_` API keys, and 4-tier RBAC (`owner`, `admin`, `server_admin`, `viewer`) with per-user permission overrides (`denied_permissions`) and multi-server invites. The route contract inventories **219 live routes**; it does not by itself verify authorization behavior.
 - **Frontend Web Panel & Electron Desktop App**:
   - React 19 + TypeScript 5.5 + Tailwind CSS v4 SPA with semantic design tokens, multi-skin theming with WCAG AA contrast checks, app-wide fast search, root `<ErrorBoundary>` isolation, and unified `AppShell` / `ServerShell` navigation.
   - Lightweight Electron desktop shell (`desktop/`) with launcher-scoped IPC security, native edit context menu, Local backend auto-supervision (`uvicorn --loop asyncio` for Linux/systemd DNS stability and automatic fallback to `launcher.html` on unexpected backend crashes), and Remote VPS switcher (`Ctrl+Shift+K`).

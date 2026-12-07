@@ -11,7 +11,7 @@
 | [Testing Guide](testing.md) | Backend, frontend, and desktop test suites and the six CI quality gates. |
 | [REST & WebSocket API](API.md) | 218 live HTTP routes and the `/ws` WebSocket protocol. |
 | [Versioning Policy](VERSIONING.md) | SemVer 2.0.0 rules, single source of truth (`0.1.0`), and fail-closed DB compatibility floor (`b1e2100000035`). |
-| [Roadmap](roadmap/README.md) | Public roadmap hub: release index and tentative `v0.1.1` milestone. |
+| [Roadmap](roadmap/README.md) | Public release index and the accepted, unshipped `v0.1.1` milestone. |
 
 ---
 
@@ -35,6 +35,7 @@
 
 | Document | Purpose |
 |---|---|
-| [Architecture Decision Records](decisions/README.md) | Index of ADRs `0001`–`0020`, including [Opt-in World Rehearsal and Chunk Error Scanning](decisions/0020-opt-in-world-rehearsal-and-chunk-error-scanning.md). |
+| [Architecture Decision Records](decisions/README.md) | Index of ADRs `0001`–`0023`; wave labels distinguish accepted targets from the current baseline. |
+| [Contract Ownership](../contracts/README.md) | CI-enforced route inventory vs. legacy or unenforced specifications. |
 | [Forensic Findings Archive](findings/README.md) | Permanent root-cause records of verified live runtime incidents. |
 | [Contributing & Governance](../.github/CONTRIBUTING.md) | Development workflow, quality gates, and project decision/PR process. |

@@ -3,11 +3,11 @@
 ## Prerequisites
 
 - **Python** 3.12 (exact; 3.13/3.14 are not supported by the installer)
-- **Node.js 22 LTS recommended** (use `22.13.0` or later in the 22.x line for tests). Tailwind v4 Oxide requires `>=20` for builds; locked frontend test dependencies require `^20.19.0 || ^22.13.0 || >=24.0.0`.
+- **Node.js 22.13+ within 22.x recommended.** The current native installer probes major `>=20` for builds, but the locked frontend test dependencies require `^20.19.0 || ^22.13.0 || >=24.0.0`. On the 20.x line use 20.19 or newer; do not treat a major-only probe as a test compatibility check.
 - **SQLite** — the supported development and deployment database. See [Database Architecture](architecture/DATABASE.md) for PostgreSQL limitations.
 - **Git**
 
-The `v0.1.0` installers skip portable Node 22 provisioning whenever they detect system Node `>=18`. They do not replace Node 18, 19, 20.0–20.18, 21, or 23; install a compatible Node version yourself.
+The `v0.1.0` installers accept system Node major `>=18` with npm and may skip portable Node 22 on an incompatible version. The current Windows developer helper also probes major 18; install a compatible version yourself.
 
 ## Quick Start (Automated)
 
@@ -54,6 +54,8 @@ mkdir -p backend/data
 
 These commands use the default SQLite database. For a different SQLite path, set `ONX_DATABASE_URL` for both Alembic and the backend. The root `.env.example` uses a container path; do not copy its database URL into a native setup.
 
+Python dependencies currently install from `backend/requirements-dev.txt` plus the editable package; Docker and the native installers use the runtime requirements. Native `uv pip` is a pip-compatible installer, not a `uv sync` workflow. There is no consumed `uv.lock`; don't add one unless install/build/CI will use it.
+
 ### Frontend
 
 ```bash
@@ -77,9 +79,10 @@ cd frontend && npm run dev
 ### Local Process Preflight
 
 Use `scripts/preflight.sh` on Linux to inspect panel processes and clean up stale
-project-owned duplicates. The Windows helper `scripts/start.ps1` runs
-`scripts/preflight.py` before handing off to the launcher. Normal preflight
-preserves healthy services; force cleanup is for an intentional stop or restart.
+project-owned duplicates. It can terminate processes and change local process
+state; it is not a read-only diagnostic. The Windows helper `scripts/start.ps1`
+runs `scripts/preflight.py` before launching. Normal preflight preserves healthy
+services; force cleanup is for an intentional stop or restart.
 
 Launcher port preference is `ONX_BACKEND_PORT`, legacy `MCS_BACKEND_PORT`, then
 `backend_port` in `.onx/config.json`, then `8000`. If the launcher selects a
@@ -168,7 +171,7 @@ See the [Testing Guide](testing.md) for test commands, isolation, and CI quality
 
 ## Docker Development
 
-For a panel-only build, run `docker compose up --build` from the root. To run Minecraft servers with the panel containerized, follow the [DooD deployment guide](DEPLOYMENT.md#option-2-docker-compose-with-dood) for the persistent `.env` setting and the Docker socket warning.
+For a panel-only build, run `docker compose up --build` from the root. Open the frontend publish (`http://localhost/` by default), not `:8000`, which is the separately published raw API in the current stack. Use `docker compose logs backend`; `onx-backend` is the container name. See [DooD deployment](DEPLOYMENT.md#option-2-docker-compose-with-dood) for Minecraft containers, persistent host paths and the socket warning.
 
 ## Module Structure
 
@@ -176,7 +179,7 @@ The 10 layered bounded contexts organize domain code, application handlers, and 
 
 ## Debugging Tips
 
-- **Database lock errors**: Run `scripts/preflight.sh` to kill stale processes
+- **Database lock errors**: Check process status for duplicate backends before running [preflight cleanup](#local-process-preflight).
 - **WebSocket not connecting**: Vite proxies `/ws` to `ONX_BACKEND_PORT`, defaulting to `8000`. If running Vite manually with a launcher-selected fallback port, set `ONX_BACKEND_PORT` to the active port from `.onx/backend.port`.
 - **Migration conflicts**: `alembic merge` to resolve branch points
 - **401 on API calls**: Check auth store — tokens expire after 15 minutes; refresh is automatic but requires a valid refresh token

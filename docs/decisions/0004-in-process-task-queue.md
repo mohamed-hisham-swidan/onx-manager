@@ -17,3 +17,7 @@ Scheduled work must run on a single host without requiring a separate broker or 
 
 - A single backend is enough to schedule and run jobs.
 - Restart recovery does not resume interrupted work mid-execution. The in-memory event failure queue does not survive a restart.
+
+## Current Baseline: Lifecycle Operations
+
+The separate in-process operation engine persists operation and step timing, emits progress, and reconciles interrupted operations on startup. It marks interrupted execution failed rather than assuming that effects rolled back; queued work is purged by default with explicit redispatch policy. [ADR-0023](0023-https-ingress-private-api-and-async-operations.md) schedules durable fencing and workload-specific replay.

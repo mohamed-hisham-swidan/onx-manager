@@ -21,6 +21,7 @@ Running it on every branch boot would create four problems:
 - Offer `force_upgrade_world` as an opt-in, one-shot pre-pass in Advanced Mode `prepare-test`, only for forward Minecraft upgrades (`target_mc > source_mc`). Check for at least `1.15 × world size + 256 MiB` of free space before launching Docker.
 - Run the pre-pass in a disposable container with no public ports and no restart policy; remove it on completion. Pass `--forceUpgrade` as a trailing server argument after `nogui`, never in JVM flags, lockfiles, `launch_config`, or a reusable branch container.
 - Inspect the full conversion log before accepting the result. Any chunk, region, or DFU error fails the rehearsal even if Minecraft printed `Done` or exited with code `0`. Remove the disposable export on failure.
+- Tie regular branch readiness to the current Docker start epoch. Report isolated test logs read-only under the selected server, branch and test identity; a passing test or accessible log does not prove the live world was captured or restored.
 
 ## Consequences
 
@@ -30,3 +31,5 @@ Running it on every branch boot would create four problems:
 ## Related
 
 [ADR-0015: Upgrade Health Checks and Portable Sandboxes](0015-upgrade-health-gate-and-portable-sandboxes.md) and [ADR-0010: Simple and Advanced Server Modes](0010-simple-vs-advanced-mode.md).
+
+Restore and backup proof are a separate scheduled decision in [ADR-0021](0021-transactional-recovery-and-fail-closed-liveness.md).

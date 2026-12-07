@@ -1,12 +1,12 @@
 # REST & WebSocket API Reference
 
-**Base URL:** `/api/v1` on the panel's origin (through Nginx on port 80 in the bundled Compose deployment). Direct `http://<host>:8000/api/v1` bypasses the proxy; restrict that port with a firewall or publish it on loopback only.  
+**Base URL:** `/api/v1` on the panel's origin. Use the [protected panel origin](DEPLOYMENT.md#remote-panel-ingress) remotely. The current Compose `:8000` publish is the raw API, not the SPA, and bypasses the bundled proxy.
 **Content-Type:** `application/json` (responses and mutating requests, except `multipart/form-data` uploads)  
 **Auth:** `Authorization: Bearer <jwt>` or `Authorization: Bearer <api_key>` — see [Authentication](#authentication)
 
 > Cross-references: [Architecture](architecture/ARCHITECTURE.md), [Security](architecture/SECURITY.md), [Frontend](architecture/FRONTEND.md), [Deployment Guide](DEPLOYMENT.md)
 >
-> Maintained against the live FastAPI routers (`backend/app/api/v1/routers/`) and verified against [`../contracts/permissions.yaml`](../contracts/permissions.yaml) (**v1.6**, **219 contract routes**: **218 HTTP** + **1 WebSocket `/ws`** via `./scripts/check-route-contract`).
+> FastAPI routers and schemas are authoritative for behavior. The [repository contract inventory](../contracts/README.md) checks 218 HTTP method/path pairs and one WebSocket route against the live router and dependency shape; it does not validate the full authorization behavior.
 >
 > Router modules (20): `activity`, `auth`, `backups`, `conversion`, `exposure`, `files`, `health`, `invites`, `marketplace`, `modpacks_upgrades`, `monitoring`, `operations`, `plugins`, `schedules`, `servers`, `settings`, `setup`, `software`, `users`, `versioning`.
 
@@ -55,9 +55,9 @@ Authorization: Bearer <api_key>
 
 **JWTs** are RS256-signed (`alg: RS256`, `kid` header). Access tokens expire after 15 minutes (`exp: 900s`) and include `sub`, `roles`, `permissions`, and `scope` claims. Public keys are published at `GET /.well-known/jwks.json`. The RSA keypair is auto-generated on first boot unless `ONX_JWT_PRIVATE_KEY` / `ONX_JWT_PRIVATE_KEY_PATH` (or legacy `MCS_*`) are set (see [Environment Variables](DEPLOYMENT.md#environment-variables)).
 
-**API keys** are generated with `mcs_`; authentication accepts both `onx_` and `mcs_`. Generating `onx_` keys is tentative for v0.1.1. Keys are stored hashed, carry their own permissions, and are shown in plaintext only on creation.
+**API keys** are currently generated with `mcs_`; authentication accepts both `onx_` and `mcs_`. Keys are stored hashed, carry their own permissions, and are shown in plaintext only on creation. The planned first-public-release cutover is `onx_` only, with consistent enforcement of the presented credential's scopes. Do not treat that tightening as shipped.
 
-The web UI persists access and refresh tokens in `localStorage` (`onx_auth`), not HttpOnly cookies. Scripts running in the panel origin (including via XSS) can read them.
+The current web UI persists access and refresh tokens in `localStorage` (`onx_auth`), not HttpOnly cookies. Scripts running in the panel origin can read them. Browser cookie sessions and short-lived WebSocket tickets are planned; the current interface still uses bearer tokens and the WebSocket query credential described below.
 
 ### Scope of authentication
 
@@ -96,12 +96,12 @@ The WebSocket endpoint checks the same local eligibility when no token is suppli
 
 Canonical roles: `owner`, `admin`, `server_admin`, `viewer`. Legacy `dev` maps to `server_admin`; `member` resolves to `server_admin` if the live context shows an administrative membership or server ownership, otherwise `viewer`. Per-user `denied_permissions` constrain non-admin capabilities.
 
-Authorization is enforced at route dependencies in two forms:
+Authorization is enforced by application dependencies, middleware and handler-specific checks. The main permission dependencies are:
 
 1. **Global permissions** (`require_permission(...)`): checks effective permissions such as `server:create`, `user:write`, or `settings:read`, with an `admin:full` bypass. Dedicated role guards apply to admin/Owner and Owner-only routes.
 2. **Server-scoped RBAC** (`require_server_permission(...)` and resource-specific guards): resolves the target server, rejects conflicting IDs with `400`, and checks live roles, membership, `owner_id`, capability denials, and all-server assignment. A general read claim is not fleet-wide access.
 
-Ten [contract](../contracts/permissions.yaml) entries are marked `missing` because they lack a declarative permission dependency. They still authenticate and apply the account, role, or scope checks below: logout, current profile, own API keys, user detail, servers, backups, alerts, health dashboard, schedules, and host resources.
+Ten [contract](../contracts/permissions.yaml) entries are marked `missing` because they lack a recognized declarative permission dependency. They still authenticate; specific account, role, and scope checks can be inline or in shared code. The inventory alone does not prove those checks are complete.
 
 ### 401 vs 403
 
@@ -837,6 +837,7 @@ Defined directly on `FastAPI` in `backend/app/main.py`:
 - **Framing:** Client sends text JSON; server sends binary UTF-8 JSON. The outgoing serializer limits payloads to 256 KiB.
 - **Limits:** 50 channel subscriptions and 50 messages per second per connection (`RATE_LIMITED` when exceeded).
 - **Token lifetime:** See [WebSocket token lifetime](architecture/SECURITY.md#websocket-token-lifetime) for JWT expiry, the no-`exp` fallback, and the local zero-login session window.
+- **Browser limitation:** The protocol supports in-band renewal, but the current web client disconnects on `auth_expired` and does not automatically renew or recover that socket merely because REST refresh succeeded. Ordinary transport closes are retried separately. Do not treat continuing REST requests as proof that console or operation streams are live.
 
 ### Client → server messages
 

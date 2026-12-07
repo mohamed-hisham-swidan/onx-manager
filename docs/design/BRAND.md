@@ -2,24 +2,18 @@
 
 ## 1. Brand Mark & Wordmark
 
-### The Vortex Swirl Mark
-The ONX Manager brand mark is an abstract geometric vortex representing centralized orchestration, dynamic event flow, and server lifecycle convergence.
-
-- **Geometry**: Constructed from two reciprocal logarithmic spiral arms rotating around a core singularity node with 4 orbital data points.
-- **Form**: Pure mathematical SVG curves. Scalable from 16px favicon up to billboards without loss of clarity.
-- **Coloration**:
-  - Themed adaptively through semantic tokens (`var(--accent-primary)`, `var(--border-focus)`, `var(--text-accent)`).
-  - Responsive to runtime skins, such as ice cyan in Midnight Nord (Azure) and cobalt in Obsidian Graphite.
-  - Supports strict `monochrome` mode via `fill="currentColor"` and `stroke="currentColor"`.
+### The X-and-Ring Mark
+The shipped ONX Manager mark is authoritative: two diagonal strokes and a central ring in a rounded square. `BrandLogo` renders the SVG with `--brand-mark-1` and `--brand-mark-2`; the source SVG, static favicon and desktop asset share the geometry. Static assets use a fixed palette, and the web component has no monochrome prop.
 
 ### The Wordmark
-- **"ONX"**: Bold, geometric, uppercase, tight tracking, `font-black text-text-primary`.
-- **"Manager"**: Clean, geometric, light weight, open tracking, `font-light text-text-secondary`.
+- **ONX** uses bold uppercase lettering with wider tracking; **Manager** is smaller and lower-opacity. Both use `--brand-ink`.
 
 ### Permitted Lockups
-1. **Full Lockup (`variant="full"`)**: Vortex mark preceding the "ONX Manager" typography. Used in TopBar, authentication headers, and splash screens.
-2. **Mark Only (`variant="mark"`)**: Solo vortex mark. Used in collapsed sidebars, browser favicon, and compact avatars.
+1. **Full Lockup (`variant="full"`)**: Mark and wordmark; used in the TopBar, authentication and splash.
+2. **Mark Only (`variant="mark"`)**: X-and-ring without text.
 3. **Wordmark Only (`variant="wordmark"`)**: Pure typographical wordmark for dense inline text contexts.
+
+**D09 target, not shipped:** use one visual identity across Login, Register, Setup, Invite and the Electron launcher. Lead with the mark, keep optional original voxel art subordinate, and keep the launcher’s connection and startup states legible in the shared visual language. Today the launcher uses its own fixed-dark palette; public Login/Register do not yet render the required disclaimer.
 
 ---
 
@@ -37,9 +31,9 @@ ONX Manager is built for the Minecraft server ecosystem, but **must never infrin
 - **NO Redstone wire, TNT, or potion graphics**
 
 ### Permitted Abstract Voxel Design Rules
-1. **Grid-Aligned Rectangles**: All voxel art is composed of pure crisp rectangles or isometric rhombi (`shapeRendering="crispEdges"`).
+1. **Grid-Aligned Forms**: Prefer crisp rectangles and isometric rhombi for voxel geometry; supporting SVG lines or shadows may complete the composition.
 2. **Abstract Topography & Strata**: Geometric ridges, floating island silhouettes, and tiered data spires.
-3. **Token Palette Shading**: Voxels are rendered with opacity gradients (`0.10` to `0.80`) over `currentColor` and accent tokens, adapting cleanly to Graphite Dark, Azure, and Light modes.
+3. **Token Palette Shading**: Use foreground and accent tokens for theme-aware artwork. The shipped `VoxelBanner` variants are used in authentication, not as a general workspace background.
 
 ---
 

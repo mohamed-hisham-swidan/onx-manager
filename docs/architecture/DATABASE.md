@@ -86,7 +86,7 @@ Serializes concurrent lifecycle operations for each server, including starts, st
 | `checksum` | `String(64)` | SHA-256 |
 | `storage_path` | `String(512)` | Filesystem or remote path |
 
-`backup_policies` — schedule, retention days, encryption toggle, max backups per server.
+`backup_policies` defines per-server policy fields in the schema, but it is reserved: the active schedule API uses `cron_jobs`. That row's `last_run_at` records dispatch, not backup completion. Use the task and backup-job records to distinguish queued work, failed capture and completed artifacts.
 
 ### Users & Auth
 
@@ -118,7 +118,7 @@ Supporting tables:
 
 `event_store` — `backend/app/modules/event_store/models.py`
 
-The event repository implements append for hash-chained records, but no runtime path calls it. This table is separate from the authentication audit log.
+The event repository implements append for hash-chained records, but no runtime path calls it. This reserved table is not the active authentication audit log, the activity feed, or an operation replay ledger.
 
 | Column | Type | Notes |
 |---|---|---|
@@ -216,8 +216,10 @@ Introduced in `b1e2100000021` for persistent, multi-step asynchronous operation 
 - **`operations`** — Top-level asynchronous operations (e.g. provisioning, test run pipelines).
   - Columns: `id` (PK), `type` (indexed), `target_type`, `target_id`, `actor_id`, `status` (indexed), `idempotency_key`, `current_step_id`, `last_event_seq`, `failure_code`, `error_message`, `cancellation_requested`, `timeout_seconds`, `created_at` (indexed), `started_at`, `finished_at`, `metadata_json`.
   - Indexes / Constraints: `(target_type, target_id)`, unique constraint `(target_type, target_id, idempotency_key)`.
-- **`operation_steps`** — Individual step status and logs within an operation.
-  - Columns: `id` (PK), `operation_id` (FK `operations.id`), `sequence` (int), `name`, `status`, `started_at`, `finished_at`, `error_code`, `error_message`, `result_json`.
+- **`operation_steps`** — Per-step state and progress.
+  - Columns: `id` (PK), `operation_id` (FK `operations.id`), `step_id`, `sequence`, `status`, `progress`, `elapsed_ms`, `message_key`, `safe_to_retry`, `context_json`, `started_at`, `completed_at`. Sequence and step ID are each unique within an operation.
+
+These tables record operation and step state; they are not a durable transaction log for files or container actions. Startup marks interrupted active operations failed, including cancellation requests that had not settled. The default `PURGE` policy fails queued rows; `RE_DISPATCH` preserves them but does not itself enqueue or resume execution. Durable leases, reservation and per-operation recovery are pending under [ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md). Filesystem intent and the corresponding repairable DB projection are pending under [ADR-0021](../decisions/0021-transactional-recovery-and-fail-closed-liveness.md).
 
 ### Exposure Subsystem
 
@@ -243,7 +245,7 @@ Introduced in `b1e2100000001` through `b1e2100000006`:
 | `saga_instances` | Migration-defined, unused at runtime; saga status and progress. The default saga store is in memory. |
 | `saga_steps` | Migration-defined, unused at runtime; per-step index, name, status, error |
 | `task_queue` | Active SQLite-backed task storage and status tracking for `InProcessQueue`; handlers execute in the backend process, without Redis |
-| `cron_jobs` | Scheduled task definitions with cron expressions |
+| `cron_jobs` | Active schedule definitions and dispatch timestamps, distinct from `task_queue` and `backup_jobs` outcomes |
 
 ## Entity-Relationship Summary
 

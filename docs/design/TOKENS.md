@@ -12,14 +12,14 @@ Tokens are organized into functional tiers:
 3. **Borders**: Subtle dividers, default component borders, strong boundaries, and active focus rings.
 4. **Accents**: Brand primary, hover, active, contrast text, and subtle tinted backgrounds.
 5. **Status**: Triplets (text, background, border) for Success, Warning, Danger, and Info states.
-6. **Density**: Padding, row height, and font scale variations for Compact vs. Comfortable modes.
+6. **Density**: Compact and comfortable are composition guidelines, not runtime density tokens.
 7. **Motion**: Durations, standard easing cubic-bezier curves, and reduced-motion zeroing.
 
 ---
 
 ## 2. Surface Hierarchy (The Elevation Ladder)
 
-Surfaces establish visual depth and hierarchy. The elevation ladder guarantees that containers resting on top of other surfaces are visually distinct and readable without reliance on harsh drop-shadows:
+Surfaces describe roles, not a guaranteed luminance step: the shipped light palettes use the same white for cards and elevated surfaces. Establish hierarchy with composition and controlled boundaries as well as color.
 
 | Surface Token | Purpose |
 |---|---|
@@ -35,7 +35,7 @@ Surfaces establish visual depth and hierarchy. The elevation ladder guarantees t
 
 ## 3. Typography & Text Hierarchy
 
-Text tokens are calibrated to satisfy WCAG AA contrast (minimum 4.5:1 against their respective surface backgrounds):
+Normal text targets 4.5:1 against its intended surface. Base palette checks cover selected pairs, not all component states or accent overrides:
 
 | Text Token | Purpose |
 |---|---|
@@ -49,7 +49,7 @@ Text tokens are calibrated to satisfy WCAG AA contrast (minimum 4.5:1 against th
 
 ## 4. Border & Focus System
 
-Borders provide structural boundaries and hierarchy across interface elements. Under the project's border contrast policy, structural borders (`--border-default`, `--border-strong`, `--border-focus`) are guaranteed to meet or exceed WCAG AA non-text contrast (**minimum 3.0:1**) against all primary structural surfaces (`--surface-page`, `--surface-card`, `--surface-elevated`, `--surface-muted`) across all skins and modes:
+Structural boundaries target 3:1 non-text contrast. The base palette test compares default, strong and focus borders against page, card, elevated and muted surfaces; it does not prove the effective contrast of all controls and states:
 
 | Border Token | Purpose | Token Value / Visual Role |
 |---|---|---|
@@ -58,9 +58,9 @@ Borders provide structural boundaries and hierarchy across interface elements. U
 | `--border-strong` | Active state outlines, modal boundaries | 1px high-visibility boundary (>= 3.0:1 against structural surfaces) |
 | `--border-focus` | Keyboard `:focus-visible` ring | 2px solid primary accent with outline offset (>= 3.0:1 against structural surfaces) |
 
-### Contrast Policy Exclusions
-- `--border-subtle` is intentionally excluded from the 3.0:1 threshold because it serves as an unobtrusive, decorative divider; enforcing high contrast would introduce visual clutter.
-- `--surface-hover` and `--surface-active` are excluded as transient interactive states; feedback in these states is delivered via surface luminosity shifts and active depress styling rather than perimeter boundary contrast.
+### Contrast Test Coverage
+- `--border-subtle` is decorative and excluded from structural-border contrast checks. Do not use it as the only boundary needed to identify a control or state.
+- The base test excludes `--surface-hover` and `--surface-active` from structural-border comparisons. This is a test limitation, not an exception for interactive states. The [D09 target](SKINS.md#2-shipped-skins) is to verify effective component contrast across skins, modes and supported accent overrides, including hover, press, selection and focus.
 
 ---
 
@@ -162,9 +162,6 @@ All CSS variables are registered in `@theme` at the top of `src/index.css`:
   --color-terminal-text: var(--terminal-text);
   --color-terminal-cursor: var(--terminal-cursor);
 
-  --spacing-density-card: var(--density-padding-card);
-  --spacing-density-row: var(--density-padding-row);
-  --spacing-density-input: var(--density-height-input);
 }
 ```
 This enables full Tailwind utility classes throughout the app: `bg-surface-card`, `bg-surface-page`, `text-text-primary`, `border-border-default`, `ring-border-focus`.

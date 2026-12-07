@@ -2,6 +2,8 @@
 
 Authentication, authorization, audit, data protection, rate limiting, and session management. See the [permission contract](../../contracts/permissions.yaml) for route mappings and role definitions.
 
+Unless labeled as a target, this guide describes the current `v0.1.0`-based checkout. The `v0.1.1` targets are accepted, not shipped.
+
 ---
 
 ## Authentication
@@ -38,14 +40,14 @@ Both browser tokens are accessible to JavaScript in the panel origin. No HttpOnl
 
 - Opaque 48-byte random tokens stored as SHA-256 hash in the database
 - Each refresh operation revokes the old token and issues a new one
-- DB storage enables immediate revocation — logout endpoint revokes by hash lookup
+- Logout revokes only the matching refresh row for the authenticated user; it does not revoke access JWTs or follow successors.
 - Refresh without a valid token returns HTTP 401
-- One refresh token per session
+- Each replacement has a new seven-day expiry; there is no session family, absolute cap or family-level reuse detection.
 
 ### API Keys
 
 - Generation prefix: `mcs_` (`generate_api_key()` in `backend/app/core/security.py`)
-- Authentication accepts `onx_` and `mcs_`; changing the generation prefix to `onx_` is tentative for v0.1.1.
+- Authentication accepts `onx_` and `mcs_` today. D18 schedules an `onx_`-only cutover in Wave 1, without API-key prefix compatibility.
 - Storage: SHA-256 hash via `hash_api_key()` (`backend/app/core/security.py`) — **unsalted** (not currently salted or peppered)
 - Display: Shown once at creation, never retrievable afterward
 
@@ -90,7 +92,7 @@ database-backed authorization checks (`backend/app/core/authorization.py`).
 **Enforcement points** (all defined in `backend/app/api/deps.py`):
 
 1. `require_permission(...)` checks effective global permissions with an `admin:full` bypass.
-2. `require_server_permission(...)` resolves `server_id` (conflicting values return `400`), then checks live roles, memberships, `owner_id`, capability denials, and all-server assignment. Missing or inaccessible servers may return `404`. A server owner does not bypass an explicit viewer role or capability denials.
+2. `require_server_permission(...)` resolves `server_id` (conflicting values return `400`) and checks live roles, memberships, `owner_id`, capability denials and all-server assignment. Instance Owner/Admin authority takes precedence for valid server actions. For other callers, capability denials take precedence; a global Viewer remains read-only even if listed as `owner_id`. A non-viewer who owns that server can outrank a per-server Viewer membership. Missing or inaccessible servers may return `404`. See [ADR-0012](../decisions/0012-rbac-v2-and-http-ws-authorization.md).
 3. `require_owner()` checks the real Instance Owner in a database-resolved context. In the non-database compatibility path, the `owner` role or canonical `global:*` (legacy `global.*` accepted) can satisfy the guard; `admin:full` alone cannot.
 
 Login and refresh compute global permissions from the assigned role and capability denials. Request-time checks resolve live authorization rather than treating JWT role claims as sufficient.
@@ -100,7 +102,7 @@ The [route contract](../../contracts/permissions.yaml) tracks 219 live routes (2
 > **Ten contract routes marked `missing`.** These use `get_current_user` rather than a declarative route-level permission dependency:
 >
 > - **Self-service and account reads:**
->   `POST /api/v1/auth/logout` (revokes own session), `GET /api/v1/auth/me`
+>   `POST /api/v1/auth/logout` (revokes a supplied matching refresh token), `GET /api/v1/auth/me`
 >   (own profile), `GET /api/v1/auth/api-keys` (filters strictly to the caller's
 >   own non-revoked keys), and `GET /api/v1/users/{user_id}` (in-handler check
 >   allows only `owner`/`admin` or self, returning `403` otherwise).
@@ -210,23 +212,21 @@ See the [access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matr
 Invitation tokens are stored as SHA-256 hashes (`invitations.token_hash`);
 lifecycle status is `ACTIVE` / `USED` / `REVOKED` / `EXPIRED`.
 
-### Local zero-login & fail-closed exposure gate
+### Local zero-login & exposure gate
 
 When the `local` profile is bound to loopback and no Owner password is set, setup status reports `local_zero_login`. The HTTP middleware and WebSocket endpoint only grant local auto-auth when the instance is uninitialized or in `LOCAL` access mode and the request is strictly loopback:
 
 - the client socket address is a loopback IP literal (`127.0.0.0/8` or `::1`);
-- no proxy forwarding headers are present (`X-Forwarded-*`, `Forwarded`, etc.);
-- the `Host` header itself targets loopback (DNS-rebinding defence).
+- none of the checked forwarding headers are present (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`, `X-Client-IP`);
+- a supplied nonblank `Host` must target loopback (DNS-rebinding defense).
 
-Any request that fails one of those checks is treated as remote and must present
-a bearer token. Exposure actions also fail closed: enabling external tunnels or
-setting a non-loopback `panel_bind_host` while passwordless returns
-`403 PASSWORD_REQUIRED_FOR_EXPOSURE`
-(`backend/app/core/exceptions.py`, `backend/app/api/v1/routers/settings.py`).
+The resolver also denies a configured Owner password or known enabled panel exposure. It does not validate the browser's `Origin`, treats a missing/blank `Host` as acceptable, and tolerates an operational error querying exposure state. CORS is not an authorization check for ambient local access or WebSocket upgrades. Product-managed exposure and non-loopback bind setting changes require a local Owner password (`403 PASSWORD_REQUIRED_FOR_EXPOSURE`); this does not police external proxies, firewall changes or independently started listeners. See [ADR-0013](../decisions/0013-local-zero-login-and-exposure-gate.md) for the D12 target.
 
 ### One-time setup token
 
 Fresh installations require a one-time token for `/api/v1/setup/bootstrap` unless the panel is in the `local` profile and bound only to loopback. It expires after 30 minutes by default (configurable, minimum 60 seconds). See [setup token locations](../DEPLOYMENT.md#one-time-setup-token).
+
+The plaintext token is written to a protected local file and emitted at WARN for operator retrieval. Consumption/expiry removes the file on a best-effort basis; it does not remove previously retained logs. Restrict both surfaces.
 
 ### ABAC Context Rules
 
@@ -245,6 +245,7 @@ The live admin/Owner predicate also recognizes a loaded legacy `global.servers.m
 - The access JWT's `exp` sets the connection's authentication deadline. Standard access JWTs expire 15 minutes after issuance, not 15 minutes after connection. A JWT without `exp` uses a one-hour fallback from connection or token refresh.
 - An eligible tokenless `local_zero_login` connection uses a 365-day session window.
 - Clients can send `refresh_token` with a fresh access JWT for the same user to update the deadline; the message does not accept the opaque REST refresh token.
+- Expired connections reject inbound non-refresh messages but existing console broadcasts do not independently enforce this deadline. The frontend disconnects on `auth_expired` and does not currently forward ordinary HTTP token rotation to its existing socket.
 
 ---
 
@@ -301,7 +302,7 @@ There is no audit query endpoint. Server activity views are not a read API for t
 
 ### Persistent key files
 
-Keys can be loaded from `config/` or configured paths. On POSIX the key files are expected to be private; the master KEK permission check does not allow an insecure override.
+Keys can be loaded from `config/` or configured paths. The JWT and backup key helpers attempt to repair overly broad POSIX modes; the master KEK rejects insecure modes, symlinks and nonregular files rather than applying that repair. Windows does not use POSIX mode checks; provision the required KEK explicitly and protect the file and parent directory with service-account ACLs. Private mode bits are not a substitute for protecting the containing directory or volume.
 
 | File | Purpose | Creation |
 |---|---|---|
@@ -309,16 +310,20 @@ Keys can be loaded from `config/` or configured paths. On POSIX the key files ar
 | `backup_encryption_key.bin` | 32-byte AES-256-GCM backup key | Auto-generated and persisted if absent (`backend/app/modules/storage/encryption.py`) |
 | `master_kek.key` (or `ONX_MASTER_KEK_FILE`) | 256-bit master KEK for Class-C/secret vaults and KEK-encrypted Tier 2 archives | See [Master Key and Recovery](../DEPLOYMENT.md#master-key-and-recovery) for provisioning |
 
-Back up both encryption keys: losing the master KEK makes vault snapshots, vault secrets, and KEK-encrypted archives unrecoverable; losing `backup_encryption_key.bin` makes backups encrypted with that key unrecoverable.
+Keep access-controlled offline copies of the independent signing key, backup key and master KEK. Loss of an encryption key can make its artifacts unrecoverable; compromise of the signing key requires an authentication incident response.
 
 ### TLS
 
-TLS is not configured in the shipped Docker Compose stack (the bundled Nginx reverse proxy listens on HTTP port 80). In production environments exposed to public networks, TLS must be terminated externally (e.g. via Cloudflare Tunnel, an external reverse proxy like Caddy/Traefik, or an edge load balancer).
+Shipped Compose serves HTTP through Nginx and publishes a separate HTTP backend port. Use HTTPS/WSS at a trusted edge and restrict backend reachability; the Nginx route masks do not cover direct backend traffic. Canonical HTTPS, private API ingress and a loopback-only diagnostics override are the D11 target under [ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md), not the shipped default.
 
 ### Secrets Management
 
 - Secrets can come from environment variables or protected key files. The CurseForge key can also be set in the UI and stored encrypted in the panel secret vault. `config/settings.yaml` persists live settings; there is no HashiCorp Vault integration.
 - Keep real secret values out of source and documentation. Persist key files and back them up offline.
+
+### Functional outbound traffic
+
+Catalog search, add-on and pack inspection/download contact Modrinth or CurseForge when invoked; pack-side classification can send JAR digests to Modrinth. Provisioning resolves Minecraft and loader versions and downloads runtime assets from upstream distributors. Configured exposure uses playit or Cloudflare, and GitHub integration makes Git/API requests for connected repositories. These flows may disclose search terms, versions or hashes, target/claim metadata or repository details as appropriate to the action. Local metrics and the presence of OpenTelemetry APIs do not establish a remote telemetry destination or prove a universal absence of egress.
 
 ---
 
@@ -341,8 +346,8 @@ There are no `X-RateLimit-*` headers. On exceeding the limit the middleware retu
 
 ### Session Tokens
 
-- One refresh token per active session
-- Stored as SHA-256 hash in the database
+- No durable device/session-family record or user-facing remembered-device controls
+- Refresh tokens are stored as SHA-256 hashes in the database
 - Rotated on each refresh — old token is revoked, new token is issued
 - Not bound to a user agent or IP: the `refresh_tokens` table stores `token_hash`, `expires_at`, `user_id`, `is_revoked`, and `revoked_at` (IP/user-agent fields exist only on `audit_log`, for a different purpose)
 
@@ -350,13 +355,23 @@ There are no `X-RateLimit-*` headers. On exceeding the limit the middleware retu
 
 | Mechanism | Scope | Method |
 |---|---|---|
-| User logout | Current session | Revokes refresh token by hash lookup |
-| Admin force logout | All sessions for a user | Revokes all refresh tokens for that user |
+| User logout | Supplied refresh credential | Revokes the matching unrevoked hash owned by the caller; existing JWTs can survive until expiry |
+| Account deactivation | Account, API keys and connected sockets | Blocks normal JWT/refresh use while inactive, revokes API keys and disconnects sockets; outstanding refresh rows are not revoked |
 | Token rotation | Single refresh | Revokes the old token and issues a replacement |
+
+There is no shipped administrator force-logout endpoint. Reactivating an account can make an otherwise valid refresh row usable again. Asynchronous rotation can race logout because logout targets the presented row, not its successor.
 
 ### Inactive Session Cleanup
 
 - Expired and revoked refresh tokens (`expires_at < now` or `is_revoked = 1`) are pruned automatically by `run_cleanup_task` (`backend/app/tasks/definitions/cleanup_task.py`), which is registered and scheduled idempotently on startup via `ensure_cleanup_cron_job()` (`backend/app/main.py`) as the daily cron job `system_cleanup_daily` (`interval:86400s`, `cleanup_refresh_tokens: True`)
+
+### Accepted v0.1.1 targets — pending implementation
+
+- **D11/D12:** Canonical HTTPS and private API ingress ([ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md)); enforce exact loopback Host/Origin and browser intent independently of native credentials, and close stale local sockets when the boundary changes ([ADR-0013](../decisions/0013-local-zero-login-and-exposure-gate.md)).
+- **D13/D15/D16 (Wave 1):** Secure HttpOnly cookie sessions, opt-in Remember Me, idle and absolute limits, CSRF proof, coordinated rotation and revocation; one-use, 30-second WebSocket tickets with exact Origin and outbound authorization; bootstrap completes on Login without issuing a browser session. Administrative revocation is planned as part of account deactivation, not currently available as a force-logout action. See [ADR-0022](../decisions/0022-cookie-sessions-csrf-and-ws-tickets.md).
+- **D14 (Waves 0/1):** Isolated Electron launcher and panel profiles, coordinated connection intent and no certificate bypass ([ADR-0018](../decisions/0018-electron-desktop-shell-and-supervision.md)).
+- **D17 (post-v0.1.1):** [Passkeys and break-glass account recovery](../roadmap/v0.1.1.md#planned-for-future-releases-post-v011) need a stable RP origin, operator recovery, domain migration and tested authenticators/clients.
+- **D18 (Wave 1):** Check the presented credential's scope when issuing invites and on other restricted actions; restrict VPS docs and metrics, redact secrets, anchor the audit chain before pruning, and use only `onx_` API keys. See [ADR-0012](../decisions/0012-rbac-v2-and-http-ws-authorization.md).
 
 ---
 
@@ -386,13 +401,11 @@ runner) uses `backend/app/core/container_hardening.py`, which enforces:
 
 ### Electron desktop IPC origin lock
 
-The desktop shell (`desktop/src/main.js`) locks privileged navigation and IPC to
-trusted origins:
+The shipped desktop shell (`desktop/src/main.js`) uses one sandboxed, context-isolated window without Node integration for launcher and panel, with a shared browser session. Saved profiles are URL/label metadata, not isolated credential stores. Remote HTTP is accepted today; HTTPS uses ordinary certificate validation. The current navigation and IPC checks are:
 
 - `will-navigate` permits only the launcher file URL or the active panel target
   origin; other `http(s)` URLs open in the system browser.
-- Privileged IPC handlers call `assertLauncherSender()` and reject any caller
-  whose frame URL is not `launcher.html`.
+- Privileged IPC handlers call `assertLauncherSender()` to compare the exact launcher file URL, using the sender frame URL with a webContents URL fallback. This is not an independent main-frame identity check.
 - `setWindowOpenHandler` denies in-app popups and forwards external `http(s)`
   links to the OS browser.
 - A `did-fail-load` for the active origin returns to the launcher screen instead

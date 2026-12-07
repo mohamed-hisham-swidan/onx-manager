@@ -71,3 +71,7 @@ Location: `backend/app/modules/server/infrastructure/providers/docker.py`
     host-side paths using `ONX_HOST_DATA_DIR` environment variable for sibling mounts.
 
 See the [access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matrix) for deployment choices.
+
+## Accepted v0.1.1 target — pending implementation (Wave 3)
+
+Panel shutdown should leave games running and restart should reattach supervision. A separate operator **Safe Drain / Stop All** must verify game exits. See [ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md) for supervision and resource bounds, and the [release roadmap](../roadmap/v0.1.1.md) for platform acceptance. The inactive SSH provider is scheduled for removal; this does not retire live legacy ownership checks.

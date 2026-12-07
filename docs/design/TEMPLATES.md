@@ -14,7 +14,9 @@ To eliminate ad-hoc layouts and fragmented design, the ONX Manager frontend orga
 | **4. Settings / Form** | `SettingsPage`, `ServerSettingsPage`, `ApiKeysPage` | Comfortable | Card Sections, Descriptive Form Groups, Toggle Switches, Save Banners |
 | **5. Step-by-Step Wizard** | `CreateServerPage`, `ImportServerPage` | Comfortable | Progress Stepper, Form Cards, Collapsible Disclosure Sections, Sticky Bottom Actions |
 | **6. Marketplace & Catalog** | `PluginMarketplacePage`, `PluginDetailPage` | Mixed | Search Filter Bar, Multi-column Cards Grid, Detail Readme Viewer |
-| **7. Authentication** | `LoginPage`, `RegisterPage` | Comfortable | Centered Auth Card, Vortex Brand Header, Clean Form Controls |
+| **7. Authentication** | `LoginPage`, `RegisterPage`, `SetupPage`, `InvitePage` | Comfortable | X-and-ring lockup and consistent form controls (shared composition is a target) |
+
+These are composition guidelines, not seven reusable template implementations.
 
 ---
 
@@ -50,10 +52,12 @@ Real-time monitoring, telemetry, and live interactive control of an individual M
    - Essential facts summary: Port, uptime, memory, CPU load.
 2. **Unified Navigation**: Left-hand sidebar categorizing server operations (Overview, Console, Files, Add-ons, Git & Versioning, Settings).
 3. **Console Terminal**:
-   - Full-height ANSI terminal container (`bg-[#0c0d0e]` canvas).
+   - The shipped terminal uses the semantic `bg-terminal-bg` canvas, including in light mode.
    - WebSocket streaming logs with automatic reconnect and auto-scroll locking.
    - **Visibility Re-tail**: When navigating back from another tab or resuming a background window, the console immediately repaints missed lines from the HTTP log cache.
    - Quick command input bar at the bottom with command history traversal.
+
+**Shipped:** the Console splits into terminal and a separate vitals rail when the content container is wide enough; server identity and power are not sticky. **D08 target:** terminal-first at 1366px, using the full available workspace width by default and offering dockable vitals. Keep identity, branch, power and readiness pinned; use contextual navigation in place of fleet navigation. Fix the fleet sidebar width variable so its measured width controls the main inset. Open background work in an overlay Inbox that does not reflow Console. Keep the command palette navigation-only; profile representative long logs before introducing virtualization.
 
 ---
 
@@ -99,10 +103,8 @@ Multi-phase onboarding and creation flows (e.g., creating a server from scratch 
 ### Structure
 1. **Header Stepper**: Visual step indicator showing completed, active, and upcoming stages.
 2. **Focused Step View**:
-   - Step 1: Software & Version selection.
-   - Step 2: System sizing & Port assignment.
-   - Step 3: Server properties & EULA acceptance (advanced settings collapsed by default).
-   - Step 4: Final review card before execution.
+   - Create derives its steps from software and mode: software, version or pack, configuration, properties, optional add-ons, review and provisioning result. A preselected modpack can enter at configuration.
+   - Import uses inline upload/scan, review and result. Change Version and existing-server Modpack Install use a shared modal wrapper with their own steps.
 3. **Navigation Footer**:
    - "Back" button on the left.
    - "Next" / "Create" primary button on the right with validation checks disabled until required inputs are valid.
@@ -115,9 +117,9 @@ Multi-phase onboarding and creation flows (e.g., creating a server from scratch 
 Discovering, browsing, and installing plugins and mods from the Modrinth marketplace.
 
 ### Structure
-1. **Search & Filter Header**: Platform toggle (Paper/Purpur vs Fabric/Forge), category filter chips, search input.
+1. **Search & Filter Header**: Search, loader, Minecraft version and sort controls. Category pills describe projects; they do not filter results.
 2. **Card Grid**: Responsive 1/2/3-column card grid displaying addon icon, title, description, download counter, and "Install" button.
-3. **Detail Modal / Drawer**: Markdown readme viewer, version compatibility checklist, and changelog history.
+3. **Routed Detail**: Markdown description, changelog and versions live on a separate page. Installation opens its own workflow; catalog and detail should preserve content type and active server/branch.
 
 ---
 
@@ -128,8 +130,8 @@ User login, initial instance registration, and invite token redemption.
 
 ### Structure
 1. **Centering Viewport**: Minimalist backdrop centered both horizontally and vertically.
-2. **Brand Lockup**: Prominent vortex logo mark and "ONX Manager" wordmark.
-3. **Auth Card**: Elevated surface card with clean input fields, password reveal toggle, and primary submit button.
+2. **Brand Lockup**: Lead with the X-and-ring mark and ONX Manager wordmark.
+3. **Auth Card**: Login/Register currently use `surface-card`; Setup and Invite use separate compositions. A shared themed shell is the target.
 4. **Legal Footer (design guideline)**: Use the standard disclaimer from the [branding guardrails](MINECRAFT-FLAVOR-GUARDRAILS.md#4-mandatory-legal-disclaimer) on public authentication screens.
 
 ---
@@ -158,7 +160,7 @@ Provide a unified, accessible structural scaffolding for all views across `AppSh
    - On mobile viewports (`< 1024px`), opening the drawer activates `useBodyScrollLock(mobileSidebarOpen)` via `frontend/src/hooks/useBodyScrollLock.ts`.
    - On open: captures `document.activeElement` (the opener toggle button) and moves focus to the first focusable navigation item inside the drawer.
    - On close: dismisses on `Escape` key press or backdrop click, restores body scroll, and returns focus to the opener element.
-   - On desktop (`lg:w-56`, `>= 1024px`): drawer is persistently docked; does not trigger body scroll locks or register `Escape` key dismissal.
+   - On desktop (`>= 1024px`), navigation can collapse; fleet navigation is resizable. The mobile focus/scroll behavior is keyed to its store flag, not an independent breakpoint test.
 4. **Overlay Note**:
-   - Non-primitive overlays have since been consolidated to `Modal` / `ConfirmDialog` (verified by `overlayRatchet.test.ts`).
+   - The literal full-screen overlay ratchet does not cover all backdrops; see the [primitive contracts](PRIMITIVES.md#overlay-ratchet-enforcement) for scope and planned keyboard coordination.
 

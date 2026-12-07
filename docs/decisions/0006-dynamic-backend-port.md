@@ -17,3 +17,5 @@ The preferred port may already be in use. The launcher must leave unrelated serv
 
 - Local tools use the active port, even when it differs from the preference.
 - Startup can stop rather than risk overlapping writers. The native launcher’s port selection does not change the container’s configured port.
+
+Desktop Local Panel auto-start is configurable and operators can stop the local process from the launcher. Port discovery does not grant a remote connection trust; see [ADR-0018](0018-electron-desktop-shell-and-supervision.md).
