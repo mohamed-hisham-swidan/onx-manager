@@ -988,6 +988,72 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
       expect(screen.getByTestId("matrix-filter-updates")).toHaveTextContent("Updates (1)");
       expect(screen.getByTestId("matrix-filter-custom")).toHaveTextContent("Custom (0)");
     });
+
+    it("resets targetLoaderVersion to latest when changing targetMc or targetLoader so old concrete build never leaks", async () => {
+      const user = userEvent.setup();
+      const previousPurpurRun: ServerUpgradeResponse = {
+        ...UPGRADE_BASE,
+        id: "upg-purpur-old",
+        status: "planned",
+        source_mc: "1.21.1",
+        target_mc: "1.21.1",
+        source_loader_id: "purpur",
+        target_loader_id: "purpur",
+        target_loader_version: "2329",
+        matrix: {
+          ...UPGRADE_BASE.matrix!,
+          source_mc: "1.21.1",
+          target_mc: "1.21.1",
+          source_loader: { id: "purpur", version: "2329" },
+          target_loader: { id: "purpur", version: "2329" },
+          entries: [],
+        },
+      };
+      mockApi.listServerUpgrades.mockResolvedValue({
+        server_id: "srv-w5",
+        items: [previousPurpurRun],
+        active_upgrade: previousPurpurRun,
+        banner_active: false,
+        reminder_72h_overdue: false,
+      });
+      mockApi.planServerUpgrade.mockResolvedValue({
+        ...previousPurpurRun,
+        id: "upg-purpur-new",
+        target_mc: "1.21.11",
+        target_loader_version: "2568",
+      });
+
+      renderWithProviders(
+        <SafeUpgradeWizardModal
+          serverId="srv-w5"
+          isOpen
+          onClose={vi.fn()}
+          serverMode="simple"
+          serverType="purpur"
+          currentMc="1.21.1"
+        />,
+      );
+
+      // Step 2 hydrated with old concrete build 2329 -> go back to Step 1
+      await user.click(await screen.findByRole("button", { name: /^Back$/i }));
+
+      const mcInput = await screen.findByLabelText("Target Minecraft");
+      await user.clear(mcInput);
+      await user.type(mcInput, "1.21.11");
+
+      await user.click(screen.getByRole("button", { name: /Run Compatibility Matrix/i }));
+
+      await waitFor(() =>
+        expect(mockApi.planServerUpgrade).toHaveBeenCalledWith(
+          "srv-w5",
+          expect.objectContaining({
+            target_mc: "1.21.11",
+            target_loader_id: "purpur",
+            target_loader_version: "latest",
+          }),
+        ),
+      );
+    });
   });
 
   describe("ManualBlockerUploadList (Wave 5)", () => {

@@ -160,31 +160,22 @@ function resolveInitialLoader(serverType: string | null | undefined): {
   return { loader: "paper", isUnsupportedSource: Boolean(norm) };
 }
 
-function defaultLoaderVersionFor(loader: P55LoaderId): string {
-  switch (loader) {
-    case "fabric":
-    case "quilt":
-      return "0.16.10";
-    case "paper":
-    case "purpur":
-    case "forge":
-    case "neoforge":
-      return "latest";
-  }
+function defaultLoaderVersionFor(_loader: P55LoaderId): string {
+  return "latest";
 }
 
 function loaderVersionPlaceholder(loader: P55LoaderId): string {
   switch (loader) {
     case "fabric":
     case "quilt":
-      return "e.g. 0.16.10";
+      return "Latest (recommended) or e.g. 0.16.10";
     case "paper":
     case "purpur":
-      return "latest (resolved automatically) or build #";
+      return "Latest (recommended) or build #";
     case "forge":
-      return "latest or e.g. 47.3.0";
+      return "Latest (recommended) or e.g. 47.3.0";
     case "neoforge":
-      return "latest or e.g. 21.1.72";
+      return "Latest (recommended) or e.g. 21.1.72";
   }
 }
 
@@ -1073,6 +1064,7 @@ function SafeUpgradeWizardModalInner({
     }
     setStartedFresh(true);
     setUpgrade(null);
+    setTargetLoaderVersion("latest");
     setRuntime(null);
     setApplyResult(null);
     setActiveOperationId(null);
@@ -1104,16 +1096,17 @@ function SafeUpgradeWizardModalInner({
   async function handlePlan() {
     if (typeof api.planServerUpgrade !== "function") return;
     setPlanError(null);
-    if (!targetMc.trim() || !targetLoaderVersion.trim()) {
-      setPlanError("Target Minecraft version and loader version are required.");
+    if (!targetMc.trim()) {
+      setPlanError("Target Minecraft version is required.");
       return;
     }
+    const effectiveLoaderVersion = targetLoaderVersion.trim() || "latest";
     setIsPlanning(true);
     try {
       const response = await api.planServerUpgrade(serverId, {
         target_mc: targetMc.trim(),
         target_loader_id: targetLoaderId,
-        target_loader_version: targetLoaderVersion.trim(),
+        target_loader_version: effectiveLoaderVersion,
         staged_pack_id: stagedPackId ?? null,
         ...(branchCtx?.gitBacked ? { branch: branchCtx.branch } : {}),
         excluded_paths: excludedPaths,
@@ -1147,7 +1140,7 @@ function SafeUpgradeWizardModalInner({
       const response = await api.planServerUpgrade(serverId, {
         target_mc: targetMc.trim(),
         target_loader_id: targetLoaderId,
-        target_loader_version: targetLoaderVersion.trim(),
+        target_loader_version: targetLoaderVersion.trim() || "latest",
         staged_pack_id: stagedPackId ?? null,
         ...(branchCtx?.gitBacked ? { branch: branchCtx.branch } : {}),
         excluded_paths: excludedPaths,
@@ -2110,7 +2103,10 @@ function SafeUpgradeWizardModalInner({
                 id="upgrade-target-mc"
                 list="upgrade-mc-versions-list"
                 value={targetMc}
-                onChange={(event) => setTargetMc(event.target.value)}
+                onChange={(event) => {
+                  setTargetMc(event.target.value);
+                  setTargetLoaderVersion("latest");
+                }}
                 placeholder={availableMcVersions[0] ?? "1.21.4"}
                 className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary placeholder:text-text-muted focus:border-accent-primary focus:outline-none focus:ring-1 focus:ring-accent-primary"
               />

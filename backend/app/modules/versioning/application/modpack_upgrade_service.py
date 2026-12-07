@@ -975,10 +975,58 @@ class ModpackUpgradeService:
                     self._read_branch_lockfile, segment, server_root, source_branch
                 )
 
+        # Never carry over a source concrete build across MC version or loader changes.
+        # Build numbers for MC-scoped loaders (purpur, paper, forge, neoforge) belong to a
+        # specific Minecraft version (e.g. Purpur 1.21.1 build 2329 -> HTTP 404 on 1.21.11),
+        # and switching loaders invalidates any previous loader's version string.
+        effective_target_loader = target_loader
+        src_mc_clean = str(current_lockfile.mc or "").strip()
+        tgt_mc_clean = str(target_mc or "").strip()
+        src_loader_id = str(current_lockfile.loader.id or "").strip().lower()
+        tgt_loader_id = str(target_loader.id or "").strip().lower()
+        src_loader_ver = str(current_lockfile.loader.version or "").strip()
+        tgt_loader_ver = str(target_loader.version or "").strip()
+        mc_changed = bool(src_mc_clean and tgt_mc_clean and src_mc_clean != tgt_mc_clean)
+        loader_changed = bool(src_loader_id and tgt_loader_id and src_loader_id != tgt_loader_id)
+        is_mc_scoped_loader = tgt_loader_id in ("purpur", "paper", "forge", "neoforge")
+        if target_install_plan is None and (
+            not tgt_loader_ver
+            or tgt_loader_ver.lower() == "latest"
+            or (
+                src_loader_ver
+                and tgt_loader_ver == src_loader_ver
+                and (loader_changed or (mc_changed and is_mc_scoped_loader))
+            )
+        ):
+            effective_target_loader = LoaderRef(id=target_loader.id, version="latest")
+
+        effective_lec_key = await _normalize_target_lec_key(
+            target_lec_key,
+            target_mc=target_mc,
+            target_loader=effective_target_loader,
+        )
+        resolved_target_loader_version = effective_target_loader.version
+        if effective_lec_key and (
+            not resolved_target_loader_version
+            or resolved_target_loader_version.strip().lower() == "latest"
+        ):
+            with contextlib.suppress(Exception):
+                parsed_lec = parse_lec_key(effective_lec_key)
+                if parsed_lec.version:
+                    resolved_target_loader_version = parsed_lec.version
+        if (
+            resolved_target_loader_version
+            and resolved_target_loader_version != effective_target_loader.version
+        ):
+            effective_target_loader = LoaderRef(
+                id=effective_target_loader.id,
+                version=resolved_target_loader_version,
+            )
+
         matrix = await build_compatibility_matrix(
             current_lockfile,
             target_mc=target_mc,
-            target_loader=target_loader,
+            target_loader=effective_target_loader,
             modrinth_client=self._modrinth_client,
             cas=self._cas,
             target_install_plan=target_install_plan,
@@ -1010,21 +1058,6 @@ class ModpackUpgradeService:
             if target_install_plan is not None
             else []
         )
-
-        effective_lec_key = await _normalize_target_lec_key(
-            target_lec_key,
-            target_mc=target_mc,
-            target_loader=target_loader,
-        )
-        resolved_target_loader_version = target_loader.version
-        if effective_lec_key and (
-            not resolved_target_loader_version
-            or resolved_target_loader_version.strip().lower() == "latest"
-        ):
-            with contextlib.suppress(Exception):
-                parsed_lec = parse_lec_key(effective_lec_key)
-                if parsed_lec.version:
-                    resolved_target_loader_version = parsed_lec.version
 
         await self.supersede_draft_upgrades(
             segment,

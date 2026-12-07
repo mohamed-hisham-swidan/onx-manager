@@ -827,3 +827,87 @@ async def test_mp06_simple_install_modpack_rejects_running_server_without_mutati
 
     assert sentinel_mod.read_bytes() == b"existing-mod-bytes"
     assert sentinel_props.read_text(encoding="utf-8") == "server-port=25565\n"
+
+
+# ---------------------------------------------------------------------------
+# Cross-MC / Cross-Loader `loader_version` Non-Carryover Guard
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("src_loader", "src_mc", "src_ver", "tgt_loader", "tgt_mc", "passed_ver", "expected_ver"),
+    [
+        # Live bug: Purpur 1.21.1 build 2329 carried over to 1.21.11 -> HTTP 404
+        ("purpur", "1.21.1", "2329", "purpur", "1.21.11", "2329", "2568"),
+        ("purpur", "1.21.1", "2329", "purpur", "1.21.11", "latest", "2568"),
+        # Paper cross-MC non-inheritance
+        ("paper", "1.21.1", "130", "paper", "1.21.4", "130", "220"),
+        ("paper", "1.21.1", "130", "paper", "1.21.4", "latest", "220"),
+        # Forge -> NeoForge cross-loader & cross-MC non-inheritance
+        ("forge", "1.20.1", "47.3.0", "neoforge", "1.21.1", "47.3.0", "21.1.72"),
+        ("forge", "1.20.1", "47.3.0", "neoforge", "1.21.1", "latest", "21.1.72"),
+    ],
+)
+async def test_plan_upgrade_never_carries_over_source_loader_build_across_mc_or_loader(
+    tmp_path: Path,
+    src_loader: str,
+    src_mc: str,
+    src_ver: str,
+    tgt_loader: str,
+    tgt_mc: str,
+    passed_ver: str,
+    expected_ver: str,
+) -> None:
+    from app.modules.versioning.application import modpack_upgrade_service as svc_mod
+    from app.modules.versioning.application.modpack_upgrade_service import ModpackUpgradeService
+
+    created_payload: dict[str, Any] = {}
+
+    class _FakeRepo:
+        async def list_for_server(self, _server_id: str) -> list[Any]:
+            return []
+
+        async def create(self, **kwargs: Any) -> Any:
+            created_payload.update(kwargs)
+            return MagicMock(**kwargs)
+
+    class _FakeModrinth:
+        async def identify_hashes(self, _hashes: list[str]) -> dict[str, Any]:
+            return {}
+
+    service = ModpackUpgradeService(
+        layout=MagicMock(),
+        session_factory=MagicMock(),
+        upgrade_repo=_FakeRepo(),  # type: ignore[arg-type]
+        cas=MagicMock(),
+        lockfile_service=MagicMock(),
+        lec_store=MagicMock(),
+        lec_builder=MagicMock(),
+        modrinth_client=_FakeModrinth(),  # type: ignore[arg-type]
+    )
+
+    source_lockfile = LockfileV21(
+        format=2,
+        mc=src_mc,
+        loader=LoaderRef(id=src_loader, version=src_ver),
+        base_overrides={},
+        files=(),
+    )
+
+    resolve_mock = AsyncMock(return_value=expected_ver)
+    with patch.object(svc_mod, "_resolve_latest_loader_version", resolve_mock):
+        _row, matrix = await service.plan_upgrade(
+            "srv-cross-mc",
+            target_mc=tgt_mc,
+            target_loader=LoaderRef(id=tgt_loader, version=passed_ver),
+            current_lockfile=source_lockfile,
+            mode="simple",
+            server_root=tmp_path,
+        )
+
+    resolve_mock.assert_awaited_once_with(tgt_loader, tgt_mc)
+    assert created_payload["target_loader_version"] == expected_ver
+    assert created_payload["target_lec_key"] == f"{tgt_loader}/{tgt_mc}/{expected_ver}"
+    assert matrix.target_loader.version == expected_ver
+    assert matrix.target_loader.version != src_ver

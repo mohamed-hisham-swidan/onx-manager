@@ -241,7 +241,7 @@ class PlanUpgradeRequest(BaseModel):
 
     target_mc: str = Field(..., min_length=1, max_length=32)
     target_loader_id: Literal["fabric", "quilt", "forge", "neoforge", "paper", "purpur"]
-    target_loader_version: str = Field(..., min_length=1, max_length=64)
+    target_loader_version: str = Field(default="latest", min_length=1, max_length=64)
     target_lec_key: str | None = Field(default=None, min_length=3, max_length=256)
     staged_pack_id: str | None = Field(default=None, min_length=1, max_length=64)
     branch: str | None = Field(default=None, min_length=1, max_length=128)
