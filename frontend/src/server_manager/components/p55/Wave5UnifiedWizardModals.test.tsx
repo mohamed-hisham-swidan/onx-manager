@@ -1054,6 +1054,152 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
         ),
       );
     });
+
+    it("shows opt-in --forceUpgrade checkbox only for forward Advanced Mode upgrades and passes force_upgrade_world when checked", async () => {
+      const user = userEvent.setup();
+      const forwardPlanned: ServerUpgradeResponse = {
+        ...UPGRADE_BASE,
+        id: "upg-fwd-1",
+        mode: "advanced",
+        status: "planned",
+        source_mc: "1.20.4",
+        target_mc: "1.21.4",
+        source_loader_id: "paper",
+        target_loader_id: "paper",
+        targets_main: true,
+        matrix: {
+          ...UPGRADE_BASE.matrix!,
+          source_mc: "1.20.4",
+          target_mc: "1.21.4",
+          has_blockers: false,
+          blockers_count: 0,
+        },
+      };
+      mockApi.listServerUpgrades.mockResolvedValue({
+        server_id: "srv-w5",
+        items: [forwardPlanned],
+        active_upgrade: forwardPlanned,
+        banner_active: false,
+        reminder_72h_overdue: false,
+      });
+      mockApi.prepareServerUpgradeTest.mockResolvedValue({
+        upgrade: { ...forwardPlanned, status: "testing", upgrade_branch: "upgrade-1.21.4" },
+        runtime: null,
+        operation_id: null,
+      });
+
+      const fwdView = renderWithProviders(
+        <SafeUpgradeWizardModal
+          serverId="srv-w5"
+          isOpen
+          onClose={vi.fn()}
+          serverMode="advanced"
+          serverType="paper"
+          currentMc="1.20.4"
+        />,
+      );
+
+      // Advance from Review (Step 2) to Apply / Test (Step 3)
+      await user.click(await screen.findByRole("button", { name: /Continue/i }));
+
+      const checkbox = (await screen.findByTestId(
+        "force-upgrade-world-toggle",
+      )) as HTMLInputElement;
+      expect(checkbox).toBeInTheDocument();
+      expect(checkbox.checked).toBe(false);
+      expect(
+        screen.getByText(/Verify all chunks upfront \(--forceUpgrade\)/i),
+      ).toBeInTheDocument();
+
+      await user.click(checkbox);
+      expect(checkbox.checked).toBe(true);
+
+      await user.click(screen.getByTestId("prepare-upgrade-test-btn"));
+      await waitFor(() =>
+        expect(mockApi.prepareServerUpgradeTest).toHaveBeenCalledWith(
+          "srv-w5",
+          "upg-fwd-1",
+          expect.objectContaining({
+            force_upgrade_world: true,
+            start_test: true,
+          }),
+        ),
+      );
+      fwdView.unmount();
+
+      // Downgrade (1.21.4 -> 1.20.4) hides the checkbox cleanly
+      const downgradePlanned: ServerUpgradeResponse = {
+        ...forwardPlanned,
+        id: "upg-down-1",
+        source_mc: "1.21.4",
+        target_mc: "1.20.4",
+        matrix: {
+          ...forwardPlanned.matrix!,
+          source_mc: "1.21.4",
+          target_mc: "1.20.4",
+        },
+      };
+      mockApi.listServerUpgrades.mockResolvedValue({
+        server_id: "srv-w5",
+        items: [downgradePlanned],
+        active_upgrade: downgradePlanned,
+        banner_active: false,
+        reminder_72h_overdue: false,
+      });
+
+      const downView = renderWithProviders(
+        <SafeUpgradeWizardModal
+          serverId="srv-w5"
+          isOpen
+          onClose={vi.fn()}
+          serverMode="advanced"
+          serverType="paper"
+          currentMc="1.21.4"
+        />,
+      );
+      await user.click(await screen.findByRole("button", { name: /Continue/i }));
+      expect(await screen.findByTestId("prepare-upgrade-test-btn")).toBeInTheDocument();
+      expect(
+        screen.queryByTestId("force-upgrade-world-toggle"),
+      ).not.toBeInTheDocument();
+      downView.unmount();
+
+      // Same MC version (1.21.4 -> 1.21.4) also hides the checkbox cleanly
+      const samePlanned: ServerUpgradeResponse = {
+        ...forwardPlanned,
+        id: "upg-same-1",
+        source_mc: "1.21.4",
+        target_mc: "1.21.4",
+        matrix: {
+          ...forwardPlanned.matrix!,
+          source_mc: "1.21.4",
+          target_mc: "1.21.4",
+        },
+      };
+      mockApi.listServerUpgrades.mockResolvedValue({
+        server_id: "srv-w5",
+        items: [samePlanned],
+        active_upgrade: samePlanned,
+        banner_active: false,
+        reminder_72h_overdue: false,
+      });
+
+      renderWithProviders(
+        <SafeUpgradeWizardModal
+          serverId="srv-w5"
+          isOpen
+          onClose={vi.fn()}
+          serverMode="advanced"
+          serverType="paper"
+          currentMc="1.21.4"
+        />,
+      );
+      await user.click(await screen.findByRole("button", { name: /Continue/i }));
+      expect(await screen.findByTestId("prepare-upgrade-test-btn")).toBeInTheDocument();
+      expect(
+        screen.queryByTestId("force-upgrade-world-toggle"),
+      ).not.toBeInTheDocument();
+    });
   });
 
   describe("ManualBlockerUploadList (Wave 5)", () => {

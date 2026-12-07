@@ -101,6 +101,7 @@ from app.modules.versioning.application.modpack_upgrade_service import (
     _install_plan_from_dict,
     _write_safe_file,
     extract_upgrade_branch_policy,
+    is_forward_mc_upgrade,
 )
 from app.modules.versioning.application.refresh_operation import ROLLBACK_STEPS
 from app.modules.versioning.application.refresh_orchestrator import (
@@ -3940,7 +3941,8 @@ async def prepare_upgrade_test(
         extra_hosts = _server_allowlist(srv)
         server_mode = str(getattr(srv, "mode", "simple") or "simple").lower()
         raw_root: str | None = str(srv.root_path) if srv.root_path else None
-        start_kwargs = {
+        srv_mc_version = str(getattr(srv, "minecraft_version", "") or "")
+        start_kwargs: dict[str, Any] = {
             "server_provider": srv.provider,
             "allow_public_test_join": req.allow_public_test_join,
             "requested_memory_mb": req.requested_memory_mb or srv.memory_max_mb,
@@ -3966,14 +3968,45 @@ async def prepare_upgrade_test(
         raise NotFoundError(f"Server upgrade '{upgrade_id}' not found")
 
     _assert_upgrade_can_apply(row)
+
+    if req.force_upgrade_world:
+        source_mc_for_check = str(row.source_mc or srv_mc_version or "")
+        target_mc_for_check = str(row.target_mc or "")
+        if not is_forward_mc_upgrade(source_mc_for_check, target_mc_for_check):
+            raise ValidationError(
+                "World chunk verification (--forceUpgrade) is only supported "
+                "for forward Minecraft version upgrades.",
+                field="force_upgrade_world",
+            )
+
+    from app.modules.versioning.infrastructure.branch_runtime_service import (
+        DEFAULT_FORCE_UPGRADE_TIMEOUT_SECONDS,
+    )
+
+    if req.force_upgrade_world:
+        requested_force_timeout = (
+            req.force_upgrade_timeout_seconds or DEFAULT_FORCE_UPGRADE_TIMEOUT_SECONDS
+        )
+        op_timeout = req.timeout_seconds or min(
+            7200, max(_UPGRADE_TIMEOUT_SECONDS, requested_force_timeout + 300)
+        )
+        bounded_force_timeout = min(requested_force_timeout, op_timeout)
+        start_kwargs["force_upgrade_world"] = True
+        start_kwargs["force_upgrade_timeout_seconds"] = bounded_force_timeout
+    else:
+        op_timeout = req.timeout_seconds or _UPGRADE_TIMEOUT_SECONDS
+
     actor_id = _actor_id_from_user(current_user)
     op_service = get_operation_service(event_bus)
+    op_meta: dict[str, Any] = {"upgrade_id": upgrade_id}
+    if req.force_upgrade_world:
+        op_meta["force_upgrade_world"] = True
     op = await op_service.create_operation(
         type=OperationType.PREPARE_UPGRADE_TEST.value,
         target_id=server_id,
         actor_id=actor_id,
-        timeout_seconds=req.timeout_seconds or _UPGRADE_TIMEOUT_SECONDS,
-        metadata={"upgrade_id": upgrade_id},
+        timeout_seconds=op_timeout,
+        metadata=op_meta,
         initial_steps=_operation_steps(
             ("PREPARE_AND_DOWNLOAD", "Prepare and download target artifacts"),
             ("STAGE_FILES", "Prepare the upgrade branch"),
@@ -4041,12 +4074,25 @@ async def prepare_upgrade_test(
         runtime_resp = None
         if req.start_test and str(prepared.status) != "needs_resolution":
             await _operation_checkpoint(op_service, op.id)
+            current_step = "START_TEST"
             await op_service.start_step(op.id, "START_TEST")
+            if req.force_upgrade_world:
+                start_kwargs["on_log"] = _log
             try:
                 start_res = await upgrade_service.start_advanced_upgrade_test(
                     upgrade_id, server_root=server_root, start_request_kwargs=start_kwargs
                 )
             except Exception as exc:
+                if req.force_upgrade_world:
+                    with contextlib.suppress(Exception):
+                        await op_service.record_step_progress(
+                            op.id, "START_TEST", 0.0, {"world_rehearsal": "failed"}
+                        )
+                        await op_service.emit_log(
+                            op.id,
+                            f"world_rehearsal=failed: {str(exc)[:400]}",
+                            step_id="START_TEST",
+                        )
                 await upgrade_service._upgrade_repo.update_status(
                     upgrade_id,
                     str(prepared.status),
@@ -4054,6 +4100,17 @@ async def prepare_upgrade_test(
                     error_message=str(exc)[:500],
                 )
                 raise
+            if req.force_upgrade_world:
+                rehearsal_state = getattr(start_res, "world_rehearsal_status", None) or "passed"
+                with contextlib.suppress(Exception):
+                    await op_service.record_step_progress(
+                        op.id, "START_TEST", 1.0, {"world_rehearsal": rehearsal_state}
+                    )
+                    await op_service.emit_log(
+                        op.id,
+                        f"world_rehearsal={rehearsal_state}",
+                        step_id="START_TEST",
+                    )
             prepared = await upgrade_service._upgrade_repo.get(upgrade_id) or prepared
             await event_bus.publish(
                 UpgradeTestStartedEvent(

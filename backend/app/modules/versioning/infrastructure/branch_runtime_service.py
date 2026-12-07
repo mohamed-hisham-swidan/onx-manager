@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as _dt
+import inspect
 import json
 import logging
 import os
@@ -531,6 +532,221 @@ def build_branch_docker_create_args(*args: Any, **kwargs: Any) -> list[str]:
     return out
 
 
+FORCE_UPGRADE_DISK_HEADROOM_FACTOR = 1.15
+FORCE_UPGRADE_DISK_HEADROOM_FLOOR_BYTES = 256 * 1024 * 1024
+DEFAULT_FORCE_UPGRADE_TIMEOUT_SECONDS = 1800
+_WORLD_DIR_MARKERS = frozenset(
+    {"level.dat", "region", "DIM-1", "DIM1", "dimensions", "entities", "poi"}
+)
+
+
+def measure_world_bytes(export_root: Path | str) -> int:
+    """Measure total bytes across world/dimension directories inside *export_root*."""
+    root = Path(export_root)
+    if not root.is_dir():
+        return 0
+    total = 0
+    with contextlib.suppress(OSError):
+        for entry in root.iterdir():
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            has_world_marker = False
+            with contextlib.suppress(OSError):
+                for marker in _WORLD_DIR_MARKERS:
+                    if (entry / marker).exists():
+                        has_world_marker = True
+                        break
+            if not has_world_marker:
+                continue
+            for dirpath, _dirnames, filenames in os.walk(entry, followlinks=False):
+                for fname in filenames:
+                    fpath = Path(dirpath) / fname
+                    with contextlib.suppress(OSError):
+                        if not fpath.is_symlink():
+                            total += fpath.stat().st_size
+    return total
+
+
+def check_force_upgrade_disk_space(
+    export_root: Path | str,
+    *,
+    disk_usage_fn: Callable[[Path | str], Any] = shutil.disk_usage,
+) -> tuple[int, int, int]:
+    """Verify target filesystem has >= ``world_bytes * 1.15 + 256 MiB`` free.
+
+    Returns ``(world_bytes, required_bytes, free_bytes)`` on success; raises
+    ``InfrastructureError`` before touching Docker if space is insufficient.
+    """
+    root = Path(export_root)
+    world_bytes = measure_world_bytes(root)
+    required_bytes = (
+        int(world_bytes * FORCE_UPGRADE_DISK_HEADROOM_FACTOR)
+        + FORCE_UPGRADE_DISK_HEADROOM_FLOOR_BYTES
+    )
+    usage = disk_usage_fn(root)
+    free_bytes = int(usage.free)
+    if free_bytes < required_bytes:
+        mib = 1024 * 1024
+        raise InfrastructureError(
+            f"Insufficient free disk space for --forceUpgrade world rehearsal: "
+            f"need {required_bytes // mib} MiB "
+            f"(world {world_bytes // mib} MiB x 1.15 + 256 MiB), "
+            f"only {free_bytes // mib} MiB available."
+        )
+    return world_bytes, required_bytes, free_bytes
+
+
+def build_force_upgrade_cmd(
+    *,
+    lockfile: Any = None,
+    startup_jar: str = "server.jar",
+    jvm_flags: list[str] | str | None = None,
+    memory_min_mb: int = 1024,
+    memory_max_mb: int = 4096,
+    cpu_cores: int = 2,
+    image: str = "",
+) -> list[str]:
+    """Build the one-shot converter server command with ``--forceUpgrade`` strictly after ``nogui``.
+
+    Never places ``--forceUpgrade`` in ``user_jvm_args.txt`` or JVM flags.
+    """
+    unix_args_relpath: str | None = None
+    if lockfile is not None and getattr(lockfile, "lec", None) is not None:
+        with contextlib.suppress(Exception):
+            from app.modules.versioning.domain.lockfile import parse_lec_key
+            from app.modules.versioning.infrastructure.clean_export import _unix_args_relpath
+
+            parts = parse_lec_key(lockfile.lec.key)
+            if parts.loader in {"forge", "neoforge", "quilt"}:
+                unix_args_relpath = _unix_args_relpath(parts)
+
+    if unix_args_relpath is not None:
+        return [
+            "java",
+            "@/data/user_jvm_args.txt",
+            f"@/data/{unix_args_relpath}",
+            "nogui",
+            "--forceUpgrade",
+        ]
+
+    parsed_jvm_flags = (
+        list(jvm_flags)
+        if isinstance(jvm_flags, (list, tuple))
+        else (
+            shlex.split(str(jvm_flags))
+            if isinstance(jvm_flags, str) and jvm_flags.strip()
+            else None
+        )
+    )
+    base_cmd = build_docker_server_cmd(
+        startup_jar=startup_jar,
+        jvm_flags=parsed_jvm_flags,
+        memory_min_mb=int(memory_min_mb),
+        memory_max_mb=int(memory_max_mb),
+        cpu_cores=int(cpu_cores),
+        image=image,
+        force_itzg_entrypoint=False,
+    )
+    if "nogui" in base_cmd:
+        idx = base_cmd.index("nogui")
+        return [*base_cmd[: idx + 1], "--forceUpgrade", *base_cmd[idx + 1 :]]
+    return [*base_cmd, "nogui", "--forceUpgrade"]
+
+
+def build_force_upgrade_docker_create_args(
+    *,
+    container_name: str,
+    image: str,
+    network: str | None = None,
+    memory_max_mb: int = 4096,
+    cpu_cores: int = 2,
+    cpu_affinity: str = "",
+    export_root: Path | str,
+    host_mount: str | None = None,
+    uid: int | None = None,
+    gid: int | None = None,
+    server_id: str = "",
+    branch_name: str = "",
+    runtime_id: str = "",
+    cmd: list[str],
+    secrets: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Build ``docker create`` arguments for a one-shot ``--forceUpgrade`` rehearsal container.
+
+    Enforces: NO published ports, ``--restart=no``, hardened non-root, and ``/data``-only mount.
+    """
+    resolved_image = validate_docker_image(str(image))
+    resolved_network = validate_network_mode(str(network or resolve_docker_network()))
+    resolved_uid, resolved_gid = resolve_non_root_user(uid, gid)
+    resolved_mount = (
+        host_mount if host_mount is not None else resolve_host_mount_path(str(export_root))
+    )
+
+    out: list[str] = [
+        "create",
+        "--name",
+        str(container_name),
+        "--network",
+        resolved_network,
+        "--restart=no",
+    ]
+
+    prefix = "com.onx-manager"
+    with contextlib.suppress(Exception):
+        from app.modules.server.infrastructure import identity as _id
+
+        prefix = getattr(_id, "docker_label_prefix_new", prefix)
+
+    labels = [
+        f"{prefix}.managed=true",
+        f"{prefix}.role=force-upgrade-rehearsal",
+        f"{prefix}.server_id={server_id}",
+        f"{prefix}.branch_name={branch_name}",
+        f"{prefix}.runtime_id={runtime_id}",
+    ]
+    for lab in labels:
+        out.extend(["--label", lab])
+
+    out.extend(
+        [
+            "--memory",
+            f"{int(memory_max_mb) + 512}m",
+            "--memory-swap",
+            f"{int(memory_max_mb) + 512}m",
+            "--cpus",
+            str(cpu_cores),
+        ]
+    )
+    if cpu_affinity:
+        from app.modules.server.domain.value_objects import CpuAllocation
+
+        CpuAllocation.validate(int(cpu_cores or 0), cpu_affinity)
+        out.extend(["--cpuset-cpus", cpu_affinity])
+
+    out.extend(data_mount_args(export_root, mount_source=resolved_mount))
+    out.extend(hardening_args(resolved_uid, resolved_gid))
+
+    env_map: dict[str, str] = {}
+    if secrets:
+        for k, v in secrets.items():
+            if str(k).upper() in {"PUID", "PGID"}:
+                continue
+            env_map[str(k)] = str(v)
+    if "itzg" in resolved_image.lower():
+        env_map.setdefault("EULA", "TRUE")
+    from app.core.container_hardening import apply_non_root_tmp_env
+
+    apply_non_root_tmp_env(env_map)
+    for k, v in env_map.items():
+        out.extend(["-e", f"{k}={v}"])
+
+    out.append(resolved_image)
+    out.extend(list(cmd))
+
+    validate_data_only_mounts(out, image=resolved_image)
+    return out
+
+
 @contextmanager
 def _ephemeral_class_c_overlay(
     layout: HostStateLayout,
@@ -737,6 +953,10 @@ class BranchStartRequest:
     check_os_ports: bool = True
     lockfile: Any = None
     secrets: Mapping[str, str] | None = None
+    force_upgrade_world: bool = False
+    force_upgrade_timeout_seconds: int = DEFAULT_FORCE_UPGRADE_TIMEOUT_SECONDS
+    force_upgrade_poll_interval: float = 2.0
+    on_log: Callable[[str], Any] | None = None
 
 
 @dataclass
@@ -754,6 +974,7 @@ class BranchStartResult:
     memory_max_mb: int
     cpu_cores: int
     uncommitted_changes_warning: bool = False
+    world_rehearsal_status: str | None = None
 
 
 @dataclass
@@ -947,6 +1168,227 @@ class BranchRuntimeService:
             if healed_ids:
                 await session.commit()
             return len(healed_ids)
+
+    async def _run_force_upgrade_rehearsal(
+        self,
+        *,
+        request: BranchStartRequest,
+        runtime_id: str,
+        export_root: Path,
+        host_mount: str,
+        image: str,
+        uid: int,
+        gid: int,
+        lockfile: Any,
+        effective_jvm_flags: list[str] | None,
+        memory_min_mb: int,
+        memory_max_mb: int,
+        cpu_cores: int,
+        effective_cpu_affinity: str,
+        secrets: Mapping[str, str] | None,
+        disk_usage_fn: Callable[[Path | str], Any] = shutil.disk_usage,
+    ) -> None:
+        """Run one-shot ``--forceUpgrade`` converter container on the isolated export.
+
+        Streams progress/heartbeat logs, waits for ``Done (...s)!`` (then graceful
+        ``docker stop -t 30``) or clean exit ``0`` with WorldUpdater completion evidence,
+        and ALWAYS inspects the full container log for chunk/region/DFU errors.
+        """
+        from app.modules.server.infrastructure.signal_detection import (
+            has_world_upgrade_completion,
+            matches_boot_done_regex,
+            scan_world_upgrade_errors,
+        )
+
+        async def _emit(msg: str) -> None:
+            cb = request.on_log
+            if cb is None:
+                return
+            with contextlib.suppress(Exception):
+                res = cb(msg)
+                if inspect.isawaitable(res):
+                    await res
+
+        world_bytes, required_bytes, free_bytes = await asyncio.to_thread(
+            check_force_upgrade_disk_space,
+            export_root,
+            disk_usage_fn=disk_usage_fn,
+        )
+        mib = 1024 * 1024
+        await _emit(
+            f"[FORCE-UPGRADE] Disk space pre-flight passed: world={world_bytes // mib} MiB, "
+            f"required={required_bytes // mib} MiB, free={free_bytes // mib} MiB."
+        )
+
+        short_id = (str(runtime_id).replace("-", "")[:8] or uuid.uuid4().hex[:8]).lower()
+        converter_name = f"onx-forceupg-{short_id}"
+        converter_cmd = build_force_upgrade_cmd(
+            lockfile=lockfile,
+            startup_jar=request.startup_jar,
+            jvm_flags=effective_jvm_flags,
+            memory_min_mb=memory_min_mb,
+            memory_max_mb=memory_max_mb,
+            cpu_cores=cpu_cores,
+            image=image,
+        )
+        converter_create_args = build_force_upgrade_docker_create_args(
+            container_name=converter_name,
+            image=image,
+            network=resolve_docker_network(),
+            memory_max_mb=memory_max_mb,
+            cpu_cores=cpu_cores,
+            cpu_affinity=effective_cpu_affinity,
+            export_root=export_root,
+            host_mount=host_mount,
+            uid=uid,
+            gid=gid,
+            server_id=request.server_id,
+            branch_name=request.branch_name,
+            runtime_id=runtime_id,
+            cmd=converter_cmd,
+            secrets=secrets,
+        )
+
+        timeout_seconds = max(1.0, float(request.force_upgrade_timeout_seconds))
+        poll_interval = max(0.01, float(request.force_upgrade_poll_interval))
+        created = False
+
+        try:
+            await _emit(
+                f"[FORCE-UPGRADE] Starting one-shot world rehearsal container '{converter_name}' "
+                f"(timeout {int(timeout_seconds)}s)..."
+            )
+            rc, out = await self.docker_runner(converter_create_args)
+            if rc != 0:
+                raise InfrastructureError(
+                    f"World rehearsal (--forceUpgrade) container creation failed: {out}"
+                )
+            created = True
+
+            rc, out = await self.docker_runner(["start", converter_name])
+            if rc != 0:
+                raise InfrastructureError(
+                    f"World rehearsal (--forceUpgrade) container start failed: {out}"
+                )
+
+            loop = asyncio.get_running_loop()
+            started_mono = loop.time()
+            last_heartbeat = started_mono
+            seen_lines = 0
+            completed_reason: str | None = None
+            failure_reason: str | None = None
+
+            while True:
+                rc_ins, out_ins = await self.docker_runner(
+                    [
+                        "inspect",
+                        "-f",
+                        "{{.State.Running}}|{{.State.ExitCode}}",
+                        converter_name,
+                    ]
+                )
+                is_running = False
+                exit_code: int | None = None
+                if rc_ins == 0 and out_ins:
+                    parts = str(out_ins).strip().split("|", 1)
+                    is_running = parts[0].strip().lower() == "true"
+                    if len(parts) > 1 and parts[1].strip():
+                        with contextlib.suppress(ValueError):
+                            exit_code = int(parts[1].strip())
+
+                rc_log, out_log = await self.docker_runner(["logs", converter_name])
+                log_lines = str(out_log).splitlines() if rc_log == 0 and out_log else []
+                if len(log_lines) > seen_lines:
+                    for raw_line in log_lines[seen_lines:]:
+                        if any(
+                            tok in raw_line
+                            for tok in (
+                                "WorldUpdater",
+                                "WorldUpgrader",
+                                "Upgrading",
+                                "Counting chunks",
+                                "% completed",
+                                "Finished upgrading",
+                                "All chunks are up to date",
+                                "Done (",
+                            )
+                        ):
+                            await _emit(f"[FORCE-UPGRADE] {raw_line.strip()[:240]}")
+                    seen_lines = len(log_lines)
+
+                if is_running and matches_boot_done_regex(log_lines):
+                    await _emit(
+                        "[FORCE-UPGRADE] Server reached Done; sending graceful stop "
+                        "(docker stop -t 30) to flush converted chunks..."
+                    )
+                    await self.docker_runner(["stop", "-t", "30", converter_name])
+                    completed_reason = "boot_done_graceful_stop"
+                    break
+
+                if not is_running:
+                    if exit_code == 0 and has_world_upgrade_completion(log_lines):
+                        completed_reason = "clean_exit_after_world_updater"
+                    elif exit_code == 0:
+                        failure_reason = (
+                            "World rehearsal (--forceUpgrade) exited with code 0 "
+                            "before WorldUpdater completion or server readiness."
+                        )
+                    else:
+                        failure_reason = (
+                            f"World rehearsal (--forceUpgrade) exited unexpectedly "
+                            f"with code {exit_code if exit_code is not None else 'unknown'}."
+                        )
+                    break
+
+                now_mono = loop.time()
+                elapsed = now_mono - started_mono
+                if elapsed >= timeout_seconds:
+                    await _emit(
+                        f"[FORCE-UPGRADE] Timeout after {int(elapsed)}s; "
+                        f"killing '{converter_name}'."
+                    )
+                    with contextlib.suppress(Exception):
+                        await self.docker_runner(["kill", converter_name])
+                    failure_reason = (
+                        f"World rehearsal (--forceUpgrade) timed out after "
+                        f"{int(timeout_seconds)}s."
+                    )
+                    break
+
+                if now_mono - last_heartbeat >= 15.0:
+                    await _emit(
+                        f"[FORCE-UPGRADE] Still converting chunks ({int(elapsed)}s elapsed)..."
+                    )
+                    last_heartbeat = now_mono
+
+                await asyncio.sleep(poll_interval)
+
+            # Mandatory post-pass full log capture & chunk/region/DFU error inspection.
+            rc_full, out_full = await self.docker_runner(["logs", converter_name])
+            full_log_lines = str(out_full).splitlines() if rc_full == 0 and out_full else []
+            chunk_errors = scan_world_upgrade_errors(full_log_lines)
+            if chunk_errors:
+                for err_line in chunk_errors[:5]:
+                    await _emit(f"[FORCE-UPGRADE] ERROR: {err_line[:240]}")
+                preview = "; ".join(chunk_errors[:3])
+                raise InfrastructureError(
+                    f"World rehearsal (--forceUpgrade) detected {len(chunk_errors)} "
+                    f"chunk/region error(s): {preview}"
+                )
+
+            if failure_reason is not None or completed_reason is None:
+                raise InfrastructureError(
+                    failure_reason or "World rehearsal (--forceUpgrade) failed to complete."
+                )
+
+            await _emit(
+                f"[FORCE-UPGRADE] World rehearsal passed cleanly ({completed_reason}, "
+                "0 chunk/region errors)."
+            )
+        finally:
+            if created:
+                with contextlib.suppress(Exception):
+                    await self.docker_runner(["rm", "-f", converter_name])
 
     async def start_branch_runtime(self, request: BranchStartRequest) -> BranchStartResult:
         if os.name != "posix":
@@ -1318,6 +1760,9 @@ class BranchRuntimeService:
                 lockfile=lockfile,
             )
 
+            if request.force_upgrade_world:
+                await asyncio.to_thread(check_force_upgrade_disk_space, export_root)
+
             await prepare_data_ownership(
                 export_root,
                 uid=uid,
@@ -1326,6 +1771,26 @@ class BranchRuntimeService:
                 mount_source=host_mount,
                 run_docker=self.docker_runner,
             )
+
+            world_rehearsal_status: str | None = None
+            if request.force_upgrade_world:
+                await self._run_force_upgrade_rehearsal(
+                    request=request,
+                    runtime_id=runtime_id,
+                    export_root=export_root,
+                    host_mount=host_mount,
+                    image=image,
+                    uid=uid,
+                    gid=gid,
+                    lockfile=lockfile,
+                    effective_jvm_flags=effective_jvm_flags,
+                    memory_min_mb=memory_min_mb,
+                    memory_max_mb=memory_max_mb,
+                    cpu_cores=cpu_cores,
+                    effective_cpu_affinity=effective_cpu_affinity,
+                    secrets=secrets,
+                )
+                world_rehearsal_status = "passed"
 
             rc, out = await self.docker_runner(create_args)
             if rc != 0:
@@ -1376,6 +1841,7 @@ class BranchRuntimeService:
                 memory_max_mb=memory_max_mb,
                 cpu_cores=cpu_cores,
                 uncommitted_changes_warning=uncommitted_changes_warning,
+                world_rehearsal_status=world_rehearsal_status,
             )
         except BaseException:
             # rollback
@@ -2379,15 +2845,51 @@ class BranchRuntimeService:
             and getattr(runtime, "status", None) == "starting"
             and container_liveness is True
         ):
-            # MP-15: Promote "starting" -> "running" only once MC boot readiness is confirmed.
+            # MP-15: Promote "starting" -> "running" only after current-boot readiness.
             try:
                 from app.modules.server.infrastructure.signal_detection import (
+                    filter_lines_since,
+                    format_rfc3339_utc,
                     matches_boot_done_regex,
+                    parse_rfc3339_timestamp,
                 )
 
                 cname = build_branch_container_name(server_id, branch_name, runtime.id)
-                rc_log, out_log = await self.docker_runner(["logs", "--tail", "200", cname])
-                if rc_log == 0 and out_log and matches_boot_done_regex(str(out_log)):
+                started_dt: _dt.datetime | None = None
+                rc_st, out_st = await self.docker_runner(
+                    ["inspect", "-f", "{{.State.StartedAt}}", cname]
+                )
+                if rc_st == 0 and out_st:
+                    started_dt = parse_rfc3339_timestamp(str(out_st).strip())
+                if started_dt is None:
+                    raw_rt_started = getattr(runtime, "started_at", None)
+                    if isinstance(raw_rt_started, _dt.datetime):
+                        started_dt = (
+                            raw_rt_started.astimezone(_dt.UTC)
+                            if raw_rt_started.tzinfo is not None
+                            else raw_rt_started.replace(tzinfo=_dt.UTC)
+                        )
+
+                if started_dt is not None:
+                    log_cmd = [
+                        "logs",
+                        "--timestamps",
+                        "--since",
+                        format_rfc3339_utc(started_dt),
+                        "--tail",
+                        "200",
+                        cname,
+                    ]
+                else:
+                    log_cmd = ["logs", "--tail", "200", cname]
+
+                rc_log, out_log = await self.docker_runner(log_cmd)
+                filtered_log_lines = (
+                    filter_lines_since(str(out_log), started_dt)
+                    if rc_log == 0 and out_log
+                    else []
+                )
+                if filtered_log_lines and matches_boot_done_regex(filtered_log_lines):
                     if self.session_factory is not None:
                         async with self.session_factory() as session:
                             rt_upd = await session.get(ServerRuntimeModel, runtime.id)

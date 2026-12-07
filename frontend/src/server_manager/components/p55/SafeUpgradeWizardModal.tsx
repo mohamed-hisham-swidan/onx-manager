@@ -274,6 +274,20 @@ function isMcDowngrade(
   return false;
 }
 
+function isMcForwardUpgrade(
+  currentMc: string | null | undefined,
+  targetMc: string | null | undefined,
+): boolean {
+  const cur = parseNumericMcTuple(currentMc);
+  const tgt = parseNumericMcTuple(targetMc);
+  if (!cur || !tgt) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (tgt[i] > cur[i]) return true;
+    if (tgt[i] < cur[i]) return false;
+  }
+  return false;
+}
+
 function resolveActionBadge(entry: MatrixEntryItem): {
   label: string;
   tone: string;
@@ -602,6 +616,7 @@ function SafeUpgradeWizardModalInner({
   const effectiveVerifyPublicNetwork =
     verifyPublicNetworkOverride ?? hasActiveExposure;
   const [runHealthGate, setRunHealthGate] = useState(true);
+  const [forceUpgradeWorld, setForceUpgradeWorld] = useState(false);
   const [timeoutSeconds, setTimeoutSeconds] = useState<number | null>(null);
   const [matrixFilter, setMatrixFilter] = useState<MatrixFilter>("all");
 
@@ -921,6 +936,10 @@ function SafeUpgradeWizardModalInner({
   const showDowngradeAdvisory =
     isMcDowngrade(currentMc, targetMc) ||
     Boolean(matrix?.downgrade_world_and_config_warning);
+  const isForwardMcUpgrade = isMcForwardUpgrade(
+    upgrade?.source_mc ?? currentMc,
+    upgrade?.target_mc ?? targetMc,
+  );
   const showLoaderSwitchAdvisory =
     !initialLoader.isUnsupportedSource &&
     targetLoaderId !== initialLoader.loader;
@@ -1288,6 +1307,9 @@ function SafeUpgradeWizardModalInner({
           resolved_conflicts: resolvedConflictsPayload,
           start_test: true,
           async_mode: true,
+          ...(forceUpgradeWorld && isForwardMcUpgrade
+            ? { force_upgrade_world: true }
+            : {}),
           ...(timeoutSeconds != null
             ? { timeout_seconds: timeoutSeconds }
             : {}),
@@ -2665,6 +2687,28 @@ function SafeUpgradeWizardModalInner({
                         Create an isolated branch and test container on separate ports before touching main.
                       </p>
                     </div>
+
+                    {isForwardMcUpgrade && (
+                      <label className="flex items-start gap-2.5 text-xs text-text-secondary cursor-pointer rounded-lg border border-border-subtle bg-surface-muted p-3">
+                        <input
+                          type="checkbox"
+                          id="upgrade-force-upgrade-world"
+                          data-testid="force-upgrade-world-toggle"
+                          checked={forceUpgradeWorld}
+                          disabled={isOperationInFlight || isPreparing}
+                          onChange={(e) => setForceUpgradeWorld(e.target.checked)}
+                          className="mt-0.5 h-4 w-4 rounded border-border-default accent-accent-primary"
+                        />
+                        <span>
+                          <span className="block font-semibold text-text-primary">
+                            Verify all chunks upfront (--forceUpgrade)
+                          </span>
+                          <span className="block text-[11px] text-text-muted">
+                            Converts every chunk on the isolated test copy before booting. Slower and uses extra disk space on large worlds.
+                          </span>
+                        </span>
+                      </label>
+                    )}
 
                     <div className="flex flex-wrap items-center gap-2">
                       <Button

@@ -41,6 +41,99 @@ _RFC3339_LINE_PREFIX_RE: re.Pattern[str] = re.compile(
     r"^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))(?:\s|$)"
 )
 
+_WORLD_UPGRADE_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\bFailed\s+to\s+(?:read|load|upgrade|save|write|parse|decode)\s+chunk\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bError\s+(?:upgrading|reading|loading|saving|writing|converting)\s+chunk\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bChunk\b[^\r\n]*\b(?:corrupt(?:ed)?|invalid|malformed|truncated)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:Corrupt(?:ed)?|Skipping\s+corrupt|Regenerating\s+corrupt)\s+(?:chunk|region|nbt)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bRegionFile\b[^\r\n]*\b(?:invalid|corrupt(?:ed)?|error|failed|truncated|out\s+of\s+bounds)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:Failed\s+to\s+read|Error\s+reading|Corrupt(?:ed)?|Invalid)\s+region(?:\s+file)?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:WorldUpdater|WorldUpgrader)\b[^\r\n]*\b(?:ERROR|FATAL|Exception|Failed|Error\s+upgrading|corrupt(?:ed)?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:DataFixer|DFU)\b[^\r\n]*\b(?:Exception|Error|Failed|corrupt(?:ed)?|invalid)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:ReportedException|EOFException|ZipException|IOException)\b[^\r\n]*\b(?:chunk|region|nbt|level\.dat|\.mca)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:Invalid|Corrupt(?:ed)?|Failed\s+to\s+(?:read|parse|load))\s+NBT\b",
+        re.IGNORECASE,
+    ),
+)
+
+_WORLD_UPDATER_STARTED_RE: re.Pattern[str] = re.compile(
+    r"\b(?:Upgrading\s+all\s+chunks|Counting\s+chunks|All\s+chunks\s+are\s+up\s+to\s+date|"
+    r"Finished\s+upgrading|WorldUpdater|WorldUpgrader)\b",
+    re.IGNORECASE,
+)
+
+_WORLD_UPDATER_COMPLETED_RE: re.Pattern[str] = re.compile(
+    r"\b(?:All\s+chunks\s+are\s+up\s+to\s+date|Finished\s+upgrading)\b",
+    re.IGNORECASE,
+)
+
+
+def scan_world_upgrade_errors(lines: str | list[str]) -> list[str]:
+    """Scan Minecraft/loader log lines for genuine chunk, region, DFU, or NBT corruption errors.
+
+    Ignores benign WorldUpdater progress lines (e.g. ``Counting chunks``,
+    ``100% completed``, ``All chunks are up to date``).
+    """
+    raw_lines = lines if isinstance(lines, list) else str(lines).splitlines()
+    matches: list[str] = []
+    for raw in raw_lines:
+        cleaned = strip_ansi_codes(str(raw)).strip()
+        if not cleaned:
+            continue
+        if any(pattern.search(cleaned) for pattern in _WORLD_UPGRADE_ERROR_PATTERNS):
+            matches.append(cleaned)
+    return matches
+
+
+def has_world_upgrade_started(lines: str | list[str]) -> bool:
+    """Return True if logs show WorldUpdater/WorldUpgrader started processing chunks."""
+    raw_lines = lines if isinstance(lines, list) else str(lines).splitlines()
+    for raw in raw_lines:
+        cleaned = strip_ansi_codes(str(raw))
+        if _WORLD_UPDATER_STARTED_RE.search(cleaned):
+            return True
+    return False
+
+
+def has_world_upgrade_completion(lines: str | list[str]) -> bool:
+    """Return True if WorldUpdater completed or boot reached Done with zero chunk errors."""
+    if scan_world_upgrade_errors(lines):
+        return False
+    raw_lines = lines if isinstance(lines, list) else str(lines).splitlines()
+    for raw in raw_lines:
+        cleaned = strip_ansi_codes(str(raw))
+        if _WORLD_UPDATER_COMPLETED_RE.search(cleaned):
+            return True
+    return matches_boot_done_regex(raw_lines)
+
 
 def parse_rfc3339_timestamp(raw: str | None) -> datetime | None:
     """Parse an RFC3339 / ISO8601 timestamp (including Docker nanosecond precision) to UTC."""

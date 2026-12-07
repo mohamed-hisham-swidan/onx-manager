@@ -711,6 +711,26 @@ def _build_rollback_diagnostic(upgrade: Any, res: LiveRefreshResult) -> tuple[st
     return step_label[:64], diag[:512]
 
 
+def parse_mc_semver_tuple(raw: str | None) -> tuple[int, int, int] | None:
+    """Parse a Minecraft release string (e.g. ``'1.21.4'``) into ``(major, minor, patch)``."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    m = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", text)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def is_forward_mc_upgrade(source_mc: str | None, target_mc: str | None) -> bool:
+    """Return True strictly when both MC versions parse and ``target_mc > source_mc``."""
+    src = parse_mc_semver_tuple(source_mc)
+    tgt = parse_mc_semver_tuple(target_mc)
+    if src is None or tgt is None:
+        return False
+    return tgt > src
+
+
 class ModpackUpgradeService:
     """Orchestrates P5.5 upgrade planning, branch testing, Simple/Advanced swaps, and pins."""
 
@@ -2079,6 +2099,14 @@ class ModpackUpgradeService:
                 "BranchRuntimeService is required to start upgrade test",
                 field="branch_runtime_service",
             )
+        if bool(start_request_kwargs.get("force_upgrade_world")) and not is_forward_mc_upgrade(
+            upgrade.source_mc, upgrade.target_mc
+        ):
+            raise ValidationError(
+                "World chunk verification (--forceUpgrade) is only supported "
+                "for forward Minecraft version upgrades.",
+                field="force_upgrade_world",
+            )
 
         branch = await asyncio.to_thread(
             self._git_branch_service.get_branch,
@@ -2121,9 +2149,15 @@ class ModpackUpgradeService:
             "data_template_id": template_id,
             **dict(start_request_kwargs),
         }
-        start_res = await self._branch_runtime_service.start_branch_runtime(
-            BranchStartRequest(**req_kwargs)
-        )
+        try:
+            start_res = await self._branch_runtime_service.start_branch_runtime(
+                BranchStartRequest(**req_kwargs)
+            )
+        except BaseException:
+            await _finish_before_cancelling(
+                self._remove_disposable_template(upgrade.server_id, template_id)
+            )
+            raise
         await self._upgrade_repo.update_status(
             upgrade_id,
             "applying" if upgrade.status == "applying" else "testing",
@@ -2169,7 +2203,9 @@ class ModpackUpgradeService:
     ) -> None:
         if not snapshot_id:
             return
-        class_c = getattr(refresh_service, "_class_c", None) if refresh_service is not None else None
+        class_c = (
+            getattr(refresh_service, "_class_c", None) if refresh_service is not None else None
+        )
         unpin_fn = getattr(class_c, "unpin_snapshot", None) if class_c is not None else None
         if callable(unpin_fn):
             with contextlib.suppress(Exception):

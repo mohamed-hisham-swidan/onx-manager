@@ -1568,6 +1568,8 @@ export interface PrepareUpgradeTestRequest {
   resolved_conflicts?: Record<string, string>;
   start_test?: boolean;
   allow_public_test_join?: boolean;
+  force_upgrade_world?: boolean;
+  force_upgrade_timeout_seconds?: number | null;
   requested_memory_mb?: number | null;
   requested_cpu_cores?: number | null;
   check_os_ports?: boolean;

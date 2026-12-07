@@ -272,6 +272,22 @@ class PrepareUpgradeTestRequest(BaseModel):
     resolved_conflicts: dict[str, str] = Field(default_factory=dict)
     start_test: bool = True
     allow_public_test_join: bool = False
+    force_upgrade_world: bool = Field(
+        default=False,
+        description=(
+            "Opt-in one-shot --forceUpgrade world rehearsal pre-pass on the isolated "
+            "branch export before starting the test container (forward MC upgrades only)."
+        ),
+    )
+    force_upgrade_timeout_seconds: int | None = Field(
+        default=None,
+        ge=300,
+        le=7200,
+        description=(
+            "Optional wall-clock timeout for the one-shot --forceUpgrade rehearsal pre-pass "
+            "(defaults to 1800s when force_upgrade_world=True)."
+        ),
+    )
     requested_memory_mb: int | None = Field(default=None, ge=256, le=262144)
     requested_cpu_cores: int | None = Field(default=None, ge=1, le=256)
     check_os_ports: bool = True

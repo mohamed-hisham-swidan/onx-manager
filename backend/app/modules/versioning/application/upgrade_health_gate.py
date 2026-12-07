@@ -25,7 +25,10 @@ from pathlib import Path
 from typing import Any
 
 from app.core.exceptions import ValidationError
-from app.modules.server.infrastructure.signal_detection import poll_boot_signals
+from app.modules.server.infrastructure.signal_detection import (
+    poll_boot_signals,
+    scan_world_upgrade_errors,
+)
 from app.modules.versioning.application.refresh_orchestrator import HealthGateResult
 from app.modules.versioning.infrastructure.mc_slp import (
     SlpProbeResult,
@@ -83,7 +86,10 @@ _FATAL_STDOUT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "JVM fatal error",
-        re.compile(r"A fatal error has been detected by the Java Runtime Environment", re.IGNORECASE),
+        re.compile(
+            r"A fatal error has been detected by the Java Runtime Environment",
+            re.IGNORECASE,
+        ),
     ),
 )
 _STARTUP_VERSION_BANNER_RE: re.Pattern[str] = re.compile(
@@ -99,6 +105,9 @@ def _detect_fatal_stdout_signature(logs: str | list[str]) -> str | None:
     for label, pattern in _FATAL_STDOUT_PATTERNS:
         if pattern.search(text):
             return label
+    world_errors = scan_world_upgrade_errors(logs)
+    if world_errors:
+        return f"World/chunk corruption ({world_errors[0][:200]})"
     return None
 
 
@@ -190,7 +199,7 @@ def _initial_checks() -> list[dict[str, Any]]:
         },
         {
             "id": CHECK_WORLD_NBT,
-            "label": "World Save Integrity (NBT)",
+            "label": "World Metadata (level.dat)",
             "status": "pending",
             "detail": None,
         },
@@ -412,6 +421,23 @@ class UpgradeHealthGateEvaluator:
                     f"Fatal startup error detected in container logs: {fatal_stdout_error}"
                     if fatal_stdout_error is not None
                     else (boot_res.failure_reason or "Stdout readiness regex did not match")
+                )
+                _set_check(CHECK_STARTUP_LOG, "failed", reason)
+                await self._emit_checks(checks, 0.1)
+                await self._emit_log(f"Health Gate 1/5 failed: {reason}")
+                return UpgradeHealthGateResult(
+                    passed=False,
+                    failed_step=STEP_1_STDOUT_DONE,
+                    reason=reason,
+                    elapsed_seconds=loop.time() - start_time,
+                    checks=tuple(dict(c) for c in checks),
+                )
+
+            world_errors = scan_world_upgrade_errors(captured_startup_logs)
+            if world_errors:
+                reason = (
+                    "World/chunk corruption detected in startup logs: "
+                    f"{world_errors[0][:240]}"
                 )
                 _set_check(CHECK_STARTUP_LOG, "failed", reason)
                 await self._emit_checks(checks, 0.1)
