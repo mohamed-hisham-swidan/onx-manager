@@ -56,7 +56,7 @@ STAGING_SUFFIX = ".staging"
 # Phases that can be failed clean: the live tree was never replaced (or the
 # swap itself rolled back), so only the orphaned journal needs closing.
 _FAILED_CLEAN_PHASES = frozenset(
-    {"QUIESCED", "BACKED_UP", "STAGING", "SWAP_ROLLED_BACK"}
+    {"QUIESCED", "BACKING_UP", "BACKED_UP", "STAGING", "SWAP_ROLLED_BACK"}
 )
 # Phases where the new tree may be live or a rollback may be half-applied.
 # They are never auto-failed: an operator must roll back or confirm first.
@@ -257,14 +257,15 @@ class RefreshStartupReconciler:
         now = self._now or datetime.now(UTC)
         errors: list[str] = []
 
-        swaps, changed_swaps = self._recover_swap_journals(errors)
         await self._reconcile_disk_only_journals(errors)
         records = await self._repository.list_incomplete()
+        quiescing = {record.server_id for record in records if record.phase == "QUIESCING"}
+        swaps, changed_swaps = self._recover_swap_journals(errors, quiescing)
         transitioned = await self._advance_refresh_phases(records, swaps, errors)
         records = await self._repository.list_incomplete()
         retained = await self._repository.list_retained_previous_trees()
         removed = self._remove_unfinalized_staging(records, retained, errors)
-        pruned = await self._prune_previous_trees(now, errors)
+        pruned = await self._prune_previous_trees(now, errors, quiescing)
         self._reconcile_class_c_vault(errors)
         await self._reconcile_data_templates(errors)
 
@@ -393,7 +394,7 @@ class RefreshStartupReconciler:
     # ------------------------------------------------------------------
 
     def _recover_swap_journals(
-        self, errors: list[str]
+        self, errors: list[str], quiescing: set[str]
     ) -> tuple[dict[str, SwapRecoveryResult], set[str]]:
         recovered: dict[str, SwapRecoveryResult] = {}
         changed: set[str] = set()
@@ -413,6 +414,8 @@ class RefreshStartupReconciler:
                 server_id = validate_server_segment(entry.name)
             except Exception:
                 logger.warning("Ignoring unexpected journal directory %s", entry.name)
+                continue
+            if server_id in quiescing:
                 continue
             for journal_filename in ("swap.json", "swap-rollback.json"):
                 swap_path = entry / journal_filename
@@ -501,6 +504,7 @@ class RefreshStartupReconciler:
                     used_exchange=disk.used_exchange,
                     retention_policy=disk.retention_policy,
                     previous_tree_retained=disk.previous_tree_retained,
+                    runtime_liveness=disk.runtime_liveness,
                 )
             except Exception as exc:
                 logger.exception(
@@ -571,6 +575,11 @@ class RefreshStartupReconciler:
         # server forever (B-7).
         for record in records:
             if record.journal_id in transitioned:
+                continue
+            if record.phase == "QUIESCING":
+                errors.append(
+                    f"{record.server_id}: unresolved runtime stop intent {record.journal_id}"
+                )
                 continue
             if record.phase in _FAILED_CLEAN_PHASES:
                 await self._fail_clean_if_live_intact(record, errors, transitioned)
@@ -864,7 +873,7 @@ class RefreshStartupReconciler:
         return removed
 
     async def _prune_previous_trees(
-        self, now: datetime, errors: list[str]
+        self, now: datetime, errors: list[str], quiescing: set[str]
     ) -> list[str]:
         pruned: list[str] = []
         try:
@@ -875,6 +884,8 @@ class RefreshStartupReconciler:
             return pruned
 
         for record in expired:
+            if record.server_id in quiescing:
+                continue
             try:
                 fresh = await self._repository.get(record.journal_id)
             except Exception as exc:

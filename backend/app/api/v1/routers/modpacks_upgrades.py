@@ -19,7 +19,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, Protocol, cast
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from sqlalchemy import select
@@ -919,9 +919,19 @@ def build_p55_upgrade_health_gate(
     )
 
 
-def get_upgrade_health_gate_factory() -> (
-    Callable[[Any, ServerModel], UpgradeHealthGateEvaluator | None]
-):
+class _UpgradeHealthGateFactory(Protocol):
+    def __call__(
+        self,
+        upgrade: Any,
+        server: ServerModel,
+        *,
+        verify_public_network: bool | None = None,
+        on_check: Callable[[list[dict[str, Any]], float], Awaitable[None] | None] | None = None,
+        on_log: Callable[[str], Awaitable[None] | None] | None = None,
+    ) -> UpgradeHealthGateEvaluator | None: ...
+
+
+def get_upgrade_health_gate_factory() -> _UpgradeHealthGateFactory:
     return build_p55_upgrade_health_gate
 
 
@@ -4265,7 +4275,7 @@ async def apply_server_upgrade(
         Depends(get_upgrade_refresh_service_factory),
     ],
     health_gate_factory: Annotated[
-        Callable[[Any, ServerModel], UpgradeHealthGateEvaluator | None],
+        _UpgradeHealthGateFactory,
         Depends(get_upgrade_health_gate_factory),
     ],
     current_user: Annotated[dict, Depends(require_server_permission("server.{id}.write"))],
@@ -4511,28 +4521,13 @@ async def apply_server_upgrade(
 
             refresh_service = await refresh_factory(server_id)
             if effective_run_health_gate:
-                try:
-                    health_gate = health_gate_factory(
-                        row,
-                        refreshed_server,
-                        verify_public_network=req.verify_public_network,
-                        on_check=_record_health_checks,
-                        on_log=_emit_log,
-                    )
-                except TypeError:
-                    health_gate = health_gate_factory(row, refreshed_server)
-                    if health_gate is not None:
-                        if getattr(health_gate, "_on_check", None) is None:
-                            health_gate._on_check = _record_health_checks
-                        if getattr(health_gate, "_on_log", None) is None:
-                            health_gate._on_log = _emit_log
-                        if (
-                            req.verify_public_network is not None
-                            and getattr(health_gate, "_verify_public_network", None) is None
-                        ):
-                            health_gate._verify_public_network = req.verify_public_network
-            else:
-                health_gate = None
+                health_gate = health_gate_factory(
+                    row,
+                    refreshed_server,
+                    verify_public_network=req.verify_public_network,
+                    on_check=_record_health_checks,
+                    on_log=_emit_log,
+                )
             resolved_bytes = {
                 k: v.encode("utf-8") for k, v in req.resolved_conflicts.items()
             }
@@ -4561,25 +4556,16 @@ async def apply_server_upgrade(
                         f"Creating isolated upgrade branch off "
                         f"'{branch_policy['source_branch']}' for {target_label}..."
                     )
-                try:
-                    prepared_branch = await upgrade_service.prepare_advanced_upgrade_branch(
-                        upgrade_id,
-                        server_root=server_root,
-                        target_overrides=target_overrides,
-                        resolved_conflicts=resolved_bytes,
-                        extra_allowed_hosts=extra_hosts,
-                        on_stage=_advance_stage,
-                        on_log=_emit_log,
-                        on_progress=_record_prepare_progress,
-                    )
-                except TypeError:
-                    prepared_branch = await upgrade_service.prepare_advanced_upgrade_branch(
-                        upgrade_id,
-                        server_root=server_root,
-                        target_overrides=target_overrides,
-                        resolved_conflicts=resolved_bytes,
-                        extra_allowed_hosts=extra_hosts,
-                    )
+                prepared_branch = await upgrade_service.prepare_advanced_upgrade_branch(
+                    upgrade_id,
+                    server_root=server_root,
+                    target_overrides=target_overrides,
+                    resolved_conflicts=resolved_bytes,
+                    extra_allowed_hosts=extra_hosts,
+                    on_stage=_advance_stage,
+                    on_log=_emit_log,
+                    on_progress=_record_prepare_progress,
+                )
                 prepared_any = cast(Any, prepared_branch)
                 target_branch = str(
                     prepared_any.upgrade_branch or branch_policy["source_branch"]
@@ -4823,83 +4809,51 @@ async def apply_server_upgrade(
                     or resolved_bytes
                 ):
                     await _emit_log("Preparing isolated upgrade branch...")
-                    try:
-                        prepared = await upgrade_service.prepare_advanced_upgrade_branch(
-                            upgrade_id,
-                            server_root=server_root,
-                            target_overrides=target_overrides,
-                            resolved_conflicts=resolved_bytes,
-                            extra_allowed_hosts=extra_hosts,
-                            on_stage=_advance_stage,
-                            on_log=_emit_log,
-                            on_progress=_record_prepare_progress,
-                        )
-                    except TypeError:
-                        prepared = await upgrade_service.prepare_advanced_upgrade_branch(
-                            upgrade_id,
-                            server_root=server_root,
-                            target_overrides=target_overrides,
-                            resolved_conflicts=resolved_bytes,
-                            extra_allowed_hosts=extra_hosts,
-                        )
+                    prepared = await upgrade_service.prepare_advanced_upgrade_branch(
+                        upgrade_id,
+                        server_root=server_root,
+                        target_overrides=target_overrides,
+                        resolved_conflicts=resolved_bytes,
+                        extra_allowed_hosts=extra_hosts,
+                        on_stage=_advance_stage,
+                        on_log=_emit_log,
+                        on_progress=_record_prepare_progress,
+                    )
                     if str(prepared.status) == "needs_resolution":
                         await _complete_with_conflicts()
                         return _upgrade_to_response(prepared)
-                try:
-                    res = await upgrade_service.apply_advanced_upgrade_to_live(
-                        upgrade_id,
-                        server_root=server_root,
-                        refresh_service=refresh_service,
-                        health_gate=health_gate,
-                        run_health_gate=effective_run_health_gate,
-                        on_stage=_advance_stage,
-                        on_log=_emit_log,
-                        on_backup_progress=_record_backup_progress,
-                    )
-                except TypeError:
-                    res = await upgrade_service.apply_advanced_upgrade_to_live(
-                        upgrade_id,
-                        server_root=server_root,
-                        refresh_service=refresh_service,
-                        health_gate=health_gate,
-                        on_stage=_advance_stage,
-                    )
+                res = await upgrade_service.apply_advanced_upgrade_to_live(
+                    upgrade_id,
+                    server_root=server_root,
+                    refresh_service=refresh_service,
+                    health_gate=health_gate,
+                    run_health_gate=effective_run_health_gate,
+                    on_stage=_advance_stage,
+                    on_log=_emit_log,
+                    on_backup_progress=_record_backup_progress,
+                )
             else:
                 from app.modules.versioning.infrastructure.runtime_adapters import (
                     _read_panel_properties,
                 )
 
                 live_panel_props = await asyncio.to_thread(_read_panel_properties, server_root)
-                try:
-                    res = await upgrade_service.execute_simple_upgrade(
-                        upgrade_id,
-                        server_root=server_root,
-                        refresh_service=refresh_service,
-                        health_gate=health_gate,
-                        run_health_gate=effective_run_health_gate,
-                        panel_properties=live_panel_props,
-                        target_overrides=target_overrides,
-                        resolved_conflicts=resolved_bytes,
-                        extra_allowed_hosts=extra_hosts,
-                        jvm_args=jvm_args,
-                        on_stage=_advance_stage,
-                        on_log=_emit_log,
-                        on_progress=_record_prepare_progress,
-                        on_backup_progress=_record_backup_progress,
-                    )
-                except TypeError:
-                    res = await upgrade_service.execute_simple_upgrade(
-                        upgrade_id,
-                        server_root=server_root,
-                        refresh_service=refresh_service,
-                        health_gate=health_gate,
-                        panel_properties=live_panel_props,
-                        target_overrides=target_overrides,
-                        resolved_conflicts=resolved_bytes,
-                        extra_allowed_hosts=extra_hosts,
-                        jvm_args=jvm_args,
-                        on_stage=_advance_stage,
-                    )
+                res = await upgrade_service.execute_simple_upgrade(
+                    upgrade_id,
+                    server_root=server_root,
+                    refresh_service=refresh_service,
+                    health_gate=health_gate,
+                    run_health_gate=effective_run_health_gate,
+                    panel_properties=live_panel_props,
+                    target_overrides=target_overrides,
+                    resolved_conflicts=resolved_bytes,
+                    extra_allowed_hosts=extra_hosts,
+                    jvm_args=jvm_args,
+                    on_stage=_advance_stage,
+                    on_log=_emit_log,
+                    on_progress=_record_prepare_progress,
+                    on_backup_progress=_record_backup_progress,
+                )
 
             updated = await upgrade_service._upgrade_repo.get(upgrade_id)
             if updated is None:

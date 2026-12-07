@@ -106,6 +106,7 @@ from app.api.v1.schemas.versioning import (
     WriteMaterializedFileRequest,
     WriteMaterializedFileResponse,
 )
+from app.core.authorization import ROLE_ADMIN, is_owner_context
 from app.core.command_bus import CommandBus
 from app.core.event_bus import EventBus
 from app.core.exceptions import (
@@ -114,6 +115,7 @@ from app.core.exceptions import (
     InfrastructureError,
     MaterializationFileTooLargeError,
     NotFoundError,
+    PermissionDenied,
     ValidationError,
 )
 from app.core.persistence.db import database
@@ -163,6 +165,7 @@ from app.modules.versioning.application.github_sync_service import (
 )
 from app.modules.versioning.application.refresh_orchestrator import (
     ConfirmUpgradeCommand,
+    ManualRuntimeOverride,
     RefreshServerCommand,
     ReleaseRefreshPinsCommand,
     RollbackRefreshCommand,
@@ -1612,6 +1615,35 @@ async def get_refresh_state(
     )
 
 
+def _manual_runtime_override(
+    body: RefreshServerHttpRequest | RollbackRefreshHttpRequest, actor: dict,
+) -> ManualRuntimeOverride | None:
+    if not body.allow_unknown_runtime_override:
+        return None
+    roles = {str(role).lower() for role in actor.get("roles", [])}
+    if actor.get("auth_type") == "api_key" or not (
+        ROLE_ADMIN in roles or is_owner_context(actor)
+    ):
+        raise PermissionDenied("Runtime liveness override requires an interactive Admin or Owner")
+    if body.background:
+        raise ValidationError(
+            "Runtime liveness override is only available for manual foreground maintenance",
+            field="allow_unknown_runtime_override",
+        )
+    reason = (body.runtime_override_reason or "").strip()
+    if not reason:
+        raise ValidationError(
+            "Provide a reason confirming the server is stopped",
+            field="runtime_override_reason",
+        )
+    actor_id = str(actor.get("user_id") or actor.get("id") or "")
+    if not actor_id:
+        raise PermissionDenied("Runtime liveness override requires an identified operator")
+    override = ManualRuntimeOverride(actor_id=actor_id, reason=reason)
+    override.require_offline(body.run_health_gate)
+    return override
+
+
 @router.post("/refresh", response_model=RefreshServerResponse)
 async def post_refresh(
     server_id: str,
@@ -1631,6 +1663,7 @@ async def post_refresh(
         parse_retention_policy,
     )
 
+    runtime_override = _manual_runtime_override(body, _current_user)
     layout = resolve_host_state_layout()
     async with database.session_factory() as session:
         server_repo = SQLServerRepository(session)
@@ -1911,6 +1944,7 @@ async def post_refresh(
         server_id=server_id,
         request=req,
         actor_id=actor_id,
+        runtime_override=runtime_override,
     )
     res = await command_bus.send(cmd)
     check_command_result(res)
@@ -1949,6 +1983,7 @@ async def post_rollback(
     response: Response = None,  # type: ignore[assignment]
     event_bus: Annotated[EventBus | None, Depends(get_event_bus)] = None,
 ) -> RollbackRefreshResponse:
+    runtime_override = _manual_runtime_override(body, _current_user)
     if body.background:
         from app.modules.operations.application.services.operation_service import (
             get_operation_service,
@@ -2012,6 +2047,7 @@ async def post_rollback(
         journal_id=body.journal_id,
         reason=body.reason,
         run_health_gate=body.run_health_gate,
+        runtime_override=runtime_override,
     )
     res = await command_bus.send(cmd)
     check_command_result(res)

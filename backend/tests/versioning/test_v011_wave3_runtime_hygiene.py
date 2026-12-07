@@ -981,7 +981,6 @@ async def test_cv13_execute_simple_upgrade_honors_run_health_gate_false(
         refresh_service=refresh_svc,
         health_gate=None,
         run_health_gate=False,
-        ensure_baseline_fn=AsyncMock(),
     )
     assert len(captured_req) == 1
     assert captured_req[0].run_health_gate is False

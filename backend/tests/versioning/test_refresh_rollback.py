@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hashlib
 import json
 import os
 import re
@@ -23,7 +24,7 @@ import subprocess
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,17 +32,21 @@ from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.command_bus import CommandResult
+from app.api.v1.routers.versioning import post_rollback
+from app.api.v1.schemas.versioning import RollbackRefreshHttpRequest
+from app.core.command_bus import CommandBus, CommandResult
 from app.core.config import AppSettings
 from app.core.event_bus import EventBus
 from app.core.exceptions import (
     ConflictError,
     FencingTokenMismatchError,
     InsufficientStorageError,
+    MCSError,
+    PermissionDenied,
     RefreshRecoveryRequiredError,
     ServerModeVersioningDisabledError,
     ServerNotRunningError,
@@ -50,6 +55,8 @@ from app.core.exceptions import (
 )
 from app.core.host_state import HostStateLayout, ensure_host_state_layout
 from app.core.persistence.db import database
+from app.modules.activity.infrastructure.models import ServerActivityLogModel
+from app.modules.backup.domain.aggregate import BackupAdmissionError, VerifiedBackupReceipt
 from app.modules.server.application.commands import (
     restart_server as restart_server_module,
 )
@@ -82,6 +89,7 @@ from app.modules.versioning.application.refresh_orchestrator import (
     HealthGateEvaluator,
     LiveRefreshRequest,
     LiveRefreshService,
+    ManualRuntimeOverride,
     RefreshOrchestrator,
     RefreshServerCommand,
     RefreshServerCommandHandler,
@@ -104,6 +112,11 @@ from app.modules.versioning.application.refresh_orchestrator import (
 from app.modules.versioning.application.refresh_recovery import RefreshStartupReconciler
 from app.modules.versioning.application.repo_lease import RepoLeaseManager, RepoLeaseToken
 from app.modules.versioning.domain.lockfile import LecRef, LoaderRef, LockfileV21
+from app.modules.versioning.domain.runtime_liveness import (
+    RuntimeLiveness,
+    RuntimeLivenessUnknownError,
+    RuntimeState,
+)
 from app.modules.versioning.infrastructure import clean_export as clean_export_module
 from app.modules.versioning.infrastructure import runtime_adapters as runtime_adapters_module
 from app.modules.versioning.infrastructure.btrfs_zfs_driver import BtrfsZfsSnapshotDriver
@@ -319,36 +332,66 @@ class _FakeDockerCli:
 
     def __init__(
         self,
-        existing: dict[str, bool] | None = None,
+        existing: dict[str, bool | str] | None = None,
         *,
         stop_effective: bool = True,
     ) -> None:
         self.state = dict(existing or {})
         self.stop_effective = stop_effective
         self.calls: list[list[str]] = []
+        self.inspect_failure: Exception | None = None
+        self.roles: dict[str, str] = {}
+
+    @staticmethod
+    def container_id(name: str) -> str:
+        return hashlib.sha256(name.encode()).hexdigest()
 
     def __call__(self, args: list[str], _timeout: float) -> str:
         self.calls.append(list(args))
-        if args[:2] == ["inspect", "--format"]:
-            name = args[-1]
-            if name not in self.state:
-                raise RuntimeError(f"no such container: {name}")
-            return json.dumps({"Running": self.state[name]})
-        if args[0] in ("kill", "stop"):
-            if self.stop_effective and args[-1] in self.state:
-                self.state[args[-1]] = False
-            return ""
-        if args[:2] == ["rm", "-f"]:
-            if self.stop_effective:
-                self.state[args[-1]] = False
-            return ""
+        if args[0] == "ps":
+            return "\n".join(
+                json.dumps({
+                    "ID": self.container_id(name),
+                    "Names": name,
+                    "Labels": ",".join((
+                        f"com.onx-manager.server_id={SERVER_ID}",
+                        f"com.onx-manager.role={self.roles.get(name, 'live')}",
+                    )),
+                })
+                for name in self.state
+            )
+        name = next(
+            (name for name in self.state if self.container_id(name) == args[-1]), None
+        )
+        if args[0] == "inspect":
+            if self.inspect_failure is not None:
+                raise self.inspect_failure
+            if name is None:
+                raise RuntimeError("no such container")
+            state = self.state[name]
+            state = ("running" if state else "exited") if isinstance(state, bool) else state
+            return json.dumps({
+                "id": self.container_id(name),
+                "name": f"/{name}",
+                "state": {
+                    "Status": state,
+                    "Running": state in ("running", "paused", "restarting"),
+                    "Paused": state == "paused",
+                    "Restarting": state == "restarting",
+                },
+                "labels": {"com.onx-manager.server_id": SERVER_ID},
+            })
+        if args[0] in ("kill", "stop") and self.stop_effective and name is not None:
+            self.state[name] = False
+        if args[:2] == ["rm", "-f"] and self.stop_effective and name is not None:
+            del self.state[name]
         return ""
 
     def commands(self, verb: str) -> list[list[str]]:
         return [call for call in self.calls if call and call[0] == verb]
 
-    def inspected_names(self) -> list[str]:
-        return [call[-1] for call in self.calls if call[:2] == ["inspect", "--format"]]
+    def inspected_ids(self) -> list[str]:
+        return [call[-1] for call in self.commands("inspect")]
 
 
 def _adapter_with_docker(
@@ -429,10 +472,13 @@ class _FakeRuntime:
     refresh_start: datetime | None = None
     prepared_journal: str | None = None
 
-    def is_running(self) -> bool:
-        return self.running
+    def runtime_liveness(self) -> RuntimeLiveness:
+        return RuntimeLiveness(
+            RuntimeState.RUNNING if self.running else RuntimeState.STOPPED,
+            identity="test-runtime-generation",
+        )
 
-    def stop(self) -> bool:
+    def stop(self, *, expected_identity: str | None = None) -> bool:  # noqa: ARG002
         self.events.append("stop")
         if not self.stop_confirmed:
             return False
@@ -469,7 +515,7 @@ class _FakeRuntime:
 class _StuckStopRuntime(_FakeRuntime):
     """stop() claims success while the container remains running (B-2)."""
 
-    def stop(self) -> bool:
+    def stop(self, *, expected_identity: str | None = None) -> bool:  # noqa: ARG002
         self.events.append("stop")
         return True
 
@@ -482,10 +528,14 @@ class _FakeBackupService:
     restored: list[tuple[str, str, Path]] = field(default_factory=list)
     unpinned: list[str] = field(default_factory=list)
 
-    async def create_pinned_backup(self, server_id: str, live_dir: Path) -> str:
+    async def create_pinned_backup(
+        self, server_id: str, live_dir: Path, *, operation_id: str
+    ) -> VerifiedBackupReceipt:
         self.created.append((server_id, Path(live_dir)))
         self.pinned[self.backup_id] = True
-        return self.backup_id
+        return VerifiedBackupReceipt(
+            backup_id=self.backup_id, server_id=server_id, operation_id=operation_id
+        )
 
     async def restore_backup(self, server_id: str, backup_id: str, live_dir: Path) -> None:
         self.restored.append((server_id, backup_id, Path(live_dir)))
@@ -670,7 +720,7 @@ def _live_request(
 def _live_service(
     env: RefreshTestEnv,
     *,
-    runtime: _FakeRuntime,
+    runtime: _FakeRuntime | DockerServerRuntimeAdapter,
     backup: _FakeBackupService,
     exporter: _FakeExporter,
     lifecycle: Any | None = None,
@@ -756,18 +806,21 @@ class TestRuntimeAndExportAdapters:
         assert evaluator.timeout == 77.0
 
     async def test_docker_runtime_adapter_routes_start_and_stop_through_handlers(self) -> None:
+        container = f"onx-{SERVER_ID}"
+        docker = _FakeDockerCli()
         start_commands: list[StartServerCommand] = []
         stop_commands: list[StopServerCommand] = []
 
         async def start_handler(command: StartServerCommand) -> CommandResult:
             start_commands.append(command)
+            docker.state[container] = True
             return CommandResult(success=True)
 
         async def stop_handler(command: StopServerCommand) -> CommandResult:
             stop_commands.append(command)
+            docker.state[container] = False
             return CommandResult(success=True, data={"stop_confirmed": True})
 
-        docker = _FakeDockerCli({f"onx-{SERVER_ID}": False})
         adapter = _adapter_with_docker(
             docker,
             start_handler=start_handler,
@@ -797,9 +850,10 @@ class TestRuntimeAndExportAdapters:
         monkeypatch.setattr(runtime_adapters_module, "DOCKER_STOP_VERIFY_TIMEOUT_SECONDS", 0.5)
 
         assert await asyncio.to_thread(adapter.stop) is True
-        assert docker.commands("kill") == [["kill", container]]
-        assert docker.commands("rm") == [["rm", "-f", container]]
-        assert docker.state[container] is False
+        container_id = docker.container_id(container)
+        assert docker.commands("kill") == [["kill", container_id]]
+        assert docker.commands("rm") == [["rm", "-f", container_id]]
+        assert container not in docker.state
 
     async def test_stop_returns_false_when_container_survives_force_stop(
         self, monkeypatch: pytest.MonkeyPatch
@@ -816,38 +870,42 @@ class TestRuntimeAndExportAdapters:
         monkeypatch.setattr(runtime_adapters_module, "DOCKER_STOP_POLL_INTERVAL_SECONDS", 0.001)
 
         assert await asyncio.to_thread(adapter.stop) is False
-        assert docker.commands("kill") == [["kill", container]]
-        assert docker.commands("rm") == [["rm", "-f", container]]
+        container_id = docker.container_id(container)
+        assert docker.commands("kill") == [["kill", container_id]]
+        assert docker.commands("rm") == [["rm", "-f", container_id]]
         assert docker.state[container] is True
 
     async def test_start_failure_raises_conflict_and_removes_container(self) -> None:
         """B-2: a failed start raises ConflictError and cleans up any spawned container."""
+        container = f"onx-{SERVER_ID}"
+        docker = _FakeDockerCli()
 
         async def start_handler(_command: StartServerCommand) -> CommandResult:
+            docker.state[container] = True
             return CommandResult(success=False, error="boom")
 
-        container = f"onx-{SERVER_ID}"
-        docker = _FakeDockerCli({container: True}, stop_effective=True)
         adapter = _adapter_with_docker(docker, start_handler=start_handler)
         adapter.prepare_start("journal-own")
 
         with pytest.raises(ConflictError, match="boom"):
             await asyncio.to_thread(adapter.start)
 
-        assert docker.commands("kill") == [["kill", container]]
-        assert docker.commands("rm") == [["rm", "-f", container]]
-        assert docker.state[container] is False
+        container_id = docker.container_id(container)
+        assert docker.commands("kill") == [["kill", container_id]]
+        assert docker.commands("rm") == [["rm", "-f", container_id]]
+        assert container not in docker.state
 
     async def test_start_timeout_kills_and_removes_container(self) -> None:
         """B-2: a timed-out start handler can still have created the container."""
         never = asyncio.Event()
+        container = f"onx-{SERVER_ID}"
+        docker = _FakeDockerCli()
 
         async def start_handler(_command: StartServerCommand) -> CommandResult:
+            docker.state[container] = True
             await never.wait()
             return CommandResult(success=True)
 
-        container = f"onx-{SERVER_ID}"
-        docker = _FakeDockerCli({container: True}, stop_effective=True)
         adapter = _adapter_with_docker(
             docker,
             start_handler=start_handler,
@@ -858,9 +916,10 @@ class TestRuntimeAndExportAdapters:
         with pytest.raises(TimeoutError):
             await asyncio.to_thread(adapter.start)
 
-        assert docker.commands("kill") == [["kill", container]]
-        assert docker.commands("rm") == [["rm", "-f", container]]
-        assert docker.state[container] is False
+        container_id = docker.container_id(container)
+        assert docker.commands("kill") == [["kill", container_id]]
+        assert docker.commands("rm") == [["rm", "-f", container_id]]
+        assert container not in docker.state
 
     async def test_explicit_legacy_container_name_is_used(self) -> None:
         """B-3: the DB external_id is authoritative, including legacy mcs- names."""
@@ -868,10 +927,10 @@ class TestRuntimeAndExportAdapters:
         docker = _FakeDockerCli({container: True})
         adapter = _adapter_with_docker(docker, container_name=container)
 
-        assert await asyncio.to_thread(adapter.is_running) is True
-        inspected = docker.inspected_names()
-        assert inspected[0] == container
-        assert set(inspected) <= {container, f"onx-{SERVER_ID}"}
+        observed = await asyncio.to_thread(adapter.runtime_liveness)
+        assert observed.state == RuntimeState.RUNNING
+        assert observed.identity == docker.container_id(container)
+        assert docker.inspected_ids() == [observed.identity]
 
     async def test_legacy_mcs_name_resolved_when_onx_name_missing(self) -> None:
         """B-3: pre-rename containers stay operable via mcs-{server_id}."""
@@ -879,18 +938,53 @@ class TestRuntimeAndExportAdapters:
         docker = _FakeDockerCli({legacy: True})
         adapter = _adapter_with_docker(docker)
 
-        assert await asyncio.to_thread(adapter.is_running) is True
-        inspected = docker.inspected_names()
-        assert inspected[0] == f"onx-{SERVER_ID}"
-        assert legacy in inspected
+        observed = await asyncio.to_thread(adapter.runtime_liveness)
+        assert observed.state == RuntimeState.RUNNING
+        assert observed.identity == docker.container_id(legacy)
 
     async def test_explicit_name_docker_mismatch_fails_closed(self) -> None:
         """B-3: never act on a different container than the recorded handle."""
         docker = _FakeDockerCli({f"onx-{SERVER_ID}": True})
         adapter = _adapter_with_docker(docker, container_name="onx-recorded-container")
 
-        with pytest.raises(ConflictError, match="mismatched container"):
-            await asyncio.to_thread(adapter.is_running)
+        observed = await asyncio.to_thread(adapter.runtime_liveness)
+        assert observed.state == RuntimeState.UNKNOWN
+        assert "mismatch" in (observed.cause or "")
+        assert observed.override_allowed is False
+        with pytest.raises(RuntimeLivenessUnknownError):
+            await asyncio.to_thread(adapter.stop)
+        assert not docker.commands("kill")
+        assert not docker.commands("rm")
+
+    async def test_isolated_branch_does_not_count_as_a_live_runtime(self) -> None:
+        docker = _FakeDockerCli({"isolated-branch": True})
+        docker.roles["isolated-branch"] = "branch-runtime"
+        adapter = _adapter_with_docker(docker)
+        assert (await asyncio.to_thread(adapter.runtime_liveness)).state == RuntimeState.STOPPED
+
+    @pytest.mark.parametrize("status", ["paused", "restarting"])
+    async def test_paused_or_restarting_container_is_not_stopped(self, status: str) -> None:
+        adapter = _adapter_with_docker(_FakeDockerCli({f"onx-{SERVER_ID}": status}))
+        evidence = await asyncio.to_thread(adapter.runtime_liveness)
+        assert evidence.state == RuntimeState.RUNNING
+
+    async def test_docker_stop_timeout_never_retries_or_escalates(self) -> None:
+        docker = _FakeDockerCli({f"onx-{SERVER_ID}": True})
+        entered = asyncio.Event()
+
+        async def stop_handler(_command: StopServerCommand) -> CommandResult:
+            entered.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        adapter = _adapter_with_docker(
+            docker, stop_handler=stop_handler, command_timeout_seconds=0.05
+        )
+        with pytest.raises(RuntimeLivenessUnknownError, match="timed out"):
+            await asyncio.to_thread(adapter.stop)
+        assert entered.is_set()
+        assert not docker.commands("kill")
+        assert not docker.commands("rm")
 
     async def test_clean_export_adapter_runs_off_loop_and_forwards_request(
         self, tmp_path: Path
@@ -3042,11 +3136,241 @@ class TestLiveRefreshAndRollback:
                 env, runtime=runtime, backup=backup, exporter=_FakeExporter()
             ).refresh(_live_request(env))
 
-        assert await env.repository.get_active_for_server(SERVER_ID) is None
+        active = await env.repository.get_active_for_server(SERVER_ID)
+        assert active is not None and active.phase == "QUIESCING"
         assert backup.created == []
         assert not (env.servers_root / STAGING_NAME).exists()
         assert (live / "server.properties").read_text(encoding="utf-8") == "motd=live\n"
         assert runtime.events == ["stop"]
+
+    @pytest.mark.parametrize("operation", ["refresh", "rollback"])
+    @pytest.mark.parametrize("failure", ["timeout", "daemon"])
+    async def test_unknown_liveness_fails_closed(
+        self, refresh_env: RefreshTestEnv, operation: str, failure: str
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+        previous = previous_tree_path(live)
+        _write(previous, "server.properties", "motd=fallback\n")
+        prior = await TestStageCarryAndSwap._retained_journal(env)
+        backup = _FakeBackupService()
+        exporter = _FakeExporter()
+        resets: list[str] = []
+        docker = _FakeDockerCli({f"onx-{SERVER_ID}": True})
+        docker.inspect_failure = (
+            subprocess.TimeoutExpired("docker inspect", 0)
+            if failure == "timeout"
+            else RuntimeError("Docker daemon unavailable")
+        )
+        service = _live_service(
+            env, runtime=_adapter_with_docker(docker), backup=backup, exporter=exporter,
+            reset_main_ref=lambda _sid, sha: resets.append(sha),
+        )
+
+        with pytest.raises(RuntimeLivenessUnknownError, match="runtime liveness is unknown"):
+            if operation == "refresh":
+                await service.refresh(_live_request(env))
+            else:
+                await service.rollback(SERVER_ID, prior.journal_id)
+
+        assert not backup.created and not backup.restored
+        assert not exporter.calls and not resets
+        assert (live / "server.properties").read_text() == "motd=live\n"
+        assert (previous / "server.properties").read_text() == "motd=fallback\n"
+        assert await env.repository.get(prior.journal_id) == prior
+        assert await env.repository.get_active_for_server(SERVER_ID) is None
+        async with env.async_factory() as session:
+            assert await session.scalar(select(ServerActivityLogModel.id)) is None
+
+    @pytest.mark.parametrize("decision", ["viewer", "scoped-key", "background", "running", "admin"])
+    async def test_manual_rollback_override_is_authorized_and_audited(
+        self, refresh_env: RefreshTestEnv, decision: str
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+        _write(previous_tree_path(live), "server.properties", "motd=fallback\n")
+        prior = await TestStageCarryAndSwap._retained_journal(env)
+        docker = _FakeDockerCli({f"onx-{SERVER_ID}": False})
+        docker.inspect_failure = RuntimeError("Docker daemon unavailable")
+        runtime = (
+            _StuckStopRuntime(running=True) if decision == "running" else _adapter_with_docker(docker)
+        )
+        service = _live_service(
+            env, runtime=runtime,
+            backup=_FakeBackupService(), exporter=_FakeExporter(),
+        )
+        bus = CommandBus()
+        bus.register(RollbackRefreshCommand, RollbackRefreshCommandHandler(service))
+        request = RollbackRefreshHttpRequest(
+            journal_id=prior.journal_id,
+            allow_unknown_runtime_override=True,
+            runtime_override_reason="Stopped on the host; daemon maintenance",
+            background=decision == "background",
+            run_health_gate=False,
+        )
+        actor = {
+            "user_id": "operator", "roles": ["viewer" if decision == "viewer" else "admin"],
+            "auth_type": "api_key" if decision == "scoped-key" else "jwt",
+        }
+        if decision == "admin":
+            result = await post_rollback(SERVER_ID, request, bus, actor)
+            assert result.rolled_back
+            assert (live / "server.properties").read_text() == "motd=fallback\n"
+        elif decision == "running":
+            with pytest.raises(MCSError, match="still running after stop"):
+                await post_rollback(SERVER_ID, request, bus, actor)
+            assert (live / "server.properties").read_text() == "motd=live\n"
+        else:
+            error = ValidationError if decision == "background" else PermissionDenied
+            with pytest.raises(error):
+                await post_rollback(SERVER_ID, request, bus, actor)
+            assert (live / "server.properties").read_text() == "motd=live\n"
+        async with env.async_factory() as session:
+            record = await session.scalar(select(ServerActivityLogModel))
+        if decision == "admin":
+            assert record is not None
+            assert record.actor_id == "operator" and record.server_id == SERVER_ID
+            assert record.event_type == "versioning.unknown_runtime_override"
+            details = record.to_details_dict()
+            assert details["operation"] == "rollback"
+            assert details["journal_id"] == prior.journal_id
+            assert details["reason"] == request.runtime_override_reason
+            assert details["observed_state"] == "unknown"
+        else:
+            assert record is None
+
+    @pytest.mark.parametrize("backup_ok", [False, True])
+    async def test_manual_refresh_override_cannot_waive_backup_admission(
+        self, refresh_env: RefreshTestEnv, monkeypatch: pytest.MonkeyPatch, backup_ok: bool
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+        _write(previous_tree_path(live), "server.properties", "motd=fallback\n")
+        prior = await TestStageCarryAndSwap._retained_journal(env)
+        docker = _FakeDockerCli({f"onx-{SERVER_ID}": False})
+        docker.inspect_failure = RuntimeError("Docker daemon unavailable")
+        backup = _FakeBackupService()
+        progress: list[str] = []
+        create_backup = backup.create_pinned_backup
+
+        async def backup_after_audit(
+            server_id: str, live_dir: Path, *, operation_id: str
+        ) -> VerifiedBackupReceipt:
+            async with env.async_factory() as session:
+                activity = await session.scalar(select(ServerActivityLogModel))
+            assert activity is not None
+            assert activity.to_details_dict()["journal_id"] == operation_id
+            assert activity.to_details_dict()["operation"] == "refresh"
+            if backup_ok:
+                return await create_backup(server_id, live_dir, operation_id=operation_id)
+            raise BackupAdmissionError("missing restore point")
+
+        async def log_progress(_progress: float, detail: dict[str, Any]) -> None:
+            progress.append(detail["phase"])
+
+        monkeypatch.setattr(backup, "create_pinned_backup", backup_after_audit)
+        service = _live_service(
+            env, runtime=_adapter_with_docker(docker), backup=backup, exporter=_FakeExporter(),
+        )
+        request = replace(_live_request(env), run_health_gate=False)
+        override = ManualRuntimeOverride("owner", "Verified stop on host")
+        if backup_ok:
+            result = await service.refresh(request, runtime_override=override)
+            assert result.journal.phase == "COMPLETED"
+            assert (live / "server.properties").read_text() == f"motd={TARGET_SHA}\n"
+        else:
+            with pytest.raises(BackupAdmissionError, match="missing restore point"):
+                await service.refresh(
+                    request, runtime_override=override, on_backup_progress=log_progress
+                )
+            assert "ready" not in progress and "merge" not in progress
+            assert (live / "server.properties").read_text() == "motd=live\n"
+            previous = previous_tree_path(live)
+            assert (previous / "server.properties").read_text() == "motd=fallback\n"
+            assert await env.repository.get(prior.journal_id) == prior
+
+    @pytest.mark.parametrize(
+        ("fault_phase", "fault", "restart_ok"),
+        [
+            ("QUIESCING", OSError("intent write failed"), True),
+            ("QUIESCED", OSError("quiesced write failed"), True),
+            ("QUIESCED", asyncio.CancelledError(), True),
+            ("QUIESCED", OSError("quiesced write failed"), False),
+        ],
+    )
+    async def test_quiesce_journal_interruption(
+        self, refresh_env: RefreshTestEnv, monkeypatch: pytest.MonkeyPatch,
+        fault_phase: str, fault: BaseException, restart_ok: bool,
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+        previous = previous_tree_path(live)
+        _write(previous, "server.properties", "motd=fallback\n")
+        prior = await TestStageCarryAndSwap._retained_journal(env)
+        runtime = _FakeRuntime(start_ok=restart_ok)
+        backup = _FakeBackupService()
+        write_json = env.repository._write_json
+        failed = False
+
+        def persist(record: RefreshJournalRecord) -> None:
+            nonlocal failed
+            if record.phase == fault_phase and not failed:
+                failed = True
+                if fault_phase == "QUIESCED":
+                    assert not runtime.running
+                    durable = env.repository._read_json(SERVER_ID)
+                    assert durable is not None and durable.phase == "QUIESCING"
+                    assert durable.journal_id == record.journal_id
+                    assert durable.fencing_token == record.fencing_token
+                    assert durable.runtime_liveness is not None
+                    assert durable.runtime_liveness.state == RuntimeState.RUNNING
+                    assert durable.runtime_liveness.identity == "test-runtime-generation"
+                raise fault
+            write_json(record)
+
+        monkeypatch.setattr(env.repository, "_write_json", persist)
+        service = _live_service(env, runtime=runtime, backup=backup, exporter=_FakeExporter())
+        with pytest.raises(type(fault)):
+            await service.refresh(_live_request(env))
+
+        assert not backup.created and not backup.pinned
+        assert (live / "server.properties").read_text() == "motd=live\n"
+        assert (previous / "server.properties").read_text() == "motd=fallback\n"
+        assert await env.repository.get(prior.journal_id) == prior
+        if fault_phase == "QUIESCING":
+            assert not runtime.events
+            assert await env.repository.get_active_for_server(SERVER_ID) is None
+        elif restart_ok:
+            assert runtime.events == ["stop", "start"] and runtime.running
+            assert await env.repository.get_active_for_server(SERVER_ID) is None
+        else:
+            assert runtime.events == ["stop", "start"] and not runtime.running
+            reconciler = RefreshStartupReconciler(
+                env.layout, repository=env.repository, servers_data_dir=env.servers_root
+            )
+            for _ in range(2):
+                recovery = await reconciler.reconcile()
+                assert any("runtime stop intent" in issue for issue in recovery.errors)
+                with pytest.raises(RefreshRecoveryRequiredError, match="QUIESCING"):
+                    await assert_no_unresolved_refresh(SERVER_ID, repository=env.repository)
+                await assert_no_unresolved_refresh("another-server", repository=env.repository)
+                assert (previous / "server.properties").read_text() == "motd=fallback\n"
+
+    async def test_skipped_health_gate_retains_previous_live_tree(
+        self, refresh_env: RefreshTestEnv,
+    ) -> None:
+        env = refresh_env
+        _populate_live_minimal(env.servers_root / SERVER_ID)
+        service = _live_service(
+            env, runtime=_FakeRuntime(), backup=_FakeBackupService(), exporter=_FakeExporter(),
+        )
+        result = await service.refresh(replace(_live_request(env), run_health_gate=False))
+        assert result.journal.previous_tree_retained
+        assert (_retained_tree(result.journal) / "server.properties").read_text() == "motd=live\n"
 
     async def test_lifecycle_lease_is_acquired_before_repo_lease(
         self, refresh_env: RefreshTestEnv

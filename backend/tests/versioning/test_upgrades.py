@@ -54,6 +54,8 @@ from app.core.exceptions import (
 )
 from app.core.host_state import HostStateLayout, ensure_host_state_layout
 from app.core.persistence.db import database
+from app.modules.backup.domain.aggregate import VerifiedBackupReceipt
+from app.modules.backup.infrastructure.models import BackupJobModel
 from app.modules.operations.application.services.executor import OperationRecoveryReconciler
 from app.modules.operations.application.services.operation_service import (
     get_operation_service,
@@ -97,6 +99,9 @@ from app.modules.server.infrastructure.signal_detection import (
     poll_boot_signals,
     strip_ansi_codes,
 )
+from app.modules.storage.base import StorageResult
+from app.modules.storage.encryption import BackupEncryption
+from app.modules.storage.local import LocalStorage
 from app.modules.versioning.application.loader_ref import derive_loader_ref_from_parts
 from app.modules.versioning.application.lockfile_service import LockfileService
 from app.modules.versioning.application.modpack_lockfile_builder import (
@@ -115,6 +120,7 @@ from app.modules.versioning.application.refresh_orchestrator import (
     LiveRefreshRequest,
     LiveRefreshService,
     RefreshOrchestrator,
+    Tier1BackupServiceAdapter,
 )
 from app.modules.versioning.application.refresh_recovery import RefreshStartupReconciler
 from app.modules.versioning.application.repo_lease import RepoLeaseManager
@@ -148,6 +154,7 @@ from app.modules.versioning.domain.lockfile import (
     parse_lockfile,
 )
 from app.modules.versioning.domain.port_sets import HostPortSet
+from app.modules.versioning.domain.runtime_liveness import RuntimeLiveness, RuntimeState
 from app.modules.versioning.infrastructure import curseforge_adapter, modpack_parser
 from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
 from app.modules.versioning.infrastructure.branch_runtime_service import (
@@ -707,12 +714,11 @@ class _FakeBackupService:
     events: list[str] = field(default_factory=list)
     pinned: dict[str, bool] = field(default_factory=dict)
     snapshots: dict[str, dict[str, bytes]] = field(default_factory=dict)
-    counter: int = 0
 
-    async def create_pinned_backup(self, server_id: str, live_dir: Path) -> str:
-        del server_id
-        self.counter += 1
-        bid = f"backup-{self.counter}"
+    async def create_pinned_backup(
+        self, server_id: str, live_dir: Path, *, operation_id: str
+    ) -> VerifiedBackupReceipt:
+        bid = operation_id
         self.pinned[bid] = True
         snap: dict[str, bytes] = {}
         for rel in ("world/data.txt", "world/level.dat"):
@@ -721,7 +727,7 @@ class _FakeBackupService:
                 snap[rel] = p.read_bytes()
         self.snapshots[bid] = snap
         self.events.append(f"backup_create:{bid}")
-        return bid
+        return VerifiedBackupReceipt(backup_id=bid, server_id=server_id, operation_id=operation_id)
 
     async def restore_backup(self, server_id: str, backup_id: str, live_dir: Path) -> None:
         del server_id
@@ -745,10 +751,10 @@ class _FakeRuntime:
     running: bool = True
     ready_ok: bool = True
 
-    def is_running(self) -> bool:
-        return self.running
+    def runtime_liveness(self) -> RuntimeLiveness:
+        return RuntimeLiveness(RuntimeState.RUNNING if self.running else RuntimeState.STOPPED)
 
-    def stop(self) -> bool:
+    def stop(self, *, expected_identity: str | None = None) -> bool:
         self.events.append("runtime_stop")
         self.running = False
         return True
@@ -1001,6 +1007,7 @@ async def p55_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     fake_lec_builder = _FakeLecBuilder(lec_store)
     fake_branch_runtime = _FakeBranchRuntimeService()
     fake_backup = _FakeBackupService()
+    refresh_options: dict[str, Any] = {"backup_service": fake_backup}
     fake_runtime = _FakeRuntime()
     health_gate_state: dict[str, Any] = {"passed": True, "reason": None}
     download_map: dict[str, bytes] = {}
@@ -1116,7 +1123,7 @@ async def p55_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
             layout,
             repository=journal_repo,
             class_c_service=class_c,
-            backup_service=fake_backup,
+            backup_service=refresh_options["backup_service"],
             runtime=fake_runtime,
             stage_export=_adv_stage if server_id == ADV_SERVER_ID else None,
             repo_lease=repo_lease,
@@ -1124,7 +1131,9 @@ async def p55_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
             reset_main_ref=_reset_main if server_id == ADV_SERVER_ID else None,
         )
 
-    def _health_gate_factory(_upgrade: Any, _server: ServerModel) -> _FakeHealthGate:
+    def _health_gate_factory(
+        _upgrade: Any, _server: ServerModel, **_kwargs: Any
+    ) -> _FakeHealthGate:
         return _FakeHealthGate(
             passed=bool(health_gate_state["passed"]),
             reason=health_gate_state["reason"],
@@ -1154,6 +1163,7 @@ async def p55_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
                 lec_builder=fake_lec_builder,
                 branch_runtime=fake_branch_runtime,
                 backup=fake_backup,
+                refresh_options=refresh_options,
                 runtime=fake_runtime,
                 health_gate_state=health_gate_state,
                 download_map=download_map,
@@ -4571,7 +4581,6 @@ class TestUpgradeOrchestration:
                 str(upgrade.id),
                 server_root=server_root,
                 refresh_service=None,  # type: ignore[arg-type]
-                ensure_baseline_fn=lambda _sid: asyncio.sleep(0),
             )
         assert not server_root.with_name(f"{server_root.name}.staging").exists()
 
@@ -4839,9 +4848,11 @@ class TestUpgradeOrchestration:
         main_after_fail = branch_svc.get_branch(server_id, server_root, "main")
         assert main_after_fail is not None and main_after_fail.sha == prev_main_sha
         assert events.index("runtime_stop") < events.index("class_c_snapshot")
-        assert events.index("class_c_snapshot") < events.index("backup_create:backup-1")
+        backup_event = f"backup_create:{res_fail.pre_upgrade_backup_id}"
+        assert events.index("runtime_stop") < events.index(backup_event)
         stage_idx = next(i for i, e in enumerate(events) if e.startswith("stage_export:"))
-        assert events.index("backup_create:backup-1") < stage_idx
+        assert events.index(backup_event) < stage_idx
+        assert events.index("class_c_snapshot") < stage_idx
 
         # 2. Pass Health Gate -> active_pinned until confirm_upgrade_and_unpin
         res_pass = await svc.apply_advanced_upgrade_to_live(
@@ -4980,7 +4991,6 @@ class TestUpgradeOrchestration:
                 server_root=server_root,
                 refresh_service=refresh_svc,
                 target_overrides={"config/simple.yml": b"mode: conflict\n"},
-                ensure_baseline_fn=lambda _sid: asyncio.sleep(0),
             )
         assert not server_root.with_name(f"{server_root.name}.staging").exists()
         assert runtime.running is True
@@ -4995,7 +5005,6 @@ class TestUpgradeOrchestration:
             ),  # type: ignore[arg-type]
             target_overrides={"config/simple.yml": b"mode: new\n"},
             resolved_conflicts={"config/simple.yml": b"mode: new\n"},
-            ensure_baseline_fn=lambda _sid: asyncio.sleep(0),
         )
         assert res_fail.rolled_back is True
         assert (server_root / "mods" / "simple.jar").read_bytes() == mod_old
@@ -5015,7 +5024,6 @@ class TestUpgradeOrchestration:
             resolved_conflicts={"config/simple.yml": b"mode: new\n"},
             panel_properties={"server-port": "25577", "rcon.password": "${ONX_SECRET_RCON}"},
             secrets={"RCON": "s3cr3t"},
-            ensure_baseline_fn=lambda _sid: asyncio.sleep(0),
         )
         assert res_ok.rolled_back is False
         assert (server_root / "mods" / "simple.jar").read_bytes() == mod_new
@@ -5209,7 +5217,6 @@ class TestUpgradeOrchestration:
             server_root=server_root,
             refresh_service=refresh_svc,
             health_gate=_FakeHealthGate(passed=True),  # type: ignore[arg-type]
-            ensure_baseline_fn=lambda _sid: asyncio.sleep(0),
         )
         assert res.rolled_back is False
         confirmed = await svc.confirm_upgrade_and_unpin(
@@ -5219,7 +5226,7 @@ class TestUpgradeOrchestration:
         assert not prev_dir.exists()
 
     @pytest.mark.asyncio
-    async def test_orphaned_until_confirm_journal_without_active_pinned_reclaimed_before_apply(
+    async def test_unlinked_until_confirm_journal_blocks_apply_until_confirmed(
         self, upgrade_env: _UpgradeEnv
     ) -> None:
         server_id = "server-orphan-prev"
@@ -5233,9 +5240,9 @@ class TestUpgradeOrchestration:
         staging_dir = upgrade_env.servers_root / f"{server_id}.staging"
         prev_dir = upgrade_env.servers_root / f"{server_id}.prev"
         prev_dir.mkdir(parents=True)
-        (prev_dir / "legacy.txt").write_text("orphaned", encoding="utf-8")
+        (prev_dir / "legacy.txt").write_text("prior recovery data", encoding="utf-8")
 
-        orphaned = await upgrade_env.journal_repo.create(
+        prior = await upgrade_env.journal_repo.create(
             server_id=server_id,
             fencing_token=1,
             live_path=server_root,
@@ -5246,7 +5253,7 @@ class TestUpgradeOrchestration:
             previous_tree_retained=True,
         )
         await upgrade_env.journal_repo.transition(
-            orphaned.journal_id,
+            prior.journal_id,
             fencing_token=1,
             phase="COMPLETED",
             previous_tree_retained=True,
@@ -5291,17 +5298,25 @@ class TestUpgradeOrchestration:
             servers_data_dir=upgrade_env.servers_root,
             live_root=server_root,
         )
+        with pytest.raises(ConflictError, match="retained until confirmation"):
+            await svc.execute_simple_upgrade(
+                str(upgrade.id), server_root=server_root, refresh_service=refresh_svc
+            )
+        assert (prev_dir / "legacy.txt").read_text(encoding="utf-8") == "prior recovery data"
+
+        await refresh_svc.confirm_upgrade_unpin(server_id, prior.journal_id)
+        assert not (prev_dir / "legacy.txt").exists()
+
         res = await svc.execute_simple_upgrade(
             str(upgrade.id),
             server_root=server_root,
             refresh_service=refresh_svc,
             health_gate=_FakeHealthGate(passed=True),  # type: ignore[arg-type]
-            ensure_baseline_fn=lambda _sid: asyncio.sleep(0),
         )
         assert res.rolled_back is False
-        reclaimed = await upgrade_env.journal_repo.get(orphaned.journal_id)
-        assert reclaimed is not None
-        assert reclaimed.previous_tree_retained is False
+        confirmed = await upgrade_env.journal_repo.get(prior.journal_id)
+        assert confirmed is not None and confirmed.phase == "UPGRADE_CONFIRMED"
+        assert not confirmed.previous_tree_retained
 
     @pytest.mark.asyncio
     async def test_simple_purpur_upgrade_replaces_server_jar_and_excludes_superseded_plugins(
@@ -5442,7 +5457,6 @@ class TestUpgradeOrchestration:
             server_root=server_root,
             refresh_service=refresh_svc,
             health_gate=_FakeHealthGate(passed=True),  # type: ignore[arg-type]
-            ensure_baseline_fn=lambda _sid: asyncio.sleep(0),
             on_stage=_record_stage,
         )
         assert res.rolled_back is False
@@ -5519,7 +5533,6 @@ class TestUpgradeOrchestration:
             server_root=server_root,
             refresh_service=refresh_svc,
             health_gate=_FakeHealthGate(passed=True),  # type: ignore[arg-type]
-            ensure_baseline_fn=lambda _sid: asyncio.sleep(0),
         )
         assert res.rolled_back is False
 
@@ -6217,25 +6230,31 @@ class TestModpackUpgradeApi:
         captured_requests: list[LiveRefreshRequest] = []
 
         class _FakeRuntime:
-            def is_running(self) -> bool:
-                return False
+            def runtime_liveness(self) -> RuntimeLiveness:
+                return RuntimeLiveness(RuntimeState.STOPPED)
 
-            def stop(self) -> None:
+            def stop(self, *, expected_identity: str | None = None) -> None:
                 pass
 
             def start(self) -> bool:
                 return True
 
         class _FakeBackup:
-            async def create_pinned_backup(self, _server_id: str, _live_dir: Path) -> str:
-                return "bk-adv-1"
+            async def create_pinned_backup(
+                self, server_id: str, _live_dir: Path, *, operation_id: str
+            ) -> VerifiedBackupReceipt:
+                return VerifiedBackupReceipt(
+                    backup_id=operation_id, server_id=server_id, operation_id=operation_id
+                )
 
             async def restore_backup(
                 self, _server_id: str, _backup_id: str, _live_dir: Path
             ) -> None:
                 pass
 
-            async def unpin_backup(self, _backup_id: str) -> None:
+            async def set_pinned(
+                self, _server_id: str, _backup_id: str, _pinned: bool
+            ) -> None:
                 pass
 
         class _PassHealth:
@@ -7808,6 +7827,153 @@ class TestModpackUpgradeApi:
         )
         assert replan.status_code == 409
         assert "confirmation" in replan.text.lower()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("server_id", [SIMPLE_SERVER_ID, ADV_SERVER_ID])
+    @pytest.mark.parametrize(
+        ("fault", "async_mode"), [("write", False), ("missing", True), ("corrupt", True)]
+    )
+    async def test_live_upgrade_rejects_unverified_tier1_backup(
+        self,
+        p55_api: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        server_id: str,
+        fault: str,
+        async_mode: bool,
+    ) -> None:
+        uploads: list[str] = []
+        persisted_phases: list[str] = []
+        write_journal = RefreshJournalRepository._write_json
+
+        def capture_phase(repository: RefreshJournalRepository, record: Any) -> None:
+            write_journal(repository, record)
+            if record.server_id == server_id:
+                persisted_phases.append(record.phase)
+
+        monkeypatch.setattr(RefreshJournalRepository, "_write_json", capture_phase)
+
+        class _FaultyStorage(LocalStorage):
+            async def write(self, path: str, data: bytes) -> StorageResult:
+                uploads.append(path)
+                if fault == "write":
+                    raise OSError("Injected backup storage write failure")
+                result = await super().write(path, data)
+                if fault == "missing":
+                    await self.delete(path)
+                else:
+                    # Preserve the byte count so size alone cannot pass verification.
+                    (self.base_path / path).write_bytes(bytes([data[0] ^ 1]) + data[1:])
+                return result
+
+        api = p55_api
+        storage = _FaultyStorage(str(api.tmp_path / "tier1"))
+        monkeypatch.setattr("app.api.deps.build_storage_backend", lambda _settings: storage)
+        monkeypatch.setattr(
+            "app.api.deps.build_backup_encryption", lambda _path: BackupEncryption(key=b"k" * 32)
+        )
+        api.refresh_options["backup_service"] = Tier1BackupServiceAdapter()
+        api.runtime.running = False
+        root = api.adv_root if server_id == ADV_SERVER_ID else api.simple_root
+        lockfiles = LockfileService(api.layout)
+        source_lockfile = LockfileV21(
+            format=2,
+            mc="1.20.4",
+            loader=LoaderRef(id="fabric", version="0.16.0"),
+            base_overrides={},
+            files=(),
+        )
+        lockfiles.write(server_id, source_lockfile)
+        branch_service = GitBranchService(api.layout)
+        main_before = None
+        if server_id == ADV_SERVER_ID:
+            GitRepositoryService(api.layout).initialize(server_id, root, source_lockfile)
+            main_before = branch_service.get_branch(server_id, root, "main")
+            assert main_before is not None
+
+        upgrades_url = f"/api/v1/servers/{server_id}/upgrades"
+        plan = await api.client.post(
+            f"{upgrades_url}/plan",
+            json={
+                "target_mc": "1.21.1",
+                "target_loader_id": "fabric",
+                "target_loader_version": "0.16.5",
+                "target_lec_key": "fabric/1.21.1/0.16.5/1.0.1",
+            },
+            headers=api.headers,
+        )
+        assert plan.status_code == 201, plan.text
+        assert plan.json()["targets_main"] is True
+        upgrade_id = plan.json()["id"]
+        upgrade_url = f"{upgrades_url}/{upgrade_id}"
+        lockfile_path = lockfiles.path_for(server_id)
+        tracked_paths = (
+            root / "world" / "level.dat",
+            root / "server.properties",
+            root / "server.jar",
+            lockfile_path,
+        )
+        before = [(path.stat().st_ino, path.read_bytes()) for path in tracked_paths]
+        live_inode = root.stat().st_ino
+
+        apply = await api.client.post(
+            f"{upgrade_url}/apply", json={"async_mode": async_mode}, headers=api.headers
+        )
+        if async_mode:
+            assert apply.status_code == 202, apply.text
+            accepted = apply.json()
+            assert accepted["status"] == "applying"
+            assert accepted["pre_upgrade_backup_id"] is None
+            await _wait_for_operation(accepted["operation_id"])
+        else:
+            assert apply.status_code == 409, apply.text
+            assert apply.json()["code"] == "CONFLICT"
+
+        assert len(uploads) == 1
+        assert "BACKED_UP" not in persisted_phases
+        assert persisted_phases[-1] == "FAILED_CLEAN"
+        backup_id = uploads[0].split(".", 1)[0]
+        async with database.session_factory() as session:
+            job = await session.get(BackupJobModel, backup_id)
+            assert job is not None and job.status == "failed" and not job.pinned
+            server = await session.get(ServerModel, server_id)
+            assert server is not None and server.minecraft_version == "1.20.4"
+            assert server.server_type == "fabric"
+        assert not await storage.exists(uploads[0])
+
+        failed_response = await api.client.get(upgrade_url, headers=api.headers)
+        assert failed_response.status_code == 200
+        failed = failed_response.json()
+        assert failed["status"] == "failed"
+        assert failed["error_code"] == "CONFLICT"
+        assert failed["pre_upgrade_backup_id"] is None
+        assert not failed["pinned_until_confirm"]
+        assert not failed["health_gate_passed"]
+        operation_response = await api.client.get(
+            f"/api/v1/operations/{failed['operation_id']}", headers=api.headers
+        )
+        assert operation_response.status_code == 200
+        operation = operation_response.json()
+        assert operation["status"] == "FAILED"
+        assert operation["failure_code"] == "CONFLICT"
+        assert "Restore point ready" not in operation_response.text
+        steps = {step["step_id"]: step for step in operation["steps"]}
+        for step_id in ("STAGE_FILES", "SWAP_LIVE_TREE", "HEALTH_GATE", "FINALIZE"):
+            assert steps[step_id]["started_at"] is None
+
+        assert root.stat().st_ino == live_inode
+        assert [(path.stat().st_ino, path.read_bytes()) for path in tracked_paths] == before
+        rollback_lockfile = lockfile_path.parent / f"onx-jars.pre-upgrade.{upgrade_id}.lock.json"
+        assert not rollback_lockfile.exists()
+        assert not root.with_name(f"{root.name}.staging").exists()
+        assert not api.runtime.events
+        if main_before is not None:
+            main_after = branch_service.get_branch(server_id, root, "main")
+            assert main_after is not None and main_after.sha == main_before.sha
+        activity = await api.client.get(
+            f"/api/v1/servers/{server_id}/activity?limit=100", headers=api.headers
+        )
+        assert activity.status_code == 200
+        assert "upgrade.applied" not in {entry["event_type"] for entry in activity.json()["items"]}
 
     @pytest.mark.asyncio
     async def test_health_gate_rollback_fails_operation_with_step_and_reason(

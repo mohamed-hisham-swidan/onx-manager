@@ -18,7 +18,7 @@ import logging
 import os
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn, cast
@@ -39,6 +39,7 @@ from app.core.host_state import (
     resolve_host_state_layout,
     validate_server_segment,
 )
+from app.modules.versioning.domain.runtime_liveness import RuntimeLiveness, RuntimeState
 from app.modules.versioning.infrastructure.fs_atomic import atomic_write_private
 from app.modules.versioning.infrastructure.models import RefreshJournalModel
 
@@ -47,7 +48,9 @@ logger = logging.getLogger(__name__)
 TERMINAL_PHASES = frozenset({"COMPLETED", "ROLLED_BACK", "FAILED_CLEAN", "UPGRADE_CONFIRMED"})
 ACTIVE_PHASES = frozenset(
     {
+        "QUIESCING",
         "QUIESCED",
+        "BACKING_UP",
         "BACKED_UP",
         "STAGING",
         "CARRYING",
@@ -155,6 +158,7 @@ class RefreshJournalRecord:
     error: str = ""
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    runtime_liveness: RuntimeLiveness | None = None  # Disk-only quiesce evidence.
 
     def __post_init__(self) -> None:
         if not isinstance(self.journal_id, str) or not self.journal_id:
@@ -198,6 +202,16 @@ class RefreshJournalRecord:
             "error": self.error or None,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "runtime_liveness": (
+                {
+                    "state": self.runtime_liveness.state,
+                    "cause": self.runtime_liveness.cause,
+                    "identity": self.runtime_liveness.identity,
+                    "override_allowed": self.runtime_liveness.override_allowed,
+                }
+                if self.runtime_liveness is not None
+                else None
+            ),
         }
 
     @classmethod
@@ -219,6 +233,7 @@ class RefreshJournalRecord:
                 field="refresh_journal",
             )
         try:
+            liveness = data.get("runtime_liveness")
             return cls(
                 journal_id=str(data["journal_id"]),
                 server_id=str(data["server_id"]),
@@ -241,6 +256,16 @@ class RefreshJournalRecord:
                 error=str(data.get("error") or ""),
                 created_at=_parse_datetime(data.get("created_at")),
                 updated_at=_parse_datetime(data.get("updated_at")),
+                runtime_liveness=(
+                    RuntimeLiveness(
+                        state=RuntimeState(liveness["state"]),
+                        cause=liveness.get("cause"),
+                        identity=liveness.get("identity"),
+                        override_allowed=liveness.get("override_allowed", False),
+                    )
+                    if liveness is not None
+                    else None
+                ),
             )
         except KeyError as exc:
             raise ValidationError(
@@ -648,6 +673,7 @@ class RefreshJournalRepository:
         journal_id: str | None = None,
         carried_entries: Sequence[str] | None = None,
         previous_tree_expires_at: datetime | None = None,
+        runtime_liveness: RuntimeLiveness | None = None,
         **kwargs: Any,
     ) -> RefreshJournalRecord:
         values = self._prepare_create(
@@ -674,7 +700,7 @@ class RefreshJournalRepository:
             raise ConflictError(
                 f"An active refresh journal already exists for server '{server_id}'"
             ) from exc
-        record = _record_from_values(values)
+        record = replace(_record_from_values(values), runtime_liveness=runtime_liveness)
         try:
             self._write_json(record)
         except BaseException:
@@ -825,6 +851,7 @@ class RefreshJournalRepository:
         retention_policy: str | None = None,
         pre_upgrade_backup_id: str | None = None,
         class_c_snapshot_id: str | None = None,
+        runtime_liveness: RuntimeLiveness | None = None,
     ) -> RefreshJournalRecord:
         if not isinstance(journal_id, str) or not journal_id:
             raise ValidationError("journal_id must be a non-empty string", field="journal_id")
@@ -865,9 +892,16 @@ class RefreshJournalRepository:
                 self._raise_mismatch(
                     None if row is None else _values_from_model(row), fencing_token
                 )
-            record = _record_from_values(_values_from_model(row))
+            record = replace(
+                _record_from_values(_values_from_model(row)), runtime_liveness=runtime_liveness
+            )
+            if runtime_liveness is not None:
+                # Never project QUIESCED to SQLite if its stop evidence has
+                # not made it to the durable refresh journal.
+                self._write_json(record)
             await session.commit()
-        self._write_json(record)
+        if runtime_liveness is None:
+            self._write_json(record)
         return record
 
     # ------------------------------------------------------------------
@@ -1171,7 +1205,9 @@ class RefreshJournalRepository:
             await session.commit()
         if not cast(CursorResult[Any], result).rowcount or record is None:
             return False
-        self._write_json(record)
+        mirrored = self._read_json(record.server_id)
+        if mirrored is None or mirrored.journal_id == record.journal_id:
+            self._write_json(record)
         return True
 
 
