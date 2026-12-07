@@ -301,12 +301,17 @@ export function ServerShell() {
       : null;
   const candidateBranch = urlBranch || persistedBranch || "main";
 
-  const { data: server } = useServerDetail(
+  const { data: server, isLoading: isServerLoading } = useServerDetail(
     serverId!,
     candidateBranch !== "main" ? candidateBranch : undefined,
   );
-  const { supportsMods, supportsPlugins } = getServerCapabilities(server?.server_type);
-  const serverMode = resolveServerMode(server?.mode);
+  const cachedListServer = useMemo(
+    () => (serverId ? servers.find((s) => s.server_id === serverId) ?? null : null),
+    [servers, serverId],
+  );
+  const effectiveServerType = server?.server_type ?? cachedListServer?.server_type;
+  const { supportsMods, supportsPlugins } = getServerCapabilities(effectiveServerType);
+  const serverMode = resolveServerMode(server?.mode ?? cachedListServer?.mode);
 
   const api = useMemo(() => createAuthenticatedApi(), []);
   const branchesQuery = useQuery({
@@ -547,7 +552,9 @@ export function ServerShell() {
   const fileName = searchFile ? searchFile.split("/").pop() : "";
 
   const effectiveServerId = serverId || "";
-  const serverName = server?.name || effectiveServerId || "Server";
+  const resolvedServerName = server?.name || cachedListServer?.name || null;
+  const isResolvingServerName = !resolvedServerName && isServerLoading;
+  const serverName = resolvedServerName || "Server";
   const canPowerServer = permissions.canPower(effectiveServerId);
   const canWriteServer = permissions.canWrite(effectiveServerId);
   const canAccessFiles = permissions.canFiles(effectiveServerId);
@@ -588,7 +595,7 @@ export function ServerShell() {
 
   const activeStatus = isNonMainBranch
     ? (branchRuntime?.runtime_status || "stopped")
-    : (server?.status || "stopped");
+    : (server?.status || cachedListServer?.status || "stopped");
   const isStatusRunning = activeStatus === "running" || activeStatus === "RUNNING";
   const isStatusStarting = activeStatus === "starting" || activeStatus === "STARTING";
   const isRunning = isStatusRunning;
@@ -711,8 +718,8 @@ export function ServerShell() {
       <Sidebar
         serverContext={{
           serverId: serverId!,
-          serverName: server?.name,
-          serverType: server?.server_type,
+          serverName: resolvedServerName ?? undefined,
+          serverType: effectiveServerType,
           supportsMods,
           supportsPlugins,
           canConsoleView: permissions.canConsoleView
@@ -752,7 +759,7 @@ export function ServerShell() {
               className="text-text-muted hover:text-text-primary flex items-center gap-1 transition-colors"
             >
               <Icon name="chevron-left" size={14} />
-              <span>{server?.name || "Server"}</span>
+              <span>{resolvedServerName || "Server"}</span>
             </Link>
             <span className="text-border-subtle">/</span>
 
@@ -821,7 +828,7 @@ export function ServerShell() {
                 <ServerIcon
                   serverId={effectiveServerId}
                   serverName={serverName}
-                  serverType={server?.server_type}
+                  serverType={effectiveServerType}
                   status={activeStatus}
                   iconDataUrl={server?.icon_data_url ?? null}
                   size={44}
@@ -835,7 +842,13 @@ export function ServerShell() {
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     {/* Quick Server-Switcher Dropdown (strips ?branch= when changing server) */}
-                    {availableServers.length > 1 ? (
+                    {isResolvingServerName ? (
+                      <span
+                        data-testid="server-name-skeleton"
+                        aria-label="Loading server"
+                        className="inline-block h-6 w-36 rounded-md bg-surface-muted animate-pulse"
+                      />
+                    ) : availableServers.length > 1 ? (
                       <ServerSwitcher
                         key={effectiveServerId}
                         serverId={effectiveServerId}

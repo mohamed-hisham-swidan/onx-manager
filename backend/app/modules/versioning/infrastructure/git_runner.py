@@ -57,6 +57,26 @@ _FORBIDDEN_REMOTE_TOKENS = ("ext::", "fd::", "file::")
 
 _CONFIG_HEADER = "# ONX Manager isolated Git configuration (generated; do not edit).\n"
 
+GIT_NOT_INSTALLED_MESSAGE = (
+    "Git is required for Advanced Mode (Git & Versioning). "
+    "Install git on the host or use Simple Mode."
+)
+
+
+def ensure_git_available(git_executable: str = "git") -> str:
+    """Verify that the ``git`` binary is available on PATH before mutating DB/disk.
+
+    Returns the resolved executable path or raises ``GitUnavailableError``
+    (code ``GIT_NOT_INSTALLED``, HTTP 422) when ``git`` is missing.
+    """
+    resolved = shutil.which(git_executable)
+    if resolved:
+        return resolved
+    raise GitUnavailableError(
+        GIT_NOT_INSTALLED_MESSAGE,
+        details={"executable": str(git_executable)[:128], "error_code": "GIT_NOT_INSTALLED"},
+    )
+
 
 @dataclass(frozen=True)
 class GitResult:
@@ -746,9 +766,11 @@ class GitRunner:
 
 __all__ = [
     "GIT_HARDENING_OVERRIDES",
+    "GIT_NOT_INSTALLED_MESSAGE",
     "GitCredentials",
     "GitResult",
     "GitRunner",
+    "ensure_git_available",
     "redact_secrets",
     "validate_remote_url",
 ]

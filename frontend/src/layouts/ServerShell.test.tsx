@@ -821,4 +821,43 @@ describe("ServerShell", () => {
     renderServerShell("/servers/srv-123/backups");
     expect(screen.getByRole("navigation", { name: "Breadcrumb" })).toHaveTextContent("Backups");
   });
+
+  it("falls back to cached servers list name instead of raw UUID while detail is loading", () => {
+    const uuid = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
+    vi.mocked(useServerDetail).mockReturnValue({
+      data: undefined,
+      isLoading: true,
+      error: null,
+    } as unknown as ReturnType<typeof useServerDetail>);
+    vi.mocked(useServersList).mockReturnValue({
+      data: [
+        {
+          server_id: uuid,
+          name: "Cached Survival Realm",
+          status: "running",
+          server_type: "paper",
+        },
+      ],
+    } as unknown as ReturnType<typeof useServersList>);
+
+    renderServerShell(`/servers/${uuid}/console`);
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Cached Survival Realm");
+    expect(screen.queryByText(uuid)).not.toBeInTheDocument();
+  });
+
+  it("renders loading skeleton instead of raw UUID when detail and list cache are both empty", () => {
+    const uuid = "f0e1d2c3b4a5f0e1d2c3b4a5f0e1d2c3";
+    vi.mocked(useServerDetail).mockReturnValue({
+      data: undefined,
+      isLoading: true,
+      error: null,
+    } as unknown as ReturnType<typeof useServerDetail>);
+    vi.mocked(useServersList).mockReturnValue({
+      data: [],
+    } as unknown as ReturnType<typeof useServersList>);
+
+    renderServerShell(`/servers/${uuid}/console`);
+    expect(screen.getByTestId("server-name-skeleton")).toBeInTheDocument();
+    expect(screen.queryByText(uuid)).not.toBeInTheDocument();
+  });
 });

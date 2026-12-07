@@ -76,6 +76,7 @@ export function CreateServerPage() {
     "provisioning" | "completed" | "failed"
   >("provisioning");
   const hasAutoOpenedModpackRef = useRef<string | null>(null);
+  const hasInstalledAddonsRef = useRef<string | null>(null);
   const modpackBranchRef = useRef<string | null>(null);
   const [installingAddons, setInstallingAddons] = useState(false);
   const [addonInstallStatus, setAddonInstallStatus] = useState<string | null>(null);
@@ -237,7 +238,18 @@ export function CreateServerPage() {
         });
       }
 
-      if (data.selectedAddons.length > 0 && api.installFromMarketplace) {
+      const initialProvStatus: "provisioning" | "completed" | "failed" =
+        !rawSnap || typeof rawSnap !== "object"
+          ? "completed"
+          : rawSnap.status === "completed"
+            ? "completed"
+            : rawSnap.status === "failed"
+              ? "failed"
+              : "provisioning";
+
+      const runSelectedAddonInstalls = async (targetServerId: string) => {
+        if (data.selectedAddons.length === 0 || !api.installFromMarketplace) return;
+        hasInstalledAddonsRef.current = targetServerId;
         setInstallingAddons(true);
         const installed: string[] = [];
         const failed: { title: string; error: string }[] = [];
@@ -249,7 +261,7 @@ export function CreateServerPage() {
         if (useBranchWorkflow) {
           setAddonInstallStatus("Preparing add-ons workspace...");
           try {
-            await api.createServerBranch(newServerId, { name: setupBranch });
+            await api.createServerBranch(targetServerId, { name: setupBranch });
             branchReady = true;
           } catch (branchErr) {
             const msg =
@@ -269,7 +281,7 @@ export function CreateServerPage() {
             try {
               if (useBranchWorkflow) {
                 await api.installFromMarketplace(
-                  newServerId,
+                  targetServerId,
                   {
                     project_id: addon.project_id,
                     minecraft_version: data.minecraftVersion || undefined,
@@ -277,7 +289,7 @@ export function CreateServerPage() {
                   setupBranch,
                 );
               } else {
-                await api.installFromMarketplace(newServerId, {
+                await api.installFromMarketplace(targetServerId, {
                   project_id: addon.project_id,
                   minecraft_version: data.minecraftVersion || undefined,
                 });
@@ -294,11 +306,11 @@ export function CreateServerPage() {
           if (useBranchWorkflow && installed.length > 0) {
             setAddonInstallStatus("Saving add-ons to your server...");
             try {
-              await api.createServerCommit(newServerId, {
+              await api.createServerCommit(targetServerId, {
                 branch_name: setupBranch,
                 message: `chore(addons): install initial add-ons (${installed.join(", ")})`,
               });
-              await api.mergeServerCommits(newServerId, {
+              await api.mergeServerCommits(targetServerId, {
                 target_branch_name: "main",
                 source_branch_name: setupBranch,
                 message: `chore(addons): merge initial add-ons into main (${installed.join(", ")})`,
@@ -306,7 +318,7 @@ export function CreateServerPage() {
                 force_bypass_protection: true,
                 force_reason: "Initial server creation add-on setup",
               });
-              await api.deleteServerBranch(newServerId, setupBranch).catch(() => {});
+              await api.deleteServerBranch(targetServerId, setupBranch).catch(() => {});
             } catch (mergeErr) {
               const mergeMsg =
                 mergeErr instanceof Error
@@ -318,7 +330,7 @@ export function CreateServerPage() {
               installed.length = 0;
             }
           } else if (useBranchWorkflow && installed.length === 0) {
-            await api.deleteServerBranch(newServerId, setupBranch).catch(() => {});
+            await api.deleteServerBranch(targetServerId, setupBranch).catch(() => {});
           }
         }
 
@@ -326,16 +338,16 @@ export function CreateServerPage() {
         setFailedAddonTitles(failed);
         setInstallingAddons(false);
         setAddonInstallStatus(null);
-      }
+      };
 
-      const initialProvStatus: "provisioning" | "completed" | "failed" =
-        !rawSnap || typeof rawSnap !== "object"
-          ? "completed"
-          : rawSnap.status === "completed"
-            ? "completed"
-            : rawSnap.status === "failed"
-              ? "failed"
-              : "provisioning";
+      hasInstalledAddonsRef.current = null;
+      if (
+        initialProvStatus === "completed" &&
+        data.selectedAddons.length > 0 &&
+        typeof api.installFromMarketplace === "function"
+      ) {
+        await runSelectedAddonInstalls(newServerId);
+      }
 
       let preparedModpackBranch: string | null = null;
       if (
@@ -392,7 +404,119 @@ export function CreateServerPage() {
     }
   };
 
-  // Auto-open the modpack installer once async Forge/NeoForge provisioning finishes.
+  // Install optional selected add-ons once async provisioning completes.
+  useEffect(() => {
+    if (
+      step !== "done" ||
+      !createdId ||
+      provisioningStatus !== "completed" ||
+      data.selectedAddons.length === 0 ||
+      typeof api.installFromMarketplace !== "function" ||
+      hasInstalledAddonsRef.current === createdId
+    ) {
+      return;
+    }
+    hasInstalledAddonsRef.current = createdId;
+    let cancelled = false;
+    const installDeferredAddons = async () => {
+      setInstallingAddons(true);
+      const installed: string[] = [];
+      const failed: { title: string; error: string }[] = [];
+      const useBranchWorkflow = data.mode === "advanced";
+      const setupBranch = "setup-initial-addons";
+      let branchReady = !useBranchWorkflow;
+
+      if (useBranchWorkflow) {
+        setAddonInstallStatus("Preparing add-ons workspace...");
+        try {
+          await api.createServerBranch(createdId, { name: setupBranch });
+          branchReady = true;
+        } catch (branchErr) {
+          const msg =
+            branchErr instanceof Error ? branchErr.message : "Failed to prepare add-ons workspace";
+          for (const addon of data.selectedAddons) {
+            failed.push({ title: addon.title, error: msg });
+          }
+        }
+      }
+
+      if (branchReady) {
+        for (let i = 0; i < data.selectedAddons.length; i += 1) {
+          if (cancelled) return;
+          const addon = data.selectedAddons[i];
+          setAddonInstallStatus(
+            `Installing ${addon.project_type === "mod" ? "mods" : "plugins"} (${i + 1}/${data.selectedAddons.length}): ${addon.title}...`,
+          );
+          try {
+            if (useBranchWorkflow) {
+              await api.installFromMarketplace(
+                createdId,
+                {
+                  project_id: addon.project_id,
+                  minecraft_version: data.minecraftVersion || undefined,
+                },
+                setupBranch,
+              );
+            } else {
+              await api.installFromMarketplace(createdId, {
+                project_id: addon.project_id,
+                minecraft_version: data.minecraftVersion || undefined,
+              });
+            }
+            installed.push(addon.title);
+          } catch (addonErr) {
+            failed.push({
+              title: addon.title,
+              error: addonErr instanceof Error ? addonErr.message : "Install failed",
+            });
+          }
+        }
+
+        if (useBranchWorkflow && installed.length > 0) {
+          setAddonInstallStatus("Saving add-ons to your server...");
+          try {
+            await api.createServerCommit(createdId, {
+              branch_name: setupBranch,
+              message: `chore(addons): install initial add-ons (${installed.join(", ")})`,
+            });
+            await api.mergeServerCommits(createdId, {
+              target_branch_name: "main",
+              source_branch_name: setupBranch,
+              message: `chore(addons): merge initial add-ons into main (${installed.join(", ")})`,
+              force: true,
+              force_bypass_protection: true,
+              force_reason: "Initial server creation add-on setup",
+            });
+            await api.deleteServerBranch(createdId, setupBranch).catch(() => {});
+          } catch (mergeErr) {
+            const mergeMsg =
+              mergeErr instanceof Error
+                ? mergeErr.message
+                : "Failed to save add-ons to your server";
+            for (const title of installed) {
+              failed.push({ title, error: mergeMsg });
+            }
+            installed.length = 0;
+          }
+        } else if (useBranchWorkflow && installed.length === 0) {
+          await api.deleteServerBranch(createdId, setupBranch).catch(() => {});
+        }
+      }
+
+      if (!cancelled) {
+        setInstalledAddonTitles(installed);
+        setFailedAddonTitles(failed);
+        setInstallingAddons(false);
+        setAddonInstallStatus(null);
+      }
+    };
+    void installDeferredAddons();
+    return () => {
+      cancelled = true;
+    };
+  }, [step, createdId, provisioningStatus, data.selectedAddons, data.mode, data.minecraftVersion, api]);
+
+  // Auto-open the modpack installer once async provisioning finishes.
   useEffect(() => {
     if (
       step !== "done" ||
@@ -718,7 +842,7 @@ export function CreateServerPage() {
             >
               <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-status-info/30 border-t-status-info" />
               <span>
-                Setting up Forge/NeoForge… Modpack installer will open automatically once setup
+                Setting up {data.serverType}… Modpack installer will open automatically once setup
                 finishes.
               </span>
             </div>

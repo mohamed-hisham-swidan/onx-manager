@@ -139,6 +139,7 @@ async def create_server(
         provider=body.provider,
         startup_timeout_seconds=body.startup_timeout_seconds,
         mode=body.mode,
+        async_provisioning=True,
     )
     result = await command_bus.send(cmd)
     return check_command_result(result)

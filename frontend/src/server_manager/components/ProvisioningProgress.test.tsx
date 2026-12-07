@@ -488,4 +488,55 @@ describe("ProvisioningProgress", () => {
     });
     expect(screen.queryByTestId("provisioning-activity-scroll")).not.toBeInTheDocument();
   });
+
+  it("renders live stage label, percentage, MB/MB byte progress, and indeterminate pulse when total_bytes is unknown", () => {
+    const byteSnap = makeRunningSnapshot({
+      server_type: "paper",
+      minecraft_version: "1.21.4",
+      stage: "Downloading Paper 1.21.4 server JAR…",
+      message: "Downloading Paper 1.21.4 server JAR…",
+      downloaded_bytes: Math.round(12.4 * 1024 * 1024),
+      total_bytes: Math.round(48.2 * 1024 * 1024),
+      active_transfer: {
+        filename: "paper-1.21.4.jar",
+        bytes_downloaded: Math.round(12.4 * 1024 * 1024),
+        downloaded_bytes: Math.round(12.4 * 1024 * 1024),
+        total_bytes: Math.round(48.2 * 1024 * 1024),
+        percent: 26,
+        speed_bps: 4.0 * 1024 * 1024,
+        eta_seconds: 9,
+        file_index: 1,
+        file_total: 1,
+        phase: "downloading",
+      },
+    });
+    useProvisionProgressStore.getState().setSnapshot("srv-1", byteSnap);
+
+    render(
+      <MemoryRouter>
+        <ProvisioningProgress serverId="srv-1" />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("Downloading Paper 1.21.4 server JAR…")).toBeInTheDocument();
+    expect(screen.getByText("26%")).toBeInTheDocument();
+    expect(screen.getByText("12.4 MB / 48.2 MB")).toBeInTheDocument();
+
+    // When Content-Length is unknown, show indeterminate animated bar and downloaded MB
+    act(() => {
+      useProvisionProgressStore.getState().setSnapshot("srv-1", {
+        ...byteSnap,
+        revision: 2,
+        total_bytes: null,
+        active_transfer: {
+          ...byteSnap.active_transfer!,
+          total_bytes: null,
+          percent: null,
+        },
+      });
+    });
+    const bar = screen.getByRole("progressbar", { name: "Download progress" });
+    expect(bar.firstElementChild?.className).toContain("animate-pulse");
+    expect(screen.getByText("12.4 MB downloaded")).toBeInTheDocument();
+  });
 });

@@ -90,6 +90,16 @@ class GitMergeService:
                 timeout=self._timeout,
                 check=check,
             )
+        except FileNotFoundError as exc:
+            from app.core.exceptions import GitUnavailableError
+            from app.modules.versioning.infrastructure.git_runner import (
+                GIT_NOT_INSTALLED_MESSAGE,
+            )
+
+            raise GitUnavailableError(
+                GIT_NOT_INSTALLED_MESSAGE,
+                details={"executable": str(self._git_executable)[:128]},
+            ) from exc
         except subprocess.TimeoutExpired as exc:
             stderr = exc.stderr
             if isinstance(stderr, bytes):

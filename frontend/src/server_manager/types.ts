@@ -28,6 +28,7 @@ export interface ProvisioningStepItem {
 export interface ProvisioningTransferState {
   filename: string;
   bytes_downloaded: number;
+  downloaded_bytes?: number;
   total_bytes: number | null;
   percent: number | null;
   speed_bps: number | null;
@@ -64,7 +65,10 @@ export interface ProvisioningSnapshot {
   finished_at?: string | null;
   elapsed_ms: number;
   current_step_id?: string | null;
+  stage?: string | null;
   percent: number | null;
+  downloaded_bytes?: number | null;
+  total_bytes?: number | null;
   message: string;
   error?: string | null;
   failed_step_id?: string | null;

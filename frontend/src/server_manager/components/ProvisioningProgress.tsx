@@ -510,6 +510,15 @@ export function ProvisioningProgress({
     }
   };
 
+  const transferDownloadedBytes =
+    activeTransfer != null
+      ? activeTransfer.downloaded_bytes ?? activeTransfer.bytes_downloaded
+      : 0;
+  const isTransferIndeterminate =
+    activeTransfer != null &&
+    activeTransfer.phase === "downloading" &&
+    activeTransfer.total_bytes == null &&
+    activeTransfer.percent == null;
   const transferPercent =
     activeTransfer?.percent != null
       ? Math.min(100, Math.max(0, Math.round(activeTransfer.percent)))
@@ -644,7 +653,7 @@ export function ProvisioningProgress({
                   {activeTransfer?.total_bytes != null || activeTransfer?.percent != null
                     ? `${transferPercent}%`
                     : activeTransfer
-                      ? formatMb(activeTransfer.bytes_downloaded)
+                      ? formatMb(transferDownloadedBytes)
                       : `${transferPercent}%`}
                 </span>
               </div>
@@ -652,14 +661,18 @@ export function ProvisioningProgress({
               <div
                 role="progressbar"
                 aria-label="Download progress"
-                aria-valuenow={transferPercent}
+                aria-valuenow={isTransferIndeterminate ? undefined : transferPercent}
                 aria-valuemin={0}
                 aria-valuemax={100}
                 className="h-2 w-full overflow-hidden rounded-full bg-surface-card"
               >
                 <div
-                  className="h-full rounded-full bg-accent-primary transition-all duration-300 ease-out"
-                  style={{ width: `${Math.max(2, transferPercent)}%` }}
+                  className={`h-full rounded-full bg-accent-primary transition-all duration-300 ease-out ${
+                    isTransferIndeterminate ? "animate-pulse" : ""
+                  }`}
+                  style={{
+                    width: `${isTransferIndeterminate ? 65 : Math.max(2, transferPercent)}%`,
+                  }}
                 />
               </div>
 
@@ -667,8 +680,8 @@ export function ProvisioningProgress({
                 <span className="min-w-0 truncate" title={displayMessage}>
                   {activeTransfer
                     ? activeTransfer.total_bytes != null
-                      ? `${formatMb(activeTransfer.bytes_downloaded)} / ${formatMb(activeTransfer.total_bytes)}`
-                      : `${formatMb(activeTransfer.bytes_downloaded)} downloaded`
+                      ? `${formatMb(transferDownloadedBytes)} / ${formatMb(activeTransfer.total_bytes)}`
+                      : `${formatMb(transferDownloadedBytes)} downloaded`
                     : displayMessage}
                 </span>
                 <div className="flex items-center gap-3 shrink-0">

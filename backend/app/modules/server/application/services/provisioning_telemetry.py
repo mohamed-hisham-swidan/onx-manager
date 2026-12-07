@@ -44,6 +44,25 @@ _MAX_ACTIVITY_ITEMS = 60
 _WS_THROTTLE_SECONDS = 0.2
 
 
+_LOADER_DISPLAY_NAMES: dict[str, str] = {
+    "vanilla": "Vanilla",
+    "paper": "Paper",
+    "purpur": "Purpur",
+    "spigot": "Spigot",
+    "fabric": "Fabric",
+    "quilt": "Quilt",
+    "forge": "Forge",
+    "neoforge": "NeoForge",
+}
+
+
+def format_loader_display_name(server_type: str) -> str:
+    raw = (server_type or "").strip().lower()
+    if not raw:
+        return "Server"
+    return _LOADER_DISPLAY_NAMES.get(raw, raw.capitalize())
+
+
 def _utc_now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -262,7 +281,18 @@ class ProvisioningProgressTracker:
             "finished_at": self._finished_at,
             "elapsed_ms": self._elapsed_ms,
             "current_step_id": self._current_step_id,
+            "stage": self._message,
             "percent": self._percent,
+            "downloaded_bytes": (
+                self._active_transfer.get("bytes_downloaded")
+                if self._active_transfer
+                else None
+            ),
+            "total_bytes": (
+                self._active_transfer.get("total_bytes")
+                if self._active_transfer
+                else None
+            ),
             "message": self._message,
             "error": self._error,
             "failed_step_id": self._failed_step_id,
@@ -448,6 +478,7 @@ class ProvisioningProgressTracker:
         self._active_transfer = {
             "filename": filename,
             "bytes_downloaded": int(bytes_downloaded),
+            "downloaded_bytes": int(bytes_downloaded),
             "total_bytes": int(total_bytes) if total_bytes is not None else None,
             "percent": pct,
             "speed_bps": round(speed_bps, 1) if speed_bps is not None else None,
@@ -469,7 +500,11 @@ class ProvisioningProgressTracker:
         step = self._find_step("download_core")
         if step is not None and step["status"] == "running":
             step["detail"] = detail
-        self._message = f"Downloading {filename}..."
+        if self._server_type and self._minecraft_version:
+            loader_label = format_loader_display_name(self._server_type)
+            self._message = f"Downloading {loader_label} {self._minecraft_version} server JAR…"
+        else:
+            self._message = f"Downloading {filename}…"
 
         is_complete = total_bytes is not None and bytes_downloaded >= total_bytes
         await self._publish_ws(

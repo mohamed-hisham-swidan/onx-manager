@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import os
 import uuid
@@ -16,7 +18,7 @@ from app.core.idempotency import IdempotencyKey
 from app.core.persistence.unit_of_work import UnitOfWork
 from app.core.resource_budget import ResourceBudgetService
 from app.modules.server.application.services.identity_writer import write_server_identity
-from app.modules.server.domain.aggregate import Server
+from app.modules.server.domain.aggregate import Server, ServerStatus
 from app.modules.server.domain.repository import ServerRepository
 from app.modules.server.domain.value_objects import (
     JavaArguments,
@@ -37,6 +39,18 @@ from app.modules.shared.value_objects import MinecraftVersion, ServerId
 logger = logging.getLogger(__name__)
 
 _BLOCKED_LOCAL_PROVIDERS = frozenset({"local", "local_linux", "local_windows"})
+_background_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _track_background_task(task: asyncio.Task[Any]) -> None:
+    _background_tasks.add(task)
+
+    def _done(done: asyncio.Task[Any]) -> None:
+        _background_tasks.discard(done)
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            done.exception()
+
+    task.add_done_callback(_done)
 
 
 def _docker_ping_on_implicit_create() -> bool:
@@ -80,6 +94,7 @@ class CreateServerCommand(Command):
     provider: str | None = None
     startup_timeout_seconds: int | None = None
     mode: str = "simple"
+    async_provisioning: bool = False
 
 
 class CreateServerHandler(CommandHandler[CreateServerCommand]):
@@ -94,6 +109,9 @@ class CreateServerHandler(CommandHandler[CreateServerCommand]):
                 error_code="VALIDATION_ERROR",
             )
 
+        from app.modules.server.application.services.installer_provisioner import (
+            ProvisioningRegistry,
+        )
         from app.modules.server.application.services.jar_service import (
             compute_file_sha256,
             download_progress_context,
@@ -110,6 +128,7 @@ class CreateServerHandler(CommandHandler[CreateServerCommand]):
             ProvisioningProgressTracker,
             ProvisioningTelemetryStore,
             format_bytes_human,
+            format_loader_display_name,
             make_sync_or_async_progress_adapter,
         )
         from app.modules.versioning.infrastructure.java_floor import (
@@ -123,6 +142,22 @@ class CreateServerHandler(CommandHandler[CreateServerCommand]):
                 error="Advanced mode is only supported on POSIX hosts in this release",
                 error_code="VALIDATION_ERROR",
             )
+
+        if command.mode == "advanced":
+            from app.core.exceptions import GitUnavailableError
+            from app.modules.versioning.infrastructure.git_runner import (
+                GIT_NOT_INSTALLED_MESSAGE,
+                ensure_git_available,
+            )
+
+            try:
+                ensure_git_available()
+            except GitUnavailableError:
+                return CommandResult(
+                    success=False,
+                    error=GIT_NOT_INSTALLED_MESSAGE,
+                    error_code="GIT_NOT_INSTALLED",
+                )
 
         is_forge_installer = command.server_type == "forge" and forge_requires_installer(
             command.minecraft_version
@@ -207,172 +242,272 @@ class CreateServerHandler(CommandHandler[CreateServerCommand]):
             requested_ram_mb=command.max_memory_mb,
         )
 
+        uses_async_provisioning = (
+            is_forge_installer or is_neoforge_installer or command.async_provisioning
+        )
+
+        deployment = ServerDeployment(
+            location_type=location_type,
+            root_path=str(Path(server_dir_path).resolve()),
+            working_directory=".",
+            startup_jar="server.jar",
+        )
+
+        server = Server.create(
+            server_id=server_id,
+            name=command.name,
+            server_type=ServerType(command.server_type),
+            minecraft_version=parsed_version,
+            memory=MemoryAllocation(
+                min_mb=command.min_memory_mb,
+                max_mb=command.max_memory_mb,
+            ),
+            java_args=JavaArguments(command.java_args),
+            properties=ServerProperties(
+                port=PortNumber(command.port),
+                motd=command.motd,
+                max_players=command.max_players,
+                gamemode=command.gamemode,
+                difficulty=command.difficulty,
+                spawn_protection=command.spawn_protection,
+                pvp=command.pvp,
+                enable_command_block=command.enable_command_block,
+                online_mode=command.online_mode,
+                whitelist=command.whitelist,
+                view_distance=command.view_distance,
+                simulation_distance=command.simulation_distance,
+            ),
+            group_id=command.group_id,
+            deployment=deployment,
+            runtime=runtime_info,
+            owner_id=command.creator_id,
+            startup_timeout_seconds=command.startup_timeout_seconds,
+            mode=ServerMode(command.mode),
+        )
+        if uses_async_provisioning:
+            server.begin_provisioning()
+
+        # Commit the initial server row immediately and release the SQLite write
+        # lock BEFORE running any disk, network, hashing, or Git operations.
         async with UnitOfWork(self._event_bus) as uow:
             repo: ServerRepository = SQLServerRepository(uow.session)
-
-            deployment = ServerDeployment(
-                location_type=location_type,
-                root_path=str(Path(server_dir_path).resolve()),
-                working_directory=".",
-                startup_jar="server.jar",
-            )
-
-            server = Server.create(
-                server_id=server_id,
-                name=command.name,
-                server_type=ServerType(command.server_type),
-                minecraft_version=parsed_version,
-                memory=MemoryAllocation(
-                    min_mb=command.min_memory_mb,
-                    max_mb=command.max_memory_mb,
-                ),
-                java_args=JavaArguments(command.java_args),
-                properties=ServerProperties(
-                    port=PortNumber(command.port),
-                    motd=command.motd,
-                    max_players=command.max_players,
-                    gamemode=command.gamemode,
-                    difficulty=command.difficulty,
-                    spawn_protection=command.spawn_protection,
-                    pvp=command.pvp,
-                    enable_command_block=command.enable_command_block,
-                    online_mode=command.online_mode,
-                    whitelist=command.whitelist,
-                    view_distance=command.view_distance,
-                    simulation_distance=command.simulation_distance,
-                ),
-                group_id=command.group_id,
-                deployment=deployment,
-                runtime=runtime_info,
-                owner_id=command.creator_id,
-                startup_timeout_seconds=command.startup_timeout_seconds,
-                mode=ServerMode(command.mode),
-            )
-            if is_forge_installer or is_neoforge_installer:
-                server.begin_provisioning()
             await repo.save(server)
+            for event in server.collect_events():
+                uow.add_event(event)
+            await uow.commit()
 
-            tracker = ProvisioningProgressTracker(
-                server_id=str(server_id),
-                server_name=command.name,
-                server_type=command.server_type,
-                minecraft_version=command.minecraft_version,
-                mode=command.mode,
-                event_bus=self._event_bus,
+        tracker = ProvisioningProgressTracker(
+            server_id=str(server_id),
+            server_name=command.name,
+            server_type=command.server_type,
+            minecraft_version=command.minecraft_version,
+            mode=command.mode,
+            event_bus=self._event_bus,
+        )
+
+        display_name = resolve_display_jar_filename(
+            command.server_type,
+            command.minecraft_version,
+        )
+        loader_display = format_loader_display_name(command.server_type)
+        java_major = resolve_java_floor_from_mc_version(command.minecraft_version)
+        target_img = temurin_docker_image_for_java_major(java_major)
+
+        def _write_workspace_files() -> None:
+            write_server_identity(
+                dir_path=server_dir_path,
+                uid=str(server_id),
+                provider=resolved_provider,
+                fs=local_fs,
+            )
+            write_eula(str(server_id), deployment=deployment)
+            write_server_properties(
+                str(server_id),
+                {
+                    "name": command.name,
+                    "port": command.port,
+                    "motd": command.motd,
+                    "max_players": command.max_players,
+                    "gamemode": command.gamemode,
+                    "difficulty": command.difficulty,
+                    "spawn_protection": command.spawn_protection,
+                    "pvp": command.pvp,
+                    "enable_command_block": command.enable_command_block,
+                    "online_mode": command.online_mode,
+                    "whitelist": command.whitelist,
+                    "view_distance": command.view_distance,
+                    "simulation_distance": command.simulation_distance,
+                },
+                deployment=deployment,
             )
 
-            uow.defer_cleanup(lambda: local_fs.delete_dir(server_dir_path))
+        async def _cleanup_failed_sync_create() -> None:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(local_fs.delete_dir, server_dir_path)
+            with contextlib.suppress(Exception):
+                async with UnitOfWork(self._event_bus) as cleanup_uow:
+                    cleanup_repo: ServerRepository = SQLServerRepository(cleanup_uow.session)
+                    await cleanup_repo.delete(server_id)
+                    await cleanup_uow.commit()
 
-            jar_dest = ""
-            display_name = resolve_display_jar_filename(
-                command.server_type,
-                command.minecraft_version,
-            )
-            jar_size: int | None = None
-
+        if is_forge_installer or is_neoforge_installer:
             try:
                 await tracker.start_step(
                     "prepare_workspace",
-                    "Creating server directory, eula.txt, and server.properties...",
+                    "Creating server directory, eula.txt, and server.properties…",
                     activity_message="Created workspace directory",
                 )
-                write_server_identity(
-                    dir_path=server_dir_path,
-                    uid=str(server_id),
-                    provider=resolved_provider,
-                    fs=local_fs,
+                await asyncio.to_thread(_write_workspace_files)
+                await tracker.complete_step(
+                    "prepare_workspace",
+                    detail="server.properties & eula.txt",
+                    activity_message="Created workspace and server.properties",
                 )
-                write_eula(str(server_id), deployment=deployment)
-                write_server_properties(
-                    str(server_id),
-                    {
-                        "name": command.name,
-                        "port": command.port,
-                        "motd": command.motd,
-                        "max_players": command.max_players,
-                        "gamemode": command.gamemode,
-                        "difficulty": command.difficulty,
-                        "spawn_protection": command.spawn_protection,
-                        "pvp": command.pvp,
-                        "enable_command_block": command.enable_command_block,
-                        "online_mode": command.online_mode,
-                        "whitelist": command.whitelist,
-                        "view_distance": command.view_distance,
-                        "simulation_distance": command.simulation_distance,
-                    },
+                await tracker.start_step(
+                    "download_core",
+                    f"Preparing {loader_display} installer…",
+                    activity_message="Queued background loader installer",
+                )
+                await download_server_jar(
+                    server_id=str(server_id),
+                    server_type=command.server_type,
+                    minecraft_version=command.minecraft_version,
                     deployment=deployment,
                 )
+            except ProvisioningError as exc:
+                await tracker.fail(str(exc))
+                await _cleanup_failed_sync_create()
+                raise
+            except MCSError as exc:
+                await tracker.fail(str(exc))
+                await _cleanup_failed_sync_create()
+                raise
+            except Exception as e:
+                await tracker.fail(str(e))
+                await _cleanup_failed_sync_create()
+                raise ProvisioningError(
+                    message=f"Unexpected provisioning failure for server {server_id}",
+                    server_id=str(server_id),
+                ) from e
+
+            tracker.retire()
+            if is_forge_installer:
+                from app.modules.server.application.services.forge_provisioner import (
+                    provision_forge_server,
+                )
+
+                provision_forge_server(
+                    server_id=str(server_id),
+                    minecraft_version=command.minecraft_version,
+                    event_bus=self._event_bus,
+                )
+            if is_neoforge_installer:
+                from app.modules.server.application.services.neoforge_provisioner import (
+                    provision_neoforge_server,
+                )
+
+                provision_neoforge_server(
+                    server_id=str(server_id),
+                    minecraft_version=command.minecraft_version,
+                    event_bus=self._event_bus,
+                )
+
+            snapshot = (
+                ProvisioningTelemetryStore.get_snapshot(str(server_id))
+                or tracker.snapshot()
+            )
+            logger.info(
+                'Server "%s" created — type=%s version=%s port=%d server_id=%s',
+                server.name,
+                command.server_type,
+                command.minecraft_version,
+                command.port,
+                server_id,
+            )
+            return CommandResult(
+                success=True,
+                data={"server_id": str(server_id), "provisioning_progress": snapshot},
+            )
+
+        async def _run_standard_provisioning(*, in_background: bool) -> dict[str, Any]:
+            jar_dest = ""
+            jar_size: int | None = None
+            resolved_img = target_img
+            try:
+                await tracker.start_step(
+                    "prepare_workspace",
+                    "Creating server directory, eula.txt, and server.properties…",
+                    activity_message="Created workspace directory",
+                )
+                await asyncio.to_thread(_write_workspace_files)
                 await tracker.complete_step(
                     "prepare_workspace",
                     detail="server.properties & eula.txt",
                     activity_message="Created workspace and server.properties",
                 )
 
-                if is_forge_installer or is_neoforge_installer:
-                    await tracker.start_step(
-                        "download_core",
-                        f"Preparing {command.server_type} installer...",
-                        activity_message="Queued background loader installer",
-                    )
+                await tracker.start_step(
+                    "download_core",
+                    f"Downloading {loader_display} {command.minecraft_version} server JAR…",
+                )
+                with download_progress_context(
+                    make_sync_or_async_progress_adapter(tracker),
+                    file_index=1,
+                    file_total=1,
+                    display_filename=display_name,
+                ):
                     jar_dest = await download_server_jar(
                         server_id=str(server_id),
                         server_type=command.server_type,
                         minecraft_version=command.minecraft_version,
                         deployment=deployment,
                     )
-                else:
-                    await tracker.start_step(
-                        "download_core",
-                        f"Downloading {display_name}...",
+                if jar_dest and await asyncio.to_thread(local_fs.exists, jar_dest):
+                    with contextlib.suppress(OSError):
+                        raw_size = await asyncio.to_thread(local_fs.size, jar_dest)
+                        if isinstance(raw_size, int) and raw_size > 0:
+                            jar_size = raw_size
+                size_label = format_bytes_human(jar_size) if jar_size else "Ready"
+                await tracker.complete_step(
+                    "download_core",
+                    detail=f"{display_name} · {size_label}",
+                    activity_message=(
+                        f"Downloaded {display_name} ({size_label})"
+                        if jar_size
+                        else f"Prepared {display_name}"
+                    ),
+                )
+
+                await tracker.start_step(
+                    "verify_and_install",
+                    "Verifying checksum…",
+                )
+                sha256 = (
+                    await asyncio.to_thread(compute_file_sha256, jar_dest, local_fs)
+                    if jar_dest
+                    else None
+                )
+                if server.mode == ServerMode.ADVANCED:
+                    from app.modules.versioning.application.advanced_initialization import (
+                        initialize_advanced_server,
                     )
-                    with download_progress_context(
-                        make_sync_or_async_progress_adapter(tracker),
-                        file_index=1,
-                        file_total=1,
-                        display_filename=display_name,
-                    ):
-                        jar_dest = await download_server_jar(
-                            server_id=str(server_id),
-                            server_type=command.server_type,
-                            minecraft_version=command.minecraft_version,
-                            deployment=deployment,
-                        )
-                    if jar_dest and local_fs.exists(jar_dest):
-                        with __import__("contextlib").suppress(OSError):
-                            raw_size = local_fs.size(jar_dest)
-                            if isinstance(raw_size, int) and raw_size > 0:
-                                jar_size = raw_size
-                    size_label = format_bytes_human(jar_size) if jar_size else "Ready"
-                    await tracker.complete_step(
-                        "download_core",
-                        detail=f"{display_name} · {size_label}",
-                        activity_message=(
-                            f"Downloaded {display_name} ({size_label})"
-                            if jar_size
-                            else f"Prepared {display_name}"
-                        ),
+                    from app.modules.versioning.domain.entities import (
+                        BranchProtectionPolicy,
+                        ServerBranch,
+                    )
+                    from app.modules.versioning.domain.value_objects import BranchStatus
+                    from app.modules.versioning.infrastructure.repository import (
+                        SQLVersioningRepository,
                     )
 
                     await tracker.start_step(
                         "verify_and_install",
-                        "Verifying JAR integrity & checksum...",
+                        "Initializing Git repository…",
+                        detail="Initializing Git repository…",
                     )
-                    sha256 = compute_file_sha256(jar_dest, local_fs) if jar_dest else None
-                    if server.mode == ServerMode.ADVANCED:
-                        from app.modules.versioning.application.advanced_initialization import (
-                            initialize_advanced_server,
-                        )
-                        from app.modules.versioning.domain.entities import (
-                            BranchProtectionPolicy,
-                            ServerBranch,
-                        )
-                        from app.modules.versioning.domain.value_objects import BranchStatus
-                        from app.modules.versioning.infrastructure.repository import (
-                            SQLVersioningRepository,
-                        )
-
-                        initialize_advanced_server(server)
-                        versioning_repo = SQLVersioningRepository(uow.session)
+                    await asyncio.to_thread(initialize_advanced_server, server)
+                    async with UnitOfWork(self._event_bus) as branch_uow:
+                        versioning_repo = SQLVersioningRepository(branch_uow.session)
                         if await versioning_repo.get_branch_by_name(str(server_id), "main") is None:
                             await versioning_repo.save_branch(
                                 ServerBranch(
@@ -384,136 +519,149 @@ class CreateServerHandler(CommandHandler[CreateServerCommand]):
                                     protection_policy=BranchProtectionPolicy(),
                                 )
                             )
-                        tracker.add_activity("Initialized Git repository on main", level="info")
-                    await tracker.complete_step(
-                        "verify_and_install",
-                        detail="Verified",
-                        activity_message=(
-                            "Checksum verified (SHA-256)"
-                            if sha256
-                            else "Server JAR verified"
-                        ),
-                    )
+                        await branch_uow.commit()
+                    tracker.add_activity("Initialized Git repository on main", level="info")
+                await tracker.complete_step(
+                    "verify_and_install",
+                    detail="Verified",
+                    activity_message=(
+                        "Checksum verified (SHA-256)"
+                        if sha256
+                        else "Server JAR verified"
+                    ),
+                )
+
+                await tracker.start_step(
+                    "prepare_runtime",
+                    f"Resolving Java {java_major} runtime image…",
+                    detail=f"Java {java_major}",
+                )
+                if resolved_provider == "docker" and docker_provider is not None:
+                    try:
+                        from app.modules.server.infrastructure.providers.docker import (
+                            resolve_docker_image,
+                        )
+
+                        resolved_img = resolve_docker_image(
+                            minecraft_version=command.minecraft_version
+                        )
+                        if hasattr(docker_provider, "ensure_image"):
+                            await docker_provider.ensure_image(resolved_img)
+                    except Exception as exc:
+                        logger.warning(
+                            "Pre-warming Docker image failed during server creation: %s",
+                            exc,
+                        )
+
+                await tracker.complete_step(
+                    "prepare_runtime",
+                    detail=f"Java {java_major}",
+                    activity_message=f"Java {java_major} runtime ready ({resolved_img})",
+                )
+                await tracker.start_step(
+                    "finalize",
+                    "Recording final artifacts & marking server ready…",
+                )
+                if uses_async_provisioning:
+                    async with UnitOfWork(self._event_bus) as done_uow:
+                        done_repo: ServerRepository = SQLServerRepository(done_uow.session)
+                        fresh = await done_repo.get(server_id)
+                        if fresh is not None and fresh.status == ServerStatus.PROVISIONING:
+                            fresh.finish_provisioning()
+                            await done_repo.save(fresh)
+                            for ev in fresh.collect_events():
+                                done_uow.add_event(ev)
+                            await done_uow.commit()
+
+                size_label_final = format_bytes_human(jar_size) if jar_size else None
+                jar_summary = (
+                    f"{display_name} · {size_label_final} · Verified"
+                    if size_label_final
+                    else f"{display_name} · Verified"
+                )
+                mode_summary = (
+                    f"Java {java_major} · Advanced Mode (Git initialized)"
+                    if command.mode == "advanced"
+                    else f"Java {java_major} · Simple Mode"
+                )
+                artifacts = [
+                    {
+                        "id": "core_jar",
+                        "label": "Server JAR",
+                        "value": jar_summary,
+                        "status": "verified",
+                    },
+                    {
+                        "id": "runtime",
+                        "label": "Runtime & Mode",
+                        "value": mode_summary,
+                        "status": "ready",
+                    },
+                    {
+                        "id": "config",
+                        "label": "Configuration",
+                        "value": f"server.properties, eula.txt · Port {command.port}",
+                        "status": "completed",
+                    },
+                ]
+                return await tracker.complete(
+                    "Server created and ready to start",
+                    artifacts=artifacts,
+                )
+            except asyncio.CancelledError:
+                raise
             except ProvisioningError as exc:
                 await tracker.fail(str(exc))
-                local_fs.delete_dir(server_dir_path)
-                raise
+                if not in_background:
+                    await _cleanup_failed_sync_create()
+                    raise
+                await _mark_background_failed(str(exc))
+                return tracker.snapshot()
             except MCSError as exc:
                 await tracker.fail(str(exc))
-                local_fs.delete_dir(server_dir_path)
-                raise
+                if not in_background:
+                    await _cleanup_failed_sync_create()
+                    raise
+                await _mark_background_failed(str(exc))
+                return tracker.snapshot()
             except Exception as e:
                 await tracker.fail(str(e))
-                local_fs.delete_dir(server_dir_path)
-                raise ProvisioningError(
-                    message=f"Unexpected provisioning failure for server {server_id}",
-                    server_id=str(server_id),
-                ) from e
-
-            for event in server.collect_events():
-                uow.add_event(event)
-            await uow.commit()
-
-        if is_forge_installer or is_neoforge_installer:
-            tracker.retire()
-
-        if is_forge_installer:
-            from app.modules.server.application.services.forge_provisioner import (
-                provision_forge_server,
-            )
-
-            provision_forge_server(
-                server_id=str(server_id),
-                minecraft_version=command.minecraft_version,
-                event_bus=self._event_bus,
-            )
-
-        if is_neoforge_installer:
-            from app.modules.server.application.services.neoforge_provisioner import (
-                provision_neoforge_server,
-            )
-
-            provision_neoforge_server(
-                server_id=str(server_id),
-                minecraft_version=command.minecraft_version,
-                event_bus=self._event_bus,
-            )
-
-        java_major = resolve_java_floor_from_mc_version(command.minecraft_version)
-        target_img = temurin_docker_image_for_java_major(java_major)
-
-        if not (is_forge_installer or is_neoforge_installer):
-            await tracker.start_step(
-                "prepare_runtime",
-                f"Resolving Java {java_major} runtime image...",
-                detail=f"Java {java_major}",
-            )
-
-        if resolved_provider == "docker" and docker_provider is not None:
-            try:
-                from app.modules.server.infrastructure.providers.docker import (
-                    resolve_docker_image,
-                )
-
-                target_img = resolve_docker_image(minecraft_version=command.minecraft_version)
-                if hasattr(docker_provider, "ensure_image"):
-                    await docker_provider.ensure_image(target_img)
-            except Exception as exc:
+                if not in_background:
+                    await _cleanup_failed_sync_create()
+                    raise ProvisioningError(
+                        message=f"Unexpected provisioning failure for server {server_id}",
+                        server_id=str(server_id),
+                    ) from e
                 logger.warning(
-                    "Pre-warming Docker image failed during server creation: %s",
-                    exc,
+                    "Background provisioning failed for server %s: %s",
+                    server_id,
+                    e,
                 )
+                await _mark_background_failed(str(e))
+                return tracker.snapshot()
+            finally:
+                if in_background:
+                    ProvisioningRegistry.unregister(str(server_id))
 
-        if not (is_forge_installer or is_neoforge_installer):
-            await tracker.complete_step(
-                "prepare_runtime",
-                detail=f"Java {java_major}",
-                activity_message=f"Java {java_major} runtime ready ({target_img})",
-            )
-            await tracker.start_step(
-                "finalize",
-                "Recording final artifacts & marking server ready...",
-            )
-            size_label = format_bytes_human(jar_size) if jar_size else None
-            jar_summary = (
-                f"{display_name} · {size_label} · Verified"
-                if size_label
-                else f"{display_name} · Verified"
-            )
-            mode_summary = (
-                f"Java {java_major} · Advanced Mode (Git initialized)"
-                if command.mode == "advanced"
-                else f"Java {java_major} · Simple Mode"
-            )
-            artifacts = [
-                {
-                    "id": "core_jar",
-                    "label": "Server JAR",
-                    "value": jar_summary,
-                    "status": "verified",
-                },
-                {
-                    "id": "runtime",
-                    "label": "Runtime & Mode",
-                    "value": mode_summary,
-                    "status": "ready",
-                },
-                {
-                    "id": "config",
-                    "label": "Configuration",
-                    "value": f"server.properties, eula.txt · Port {command.port}",
-                    "status": "completed",
-                },
-            ]
-            snapshot = await tracker.complete(
-                "Server created and ready to start",
-                artifacts=artifacts,
-            )
+        async def _mark_background_failed(error_message: str) -> None:
+            with contextlib.suppress(Exception):
+                async with UnitOfWork(self._event_bus) as fail_uow:
+                    fail_repo: ServerRepository = SQLServerRepository(fail_uow.session)
+                    fresh = await fail_repo.get(server_id)
+                    if fresh is not None and fresh.status == ServerStatus.PROVISIONING:
+                        fresh.fail_provisioning(error_message, retryable=True)
+                        await fail_repo.save(fresh)
+                        for ev in fresh.collect_events():
+                            fail_uow.add_event(ev)
+                        await fail_uow.commit()
+
+        if command.async_provisioning:
+            task = asyncio.create_task(_run_standard_provisioning(in_background=True))
+            ProvisioningRegistry.register_task(str(server_id), task)
+            _track_background_task(task)
+            snapshot = tracker.snapshot()
         else:
-            snapshot = (
-                ProvisioningTelemetryStore.get_snapshot(str(server_id))
-                or tracker.snapshot()
-            )
+            snapshot = await _run_standard_provisioning(in_background=False)
 
         logger.info(
             'Server "%s" created — type=%s version=%s port=%d server_id=%s',

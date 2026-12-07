@@ -323,6 +323,21 @@ class ConversionService:
                 "Advanced mode is only supported on POSIX hosts in this release"
             )
 
+        from app.core.exceptions import GitUnavailableError
+        from app.modules.versioning.infrastructure.git_runner import (
+            GIT_NOT_INSTALLED_MESSAGE,
+            ensure_git_available,
+        )
+
+        try:
+            ensure_git_available()
+        except GitUnavailableError as exc:
+            raise ConversionError(
+                GIT_NOT_INSTALLED_MESSAGE,
+                http_status=422,
+                code="GIT_NOT_INSTALLED",
+            ) from exc
+
         sid = str(server_id)
         validate_server_segment(sid)
         layout = self._layout
@@ -475,6 +490,21 @@ class ConversionService:
             raise CasUnsupportedPlatformError(
                 "Advanced mode is only supported on POSIX hosts in this release"
             )
+
+        from app.core.exceptions import GitUnavailableError
+        from app.modules.versioning.infrastructure.git_runner import (
+            GIT_NOT_INSTALLED_MESSAGE,
+            ensure_git_available,
+        )
+
+        try:
+            ensure_git_available()
+        except GitUnavailableError as exc:
+            raise ConversionError(
+                GIT_NOT_INSTALLED_MESSAGE,
+                http_status=422,
+                code="GIT_NOT_INSTALLED",
+            ) from exc
 
         sid = str(server_id)
         validate_server_segment(sid)
