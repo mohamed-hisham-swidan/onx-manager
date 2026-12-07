@@ -1,5 +1,3 @@
-import "@testing-library/jest-dom/vitest";
-
 import { beforeEach } from "vitest";
 
 function createStorageMock(): Storage {
@@ -14,21 +12,22 @@ function createStorageMock(): Storage {
   };
 }
 
-const mockLocalStorage = createStorageMock();
-const mockSessionStorage = createStorageMock();
-
-Object.defineProperty(globalThis, "localStorage", {
-  value: mockLocalStorage,
-  configurable: true,
-  writable: true,
-});
-Object.defineProperty(globalThis, "sessionStorage", {
-  value: mockSessionStorage,
-  configurable: true,
-  writable: true,
-});
-
 if (typeof window !== "undefined") {
+  await import("@testing-library/jest-dom/vitest");
+
+  const mockLocalStorage = createStorageMock();
+  const mockSessionStorage = createStorageMock();
+
+  Object.defineProperty(globalThis, "localStorage", {
+    value: mockLocalStorage,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, "sessionStorage", {
+    value: mockSessionStorage,
+    configurable: true,
+    writable: true,
+  });
   Object.defineProperty(window, "localStorage", {
     value: mockLocalStorage,
     configurable: true,
@@ -39,20 +38,20 @@ if (typeof window !== "undefined") {
     configurable: true,
     writable: true,
   });
+
+  beforeEach(() => {
+    mockLocalStorage.clear();
+    mockSessionStorage.clear();
+  });
+
+  window.matchMedia = (query: string) => ({
+    matches: false,
+    media: query,
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false,
+  });
 }
-
-beforeEach(() => {
-  mockLocalStorage.clear();
-  mockSessionStorage.clear();
-});
-
-window.matchMedia = (query: string) => ({
-  matches: false,
-  media: query,
-  onchange: null,
-  addListener: () => {},
-  removeListener: () => {},
-  addEventListener: () => {},
-  removeEventListener: () => {},
-  dispatchEvent: () => false,
-});

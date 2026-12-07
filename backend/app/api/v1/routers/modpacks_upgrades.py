@@ -3042,6 +3042,7 @@ async def inspect_modpack(
                 extra_allowed_hosts=extra_hosts,
                 project_id=effective_project_id,
                 version_id=effective_version_id,
+                modrinth_client=getattr(upgrade_service, "_modrinth_client", None),
             )
         else:
             async with database.session_factory() as session:

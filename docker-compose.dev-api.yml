@@ -1,0 +1,14 @@
+# ==============================================================================
+# ONX Manager — Opt-In Loopback Diagnostic API Override (D11 / P1-01)
+# ==============================================================================
+# Publishes the backend API strictly on host loopback (127.0.0.1) for local
+# diagnostics. NEVER expose raw port 8000 on 0.0.0.0 in production.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.dev-api.yml up -d
+# ==============================================================================
+
+services:
+  backend:
+    ports:
+      - "127.0.0.1:${ONX_DEV_API_PORT:-8000}:8000"

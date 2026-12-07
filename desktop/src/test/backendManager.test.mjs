@@ -267,7 +267,10 @@ if (args[0] === "-m" && args[1] === "uvicorn") {
   );
 
   const wrapperPath = path.join(venvBinDir, "python");
-  fs.writeFileSync(wrapperPath, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeScript)} "$@"\n`);
+  fs.writeFileSync(
+    wrapperPath,
+    `#!/bin/sh\nulimit -c 0 2>/dev/null || true\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeScript)} "$@"\n`,
+  );
   fs.chmodSync(wrapperPath, 0o755);
 
   return { dir, orderLog, argsLog };
@@ -323,12 +326,21 @@ test(
       assert.ok(childPid > 0);
 
       process.kill(childPid, "SIGABRT");
-      const crashSnap = await Promise.race([
-        crashedPromise,
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("Timed out waiting for crash status")), 5000),
-        ),
-      ]);
+      let watchdog = null;
+      let crashSnap;
+      try {
+        crashSnap = await Promise.race([
+          crashedPromise,
+          new Promise((_, reject) => {
+            watchdog = setTimeout(
+              () => reject(new Error("Timed out waiting for crash status")),
+              5000,
+            );
+          }),
+        ]);
+      } finally {
+        if (watchdog) clearTimeout(watchdog);
+      }
       assert.equal(crashSnap.status, "error");
       assert.ok(crashSnap.error && crashSnap.error.includes("SIGABRT"), `got: ${crashSnap.error}`);
       assert.ok(mgr.getLogs().some((line) => line.includes("SIGABRT")));
@@ -357,6 +369,77 @@ test(
         /Database schema reconciliation failed: Unknown schema revision detected/,
       );
       assert.equal(mgr.getSnapshot().status, "error");
+      const invocations = fs.readFileSync(orderLog, "utf8").trim().split(/\r?\n/);
+      assert.deepEqual(invocations, ["reconciler"]);
+    } finally {
+      await mgr.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "LocalBackendManager classifies intentional stop() during database reconciliation as stopped",
+  { skip: process.platform === "win32" },
+  async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "onx-desktop-reconcile-stop-"));
+    const backendDir = path.join(dir, "backend");
+    const venvBinDir = path.join(backendDir, ".venv", "bin");
+    const reconcilerDir = path.join(backendDir, "app", "core", "persistence");
+    fs.mkdirSync(venvBinDir, { recursive: true });
+    fs.mkdirSync(reconcilerDir, { recursive: true });
+    fs.writeFileSync(path.join(backendDir, "pyproject.toml"), "[project]\nname='onx-manager'\n");
+    fs.writeFileSync(path.join(reconcilerDir, "reconciler.py"), "# stub\n");
+
+    const orderLog = path.join(dir, "order.log");
+    const fakeScript = path.join(dir, "slow_reconciler.mjs");
+    fs.writeFileSync(
+      fakeScript,
+      `
+import fs from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("app.core.persistence.reconciler")) {
+  fs.appendFileSync(${JSON.stringify(orderLog)}, "reconciler\\n");
+  process.on("SIGTERM", () => process.exit(143));
+  setTimeout(() => process.exit(0), 15000);
+} else {
+  fs.appendFileSync(${JSON.stringify(orderLog)}, "uvicorn\\n");
+  process.exit(0);
+}
+`,
+    );
+    const wrapperPath = path.join(venvBinDir, "python");
+    fs.writeFileSync(
+      wrapperPath,
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeScript)} "$@"\n`,
+    );
+    fs.chmodSync(wrapperPath, 0o755);
+
+    const transitions = [];
+    const mgr = new LocalBackendManager({
+      installDir: dir,
+      preferredPort: 48195,
+      onStatusChange: (snap) => transitions.push(snap),
+    });
+    try {
+      const startPromise = mgr.start();
+      // Wait until the reconciler subprocess has actually started executing
+      const waitDeadline = Date.now() + 3000;
+      while ((!mgr._reconcilerChild || !fs.existsSync(orderLog)) && Date.now() < waitDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.ok(mgr._reconcilerChild, "expected reconciler subprocess to be running");
+
+      await mgr.stop();
+      const snap = await startPromise;
+      assert.equal(snap.status, "stopped");
+      assert.equal(snap.error, null);
+      assert.equal(mgr.getSnapshot().status, "stopped");
+      assert.equal(mgr.getSnapshot().error, null);
+      assert.ok(
+        !transitions.some((t) => t.status === "error"),
+        `unexpected error transition: ${JSON.stringify(transitions)}`,
+      );
       const invocations = fs.readFileSync(orderLog, "utf8").trim().split(/\r?\n/);
       assert.deepEqual(invocations, ["reconciler"]);
     } finally {
