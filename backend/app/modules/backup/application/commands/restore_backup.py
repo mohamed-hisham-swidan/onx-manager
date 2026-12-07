@@ -106,6 +106,11 @@ class RestoreBackupHandler(CommandHandler[RestoreBackupCommand]):
                 return CommandResult(success=False, error=str(exc), error_code="NOT_FOUND")
 
             server_id = str(server.id)
+            from app.modules.versioning.infrastructure.refresh_journal import (
+                assert_no_unresolved_refresh,
+            )
+
+            await assert_no_unresolved_refresh(server_id)
             if server.deployment is None or not server.deployment.root_path:
                 return CommandResult(
                     success=False,

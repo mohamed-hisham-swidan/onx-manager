@@ -82,6 +82,7 @@ from app.modules.versioning.domain.runtime_liveness import (
 )
 from app.modules.versioning.infrastructure.class_c_snapshot import ClassCSnapshotService
 from app.modules.versioning.infrastructure.directory_swap import (
+    TREE_IDENTITY_MARKER_NAME,
     DirectorySwapJournal,
     SwapResult,
     swap_directories,
@@ -519,7 +520,7 @@ def discover_complement_entries(
                     details={"relpath": candidate.relative_to(live).as_posix()[:128]},
                 )
             relpath = candidate.relative_to(live).as_posix()
-            if relpath in superseded:
+            if relpath in superseded or relpath == TREE_IDENTITY_MARKER_NAME:
                 continue
             if not os.path.lexists(staging / relpath):
                 carried.append(relpath)
@@ -1027,6 +1028,8 @@ class RefreshOrchestrator:
                     export_id=carrying.export_id,
                     keep_previous=True,
                     exchange_supported=exchange_supported,
+                    operation_id=carrying.journal_id,
+                    operation_kind="refresh",
                 )
             except BaseException:
                 with contextlib.suppress(Exception):
@@ -1750,6 +1753,8 @@ class TriadRollbackService:
                 previous_main_sha=journal.previous_main_sha,
                 target_main_sha=journal.target_main_sha,
                 keep_previous=False,
+                operation_id=journal.journal_id,
+                operation_kind="rollback",
             )
         except BaseException:
             with contextlib.suppress(OSError):
@@ -1852,6 +1857,8 @@ class TriadRollbackService:
                 previous_main_sha=journal.previous_main_sha,
                 target_main_sha=journal.target_main_sha,
                 keep_previous=False,
+                operation_id=journal.journal_id,
+                operation_kind="rollback",
             )
         except BaseException:
             # Match carry_and_swap: return every moved entry to live before the

@@ -23,6 +23,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -36,16 +37,21 @@ from app.modules.versioning.infrastructure.class_c_snapshot import (
     ClassCSnapshotService,
 )
 from app.modules.versioning.infrastructure.directory_swap import (
+    PHASE_RECOVERY_REQUIRED,
     PHASE_SWAP_COMPLETED,
     PHASE_SWAP_ROLLED_BACK,
+    ROLE_LIVE_PREIMAGE,
     DirectorySwapJournal,
     SwapRecoveryResult,
+    inspect_tree_identity_marker,
     recover_interrupted_swap,
 )
 from app.modules.versioning.infrastructure.refresh_journal import (
     TERMINAL_PHASES,
     RefreshJournalRecord,
     RefreshJournalRepository,
+    list_fenced_servers,
+    write_server_recovery_fence,
 )
 
 logger = logging.getLogger(__name__)
@@ -81,6 +87,7 @@ class RefreshRecoverySummary:
     removed_staging: tuple[str, ...] = ()
     pruned_previous_trees: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
+    fenced_servers: tuple[str, ...] = ()
 
     @property
     def changed(self) -> bool:
@@ -89,6 +96,7 @@ class RefreshRecoverySummary:
             or self.transitioned_journals
             or self.removed_staging
             or self.pruned_previous_trees
+            or self.fenced_servers
         )
 
 
@@ -130,14 +138,23 @@ def _is_server_id_dir_match(base_name: str, server_id: str) -> bool:
     return False
 
 
-def _owned_component_for_base(component: str, base_name: str, *, field: str = "") -> bool:
+def _owned_component_for_base(
+    component: str, base_name: str, *, field: str = "", server_id: str = ""
+) -> bool:
     is_live = component == base_name
     is_staging = (
         component == f"{base_name}{STAGING_SUFFIX}"
         or component.startswith(f"{base_name}{STAGING_SUFFIX}.")
         or component.startswith(f".{base_name}{STAGING_SUFFIX}_")
+        or component.startswith(f".onx-restore-stage-{base_name}-")
+        or (bool(server_id) and component.startswith(f".onx-restore-stage-{server_id}-"))
     )
-    is_prev = component == f"{base_name}.prev" or component.startswith(f"{base_name}.prev.")
+    is_prev = (
+        component == f"{base_name}.prev"
+        or component.startswith(f"{base_name}.prev.")
+        or component.startswith(f".onx-pre-restore-{base_name}-")
+        or (bool(server_id) and component.startswith(f".onx-pre-restore-{server_id}-"))
+    )
     if field in ("live_path", "live_dir"):
         return is_live
     if field == "staging_path":
@@ -256,16 +273,18 @@ class RefreshStartupReconciler:
     async def _reconcile_async(self) -> RefreshRecoverySummary:
         now = self._now or datetime.now(UTC)
         errors: list[str] = []
+        fenced: set[str] = set(list_fenced_servers(self._layout))
 
         await self._reconcile_disk_only_journals(errors)
         records = await self._repository.list_incomplete()
         quiescing = {record.server_id for record in records if record.phase == "QUIESCING"}
-        swaps, changed_swaps = self._recover_swap_journals(errors, quiescing)
-        transitioned = await self._advance_refresh_phases(records, swaps, errors)
+        swaps, changed_swaps, newly_fenced = self._recover_swap_journals(errors, quiescing)
+        fenced.update(newly_fenced)
+        transitioned = await self._advance_refresh_phases(records, swaps, errors, fenced)
         records = await self._repository.list_incomplete()
         retained = await self._repository.list_retained_previous_trees()
-        removed = self._remove_unfinalized_staging(records, retained, errors)
-        pruned = await self._prune_previous_trees(now, errors, quiescing)
+        removed = self._remove_unfinalized_staging(records, retained, errors, fenced)
+        pruned = await self._prune_previous_trees(now, errors, quiescing, fenced)
         self._reconcile_class_c_vault(errors)
         await self._reconcile_data_templates(errors)
 
@@ -275,6 +294,7 @@ class RefreshStartupReconciler:
             removed_staging=tuple(sorted(removed)),
             pruned_previous_trees=tuple(sorted(pruned)),
             errors=tuple(errors),
+            fenced_servers=tuple(sorted(fenced)),
         )
         if summary.changed or summary.errors:
             logger.warning("Refresh startup recovery: %s", summary)
@@ -360,7 +380,10 @@ class RefreshStartupReconciler:
                 owned = lexical == effective_live_root
             else:
                 owned = lexical.parent == effective_live_root.parent and _owned_component_for_base(
-                    lexical.name, effective_live_root.name, field=field
+                    lexical.name,
+                    effective_live_root.name,
+                    field=field,
+                    server_id=segment,
                 )
             if not owned:
                 raise ValidationError(
@@ -393,73 +416,193 @@ class RefreshStartupReconciler:
     # Swap journals
     # ------------------------------------------------------------------
 
-    def _recover_swap_journals(
-        self, errors: list[str], quiescing: set[str]
-    ) -> tuple[dict[str, SwapRecoveryResult], set[str]]:
-        recovered: dict[str, SwapRecoveryResult] = {}
-        changed: set[str] = set()
-        journal_root = self._layout.journal
+    @staticmethod
+    def _sniff_server_id(journal_path: Path) -> str | None:
+        """Best-effort server_id extraction from a corrupt legacy restore journal."""
         try:
-            if journal_root.is_symlink() or not journal_root.is_dir():
-                return recovered, changed
-            entries = sorted(journal_root.iterdir())
-        except OSError as exc:
-            errors.append(f"journal root unreadable: {exc}")
-            return recovered, changed
+            raw = journal_path.read_text(encoding="utf-8", errors="replace")[:4096]
+        except OSError:
+            return None
+        match = re.search(r'"server_id"\s*:\s*"([A-Za-z0-9][A-Za-z0-9_-]{0,63})"', raw)
+        if not match:
+            return None
+        try:
+            return validate_server_segment(match.group(1))
+        except Exception:
+            return None
 
-        for entry in entries:
-            if entry.is_symlink() or not entry.is_dir():
-                continue
+    def _fence_server(
+        self,
+        server_id: str,
+        *,
+        reason: str,
+        journal_path: str,
+        errors: list[str],
+        fenced: set[str],
+        journal_id: str = "",
+    ) -> None:
+        """Quarantine one server in RECOVERY_REQUIRED without affecting other servers."""
+        fenced.add(server_id)
+        try:
+            write_server_recovery_fence(
+                self._layout,
+                server_id,
+                reason=reason,
+                journal_path=journal_path,
+                journal_id=journal_id,
+            )
+        except OSError as exc:
+            logger.exception(
+                "Failed to persist RECOVERY_REQUIRED fence for server %s", server_id
+            )
+            errors.append(f"{server_id}: failed to persist recovery fence: {exc}")
+
+    def _discover_swap_journal_files(
+        self, errors: list[str]
+    ) -> list[tuple[str | None, Path]]:
+        """Discover swap, rollback, and manual restore journals across host-state and legacy."""
+        discovered: list[tuple[str | None, Path]] = []
+
+        journal_root = self._layout.journal
+        if not journal_root.is_symlink() and journal_root.is_dir():
             try:
-                server_id = validate_server_segment(entry.name)
-            except Exception:
-                logger.warning("Ignoring unexpected journal directory %s", entry.name)
-                continue
-            if server_id in quiescing:
-                continue
-            for journal_filename in ("swap.json", "swap-rollback.json"):
-                swap_path = entry / journal_filename
-                if not os.path.lexists(swap_path):
-                    continue
-                if swap_path.is_symlink():
-                    errors.append(f"{server_id}: {journal_filename} is a symlink")
+                entries = sorted(journal_root.iterdir())
+            except OSError as exc:
+                errors.append(f"journal root unreadable: {exc}")
+                entries = []
+            for entry in entries:
+                if entry.is_symlink() or not entry.is_dir():
                     continue
                 try:
-                    journal = DirectorySwapJournal(swap_path)
-                    record = journal.read()
-                    if record is None:
-                        continue
-                    if record.server_id != server_id:
-                        raise ValidationError(
-                            "swap journal server_id does not match its directory",
-                            field="journal_path",
-                        )
-                    if journal_filename in ("swap.json", "swap-rollback.json"):
-                        for field in ("live_path", "staging_path", "previous_path"):
-                            self.validate_swap_path(
-                                server_id,
-                                getattr(record, field),
-                                field=field,
-                                live_root=record.live_path,
-                            )
-                    result = recover_interrupted_swap(journal)
-                except Exception as exc:
-                    logger.exception(
-                        "Swap recovery failed for server %s (%s)", server_id, journal_filename
-                    )
-                    errors.append(
-                        f"{server_id}: swap recovery failed ({journal_filename}): {exc}"
-                    )
+                    server_id = validate_server_segment(entry.name)
+                except Exception:
+                    logger.warning("Ignoring unexpected journal directory %s", entry.name)
                     continue
-                if result.record is not None:
-                    recovered[server_id] = result
-                    if (
-                        result.status in ("completed", "rolled_back")
-                        and record.phase
-                        not in (PHASE_SWAP_COMPLETED, PHASE_SWAP_ROLLED_BACK)
+                try:
+                    files = sorted(entry.iterdir())
+                except OSError as exc:
+                    errors.append(f"{server_id}: journal directory unreadable: {exc}")
+                    continue
+                for candidate in files:
+                    name = candidate.name
+                    if name in ("swap.json", "swap-rollback.json") or (
+                        name.startswith("restore-") and name.endswith(".json")
                     ):
-                        changed.add(server_id)
-        return recovered, changed
+                        discovered.append((server_id, candidate))
+
+        legacy_restore_dir = self._servers_root / ".onx-restore-journals"
+        if not legacy_restore_dir.is_symlink() and legacy_restore_dir.is_dir():
+            try:
+                legacy_files = sorted(legacy_restore_dir.iterdir())
+            except OSError as exc:
+                errors.append(f"legacy restore journal dir unreadable: {exc}")
+                legacy_files = []
+            for candidate in legacy_files:
+                if candidate.name.startswith("restore-") and candidate.name.endswith(".json"):
+                    discovered.append((None, candidate))
+
+        return discovered
+
+    def _recover_swap_journals(
+        self, errors: list[str], quiescing: set[str]
+    ) -> tuple[dict[str, SwapRecoveryResult], set[str], set[str]]:
+        recovered: dict[str, SwapRecoveryResult] = {}
+        changed: set[str] = set()
+        fenced: set[str] = set()
+
+        for expected_server_id, swap_path in self._discover_swap_journal_files(errors):
+            if expected_server_id is not None and expected_server_id in quiescing:
+                continue
+            journal_filename = swap_path.name
+            if swap_path.is_symlink():
+                reason = f"{journal_filename} is a symlink"
+                errors.append(f"{expected_server_id or 'unknown'}: {reason}")
+                if expected_server_id is not None:
+                    self._fence_server(
+                        expected_server_id,
+                        reason=reason,
+                        journal_path=str(swap_path),
+                        errors=errors,
+                        fenced=fenced,
+                    )
+                continue
+
+            server_id = expected_server_id
+            journal_id = ""
+            try:
+                journal = DirectorySwapJournal(swap_path)
+                record = journal.read()
+                if record is None:
+                    continue
+                journal_id = record.journal_id
+                if server_id is None:
+                    server_id = validate_server_segment(record.server_id)
+                elif record.server_id != server_id:
+                    raise ValidationError(
+                        "swap journal server_id does not match its directory",
+                        field="journal_path",
+                    )
+                if server_id in quiescing:
+                    continue
+                for field in ("live_path", "staging_path", "previous_path"):
+                    self.validate_swap_path(
+                        server_id,
+                        getattr(record, field),
+                        field=field,
+                        live_root=record.live_path,
+                    )
+                result = recover_interrupted_swap(journal)
+            except Exception as exc:
+                logger.exception(
+                    "Swap recovery failed for server %s (%s)",
+                    server_id or "unknown",
+                    journal_filename,
+                )
+                if server_id is None:
+                    server_id = self._sniff_server_id(swap_path)
+                reason = f"swap recovery failed ({journal_filename}): {exc}"
+                errors.append(f"{server_id or 'unknown'}: {reason}")
+                if server_id is not None:
+                    self._fence_server(
+                        server_id,
+                        reason=reason,
+                        journal_path=str(swap_path),
+                        journal_id=journal_id,
+                        errors=errors,
+                        fenced=fenced,
+                    )
+                continue
+
+            if result.status == "recovery_required":
+                reason = (
+                    result.reason
+                    or (result.record.error if result.record else "")
+                    or f"{journal_filename} requires manual recovery"
+                )
+                errors.append(f"{server_id}: RECOVERY_REQUIRED ({journal_filename}): {reason}")
+                self._fence_server(
+                    server_id,
+                    reason=reason,
+                    journal_path=str(swap_path),
+                    journal_id=journal_id,
+                    errors=errors,
+                    fenced=fenced,
+                )
+                continue
+
+            if result.record is not None:
+                recovered[server_id] = result
+                if (
+                    result.status in ("completed", "rolled_back")
+                    and record.phase
+                    not in (
+                        PHASE_SWAP_COMPLETED,
+                        PHASE_SWAP_ROLLED_BACK,
+                        PHASE_RECOVERY_REQUIRED,
+                    )
+                ):
+                    changed.add(server_id)
+        return recovered, changed, fenced
 
     async def _reconcile_disk_only_journals(self, errors: list[str]) -> None:
         """Re-create DB rows for active journals that exist only on disk.
@@ -519,9 +662,31 @@ class RefreshStartupReconciler:
         records: list[RefreshJournalRecord],
         swaps: dict[str, SwapRecoveryResult],
         errors: list[str],
+        fenced: set[str] | None = None,
     ) -> list[str]:
+        fenced_set = fenced or set()
         transitioned: list[str] = []
         for record in records:
+            if record.server_id in fenced_set:
+                if record.phase != "RECOVERY_REQUIRED":
+                    try:
+                        await self._repository.transition(
+                            record.journal_id,
+                            fencing_token=record.fencing_token,
+                            phase="RECOVERY_REQUIRED",
+                            error=(
+                                "startup recovery fenced server due to ambiguous or "
+                                "corrupt swap/restore journal"
+                            ),
+                        )
+                        transitioned.append(record.journal_id)
+                    except Exception as exc:
+                        logger.exception(
+                            "Failed to mark journal %s as RECOVERY_REQUIRED",
+                            record.journal_id,
+                        )
+                        errors.append(f"{record.journal_id}: transition failed: {exc}")
+                continue
             if record.phase not in ("QUIESCED", "STAGING", "CARRYING", "SWAPPING"):
                 continue
             result = swaps.get(record.server_id)
@@ -574,7 +739,9 @@ class RefreshStartupReconciler:
         # phase left non-terminal without a planned action would wedge the
         # server forever (B-7).
         for record in records:
-            if record.journal_id in transitioned:
+            if record.journal_id in transitioned or record.server_id in fenced_set:
+                continue
+            if record.phase == "RECOVERY_REQUIRED":
                 continue
             if record.phase == "QUIESCING":
                 errors.append(
@@ -816,7 +983,9 @@ class RefreshStartupReconciler:
         records: list[RefreshJournalRecord],
         retained: list[RefreshJournalRecord],
         errors: list[str],
+        fenced: set[str] | None = None,
     ) -> list[str]:
+        fenced_set = fenced or set()
         removed: list[str] = []
         try:
             if self._servers_root.is_symlink() or not self._servers_root.is_dir():
@@ -849,6 +1018,8 @@ class RefreshStartupReconciler:
                 validate_server_segment(server_id)
             except Exception:
                 continue
+            if server_id in fenced_set:
+                continue
             try:
                 staging = self.validate_swap_path(
                     server_id, entry, field="staging_path"
@@ -857,6 +1028,13 @@ class RefreshStartupReconciler:
                 errors.append(f"unsafe staging directory {entry}: {exc}")
                 continue
             if os.path.realpath(staging) in protected:
+                continue
+            tree_id, tree_err = inspect_tree_identity_marker(staging)
+            if tree_err is not None or (
+                tree_id is not None and tree_id.role == ROLE_LIVE_PREIMAGE
+            ):
+                # Never delete a tree that physically carries live_preimage
+                # identity or an unreadable/corrupt identity marker.
                 continue
             marker_export_id = _read_marker_export_id(staging)
             if marker_export_id is not None and marker_export_id in known_export_ids:
@@ -873,8 +1051,13 @@ class RefreshStartupReconciler:
         return removed
 
     async def _prune_previous_trees(
-        self, now: datetime, errors: list[str], quiescing: set[str]
+        self,
+        now: datetime,
+        errors: list[str],
+        quiescing: set[str],
+        fenced: set[str] | None = None,
     ) -> list[str]:
+        fenced_set = fenced or set()
         pruned: list[str] = []
         try:
             expired = await self._repository.list_expired_previous_trees(now)
@@ -884,7 +1067,7 @@ class RefreshStartupReconciler:
             return pruned
 
         for record in expired:
-            if record.server_id in quiescing:
+            if record.server_id in quiescing or record.server_id in fenced_set:
                 continue
             try:
                 fresh = await self._repository.get(record.journal_id)

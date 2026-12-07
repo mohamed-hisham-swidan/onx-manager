@@ -4213,3 +4213,222 @@ class TestUpgradeDefectRegressions:
             result.root / "libraries" / "org" / "purpurmc" / "purpur-lib.jar"
         ).read_text(encoding="utf-8") == "purpur-library-bytes"
 
+
+# ---------------------------------------------------------------------------
+# Wave 0b — Fallback Rollback Truthfulness, Parent Fsync & D05 Isolation
+# ---------------------------------------------------------------------------
+
+
+@_POSIX_ONLY
+class TestWave0bSwapAndRecoveryAuthority:
+    def test_forced_fallback_swapping_in_staging_rollback_and_failed_rollback_fencing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.versioning.infrastructure import directory_swap as ds_mod
+        from app.modules.versioning.infrastructure.directory_swap import (
+            PHASE_RECOVERY_REQUIRED,
+            PHASE_SWAP_ROLLED_BACK,
+            DirectorySwapJournal,
+            recover_interrupted_swap,
+            swap_directories,
+        )
+
+        # Subcase A: staging->live fails, .prev->live succeeds => exact live bytes + ROLLED_BACK
+        servers = tmp_path / "servers-a"
+        live_a = servers / "srv-a"
+        staging_a = servers / "srv-a.staging"
+        _write(live_a, "world/level.dat", "LIVE-A-ORIGINAL")
+        _write(staging_a, "world/level.dat", "STAGED-A-NEW")
+        journal_a = DirectorySwapJournal(tmp_path / "j-a" / "swap.json")
+
+        real_rename = os.rename
+
+        def fail_staging_in(src: Any, dst: Any) -> None:
+            if Path(src) == staging_a and Path(dst) == live_a:
+                raise OSError(errno.EIO, "simulated rename failure on staging->live")
+            real_rename(src, dst)
+
+        monkeypatch.setattr(ds_mod.os, "rename", fail_staging_in)
+        with pytest.raises(OSError, match="simulated rename failure"):
+            swap_directories(
+                live_a,
+                staging_a,
+                journal_a,
+                server_id="srv-a",
+                exchange_supported=False,
+            )
+
+        rec_a = journal_a.read()
+        assert rec_a is not None
+        assert rec_a.phase == PHASE_SWAP_ROLLED_BACK
+        assert (live_a / "world" / "level.dat").read_text(encoding="utf-8") == "LIVE-A-ORIGINAL"
+        assert not (servers / "srv-a.prev").exists()
+
+        # Subcase B: staging -> live fails AND .prev -> live rollback ALSO fails
+        # => MUST NOT write SWAP_ROLLED_BACK; records RECOVERY_REQUIRED and preserves both trees.
+        servers_b = tmp_path / "servers-b"
+        live_b = servers_b / "srv-b"
+        staging_b = servers_b / "srv-b.staging"
+        prev_b = servers_b / "srv-b.prev"
+        _write(live_b, "world/level.dat", "LIVE-B-ORIGINAL")
+        _write(staging_b, "world/level.dat", "STAGED-B-NEW")
+        journal_b = DirectorySwapJournal(tmp_path / "j-b" / "swap.json")
+
+        def fail_staging_in_and_rollback(src: Any, dst: Any) -> None:
+            if Path(src) == staging_b and Path(dst) == live_b:
+                raise OSError(errno.EIO, "staging->live failed")
+            if Path(src) == prev_b and Path(dst) == live_b:
+                raise OSError(errno.EIO, "rollback prev->live failed")
+            real_rename(src, dst)
+
+        monkeypatch.setattr(ds_mod.os, "rename", fail_staging_in_and_rollback)
+        with pytest.raises(OSError, match="staging->live failed"):
+            swap_directories(
+                live_b,
+                staging_b,
+                journal_b,
+                server_id="srv-b",
+                exchange_supported=False,
+            )
+
+        rec_b = journal_b.read()
+        assert rec_b is not None
+        assert rec_b.phase != PHASE_SWAP_ROLLED_BACK
+        assert rec_b.phase == PHASE_RECOVERY_REQUIRED
+        # Both candidate trees must still exist with exact sentinel bytes
+        assert (prev_b / "world" / "level.dat").read_text(encoding="utf-8") == "LIVE-B-ORIGINAL"
+        assert (staging_b / "world" / "level.dat").read_text(encoding="utf-8") == "STAGED-B-NEW"
+
+        monkeypatch.setattr(ds_mod.os, "rename", real_rename)
+        recov_b = recover_interrupted_swap(journal_b)
+        assert recov_b.status == "recovery_required"
+        assert (prev_b / "world" / "level.dat").read_text(encoding="utf-8") == "LIVE-B-ORIGINAL"
+        assert (staging_b / "world" / "level.dat").read_text(encoding="utf-8") == "STAGED-B-NEW"
+
+    def test_distinct_parent_fsync_on_fallback_and_error_propagation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.versioning.infrastructure import directory_swap as ds_mod
+        from app.modules.versioning.infrastructure.directory_swap import (
+            DirectorySwapJournal,
+            _fsync_parent,
+            swap_directories,
+        )
+
+        parent_live = tmp_path / "live-parent"
+        parent_stage = tmp_path / "stage-parent"
+        live = parent_live / "srv-fsync"
+        staging = parent_stage / "srv-fsync.staging"
+        _write(live, "world/level.dat", "OLD")
+        _write(staging, "world/level.dat", "NEW")
+        journal = DirectorySwapJournal(tmp_path / "j" / "swap.json")
+
+        synced_parents: list[Path] = []
+        real_fsync_parent = ds_mod._fsync_parent
+
+        def track_fsync(path: Path) -> None:
+            synced_parents.append(path.parent)
+            real_fsync_parent(path)
+
+        monkeypatch.setattr(ds_mod, "_fsync_parent", track_fsync)
+        res = swap_directories(
+            live,
+            staging,
+            journal,
+            server_id="srv-fsync",
+            exchange_supported=False,
+        )
+        assert res.used_exchange is False
+        assert parent_live in synced_parents
+        assert parent_stage in synced_parents
+
+        # Parent fsync OSError MUST propagate, not be silently swallowed
+        monkeypatch.setattr(ds_mod, "_fsync_parent", real_fsync_parent)
+        monkeypatch.setattr(
+            ds_mod.os,
+            "fsync",
+            lambda _fd: (_ for _ in ()).throw(OSError(errno.EIO, "fsync I/O error")),
+        )
+        with pytest.raises(OSError, match="fsync I/O error"):
+            _fsync_parent(live)
+
+    @pytest.mark.asyncio
+    async def test_startup_recovery_isolation_d05_fences_only_corrupt_server(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.backup.application.two_tier_restore import (
+            cleanup_pre_restore_backups,
+        )
+        from app.modules.versioning.application.refresh_recovery import (
+            RefreshStartupReconciler,
+        )
+        from app.modules.versioning.infrastructure.refresh_journal import (
+            RefreshJournalRepository,
+            assert_no_unresolved_refresh,
+            read_server_recovery_fence,
+        )
+
+        layout = _make_layout(tmp_path)
+        servers_root = tmp_path / "servers"
+        srv_a = "server-a-corrupt"
+        srv_b = "server-b-healthy"
+
+        # Seed Server A (live + staging + pre-restore copy) and a CORRUPT restore journal
+        _write(servers_root / srv_a, "world/level.dat", "SERVER-A-LIVE")
+        _write(servers_root / f"{srv_a}.staging", "world/level.dat", "SERVER-A-STAGING")
+        pre_a = servers_root / f".onx-pre-restore-{srv_a}-20260101T000000Z-111111"
+        _write(pre_a, "world/level.dat", "SERVER-A-PRE")
+        j_dir_a = layout.journal / srv_a
+        j_dir_a.mkdir(parents=True, exist_ok=True)
+        (j_dir_a / "restore-bad.json").write_text("{corrupt-json-not-valid", encoding="utf-8")
+
+        # Seed healthy Server B
+        _write(servers_root / srv_b, "world/level.dat", "SERVER-B-HEALTHY")
+
+        repo = RefreshJournalRepository(layout)
+        try:
+            reconciler = RefreshStartupReconciler(
+                layout, repository=repo, servers_data_dir=servers_root
+            )
+            first = await reconciler.reconcile()
+            second = await reconciler.reconcile()
+
+            # Server A is fenced on both idempotent runs; Server B is NOT fenced
+            assert first.fenced_servers == (srv_a,)
+            assert second.fenced_servers == (srv_a,)
+            fence_a = read_server_recovery_fence(layout, srv_a)
+            assert fence_a is not None
+            assert fence_a.status == "RECOVERY_REQUIRED"
+            assert read_server_recovery_fence(layout, srv_b) is None
+
+            # Server A's candidate trees are ALL preserved (no destructive GC)
+            assert (servers_root / srv_a / "world" / "level.dat").read_text(
+                encoding="utf-8"
+            ) == "SERVER-A-LIVE"
+            assert (servers_root / f"{srv_a}.staging" / "world" / "level.dat").read_text(
+                encoding="utf-8"
+            ) == "SERVER-A-STAGING"
+            assert (pre_a / "world" / "level.dat").read_text(encoding="utf-8") == "SERVER-A-PRE"
+
+            # Server A is blocked on start/writes via assert_no_unresolved_refresh
+            with pytest.raises(RefreshRecoveryRequiredError) as exc_info:
+                await assert_no_unresolved_refresh(srv_a, repository=repo, layout=layout)
+            assert exc_info.value.details.get("phase") == "RECOVERY_REQUIRED"
+
+            # Server A is blocked on pre-restore GC
+            monkeypatch.setattr(
+                "app.modules.backup.application.two_tier_restore.resolve_host_state_layout",
+                lambda: layout,
+            )
+            assert cleanup_pre_restore_backups(srv_a, servers_root / srv_a) == 0
+            assert (pre_a / "world" / "level.dat").read_text(encoding="utf-8") == "SERVER-A-PRE"
+
+            # Server B remains completely healthy and startable!
+            await assert_no_unresolved_refresh(srv_b, repository=repo, layout=layout)
+            assert (servers_root / srv_b / "world" / "level.dat").read_text(
+                encoding="utf-8"
+            ) == "SERVER-B-HEALTHY"
+        finally:
+            repo.close()
+
+
