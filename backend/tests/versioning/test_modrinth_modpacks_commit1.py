@@ -39,7 +39,7 @@ async def test_modrinth_provider_search_modpack_facets_and_parsing(
     ) -> dict[str, Any]:
         captured.append((path, params))
         return {
-            "total_hits": 1,
+            "total_hits": 5,
             "hits": [
                 {
                     "project_id": "pack123",
@@ -57,7 +57,23 @@ async def test_modrinth_provider_search_modpack_facets_and_parsing(
                     "client_side": "required",
                     "server_side": "optional",
                     "date_modified": "2026-01-01T00:00:00Z",
-                }
+                },
+                {
+                    "project_id": "server123",
+                    "title": "Dedicated Server Pack",
+                    "project_type": "modpack",
+                    "client_side": "unsupported",
+                    "server_side": "required",
+                },
+                {
+                    "project_id": "client123",
+                    "title": "Sodium Plus",
+                    "description": "A client-side optimization modpack with a few extra tweaks",
+                    "project_type": "modpack",
+                    "server_side": "unsupported",
+                },
+                {"project_id": "unspecified", "project_type": "modpack"},
+                {"project_id": "unknown", "project_type": "modpack", "server_side": "unknown"},
             ],
         }
 
@@ -87,10 +103,10 @@ async def test_modrinth_provider_search_modpack_facets_and_parsing(
     assert ["server_side:required", "server_side:optional"] in facets
     assert ["versions:1.21.1"] in facets
 
-    assert page.total_hits == 1
-    assert len(page.items) == 1
+    assert page.total_hits == 2
+    assert [item.project_id for item in page.items] == ["pack123", "server123"]
+    assert [item.server_side for item in page.items] == ["optional", "required"]
     item = page.items[0]
-    assert item.project_id == "pack123"
     assert "modpack" in item.project_types
     assert item.loaders == ["fabric"]
 
@@ -225,8 +241,14 @@ async def test_inspect_modpack_from_modrinth_version_id_and_validations(
         )
         return archive_bytes
 
+    async def fake_get_projects(
+        _self: ModrinthProvider, _ids: tuple[str, ...], **_kwargs: Any
+    ) -> dict[str, object]:
+        return {}
+
     monkeypatch.setattr(ModrinthProvider, "get_version", fake_get_version)
     monkeypatch.setattr(ModrinthProvider, "download", fake_download)
+    monkeypatch.setattr(ModrinthProvider, "get_projects_by_ids", fake_get_projects)
 
     # 1. Valid direct Modrinth inspect (multipart/form-data, matching browser FormData)
     ok_resp = await p55_api.client.post(

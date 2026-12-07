@@ -1719,7 +1719,7 @@ class TestModpackParserAndQuarantine:
         assert override_blobs["config/a.toml"] == b"from-server-overrides"
         assert override_blobs["config/b.toml"] == b"b-value"
         assert override_blobs["mods/ov.jar"] == b"override-jar"
-        assert override_blobs["server-icon.png"] == b"png"
+        assert "server-icon.png" not in override_blobs
         assert "config/c.toml" not in override_blobs
         assert "run.sh" in plan.discarded_paths
         assert len(fake.classify_calls) == 1
@@ -1753,7 +1753,7 @@ class TestModpackParserAndQuarantine:
         assert lockfile.modpack.source == "modrinth"
         assert lockfile.base_overrides["config/a.toml"] == _sha256(b"from-server-overrides")
         assert lockfile.base_overrides["config/b.toml"] == _sha256(b"b-value")
-        assert lockfile.base_overrides["server-icon.png"] == _sha256(b"png")
+        assert "server-icon.png" not in lockfile.base_overrides
         files_by_path = {f.path: f for f in lockfile.files}
         assert files_by_path["mods/mod.jar"].origin == Origin.MODRINTH
         assert files_by_path["mods/ov.jar"].origin == Origin.OVERRIDE

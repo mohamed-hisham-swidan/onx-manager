@@ -17,7 +17,7 @@ import os
 import re
 import socket
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,13 +35,15 @@ from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
 
 MAX_REDIRECT_HOPS = 5
 DEFAULT_MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
+_FILE_DOWNLOAD_TIMEOUT = 180.0
+_READ_TIMEOUT = 30.0
 _STREAM_DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(
-    total=None,
-    connect=30,
-    sock_connect=30,
-    sock_read=60,
+    total=None,  # The file deadline spans requests, redirects, and retry backoff.
+    connect=15,
+    sock_connect=15,
+    sock_read=_READ_TIMEOUT,
+    ceil_threshold=float("inf"),
 )
-_RETRYABLE_STATUS_CODES = frozenset({0, 429, 500, 502, 503, 504})
 
 DEFAULT_ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
     {
@@ -268,7 +270,8 @@ async def _stream_download(
                             total_bytes = parsed_cl
                 last_progress_at = 0.0
                 while True:
-                    chunk = await resp.content.read(65536)
+                    async with asyncio.timeout(_READ_TIMEOUT):
+                        chunk = await resp.content.read(65536)
                     if not chunk:
                         break
                     if not isinstance(chunk, (bytes, bytearray)):
@@ -298,7 +301,7 @@ async def _stream_download(
         except (DownloadError, CorruptedDownloadError):
             raise
         except TimeoutError as exc:
-            raise DownloadError(current_url, 0, "Download timed out") from exc
+            raise DownloadError(current_url, 0, "Connection or response read timed out") from exc
         except (aiohttp.ClientError, OSError) as exc:
             raise DownloadError(current_url, 0, str(exc)[:200]) from exc
 
@@ -325,11 +328,6 @@ async def _stream_download(
         )
 
 
-def _flush_and_fsync(handle: Any) -> None:
-    handle.flush()
-    os.fsync(handle.fileno())
-
-
 def _commit_download_to_cas(
     cas: ArtifactCas,
     tmp_path: Path,
@@ -353,6 +351,7 @@ async def download_verified_to_cas(
     url: str,
     cas: ArtifactCas,
     *,
+    fallback_urls: Sequence[str] = (),
     expected_size: int | None = None,
     expected_sha512: str | None = None,
     expected_sha1: str | None = None,
@@ -364,41 +363,76 @@ async def download_verified_to_cas(
     client: aiohttp.ClientSession | None = None,
     on_progress: Callable[[int, int | None], Any] | None = None,
 ) -> VerifiedDownloadResult:
-    """Stream a validated download into the CAS, verifying hashes and size."""
+    """Try verified mirrors in order, then back off and retry transient failures."""
     tmp_dir = Path(cas.root) / ".tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp_name = tempfile.mkstemp(prefix="download-", suffix=".part", dir=tmp_dir)
     tmp_path = Path(tmp_name)
+    pending = list(dict.fromkeys((url, *fallback_urls)))
     attempts = max(1, int(max_retries))
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _FILE_DOWNLOAD_TIMEOUT
+    last_error: DownloadError | None = None
     try:
         with os.fdopen(fd, "wb") as handle:
             result: VerifiedDownloadResult | None = None
             for attempt in range(attempts):
-                handle.seek(0)
-                handle.truncate(0)
-                try:
-                    result = await _stream_download(
-                        url,
-                        write_chunk=handle.write,
-                        extra_allowed_hosts=extra_allowed_hosts,
-                        max_bytes=max_bytes,
-                        max_redirects=max_redirects,
-                        expected_size=expected_size,
-                        expected_sha512=expected_sha512,
-                        expected_sha1=expected_sha1,
-                        expected_sha256=expected_sha256,
-                        client=client,
-                        on_progress=on_progress,
-                    )
+                retry_urls: list[str] = []
+                for index, mirror in enumerate(pending):
+                    handle.seek(0)
+                    handle.truncate(0)
+                    # A slow mirror must leave time for the remaining mirrors.
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        break
+                    try:
+                        async with asyncio.timeout(remaining / (len(pending) - index)):
+                            result = await _stream_download(
+                                mirror,
+                                write_chunk=handle.write,
+                                extra_allowed_hosts=extra_allowed_hosts,
+                                max_bytes=max_bytes,
+                                max_redirects=max_redirects,
+                                expected_size=expected_size,
+                                expected_sha512=expected_sha512,
+                                expected_sha1=expected_sha1,
+                                expected_sha256=expected_sha256,
+                                client=client,
+                                on_progress=on_progress,
+                            )
+                    except TimeoutError:
+                        last_error = DownloadError(mirror, 0, "Mirror time budget exhausted")
+                        retry_urls.append(mirror)
+                    except DownloadError as exc:
+                        last_error = exc
+                        if exc.status in (0, 429) or 500 <= exc.status < 600:
+                            retry_urls.append(mirror)
+                    else:
+                        break
+                if result is not None:
                     break
-                except DownloadError as exc:
-                    is_last = attempt + 1 >= attempts
-                    if is_last or exc.status not in _RETRYABLE_STATUS_CODES:
-                        raise
-                    await asyncio.sleep(1.0 * (2**attempt))
-            assert result is not None
-            await asyncio.to_thread(_flush_and_fsync, handle)
-        await asyncio.to_thread(_commit_download_to_cas, cas, tmp_path, result, url)
+                if not retry_urls or attempt + 1 == attempts:
+                    break
+                backoff = 0.5 * (2**attempt)
+                if loop.time() + backoff >= deadline:
+                    break
+                await asyncio.sleep(backoff)
+                pending = retry_urls
+            if result is None:
+                if last_error is None:
+                    raise DownloadError(url, 0, "File download time budget exhausted")
+                raise last_error
+        # CAS fsyncs its own copy. Don't let cancellation unlink the source
+        # while a background thread is still publishing it.
+        commit = asyncio.create_task(
+            asyncio.to_thread(_commit_download_to_cas, cas, tmp_path, result, url)
+        )
+        try:
+            await asyncio.shield(commit)
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                await commit
+            raise
         return result
     finally:
         with contextlib.suppress(FileNotFoundError):
@@ -414,23 +448,28 @@ async def download_verified_bytes(
     expected_sha256: str | None = None,
     extra_allowed_hosts: Iterable[str] = (),
     max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
+    total_timeout: float = _FILE_DOWNLOAD_TIMEOUT,
     max_redirects: int = MAX_REDIRECT_HOPS,
     client: aiohttp.ClientSession | None = None,
 ) -> tuple[bytes, VerifiedDownloadResult]:
     """In-memory variant used for small metadata artifacts and tests."""
     buffer = bytearray()
-    result = await _stream_download(
-        url,
-        write_chunk=buffer.extend,
-        extra_allowed_hosts=extra_allowed_hosts,
-        max_bytes=max_bytes,
-        max_redirects=max_redirects,
-        expected_size=expected_size,
-        expected_sha512=expected_sha512,
-        expected_sha1=expected_sha1,
-        expected_sha256=expected_sha256,
-        client=client,
-    )
+    try:
+        async with asyncio.timeout(total_timeout):
+            result = await _stream_download(
+                url,
+                write_chunk=buffer.extend,
+                extra_allowed_hosts=extra_allowed_hosts,
+                max_bytes=max_bytes,
+                max_redirects=max_redirects,
+                expected_size=expected_size,
+                expected_sha512=expected_sha512,
+                expected_sha1=expected_sha1,
+                expected_sha256=expected_sha256,
+                client=client,
+            )
+    except TimeoutError as exc:
+        raise DownloadError(url, 0, "Download time budget exhausted") from exc
     return bytes(buffer), result
 
 

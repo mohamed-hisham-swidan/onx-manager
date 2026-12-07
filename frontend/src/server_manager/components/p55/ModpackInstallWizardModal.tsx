@@ -378,7 +378,6 @@ function ModpackInstallWizardModalInner({
     null,
   );
   const [showActivityLogs, setShowActivityLogs] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
   const pendingAsyncBaseRef = useRef<ModpackInstallResponse | null>(null);
   const handledTerminalOpRef = useRef<string | null>(null);
 
@@ -442,13 +441,6 @@ function ModpackInstallWizardModalInner({
 
   // Single reference-counted poller (Wave 4) — zero duplicate polling loops
   useOperationPoller(activeOperationId, Boolean(activeOperationId) && !isActiveOpTerminal);
-
-  // Live 1s elapsed timer while operation is running
-  useEffect(() => {
-    if (!isActiveOpRunning) return;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [isActiveOpRunning]);
 
   const plan = inspection?.plan ?? null;
   const blockers = plan?.manual_blockers ?? [];
@@ -1731,7 +1723,6 @@ function ModpackInstallWizardModalInner({
                   : DEFAULT_MODPACK_STEPS
               }
               currentStepId={activeOperation?.current_step_id}
-              nowMs={nowMs}
               operationStatus={activeOperation?.status ?? "QUEUED"}
             />
           </div>

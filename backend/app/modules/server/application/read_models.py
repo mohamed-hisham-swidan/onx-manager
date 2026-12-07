@@ -19,14 +19,16 @@ _ICON_DATA_URL_CACHE: dict[tuple[str, int, int], str] = {}
 
 
 def _read_server_icon_data_url(deployment: ServerDeployment | None) -> str | None:
-    """Safely read and base64-encode ``server-icon.png`` with mtime caching."""
     if deployment is None or not deployment.root_path:
         return None
     raw_dir = deployment.server_directory()
-    if not raw_dir:
-        return None
+    return read_server_icon_data_url(raw_dir) if raw_dir else None
+
+
+def read_server_icon_data_url(root: str | Path) -> str | None:
+    """Safely read and base64-encode ``server-icon.png`` with mtime caching."""
     try:
-        base_dir = Path(raw_dir).resolve()
+        base_dir = Path(root).resolve()
         icon_candidate = base_dir / "server-icon.png"
         if not icon_candidate.exists():
             return None

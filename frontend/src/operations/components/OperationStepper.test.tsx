@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { describe, it, expect, vi } from "vitest";
+import { act, render, screen } from "@testing-library/react";
 import { OperationStepper } from "./OperationStepper";
 import type { OperationStep } from "../types";
 
@@ -244,5 +244,42 @@ describe("OperationStepper — artifacts, 5-check health gate & terminal freeze"
       />,
     );
     expect(screen.getByText("12.0s")).toBeInTheDocument();
+  });
+
+  it("ticks during a stalled download without a fresh progress payload", () => {
+    vi.useFakeTimers();
+    try {
+      const started = new Date("2026-11-25T10:00:00Z");
+      vi.setSystemTime(started.getTime() + 65_700);
+      const steps: OperationStep[] = [{
+        id: "s-dl",
+        step_id: "DOWNLOAD_MODS",
+        sequence: 1,
+        status: "IN_PROGRESS",
+        progress: 0.19,
+        elapsed_ms: 10_914,
+        message_key: null,
+        safe_to_retry: false,
+        context: {
+          completed_files: 115,
+          total_files: 257,
+          current_file: "mods/SnowUnderTrees-2.5.4+1.20.1.jar",
+        },
+        started_at: started.toISOString(),
+        completed_at: null,
+      }];
+      const { rerender } = render(<OperationStepper steps={steps} operationStatus="RUNNING" />);
+      expect(screen.getByText("65.7s")).toBeInTheDocument();
+      act(() => { vi.advanceTimersByTime(250); });
+      expect(screen.getByText("66.0s")).toBeInTheDocument();
+      expect(screen.getByText("115 / 257 files")).toBeInTheDocument();
+
+      const failed: OperationStep[] = [{ ...steps[0], status: "FAILED", elapsed_ms: 66_000 }];
+      rerender(<OperationStepper steps={failed} operationStatus="FAILED" />);
+      act(() => { vi.advanceTimersByTime(2000); });
+      expect(screen.getByText("66.0s")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

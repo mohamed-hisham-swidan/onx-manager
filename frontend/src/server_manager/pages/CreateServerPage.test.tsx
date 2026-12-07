@@ -6,6 +6,8 @@ import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { CreateServerPage } from "./CreateServerPage";
 import { ApiError } from "@/services/api";
+import * as localModpackPreview from "@/server_manager/utils/parseLocalModpackPreview";
+import type { HostResourceBudget } from "@/types";
 import { useProvisionProgressStore } from "@/stores/provisionProgressStore";
 
 const listSoftwareMock = vi.fn();
@@ -97,8 +99,7 @@ vi.mock("@/server_manager/hooks/useServers", () => ({
   useCreateServer: vi.fn(() => ({ mutateAsync: mutateAsyncMock, isPending: false })),
 }));
 
-function renderPage() {
-  const qc = new QueryClient();
+function renderPage(qc = new QueryClient()) {
   return render(
     <QueryClientProvider client={qc}>
       <MemoryRouter>
@@ -652,7 +653,10 @@ describe("CreateServerPage mandatory Modpack creation flow", () => {
 
     await user.click(await screen.findByRole("button", { name: /Fabric/i }));
     await user.click(await screen.findByRole("button", { name: "1.21.1" }));
+    expect(screen.getByPlaceholderText("1024")).toHaveValue(1024);
+    expect(screen.getByPlaceholderText("2048")).toHaveValue(2048);
     await user.click(await screen.findByRole("button", { name: /^Next$/i }));
+    expect(screen.getByRole("textbox", { name: "MOTD" })).toHaveValue("A Minecraft Server");
     await user.click(await screen.findByRole("button", { name: /^Next$/i }));
 
     expect(await screen.findByText("Browse Mods (Optional)")).toBeInTheDocument();
@@ -676,13 +680,26 @@ describe("CreateServerPage mandatory Modpack creation flow", () => {
 
     // Configuration step -> Properties -> Review
     expect(await screen.findByText("Server Configuration")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Server Name" })).toHaveValue("Server");
+    expect(screen.getByPlaceholderText("1024")).toHaveValue(4096);
+    expect(screen.getByPlaceholderText("2048")).toHaveValue(6144);
     await user.click(screen.getByRole("button", { name: /^Next$/i }));
+    const motd = screen.getByRole("textbox", { name: "MOTD" });
+    expect(motd).toHaveValue("Fabulously Optimized");
+    await user.clear(motd);
+    await user.type(motd, "Welcome to our modded world!");
     await user.click(await screen.findByRole("button", { name: /^Next$/i }));
 
     expect(await screen.findByTestId("review-selected-modpack")).toHaveTextContent(
       "Fabulously Optimized",
     );
     await user.click(screen.getByRole("button", { name: "Create Server" }));
+    expect(mutateAsyncMock).toHaveBeenCalledWith(expect.objectContaining({
+      name: "Server",
+      min_memory_mb: 4096,
+      max_memory_mb: 6144,
+      motd: "Welcome to our modded world!",
+    }));
 
     expect(await screen.findByTestId("open-modpack-installer-btn")).toBeInTheDocument();
     expect(
@@ -697,7 +714,9 @@ describe("CreateServerPage mandatory Modpack creation flow", () => {
     );
   });
 
-  it("starts directly on Configuration when navigated with preselectedModpack router state", async () => {
+  it("uses standard auto-numbering and modpack defaults for a Marketplace preselection", async () => {
+    listServersMock.mockResolvedValueOnce([{ name: "Server" }, { name: "Server 2" }]);
+    const user = userEvent.setup();
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={qc}>
@@ -726,8 +745,90 @@ describe("CreateServerPage mandatory Modpack creation flow", () => {
     );
 
     expect(await screen.findByText("Server Configuration")).toBeInTheDocument();
-    const nameInput = screen.getByPlaceholderText("Server") as HTMLInputElement;
-    expect(nameInput.value).toBe("Fabulously Optimized");
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Server Name" })).toHaveValue("Server 3"),
+    );
+    expect(screen.getByPlaceholderText("1024")).toHaveValue(4096);
+    expect(screen.getByPlaceholderText("2048")).toHaveValue(6144);
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByRole("textbox", { name: "MOTD" })).toHaveValue("Fabulously Optimized");
+  });
+
+  it("uses a local archive's preview title without replacing the edited server name", async () => {
+    const preview = vi.spyOn(localModpackPreview, "parseLocalModpackPreview").mockResolvedValueOnce({
+      name: "My Local Pack",
+      format: "mrpack",
+      loader: "fabric",
+      minecraftVersion: "1.21.1",
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: /Vanilla/i }));
+    await user.click(await screen.findByRole("button", { name: "1.21.1" }));
+    const name = screen.getByRole("textbox", { name: "Server Name" });
+    await user.clear(name);
+    await user.type(name, "Friends' Server");
+    await user.click(screen.getByRole("button", { name: "4 GB" }));
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByTestId("software-card-modpack"));
+    await user.click(screen.getByRole("tab", { name: /Local File/ }));
+    await user.upload(screen.getByTestId("modpack-file-input"), new File(["archive"], "local.mrpack"));
+    await screen.findByText("My Local Pack");
+    await user.click(screen.getByTestId("modpack-step-continue-btn"));
+    preview.mockRestore();
+
+    expect(screen.getByRole("textbox", { name: "Server Name" })).toHaveValue("Friends' Server");
+    expect(screen.getByPlaceholderText("1024")).toHaveValue(2048);
+    expect(screen.getByPlaceholderText("2048")).toHaveValue(4096);
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByRole("textbox", { name: "MOTD" })).toHaveValue("My Local Pack");
+  });
+
+  it("clamps automatic RAM to the host ceiling but preserves a custom range across modes", async () => {
+    const budget: HostResourceBudget = {
+      total_ram_mb: 6144,
+      os_reserve_ram_mb: 3072,
+      allocatable_ram_mb: 3072,
+      allocated_ram_mb: 1024,
+      available_ram_mb: 2048,
+      total_cpus: 4,
+      reserved_cpus: 1,
+      allocatable_cpus: 3,
+      allocated_cpus: 1,
+      available_cpus: 2,
+      profile: "local",
+      ram_reserve_override_mb: 0,
+      cpu_reserve_override: 0,
+      allocations: [],
+    };
+    const qc = new QueryClient();
+    const user = userEvent.setup();
+    renderPage(qc);
+
+    await user.click(await screen.findByTestId("software-card-modpack"));
+    await user.click(await screen.findByTestId("modpack-card-pack-fo"));
+    await user.click(await screen.findByTestId("modpack-version-row-ver-fo-21"));
+    await user.click(screen.getByTestId("modpack-step-continue-btn"));
+    qc.setQueryData(["hostResources"], budget);
+
+    await waitFor(() => expect(screen.getByPlaceholderText("1024")).toHaveValue(2048));
+    expect(screen.getByPlaceholderText("2048")).toHaveValue(2048);
+    expect(screen.getByRole("button", { name: "Next" })).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "Decrease Min RAM by 512 MB" }));
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByTestId("modpack-step-continue-btn"));
+    expect(screen.getByPlaceholderText("1024")).toHaveValue(1536);
+    expect(screen.getByPlaceholderText("2048")).toHaveValue(2048);
+
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    await user.click(screen.getByRole("button", { name: /Vanilla/i }));
+    await user.click(await screen.findByRole("button", { name: "1.21.1" }));
+    expect(screen.getByPlaceholderText("1024")).toHaveValue(1536);
+    expect(screen.getByPlaceholderText("2048")).toHaveValue(2048);
   });
 });
 

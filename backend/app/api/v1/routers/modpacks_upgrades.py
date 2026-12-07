@@ -167,10 +167,15 @@ from app.modules.versioning.infrastructure.models import (
     LoaderEnvCacheEntryModel,
     ServerBranchModel,
 )
+from app.modules.versioning.infrastructure.modpack_icons import (
+    SERVER_ICON_PATH,
+    download_modpack_icon,
+)
 from app.modules.versioning.infrastructure.modpack_parser import (
     InstallPlan,
     InstallPlanFile,
     InstallPlanOverride,
+    build_server_icon_override,
     parse_mrpack,
     replace_plan,
 )
@@ -1186,30 +1191,21 @@ async def _download_modrinth_plan_files(
     async def _fetch_one(f: InstallPlanFile) -> tuple[str, VerifiedDownloadResult]:
         nonlocal completed
         async with sem:
-            last_exc: Exception | None = None
-            result: VerifiedDownloadResult | None = None
-            for url in f.downloads:
-                options: dict[str, Any] = {}
-                if transfer is not None:
-                    await transfer.checkpoint()
-                    options["on_progress"] = transfer.byte_callback(f.path)
-                try:
-                    result = await downloader(
-                        url,
-                        cas,
-                        expected_size=f.size,
-                        expected_sha512=f.sha512,
-                        expected_sha1=f.sha1,
-                        extra_allowed_hosts=extra_allowed_hosts,
-                        **options,
-                    )
-                    last_exc = None
-                    break
-                except DownloadError as exc:
-                    last_exc = exc
-            if last_exc is not None:
-                raise last_exc
-            assert result is not None
+            options: dict[str, Any] = {}
+            if len(f.downloads) > 1:
+                options["fallback_urls"] = f.downloads[1:]
+            if transfer is not None:
+                await transfer.checkpoint()
+                options["on_progress"] = transfer.byte_callback(f.path)
+            result = await downloader(
+                f.downloads[0],
+                cas,
+                expected_size=f.size,
+                expected_sha512=f.sha512,
+                expected_sha1=f.sha1,
+                extra_allowed_hosts=extra_allowed_hosts,
+                **options,
+            )
         async with progress_lock:
             downloaded[f.path] = result
             completed += 1
@@ -1713,28 +1709,23 @@ async def _rescue_skipped_client_dependencies(
                 next_remaining.append(entry)
                 continue
 
-            verified_dl: VerifiedDownloadResult | None = None
-            for url in entry.downloads:
-                if checkpoint is not None:
-                    await checkpoint()
-                try:
-                    verified_dl = await downloader(
-                        url,
-                        cas,
-                        expected_size=entry.size,
-                        expected_sha512=entry.sha512,
-                        expected_sha1=entry.sha1,
-                        extra_allowed_hosts=extra_allowed_hosts,
-                    )
-                    break
-                except DownloadError as exc:
-                    logger.warning(
-                        "Failed downloading rescue candidate %s from %s: %s",
-                        entry.path,
-                        url,
-                        exc,
-                    )
-            if verified_dl is None:
+            options: dict[str, Any] = {}
+            if len(entry.downloads) > 1:
+                options["fallback_urls"] = entry.downloads[1:]
+            if checkpoint is not None:
+                await checkpoint()
+            try:
+                verified_dl = await downloader(
+                    entry.downloads[0],
+                    cas,
+                    expected_size=entry.size,
+                    expected_sha512=entry.sha512,
+                    expected_sha1=entry.sha1,
+                    extra_allowed_hosts=extra_allowed_hosts,
+                    **options,
+                )
+            except DownloadError as exc:
+                logger.warning("Failed downloading rescue candidate %s: %s", entry.path, exc)
                 failed_downloads.add(entry.path)
                 next_remaining.append(entry)
                 continue
@@ -1877,17 +1868,13 @@ def _sanitize_modpack_class_b_bytes(
     return sanitized, warn_msg
 
 
-def _merge_modpack_server_properties_preserving_class_d(
+def _merge_modpack_server_properties(
     server_root: Path,
     incoming_bytes: bytes,
+    *,
+    restore_class_d: bool = True,
 ) -> bytes:
-    """Merge modpack ``server.properties`` while preserving panel-owned Class-D keys.
-
-    Strips any Class-D keys (``server-port``, ``rcon.*``, ``enable-rcon``,
-    ``query.port``, ``server-ip``, ``management-server-*``) from the incoming
-    modpack file and re-injects the server's existing live Class-D values so
-    panel networking and RCON credentials are never clobbered.
-    """
+    """Keep the configured MOTD and only restore Class-D values on the live server."""
     from app.core.allowlist import CLASS_D_PANEL_KEYS
     from app.modules.versioning.infrastructure.clean_export import (
         _parse_properties,
@@ -1911,7 +1898,9 @@ def _merge_modpack_server_properties_preserving_class_d(
         with contextlib.suppress(Exception):
             existing_props = _parse_properties(live_props_path.read_bytes())
     for key, value in existing_props.items():
-        if key in protected_keys or key.startswith("management-server-"):
+        if key == "motd" or (
+            restore_class_d and (key in protected_keys or key.startswith("management-server-"))
+        ):
             props[key] = value
 
     return _render_properties(props)
@@ -2248,6 +2237,8 @@ def _commit_advanced_modpack_to_branch(
     prev_lockfile = _read_lockfile_at(worktree / "onx-jars.lock.json")
     _prune_previous_class_b_overrides(worktree, prev_lockfile, set(class_b_blobs.keys()))
     for relpath, data in sorted(class_b_blobs.items()):
+        if relpath.casefold() == "server.properties":
+            data = _merge_modpack_server_properties(worktree, data, restore_class_d=False)
         _write_safe_file(worktree, relpath, data)
     _write_safe_file(worktree, "onx-jars.lock.json", dump_lockfile(lockfile))
 
@@ -2430,6 +2421,8 @@ def _commit_advanced_modpack_install(
         prev_lockfile = _read_lockfile_at(worktree / "onx-jars.lock.json")
         _prune_previous_class_b_overrides(worktree, prev_lockfile, set(class_b_blobs.keys()))
         for relpath, data in sorted(class_b_blobs.items()):
+            if relpath.casefold() == "server.properties":
+                data = _merge_modpack_server_properties(server_root, data, restore_class_d=False)
             _write_safe_file(worktree, relpath, data)
         _write_safe_file(worktree, "onx-jars.lock.json", dump_lockfile(lockfile))
 
@@ -2868,13 +2861,22 @@ def _modpack_archive_format(
     )
 
 
+def _staged_modpack_plan_dict(plan: InstallPlan, icon_url: str | None) -> dict[str, Any]:
+    plan_dict = cast(dict[str, Any], plan.to_dict())
+    if icon_url:
+        plan_dict["modrinth_icon_url"] = icon_url
+    return plan_dict
+
+
 def _write_staged_modpack_plan(
     staged_dir: Path,
     plan: InstallPlan,
     override_blobs: Mapping[str, bytes],
     checkpoint: Callable[[], None],
+    *,
+    icon_url: str | None,
 ) -> dict[str, Any]:
-    plan_dict = cast(dict[str, Any], plan.to_dict())
+    plan_dict = _staged_modpack_plan_dict(plan, icon_url)
     atomic_write_private(
         staged_dir / "plan.json",
         json.dumps(plan_dict, sort_keys=True).encode("utf-8"),
@@ -2939,6 +2941,7 @@ async def inspect_modpack(
     max_bytes = max_mb * 1024 * 1024 if max_mb > 0 else 0
     effective_project_id = project_id
     effective_version_id = version_id
+    modrinth_icon_url: str | None = None
 
     def _stage_archive(checkpoint: Callable[[], None]) -> None:
         assert file is not None
@@ -3006,6 +3009,17 @@ async def inspect_modpack(
                 version_info.project_id or clean_modrinth_project_id or project_id
             )
             effective_version_id = version_info.version_id or clean_modrinth_version_id
+            try:
+                async with asyncio.timeout(5):
+                    projects = await provider.get_projects_by_ids(
+                        (effective_project_id,), max_retries=0, wait_for_ratelimit=False
+                    )
+                    project = projects.get(effective_project_id)
+                    if project:
+                        modrinth_icon_url = project.icon_url.strip() or None
+            except (DownloadError, TimeoutError, TypeError):
+                # Optional artwork must not block inspecting an otherwise usable pack.
+                pass
             detected = "mrpack"
         else:
             await _run_disk_step(_stage_archive)
@@ -3051,7 +3065,7 @@ async def inspect_modpack(
             plan = replace_plan(plan, warnings=[*plan.warnings, *extra_warnings])
         plan_dict = await _run_disk_step(
             lambda checkpoint: _write_staged_modpack_plan(
-                staged_dir, plan, override_blobs, checkpoint
+                staged_dir, plan, override_blobs, checkpoint, icon_url=modrinth_icon_url
             )
         )
     except BaseException:
@@ -3153,8 +3167,9 @@ async def install_modpack(
 
     _assert_upgrade_can_apply(row)
     plan = _install_plan_from_dict(cast(dict[str, Any], row.plan_json))
-    if body.excluded_paths:
-        excluded = {path.casefold() for path in body.excluded_paths}
+    modrinth_icon_url = row.plan_json.get("modrinth_icon_url")
+    excluded = {path.casefold() for path in body.excluded_paths}
+    if excluded:
         plan = replace_plan(
             plan,
             files=[item for item in plan.files if item.path.casefold() not in excluded],
@@ -3255,7 +3270,7 @@ async def install_modpack(
                     await upgrade_service._upgrade_repo.update_status(
                         body.staged_pack_id,
                         "awaiting_manual_uploads",
-                        plan_json=cast(dict[str, Any], current_plan.to_dict()),
+                        plan_json=_staged_modpack_plan_dict(current_plan, modrinth_icon_url),
                         manual_blockers_json=[
                             cast(dict[str, Any], b.to_dict()) for b in current_plan.manual_blockers
                         ],
@@ -3416,6 +3431,24 @@ async def install_modpack(
                 target_branch=target_branch,
             )
 
+            pack_icon = None
+            if modrinth_icon_url and SERVER_ICON_PATH not in excluded:
+                await _checkpoint()
+                pack_icon = await download_modpack_icon(modrinth_icon_url)
+            if pack_icon is not None:
+                icon_override = build_server_icon_override(
+                    pack_icon, archive_path=SERVER_ICON_PATH, source_layer="modrinth-project"
+                )
+                current_plan = replace_plan(
+                    current_plan,
+                    overrides=[
+                        *(override for override in current_plan.overrides
+                          if override.path != SERVER_ICON_PATH),
+                        icon_override,
+                    ],
+                )
+                override_blobs[SERVER_ICON_PATH] = pack_icon
+
             lockfile = await asyncio.to_thread(
                 build_lockfile_from_install_plan,
                 current_plan,
@@ -3517,9 +3550,7 @@ async def install_modpack(
                             for relpath, blob in class_b_blobs.items():
                                 checkpoint()
                                 if relpath.casefold() == "server.properties":
-                                    blob = _merge_modpack_server_properties_preserving_class_d(
-                                        server_root, blob
-                                    )
+                                    blob = _merge_modpack_server_properties(server_root, blob)
                                 _write_safe_file(server_root, relpath, blob)
                             CleanExportService(layout, cas=cas)._materialize_class_a(
                                 server_root, lockfile, overwrite=True, checkpoint=checkpoint
@@ -3625,9 +3656,15 @@ async def install_modpack(
                 update_fields["upgrade_branch"] = target_branch
             else:
                 update_fields["target_main_sha"] = commit_sha
-            if body.excluded_paths or dropped_client_jars or rescued_deps or sanitized_plan_mutated:
-                update_fields["plan_json"] = cast(
-                    dict[str, Any], current_plan.to_dict()
+            if (
+                body.excluded_paths
+                or dropped_client_jars
+                or rescued_deps
+                or sanitized_plan_mutated
+                or pack_icon is not None
+            ):
+                update_fields["plan_json"] = _staged_modpack_plan_dict(
+                    current_plan, modrinth_icon_url
                 )
             await upgrade_service._upgrade_repo.update_status(
                 body.staged_pack_id,
@@ -3887,7 +3924,9 @@ async def resolve_upgrade_manual_upload(
         updated_row = await upgrade_service._upgrade_repo.update_status(
             upgrade_id,
             new_status,
-            plan_json=cast(dict[str, Any], updated_plan.to_dict()),
+            plan_json=_staged_modpack_plan_dict(
+                updated_plan, row.plan_json.get("modrinth_icon_url")
+            ),
             manual_blockers_json=[
                 cast(dict[str, Any], b.to_dict()) for b in updated_plan.manual_blockers
             ],

@@ -247,6 +247,10 @@ def _parse_properties_strict(text: str) -> None:
 
 def _validate_structured(path: str, data: bytes) -> None:
     """Reject conflict markers and unparseable structured config files."""
+    lowered = path.lower()
+    if lowered.endswith(".png"):
+        return
+
     if _find_conflict_markers(data):
         raise ValidationError(
             f"Config file '{path}' contains conflict markers",
@@ -255,7 +259,6 @@ def _validate_structured(path: str, data: bytes) -> None:
         )
 
     text = data.decode("utf-8")
-    lowered = path.lower()
     try:
         if lowered.endswith(".json"):
             loads_jsonc(text)

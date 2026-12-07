@@ -1,7 +1,7 @@
 import { type WizardData, RAM_PRESETS } from "./types";
 import { Icon } from "@/components/ui/Icon";
 import { ServerModeChooser } from "./ServerModeChooser";
-import { useHostResources } from "@/server_manager/hooks/useHostResources";
+import type { HostResourceBudget } from "@/types";
 import { HostResourceBudgetBar } from "@/server_manager/components/HostResourceBudgetBar";
 
 interface RamStepperFieldProps {
@@ -86,6 +86,7 @@ export function RamStepperField({
 
 interface ConfigStepProps {
   data: WizardData;
+  hostBudget: HostResourceBudget | undefined;
   dockerAvailable?: boolean | null;
   advancedEnabled?: boolean;
   onChange: (d: Partial<WizardData>) => void;
@@ -95,13 +96,13 @@ interface ConfigStepProps {
 
 export function ConfigStep({
   data,
+  hostBudget,
   dockerAvailable,
   advancedEnabled = false,
   onChange,
   onNext,
   onBack,
 }: ConfigStepProps) {
-  const { data: hostBudget } = useHostResources();
   const allocatableMaxRam = hostBudget?.allocatable_ram_mb ?? 262144;
   const minRamNum = typeof data.minMemoryMb === "number" ? data.minMemoryMb : 0;
   const maxRamNum = typeof data.maxMemoryMb === "number" ? data.maxMemoryMb : 0;
@@ -267,15 +268,6 @@ export function ConfigStep({
               Minimum RAM ({minRamNum} MB) cannot exceed Maximum RAM ({maxRamNum} MB).
             </p>
           )}
-        </div>
-
-        <div>
-          <label className="block text-sm font-medium text-text-secondary mb-1">MOTD</label>
-          <input
-            value={data.motd}
-            onChange={(e) => onChange({ motd: e.target.value })}
-            className="w-full px-3.5 py-2.5 rounded-lg border border-border-default bg-surface-page text-sm text-text-primary focus:outline-none focus:ring-2 focus:ring-accent-primary shadow-xs"
-          />
         </div>
       </div>
 

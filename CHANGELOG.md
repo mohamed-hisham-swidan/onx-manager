@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Create Server** has a dedicated **Modpack** path that requires selecting and installing a pack. The installer opens automatically after asynchronous Forge or NeoForge provisioning. Forge creation now offers Minecraft 1.17.1–1.20.1 only.
+- New modpack servers default to 4–6 GB of RAM when the host has room. The pack name fills the editable MOTD without changing the server name, and a valid pack icon becomes the server icon.
 - Routine Stop, add-on Uninstall, and backup schedule deletion use a two-click **Sure?** confirmation instead of a blocking dialog.
 - The unified console retains its filters and display state when navigating away. **Clear** hides logs without bringing back older lines on repeat clicks; **Show All Logs** restores hidden history.
 - Native installers show updating single-line progress by default; use `--verbose` or `-VerboseOutput` for full command output. The minimum is Node.js 20, and the Windows browser shortcut is named **ONX Manager (Web)**.
@@ -28,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Health Gate checks the reported Minecraft version against `target_mc`. Cross-version or cross-loader upgrades no longer reuse the old loader build and hit stale-build 404s. NeoForge `1.20.1-*` builds and automatic Fabric loader cache creation resolve correctly.
 - Forge and NeoForge mods with `displayTest = "NONE"` are no longer misclassified as client-only. Compatibility matrices omit `#optional:` rows for uninstalled dependencies.
 - Modpack replacement protects host-managed `server.properties` values (Class D) and respects protected `main` in Advanced Mode.
+- Modpack downloads time out and retry across available mirrors instead of getting stuck. The Marketplace only lists Modrinth modpacks that support servers.
 - Console parsing recognizes `[INFO]` correctly. **Copy** and **Download** use the current filtered output, including live lines.
 - Windows installation retries moving portable Node.js files held by Defender and falls back to copying them.
 

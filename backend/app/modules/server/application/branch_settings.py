@@ -39,7 +39,10 @@ from app.core.host_state import (
     check_not_symlink_or_reparse,
     resolve_host_state_layout,
 )
-from app.modules.server.application.read_models import is_secret_property_key
+from app.modules.server.application.read_models import (
+    is_secret_property_key,
+    read_server_icon_data_url,
+)
 from app.modules.server.application.services.jar_service import update_server_properties_key
 from app.modules.server.domain.aggregate import Server
 from app.modules.server.domain.events import ServerConfigChangedEvent
@@ -282,6 +285,8 @@ async def read_branch_settings_overlay(
         "branch_name": effective_branch,
         "pending_settings_branch": pending_info,
     }
+    if effective_branch != MAIN_BRANCH and worktree is not None:
+        overlay["icon_data_url"] = read_server_icon_data_url(worktree)
     if raw_props:
         overlay["raw_properties"] = raw_props
         overlay["motd"] = raw_props.get("motd", server.properties.motd)

@@ -23,12 +23,18 @@ import { Icon } from "@/components/ui/Icon";
 import { ModpackInstallWizardModal } from "@/server_manager/components/p55";
 import { ProvisioningProgress } from "@/server_manager/components/ProvisioningProgress";
 import { useProvisionProgressStore } from "@/stores/provisionProgressStore";
+import { useHostResources } from "@/server_manager/hooks/useHostResources";
+
+const MIN_RAM_MB = 512;
+const MODPACK_MIN_RAM_MB = 4096;
+const MODPACK_MAX_RAM_MB = 6144;
 
 export function CreateServerPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const createServer = useCreateServer();
   const api = useMemo(() => createAuthenticatedApi(), []);
+  const { data: hostBudget } = useHostResources();
 
   const preselectedModpack =
     (location.state as { preselectedModpack?: PreselectedModpackRouterState } | null)
@@ -36,13 +42,13 @@ export function CreateServerPage() {
 
   const [step, setStep] = useState<Step>(() => (preselectedModpack ? "config" : "software"));
   const [softwareList, setSoftwareList] = useState<SoftwareInfo[]>([]);
-  const [data, setData] = useState<WizardData>(() =>
+  const [draft, setData] = useState<WizardData>(() =>
     preselectedModpack
       ? {
           ...INITIAL_DATA,
           serverType: preselectedModpack.loader,
           minecraftVersion: preselectedModpack.minecraftVersion,
-          name: preselectedModpack.title || INITIAL_DATA.name,
+          motd: preselectedModpack.title || INITIAL_DATA.motd,
         }
       : INITIAL_DATA,
   );
@@ -56,8 +62,8 @@ export function CreateServerPage() {
     versions: [],
     error: false,
   });
-  const expectedVersionsKey = `${data.serverType}:${versionsRetryKey}`;
-  const versionsLoading = Boolean(data.serverType) && versionsState.key !== expectedVersionsKey;
+  const expectedVersionsKey = `${draft.serverType}:${versionsRetryKey}`;
+  const versionsLoading = Boolean(draft.serverType) && versionsState.key !== expectedVersionsKey;
   const [error, setError] = useState("");
   const [createdId, setCreatedId] = useState("");
   const [createdSnapshot, setCreatedSnapshot] = useState<ProvisioningSnapshot | null>(null);
@@ -69,6 +75,17 @@ export function CreateServerPage() {
   const [selectedModpack, setSelectedModpack] = useState<SelectedWizardModpack | null>(
     () => preselectedModpack,
   );
+  const [ramCustomized, setRamCustomized] = useState(false);
+  const modpackRamCeiling = hostBudget
+    ? Math.max(MIN_RAM_MB, Math.min(hostBudget.allocatable_ram_mb, hostBudget.available_ram_mb))
+    : MODPACK_MAX_RAM_MB;
+  const data = creationMode === "modpack" && !ramCustomized
+    ? {
+        ...draft,
+        minMemoryMb: Math.min(MODPACK_MIN_RAM_MB, modpackRamCeiling),
+        maxMemoryMb: Math.min(MODPACK_MAX_RAM_MB, modpackRamCeiling),
+      }
+    : draft;
   const [modpackBranch, setModpackBranch] = useState<string | null>(null);
   const [isModpackWizardOpen, setIsModpackWizardOpen] = useState(false);
   const [modpackInstalled, setModpackInstalled] = useState(false);
@@ -82,7 +99,7 @@ export function CreateServerPage() {
   const [addonInstallStatus, setAddonInstallStatus] = useState<string | null>(null);
   const [installedAddonTitles, setInstalledAddonTitles] = useState<string[]>([]);
   const [failedAddonTitles, setFailedAddonTitles] = useState<{ title: string; error: string }[]>([]);
-  const nameTouchedRef = useRef(Boolean(preselectedModpack));
+  const nameTouchedRef = useRef(false);
 
   const wizardSteps = useMemo(
     () => getWizardSteps(data.serverType, creationMode),
@@ -92,12 +109,15 @@ export function CreateServerPage() {
 
   const handleSelectModpack = (pack: SelectedWizardModpack | null) => {
     setSelectedModpack(pack);
-    if (!pack) return;
+    if (!pack) {
+      setData((prev) => prev.motd === selectedModpack?.title ? { ...prev, motd: INITIAL_DATA.motd } : prev);
+      return;
+    }
     setData((prev) => ({
       ...prev,
       serverType: pack.loader,
       minecraftVersion: pack.minecraftVersion,
-      name: nameTouchedRef.current ? prev.name : pack.title || prev.name,
+      motd: pack.title && pack.title !== selectedModpack?.title ? pack.title : prev.motd,
       selectedAddons: [],
     }));
   };
@@ -185,6 +205,16 @@ export function CreateServerPage() {
     if ("name" in partial) {
       nameTouchedRef.current = true;
     }
+    if (!ramCustomized && ("minMemoryMb" in partial || "maxMemoryMb" in partial)) {
+      setRamCustomized(true);
+      setData((d) => ({
+        ...d,
+        minMemoryMb: data.minMemoryMb,
+        maxMemoryMb: data.maxMemoryMb,
+        ...partial,
+      }));
+      return;
+    }
     setData((d) => ({ ...d, ...partial }));
   };
 
@@ -194,7 +224,7 @@ export function CreateServerPage() {
     setFailedAddonTitles([]);
     setAddonInstallStatus(null);
     try {
-      const minMem = Math.max(512, Number(data.minMemoryMb) || 1024);
+      const minMem = Math.max(MIN_RAM_MB, Number(data.minMemoryMb) || 1024);
       const maxMem = Math.max(minMem, Number(data.maxMemoryMb) || 2048);
       const result = await createServer.mutateAsync({
         name: data.name,
@@ -649,7 +679,7 @@ export function CreateServerPage() {
           }}
           onSelect={(t) => {
             setCreationMode("standard");
-            setSelectedModpack(null);
+            handleSelectModpack(null);
             const shouldRefetchSame =
               data.serverType === t &&
               (versionsState.error || versionsState.versions.length === 0);
@@ -694,6 +724,7 @@ export function CreateServerPage() {
       {step === "config" && (
         <ConfigStep
           data={data}
+          hostBudget={hostBudget}
           dockerAvailable={dockerAvailable}
           advancedEnabled={advancedEnabled}
           onChange={update}

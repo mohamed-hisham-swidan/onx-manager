@@ -849,7 +849,7 @@ describe("ModpackInstallWizardModal", () => {
       commit_sha: null,
       operation_id: "op-bg-fail",
     });
-    mockApi.getOperation.mockResolvedValue({
+    const terminalOperation = {
       id: "op-bg-fail",
       type: "MODPACK_INSTALL",
       target_type: "server",
@@ -869,7 +869,17 @@ describe("ModpackInstallWizardModal", () => {
       elapsed_ms: 10000,
       steps: [],
       metadata: {},
-    });
+    };
+    mockApi.getOperation
+      .mockResolvedValueOnce({
+        ...terminalOperation,
+        status: "RUNNING",
+        last_event_seq: 1,
+        error_message: null,
+        failure_code: null,
+        finished_at: null,
+      })
+      .mockResolvedValue(terminalOperation);
 
     renderWithProviders(
       <ModpackInstallWizardModal serverId="srv-p55" isOpen onClose={vi.fn()} />,
@@ -885,7 +895,7 @@ describe("ModpackInstallWizardModal", () => {
     await user.click(screen.getByTestId("confirm-install-modpack-btn"));
 
     expect(
-      await screen.findByText("Download failed: HTTP 0 — Download timed out"),
+      await screen.findByText("Download failed: HTTP 0 — Download timed out", {}, { timeout: 3000 }),
     ).toBeInTheDocument();
     expect(screen.getByTestId("retry-modpack-install-btn")).toBeEnabled();
   });

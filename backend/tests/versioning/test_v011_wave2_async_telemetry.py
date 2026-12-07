@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from app.api.v1.routers import modpacks_upgrades as router
 from app.api.v1.schemas.modpacks_upgrades import ModpackInstallRequest
 from app.core.event_bus import DomainEvent, EventBus, EventHandler
+from app.core.exceptions import DownloadError
 from app.core.persistence.db import database
 from app.modules.operations.application.services import executor as executor_module
 from app.modules.operations.application.services.executor import OperationRecoveryReconciler
@@ -258,6 +259,56 @@ async def test_install_reports_ordered_normalized_steps_and_byte_transfers(
         f"{_SIMPLE}/modpacks/install", json={"staged_pack_id": pack_id}, headers=api.headers
     )
     assert replay.status_code == 409, replay.text
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
+async def test_exhausted_modpack_download_fails_operation_and_cancels_sibling(
+    p55_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sibling_started = asyncio.Event()
+    sibling_cancelled = asyncio.Event()
+    stalled_url = f"{MODRINTH_CDN}?stalled"
+    mirror_url = f"{MODRINTH_CDN}?mirror"
+
+    async def download(
+        url: str, _cas: Any, *, fallback_urls: tuple[str, ...] = (), **_kwargs: Any
+    ) -> VerifiedDownloadResult:
+        if url == stalled_url:
+            assert fallback_urls == (mirror_url,)
+            await sibling_started.wait()
+            raise DownloadError(url, 0, "Connection or response read timed out")
+        sibling_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            sibling_cancelled.set()
+        raise AssertionError("sibling stream should be cancelled")
+
+    monkeypatch.setattr(p55_api.upgrade_service, "_download_to_cas", download)
+    pack_id = await _stage_pack(
+        p55_api,
+        "pack.mrpack",
+        _make_mrpack_bytes(files=[
+            {**_mrpack_entry(_KEEP, _PAYLOAD), "downloads": [stalled_url, mirror_url]},
+            _mrpack_entry("mods/sibling.jar", b"a different file"),
+        ]),
+    )
+    response = await p55_api.client.post(
+        f"{_SIMPLE}/modpacks/install",
+        json={"staged_pack_id": pack_id, "async_mode": True},
+        headers=p55_api.headers,
+    )
+    assert response.status_code == 202, response.text
+    op_id = response.json()["operation_id"]
+    row = await _wait_for_operation(op_id, timeout=2)
+    assert row.status == OperationStatus.FAILED
+    assert "response read timed out" in (row.error_message or "")
+    assert sibling_cancelled.is_set()
+    operation = await get_operation_service(p55_api.event_bus).get_operation(op_id)
+    assert operation.get_step("DOWNLOAD_MODS").status == StepStatus.FAILED
+    assert operation.get_step("APPLY_AND_COMMIT").status == StepStatus.PENDING
+    assert (await _upgrade_row(pack_id)).status == "failed"
 
 
 @_POSIX_ONLY

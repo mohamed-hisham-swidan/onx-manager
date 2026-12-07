@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
 import os
+import sys
 import zipfile
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -17,6 +19,7 @@ from app.core.event_bus import EventBus
 from app.core.exceptions import (
     CorruptedDownloadError,
     DownloadError,
+    DownloadTimeoutError,
     UntrustedDownloadHostError,
 )
 from app.core.persistence.db import database
@@ -470,6 +473,7 @@ class TestModrinthProvider:
         assert len(captured_calls) > 1
         for _hdr, timeout in captured_calls:
             assert timeout.total is None
+            assert timeout.connect == timeout.sock_connect == 15
             assert timeout.sock_read == modrinth_module.MODRINTH_DOWNLOAD_READ_TIMEOUT_SECONDS
 
         dl_calls = 0
@@ -485,6 +489,22 @@ class TestModrinthProvider:
             await provider.download("https://cdn.modrinth.com/data/missing.jar")
         assert exc_info.value.status == 404
         assert dl_calls == 1
+
+    async def test_modrinth_archive_has_a_total_deadline(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def stalled_download(_client: object, _url: str) -> bytes:
+            await asyncio.Event().wait()
+            raise AssertionError("archive download was not cancelled")
+
+        provider = ModrinthProvider()
+        monkeypatch.setattr(modrinth_module, "_DOWNLOAD_TOTAL_TIMEOUT_SECONDS", 0.01)
+        monkeypatch.setattr(modrinth_module, "get_http_client", object)
+        monkeypatch.setattr(provider, "_do_download", stalled_download)
+
+        async with asyncio.timeout(1):
+            with pytest.raises(DownloadTimeoutError, match="Download timed out"):
+                await provider.download(CDN)
 
     async def test_marketplace_router_returns_404(self) -> None:
         app, _, _, _ = build_test_app()
@@ -866,6 +886,94 @@ class TestDownloadAllowList:
             CDN, cas, expected_sha256=_sha256(retry_body), max_retries=3, client=retry_session
         )
         assert cas.has(retry_res.sha256) and len(retry_session.calls) == 2
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="ArtifactCas requires POSIX")
+    async def test_stalled_stream_retries_across_mirrors_and_surfaces_exhaustion(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        secondary = f"{CDN}?mirror=secondary"
+        final = f"{CDN}?mirror=final"
+        body = b"complete verified file"
+        delays: list[float] = []
+
+        class StalledContent(_FakeContent):
+            async def read(self, size: int = -1) -> bytes:
+                chunk = await super().read(size)
+                if chunk:
+                    return chunk
+                await asyncio.Event().wait()
+                raise AssertionError("stalled read was not cancelled")
+
+        class ResetContent(_FakeContent):
+            async def read(self, _size: int = -1) -> bytes:
+                raise ConnectionResetError("connection reset")
+
+        def stalled_response() -> _FakeResponse:
+            response = _FakeResponse(200)
+            response.content = StalledContent(b"partial file")
+            return response
+
+        async def record_backoff(delay: float) -> None:
+            delays.append(delay)
+
+        monkeypatch.setattr(
+            "app.modules.versioning.infrastructure.download_allowlist._READ_TIMEOUT", 0.01
+        )
+        monkeypatch.setattr(
+            "app.modules.versioning.infrastructure.download_allowlist.asyncio.sleep",
+            record_backoff,
+        )
+        cas = ArtifactCas(tmp_path / "cas")
+        reset = _FakeResponse(200)
+        reset.content = ResetContent(b"")
+        session = _FakeSession([
+            stalled_response(), _FakeResponse(429), reset,
+            stalled_response(), _FakeResponse(200, body=body),
+        ])
+        async with asyncio.timeout(1):
+            result = await download_verified_to_cas(
+                CDN, cas, fallback_urls=[secondary, final],
+                expected_sha256=_sha256(body), expected_size=len(body), client=session,
+            )
+        assert result.final_url == secondary
+        assert cas.has(_sha256(body))
+        assert [url for url, _ in session.calls] == [CDN, secondary, final, CDN, secondary]
+        assert delays == [0.5]
+
+        delays.clear()
+        exhausted = _FakeSession(
+            [response for _ in range(3) for response in (_FakeResponse(503), stalled_response())]
+        )
+        async with asyncio.timeout(1):
+            with pytest.raises(DownloadError, match="response read timed out"):
+                await download_verified_to_cas(
+                    CDN, cas, fallback_urls=[secondary], client=exhausted,
+                )
+        assert [url for url, _ in exhausted.calls] == [CDN, secondary] * 3
+        assert delays == [0.5, 1.0]
+        assert not list((cas.root / ".tmp").glob("*.part"))
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="ArtifactCas requires POSIX")
+    async def test_continuously_readable_stream_still_has_a_file_deadline(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class TrickleContent(_FakeContent):
+            async def read(self, _size: int = -1) -> bytes:
+                await asyncio.sleep(0.001)
+                return b"x"
+
+        monkeypatch.setattr(
+            "app.modules.versioning.infrastructure.download_allowlist._FILE_DOWNLOAD_TIMEOUT", 0.03
+        )
+        cas = ArtifactCas(tmp_path / "cas")
+        response = _FakeResponse(200)
+        response.content = TrickleContent(b"")
+        session = _FakeSession([response])
+        async with asyncio.timeout(1):
+            with pytest.raises(DownloadError, match="time budget exhausted"):
+                await download_verified_to_cas(CDN, cas, client=session)
+        assert len(session.calls) == 1
+        assert not list((cas.root / ".tmp").glob("*.part"))
 
     async def test_download_verified_bytes_variant(self) -> None:
         body = b"bytes"

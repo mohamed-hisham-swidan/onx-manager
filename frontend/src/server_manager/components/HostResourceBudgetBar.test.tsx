@@ -1,6 +1,5 @@
 import { describe, it, expect } from "vitest";
 import { render, screen } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { HostResourceBudgetBar } from "./HostResourceBudgetBar";
 import { ConfigStep } from "./wizard/ConfigStep";
 import { INITIAL_DATA } from "./wizard/types";
@@ -107,9 +106,6 @@ describe("HostResourceBudgetBar", () => {
   });
 
   it("ConfigStep renders budget bar, disables presets above ceiling, and blocks Next on over-limit", () => {
-    const qc = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
     const cappedBudget: HostResourceBudget = {
       ...sampleLocalBudget,
       total_ram_mb: 10240,
@@ -119,17 +115,14 @@ describe("HostResourceBudgetBar", () => {
       available_ram_mb: 6144,
       allocations: [],
     };
-    qc.setQueryData(["hostResources"], cappedBudget);
-
     render(
-      <QueryClientProvider client={qc}>
-        <ConfigStep
-          data={{ ...INITIAL_DATA, name: "My Server", maxMemoryMb: 8192 }}
-          onChange={() => {}}
-          onNext={() => {}}
-          onBack={() => {}}
-        />
-      </QueryClientProvider>,
+      <ConfigStep
+        data={{ ...INITIAL_DATA, name: "My Server", maxMemoryMb: 8192 }}
+        hostBudget={cappedBudget}
+        onChange={() => {}}
+        onNext={() => {}}
+        onBack={() => {}}
+      />,
     );
 
     expect(screen.getByRole("region", { name: "Host Resource Budget" })).toBeInTheDocument();

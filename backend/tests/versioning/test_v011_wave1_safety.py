@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from app.api.v1.routers.modpacks_upgrades import (
-    _merge_modpack_server_properties_preserving_class_d,
+    _merge_modpack_server_properties,
     _reset_main_ref_and_sync_state,
     build_p55_upgrade_health_gate,
     install_modpack,
@@ -673,7 +673,10 @@ def test_cv07_neoforge_1_20_1_unix_args_unified_across_clean_export_and_loader_r
 # ---------------------------------------------------------------------------
 
 
-def test_mp03_merge_modpack_server_properties_preserves_class_d_keys(tmp_path: Path) -> None:
+@pytest.mark.parametrize("restore_class_d", [True, False], ids=["live", "branch"])
+def test_mp03_merge_modpack_server_properties_preserves_operator_values(
+    tmp_path: Path, restore_class_d: bool
+) -> None:
     server_root = tmp_path / "simple-srv"
     server_root.mkdir(parents=True, exist_ok=True)
     (server_root / "server.properties").write_text(
@@ -686,7 +689,7 @@ def test_mp03_merge_modpack_server_properties_preserves_class_d_keys(tmp_path: P
                 "query.port=25577",
                 "server-ip=0.0.0.0",
                 "management-server-port=25599",
-                "motd=Old MOTD",
+                "motd=Edited modpack MOTD",
             ]
         )
         + "\n",
@@ -703,6 +706,7 @@ def test_mp03_merge_modpack_server_properties_preserves_class_d_keys(tmp_path: P
                 "query.port=25565",
                 "server-ip=127.0.0.1",
                 "management-server-port=12345",
+                "motd=Overridden by the archive",
                 "level-type=minecraft:flat",
                 "enable-command-block=true",
                 "max-tick-time=120000",
@@ -711,7 +715,9 @@ def test_mp03_merge_modpack_server_properties_preserves_class_d_keys(tmp_path: P
         + "\n"
     ).encode("utf-8")
 
-    merged = _merge_modpack_server_properties_preserving_class_d(server_root, incoming)
+    merged = _merge_modpack_server_properties(
+        server_root, incoming, restore_class_d=restore_class_d
+    )
     merged_text = merged.decode("utf-8")
     merged_map = dict(
         line.split("=", 1)
@@ -719,14 +725,19 @@ def test_mp03_merge_modpack_server_properties_preserves_class_d_keys(tmp_path: P
         if line and not line.startswith("#") and "=" in line
     )
 
-    # Panel-owned Class-D keys MUST remain intact
-    assert merged_map["server-port"] == "25577"
-    assert merged_map["rcon.port"] == "25588"
-    assert merged_map["rcon.password"] == "panel-secret"
-    assert merged_map["enable-rcon"] == "true"
-    assert merged_map["query.port"] == "25577"
-    assert merged_map["server-ip"] == "0.0.0.0"
-    assert merged_map["management-server-port"] == "25599"
+    assert merged_map["motd"] == "Edited modpack MOTD"
+    class_d = {
+        "server-port": "25577",
+        "rcon.port": "25588",
+        "rcon.password": "panel-secret",
+        "enable-rcon": "true",
+        "query.port": "25577",
+        "server-ip": "0.0.0.0",
+        "management-server-port": "25599",
+    }
+    assert {key: merged_map[key] for key in class_d if key in merged_map} == (
+        class_d if restore_class_d else {}
+    )
 
     # Non-Class-D modpack properties MUST still apply
     assert merged_map["level-type"] == "minecraft:flat"

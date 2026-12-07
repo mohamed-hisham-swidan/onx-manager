@@ -42,7 +42,9 @@ logger = logging.getLogger(__name__)
 MODRINTH_API_BASE = "https://api.modrinth.com/v2"
 
 MODRINTH_TIMEOUT_SECONDS: int = 30
-MODRINTH_DOWNLOAD_READ_TIMEOUT_SECONDS: int = 60
+MODRINTH_DOWNLOAD_READ_TIMEOUT_SECONDS: int = 30
+_DOWNLOAD_CONNECT_TIMEOUT_SECONDS = 15
+_DOWNLOAD_TOTAL_TIMEOUT_SECONDS = 180
 MODRINTH_MAX_RETRIES: int = 2
 MODRINTH_BATCH_CHUNK_SIZE: int = 200
 MODRINTH_BATCH_MAX_RETRIES: int = 3
@@ -55,7 +57,6 @@ _GAME_VERSION_RE = re.compile(r"\A[A-Za-z0-9._+-]{1,32}\Z")
 _CACHE_LOCK = threading.Lock()
 _TTL_CACHE: OrderedDict[tuple[str, tuple[tuple[str, str], ...]], tuple[float, Any]] = OrderedDict()
 _SHARED_RATELIMIT_NOT_BEFORE: float = 0.0
-_DOWNLOAD_RETRYABLE_STATUS_CODES = frozenset({0, 429, 500, 502, 503, 504})
 _RANGE_INITIAL_BYTES: int = 64 * 1024
 _RANGE_CONCURRENCY: int = 6
 _RANGE_MAX_PART_BYTES: int = 512 * 1024
@@ -64,9 +65,10 @@ _CONTENT_RANGE_RE = re.compile(r"\Abytes\s+(\d+)-(\d+)/(\d+)\Z", re.IGNORECASE)
 _DOWNLOAD_STREAM_TIMEOUT = (
     aiohttp.ClientTimeout(
         total=None,
-        connect=MODRINTH_TIMEOUT_SECONDS,
-        sock_connect=MODRINTH_TIMEOUT_SECONDS,
+        connect=_DOWNLOAD_CONNECT_TIMEOUT_SECONDS,
+        sock_connect=_DOWNLOAD_CONNECT_TIMEOUT_SECONDS,
         sock_read=MODRINTH_DOWNLOAD_READ_TIMEOUT_SECONDS,
+        ceil_threshold=float("inf"),
     )
     if aiohttp is not None
     else None
@@ -74,6 +76,10 @@ _DOWNLOAD_STREAM_TIMEOUT = (
 
 _SHA512_RE = re.compile(r"\A[0-9a-f]{128}\Z")
 _SHA1_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+
+
+def _is_retryable_download(exc: DownloadError) -> bool:
+    return exc.status in (0, 429) or 500 <= exc.status < 600
 
 
 @dataclass(frozen=True)
@@ -248,6 +254,8 @@ class ModrinthProvider(PluginCatalogProvider):
                 project_types.append("mod")
             if target_type not in project_types:
                 continue
+            if target_type == "modpack" and hit.get("server_side") not in ("required", "optional"):
+                continue
             results.append(
                 PluginSearchResult(
                     project_id=hit.get("project_id", ""),
@@ -357,31 +365,27 @@ class ModrinthProvider(PluginCatalogProvider):
                 f"Untrusted download URL: host '{host}' is not a valid Modrinth domain",
             )
         client = get_http_client()
-        last_exception: Exception | None = None
-        for attempt in range(MODRINTH_MAX_RETRIES + 1):
-            try:
-                content = await self._do_download(client, url)
-                break
-            except (DownloadError, DownloadTimeoutError) as e:
-                if (
-                    isinstance(e, DownloadError)
-                    and e.status not in _DOWNLOAD_RETRYABLE_STATUS_CODES
-                ):
-                    raise
-                last_exception = e
-                if attempt < MODRINTH_MAX_RETRIES:
-                    wait = 1.0 * (2**attempt)
-                    logger.warning(
-                        "Modrinth download attempt %d failed for %s, retrying in %.1fs",
-                        attempt + 1,
-                        url,
-                        wait,
-                    )
-                    await asyncio.sleep(wait)
-                    continue
-                raise
-        else:
-            raise last_exception  # type: ignore[misc]
+        try:
+            async with asyncio.timeout(_DOWNLOAD_TOTAL_TIMEOUT_SECONDS):
+                for attempt in range(MODRINTH_MAX_RETRIES + 1):
+                    try:
+                        content = await self._do_download(client, url)
+                        break
+                    except (DownloadError, DownloadTimeoutError) as exc:
+                        if attempt == MODRINTH_MAX_RETRIES or (
+                            isinstance(exc, DownloadError) and not _is_retryable_download(exc)
+                        ):
+                            raise
+                        wait = 1.0 * (2**attempt)
+                        logger.warning(
+                            "Modrinth download attempt %d failed for %s, retrying in %.1fs",
+                            attempt + 1,
+                            url,
+                            wait,
+                        )
+                        await asyncio.sleep(wait)
+        except TimeoutError as exc:
+            raise DownloadTimeoutError(url, _DOWNLOAD_TOTAL_TIMEOUT_SECONDS) from exc
 
         self._verify_checksum(url, content, expected_sha1, expected_sha512)
         return content
@@ -390,7 +394,8 @@ class ModrinthProvider(PluginCatalogProvider):
     async def _read_response_bytes(resp: Any, url: str) -> bytes:
         buffer = bytearray()
         while True:
-            chunk = await resp.content.read(65536)
+            async with asyncio.timeout(MODRINTH_DOWNLOAD_READ_TIMEOUT_SECONDS):
+                chunk = await resp.content.read(65536)
             if not chunk:
                 break
             if len(buffer) + len(chunk) > _MAX_PLUGIN_DOWNLOAD_BYTES:
@@ -440,10 +445,7 @@ class ModrinthProvider(PluginCatalogProvider):
                     )
                     last_exc.__cause__ = e
                 except (DownloadError, DownloadTimeoutError) as e:
-                    if (
-                        isinstance(e, DownloadError)
-                        and e.status not in _DOWNLOAD_RETRYABLE_STATUS_CODES
-                    ):
+                    if isinstance(e, DownloadError) and not _is_retryable_download(e):
                         raise
                     last_exc = e
                 except Exception as e:
@@ -529,12 +531,17 @@ class ModrinthProvider(PluginCatalogProvider):
                 offset = part_end + 1
 
             semaphore = asyncio.Semaphore(_RANGE_CONCURRENCY)
-            parts = await asyncio.gather(
-                *[
-                    cls._download_range_part(client, url, r_start, r_end, semaphore)
-                    for r_start, r_end in ranges
-                ]
-            )
+            tasks = [
+                asyncio.create_task(cls._download_range_part(client, url, start, end, semaphore))
+                for start, end in ranges
+            ]
+            try:
+                parts = await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
 
             out = bytearray(total)
             out[0 : len(first_bytes)] = first_bytes

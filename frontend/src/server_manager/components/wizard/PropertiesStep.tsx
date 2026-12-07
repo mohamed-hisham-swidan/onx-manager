@@ -16,6 +16,17 @@ export function PropertiesStep({ data, onChange, onNext, onBack }: PropertiesSte
     <div>
       <h3 className="text-lg font-semibold text-text-primary mb-4">Game Properties</h3>
       <div className="space-y-4">
+        <div>
+          <label htmlFor="server-motd-input" className="block text-sm font-medium text-text-secondary mb-1">
+            MOTD
+          </label>
+          <input
+            id="server-motd-input"
+            value={data.motd}
+            onChange={(e) => onChange({ motd: e.target.value })}
+            className="w-full px-3.5 py-2.5 rounded-lg border border-border-default bg-surface-page text-sm text-text-primary focus:outline-none focus:ring-2 focus:ring-accent-primary shadow-xs"
+          />
+        </div>
         {/* Core Properties */}
         <div className="grid grid-cols-2 gap-4">
           <div>

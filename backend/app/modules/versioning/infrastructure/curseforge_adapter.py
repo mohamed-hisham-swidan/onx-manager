@@ -39,6 +39,7 @@ from app.modules.versioning.infrastructure.download_allowlist import (
     download_verified_to_cas,
     validate_download_url,
 )
+from app.modules.versioning.infrastructure.modpack_icons import SERVER_ICON_PATH
 from app.modules.versioning.infrastructure.modpack_parser import (
     MAX_CLASS_B_ROUTED_BYTES,
     MAX_INDEX_BYTES,
@@ -48,6 +49,7 @@ from app.modules.versioning.infrastructure.modpack_parser import (
     ManualDownloadBlocker,
     _member_is_dir,
     classify_and_validate_target_path,
+    read_archive_server_icon,
     read_zip_member_bounded,
     replace_plan,
     validate_archive_quarantine,
@@ -324,7 +326,7 @@ def _load_override_members(
         if not name.startswith(prefix):
             continue
         relpath = name[len(prefix) :]
-        if not relpath:
+        if not relpath or relpath.casefold() == SERVER_ICON_PATH:
             continue
         casefold_path = relpath.casefold()
         previous = by_casefold.get(casefold_path)
@@ -420,6 +422,17 @@ def _read_curseforge_archive(path: Path) -> _CurseForgeArchive:
             lower = relpath.lower()
             if lower.startswith(("mods/", "plugins/")) and lower.endswith(".jar"):
                 override_jar_hashes.add(digest)
+
+        server_icon = read_archive_server_icon(
+            zf,
+            infos,
+            override_layers=(
+                (overrides_prefix, "curseforge-overrides"),
+                ("overrides", "curseforge-overrides"),
+            ),
+        )
+        if server_icon is not None:
+            overrides.append(server_icon)
 
     return _CurseForgeArchive(
         version_name=manifest.get("name"),
@@ -565,7 +578,7 @@ async def parse_curseforge_zip(
             )
         except Exception as exc:
             logger.warning(
-                "Modrinth client-only SHA-512 classification unavailable during CurseForge inspect: %s",
+                "Modrinth SHA-512 classification unavailable during CurseForge inspect: %s",
                 exc,
             )
             if "modrinth_client_filter_unavailable" not in warnings:
@@ -731,6 +744,7 @@ async def download_curseforge_plan_files(
                     result = await download_verified_to_cas(
                         plan_file.downloads[0],
                         cas,
+                        fallback_urls=plan_file.downloads[1:],
                         expected_size=plan_file.size,
                         expected_sha1=plan_file.sha1,
                         extra_allowed_hosts=extra_allowed_hosts,
@@ -820,7 +834,7 @@ async def download_curseforge_plan_files(
             )
         except Exception as exc:
             logger.warning(
-                "Modrinth client-only SHA-512 classification unavailable during CurseForge download: %s",
+                "Modrinth SHA-512 classification unavailable during CurseForge download: %s",
                 exc,
             )
             if "modrinth_client_filter_unavailable" not in warnings:
