@@ -21,7 +21,14 @@ test("launcher.html enforces hardened CSP, has no inline handlers, and accepts s
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>/i, "launcher.html must not contain inline <script> blocks");
   assert.match(html, /\.alert\.info/);
   assert.match(html, /id="local-setup-card"/);
+  assert.match(html, /class="setup-cmd-box"/);
   assert.match(html, /id="btn-copy-setup-cmd"/);
+  assert.match(html, /id="btn-stop-local"/);
+  assert.match(html, /id="chk-auto-start-local"/);
+  assert.match(html, /Start Local Panel automatically/);
+  assert.match(html, /Install Local Panel \(one-time setup\)/);
+  assert.doesNotMatch(html, /\bRestart Backend\b/i);
+  assert.doesNotMatch(html, /\blocal backend\b/i);
 });
 
 test("main.js guards exact IPC channel allowlist to the local launcher and handles signals", () => {
@@ -39,6 +46,8 @@ test("main.js guards exact IPC channel allowlist to the local launcher and handl
     "desktop:probe-remote",
     "desktop:delete-remote",
     "desktop:restart-backend",
+    "desktop:stop-local",
+    "desktop:set-auto-start-local",
     "desktop:open-launcher",
     "desktop:get-backend-logs",
   ];
@@ -46,7 +55,7 @@ test("main.js guards exact IPC channel allowlist to the local launcher and handl
   assert.deepEqual(
     actualChannels,
     expectedChannels,
-    "IPC channel allowlist must remain strictly unchanged (zero new IPC channels)",
+    "IPC channel allowlist must match the audited desktop:* channels exactly",
   );
   const preloadChannels = [...preloadJs.matchAll(/ipcRenderer\.invoke\("(desktop:[^"]+)"/g)].map((m) => m[1]);
   assert.deepEqual(preloadChannels, expectedChannels);
@@ -101,9 +110,17 @@ test("desktop:get-state exposes hasLocalInstall, installDir, platform, and remot
   assert.match(launcherJs, /raw\.githubusercontent\.com\/mohamed-hisham-swidan\/onx-manager\/master\/install\.sh/);
 });
 
-test("standalone packaged builds check /opt/onx-manager and skip local auto-start when backend is absent", () => {
+test("standalone packaged builds check /opt/onx-manager and respect autoStartLocal and stop/remote cancellation", () => {
   const bmJs = fs.readFileSync(path.join(SRC_DIR, "backendManager.js"), "utf8");
   const mainJs = fs.readFileSync(path.join(SRC_DIR, "main.js"), "utf8");
+  const launcherJs = fs.readFileSync(path.join(SRC_DIR, "launcher.js"), "utf8");
   assert.match(bmJs, /\/opt\/onx-manager/);
   assert.match(mainJs, /!app\.isPackaged \|\| backendManager\.hasLocalInstallation\(\)/);
+  assert.match(mainJs, /store\.autoStartLocal !== false/);
+  assert.match(mainJs, /localConnectSeq/);
+  assert.match(mainJs, /function stopLocalPanel/);
+  assert.match(launcherJs, /api\.stopLocal/);
+  assert.match(launcherJs, /api\.setAutoStartLocal/);
+  assert.doesNotMatch(launcherJs, /Starting local backend/i);
+  assert.doesNotMatch(launcherJs, /Backend crashed unexpectedly/i);
 });

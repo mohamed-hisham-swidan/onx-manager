@@ -59,6 +59,7 @@ function chooseDefaultScheme(schemelessInput) {
 const DEFAULT_STATE = Object.freeze({
   lastMode: "local",
   lastRemoteId: null,
+  autoStartLocal: true,
   remotes: [],
 });
 
@@ -120,6 +121,7 @@ function loadStore(filePath) {
     return {
       lastMode: raw.lastMode === "remote" ? "remote" : "local",
       lastRemoteId: raw.lastRemoteId ? String(raw.lastRemoteId) : null,
+      autoStartLocal: raw.autoStartLocal !== false,
       remotes,
     };
   } catch {
@@ -189,6 +191,12 @@ function setActiveTarget(filePath, mode, remoteId = null) {
   return saveStore(filePath, store);
 }
 
+function setAutoStartLocal(filePath, enabled) {
+  const store = loadStore(filePath);
+  store.autoStartLocal = Boolean(enabled);
+  return saveStore(filePath, store);
+}
+
 module.exports = {
   normalizePanelUrl,
   loadStore,
@@ -196,4 +204,5 @@ module.exports = {
   upsertRemote,
   removeRemote,
   setActiveTarget,
+  setAutoStartLocal,
 };

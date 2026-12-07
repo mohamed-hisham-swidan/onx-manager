@@ -112,6 +112,11 @@
       color: var(--accent-fg);
       border-color: transparent;
     }
+    button.danger {
+      background: rgba(248, 113, 113, 0.14);
+      color: var(--err);
+      border-color: rgba(248, 113, 113, 0.45);
+    }
     .alert {
       font-size: 12px;
       padding: 10px 12px;
@@ -136,19 +141,68 @@
     }
     .setup-card.open { display: flex; }
     .setup-card p { margin: 0; line-height: 1.45; }
+    .setup-cmd-box {
+      border-radius: 8px;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      background: #06080d;
+      overflow: hidden;
+    }
+    .setup-cmd-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(27, 34, 50, 0.85);
+    }
+    .setup-cmd-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text);
+      letter-spacing: 0.01em;
+    }
+    .btn-copy-cmd {
+      padding: 4px 10px;
+      font-size: 11px;
+      font-weight: 600;
+      border-radius: 6px;
+      background: var(--accent);
+      color: var(--accent-fg);
+      border-color: transparent;
+    }
     .setup-cmd {
       margin: 0;
-      padding: 8px 10px;
-      border-radius: 6px;
-      background: #06080d;
-      border: 1px solid var(--border);
+      padding: 10px 12px;
+      background: transparent;
+      border: none;
       color: var(--accent);
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
       font-size: 11px;
-      line-height: 1.45;
+      line-height: 1.5;
       white-space: pre-wrap;
-      word-break: break-all;
+      word-break: break-word;
+      overflow-wrap: anywhere;
       user-select: all;
+    }
+    .toggle-option {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+      width: fit-content;
+    }
+    .toggle-option input[type="checkbox"] {
+      width: 14px;
+      height: 14px;
+      margin: 0;
+      padding: 0;
+      accent-color: var(--accent);
+      cursor: pointer;
     }
     .saved-list { display: flex; flex-direction: column; gap: 8px; }
     .saved-item {
@@ -194,28 +248,36 @@
 
     <section class="grid">
       <article class="card">
-        <h2>1. Local Machine (Default)</h2>
+        <h2>1. Local Panel (This Machine)</h2>
         <p class="desc">
-          Runs the ONX Manager backend silently in the background with your isolated Python 3.12 runtime and loads the UI directly.
+          Runs the ONX Manager Local Panel silently in the background with your isolated Python 3.12 runtime and loads the UI directly.
         </p>
         <div class="status-pill">
           <span id="backend-dot" class="dot"></span>
-          <span id="backend-status-text">Checking local backend...</span>
+          <span id="backend-status-text">Checking Local Panel...</span>
         </div>
         <div id="local-setup-card" class="alert info setup-card">
-          <p>Local backend not installed yet. You can connect to a Remote VPS on the right right away, or run the one-time local setup command below:</p>
-          <pre id="local-setup-cmd" class="setup-cmd"></pre>
-          <div class="row">
-            <button id="btn-copy-setup-cmd" type="button">Copy Command</button>
+          <p>Local Panel is not installed yet. You can connect to a Remote VPS on the right immediately, or run the one-time setup command below:</p>
+          <div class="setup-cmd-box">
+            <div class="setup-cmd-header">
+              <span class="setup-cmd-title">Install Local Panel (one-time setup)</span>
+              <button id="btn-copy-setup-cmd" class="btn-copy-cmd" type="button">Copy Command</button>
+            </div>
+            <pre id="local-setup-cmd" class="setup-cmd"></pre>
           </div>
         </div>
         <div id="local-splash" class="alert ok" style="display:none;"></div>
         <div id="local-error" class="alert error" style="display:none;"></div>
         <div class="row">
           <button id="btn-connect-local" class="primary" type="button">Open Local Panel</button>
-          <button id="btn-restart-local" type="button">Restart Backend</button>
+          <button id="btn-stop-local" class="danger" type="button" style="display:none;">Stop</button>
+          <button id="btn-restart-local" type="button">Restart Local Panel</button>
           <button id="btn-toggle-logs" type="button">Logs</button>
         </div>
+        <label class="toggle-option" for="chk-auto-start-local">
+          <input id="chk-auto-start-local" type="checkbox" checked />
+          <span>Start Local Panel automatically</span>
+        </label>
         <pre id="backend-logs" class="logs"></pre>
       </article>
 

@@ -47,6 +47,14 @@ UNINSTALL=0
 DOCKER_STATUS="unknown"
 DOCKER_ADDED_TO_GROUP=0
 
+IS_TTY=0
+if [ -t 1 ] && [ -z "${CI:-}" ]; then
+    IS_TTY=1
+fi
+TOTAL_STEPS=7
+CURRENT_STEP=1
+CURRENT_PCT=0
+
 BOLD=""
 DIM=""
 GREEN=""
@@ -54,7 +62,7 @@ YELLOW=""
 RED=""
 CYAN=""
 RESET=""
-if [ -t 1 ]; then
+if [ "$IS_TTY" -eq 1 ]; then
     BOLD=$'\033[1m'
     DIM=$'\033[2m'
     GREEN=$'\033[32m'
@@ -64,10 +72,21 @@ if [ -t 1 ]; then
     RESET=$'\033[0m'
 fi
 
-log_info()  { printf "  %s▸%s %s\n" "${CYAN}" "${RESET}" "$1"; }
-log_ok()    { printf "  %s✓%s %s\n" "${GREEN}" "${RESET}" "$1"; }
-log_warn()  { printf "  %s⚠%s %s\n" "${YELLOW}" "${RESET}" "$1" >&2; }
-log_err()   { printf "  %s✖%s %s\n" "${RED}" "${RESET}" "$1" >&2; }
+set_stage() {
+    CURRENT_STEP="$1"
+    CURRENT_PCT="$2"
+}
+
+clear_progress_line() {
+    if [ "$IS_TTY" -eq 1 ]; then
+        printf "\r\033[2K"
+    fi
+}
+
+log_info()  { clear_progress_line; printf "  %s▸%s %s\n" "${CYAN}" "${RESET}" "$1"; }
+log_ok()    { clear_progress_line; printf "  %s✓%s %s\n" "${GREEN}" "${RESET}" "$1"; }
+log_warn()  { clear_progress_line; printf "  %s⚠%s %s\n" "${YELLOW}" "${RESET}" "$1" >&2; }
+log_err()   { clear_progress_line; printf "  %s✖%s %s\n" "${RED}" "${RESET}" "$1" >&2; }
 
 print_help() {
     cat <<'EOF'
@@ -214,25 +233,59 @@ detect_local_repo_root() {
 run_step() {
     local label="$1"
     shift
+    local prefix="[${CURRENT_STEP}/${TOTAL_STEPS}]"
     if [ "$VERBOSE" -eq 1 ]; then
-        log_info "$label..."
+        log_info "${prefix} (${CURRENT_PCT}%) ${label}..."
         "$@"
-        log_ok "$label"
+        log_ok "${prefix} ${label} (${CURRENT_PCT}%)"
         return 0
     fi
     local tmp_log
     tmp_log="$(mktemp)"
-    printf "  %s▸%s %s..." "${CYAN}" "${RESET}" "$label"
-    if "$@" >"$tmp_log" 2>&1; then
-        printf "\r  %s✓%s %s   \n" "${GREEN}" "${RESET}" "$label"
-        rm -f "$tmp_log"
-        return 0
+    if [ "$IS_TTY" -eq 1 ]; then
+        local frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+        local idx=0
+        local start_ts
+        start_ts="$(date +%s)"
+        "$@" >"$tmp_log" 2>&1 &
+        local pid=$!
+        while kill -0 "$pid" 2>/dev/null; do
+            local now_ts elapsed frame
+            now_ts="$(date +%s)"
+            elapsed=$((now_ts - start_ts))
+            frame="${frames[$((idx % ${#frames[@]}))]}"
+            printf "\r\033[2K  %s%s%s %s %s (%s%% · %ss)" \
+                "${CYAN}" "$frame" "${RESET}" "$prefix" "$label" "$CURRENT_PCT" "$elapsed"
+            idx=$((idx + 1))
+            sleep 0.15
+        done
+        local rc=0
+        wait "$pid" || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            printf "\r\033[2K  %s✓%s %s %s (%s%%)\n" \
+                "${GREEN}" "${RESET}" "$prefix" "$label" "$CURRENT_PCT"
+            rm -f "$tmp_log"
+            return 0
+        else
+            printf "\r\033[2K  %s✖%s %s %s (%s%%)\n" \
+                "${RED}" "${RESET}" "$prefix" "$label" "$CURRENT_PCT" >&2
+            tail -n 40 "$tmp_log" >&2 || true
+            printf "  %sFull step log:%s %s\n" "${DIM}" "${RESET}" "$tmp_log" >&2
+            return "$rc"
+        fi
     else
-        local rc=$?
-        printf "\r  %s✖%s %s   \n" "${RED}" "${RESET}" "$label" >&2
-        tail -n 40 "$tmp_log" >&2 || true
-        rm -f "$tmp_log"
-        return "$rc"
+        printf "  %s (%s%%) %s...\n" "$prefix" "$CURRENT_PCT" "$label"
+        if "$@" >"$tmp_log" 2>&1; then
+            printf "  [OK] %s %s (%s%%)\n" "$prefix" "$label" "$CURRENT_PCT"
+            rm -f "$tmp_log"
+            return 0
+        else
+            local rc=$?
+            printf "  [ERR] %s %s (%s%%)\n" "$prefix" "$label" "$CURRENT_PCT" >&2
+            tail -n 40 "$tmp_log" >&2 || true
+            printf "  Full step log: %s\n" "$tmp_log" >&2
+            return "$rc"
+        fi
     fi
 }
 
@@ -376,6 +429,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     exit 0
 fi
 
+set_stage 1 10
 # 1. Preflight Docker availability, auto-start, and optional auto-install
 docker_engine_ready() {
     command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1
@@ -583,7 +637,12 @@ check_docker_preflight() {
 
 check_docker_preflight
 
+if ! command -v git >/dev/null 2>&1; then
+    log_info "Note: git is not installed. Simple Mode works normally; install git only if you plan to enable Git & Versioning (Advanced Mode)."
+fi
+
 # 2. Ensure repository files exist in INSTALL_DIR
+set_stage 2 22
 if [ ! -f "${INSTALL_DIR}/backend/pyproject.toml" ]; then
     if [ ! -w "$(dirname "$INSTALL_DIR")" ] && [ "$(id -u)" -ne 0 ]; then
         run_as_root_cmd mkdir -p "$INSTALL_DIR"
@@ -624,6 +683,7 @@ VENV_DIR="${BACKEND_DIR}/.venv"
 VENV_PY="${VENV_DIR}/bin/python"
 
 # 2. Ensure uv is installed and provision isolated Python 3.12
+set_stage 3 48
 export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
 if ! command -v uv >/dev/null 2>&1; then
     if command -v curl >/dev/null 2>&1; then
@@ -637,7 +697,7 @@ if command -v uv >/dev/null 2>&1; then
     if [ ! -x "$VENV_PY" ] || ! "$VENV_PY" -c "$PYTHON_EXACT_PROBE" >/dev/null 2>&1; then
         if [ -e "$VENV_DIR" ] && [ ! -L "$VENV_DIR" ]; then
             log_warn "Recreating stale virtualenv at ${VENV_DIR} with Python 3.12"
-            uv venv --clear --python 3.12 "$VENV_DIR"
+            run_step "Recreating Python 3.12 virtualenv" uv venv --clear --python 3.12 "$VENV_DIR"
         else
             run_step "Creating Python 3.12 virtualenv" uv venv --python 3.12 "$VENV_DIR"
         fi
@@ -706,7 +766,7 @@ node_version_supported() {
     case "$major" in
         ''|*[!0-9]*) return 1 ;;
     esac
-    [ "$major" -ge 18 ]
+    [ "$major" -ge 20 ]
 }
 
 system_node_ready() {
@@ -902,8 +962,11 @@ provision_portable_node() {
 }
 
 # Portable cloudflared powers Cloudflare tunnels without requiring system PATH edits.
+set_stage 4 58
 ensure_runtime_gitignored
 provision_portable_cloudflared || true
+
+set_stage 5 78
 
 build_frontend() {
     local dist_index="${FRONTEND_DIR}/dist/index.html"
@@ -941,7 +1004,7 @@ if [ "$build_needed" -eq 1 ]; then
 
     if ! system_node_ready; then
         if command -v npm >/dev/null 2>&1; then
-            log_warn "System Node.js is missing or older than 18; provisioning portable Node.js 22 LTS."
+            log_warn "System Node.js is missing or older than 20; provisioning portable Node.js 22 LTS."
         else
             log_info "npm not found; provisioning portable Node.js 22 LTS."
         fi
@@ -975,6 +1038,7 @@ if [ ! -f "$dist_index" ]; then
 fi
 
 # 4. Generate missing 0600 secrets (never overwrite existing keys) & write .env
+set_stage 6 90
 CONFIG_DIR="${BACKEND_DIR}/config"
 mkdir -p "$CONFIG_DIR" "${BACKEND_DIR}/data/servers" "${BACKEND_DIR}/data/backups"
 chmod 700 "$CONFIG_DIR"
@@ -1043,6 +1107,7 @@ run_step "Running Alembic database migrations" bash -c "
 "
 
 # 6. Install 'onx' CLI wrapper
+set_stage 7 100
 write_onx_cli() {
     local target="$1"
     cat > "$target" <<EOF

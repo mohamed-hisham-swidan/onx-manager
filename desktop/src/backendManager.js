@@ -268,7 +268,7 @@ class LocalBackendManager {
 
     const { code, stdout, stderr } = await new Promise((resolve, reject) => {
       if (this._aborted) {
-        reject(new Error("Backend startup was cancelled."));
+        reject(new Error("Local Panel startup was cancelled."));
         return;
       }
       const child = spawn(pyBin, ["-m", "app.core.persistence.reconciler", "--json"], {
@@ -361,8 +361,11 @@ class LocalBackendManager {
         : bindHost;
     const url = `http://${probeHost}:${port}/health`;
     while (Date.now() < deadline) {
+      if (this._aborted) {
+        throw new Error("Local Panel startup was cancelled.");
+      }
       if (!this.child || this.child.exitCode !== null) {
-        throw new Error(`Local backend exited early (code ${this.child ? this.child.exitCode : "unknown"}).`);
+        throw new Error(`Local Panel exited early (code ${this.child ? this.child.exitCode : "unknown"}).`);
       }
       try {
         const res = await httpGetJson(url, 1500);
@@ -374,7 +377,7 @@ class LocalBackendManager {
       }
       await new Promise((r) => setTimeout(r, 350));
     }
-    throw new Error(`Local backend failed health check within ${this.healthTimeoutMs}ms.`);
+    throw new Error(`Local Panel failed health check within ${this.healthTimeoutMs}ms.`);
   }
 
   async start() {
@@ -414,7 +417,7 @@ class LocalBackendManager {
 
     const port = await findAvailablePort(this.preferredPort, 50);
     if (this._aborted) {
-      throw new Error("Backend startup was cancelled.");
+      throw new Error("Local Panel startup was cancelled.");
     }
     this.port = port;
     const env = {
@@ -440,7 +443,7 @@ class LocalBackendManager {
 
     if (this._aborted) {
       this.port = null;
-      throw new Error("Backend startup was cancelled.");
+      throw new Error("Local Panel startup was cancelled.");
     }
 
     const spawnOpts = {
@@ -483,7 +486,7 @@ class LocalBackendManager {
           const crashed = !this._aborted && (code !== 0 || Boolean(signal));
           if (crashed) {
             const reason = signal ? `signal ${signal}` : `code ${code}`;
-            const msg = `Backend exited unexpectedly (${reason})`;
+            const msg = `Local Panel exited unexpectedly (${reason})`;
             this._appendLog(`[Desktop] ${msg}`);
             this._setStatus("error", msg);
           } else {
@@ -495,9 +498,17 @@ class LocalBackendManager {
 
     try {
       await this._waitForHealthy(port, bindHost);
+      if (this._aborted) {
+        await this.stop();
+        return this.getSnapshot();
+      }
       this._setStatus("running", null);
       return this.getSnapshot();
     } catch (err) {
+      if (this._aborted) {
+        await this.stop();
+        return this.getSnapshot();
+      }
       const msg = err instanceof Error ? err.message : String(err);
       await this.stop();
       this._setStatus("error", msg);

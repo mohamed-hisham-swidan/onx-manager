@@ -62,16 +62,157 @@ public static class OnxInstallerConsole {
 }
 Disable-ConsoleQuickEdit
 
+$script:IsInteractiveTty = [Environment]::UserInteractive -and -not [Console]::IsOutputRedirected -and -not $env:CI
+$script:TotalSteps = 7
+$script:CurrentStep = 1
+$script:CurrentPct = 0
+
+function Set-InstallStage([int]$Step, [int]$Pct) {
+    $script:CurrentStep = $Step
+    $script:CurrentPct = $Pct
+}
+
+function Clear-ProgressLine {
+    if ($script:IsInteractiveTty) {
+        $width = 96
+        try {
+            $w = [Console]::WindowWidth
+            if ($w -gt 10) { $width = [Math]::Min($w - 1, 120) }
+        } catch {
+            # Ignore console width query errors
+        }
+        Write-Host ("`r" + (' ' * $width) + "`r") -NoNewline
+    }
+}
+
 function Write-Step([string]$Msg) {
+    Clear-ProgressLine
     Write-Host "  [+] $Msg" -ForegroundColor Cyan
 }
 
 function Write-Ok([string]$Msg) {
+    Clear-ProgressLine
     Write-Host "  [OK] $Msg" -ForegroundColor Green
 }
 
 function Write-WarnLine([string]$Msg) {
+    Clear-ProgressLine
     Write-Host "  [!] $Msg" -ForegroundColor Yellow
+}
+
+function Format-ProcessArg([string]$Arg) {
+    if ($Arg -eq '') { return '""' }
+    if ($Arg -notmatch '[\s"]') { return $Arg }
+    return '"' + ($Arg -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+}
+
+function Invoke-ExternalStep {
+    param(
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][string]$Command,
+        [string[]]$Arguments = @(),
+        [string]$WorkingDirectory = $null
+    )
+    $prefix = "[$($script:CurrentStep)/$($script:TotalSteps)]"
+    $pct = $script:CurrentPct
+
+    if ($VerboseOutput) {
+        Write-Step "$prefix ($pct%) $Label..."
+        if ($WorkingDirectory) { Push-Location $WorkingDirectory }
+        try {
+            & $Command @Arguments
+            $rc = $LASTEXITCODE
+        } finally {
+            if ($WorkingDirectory) { Pop-Location }
+        }
+        if ($rc -eq 0) {
+            Write-Ok "$prefix $Label ($pct%)"
+        }
+        return $rc
+    }
+
+    $resolvedCmd = $Command
+    $cmdInfo = Get-Command $Command -ErrorAction SilentlyContinue
+    if ($cmdInfo -and $cmdInfo.Source) {
+        $resolvedCmd = $cmdInfo.Source
+    }
+
+    $exePath = $resolvedCmd
+    $argString = ($Arguments | ForEach-Object { Format-ProcessArg $_ }) -join ' '
+    if ($resolvedCmd -match '\.(cmd|bat)$') {
+        $exePath = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+        $argString = "/d /c `"`"$resolvedCmd`" $argString`""
+    }
+
+    $tmpLog = Join-Path $env:TEMP ("onx-step-" + [Guid]::NewGuid().ToString('N') + '.log')
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exePath
+    $psi.Arguments = $argString
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    if ($WorkingDirectory) {
+        $psi.WorkingDirectory = $WorkingDirectory
+    }
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    $logLines = New-Object System.Collections.Concurrent.ConcurrentQueue[string]
+    $outHandler = [System.Diagnostics.DataReceivedEventHandler]{
+        param($sender, $e)
+        if ($null -ne $e.Data) { $logLines.Enqueue($e.Data) }
+    }
+    $proc.add_OutputDataReceived($outHandler)
+    $proc.add_ErrorDataReceived($outHandler)
+
+    if (-not $script:IsInteractiveTty) {
+        Write-Host "  $prefix ($pct%) $Label..."
+    }
+
+    $started = [System.Diagnostics.Stopwatch]::StartNew()
+    $null = $proc.Start()
+    $proc.BeginOutputReadLine()
+    $proc.BeginErrorReadLine()
+
+    if ($script:IsInteractiveTty) {
+        $frames = @('|', '/', '-', '\')
+        $idx = 0
+        while (-not $proc.HasExited) {
+            $elapsed = [int]$started.Elapsed.TotalSeconds
+            $frame = $frames[$idx % $frames.Length]
+            $line = "  $frame $prefix $Label ($pct% · ${elapsed}s)"
+            Clear-ProgressLine
+            Write-Host $line -ForegroundColor Cyan -NoNewline
+            $idx++
+            Start-Sleep -Milliseconds 150
+        }
+    }
+    $proc.WaitForExit()
+    $exitCode = $proc.ExitCode
+    $proc.Dispose()
+
+    $allLines = @()
+    $item = $null
+    while ($logLines.TryDequeue([ref]$item)) {
+        $allLines += $item
+    }
+
+    if ($exitCode -eq 0) {
+        Clear-ProgressLine
+        Write-Host "  [OK] $prefix $Label ($pct%)" -ForegroundColor Green
+        return 0
+    }
+
+    [System.IO.File]::WriteAllLines($tmpLog, $allLines, (New-Object System.Text.UTF8Encoding($false)))
+    Clear-ProgressLine
+    Write-Host "  [ERR] $prefix $Label ($pct%)" -ForegroundColor Red
+    $tail = if ($allLines.Count -gt 40) { $allLines[($allLines.Count - 40)..($allLines.Count - 1)] } else { $allLines }
+    foreach ($ln in $tail) {
+        Write-Host "    $ln" -ForegroundColor DarkGray
+    }
+    Write-Host "  Full step log: $tmpLog" -ForegroundColor DarkGray
+    return $exitCode
 }
 
 function Get-RemoteFile([string]$Url, [string]$Dest) {
@@ -265,7 +406,7 @@ function Test-NodeVersion {
     if (-not (Get-Command node -ErrorAction SilentlyContinue)) { return $false }
     $nodeVer = (& node -v) 2>$null
     if ($nodeVer -match '^v(\d+)') {
-        return ([int]$Matches[1] -ge 18)
+        return ([int]$Matches[1] -ge 20)
     }
     return $false
 }
@@ -345,11 +486,48 @@ function Install-PortableNode {
 
     try {
         Expand-ZipArchiveFast $archivePath $extractDir
-        if (Test-Path $nodeDir) { Remove-Item -Recurse -Force $nodeDir }
+        if (Test-Path -LiteralPath $nodeDir) {
+            for ($attempt = 1; $attempt -le 6; $attempt++) {
+                try {
+                    Remove-Item -LiteralPath $nodeDir -Recurse -Force
+                    break
+                } catch {
+                    if ($attempt -eq 6) { throw }
+                    Start-Sleep -Milliseconds 1500
+                }
+            }
+        }
         $inner = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
         if (-not $inner) { throw "Archive did not contain a Node.js folder." }
-        Move-Item -Path $inner.FullName -Destination $nodeDir
-        Remove-Item -Recurse -Force $extractDir
+
+        # Windows Defender can briefly hold a read handle on freshly extracted node.exe;
+        # retry Move-Item before falling back to Copy-Item.
+        $moved = $false
+        for ($attempt = 1; $attempt -le 6; $attempt++) {
+            try {
+                Move-Item -LiteralPath $inner.FullName -Destination $nodeDir
+                $moved = $true
+                break
+            } catch {
+                if ($attempt -lt 6) {
+                    Start-Sleep -Milliseconds 1500
+                }
+            }
+        }
+        if (-not $moved) {
+            Copy-Item -LiteralPath $inner.FullName -Destination $nodeDir -Recurse -Force
+        }
+        for ($attempt = 1; $attempt -le 6; $attempt++) {
+            if (-not (Test-Path -LiteralPath $extractDir)) { break }
+            try {
+                Remove-Item -LiteralPath $extractDir -Recurse -Force
+                break
+            } catch {
+                if ($attempt -lt 6) {
+                    Start-Sleep -Milliseconds 1500
+                }
+            }
+        }
     } catch {
         Write-WarnLine "Failed to extract portable Node.js: $($_.Exception.Message)"
         return $null
@@ -432,8 +610,8 @@ if (-not $InstallDir) {
     }
 }
 
-$DesktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'ONX Manager.lnk'
-$StartMenuShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'ONX Manager.lnk'
+$DesktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'ONX Manager (Web).lnk'
+$StartMenuShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'ONX Manager (Web).lnk'
 $BinDir = Join-Path $InstallDir 'bin'
 $OnxCmd = Join-Path $BinDir 'onx.cmd'
 
@@ -476,13 +654,13 @@ Write-Host "  Profile: $Mode | Target: $InstallDir | Port: $Port" -ForegroundCol
 Write-Host ""
 
 # 1. Ensure repository checkout exists
+Set-InstallStage 1 12
 $BackendDir = Join-Path $InstallDir 'backend'
 $FrontendDir = Join-Path $InstallDir 'frontend'
 if (-not (Test-Path (Join-Path $BackendDir 'pyproject.toml'))) {
     if (Get-Command git -ErrorAction SilentlyContinue) {
-        Write-Step "Cloning ONX Manager into $InstallDir..."
-        & git clone --depth 1 $RepoUrl $InstallDir
-        if ($LASTEXITCODE -ne 0) { throw "git clone failed." }
+        $rc = Invoke-ExternalStep -Label "Cloning ONX Manager into $InstallDir" -Command 'git' -Arguments @('clone', '--depth', '1', $RepoUrl, $InstallDir)
+        if ($rc -ne 0) { throw "git clone failed." }
     } else {
         $zipUrl = if ($env:ONX_REPO_ZIP_URL) {
             $env:ONX_REPO_ZIP_URL
@@ -515,6 +693,7 @@ if (-not (Test-Path (Join-Path $BackendDir 'pyproject.toml'))) {
 }
 
 # 2. Ensure uv and Python 3.12 isolated venv
+Set-InstallStage 2 38
 foreach ($uvBin in @((Join-Path $env:USERPROFILE '.local\bin'), (Join-Path $env:USERPROFILE '.cargo\bin'))) {
     if ((Test-Path $uvBin) -and ($env:Path -notlike "*$uvBin*")) {
         $env:Path = "$uvBin;$env:Path"
@@ -534,30 +713,28 @@ $VenvDir = Join-Path $BackendDir '.venv'
 $VenvPy = Join-Path $VenvDir 'Scripts\python.exe'
 
 if (Get-Command uv -ErrorAction SilentlyContinue) {
-    Write-Step "Provisioning isolated Python 3.12 runtime via uv..."
-    & uv python install 3.12
-    if ($LASTEXITCODE -ne 0) { throw "uv python install 3.12 failed." }
+    $rc = Invoke-ExternalStep -Label 'Provisioning isolated Python 3.12 runtime via uv' -Command 'uv' -Arguments @('python', 'install', '3.12')
+    if ($rc -ne 0) { throw "uv python install 3.12 failed." }
     $venvOk = $false
     if (Test-Path $VenvPy) {
         & $VenvPy -c $PythonExactProbe 2>$null
         if ($LASTEXITCODE -eq 0) { $venvOk = $true }
     }
     if (-not $venvOk) {
-        Write-Step "Creating Python 3.12 virtual environment..."
-        & uv venv --clear --python 3.12 $VenvDir
-        if ($LASTEXITCODE -ne 0) { throw "uv venv creation failed." }
+        $rc = Invoke-ExternalStep -Label 'Creating Python 3.12 virtual environment' -Command 'uv' -Arguments @('venv', '--clear', '--python', '3.12', $VenvDir)
+        if ($rc -ne 0) { throw "uv venv creation failed." }
     }
-    Write-Step "Installing backend Python 3.12 dependencies..."
-    & uv pip install --python $VenvPy -r (Join-Path $BackendDir 'requirements.txt')
-    if ($LASTEXITCODE -ne 0) { throw "uv pip install requirements failed." }
-    & uv pip install --python $VenvPy --no-deps -e $BackendDir
-    if ($LASTEXITCODE -ne 0) { throw "uv pip install editable package failed." }
+    $rc = Invoke-ExternalStep -Label 'Installing backend Python 3.12 dependencies' -Command 'uv' -Arguments @('pip', 'install', '--python', $VenvPy, '-r', (Join-Path $BackendDir 'requirements.txt'))
+    if ($rc -ne 0) { throw "uv pip install requirements failed." }
+    $rc = Invoke-ExternalStep -Label 'Installing ONX Manager backend package' -Command 'uv' -Arguments @('pip', 'install', '--python', $VenvPy, '--no-deps', '-e', $BackendDir)
+    if ($rc -ne 0) { throw "uv pip install editable package failed." }
     Write-Ok "Python 3.12 backend environment ready"
 } else {
     throw "uv could not be installed automatically. Install uv from https://docs.astral.sh/uv/ or Python 3.12 and re-run install.ps1."
 }
 
 # 2b. Provision standalone cloudflared for Cloudflare tunnels (never fatal)
+Set-InstallStage 3 50
 Write-Step "Provisioning portable cloudflared for Cloudflare tunnels..."
 try {
     $null = Install-PortableCloudflared
@@ -567,6 +744,7 @@ try {
 }
 
 # 3. Build static frontend SPA bundle if missing (zero Node.js runtime dependency afterward)
+Set-InstallStage 4 72
 $DistIndex = Join-Path $FrontendDir 'dist\index.html'
 $PortableNodeDir = Join-Path $InstallDir '.runtime\node'
 $PortableNpmCmd = Join-Path $PortableNodeDir 'npm.cmd'
@@ -591,7 +769,7 @@ if ($BuildNeeded) {
 
     if (-not (Test-NodeReady)) {
         if (Get-Command npm -ErrorAction SilentlyContinue) {
-            Write-WarnLine "System Node.js is missing or older than 18; provisioning portable Node.js 22 LTS."
+            Write-WarnLine "System Node.js is missing or older than 20; provisioning portable Node.js 22 LTS."
         } else {
             Write-Step "npm not found; provisioning portable Node.js 22 LTS..."
         }
@@ -603,16 +781,14 @@ if ($BuildNeeded) {
     if (Test-NodeReady) {
         $FrontendBuilt = $false
         try {
-            Write-Step "Installing frontend build dependencies (npm ci)..."
-            & npm --prefix $FrontendDir ci --no-audit --no-fund
-            if ($LASTEXITCODE -ne 0) {
+            $rc = Invoke-ExternalStep -Label 'Installing frontend build dependencies (npm ci)' -Command 'npm' -Arguments @('--prefix', $FrontendDir, 'ci', '--no-audit', '--no-fund')
+            if ($rc -ne 0) {
                 Write-WarnLine "npm ci failed; falling back to npm install..."
-                & npm --prefix $FrontendDir install --no-audit --no-fund
-                if ($LASTEXITCODE -ne 0) { throw "npm install failed." }
+                $rc = Invoke-ExternalStep -Label 'Installing frontend build dependencies (npm install)' -Command 'npm' -Arguments @('--prefix', $FrontendDir, 'install', '--no-audit', '--no-fund')
+                if ($rc -ne 0) { throw "npm install failed." }
             }
-            Write-Step "Building production frontend SPA bundle..."
-            & npm --prefix $FrontendDir run build
-            if ($LASTEXITCODE -ne 0) { throw "npm run build failed." }
+            $rc = Invoke-ExternalStep -Label 'Building production frontend SPA bundle' -Command 'npm' -Arguments @('--prefix', $FrontendDir, 'run', 'build')
+            if ($rc -ne 0) { throw "npm run build failed." }
             if (-not (Test-Path $DistIndex)) {
                 throw "npm run build completed but frontend\dist\index.html was not created."
             }
@@ -644,6 +820,7 @@ if (-not (Test-Path $DistIndex)) {
 }
 
 # 4. Write .env and run database migrations
+Set-InstallStage 5 82
 $ConfigDir = Join-Path $BackendDir 'config'
 New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $BackendDir 'data\servers') | Out-Null
@@ -734,19 +911,14 @@ if ($DockerRunning) {
     }
 }
 
-Write-Step "Running Alembic database migrations..."
+Set-InstallStage 6 92
 $AlembicExe = Join-Path $VenvDir 'Scripts\alembic.exe'
-Push-Location $BackendDir
-try {
-    $env:ONX_DATABASE_URL = "sqlite+aiosqlite:///$DbPath"
-    & $AlembicExe upgrade head
-    if ($LASTEXITCODE -ne 0) { throw "alembic upgrade head failed." }
-    Write-Ok "Database schema up to date"
-} finally {
-    Pop-Location
-}
+$env:ONX_DATABASE_URL = "sqlite+aiosqlite:///$DbPath"
+$rc = Invoke-ExternalStep -Label 'Running Alembic database migrations' -Command $AlembicExe -Arguments @('upgrade', 'head') -WorkingDirectory $BackendDir
+if ($rc -ne 0) { throw "alembic upgrade head failed." }
 
 # 5. Create 'onx.cmd' CLI shim and Desktop / Start Menu shortcuts
+Set-InstallStage 7 100
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 $OnxCmdContent = @"
 @echo off
@@ -834,7 +1006,7 @@ $DisplayUrl = if ($Mode -eq 'vps') { "http://<your-server-ip>:$Port/" } else { "
 
 Write-Host ""
 Write-Host "  ONX Manager installed successfully ($Mode mode)!" -ForegroundColor Green
-Write-Host "  Open via the 'ONX Manager' Desktop/Start Menu shortcut or run: onx open" -ForegroundColor White
+Write-Host "  Open via the 'ONX Manager (Web)' Desktop/Start Menu shortcut or run: onx open" -ForegroundColor White
 Write-Host "  URL: $DisplayUrl" -ForegroundColor Cyan
 if ($DockerStatus -ne 'running') {
     Write-Host ""

@@ -13,8 +13,10 @@
   const localError = document.getElementById("local-error");
   const backendLogs = document.getElementById("backend-logs");
   const btnConnectLocal = document.getElementById("btn-connect-local");
+  const btnStopLocal = document.getElementById("btn-stop-local");
   const btnRestartLocal = document.getElementById("btn-restart-local");
   const btnToggleLogs = document.getElementById("btn-toggle-logs");
+  const chkAutoStartLocal = document.getElementById("chk-auto-start-local");
 
   const remoteForm = document.getElementById("remote-form");
   const remoteNameInput = document.getElementById("remote-name");
@@ -55,6 +57,12 @@
     }
   }
 
+  function updateStopButtonVisibility(status) {
+    if (!btnStopLocal) return;
+    const canStop = status === "starting" || status === "running";
+    btnStopLocal.style.display = canStop ? "inline-flex" : "none";
+  }
+
   function renderBackendStatus(backend) {
     if (!backend) return;
 
@@ -63,7 +71,8 @@
       (backend.status === "stopped" || isMissingVenvError(backend.error))
     ) {
       backendDot.className = "dot";
-      backendStatusText.textContent = "Local backend not installed";
+      backendStatusText.textContent = "Local Panel not installed";
+      updateStopButtonVisibility("stopped");
       if (localSplash) {
         localSplash.style.display = "none";
       }
@@ -73,28 +82,29 @@
     }
 
     backendDot.className = `dot ${backend.status}`;
+    updateStopButtonVisibility(backend.status);
     if (backend.status === "running") {
       backendStatusText.textContent = `Running on 127.0.0.1:${backend.port}`;
       if (localSplash) {
         localSplash.style.display = "none";
       }
     } else if (backend.status === "starting") {
-      backendStatusText.textContent = "Starting local backend...";
+      backendStatusText.textContent = "Starting Local Panel...";
       if (localSplash) {
         localSplash.style.display = "block";
         localSplash.textContent =
-          "Launching local ONX panel service and preparing your dashboard...";
+          "Launching Local Panel and preparing your dashboard...";
       }
     } else if (backend.status === "error") {
       backendStatusText.textContent =
         backend.error && backend.error.includes("exited unexpectedly")
-          ? "Backend crashed unexpectedly"
-          : "Backend failed to start";
+          ? "Local Panel crashed unexpectedly"
+          : "Local Panel failed to start";
       if (localSplash) {
         localSplash.style.display = "none";
       }
     } else {
-      backendStatusText.textContent = "Stopped";
+      backendStatusText.textContent = "Local Panel stopped";
       if (localSplash) {
         localSplash.style.display = "none";
       }
@@ -209,7 +219,7 @@
     try {
       await api.connectLocal();
     } catch (err) {
-      const msg = err.message || "Failed to start local backend.";
+      const msg = err.message || "Failed to start Local Panel.";
       if (hasLocalInstall === false && isMissingVenvError(msg)) {
         renderLocalSetupCard(false, currentPlatform);
         localError.style.display = "none";
@@ -223,12 +233,26 @@
     }
   });
 
+  if (btnStopLocal) {
+    btnStopLocal.addEventListener("click", async () => {
+      btnStopLocal.disabled = true;
+      try {
+        await api.stopLocal();
+      } catch (err) {
+        localError.style.display = "block";
+        localError.textContent = err.message || "Failed to stop Local Panel.";
+      } finally {
+        btnStopLocal.disabled = false;
+      }
+    });
+  }
+
   btnRestartLocal.addEventListener("click", async () => {
     btnRestartLocal.disabled = true;
     try {
       await api.restartBackend();
     } catch (err) {
-      const msg = err.message || "Failed to restart local backend.";
+      const msg = err.message || "Failed to restart Local Panel.";
       if (hasLocalInstall === false && isMissingVenvError(msg)) {
         renderLocalSetupCard(false, currentPlatform);
         localError.style.display = "none";
@@ -242,11 +266,28 @@
     }
   });
 
+  if (chkAutoStartLocal) {
+    chkAutoStartLocal.addEventListener("change", async () => {
+      const desired = Boolean(chkAutoStartLocal.checked);
+      chkAutoStartLocal.disabled = true;
+      try {
+        const updated = await api.setAutoStartLocal(desired);
+        if (updated && typeof updated.autoStartLocal === "boolean") {
+          chkAutoStartLocal.checked = updated.autoStartLocal;
+        }
+      } catch {
+        chkAutoStartLocal.checked = !desired;
+      } finally {
+        chkAutoStartLocal.disabled = false;
+      }
+    });
+  }
+
   btnToggleLogs.addEventListener("click", async () => {
     const isOpen = backendLogs.classList.toggle("open");
     if (isOpen) {
       const lines = await api.getBackendLogs();
-      backendLogs.textContent = lines.length > 0 ? lines.join("\n") : "(no backend output captured yet)";
+      backendLogs.textContent = lines.length > 0 ? lines.join("\n") : "(no Local Panel output captured yet)";
     }
   });
 
@@ -308,6 +349,17 @@
     }
     if (payload.platform) {
       currentPlatform = payload.platform;
+    }
+    if (chkAutoStartLocal) {
+      const pref =
+        typeof payload.autoStartLocal === "boolean"
+          ? payload.autoStartLocal
+          : typeof payload.store?.autoStartLocal === "boolean"
+            ? payload.store.autoStartLocal
+            : null;
+      if (pref !== null) {
+        chkAutoStartLocal.checked = pref;
+      }
     }
     renderLocalSetupCard(hasLocalInstall, currentPlatform);
     if (payload.backend) {

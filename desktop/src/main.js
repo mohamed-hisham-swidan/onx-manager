@@ -11,6 +11,7 @@ const {
   loadStore,
   removeRemote,
   setActiveTarget,
+  setAutoStartLocal,
   upsertRemote,
 } = require("./connectionsStore");
 
@@ -26,6 +27,7 @@ let backendManager = null;
 let isQuitting = false;
 let isLoadingLauncher = false;
 let lastRemoteError = null;
+let localConnectSeq = 0;
 let activeTarget = { mode: "launcher", url: null, label: "Connection Launcher" };
 
 function getStorePath() {
@@ -215,7 +217,7 @@ function buildTray() {
         },
       },
       {
-        label: "Restart Local Backend",
+        label: "Restart Local Panel",
         click: () => restartLocalBackend(),
       },
       { type: "separator" },
@@ -239,10 +241,12 @@ function buildTray() {
 function broadcastStatus() {
   if (mainWindow && !mainWindow.isDestroyed()) {
     const hasLocalInstall = backendManager ? backendManager.hasLocalInstallation() : false;
+    const store = loadStore(getStorePath());
     mainWindow.webContents.send("desktop:status-change", {
       backend: backendManager ? backendManager.getSnapshot() : null,
       target: activeTarget,
       hasLocalInstall,
+      autoStartLocal: store.autoStartLocal !== false,
       installDir: backendManager ? backendManager.installDir : null,
       platform: process.platform,
       remoteError: lastRemoteError,
@@ -268,7 +272,12 @@ async function loadLauncherScreen() {
 }
 
 async function connectLocal() {
+  const seq = ++localConnectSeq;
   const snap = await backendManager.start();
+  if (seq !== localConnectSeq || backendManager._aborted || snap.status !== "running" || !snap.url) {
+    broadcastStatus();
+    return backendManager.getSnapshot();
+  }
   lastRemoteError = null;
   setActiveTarget(getStorePath(), "local", null);
   activeTarget = { mode: "local", url: snap.url, label: "Local Panel" };
@@ -279,7 +288,20 @@ async function connectLocal() {
   return snap;
 }
 
+async function stopLocalPanel() {
+  localConnectSeq += 1;
+  await backendManager.stop();
+  if (activeTarget.mode === "local") {
+    await loadLauncherScreen();
+  } else {
+    broadcastStatus();
+  }
+  return backendManager.getSnapshot();
+}
+
 async function connectRemote({ id, name, url }) {
+  // Cancel any in-flight Local Panel startup immediately so it cannot hijack navigation.
+  localConnectSeq += 1;
   const probe = await probePanelEndpoint(url);
   if (!probe.ok) {
     throw new Error(probe.error || "Unable to reach remote ONX Manager panel.");
@@ -287,7 +309,7 @@ async function connectRemote({ id, name, url }) {
   const { store, entry } = upsertRemote(getStorePath(), { id, name, url: probe.url });
   setActiveTarget(getStorePath(), "remote", entry.id);
   lastRemoteError = null;
-  // Stop local backend when connecting remotely to minimize RAM/CPU footprint.
+  // Stop Local Panel when connecting remotely to minimize RAM/CPU footprint.
   await backendManager.stop();
   activeTarget = { mode: "remote", url: entry.url, label: entry.name };
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -298,7 +320,12 @@ async function connectRemote({ id, name, url }) {
 }
 
 async function restartLocalBackend() {
+  const seq = ++localConnectSeq;
   const snap = await backendManager.restart();
+  if (seq !== localConnectSeq || backendManager._aborted || snap.status !== "running" || !snap.url) {
+    broadcastStatus();
+    return backendManager.getSnapshot();
+  }
   if (
     (activeTarget.mode === "local" || activeTarget.mode === "launcher") &&
     mainWindow &&
@@ -355,6 +382,16 @@ function registerIpc() {
     assertLauncherSender(evt);
     return restartLocalBackend();
   });
+  ipcMain.handle("desktop:stop-local", (evt) => {
+    assertLauncherSender(evt);
+    return stopLocalPanel();
+  });
+  ipcMain.handle("desktop:set-auto-start-local", (evt, enabled) => {
+    assertLauncherSender(evt);
+    const updated = setAutoStartLocal(getStorePath(), Boolean(enabled));
+    broadcastStatus();
+    return updated;
+  });
   ipcMain.handle("desktop:open-launcher", (evt) => {
     assertLauncherSender(evt);
     return loadLauncherScreen();
@@ -404,11 +441,12 @@ if (!gotSingleInstanceLock) {
 
     await loadLauncherScreen();
 
-    // Auto-start default Local mode unless user explicitly opens switcher
-    // or a standalone packaged build has no local backend installed yet.
+    // Auto-start default Local Panel unless user disabled auto-start, explicitly
+    // opened the switcher, or a standalone packaged build has no Local Panel installed yet.
     const store = loadStore(getStorePath());
     const shouldAutoStartLocal =
       store.lastMode === "local" &&
+      store.autoStartLocal !== false &&
       !process.argv.includes("--chooser") &&
       (!app.isPackaged || backendManager.hasLocalInstallation());
     if (shouldAutoStartLocal) {

@@ -11,6 +11,7 @@ const {
   normalizePanelUrl,
   removeRemote,
   setActiveTarget,
+  setAutoStartLocal,
   upsertRemote,
 } = require("../connectionsStore");
 
@@ -66,6 +67,31 @@ test("connections store persists remotes, updates active target, and removes cle
     assert.equal(afterDelete.remotes.length, 0);
     assert.equal(afterDelete.lastMode, "local");
     assert.equal(afterDelete.lastRemoteId, null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("connections store persists autoStartLocal preference (defaults to true, survives reloads)", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "onx-desktop-autostart-"));
+  const storeFile = path.join(tmpDir, "connections.json");
+
+  try {
+    const initial = loadStore(storeFile);
+    assert.equal(initial.autoStartLocal, true);
+
+    const disabled = setAutoStartLocal(storeFile, false);
+    assert.equal(disabled.autoStartLocal, false);
+    assert.equal(loadStore(storeFile).autoStartLocal, false);
+
+    // Updating remotes or active target must preserve autoStartLocal=false
+    const { entry } = upsertRemote(storeFile, { name: "VPS", url: "https://vps.example.com" });
+    setActiveTarget(storeFile, "remote", entry.id);
+    assert.equal(loadStore(storeFile).autoStartLocal, false);
+
+    const reEnabled = setAutoStartLocal(storeFile, true);
+    assert.equal(reEnabled.autoStartLocal, true);
+    assert.equal(loadStore(storeFile).autoStartLocal, true);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

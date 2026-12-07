@@ -365,3 +365,49 @@ test(
     }
   },
 );
+
+test(
+  "LocalBackendManager cancels in-flight startup cleanly on stop() without entering error state",
+  { skip: process.platform === "win32" },
+  async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "onx-desktop-cancel-"));
+    const backendDir = path.join(dir, "backend");
+    const venvBinDir = path.join(backendDir, ".venv", "bin");
+    fs.mkdirSync(venvBinDir, { recursive: true });
+    fs.writeFileSync(path.join(backendDir, "pyproject.toml"), "[project]\nname='onx-manager'\n");
+
+    // Fake python that sleeps without ever serving /health (simulates slow boot)
+    const slowScript = path.join(dir, "slow_uvicorn.mjs");
+    fs.writeFileSync(
+      slowScript,
+      `setInterval(() => {}, 1000);\nprocess.on("SIGTERM", () => process.exit(0));\n`,
+    );
+    const wrapperPath = path.join(venvBinDir, "python");
+    fs.writeFileSync(
+      wrapperPath,
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(slowScript)} "$@"\n`,
+    );
+    fs.chmodSync(wrapperPath, 0o755);
+
+    const mgr = new LocalBackendManager({
+      installDir: dir,
+      preferredPort: 48180,
+      healthTimeoutMs: 15000,
+    });
+    try {
+      const startPromise = mgr.start();
+      await new Promise((r) => setTimeout(r, 250));
+      assert.equal(mgr.status, "starting");
+
+      await mgr.stop();
+      const snap = await startPromise;
+      assert.equal(snap.status, "stopped");
+      assert.equal(snap.error, null);
+      assert.equal(mgr.status, "stopped");
+      assert.equal(mgr.lastError, null);
+    } finally {
+      await mgr.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
