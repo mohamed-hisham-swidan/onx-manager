@@ -53,6 +53,7 @@ class DeploymentResult:
     address: str
     port: int
     pid: int | None = None
+    start_time: int | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
 

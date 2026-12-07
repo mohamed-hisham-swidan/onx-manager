@@ -1,11 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { waitFor } from "@testing-library/react";
+import { act, waitFor } from "@testing-library/react";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { CreateServerPage } from "./CreateServerPage";
 import { ApiError } from "@/services/api";
+import { useProvisionProgressStore } from "@/stores/provisionProgressStore";
 
 const listSoftwareMock = vi.fn();
 const listSoftwareVersionsMock = vi.fn();
@@ -1015,5 +1016,168 @@ describe("CreateServerPage sequential naming, stepper, and optional add-ons step
     expect(note).toHaveTextContent(/Downloads Purpur 1\.21\.11 and verifies the file/i);
 
     expect(screen.queryAllByRole("button", { name: /^Edit$/i })).toHaveLength(0);
+  });
+
+  it("auto-opens ModpackInstallWizardModal after async Forge provisioning finishes and never double-opens", async () => {
+    useProvisionProgressStore.getState().clear();
+    listSoftwareMock.mockResolvedValue([
+      { type: "forge", name: "Forge", description: "Classic mod loader" },
+    ]);
+    listSoftwareVersionsMock.mockResolvedValue(["1.20.1"]);
+    searchMarketplaceGlobalMock.mockResolvedValue({
+      items: [
+        {
+          project_id: "pack-zombie",
+          slug: "zombie-invade",
+          title: "Zombie Invade 100 Days",
+          description: "Hardcore zombie survival modpack",
+          author: "tester",
+          project_types: ["modpack"],
+          downloads: 50000,
+          follows: 1200,
+          icon_url: "",
+          latest_version_id: "ver-zombie-1",
+          categories: ["forge"],
+          loaders: ["forge"],
+        },
+      ],
+      total_hits: 1,
+      offset: 0,
+      limit: 12,
+    });
+    getMarketplaceProjectVersionsMock.mockResolvedValue({
+      project_id: "pack-zombie",
+      versions: [
+        {
+          version_id: "ver-zombie-1",
+          project_id: "pack-zombie",
+          version_number: "1.0.0",
+          name: "Zombie Invade 1.0.0",
+          game_versions: ["1.20.1"],
+          loaders: ["forge"],
+          files: [
+            {
+              url: "https://cdn.modrinth.com/zombie-1.0.0.mrpack",
+              filename: "zombie-1.0.0.mrpack",
+              size_bytes: 204800,
+              sha1: "a",
+              sha512: "b",
+              primary: true,
+            },
+          ],
+          dependencies: [],
+          version_type: "release",
+        },
+      ],
+      selected: null,
+      notice: "",
+      notice_kind: "",
+      total: 1,
+    });
+    mutateAsyncMock.mockResolvedValue({
+      server_id: "srv-forge-async-1",
+      provisioning_progress: {
+        status: "provisioning",
+        percent: 20,
+        current_step_id: "download_core",
+        message: "Downloading Forge installer...",
+        steps: [],
+        activity: [],
+        artifacts: [],
+      },
+    });
+    inspectModpackMock.mockResolvedValue({
+      server_id: "srv-forge-async-1",
+      staged_pack_id: "staged-zombie-1",
+      source: "modrinth",
+      mc_version: "1.20.1",
+      loader_id: "forge",
+      loader_version: "47.3.0",
+      has_unresolved_blockers: false,
+      plan: {
+        source: "modrinth",
+        mc_version: "1.20.1",
+        loader_id: "forge",
+        loader_version: "47.3.0",
+        version_label: "1.0.0",
+        files: [],
+        overrides: [],
+        manual_blockers: [],
+        skipped_client_files: [],
+        skipped_client_override_jars: [],
+        skipped_optional_files: [],
+        warnings: [],
+        has_unresolved_blockers: false,
+      },
+    });
+
+    const user = userEvent.setup();
+    renderPage();
+
+    // Switch to Modpack creation mode and select the Forge modpack
+    await user.click(await screen.findByTestId("software-card-modpack"));
+    await user.click(await screen.findByTestId("modpack-card-pack-zombie"));
+    await user.click(await screen.findByTestId("modpack-version-row-ver-zombie-1"));
+    await user.click(screen.getByTestId("modpack-step-continue-btn"));
+
+    // Proceed through Config -> Properties -> Review -> Create Server
+    expect(await screen.findByText("Server Configuration")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^Next$/i }));
+    await user.click(await screen.findByRole("button", { name: /^Next$/i }));
+    await user.click(await screen.findByRole("button", { name: "Create Server" }));
+
+    // While provisioning is still running: waiting banner is visible, modal is NOT open,
+    // and Open Server Console is NOT shown as a primary CTA.
+    expect(
+      await screen.findByTestId("modpack-waiting-provisioning-banner"),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Open Server Console/i })).not.toBeInTheDocument();
+    expect(inspectModpackMock).not.toHaveBeenCalled();
+
+    // Live provisioning transitions to "completed" via store update
+    act(() => {
+      useProvisionProgressStore.getState().setProgress("srv-forge-async-1", {
+        stage: "success",
+        percent: 100,
+        message: "Server ready",
+        timestamp: Date.now(),
+        snapshot: {
+          server_id: "srv-forge-async-1",
+          status: "completed",
+          percent: 100,
+          current_step_id: "finalize",
+          message: "Server ready",
+          started_at: "2026-12-07T10:00:00Z",
+          elapsed_ms: 4200,
+          steps: [],
+          activity: [],
+          artifacts: [],
+        },
+      });
+    });
+
+    // ModpackInstallWizardModal auto-opens and inspects the selected Modrinth version
+    await waitFor(() => {
+      expect(inspectModpackMock).toHaveBeenCalledWith(
+        "srv-forge-async-1",
+        { modrinthVersionId: "ver-zombie-1", modrinthProjectId: "pack-zombie" },
+        expect.any(Object),
+      );
+    });
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+
+    // Closing the modal must NOT auto-open it a second time, and done screen keeps
+    // "Install Selected Modpack" as primary CTA + secondary skip link.
+    const closeBtn = screen.getByRole("button", { name: /close/i });
+    await user.click(closeBtn);
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId("open-modpack-installer-btn")).toHaveTextContent(
+      /Install Selected Modpack/i,
+    );
+    expect(screen.getByTestId("skip-modpack-open-console-btn")).toBeInTheDocument();
+    expect(inspectModpackMock).toHaveBeenCalledTimes(1);
   });
 });

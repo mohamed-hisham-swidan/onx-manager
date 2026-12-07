@@ -72,6 +72,11 @@ export function CreateServerPage() {
   const [modpackBranch, setModpackBranch] = useState<string | null>(null);
   const [isModpackWizardOpen, setIsModpackWizardOpen] = useState(false);
   const [modpackInstalled, setModpackInstalled] = useState(false);
+  const [provisioningStatus, setProvisioningStatus] = useState<
+    "provisioning" | "completed" | "failed"
+  >("provisioning");
+  const hasAutoOpenedModpackRef = useRef<string | null>(null);
+  const modpackBranchRef = useRef<string | null>(null);
   const [installingAddons, setInstallingAddons] = useState(false);
   const [addonInstallStatus, setAddonInstallStatus] = useState<string | null>(null);
   const [installedAddonTitles, setInstalledAddonTitles] = useState<string[]>([]);
@@ -323,9 +328,19 @@ export function CreateServerPage() {
         setAddonInstallStatus(null);
       }
 
+      const initialProvStatus: "provisioning" | "completed" | "failed" =
+        !rawSnap || typeof rawSnap !== "object"
+          ? "completed"
+          : rawSnap.status === "completed"
+            ? "completed"
+            : rawSnap.status === "failed"
+              ? "failed"
+              : "provisioning";
+
       let preparedModpackBranch: string | null = null;
       if (
         creationMode === "modpack" &&
+        initialProvStatus === "completed" &&
         data.mode === "advanced" &&
         typeof api.createServerBranch === "function"
       ) {
@@ -336,16 +351,12 @@ export function CreateServerPage() {
           preparedModpackBranch = null;
         }
       }
+      modpackBranchRef.current = preparedModpackBranch;
       setModpackBranch(preparedModpackBranch);
-
+      setModpackInstalled(false);
+      hasAutoOpenedModpackRef.current = null;
+      setProvisioningStatus(initialProvStatus);
       setStep("done");
-      const provisioningComplete =
-        !rawSnap ||
-        typeof rawSnap !== "object" ||
-        rawSnap.status === "completed";
-      if (creationMode === "modpack" && provisioningComplete) {
-        setIsModpackWizardOpen(true);
-      }
     } catch (e) {
       if (e instanceof ApiError) {
         if (e.code === "INFRASTRUCTURE_ERROR") {
@@ -380,6 +391,50 @@ export function CreateServerPage() {
       }
     }
   };
+
+  // Auto-open the modpack installer once async Forge/NeoForge provisioning finishes.
+  useEffect(() => {
+    if (
+      step !== "done" ||
+      !createdId ||
+      creationMode !== "modpack" ||
+      modpackInstalled ||
+      provisioningStatus !== "completed" ||
+      hasAutoOpenedModpackRef.current === createdId
+    ) {
+      return;
+    }
+    hasAutoOpenedModpackRef.current = createdId;
+    let cancelled = false;
+    const ensureBranchAndOpen = async () => {
+      if (
+        data.mode === "advanced" &&
+        !modpackBranchRef.current &&
+        typeof api.createServerBranch === "function"
+      ) {
+        try {
+          await api.createServerBranch(createdId, { name: "modpack-setup" });
+          if (!cancelled) {
+            modpackBranchRef.current = "modpack-setup";
+            setModpackBranch("modpack-setup");
+          }
+        } catch {
+          // Proceed even if branch already exists or creation is unavailable.
+        }
+      }
+      if (!cancelled) {
+        setIsModpackWizardOpen(true);
+      }
+    };
+    void ensureBranchAndOpen();
+    return () => {
+      cancelled = true;
+    };
+  }, [step, createdId, creationMode, modpackInstalled, provisioningStatus, data.mode, api]);
+
+  const isModpackAwaitingInstall = creationMode === "modpack" && !modpackInstalled;
+  const isModpackWaitingProvisioning =
+    isModpackAwaitingInstall && provisioningStatus === "provisioning";
 
   return (
     <div className="w-full min-w-0 max-w-3xl mx-auto">
@@ -563,18 +618,34 @@ export function CreateServerPage() {
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-default bg-surface-card px-5 py-4 shadow-xs">
             <div className="flex items-center gap-3">
-              <span className="flex h-8 w-8 items-center justify-center rounded-full bg-status-success-bg text-status-success">
-                <Icon name="check" size={18} />
+              <span
+                className={`flex h-8 w-8 items-center justify-center rounded-full ${
+                  isModpackWaitingProvisioning
+                    ? "bg-status-info-bg text-status-info"
+                    : "bg-status-success-bg text-status-success"
+                }`}
+              >
+                {isModpackWaitingProvisioning ? (
+                  <span className="h-4 w-4 animate-spin rounded-full border-2 border-status-info/30 border-t-status-info" />
+                ) : (
+                  <Icon name="check" size={18} />
+                )}
               </span>
               <div>
                 <h3 className="text-base font-semibold text-text-primary">
-                  {modpackInstalled ? "Server & Modpack Ready" : "Server Created"}
+                  {modpackInstalled
+                    ? "Server & Modpack Ready"
+                    : isModpackWaitingProvisioning
+                      ? "Setting Up Server…"
+                      : "Server Created"}
                 </h3>
                 <p className="text-xs text-text-muted">
                   {creationMode === "modpack"
                     ? modpackInstalled
                       ? `${data.name} is set up and your modpack has been installed.`
-                      : `${data.name} is ready. Upload and install your .mrpack or CurseForge modpack below.`
+                      : isModpackWaitingProvisioning
+                        ? `Finishing ${data.serverType} setup before installing your modpack.`
+                        : `${data.name} is ready. Install your selected modpack before starting the server.`
                     : installedAddonTitles.length > 0
                       ? `${data.name} is ready with ${installedAddonTitles.length} installed (${installedAddonTitles.join(", ")}).`
                       : `${data.name} setup summary and live progress.`}
@@ -582,20 +653,52 @@ export function CreateServerPage() {
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {creationMode === "modpack" && (
-                <button
-                  type="button"
-                  data-testid="open-modpack-installer-btn"
-                  onClick={() => setIsModpackWizardOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-accent-primary/40 bg-accent-primary/10 hover:bg-accent-primary/20 text-accent-primary text-xs font-semibold transition-colors cursor-pointer"
-                >
-                  <Icon name="download" size={14} />
-                  {modpackInstalled
-                    ? "Re-run Modpack Installer"
-                    : selectedModpack
-                      ? "Install Selected Modpack"
-                      : "Install Modpack"}
-                </button>
+              {creationMode === "modpack" && !modpackInstalled && provisioningStatus === "completed" && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="open-modpack-installer-btn"
+                    onClick={() => setIsModpackWizardOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-accent-primary hover:bg-accent-hover text-accent-contrast-text text-xs font-semibold transition-colors shadow-xs cursor-pointer"
+                  >
+                    <Icon name="download" size={14} />
+                    {selectedModpack ? "Install Selected Modpack" : "Install Modpack"}
+                  </button>
+                  {createdId && (
+                    <button
+                      type="button"
+                      data-testid="skip-modpack-open-console-btn"
+                      onClick={() => navigate(`/servers/${createdId}/console`)}
+                      className="px-3 py-2 rounded-lg text-xs font-medium text-text-muted hover:text-text-primary hover:bg-surface-hover transition-colors cursor-pointer"
+                    >
+                      Skip modpack &amp; open console
+                    </button>
+                  )}
+                </>
+              )}
+              {creationMode === "modpack" && modpackInstalled && (
+                <>
+                  {createdId && (
+                    <button
+                      type="button"
+                      data-testid="done-open-console-btn"
+                      onClick={() => navigate(`/servers/${createdId}/console`)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-accent-primary hover:bg-accent-hover text-accent-contrast-text text-xs font-semibold transition-colors shadow-xs cursor-pointer"
+                    >
+                      <Icon name="terminal" size={14} />
+                      Open Console
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="open-modpack-installer-btn"
+                    onClick={() => setIsModpackWizardOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-accent-primary/40 bg-accent-primary/10 hover:bg-accent-primary/20 text-accent-primary text-xs font-semibold transition-colors cursor-pointer"
+                  >
+                    <Icon name="download" size={14} />
+                    Re-run Modpack Installer
+                  </button>
+                </>
               )}
               <button
                 type="button"
@@ -606,6 +709,20 @@ export function CreateServerPage() {
               </button>
             </div>
           </div>
+
+          {isModpackWaitingProvisioning && (
+            <div
+              role="status"
+              data-testid="modpack-waiting-provisioning-banner"
+              className="flex items-center gap-2.5 rounded-xl border border-status-info-border bg-status-info-bg px-4 py-3 text-xs text-status-info"
+            >
+              <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-status-info/30 border-t-status-info" />
+              <span>
+                Setting up Forge/NeoForge… Modpack installer will open automatically once setup
+                finishes.
+              </span>
+            </div>
+          )}
 
           {failedAddonTitles.length > 0 && (
             <div
@@ -635,6 +752,8 @@ export function CreateServerPage() {
               port={Number(data.port) || 25565}
               initialSnapshot={createdSnapshot}
               enablePollingFallback
+              hideCompletionActions={isModpackAwaitingInstall}
+              onStatusChange={setProvisioningStatus}
               onOpenConsole={() => navigate(`/servers/${createdId}/console`)}
             />
           )}

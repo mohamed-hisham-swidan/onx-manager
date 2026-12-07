@@ -481,6 +481,7 @@ async def _auto_repair(
                 pid=state.tmux_pid or state.runtime_pid or 0,
                 port=state.port,
                 external_id=state.external_id or f"{IDENTITY.temp_prefix_new}{state.server_id}",
+                start_time=server.runtime.start_time if server.runtime else None,
             )
             await repo.save(server)
             actions.append(

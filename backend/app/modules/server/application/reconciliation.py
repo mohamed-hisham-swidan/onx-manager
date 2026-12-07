@@ -221,6 +221,7 @@ async def reconcile_servers(repo: ServerRepository) -> list[dict]:
                             port=server.runtime.port,
                             host=server.runtime.host,
                             external_id=server.runtime.external_id,
+                            start_time=server.runtime.start_time,
                         )
                         await repo.save(server)
                         results.append(
@@ -325,26 +326,100 @@ async def reconcile_servers(repo: ServerRepository) -> list[dict]:
 
             elif server.status == ServerStatus.CRASHED:
                 if status == ServerRuntimeStatus.RUNNING:
-                    logger.info(
-                        "Server %s was CRASHED in DB but runtime is RUNNING"
-                        " — recovering to RUNNING",
-                        label,
+                    from app.core.settings_store import get_live_settings
+                    from app.modules.server.application.supervisor import RuntimeSupervisor
+                    from app.modules.server.infrastructure.signal_detection import (
+                        check_runtime_boot_readiness,
+                        resolve_boot_cutoff,
                     )
-                    server.mark_running(
-                        pid=server.runtime.pid or 0,
-                        port=server.runtime.port,
-                        host=server.runtime.host,
-                        external_id=server.runtime.external_id,
+
+                    probe_host = (server.runtime.host if server.runtime else "") or "127.0.0.1"
+                    probe_port = (
+                        server.runtime.port
+                        if (server.runtime and server.runtime.port)
+                        else server.properties.port.value
                     )
-                    await repo.save(server)
-                    results.append(
-                        {
-                            "server_id": sid,
-                            "old_status": old_status,
-                            "new_status": "running",
-                            "action": "recovered",
-                        }
+                    boot_ready = await check_runtime_boot_readiness(
+                        provider=provider,
+                        handle=handle,
+                        server_dir=server_dir,
+                        host=probe_host,
+                        port=probe_port,
+                        since=resolve_boot_cutoff(server),
                     )
+                    if boot_ready:
+                        logger.info(
+                            "Server %s was CRASHED in DB but runtime is confirmed boot-ready"
+                            " — recovering to RUNNING",
+                            label,
+                        )
+                        server.mark_running(
+                            pid=server.runtime.pid or 0,
+                            port=server.runtime.port,
+                            host=server.runtime.host,
+                            external_id=server.runtime.external_id,
+                            start_time=server.runtime.start_time,
+                        )
+                        await repo.save(server)
+                        results.append(
+                            {
+                                "server_id": sid,
+                                "old_status": old_status,
+                                "new_status": "running",
+                                "action": "recovered",
+                            }
+                        )
+                    else:
+                        logger.info(
+                            "Server %s was CRASHED in DB and runtime is alive but not boot-ready"
+                            " yet — recovering to STARTING",
+                            label,
+                        )
+                        prev_pid = server.runtime.pid or 0
+                        prev_port = server.runtime.port or server.properties.port.value
+                        prev_host = server.runtime.host or "127.0.0.1"
+                        prev_ext = server.runtime.external_id or ""
+                        prev_start = server.runtime.start_time
+                        server.start()
+                        server.record_runtime_starting(
+                            pid=prev_pid,
+                            port=prev_port,
+                            host=prev_host,
+                            external_id=prev_ext,
+                            start_time=prev_start,
+                        )
+                        await repo.save(server)
+                        active_sup = RuntimeSupervisor.get_for(sid)
+                        if not active_sup or not active_sup.is_running:
+                            try:
+                                startup_timeout = float(
+                                    server.startup_timeout_seconds
+                                    or get_live_settings().server_startup_timeout_seconds
+                                )
+                                RuntimeSupervisor.start_for(
+                                    server=server,
+                                    provider=provider,
+                                    handle=handle,
+                                    repo_get=lambda s_id: sql_get_server(s_id),
+                                    repo_save=lambda s: sql_save_server(s),
+                                    startup_timeout=startup_timeout,
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "Failed to attach supervisor for recovered STARTING server %s "
+                                    "in reconciliation: %s",
+                                    sid,
+                                    exc,
+                                )
+                        results.append(
+                            {
+                                "server_id": sid,
+                                "old_status": old_status,
+                                "new_status": "starting",
+                                "action": "recovered_starting",
+                                "reason": "runtime alive but still booting",
+                            }
+                        )
 
             elif server.status == ServerStatus.STOPPING:
                 has_handle = bool(server.runtime and server.runtime.external_id)

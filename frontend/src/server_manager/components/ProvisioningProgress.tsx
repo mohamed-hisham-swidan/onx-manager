@@ -28,6 +28,8 @@ export interface ProvisioningProgressProps {
   retryable?: boolean;
   retrying?: boolean;
   enablePollingFallback?: boolean;
+  hideCompletionActions?: boolean;
+  onStatusChange?: (status: "provisioning" | "completed" | "failed") => void;
   onRetryProvisioning?: () => void;
   onOpenConsole?: () => void;
   onStartServer?: () => Promise<void> | void;
@@ -292,6 +294,8 @@ export function ProvisioningProgress({
   retryable = true,
   retrying = false,
   enablePollingFallback = false,
+  hideCompletionActions = false,
+  onStatusChange,
   onRetryProvisioning,
   onOpenConsole,
   onStartServer,
@@ -309,6 +313,15 @@ export function ProvisioningProgress({
     ? snapshot.status === "failed"
     : liveProgress?.stage === "failed" || liveProgress?.stage === "timeout";
   const isTerminal = isCompleted || isFailed;
+  const derivedStatus: "provisioning" | "completed" | "failed" = isCompleted
+    ? "completed"
+    : isFailed
+      ? "failed"
+      : "provisioning";
+
+  useEffect(() => {
+    onStatusChange?.(derivedStatus);
+  }, [derivedStatus, onStatusChange]);
 
   const effectiveStage = hasSnapshot
     ? isCompleted
@@ -808,25 +821,27 @@ export function ProvisioningProgress({
               </li>
             ))}
           </ul>
-          <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
-            <button
-              type="button"
-              onClick={handleStartServer}
-              disabled={startingServer}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-4 py-2 text-xs font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              <Icon name="play" size={13} />
-              <span>{startingServer ? "Starting..." : "Start Server Now"}</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleOpenConsole}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover transition-colors shadow-xs cursor-pointer"
-            >
-              <Icon name="terminal" size={13} />
-              <span>Open Server Console</span>
-            </button>
-          </div>
+          {!hideCompletionActions && (
+            <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={handleStartServer}
+                disabled={startingServer}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-4 py-2 text-xs font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                <Icon name="play" size={13} />
+                <span>{startingServer ? "Starting..." : "Start Server Now"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenConsole}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover transition-colors shadow-xs cursor-pointer"
+              >
+                <Icon name="terminal" size={13} />
+                <span>Open Server Console</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 

@@ -28,11 +28,88 @@ DEFAULT_BOOT_MARKERS: tuple[str, ...] = ("Done (",)
 ANSI_ESCAPE_RE: re.Pattern[str] = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 DONE_BOOT_LINE_PATTERN = (
     r"^(?!.*\[modloading-worker\b).*?\bINFO\b\]?(?:\s*\[[^\]]*\])*[^\S\r\n]*:?[^\S\r\n]+"
-    r"(?:Done \([0-9.,]+s\)!(?:[^\S\r\n]+For help, type [\"']?help[\"']?)?|Listening on /)"
+    r"Done \([0-9.,]+s\)!(?:[^\S\r\n]+For help, type [\"']?help[\"']?)?"
 )
 DONE_BOOT_LINE_RE: re.Pattern[str] = re.compile(
     DONE_BOOT_LINE_PATTERN, re.MULTILINE
 )
+_RFC3339_RE: re.Pattern[str] = re.compile(
+    r"^(?P<head>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(?P<frac>\d+))?"
+    r"(?P<tz>Z|[+-]\d{2}:?\d{2})$"
+)
+_RFC3339_LINE_PREFIX_RE: re.Pattern[str] = re.compile(
+    r"^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))(?:\s|$)"
+)
+
+
+def parse_rfc3339_timestamp(raw: str | None) -> datetime | None:
+    """Parse an RFC3339 / ISO8601 timestamp (including Docker nanosecond precision) to UTC."""
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    m = _RFC3339_RE.match(cleaned)
+    if not m:
+        return None
+    head = m.group("head").replace(" ", "T")
+    frac = m.group("frac")
+    tz = m.group("tz")
+    if frac:
+        frac_us = frac[:6].ljust(6, "0")
+        iso = f"{head}.{frac_us}"
+    else:
+        iso = head
+    if tz == "Z":
+        iso += "+00:00"
+    elif len(tz) == 5 and ":" not in tz:
+        iso += f"{tz[:3]}:{tz[3:]}"
+    else:
+        iso += tz
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if dt.year <= 1:
+        return None
+    return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def format_rfc3339_utc(dt: datetime) -> str:
+    """Format a datetime as an RFC3339 UTC string suitable for ``docker logs --since``."""
+    utc_dt = dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    return utc_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def filter_lines_since(
+    log_content: str | list[str],
+    since: datetime | None,
+    *,
+    require_timestamp: bool = False,
+) -> list[str]:
+    """Filter log lines so any RFC3339-timestamped line strictly before *since* is excluded.
+
+    When *require_timestamp* is True (used for disk fallback logs), lines without
+    a parseable RFC3339 timestamp prefix are also rejected so bare file ``mtime``
+    can never pass a stale previous-boot log line.
+    """
+    lines = log_content if isinstance(log_content, list) else log_content.splitlines()
+    if since is None:
+        return list(lines)
+    since_utc = since.astimezone(UTC) if since.tzinfo is not None else since.replace(tzinfo=UTC)
+    kept: list[str] = []
+    for line in lines:
+        cleaned = strip_ansi_codes(line)
+        m = _RFC3339_LINE_PREFIX_RE.match(cleaned)
+        if m:
+            line_ts = parse_rfc3339_timestamp(m.group("ts"))
+            if line_ts is not None:
+                if line_ts >= since_utc:
+                    kept.append(line)
+                continue
+        if not require_timestamp:
+            kept.append(line)
+    return kept
 
 
 def strip_ansi_codes(text: str) -> str:
@@ -332,7 +409,10 @@ def resolve_boot_cutoff(server: Any) -> datetime | None:
     raw_start = getattr(runtime, "start_time", None) if runtime is not None else None
     if isinstance(raw_start, (int, float)) and raw_start > 0:
         with contextlib.suppress(OSError, OverflowError, ValueError):
-            return datetime.fromtimestamp(float(raw_start), tz=UTC) - timedelta(seconds=5)
+            # start_time is already floored to integer seconds of the container/process
+            # launch time; never subtract extra seconds that could reach back into a
+            # previous boot during a quick restart.
+            return datetime.fromtimestamp(float(raw_start), tz=UTC)
 
     updated_at = getattr(server, "updated_at", None)
     if isinstance(updated_at, datetime):
@@ -354,29 +434,67 @@ async def check_runtime_boot_readiness(
     """Return True only when genuine boot-ready evidence exists.
 
     Checks:
-    1. Provider console logs against ``DONE_BOOT_LINE_RE``.
-    2. Fresh ``<server_dir>/logs/latest.log`` (only when *since* is given) against
+    1. Provider console logs (scoped with ``since`` / Docker ``StartedAt``) against
        ``DONE_BOOT_LINE_RE``.
+    2. For non-Docker providers only: ``<server_dir>/logs/latest.log`` with line-level
+       timestamp validation after *since* (never bare file ``mtime``).
     3. Live Minecraft Server List Ping (SLP) probe on ``host:port``.
     """
+    is_docker = getattr(provider, "provider_type", "") == "docker"
+    effective_since = since
+
+    if is_docker and handle is not None:
+        get_started_at = getattr(provider, "get_container_started_at", None)
+        container_ref = getattr(handle, "external_id", "") or ""
+        if callable(get_started_at) and container_ref:
+            try:
+                started_res = get_started_at(container_ref)
+                if inspect.isawaitable(started_res):
+                    started_res = await started_res
+                if isinstance(started_res, datetime):
+                    started_utc = (
+                        started_res.astimezone(UTC)
+                        if started_res.tzinfo is not None
+                        else started_res.replace(tzinfo=UTC)
+                    )
+                    if effective_since is None or started_utc > effective_since:
+                        effective_since = started_utc
+            except Exception as exc:
+                logger.debug("Failed to inspect Docker StartedAt for %s: %s", container_ref, exc)
+
     if provider is not None and handle is not None:
         console_fn = getattr(provider, "console", None)
         if callable(console_fn):
             try:
-                raw_logs = console_fn(handle, tail=200)
+                accepts_since = False
+                with contextlib.suppress(TypeError, ValueError):
+                    sig = inspect.signature(console_fn)
+                    accepts_since = "since" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                if accepts_since and effective_since is not None:
+                    raw_logs = console_fn(handle, tail=200, since=effective_since)
+                else:
+                    raw_logs = console_fn(handle, tail=200)
                 if inspect.isawaitable(raw_logs):
                     raw_logs = await raw_logs
-                if isinstance(raw_logs, (str, list)) and matches_boot_done_regex(raw_logs):
-                    return True
+                if isinstance(raw_logs, (str, list)):
+                    filtered_logs = filter_lines_since(raw_logs, effective_since)
+                    if matches_boot_done_regex(filtered_logs):
+                        return True
             except Exception as exc:
                 logger.debug("Boot readiness console check failed: %s", exc)
 
-    if server_dir and since is not None:
+    if not is_docker and server_dir and effective_since is not None:
         log_path = Path(server_dir) / "logs" / "latest.log"
-        if log_path.is_file() and _mtime_at_or_after(log_path, since):
+        if log_path.is_file() and _mtime_at_or_after(log_path, effective_since):
             try:
                 content = log_path.read_text(encoding="utf-8", errors="replace")
-                if matches_boot_done_regex(content):
+                filtered = filter_lines_since(
+                    content, effective_since, require_timestamp=True
+                )
+                if matches_boot_done_regex(filtered):
                     return True
             except Exception as exc:
                 logger.debug("Boot readiness latest.log check failed: %s", exc)

@@ -116,6 +116,7 @@ class RestartServerHandler(CommandHandler[RestartServerCommand]):
             repo: ServerRepository = SQLServerRepository(uow.session)
             server = await repo.get(server_id)
             server_name = server.name
+            initial_status = server.status
             if server.status not in (
                 ServerStatus.RUNNING,
                 ServerStatus.STARTING,
@@ -226,12 +227,24 @@ class RestartServerHandler(CommandHandler[RestartServerCommand]):
         )
 
         if not stop_confirmed:
+            reverted_live = False
             async with UnitOfWork(self._event_bus) as uow:
                 repo = SQLServerRepository(uow.session)
                 server = await repo.get(server_id)
                 if status == ServerRuntimeStatus.RUNNING or not port_free:
                     if server.status == ServerStatus.STOPPING:
-                        server.revert_to_running()
+                        restore_as_starting = initial_status == ServerStatus.STARTING or (
+                            initial_status != ServerStatus.RUNNING
+                            and (
+                                server.runtime is None
+                                or server.runtime.running_start_time is None
+                            )
+                        )
+                        if restore_as_starting:
+                            server.revert_to_starting()
+                        else:
+                            server.revert_to_running()
+                        reverted_live = True
                         await repo.save(server)
                         for event in server.collect_events():
                             uow.add_event(event)
@@ -243,6 +256,28 @@ class RestartServerHandler(CommandHandler[RestartServerCommand]):
                         for event in server.collect_events():
                             uow.add_event(event)
                         await uow.commit()
+
+            if reverted_live:
+                active_sup = RuntimeSupervisor.get_for(sid)
+                if not active_sup or not active_sup.is_running:
+                    try:
+                        RuntimeSupervisor.start_for(
+                            server=server,
+                            provider=provider,
+                            handle=handle,
+                            repo_get=lambda s_id: sql_get_server(s_id),
+                            repo_save=lambda s: sql_save_server(s, self._event_bus),
+                            startup_timeout=float(
+                                server.startup_timeout_seconds
+                                or get_live_settings().server_startup_timeout_seconds
+                            ),
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to re-attach supervisor after restart stop failure for %s: %s",
+                            sid,
+                            exc,
+                        )
 
             logger.error(
                 'Server "%s" restart failed during stop phase — server_id=%s errors=%s',
@@ -549,7 +584,11 @@ class RestartServerHandler(CommandHandler[RestartServerCommand]):
                     port=result.port,
                     host=result.address,
                     external_id=external_id,
-                    start_time=result.metadata.get("start_time"),
+                    start_time=(
+                        result.start_time
+                        if result.start_time is not None
+                        else result.metadata.get("start_time")
+                    ),
                 )
                 await repo.save(server)
                 for event in server.collect_events():

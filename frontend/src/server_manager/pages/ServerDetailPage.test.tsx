@@ -533,4 +533,36 @@ describe("ServerDetailPage", () => {
 
     expect(useAttentionAckStore.getState().acknowledgedByServerId["srv-1"]).toBeUndefined();
   });
+
+  it("displays live CPU and RAM vitals during starting while keeping status Starting and TPS/Uptime gated", () => {
+    mockData = {
+      ...mockServer,
+      status: "starting",
+      max_memory_mb: 4096,
+      uptime_seconds: 120,
+    };
+    mockMetricsData = [
+      {
+        timestamp: "2026-12-07T10:00:00Z",
+        cpu_percent: 48.5,
+        ram_used_mb: 1536,
+        tps: 20.0,
+        players: 2,
+      },
+    ];
+
+    renderPage("srv-1");
+
+    // Live CPU and RAM values render during starting
+    const perfCard = screen.getByTestId("live-performance-card");
+    expect(perfCard).toHaveTextContent("48.5%");
+    expect(perfCard).toHaveTextContent("1.5 GB (37.5%)");
+
+    // TPS and Uptime stay gated until status === "running"
+    expect(screen.getByTestId("tps-usage-value")).toHaveTextContent("—");
+    expect(screen.getByTestId("server-uptime-widget")).toHaveTextContent("—");
+
+    // Header badge stays Starting (never Online)
+    expect(screen.queryByText(/• Online/i)).not.toBeInTheDocument();
+  });
 });

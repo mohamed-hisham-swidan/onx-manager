@@ -12,6 +12,7 @@ import shlex
 import socket
 import sys
 from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -1328,6 +1329,12 @@ class DockerProvider(ServerProvider):
                             container_rcon_port=container_rcon_port,
                         )
 
+                    started_at_dt = await self.get_container_started_at(target_container)
+                    if started_at_dt is None:
+                        started_at_dt = datetime.now(UTC)
+                    start_time_epoch = int(started_at_dt.timestamp())
+                    started_at_iso = started_at_dt.isoformat().replace("+00:00", "Z")
+
                     handle = ServerHandle(
                         provider="docker",
                         server_id=server_id,
@@ -1341,6 +1348,8 @@ class DockerProvider(ServerProvider):
                             "ports": {"game": port, "rcon": live_rcon_port},
                             "rcon_port": live_rcon_port,
                             "pid": pid,
+                            "start_time": start_time_epoch,
+                            "started_at_iso": started_at_iso,
                             "adopted": True,
                         },
                     )
@@ -1349,6 +1358,7 @@ class DockerProvider(ServerProvider):
                         address=address,
                         port=port,
                         pid=pid,
+                        start_time=start_time_epoch,
                         metadata=handle.metadata,
                     )
                 else:
@@ -1413,6 +1423,7 @@ class DockerProvider(ServerProvider):
         if returncode != 0:
             raise ProviderError("docker", "start", f"Container creation failed: {output.strip()}")
 
+        launch_fallback_utc = datetime.now(UTC)
         returncode, output = await self._docker_command("start", container_name)
         if (
             returncode != 0
@@ -1456,7 +1467,8 @@ class DockerProvider(ServerProvider):
                     raise ProviderError(
                         "docker", "start", f"Container creation failed: {out_c.strip()}"
                     )
-                returncode, output = await self._docker_command("start", container_name)
+                launch_fallback_utc = datetime.now(UTC)
+        returncode, output = await self._docker_command("start", container_name)
 
         if returncode != 0:
             container_logs: list[str] = []
@@ -1529,11 +1541,18 @@ class DockerProvider(ServerProvider):
             self._rcon_cache[server_id] = entry
             self._rcon_info[server_id] = entry
 
+        started_at_dt = await self.get_container_started_at(container_name)
+        if started_at_dt is None:
+            started_at_dt = launch_fallback_utc
+        start_time_epoch = int(started_at_dt.timestamp())
+        started_at_iso = started_at_dt.isoformat().replace("+00:00", "Z")
+
         return DeploymentResult(
             status=ServerRuntimeStatus.RUNNING,
             address=address,
             port=port,
             pid=pid,
+            start_time=start_time_epoch,
             metadata={
                 "handle": str(handle),
                 "session_name": container_name,
@@ -1544,6 +1563,8 @@ class DockerProvider(ServerProvider):
                 "port": port,
                 "container_port": container_port,
                 "network": network,
+                "start_time": start_time_epoch,
+                "started_at_iso": started_at_iso,
             },
         )
 
@@ -1782,6 +1803,24 @@ class DockerProvider(ServerProvider):
             return ServerRuntimeStatus.STOPPED
         return ServerRuntimeStatus.UNKNOWN
 
+    async def get_container_started_at(self, container_name: str) -> datetime | None:
+        """Inspect Docker's authoritative UTC ``.State.StartedAt`` for a container."""
+        if not container_name:
+            return None
+        from app.modules.server.infrastructure.signal_detection import (
+            parse_rfc3339_timestamp,
+        )
+
+        returncode, output = await self._docker_command(
+            "inspect",
+            container_name,
+            "--format",
+            "{{.State.StartedAt}}",
+        )
+        if returncode != 0 or not output.strip():
+            return None
+        return parse_rfc3339_timestamp(output.strip())
+
     async def wait_ready(
         self,
         server_id: str,
@@ -1790,12 +1829,14 @@ class DockerProvider(ServerProvider):
     ) -> bool:
         """Poll for server boot completion using the shared signal detection layer.
 
-        Inspects crash-reports, checks container running status, and polls container
-        logs and latest.log on disk for boot completion markers (e.g. 'Done (').
+        Inspects crash-reports, checks container running status, and polls current-boot
+        container stdout via ``docker logs --since <StartedAt>`` for genuine boot
+        completion markers (never unscoped disk ``logs/latest.log``).
         """
-        from datetime import UTC, datetime, timedelta
-
-        from app.modules.server.infrastructure.signal_detection import poll_boot_signals
+        from app.modules.server.infrastructure.signal_detection import (
+            parse_rfc3339_timestamp,
+            poll_boot_signals,
+        )
 
         container_name = (
             handle.external_id
@@ -1811,22 +1852,27 @@ class DockerProvider(ServerProvider):
                 server_dir = str(candidate)
 
         crash_dir = Path(server_dir) / "crash-reports" if server_dir else None
-        log_path = Path(server_dir) / "logs" / "latest.log" if server_dir else None
 
-        # Ignore stale logs/latest.log or crash reports from previous runs before this boot
-        boot_cutoff: datetime | None = None
-        raw_start = meta.get("start_time")
-        if isinstance(raw_start, (int, float)) and raw_start > 0:
-            with contextlib.suppress(OSError, OverflowError, ValueError):
-                boot_cutoff = datetime.fromtimestamp(float(raw_start), tz=UTC)
+        # Prefer Docker's exact .State.StartedAt as the authoritative boot boundary so
+        # reused containers and quick restarts can never match previous-boot logs.
+        boot_cutoff: datetime | None = await self.get_container_started_at(container_name)
+        if boot_cutoff is None:
+            raw_iso = meta.get("started_at_iso")
+            if isinstance(raw_iso, str) and raw_iso.strip():
+                boot_cutoff = parse_rfc3339_timestamp(raw_iso)
+        if boot_cutoff is None:
+            raw_start = meta.get("start_time")
+            if isinstance(raw_start, (int, float)) and raw_start > 0:
+                with contextlib.suppress(OSError, OverflowError, ValueError):
+                    boot_cutoff = datetime.fromtimestamp(float(raw_start), tz=UTC)
         if boot_cutoff is None:
             boot_cutoff = datetime.now(UTC) - timedelta(seconds=5)
 
-        async def _get_docker_logs(_since: datetime | None = None) -> list[str]:
+        async def _get_docker_logs(since: datetime | None = None) -> list[str]:
             if not container_name:
                 return []
             try:
-                return await self.console(handle, tail=200)
+                return await self.console(handle, tail=200, since=since or boot_cutoff)
             except Exception:
                 return []
 
@@ -1841,22 +1887,38 @@ class DockerProvider(ServerProvider):
             container_name=container_name,
             liveness_check=_check_liveness,
             crash_dir=crash_dir,
-            log_path=log_path,
-            get_logs=_get_docker_logs,
+            log_path=None,
+            get_logs=None,
             log_since=boot_cutoff,
             get_logs_since=_get_docker_logs,
             use_strict_done_regex=True,
+            strict_stdout_only=True,
         )
         return result.passed
 
-    async def console(self, handle: ServerHandle, tail: int = 100) -> list[str]:
-        container_name = self._resolve_container_name(handle)
-        returncode, output = await self._docker_command(
-            "logs", "--tail", str(tail), "--timestamps", container_name
+    async def console(
+        self,
+        handle: ServerHandle,
+        tail: int = 100,
+        since: datetime | None = None,
+    ) -> list[str]:
+        from app.modules.server.infrastructure.signal_detection import (
+            filter_lines_since,
+            format_rfc3339_utc,
         )
+
+        container_name = self._resolve_container_name(handle)
+        args = ["logs", "--tail", str(tail), "--timestamps"]
+        if since is not None:
+            args.extend(["--since", format_rfc3339_utc(since)])
+        args.append(container_name)
+        returncode, output = await self._docker_command(*args)
         if returncode != 0:
             raise ProviderError("docker", "console", "Failed to get container logs")
-        return output.splitlines() if output else []
+        lines = output.splitlines() if output else []
+        if since is not None:
+            return filter_lines_since(lines, since)
+        return lines
 
     def _rcon_disabled_reason(self, handle: ServerHandle) -> str | None:
         """Return a truthful message when RCON is disabled in server.properties."""

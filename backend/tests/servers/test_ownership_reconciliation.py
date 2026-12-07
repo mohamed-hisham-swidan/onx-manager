@@ -801,12 +801,19 @@ class TestReconciliationAndAdoptHeal:
         assert s_prov.status == ServerStatus.BROKEN and res[0]["new_status"] == "broken"
         mock_del.assert_called_once_with(s_prov.deployment.server_directory())
 
-        # CRASHED recovered when container still running
+        # CRASHED recovered when container still running and confirmed boot-ready
         s_cr = _make_server("s-cr", ServerStatus.CRASHED)
         repo.list = AsyncMock(return_value=[s_cr])
         with patch(
             "app.modules.server.application.reconciliation.provider_factory.get",
-            return_value=MagicMock(status=AsyncMock(return_value=ServerRuntimeStatus.RUNNING)),
+            return_value=MagicMock(
+                status=AsyncMock(return_value=ServerRuntimeStatus.RUNNING),
+                console=AsyncMock(
+                    return_value=[
+                        '[07:13:45] [Server thread/INFO]: Done (14.3s)! For help, type "help"'
+                    ]
+                ),
+            ),
         ):
             res = await reconcile_servers(repo)
         assert res[0]["action"] == "recovered" and res[0]["new_status"] == "running"
@@ -1502,6 +1509,7 @@ class TestCrashReportsAndBootSignals:
             "[07:11:20] [modloading-worker-0/INFO] [SomeMod/]: Done (1.2s)!",
             "[07:11:21] [Server thread/INFO]: Done (loading 42 recipes)",
             "[07:11:22] [Server thread/INFO]: [SomeMod] Done (1.2s)!",
+            "12:34:56 [INFO] Listening on /0.0.0.0:25577",
         ]
         for ln in false_positives:
             assert matches_boot_done_regex(ln) is False
@@ -1512,7 +1520,6 @@ class TestCrashReportsAndBootSignals:
             'Done (142.345s)! For help, type "help"',
             '[12:34:56 INFO]: Done (42.123s)! For help, type "help"',
             "[00:00:01 INFO]: Done (1.23s)!",
-            "12:34:56 [INFO] Listening on /0.0.0.0:25577",
         ]
         for ln in genuine:
             assert matches_boot_done_regex(ln) is True

@@ -3,7 +3,7 @@ import logging
 import time
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from app.core.persistence.db import database
 from app.modules.monitoring.infrastructure.collector import MetricsCollector
@@ -54,7 +54,16 @@ async def _run_collection(_params: dict[str, Any]) -> dict[str, Any]:
     test_ids: list[str] = []
     try:
         async with database.session_factory() as session:
-            stmt = select(ServerModel.id).where(ServerModel.status == "running")
+            stmt = select(ServerModel.id).where(
+                or_(
+                    ServerModel.status == "running",
+                    and_(
+                        ServerModel.status == "starting",
+                        ServerModel.external_id.is_not(None),
+                        ServerModel.external_id != "",
+                    ),
+                )
+            )
             result = await session.execute(stmt)
             server_ids = [row[0] for row in result]
             collector.set_known_servers(server_ids)

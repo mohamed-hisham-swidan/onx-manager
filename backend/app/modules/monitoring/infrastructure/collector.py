@@ -581,9 +581,14 @@ class MetricsCollector:
             elif server_status in ("stopped", "crashed"):
                 self._last_valid_container_stats.pop(server_id, None)
 
+            # Skip RCON/TPS/player gameplay queries while a server is still booting
+            # (status == "starting") so container CPU/RAM metrics stream without
+            # spamming RCON or reporting bogus gameplay stats before readiness.
+            is_gameplay_ready = server_status is None or server_status == "running"
+
             rcon_port = 25575
             rcon_password = ""
-            if props_path:
+            if is_gameplay_ready and props_path:
                 props = _read_server_properties(props_path)
                 if props.get("enable-rcon", "").lower() in ("true", "yes", "1"):
                     try:
@@ -593,7 +598,8 @@ class MetricsCollector:
                     rcon_password = props.get("rcon.password", "")
 
             if (
-                rcon_password
+                is_gameplay_ready
+                and rcon_password
                 and server is not None
                 and getattr(server.runtime, "provider", None) == "docker"
                 and isinstance(container_name, str)
@@ -616,7 +622,7 @@ class MetricsCollector:
                         if ep is not None:
                             rcon_host, rcon_port, rcon_password = ep
 
-            if rcon_password:
+            if is_gameplay_ready and rcon_password:
                 client = self._rcon_clients.get(server_id)
                 if (
                     client is None

@@ -230,8 +230,12 @@ export function ServerVitalsRail({
     : String(server.deployment_port ?? server.port);
 
   // Metrics & Sparklines
+  // Stream live container CPU/RAM metrics during both `running` and `starting`,
+  // while keeping Uptime, TPS, and Online Players strictly gated until `running`.
+  const isStarting = !isBranchView && server.status === "starting";
+  const showContainerMetrics = isRunning || isStarting;
   const sortedMetrics =
-    !isBranchView && isRunning && metrics?.length
+    !isBranchView && showContainerMetrics && metrics?.length
       ? [...metrics].sort((a, b) => {
           const ta = Date.parse(a.timestamp);
           const tb = Date.parse(b.timestamp);
@@ -246,9 +250,11 @@ export function ServerVitalsRail({
   const rawRamData = sortedMetrics.map((m) => m.ram_used_mb);
   const ramData = sanitizeRamSeries(rawRamData);
   const cpuData = sortedMetrics.map((m) => m.cpu_percent);
-  const tpsData = sortedMetrics
-    .map((m) => m.tps)
-    .filter((t): t is number => t != null);
+  const tpsData = isRunning
+    ? sortedMetrics
+        .map((m) => m.tps)
+        .filter((t): t is number => t != null)
+    : [];
 
   const maxMemoryMb = server.max_memory_mb > 0 ? server.max_memory_mb : 2048;
   const effectiveRamMb =
@@ -503,7 +509,7 @@ export function ServerVitalsRail({
           serverId={serverId}
           branch={branch}
           isRunning={isRunning}
-          livePlayersCount={currentMetric?.players ?? null}
+          livePlayersCount={isRunning ? (currentMetric?.players ?? null) : null}
           maxPlayers={server.max_players}
           canConsole={canConsole}
         />

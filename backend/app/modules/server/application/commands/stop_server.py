@@ -69,6 +69,7 @@ class StopServerHandler(CommandHandler[StopServerCommand]):
             repo: ServerRepository = SQLServerRepository(uow.session)
             server = await repo.get(server_id)
             server_name = server.name
+            initial_status = server.status
             if server.status not in (
                 ServerStatus.RUNNING,
                 ServerStatus.STARTING,
@@ -281,11 +282,19 @@ class StopServerHandler(CommandHandler[StopServerCommand]):
                     },
                 )
             elif last_status == ServerRuntimeStatus.RUNNING or not port_verified:
+                restore_as_starting = initial_status == ServerStatus.STARTING or (
+                    initial_status != ServerStatus.RUNNING
+                    and (server.runtime is None or server.runtime.running_start_time is None)
+                )
+                restored_status = "starting" if restore_as_starting else "running"
                 async with UnitOfWork(self._event_bus) as uow:
                     repo = SQLServerRepository(uow.session)
                     server = await repo.get(server_id)
                     if server.status == ServerStatus.STOPPING:
-                        server.revert_to_running()
+                        if restore_as_starting:
+                            server.revert_to_starting()
+                        else:
+                            server.revert_to_running()
                         await repo.save(server)
                         for event in server.collect_events():
                             uow.add_event(event)
@@ -305,8 +314,9 @@ class StopServerHandler(CommandHandler[StopServerCommand]):
                         logger.warning("Failed to re-attach supervisor for %s: %s", sid, exc)
 
                 logger.warning(
-                    'Server "%s" stop failed and reverted to running — server_id=%s',
+                    'Server "%s" stop failed and reverted to %s — server_id=%s',
                     server_name,
+                    restored_status,
                     sid,
                 )
                 return CommandResult(
@@ -315,7 +325,7 @@ class StopServerHandler(CommandHandler[StopServerCommand]):
                     error_code="SERVER_STOP_FAILED",
                     data={
                         "server_id": sid,
-                        "status": "running",
+                        "status": restored_status,
                         "stop_confirmed": False,
                         "runtime_verified": runtime_verified,
                         "port_verified": port_verified,
