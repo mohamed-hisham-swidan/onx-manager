@@ -996,6 +996,7 @@ async def run_isolated_test(
     cmd = RunIsolatedTestCommand(
         server_id=server_id,
         commit_id=body.commit_id,
+        branch_name=body.branch_name,
         bot_count=body.bot_count,
         duration_minutes=body.duration_minutes,
         placement_mode=body.placement_mode,
@@ -2807,6 +2808,7 @@ async def get_branch_runtime(
         port_set=PortSetSchema(**port_set) if port_set else None,
         worktree_locked=bool(status.get("worktree_locked")),
         worktree_lock_reason=status.get("worktree_lock_reason"),
+        active_test_run=status.get("active_test_run"),
     )
 
 

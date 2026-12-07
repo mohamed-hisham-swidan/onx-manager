@@ -78,6 +78,14 @@ class GetTestRunEvidenceHandler(QueryHandler[GetTestRunEvidenceQuery]):
         status_val = (
             run.status.value if hasattr(run.status, "value") else str(run.status)
         )
+        if not log_lines and status_val.upper() in ("PENDING", "BOOTING", "RUNNING", "STARTING"):
+            from app.modules.versioning.infrastructure.test_runner import (
+                read_live_test_container_logs,
+            )
+
+            live_logs = await read_live_test_container_logs(run.id, tail=100)
+            if live_logs:
+                log_lines = live_logs.splitlines()[-100:]
         is_passed = run.is_terminal and status_val == "PASSED"
 
         return {

@@ -51,6 +51,8 @@ interface ServerConsoleProps {
   port?: number | null;
   compactHeader?: boolean;
   canConsole?: boolean;
+  readOnly?: boolean;
+  readOnlyBadge?: string;
   uptimeSeconds?: number | null;
   updatedAt?: string | null;
 }
@@ -123,6 +125,8 @@ export function ServerConsole({
   port,
   compactHeader = false,
   canConsole = true,
+  readOnly = false,
+  readOnlyBadge,
   uptimeSeconds,
   updatedAt,
 }: ServerConsoleProps) {
@@ -457,6 +461,7 @@ export function ServerConsole({
   };
 
   const handleSendCommand = (cmd: string) => {
+    if (readOnly) return;
     pushCommandHistory(consoleScopeKey, cmd);
     sendCommand.mutate(cmd);
   };
@@ -562,6 +567,7 @@ export function ServerConsole({
           isBooting={isBooting}
           isBranchMode={isBranchMode}
           branch={branch}
+          readOnlyBadge={readOnlyBadge}
           compactHeader={compactHeader}
           port={port}
           provider={provider}
@@ -691,6 +697,7 @@ export function ServerConsole({
         isSending={sendCommand.isPending}
         isRunning={isRunning}
         canConsole={canConsole}
+        readOnly={readOnly}
         commandHistory={commandHistory}
       />
 

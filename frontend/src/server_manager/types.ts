@@ -1037,6 +1037,15 @@ export interface BranchPortSetResponse {
   port_set: PortSet;
 }
 
+export interface ActiveTestRunInfo {
+  test_id: string;
+  container_name: string;
+  status: string;
+  commit_id?: string | null;
+  runtime_id?: string | null;
+  branch_name?: string | null;
+}
+
 export interface BranchRuntimeStatus {
   server_id: string;
   branch_name: string;
@@ -1051,6 +1060,7 @@ export interface BranchRuntimeStatus {
   port_set: PortSet | null;
   worktree_locked: boolean;
   worktree_lock_reason: string | null;
+  active_test_run?: ActiveTestRunInfo | null;
 }
 
 export interface DestroyBranchRunRequest {

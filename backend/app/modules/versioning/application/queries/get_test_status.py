@@ -33,16 +33,30 @@ class GetTestStatusHandler(QueryHandler[GetTestStatusQuery]):
                 f"Test run '{query.test_id}' not found for server '{query.server_id}'"
             )
 
+        status_str = (
+            test_run.status.value
+            if hasattr(test_run.status, "value")
+            else str(test_run.status)
+        )
+        log_output = test_run.log_output
+        if not log_output and status_str.upper() in ("PENDING", "BOOTING", "RUNNING", "STARTING"):
+            from app.modules.versioning.infrastructure.test_runner import (
+                read_live_test_container_logs,
+            )
+
+            live_logs = await read_live_test_container_logs(test_run.id, tail=200)
+            if live_logs:
+                log_output = live_logs
+
         return {
             "id": test_run.id,
             "server_id": test_run.server_id,
             "commit_id": test_run.commit_id,
+            "branch_name": getattr(test_run, "branch_name", None),
             "node_id": test_run.node_id,
-            "status": test_run.status.value
-            if hasattr(test_run.status, "value")
-            else str(test_run.status),
+            "status": status_str,
             "ephemeral_port": test_run.ephemeral_port,
-            "log_output": test_run.log_output,
+            "log_output": log_output,
             "failure_reason": test_run.failure_reason,
             "created_at": (
                 test_run.created_at.isoformat()

@@ -17,6 +17,7 @@ export interface ConsoleToolbarProps {
   isBooting?: boolean;
   isBranchMode: boolean;
   branch?: string;
+  readOnlyBadge?: string;
   compactHeader: boolean;
   port?: number | null;
   provider?: string | null;
@@ -105,6 +106,7 @@ export function ConsoleToolbar({
   isBooting = false,
   isBranchMode,
   branch,
+  readOnlyBadge,
   compactHeader,
   port,
   provider,
@@ -189,6 +191,15 @@ export function ConsoleToolbar({
               className="inline-flex items-center gap-1 rounded border border-terminal-border bg-terminal-bg px-1.5 py-0.5 font-mono text-[10px] font-semibold text-terminal-info"
             >
               Branch: {branch}
+            </span>
+          )}
+
+          {readOnlyBadge && (
+            <span
+              data-testid="console-readonly-badge"
+              className="inline-flex items-center gap-1 rounded-full border border-status-info-border bg-status-info-bg px-2 py-0.5 text-[10px] font-semibold text-status-info"
+            >
+              {readOnlyBadge}
             </span>
           )}
 

@@ -62,6 +62,7 @@ from app.modules.plugin.infrastructure.addon_fs import (
 )
 from app.modules.plugin.infrastructure.jar_metadata_parser import (
     ModMetadata,
+    check_jar_java_compatibility,
     parse_jar_metadata,
     validate_addon_jar,
 )
@@ -678,6 +679,7 @@ async def install_branch_modrinth_plugin(
 
     eff_provider = provider or build_plugin_catalog_provider()
     mc_ver = minecraft_version or _effective_branch_mc(lockfile, server)
+    all_candidates: list[Any] = []
     if version_id:
         try:
             ver = await eff_provider.get_version(version_id)
@@ -714,6 +716,7 @@ async def install_branch_modrinth_plugin(
                 f"Minecraft {mc_ver} compatibility."
             )
             notice_kind = "version_mismatch"
+        all_candidates = [ver]
     else:
         try:
             page = await eff_provider.get_project_versions(project_id)
@@ -727,37 +730,9 @@ async def install_branch_modrinth_plugin(
         ver = selection.selected
         notice = selection.notice
         notice_kind = selection.notice_kind
-
-    plugin_file: PluginFile | None = None
-    for f in ver.files:
-        if f.primary:
-            plugin_file = f
-            break
-    if plugin_file is None and ver.files:
-        plugin_file = ver.files[0]
-    if plugin_file is None:
-        raise InvalidValueError(
-            field="version.files",
-            value=ver.version_id,
-            reason="version has no downloadable file",
-        )
-
-    raw_filename = plugin_file.filename
-    if not raw_filename or ".." in raw_filename or "/" in raw_filename or "\\" in raw_filename:
-        raise InvalidValueError(
-            field="filename", value=raw_filename, reason="Invalid plugin filename"
-        )
+        all_candidates = list(selection.available)
 
     addon_dir_name = get_addon_dir_name(server_type)
-    target_path = sanitize_addon_filename(raw_filename, worktree / addon_dir_name)
-    safe_filename = target_path.name
-    relpath = validate_canonical_relpath(f"{addon_dir_name}/{safe_filename}")
-
-    if any(f.path.casefold() == relpath.casefold() for f in lockfile.files):
-        raise ConflictError(
-            f"A file named '{safe_filename}' already exists on branch '{branch_name}'"
-        )
-
     project_info = None
     if hasattr(eff_provider, "get_project"):
         with contextlib.suppress(Exception):
@@ -782,65 +757,174 @@ async def install_branch_modrinth_plugin(
             http_status=422,
         )
 
-    if not plugin_file.sha1 and not plugin_file.sha512:
-        raise CorruptedDownloadError(
-            plugin_file.url,
-            "catalog supplied neither sha1 nor sha512 checksum for verification",
-        )
-    content = await eff_provider.download(
-        plugin_file.url,
-        expected_sha1=plugin_file.sha1 or None,
-        expected_sha512=plugin_file.sha512 or None,
-    )
-
-    try:
-        meta = validate_addon_jar(
-            safe_filename,
-            content,
-            server_type=server_type,
-        )
-    except (InvalidJarError, InvalidPluginJarError) as exc:
-        raise MCSError(
-            message=(
-                f"Downloaded addon '{safe_filename}' is incompatible with "
-                f"'{server_type}': {exc.message}"
-            ),
-            code="NO_COMPATIBLE_VERSION",
-            http_status=422,
-        ) from exc
-
     allowed_loaders = compatible_loaders_for_server(server_type)
-    meta_loader = meta.loader.strip().lower() if meta and meta.loader else None
-    if (
-        meta_loader
-        and server_type.strip().lower() in LOADER_COMPATIBILITY
-        and allowed_loaders
-        and meta_loader not in allowed_loaders
-    ):
+    tried_version_ids: set[str] = set()
+    skipped_java_build: tuple[str, int, int] | None = None
+    max_java_fallback_attempts = 1 if version_id else 5
+
+    plugin_file: PluginFile | None = None
+    safe_filename = ""
+    relpath = ""
+    content = b""
+    meta: ModMetadata | None = None
+    meta_loader: str | None = None
+
+    for _attempt in range(max_java_fallback_attempts):
+        tried_version_ids.add(ver.version_id)
+        plugin_file = None
+        for f in ver.files:
+            if f.primary:
+                plugin_file = f
+                break
+        if plugin_file is None and ver.files:
+            plugin_file = ver.files[0]
+        if plugin_file is None:
+            raise InvalidValueError(
+                field="version.files",
+                value=ver.version_id,
+                reason="version has no downloadable file",
+            )
+
+        raw_filename = plugin_file.filename
+        if not raw_filename or ".." in raw_filename or "/" in raw_filename or "\\" in raw_filename:
+            raise InvalidValueError(
+                field="filename", value=raw_filename, reason="Invalid plugin filename"
+            )
+
+        target_path = sanitize_addon_filename(raw_filename, worktree / addon_dir_name)
+        safe_filename = target_path.name
+        relpath = validate_canonical_relpath(f"{addon_dir_name}/{safe_filename}")
+
+        if any(f.path.casefold() == relpath.casefold() for f in lockfile.files):
+            raise ConflictError(
+                f"A file named '{safe_filename}' already exists on branch '{branch_name}'"
+            )
+
+        if not plugin_file.sha1 and not plugin_file.sha512:
+            raise CorruptedDownloadError(
+                plugin_file.url,
+                "catalog supplied neither sha1 nor sha512 checksum for verification",
+            )
+        content = await eff_provider.download(
+            plugin_file.url,
+            expected_sha1=plugin_file.sha1 or None,
+            expected_sha512=plugin_file.sha512 or None,
+        )
+
+        try:
+            meta = validate_addon_jar(
+                safe_filename,
+                content,
+                server_type=server_type,
+            )
+        except (InvalidJarError, InvalidPluginJarError) as exc:
+            raise MCSError(
+                message=(
+                    f"Downloaded addon '{safe_filename}' is incompatible with "
+                    f"'{server_type}': {exc.message}"
+                ),
+                code="NO_COMPATIBLE_VERSION",
+                http_status=422,
+            ) from exc
+
+        meta_loader = meta.loader.strip().lower() if meta and meta.loader else None
+        if (
+            meta_loader
+            and server_type.strip().lower() in LOADER_COMPATIBILITY
+            and allowed_loaders
+            and meta_loader not in allowed_loaders
+        ):
+            raise MCSError(
+                message=(
+                    f"Downloaded addon '{safe_filename}' targets loader '{meta_loader}', "
+                    f"which is incompatible with '{server_type}'."
+                ),
+                code="NO_COMPATIBLE_VERSION",
+                http_status=422,
+            )
+
+        if meta.is_client_only:
+            mod_title = (
+                (getattr(project_info, "title", None) or "").strip()
+                or meta.name
+                or meta.mod_id
+                or safe_filename
+            )
+            raise MCSError(
+                message=(
+                    f"{mod_title} is a client-only mod and cannot be installed "
+                    "on a dedicated server"
+                ),
+                code="CLIENT_ONLY_MOD",
+                http_status=422,
+            )
+
+        java_ok, target_java, _java_reason = check_jar_java_compatibility(
+            meta.required_java_version,
+            minecraft_version=mc_ver,
+        )
+        if java_ok:
+            break
+
+        assert meta.required_java_version is not None and target_java is not None
+        if skipped_java_build is None:
+            skipped_java_build = (
+                ver.version_number,
+                meta.required_java_version,
+                target_java,
+            )
+        if version_id:
+            raise MCSError(
+                message=(
+                    f"Version '{ver.version_number}' ({safe_filename}) requires "
+                    f"Java {meta.required_java_version}, but this branch runs "
+                    f"Java {target_java} (Minecraft {mc_ver})."
+                ),
+                code="NO_COMPATIBLE_VERSION",
+                http_status=422,
+            )
+
+        remaining = [v for v in all_candidates if v.version_id not in tried_version_ids]
+        next_sel = (
+            select_best_version(server_type, mc_ver, remaining)
+            if remaining
+            else None
+        )
+        if next_sel is None or next_sel.selected is None:
+            first_ver, first_req_java, first_srv_java = skipped_java_build
+            raise MCSError(
+                message=(
+                    f"No compatible build found for Java {first_srv_java} "
+                    f"(Minecraft {mc_ver}): build '{first_ver}' requires "
+                    f"Java {first_req_java}, but this branch runs Java {first_srv_java}."
+                ),
+                code="NO_COMPATIBLE_VERSION",
+                http_status=422,
+            )
+        ver = next_sel.selected
+        notice = next_sel.notice
+        notice_kind = next_sel.notice_kind
+    else:
+        assert skipped_java_build is not None
+        first_ver, first_req_java, first_srv_java = skipped_java_build
         raise MCSError(
             message=(
-                f"Downloaded addon '{safe_filename}' targets loader '{meta_loader}', "
-                f"which is incompatible with '{server_type}'."
+                f"No compatible build found for Java {first_srv_java} "
+                f"(Minecraft {mc_ver}): build '{first_ver}' requires "
+                f"Java {first_req_java}, but this branch runs Java {first_srv_java}."
             ),
             code="NO_COMPATIBLE_VERSION",
             http_status=422,
         )
 
-    if meta.is_client_only:
-        mod_title = (
-            (getattr(project_info, "title", None) or "").strip()
-            or meta.name
-            or meta.mod_id
-            or safe_filename
+    assert plugin_file is not None and meta is not None
+    if skipped_java_build is not None:
+        skipped_ver, skipped_req_java, target_srv_java = skipped_java_build
+        notice = (
+            f"Skipped {skipped_ver} (requires Java {skipped_req_java}, branch runs "
+            f"Java {target_srv_java}) — installed compatible version {ver.version_number}."
         )
-        raise MCSError(
-            message=(
-                f"{mod_title} is a client-only mod and cannot be installed "
-                "on a dedicated server"
-            ),
-            code="CLIENT_ONLY_MOD",
-            http_status=422,
-        )
+        notice_kind = "java_fallback"
 
     cas = ArtifactCas(eff_layout.cas)
     sha256_digest = cas.put_bytes(content)
@@ -932,11 +1016,21 @@ async def upload_branch_addon(
         server, branch_name, layout=layout, require_writable=True
     )
     branch_loader = _effective_branch_loader(lockfile, server)
+    branch_mc = _effective_branch_mc(lockfile, server)
     meta = validate_addon_jar(
         filename,
         file_content,
         server_type=branch_loader,
     )
+    java_ok, target_java, _java_reason = check_jar_java_compatibility(
+        meta.required_java_version,
+        minecraft_version=branch_mc,
+    )
+    if not java_ok and meta.required_java_version is not None and target_java is not None:
+        raise InvalidPluginJarError(
+            f"Uploaded addon '{filename}' requires Java {meta.required_java_version}, "
+            f"but branch '{branch_name}' runs Java {target_java} (Minecraft {branch_mc})."
+        )
     addon_dir_name = get_addon_dir_name(branch_loader)
     target_path = sanitize_addon_filename(filename, worktree / addon_dir_name)
     safe_filename = target_path.name

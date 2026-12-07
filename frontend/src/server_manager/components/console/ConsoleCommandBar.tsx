@@ -6,6 +6,8 @@ export interface ConsoleCommandBarProps {
   isRunning: boolean;
   canConsole: boolean;
   commandHistory: string[];
+  readOnly?: boolean;
+  readOnlyMessage?: string;
 }
 
 interface QuickCommandChip {
@@ -28,19 +30,23 @@ export function ConsoleCommandBar({
   isRunning,
   canConsole,
   commandHistory,
+  readOnly = false,
+  readOnlyMessage,
 }: ConsoleCommandBarProps) {
   const [input, setInput] = useState("");
   const [historyIndex, setHistoryIndex] = useState<number>(-1);
   const draftRef = useRef("");
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const isDisabled = !canConsole || !isRunning;
+  const isDisabled = readOnly || !canConsole || !isRunning;
 
-  const placeholder = !canConsole
-    ? "Console commands require console permission..."
-    : !isRunning
-      ? "Server is offline — start the server to send commands..."
-      : "Enter a command... (↑/↓ for history)";
+  const placeholder = readOnly
+    ? (readOnlyMessage ?? "Read-only console — commands are disabled during compatibility test runs...")
+    : !canConsole
+      ? "Console commands require console permission..."
+      : !isRunning
+        ? "Server is offline — start the server to send commands..."
+        : "Enter a command... (↑/↓ for history)";
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();

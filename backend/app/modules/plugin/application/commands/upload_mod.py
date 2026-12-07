@@ -7,6 +7,7 @@ from pydantic import Field
 
 from app.core.command_bus import Command, CommandHandler, CommandResult
 from app.core.event_bus import EventBus
+from app.core.exceptions import InvalidPluginJarError
 from app.core.idempotency import IdempotencyKey
 from app.core.persistence.unit_of_work import UnitOfWork
 from app.modules.plugin.domain.aggregate import Plugin
@@ -15,7 +16,10 @@ from app.modules.plugin.infrastructure.addon_fs import (
     get_addon_dir_name,
     sanitize_addon_filename,
 )
-from app.modules.plugin.infrastructure.jar_metadata_parser import validate_addon_jar
+from app.modules.plugin.infrastructure.jar_metadata_parser import (
+    check_jar_java_compatibility,
+    validate_addon_jar,
+)
 from app.modules.plugin.infrastructure.repository import SQLPluginRepository
 from app.modules.server.domain.repository import ServerRepository
 from app.modules.server.infrastructure.fs import FileSystem, local_fs
@@ -52,11 +56,22 @@ class UploadModHandler(CommandHandler[UploadModCommand]):
                 )
 
             server_type = server.server_type.value
+            minecraft_version = str(server.minecraft_version)
             meta = validate_addon_jar(
                 command.filename,
                 command.file_content,
                 server_type=server_type,
             )
+            java_ok, target_java, _java_reason = check_jar_java_compatibility(
+                meta.required_java_version,
+                minecraft_version=minecraft_version,
+            )
+            if not java_ok and meta.required_java_version is not None and target_java is not None:
+                raise InvalidPluginJarError(
+                    f"Uploaded addon '{command.filename}' requires Java "
+                    f"{meta.required_java_version}, but this server runs Java {target_java} "
+                    f"(Minecraft {minecraft_version})."
+                )
 
             addon_dir_name = get_addon_dir_name(server_type)
             addon_dir = os.path.join(server.deployment.server_directory(), addon_dir_name)

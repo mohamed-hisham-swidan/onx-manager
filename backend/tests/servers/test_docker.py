@@ -189,6 +189,7 @@ class TestDockerProviderContract:
                 (0, ""),
                 (0, ""),
                 (0, "4567\n"),
+                (0, "2026-01-01T00:00:00Z\n"),
             ]
             result = await provider.start(
                 server_id="paper-srv",
@@ -260,7 +261,13 @@ class TestDockerProviderContract:
             patch.object(provider, "_ensure_image", AsyncMock()),
             patch.object(provider, "_docker_command", AsyncMock()) as mock_docker,
         ):
-            mock_docker.side_effect = [(1, "No such container"), (0, ""), (0, ""), (0, "5678\n")]
+            mock_docker.side_effect = [
+                (1, "No such container"),
+                (0, ""),
+                (0, ""),
+                (0, "5678\n"),
+                (0, "2026-01-01T00:00:00Z\n"),
+            ]
             res = await provider.start(
                 server_id="forge-srv",
                 config={
@@ -297,7 +304,13 @@ class TestDockerProviderContract:
             patch.object(provider, "_ensure_image", AsyncMock()),
             patch.object(provider, "_docker_command", AsyncMock()) as mock_legacy,
         ):
-            mock_legacy.side_effect = [(1, "No such container"), (0, ""), (0, ""), (0, "6789\n")]
+            mock_legacy.side_effect = [
+                (1, "No such container"),
+                (0, ""),
+                (0, ""),
+                (0, "6789\n"),
+                (0, "2026-01-01T00:00:00Z\n"),
+            ]
             await provider.start(
                 server_id="forge-legacy",
                 config={"image": "eclipse-temurin:17-jre-jammy", "port": 25571},
@@ -696,6 +709,10 @@ class TestDockerAdoptionAndDooD:
             image="eclipse-temurin:21-jre-jammy",
             force_itzg_entrypoint=True,
         )
+        from app.core.container_hardening import apply_non_root_tmp_env
+
+        expected_env: dict[str, str] = {}
+        apply_non_root_tmp_env(expected_env)
         host_mount = resolve_host_mount_path(str(srv_dir))
         fp = _compute_config_fingerprint(
             image="eclipse-temurin:21-jre-jammy",
@@ -705,7 +722,7 @@ class TestDockerAdoptionAndDooD:
             cpu_affinity="",
             ports=["25565:25565"],
             mounts=[f"{host_mount}:/data"],
-            env={},
+            env=expected_env,
             cmd=server_cmd,
             user=expected_user,
             cap_drop=["ALL"],
@@ -806,7 +823,14 @@ class TestDockerAdoptionAndDooD:
             patch.object(provider, "_ensure_image", AsyncMock()),
             patch.object(provider, "_docker_command", AsyncMock()) as mk,
         ):
-            mk.side_effect = [(0, json.dumps(exited)), (0, ""), (0, ""), (0, ""), (0, "3333\n")]
+            mk.side_effect = [
+                (0, json.dumps(exited)),
+                (0, ""),
+                (0, ""),
+                (0, ""),
+                (0, "3333\n"),
+                (0, "2026-01-01T00:00:00Z\n"),
+            ]
             res2 = await provider.start(server_id="ex-srv", config={})
         assert res2.pid == 3333
         assert ("rm", "onx-ex-srv") in [c[0] for c in mk.call_args_list]
@@ -919,6 +943,7 @@ class TestDockerAdoptionAndDooD:
                 (0, ""),  # create
                 (0, ""),  # start
                 (0, f"7890 {net_json}\n"),  # post-start inspect
+                (0, "2026-01-01T00:00:00Z\n"),  # StartedAt inspect
             ]
             res = await provider.start(
                 server_id="dood-srv",

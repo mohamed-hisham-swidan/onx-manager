@@ -2762,6 +2762,8 @@ class BranchRuntimeService:
                         ServerRuntimeModel.server_id == server_id,
                         ServerRuntimeModel.branch_name == branch_name,
                         ServerRuntimeModel.status.in_(("starting", "running")),
+                        (ServerRuntimeModel.container_id.is_(None))
+                        | (~ServerRuntimeModel.container_id.like("onx-test-%")),
                     )
                     .order_by(ServerRuntimeModel.started_at.desc())
                 )
@@ -2916,18 +2918,8 @@ class BranchRuntimeService:
         active_test_run: dict[str, Any] | None = None
         if self.session_factory is not None:
             with contextlib.suppress(Exception):
-                from app.modules.versioning.infrastructure.models import ServerTestRunModel
-
                 async with self.session_factory() as session:
-                    tr_res = await session.execute(
-                        select(ServerTestRunModel)
-                        .where(
-                            ServerTestRunModel.server_id == server_id,
-                            ServerTestRunModel.status.in_(("PENDING", "BOOTING", "RUNNING")),
-                        )
-                        .order_by(ServerTestRunModel.created_at.desc())
-                    )
-                    tr_row = tr_res.scalars().first()
+                    tr_row = await self._find_active_test_run(session, server_id, branch_name)
                     if tr_row is not None:
                         active_test_run = {
                             "test_id": tr_row.id,
@@ -2935,6 +2927,7 @@ class BranchRuntimeService:
                             "status": str(tr_row.status).lower(),
                             "commit_id": tr_row.commit_id,
                             "runtime_id": tr_row.runtime_id,
+                            "branch_name": tr_row.branch_name,
                         }
 
         worktree_locked = None
@@ -2955,6 +2948,8 @@ class BranchRuntimeService:
         active_commit_sha = None
         if runtime is not None:
             active_commit_sha = getattr(runtime, "commit_id", None)
+        if active_commit_sha is None and active_test_run is not None:
+            active_commit_sha = active_test_run.get("commit_id")
         if active_commit_sha is None and branch_row is not None:
             active_commit_sha = getattr(branch_row, "active_commit_sha", None)
 
@@ -2978,13 +2973,33 @@ class BranchRuntimeService:
             else None
         )
 
+        # When no ordinary branch runtime is active, fall back cleanly to an active
+        # onx-test-* run for this branch (never reporting running with unprovisioned).
+        if runtime is None and active_test_run is not None:
+            raw_test_status = str(active_test_run.get("status") or "").lower()
+            status = "running" if raw_test_status == "running" else "starting"
+            container_provisioned = True
+            container_name = str(active_test_run["container_name"])
+            if container_liveness is None:
+                try:
+                    rc_tl, out_tl = await self.docker_runner(
+                        ["inspect", "-f", "{{.State.Running}}", container_name]
+                    )
+                    container_liveness = rc_tl == 0 and str(out_tl).strip().lower() == "true"
+                except Exception:
+                    container_liveness = None
+
         return {
             "server_id": server_id,
             "branch_name": branch_name,
             "runtime_status": status,
             "container_provisioned": container_provisioned,
             "container_name": container_name,
-            "runtime_id": getattr(runtime, "id", None),
+            "runtime_id": (
+                getattr(runtime, "id", None)
+                if runtime is not None
+                else (active_test_run.get("runtime_id") if active_test_run else None)
+            ),
             "active_commit_sha": active_commit_sha,
             "data_template_id": data_template_id,
             "allow_public_test_join": allow_public_test_join,
@@ -2994,6 +3009,49 @@ class BranchRuntimeService:
             "worktree_lock_reason": worktree_lock_reason,
             "active_test_run": active_test_run,
         }
+
+    @staticmethod
+    async def _find_active_test_run(
+        session: AsyncSession,
+        server_id: str,
+        branch_name: str,
+    ) -> Any:
+        from app.modules.versioning.infrastructure.models import ServerTestRunModel
+
+        active_statuses = (
+            "PENDING",
+            "BOOTING",
+            "RUNNING",
+            "STARTING",
+            "pending",
+            "booting",
+            "running",
+            "starting",
+        )
+        exact_res = await session.execute(
+            select(ServerTestRunModel)
+            .where(
+                ServerTestRunModel.server_id == server_id,
+                ServerTestRunModel.branch_name == branch_name,
+                ServerTestRunModel.status.in_(active_statuses),
+            )
+            .order_by(ServerTestRunModel.created_at.desc())
+        )
+        exact_row = exact_res.scalars().first()
+        if exact_row is not None:
+            return exact_row
+
+        # Fallback for legacy test runs created without branch_name populated.
+        unscoped_res = await session.execute(
+            select(ServerTestRunModel)
+            .where(
+                ServerTestRunModel.server_id == server_id,
+                ServerTestRunModel.branch_name.is_(None),
+                ServerTestRunModel.status.in_(active_statuses),
+            )
+            .order_by(ServerTestRunModel.created_at.desc())
+        )
+        return unscoped_res.scalars().first()
 
     async def get_branch_console_logs(
         self,
@@ -3005,7 +3063,7 @@ class BranchRuntimeService:
         if os.name != "posix":
             raise ServerModeVersioningDisabledError()
         runtime = None
-        active_test_container: tuple[str, str] | None = None
+        active_test_container: tuple[str, str, str | None] | None = None
         if self.session_factory is not None:
             async with self.session_factory() as session:
                 from sqlalchemy import select as _select
@@ -3016,6 +3074,8 @@ class BranchRuntimeService:
                         ServerRuntimeModel.server_id == server_id,
                         ServerRuntimeModel.branch_name == branch_name,
                         ServerRuntimeModel.status.in_(("starting", "running", "stopped")),
+                        (ServerRuntimeModel.container_id.is_(None))
+                        | (~ServerRuntimeModel.container_id.like("onx-test-%")),
                     )
                     .order_by(ServerRuntimeModel.started_at.desc())
                 )
@@ -3034,36 +3094,41 @@ class BranchRuntimeService:
                             runtime = cand
                 if runtime is None:
                     with contextlib.suppress(Exception):
-                        from app.modules.versioning.infrastructure.models import (
-                            ServerTestRunModel,
+                        tr_row = await self._find_active_test_run(
+                            session, server_id, branch_name
                         )
-
-                        tr_res = await session.execute(
-                            _select(ServerTestRunModel)
-                            .where(
-                                ServerTestRunModel.server_id == server_id,
-                                ServerTestRunModel.status.in_(("PENDING", "BOOTING", "RUNNING")),
-                            )
-                            .order_by(ServerTestRunModel.created_at.desc())
-                        )
-                        tr_row = tr_res.scalars().first()
                         if tr_row is not None:
                             active_test_container = (
                                 tr_row.runtime_id or f"test-{tr_row.id}",
                                 f"onx-test-{tr_row.id}",
+                                getattr(tr_row, "log_output", None),
                             )
         if runtime is None and active_test_container is None:
             raise NotFoundError(f"No provisioned runtime for branch '{branch_name}'")
+        fallback_log_output: str | None = None
         if runtime is not None:
             runtime_id_val = runtime.id
             container_name = build_branch_container_name(server_id, branch_name, runtime.id)
         else:
             assert active_test_container is not None
-            runtime_id_val, container_name = active_test_container
+            runtime_id_val, container_name, fallback_log_output = active_test_container
         rc, out = await self.docker_runner(
             ["logs", "--tail", str(tail), container_name]
         )
         if rc != 0:
+            if active_test_container is not None:
+                lines = (
+                    fallback_log_output.splitlines()[-tail:]
+                    if fallback_log_output
+                    else []
+                )
+                return {
+                    "server_id": server_id,
+                    "branch_name": branch_name,
+                    "runtime_id": runtime_id_val,
+                    "container_name": container_name,
+                    "lines": lines,
+                }
             raise InfrastructureError(
                 f"Failed to read container logs for branch '{branch_name}'"
             )
@@ -3096,6 +3161,8 @@ class BranchRuntimeService:
                         ServerRuntimeModel.server_id == server_id,
                         ServerRuntimeModel.branch_name == branch_name,
                         ServerRuntimeModel.status.in_(("starting", "running")),
+                        (ServerRuntimeModel.container_id.is_(None))
+                        | (~ServerRuntimeModel.container_id.like("onx-test-%")),
                     )
                 )
                 runtime = res.scalars().first()

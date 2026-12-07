@@ -341,12 +341,18 @@ export function ServerDetailPage() {
     );
   }
 
+  const activeTestRun = branchRuntime?.active_test_run ?? null;
+  const isTestRunView = Boolean(isBranchView && activeTestRun);
   const isBranchProvisioned = Boolean(branchRuntime?.container_provisioned);
   const rawBranchStatus = branchRuntime?.runtime_status ?? "stopped";
   const branchStatus =
-    hasActiveBranchUpgradeBoot && rawBranchStatus === "stopped"
-      ? "starting"
-      : rawBranchStatus;
+    isTestRunView && rawBranchStatus === "stopped"
+      ? activeTestRun?.status === "running"
+        ? "running"
+        : "starting"
+      : hasActiveBranchUpgradeBoot && rawBranchStatus === "stopped"
+        ? "starting"
+        : rawBranchStatus;
   const isRunning = isBranchView
     ? branchStatus === "running" || branchStatus === "starting"
     : server.status === "running";
@@ -485,23 +491,35 @@ export function ServerDetailPage() {
                 </span>
                 <StatusBadge
                   status={
-                    isBranchProvisioned || hasActiveBranchUpgradeBoot
+                    isBranchProvisioned || hasActiveBranchUpgradeBoot || isTestRunView
                       ? branchStatus
                       : "stopped"
                   }
                 />
+                {isTestRunView && (
+                  <span
+                    data-testid="branch-compatibility-test-badge"
+                    className="inline-flex items-center gap-1 rounded-full border border-status-info-border bg-status-info-bg px-2 py-0.5 text-[11px] font-semibold text-status-info"
+                  >
+                    Compatibility Test Run
+                  </span>
+                )}
                 <span className="font-medium text-text-secondary">
-                  {hasActiveBranchUpgradeBoot && !isBranchProvisioned
-                    ? "Booting Upgraded Branch Container..."
-                    : !isBranchProvisioned
-                      ? "Unprovisioned"
-                      : branchStatus === "running"
-                        ? "Isolated Container Running"
-                        : branchStatus === "starting"
-                          ? "Isolated Container Starting..."
-                          : branchStatus === "crashed"
-                            ? "Isolated Container Crashed"
-                            : "Isolated Container Stopped (Data Preserved)"}
+                  {isTestRunView
+                    ? branchStatus === "running"
+                      ? "Compatibility Test Container Running (Read-Only)"
+                      : "Compatibility Test Container Starting (Read-Only)..."
+                    : hasActiveBranchUpgradeBoot && !isBranchProvisioned
+                      ? "Booting Upgraded Branch Container..."
+                      : !isBranchProvisioned
+                        ? "Unprovisioned"
+                        : branchStatus === "running"
+                          ? "Isolated Container Running"
+                          : branchStatus === "starting"
+                            ? "Isolated Container Starting..."
+                            : branchStatus === "crashed"
+                              ? "Isolated Container Crashed"
+                              : "Isolated Container Stopped (Data Preserved)"}
                 </span>
                 {branchRuntime?.port_set && (
                   <span
@@ -519,7 +537,7 @@ export function ServerDetailPage() {
                 )}
               </div>
 
-              {isBranchProvisioned && canWrite && (
+              {isBranchProvisioned && !isTestRunView && canWrite && (
                 <button
                   type="button"
                   data-testid="branch-console-destroy-btn"
@@ -542,7 +560,7 @@ export function ServerDetailPage() {
           )}
 
           <div className="rounded-xl border border-border-subtle bg-surface-card p-3 sm:p-4 shadow-2xs min-h-0 flex flex-col">
-            {isBranchView && !isBranchProvisioned && !hasActiveBranchUpgradeBoot ? (
+            {isBranchView && !isBranchProvisioned && !hasActiveBranchUpgradeBoot && !isTestRunView ? (
               <div
                 data-testid="branch-container-unprovisioned-state"
                 className="flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-border-default bg-surface-muted/40 p-8 text-center min-h-[360px]"
@@ -618,6 +636,8 @@ export function ServerDetailPage() {
                 }
                 compactHeader
                 canConsole={canConsole}
+                readOnly={isTestRunView}
+                readOnlyBadge={isTestRunView ? "Compatibility Test Run" : undefined}
                 uptimeSeconds={runtime?.uptime_seconds ?? server.uptime_seconds}
                 updatedAt={server.updated_at}
               />

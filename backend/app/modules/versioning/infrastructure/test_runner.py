@@ -122,6 +122,49 @@ class TestSpec:
     boot_timeout_seconds: int | float | None = None
     operation_id: str | None = None
     timeout_seconds: int | float | None = None
+    branch_name: str | None = None
+
+
+async def read_live_test_container_logs(
+    test_id: str,
+    *,
+    tail: int = 200,
+    timeout_seconds: float = 2.5,
+) -> str | None:
+    """Read live tail logs from an active ``onx-test-{test_id}`` Docker container.
+
+    Returns ``None`` safely if Docker is unavailable, times out, or the container
+    does not exist.
+    """
+    if not test_id or shutil.which("docker") is None:
+        return None
+    container_name = f"onx-test-{test_id}"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "docker",
+            "logs",
+            "--tail",
+            str(max(1, int(tail))),
+            container_name,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=timeout_seconds
+            )
+        except TimeoutError:
+            with contextlib.suppress(Exception):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await proc.wait()
+            return None
+        if (proc.returncode or 0) != 0:
+            return None
+        combined = (stdout + stderr).decode("utf-8", errors="replace").strip()
+        return combined or None
+    except Exception:
+        return None
 
 
 @dataclass
@@ -775,6 +818,7 @@ class DockerTestExecutionRunner(TestExecutionRunner):
             container_id=container_name,
             port=25565,
             status=RuntimeStatus.RUNNING,
+            branch_name=spec.branch_name,
         )
         try:
             await self._persist_runtime(runtime)

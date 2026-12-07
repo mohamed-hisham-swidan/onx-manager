@@ -246,6 +246,51 @@ def detect_jar_required_java_version(
         return None
 
 
+def resolve_effective_java_major(minecraft_version: str | None) -> int | None:
+    """Resolve the effective Temurin/container Java major version for *minecraft_version*.
+
+    Returns ``None`` when *minecraft_version* is blank or unparseable so unknown
+    custom version strings fail open rather than blocking legitimate installs.
+    """
+    raw = (minecraft_version or "").strip()
+    if not raw:
+        return None
+    try:
+        from app.modules.versioning.infrastructure.java_floor import (
+            map_java_major_to_temurin_tag,
+            resolve_java_floor_from_mc_version,
+        )
+
+        floor = resolve_java_floor_from_mc_version(raw)
+        return map_java_major_to_temurin_tag(floor)
+    except Exception:
+        return None
+
+
+def check_jar_java_compatibility(
+    required_java: int | None,
+    *,
+    minecraft_version: str | None = None,
+    runtime_java_major: int | None = None,
+) -> tuple[bool, int | None, str | None]:
+    """Compare an addon JAR's base Java bytecode version against the target server runtime.
+
+    Returns ``(is_compatible, target_java_major, mismatch_reason)``.
+    """
+    target_java = (
+        runtime_java_major
+        if runtime_java_major is not None
+        else resolve_effective_java_major(minecraft_version)
+    )
+    if required_java is None or target_java is None or required_java <= target_java:
+        return True, target_java, None
+    return (
+        False,
+        target_java,
+        f"Requires Java {required_java}, but this server runs Java {target_java}",
+    )
+
+
 _PLUGIN_SERVER_TYPES = frozenset({
     "paper",
     "purpur",
@@ -984,7 +1029,10 @@ def validate_addon_jar(
                     raise InvalidPluginJarError(
                         "Not a valid plugin JAR: invalid or incomplete velocity-plugin.json"
                     )
-                meta = _parse_velocity_metadata(parsed)
+                meta = replace(
+                    _parse_velocity_metadata(parsed),
+                    required_java_version=inspect_jar_required_java_version(zf),
+                )
                 if normalized_server_type and meta.loader:
                     from app.modules.plugin.application.services.version_selector import (
                         compatible_loaders_for_server,
@@ -1020,7 +1068,10 @@ def validate_addon_jar(
                 if matched_plugin == "bungee.yml"
                 else "bukkit"
             )
-            meta = _parse_bukkit_metadata(parsed, loader)
+            meta = replace(
+                _parse_bukkit_metadata(parsed, loader),
+                required_java_version=inspect_jar_required_java_version(zf),
+            )
             if normalized_server_type and meta.loader:
                 from app.modules.plugin.application.services.version_selector import (
                     compatible_loaders_for_server,

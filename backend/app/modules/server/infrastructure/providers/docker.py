@@ -1468,7 +1468,7 @@ class DockerProvider(ServerProvider):
                         "docker", "start", f"Container creation failed: {out_c.strip()}"
                     )
                 launch_fallback_utc = datetime.now(UTC)
-        returncode, output = await self._docker_command("start", container_name)
+                returncode, output = await self._docker_command("start", container_name)
 
         if returncode != 0:
             container_logs: list[str] = []

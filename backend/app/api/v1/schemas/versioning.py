@@ -131,6 +131,7 @@ class DiffResponse(BaseResponse):
 
 class RunIsolatedTestRequest(BaseModel):
     commit_id: str | None = None
+    branch_name: str | None = None
     bot_count: int | None = None
     duration_minutes: int | None = None
     placement_mode: str | None = None
@@ -142,6 +143,7 @@ class TestRunResponse(BaseResponse):
     id: str
     server_id: str
     commit_id: str
+    branch_name: str | None = None
     node_id: str
     status: str
     ephemeral_port: int | None = None
@@ -633,6 +635,7 @@ class BranchRuntimeStatusResponse(BaseResponse):
     port_set: PortSetSchema | None = None
     worktree_locked: bool = False
     worktree_lock_reason: str | None = None
+    active_test_run: dict[str, Any] | None = None
 
 
 class StartBranchRunRequest(BaseModel):

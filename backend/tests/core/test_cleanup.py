@@ -59,7 +59,9 @@ class TestCleanupTaskAndCron:
             await run_cleanup_task({})
 
         mock_session = AsyncMock()
-        mock_session.execute = AsyncMock(return_value=AsyncMock(rowcount=0))
+        mock_result = MagicMock(rowcount=0)
+        mock_result.fetchall.return_value = []
+        mock_session.execute = AsyncMock(return_value=mock_result)
         mock_sf = MagicMock()
         mock_sf.return_value.__aenter__ = AsyncMock(return_value=mock_session)
         mock_sf.return_value.__aexit__ = AsyncMock(return_value=None)
@@ -76,7 +78,15 @@ class TestCleanupTaskAndCron:
         await run_cleanup_task(params)
         update_settings({"idempotency_ttl_hours": 12})
         await run_cleanup_task(params)
-        assert mock_session.execute.call_count == 2
+        idempotency_calls = [
+            call
+            for call in mock_session.execute.call_args_list
+            if "idempotency_keys" in str(call.args[0])
+        ]
+        assert len(idempotency_calls) == 2
+        first_cutoff = idempotency_calls[0].args[1]["cutoff"]
+        second_cutoff = idempotency_calls[1].args[1]["cutoff"]
+        assert second_cutoff > first_cutoff
 
     async def test_startup_ensures_cleanup_cron_job_idempotently(self) -> None:
         async def _sf():

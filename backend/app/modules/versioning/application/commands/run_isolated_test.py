@@ -19,6 +19,7 @@ from app.modules.versioning.infrastructure.test_runner import (
 class RunIsolatedTestCommand(Command):
     server_id: str
     commit_id: str | None = None
+    branch_name: str | None = None
     bot_count: int | None = None
     duration_minutes: int | None = None
     placement_mode: str | None = None
@@ -247,10 +248,29 @@ class RunIsolatedTestHandler(CommandHandler[RunIsolatedTestCommand]):
             )
             raise
 
+        # Resolve branch_name from explicit command field or commit's branch association
+        resolved_branch_name = (command.branch_name or "").strip() or None
+        if resolved_branch_name is None:
+            try:
+                branches = await versioning_repo.list_branches(command.server_id)
+                commit_branch_id = getattr(commit, "branch_id", None)
+                for br in branches:
+                    if commit_branch_id and getattr(br, "id", None) == commit_branch_id:
+                        resolved_branch_name = br.name
+                        break
+                if resolved_branch_name is None:
+                    for br in branches:
+                        if getattr(br, "head_commit_id", None) == target_commit_id:
+                            resolved_branch_name = br.name
+                            break
+            except Exception:
+                resolved_branch_name = None
+
         test_run = reservation.test_run
         test_id = test_run.id
         test_run.test_definition_id = command.test_definition_id
         test_run.operation_id = op.id
+        test_run.branch_name = resolved_branch_name
         test_run.mark_booting()
         await versioning_repo.save_test_run(test_run)
         if getattr(versioning_repo, "_session", None) is not None:
@@ -267,6 +287,7 @@ class RunIsolatedTestHandler(CommandHandler[RunIsolatedTestCommand]):
             boot_timeout_seconds=run_boot_timeout,
             operation_id=op.id,
             timeout_seconds=run_timeout_seconds,
+            branch_name=resolved_branch_name,
         )
 
         try:
@@ -301,6 +322,7 @@ class RunIsolatedTestHandler(CommandHandler[RunIsolatedTestCommand]):
                 "test_id": test_id,
                 "server_id": command.server_id,
                 "commit_id": target_commit_id,
+                "branch_name": resolved_branch_name,
                 "status": "RUNNING",
                 "bot_count": bot_cfg.bot_count,
                 "duration_minutes": bot_cfg.duration_minutes,
