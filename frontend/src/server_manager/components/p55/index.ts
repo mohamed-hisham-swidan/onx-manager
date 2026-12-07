@@ -23,6 +23,13 @@ export {
   type ModpackInstallWizardModalProps,
 } from "./ModpackInstallWizardModal";
 export {
+  ModpackSourcePicker,
+  type ModpackSourcePickerProps,
+  type ModpackSourceSelection,
+  type ModrinthModpackSelection,
+  type LocalModpackFileSelection,
+} from "./ModpackSourcePicker";
+export {
   SafeUpgradeWizardModal,
   type SafeUpgradeWizardModalProps,
 } from "./SafeUpgradeWizardModal";

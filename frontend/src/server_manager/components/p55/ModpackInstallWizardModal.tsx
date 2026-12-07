@@ -3,7 +3,6 @@ import { Link, useNavigate } from "react-router-dom";
 import { QueryClientContext } from "@tanstack/react-query";
 import { Banner } from "@/components/ui/Banner";
 import { Button } from "@/components/ui/Button";
-import { FullAreaDropOverlay } from "@/components/ui/FullAreaDropOverlay";
 import { Icon } from "@/components/ui/Icon";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { OperationStepper } from "@/operations/components/OperationStepper";
@@ -27,6 +26,17 @@ import {
   getManualBlockerKey,
 } from "./ManualBlockerUploadList";
 import { TargetContextBanner } from "./TargetContextBanner";
+import {
+  ModpackSourcePicker,
+  type ModpackSourceSelection,
+} from "./ModpackSourcePicker";
+
+export interface InitialModrinthModpackVersion {
+  projectId: string;
+  versionId: string;
+  title: string;
+  versionNumber?: string;
+}
 
 export interface ModpackInstallWizardModalProps {
   serverId: string;
@@ -37,6 +47,7 @@ export interface ModpackInstallWizardModalProps {
   initialStagedPackId?: string | null;
   initialFormat?: "auto" | "mrpack" | "curseforge";
   initialFile?: File | null;
+  initialModrinthVersion?: InitialModrinthModpackVersion | null;
   serverStatus?: string | null;
   serverMode?: ServerMode;
 }
@@ -274,6 +285,7 @@ function ModpackInstallWizardModalInner({
   onInstalled,
   initialFormat = "auto",
   initialFile = null,
+  initialModrinthVersion = null,
   serverStatus: serverStatusProp,
   serverMode: serverModeProp,
 }: ModpackInstallWizardModalProps) {
@@ -325,6 +337,11 @@ function ModpackInstallWizardModalInner({
 
   const [file, setFile] = useState<File | null>(initialFile);
   const autoInspectedFileRef = useRef<File | null>(null);
+  const autoInspectedModrinthRef = useRef<string | null>(null);
+  const [inspectingModrinthTitle, setInspectingModrinthTitle] = useState<string | null>(null);
+  const [selectedModrinthVersionId, setSelectedModrinthVersionId] = useState<string | null>(
+    initialModrinthVersion?.versionId ?? null,
+  );
   const inspectAbortRef = useRef<AbortController | null>(null);
   const [format, setFormat] = useState<ModpackFormat>(initialFormat);
   const [includeOptional, setIncludeOptional] = useState(false);
@@ -625,6 +642,67 @@ function ModpackInstallWizardModalInner({
     }
   }
 
+  async function handleInspectModrinth(target: {
+    projectId: string;
+    versionId: string;
+    title: string;
+  }) {
+    if (typeof api.inspectModpack !== "function") return;
+    inspectAbortRef.current?.abort();
+    const controller = new AbortController();
+    inspectAbortRef.current = controller;
+
+    setSelectedModrinthVersionId(target.versionId);
+    setInspectingModrinthTitle(target.title);
+    setIsInspecting(true);
+    setUploadPercent(null);
+    setInspectError(null);
+    try {
+      const response = await api.inspectModpack(
+        serverId,
+        {
+          modrinthVersionId: target.versionId,
+          modrinthProjectId: target.projectId,
+        },
+        {
+          install_optional_server_files: includeOptional,
+          ...(effectiveBranch ? { branch: effectiveBranch } : {}),
+          signal: controller.signal,
+        },
+      );
+      setInspection(response);
+      setResolvedBlockers({});
+      setExcludedPaths([]);
+      setModFilter("");
+      setInspectDetailsOpen(false);
+      setInstallResult(null);
+      setInstallError(null);
+      pendingAsyncBaseRef.current = null;
+      handledTerminalOpRef.current = null;
+      setActiveOperationId(null);
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "ABORTED") {
+        // User cancelled cleanly
+      } else if (error instanceof ApiError) {
+        setInspectError(error);
+      } else {
+        setInspectError(
+          new ApiError(
+            0,
+            "UNKNOWN",
+            error instanceof Error ? error.message : "Inspection failed",
+          ),
+        );
+      }
+    } finally {
+      if (inspectAbortRef.current === controller) {
+        inspectAbortRef.current = null;
+      }
+      setIsInspecting(false);
+      setInspectingModrinthTitle(null);
+    }
+  }
+
   useEffect(() => {
     if (!initialFile || autoInspectedFileRef.current === initialFile) return;
     autoInspectedFileRef.current = initialFile;
@@ -633,12 +711,31 @@ function ModpackInstallWizardModalInner({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialFile]);
 
-  function handleDropArchive(files: File[]) {
-    const picked =
-      files.find((f) => /\.(mrpack|zip)$/i.test(f.name)) ?? files[0];
-    if (!picked) return;
-    setFile(picked);
-    void handleInspect(picked);
+  useEffect(() => {
+    if (
+      !initialModrinthVersion ||
+      autoInspectedModrinthRef.current === initialModrinthVersion.versionId
+    ) {
+      return;
+    }
+    autoInspectedModrinthRef.current = initialModrinthVersion.versionId;
+    void handleInspectModrinth(initialModrinthVersion);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialModrinthVersion]);
+
+  function handleSourceSelected(selection: ModpackSourceSelection) {
+    if (selection.source === "modrinth") {
+      void handleInspectModrinth({
+        projectId: selection.projectId,
+        versionId: selection.versionId,
+        title: selection.title,
+      });
+      return;
+    }
+    setFile(selection.file);
+    if (selection.trigger === "drop") {
+      void handleInspect(selection.file);
+    }
   }
 
   async function handleManualUpload(
@@ -892,8 +989,8 @@ function ModpackInstallWizardModalInner({
     [plan?.files],
   );
   const filteredClientCount =
-    (plan?.skipped_client_files.length ?? 0) +
-    (plan?.skipped_client_override_jars.length ?? 0);
+    (plan?.skipped_client_files?.length ?? 0) +
+    (plan?.skipped_client_override_jars?.length ?? 0);
 
   const filteredModsForExclusion = useMemo(() => {
     const q = modFilter.trim().toLowerCase();
@@ -1164,55 +1261,16 @@ function ModpackInstallWizardModalInner({
     >
       {targetBanner}
 
-      {/* STEP 1: Upload & Inspect */}
+      {/* STEP 1: Select Source & Inspect */}
       {currentStep === 1 && (
-        <FullAreaDropOverlay
-          onDropFiles={handleDropArchive}
-          disabled={isInspecting}
-          title="Drop your modpack archive"
-          description="Release to upload and inspect .mrpack or CurseForge .zip immediately."
-          containerTestId="modpack-step1-dropzone"
-          overlayTestId="modpack-step1-drop-overlay"
-          className="space-y-4"
-        >
-          <div className="rounded-xl border border-dashed border-border-default bg-surface-page/70 p-6 text-center space-y-3">
-            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-surface-elevated text-accent-primary">
-              <Icon name="upload" size={20} />
-            </div>
-            <div className="space-y-1">
-              <p className="text-sm font-semibold text-text-primary">
-                Drop a Modrinth .mrpack or CurseForge .zip anywhere here
-              </p>
-              <p className="text-xs text-text-muted">
-                Select or drop an archive from your computer (works on remote servers too; CurseForge packs require a CurseForge API key in Panel Settings).
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
-              <label
-                htmlFor="modpack-file-input"
-                className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-border-default bg-surface-card px-3.5 py-2 text-xs font-semibold text-text-primary hover:bg-surface-hover"
-              >
-                <Icon name="upload" size={14} />
-                Choose .mrpack / .zip
-              </label>
-              <input
-                id="modpack-file-input"
-                data-testid="modpack-file-input"
-                type="file"
-                accept=".mrpack,.zip"
-                onChange={(event) => {
-                  const picked = event.target.files?.[0] ?? null;
-                  setFile(picked);
-                }}
-                className="sr-only"
-              />
-              {file && (
-                <span className="text-xs font-medium text-text-secondary break-all">
-                  {file.name} ({formatBytes(file.size)})
-                </span>
-              )}
-            </div>
-          </div>
+        <div className="space-y-4">
+          <ModpackSourcePicker
+            defaultTab={initialModrinthVersion ? "modrinth" : "file"}
+            disabled={isInspecting}
+            selectedFile={file}
+            selectedModrinthVersionId={selectedModrinthVersionId}
+            onSelect={handleSourceSelected}
+          />
 
           {isInspecting && (
             <div
@@ -1221,11 +1279,13 @@ function ModpackInstallWizardModalInner({
             >
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="font-semibold text-text-primary">
-                  {uploadPercent != null && uploadPercent < 100
-                    ? `Uploading ${uploadPercent}%`
-                    : "Inspecting modpack…"}
+                  {inspectingModrinthTitle
+                    ? `Downloading & inspecting ${inspectingModrinthTitle}…`
+                    : uploadPercent != null && uploadPercent < 100
+                      ? `Uploading ${uploadPercent}%`
+                      : "Inspecting modpack…"}
                 </span>
-                {uploadPercent != null && (
+                {uploadPercent != null && !inspectingModrinthTitle && (
                   <span className="font-mono text-text-muted">
                     {uploadPercent}%
                   </span>
@@ -1289,7 +1349,7 @@ function ModpackInstallWizardModalInner({
               onDismiss={() => setInspectError(null)}
             />
           )}
-        </FullAreaDropOverlay>
+        </div>
       )}
 
       {/* STEP 2: Clean Review & Collapsed Advanced Options */}

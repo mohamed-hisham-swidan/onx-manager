@@ -1436,7 +1436,7 @@ export function createApiClient(
     // Modpack inspect & install
     inspectModpack: async (
       serverId: string,
-      file: File,
+      source: File | { modrinthVersionId: string; modrinthProjectId?: string },
       options?: {
         format?: "auto" | "mrpack" | "curseforge";
         project_id?: string;
@@ -1448,8 +1448,15 @@ export function createApiClient(
       },
     ): Promise<ModpackInspectResponse> => {
       const formData = new FormData();
-      formData.append("file", file);
-      if (options?.format) formData.append("format", options.format);
+      if (source instanceof File) {
+        formData.append("file", source);
+        if (options?.format) formData.append("format", options.format);
+      } else {
+        formData.append("modrinth_version_id", source.modrinthVersionId);
+        if (source.modrinthProjectId) {
+          formData.append("modrinth_project_id", source.modrinthProjectId);
+        }
+      }
       if (options?.project_id) formData.append("project_id", options.project_id);
       if (options?.version_id) formData.append("version_id", options.version_id);
       if (options?.install_optional_server_files !== undefined) {

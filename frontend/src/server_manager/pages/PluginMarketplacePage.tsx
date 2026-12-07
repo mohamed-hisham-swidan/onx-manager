@@ -15,6 +15,7 @@ import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState, Skeleton } from "@/components/ui/States";
 import { ViewModeToggle } from "@/components/ui/ViewModeToggle";
 import { InstallModal } from "@/server_manager/components/InstallModal";
+import { ModpackVersionModal } from "@/server_manager/components/ModpackVersionModal";
 import { ProjectCard } from "@/server_manager/components/ProjectCard";
 import { getLoaderDisplay } from "@/server_manager/utils/compatibility";
 import { findInstalledAddon } from "@/server_manager/utils/installedAddons";
@@ -141,7 +142,7 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
       (serverId && scopedCaps && scopedCaps.supportsMods !== scopedCaps.supportsPlugins),
   );
 
-  const projectType: "plugin" | "mod" = useMemo(() => {
+  const projectType: "plugin" | "mod" | "modpack" = useMemo(() => {
     if (lockedProjectType) {
       return lockedProjectType;
     }
@@ -153,7 +154,7 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
         return "plugin";
       }
     }
-    if (rawTypeParam === "mod" || rawTypeParam === "plugin") {
+    if (rawTypeParam === "mod" || rawTypeParam === "plugin" || rawTypeParam === "modpack") {
       return rawTypeParam;
     }
     return "plugin";
@@ -263,7 +264,10 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
   const activeInstalledServerId = serverId || validLastUsedServerId;
   const installedPlugins = useSafePluginsList(activeInstalledServerId, urlBranch);
 
-  const loaderOptions = projectType === "mod" ? MOD_LOADER_OPTIONS : PLUGIN_LOADER_OPTIONS;
+  const loaderOptions =
+    projectType === "mod" || projectType === "modpack"
+      ? MOD_LOADER_OPTIONS
+      : PLUGIN_LOADER_OPTIONS;
   const liveMcVersions = useSafeMinecraftVersions();
   const scopedMcVersion = scopedServer?.minecraft_version;
   const mcVersionOptions = useMemo(() => {
@@ -313,7 +317,7 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
     setSearchParams(newParams);
   }
 
-  function handleProjectTypeChange(newType: "plugin" | "mod") {
+  function handleProjectTypeChange(newType: "plugin" | "mod" | "modpack") {
     if (isProjectTypeLocked) return;
     const newParams = new URLSearchParams(searchParams);
     if (newType === "plugin") {
@@ -322,7 +326,9 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
       newParams.set("type", newType);
     }
     const targetLoaders: readonly string[] =
-      newType === "mod" ? MOD_LOADER_OPTIONS : PLUGIN_LOADER_OPTIONS;
+      newType === "mod" || newType === "modpack"
+        ? MOD_LOADER_OPTIONS
+        : PLUGIN_LOADER_OPTIONS;
     if (urlLoader && !targetLoaders.includes(urlLoader.toLowerCase())) {
       newParams.delete("loader");
     }
@@ -401,14 +407,19 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
     navigate(`/servers/${encodeURIComponent(serverId)}/${section}${branchSuffix}`);
   }
 
-  const nounPlural = projectType === "mod" ? "mods" : "plugins";
+  const nounPlural =
+    projectType === "modpack"
+      ? "modpacks"
+      : projectType === "mod"
+        ? "mods"
+        : "plugins";
   const detailBasePath =
     isInServerShell && routeServerId
       ? `/servers/${encodeURIComponent(routeServerId)}/${projectType === "mod" ? "mods" : "plugins"}/marketplace`
       : "/marketplace";
   const headerDescription = scopedServer
     ? `Browsing for ${scopedServer.name} (${getLoaderDisplay(scopedServer.server_type).label} · MC ${scopedServer.minecraft_version})`
-    : "Browse and install plugins and mods from Modrinth.";
+    : "Browse and install plugins, mods, and modpacks from Modrinth.";
 
   return (
     <div
@@ -469,6 +480,19 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
                 }`}
               >
                 Mods
+              </button>
+              <button
+                type="button"
+                data-testid="marketplace-tab-modpacks"
+                onClick={() => handleProjectTypeChange("modpack")}
+                aria-pressed={projectType === "modpack"}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                  projectType === "modpack"
+                    ? "bg-surface-card text-text-primary shadow-2xs font-semibold"
+                    : "text-text-muted hover:text-text-primary"
+                }`}
+              >
+                Modpacks
               </button>
             </div>
           )}
@@ -692,7 +716,13 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
       ) : (
         <EmptyState
           icon="search"
-          title={projectType === "mod" ? "No mods found" : "No plugins found"}
+          title={
+            projectType === "modpack"
+              ? "No modpacks found"
+              : projectType === "mod"
+                ? "No mods found"
+                : "No plugins found"
+          }
           description={
             submitted.trim()
               ? `No ${nounPlural} matched "${submitted}". Try a different term or adjust your filters.`
@@ -706,15 +736,21 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
         />
       )}
 
-      {selectedProject && (
-        <InstallModal
-          project={selectedProject}
-          projectType={projectType}
-          serverId={serverId || undefined}
-          branch={urlBranch}
-          onClose={handleCloseVersions}
-        />
-      )}
+      {selectedProject &&
+        (projectType === "modpack" ? (
+          <ModpackVersionModal
+            project={selectedProject}
+            onClose={handleCloseVersions}
+          />
+        ) : (
+          <InstallModal
+            project={selectedProject}
+            projectType={projectType}
+            serverId={serverId || undefined}
+            branch={urlBranch}
+            onClose={handleCloseVersions}
+          />
+        ))}
     </div>
   );
 }

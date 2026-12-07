@@ -25,6 +25,8 @@ const mockApi = vi.hoisted(() => ({
   getServerP55Settings: vi.fn(),
   inspectModpack: vi.fn(),
   installModpack: vi.fn(),
+  searchMarketplaceGlobal: vi.fn(),
+  getMarketplaceProjectVersions: vi.fn(),
   resolveUpgradeManualUpload: vi.fn(),
   listServerUpgrades: vi.fn(),
   getServerUpgrade: vi.fn(),
@@ -550,6 +552,115 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
       expect(screen.getByTestId("modpack-live-logs")).toHaveTextContent("CDN 504");
       expect(screen.getByTestId("retry-modpack-install-btn")).toBeEnabled();
       expect(screen.getByTestId("back-to-review-btn")).toBeEnabled();
+    });
+    it("shows both Modrinth Marketplace and Local File source tabs and inspects a picked Modrinth modpack version", async () => {
+      const user = userEvent.setup();
+      mockApi.searchMarketplaceGlobal.mockResolvedValue({
+        items: [
+          {
+            project_id: "proj-fo",
+            slug: "fabulously-optimized",
+            title: "Fabulously Optimized",
+            description: "Fast Fabric pack",
+            author: "robotkoer",
+            project_types: ["modpack"],
+            downloads: 500000,
+            follows: 9000,
+            icon_url: "",
+            latest_version_id: "ver-fo-1",
+            categories: ["fabric"],
+            loaders: ["fabric"],
+          },
+        ],
+        total_hits: 1,
+        offset: 0,
+        limit: 12,
+      });
+      mockApi.getMarketplaceProjectVersions.mockResolvedValue({
+        project_id: "proj-fo",
+        versions: [
+          {
+            version_id: "ver-fo-1",
+            project_id: "proj-fo",
+            name: "5.11.0",
+            version_number: "5.11.0",
+            game_versions: ["1.21.1"],
+            loaders: ["fabric"],
+            files: [
+              {
+                url: "https://cdn.modrinth.com/fo.mrpack",
+                filename: "fo-5.11.0.mrpack",
+                size_bytes: 120000,
+                sha1: "a",
+                sha512: "b",
+                primary: true,
+              },
+            ],
+            dependencies: [],
+            version_type: "release",
+          },
+        ],
+        selected: null,
+        notice: "",
+        notice_kind: "",
+        total: 1,
+      });
+      mockApi.inspectModpack.mockResolvedValue(SAMPLE_INSPECTION);
+
+      renderWithProviders(
+        <ModpackInstallWizardModal
+          serverId="srv-w5"
+          isOpen
+          onClose={vi.fn()}
+          serverMode="simple"
+          serverStatus="stopped"
+        />,
+      );
+
+      expect(screen.getByTestId("modpack-source-tab-modrinth")).toBeInTheDocument();
+      expect(screen.getByTestId("modpack-source-tab-file")).toBeInTheDocument();
+
+      await user.click(screen.getByTestId("modpack-source-tab-modrinth"));
+      await user.click(await screen.findByTestId("modpack-card-proj-fo"));
+      await user.click(await screen.findByTestId("modpack-version-row-ver-fo-1"));
+
+      await waitFor(() =>
+        expect(mockApi.inspectModpack).toHaveBeenCalledWith(
+          "srv-w5",
+          { modrinthVersionId: "ver-fo-1", modrinthProjectId: "proj-fo" },
+          expect.objectContaining({ install_optional_server_files: false }),
+        ),
+      );
+      expect(await screen.findByTestId("modpack-summary-header")).toBeInTheDocument();
+    });
+
+    it("auto-inspects when opened with initialModrinthVersion and lands directly on Step 2", async () => {
+      mockApi.inspectModpack.mockResolvedValue(SAMPLE_INSPECTION);
+
+      renderWithProviders(
+        <ModpackInstallWizardModal
+          serverId="srv-w5"
+          isOpen
+          onClose={vi.fn()}
+          serverMode="simple"
+          serverStatus="stopped"
+          initialModrinthVersion={{
+            projectId: "proj-fo",
+            versionId: "ver-fo-1",
+            title: "Fabulously Optimized",
+            versionNumber: "5.11.0",
+          }}
+        />,
+      );
+
+      await waitFor(() =>
+        expect(mockApi.inspectModpack).toHaveBeenCalledWith(
+          "srv-w5",
+          { modrinthVersionId: "ver-fo-1", modrinthProjectId: "proj-fo" },
+          expect.any(Object),
+        ),
+      );
+      expect(await screen.findByTestId("modpack-summary-header")).toBeInTheDocument();
     });
   });
 

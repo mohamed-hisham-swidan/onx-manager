@@ -1,8 +1,9 @@
 import { useState, useEffect, useMemo, useRef } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
 import { useCreateServer } from "@/server_manager/hooks/useServers";
 import { SoftwareStep } from "@/server_manager/components/wizard/SoftwareStep";
+import { ModpackStep } from "@/server_manager/components/wizard/ModpackStep";
 import { VersionStep } from "@/server_manager/components/wizard/VersionStep";
 import { ConfigStep } from "@/server_manager/components/wizard/ConfigStep";
 import { PropertiesStep } from "@/server_manager/components/wizard/PropertiesStep";
@@ -12,24 +13,39 @@ import {
   INITIAL_DATA,
   generateNextServerName,
   getWizardSteps,
+  type SelectedWizardModpack,
   type Step,
   type WizardData,
 } from "@/server_manager/components/wizard/types";
+import type { PreselectedModpackRouterState } from "@/server_manager/components/ModpackVersionModal";
 import { SoftwareInfo, type ProvisioningSnapshot } from "@/server_manager/types";
 import { Icon } from "@/components/ui/Icon";
 import { ModpackInstallWizardModal } from "@/server_manager/components/p55";
 import { ProvisioningProgress } from "@/server_manager/components/ProvisioningProgress";
 import { useProvisionProgressStore } from "@/stores/provisionProgressStore";
-import { isModpackSupportedLoader } from "@/server_manager/utils/loaderCapabilities";
 
 export function CreateServerPage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const createServer = useCreateServer();
   const api = useMemo(() => createAuthenticatedApi(), []);
 
-  const [step, setStep] = useState<Step>("software");
+  const preselectedModpack =
+    (location.state as { preselectedModpack?: PreselectedModpackRouterState } | null)
+      ?.preselectedModpack ?? null;
+
+  const [step, setStep] = useState<Step>(() => (preselectedModpack ? "config" : "software"));
   const [softwareList, setSoftwareList] = useState<SoftwareInfo[]>([]);
-  const [data, setData] = useState<WizardData>(INITIAL_DATA);
+  const [data, setData] = useState<WizardData>(() =>
+    preselectedModpack
+      ? {
+          ...INITIAL_DATA,
+          serverType: preselectedModpack.loader,
+          minecraftVersion: preselectedModpack.minecraftVersion,
+          name: preselectedModpack.title || INITIAL_DATA.name,
+        }
+      : INITIAL_DATA,
+  );
   const [versionsRetryKey, setVersionsRetryKey] = useState(0);
   const [versionsState, setVersionsState] = useState<{
     key: string;
@@ -47,35 +63,37 @@ export function CreateServerPage() {
   const [createdSnapshot, setCreatedSnapshot] = useState<ProvisioningSnapshot | null>(null);
   const [dockerAvailable, setDockerAvailable] = useState<boolean | null>(null);
   const [advancedEnabled, setAdvancedEnabled] = useState(false);
-  const [creationMode, setCreationMode] = useState<"standard" | "modpack">("standard");
+  const [creationMode, setCreationMode] = useState<"standard" | "modpack">(() =>
+    preselectedModpack ? "modpack" : "standard",
+  );
+  const [selectedModpack, setSelectedModpack] = useState<SelectedWizardModpack | null>(
+    () => preselectedModpack,
+  );
+  const [modpackBranch, setModpackBranch] = useState<string | null>(null);
   const [isModpackWizardOpen, setIsModpackWizardOpen] = useState(false);
   const [modpackInstalled, setModpackInstalled] = useState(false);
   const [installingAddons, setInstallingAddons] = useState(false);
   const [addonInstallStatus, setAddonInstallStatus] = useState<string | null>(null);
   const [installedAddonTitles, setInstalledAddonTitles] = useState<string[]>([]);
   const [failedAddonTitles, setFailedAddonTitles] = useState<{ title: string; error: string }[]>([]);
-  const nameTouchedRef = useRef(false);
+  const nameTouchedRef = useRef(Boolean(preselectedModpack));
 
-  const wizardSteps = useMemo(() => getWizardSteps(data.serverType), [data.serverType]);
+  const wizardSteps = useMemo(
+    () => getWizardSteps(data.serverType, creationMode),
+    [data.serverType, creationMode],
+  );
   const hasAddonsStep = wizardSteps.some((s) => s.key === "addons");
 
-  const visibleSoftwareList = useMemo(
-    () =>
-      creationMode === "modpack"
-        ? softwareList.filter((s) => isModpackSupportedLoader(s.type))
-        : softwareList,
-    [creationMode, softwareList]
-  );
-
-  const handleSelectCreationMode = (mode: "standard" | "modpack") => {
-    setCreationMode(mode);
-    if (
-      mode === "modpack" &&
-      data.serverType &&
-      !isModpackSupportedLoader(data.serverType)
-    ) {
-      setData((d) => ({ ...d, serverType: "", minecraftVersion: "", selectedAddons: [] }));
-    }
+  const handleSelectModpack = (pack: SelectedWizardModpack | null) => {
+    setSelectedModpack(pack);
+    if (!pack) return;
+    setData((prev) => ({
+      ...prev,
+      serverType: pack.loader,
+      minecraftVersion: pack.minecraftVersion,
+      name: nameTouchedRef.current ? prev.name : pack.title || prev.name,
+      selectedAddons: [],
+    }));
   };
 
   useEffect(() => {
@@ -305,8 +323,27 @@ export function CreateServerPage() {
         setAddonInstallStatus(null);
       }
 
+      let preparedModpackBranch: string | null = null;
+      if (
+        creationMode === "modpack" &&
+        data.mode === "advanced" &&
+        typeof api.createServerBranch === "function"
+      ) {
+        try {
+          await api.createServerBranch(newServerId, { name: "modpack-setup" });
+          preparedModpackBranch = "modpack-setup";
+        } catch {
+          preparedModpackBranch = null;
+        }
+      }
+      setModpackBranch(preparedModpackBranch);
+
       setStep("done");
-      if (creationMode === "modpack") {
+      const provisioningComplete =
+        !rawSnap ||
+        typeof rawSnap !== "object" ||
+        rawSnap.status === "completed";
+      if (creationMode === "modpack" && provisioningComplete) {
         setIsModpackWizardOpen(true);
       }
     } catch (e) {
@@ -423,70 +460,40 @@ export function CreateServerPage() {
       )}
 
       {step === "software" && (
-        <div className="space-y-4">
-          <div
-            data-testid="creation-mode-selector"
-            className="grid grid-cols-1 sm:grid-cols-2 gap-3"
-          >
-            <button
-              type="button"
-              data-testid="creation-mode-standard"
-              aria-pressed={creationMode === "standard"}
-              onClick={() => handleSelectCreationMode("standard")}
-              className={`text-left rounded-xl border p-4 transition-colors cursor-pointer ${
-                creationMode === "standard"
-                  ? "border-accent-primary bg-accent-primary/10"
-                  : "border-border-default bg-surface-card hover:bg-surface-hover"
-              }`}
-            >
-              <div className="flex items-center gap-2 font-semibold text-sm text-text-primary">
-                <Icon name="server" size={16} className="text-accent-primary" />
-                <span>Standard Server</span>
-              </div>
-              <p className="mt-1 text-xs text-text-muted">
-                Configure a new Minecraft server and pick any available server software manually.
-              </p>
-            </button>
-            <button
-              type="button"
-              data-testid="creation-mode-modpack"
-              aria-pressed={creationMode === "modpack"}
-              onClick={() => handleSelectCreationMode("modpack")}
-              className={`text-left rounded-xl border p-4 transition-colors cursor-pointer ${
-                creationMode === "modpack"
-                  ? "border-accent-primary bg-accent-primary/10"
-                  : "border-border-default bg-surface-card hover:bg-surface-hover"
-              }`}
-            >
-              <div className="flex items-center gap-2 font-semibold text-sm text-text-primary">
-                <Icon name="modrinth" size={16} className="text-accent-primary" />
-                <span>Install Modpack</span>
-              </div>
-              <p className="mt-1 text-xs text-text-muted">
-                Create a modded server, then upload and install a .mrpack or .zip modpack.
-              </p>
-            </button>
-          </div>
+        <SoftwareStep
+          softwareList={softwareList}
+          selected={data.serverType}
+          modpackSelected={creationMode === "modpack"}
+          onSelectModpack={() => {
+            setCreationMode("modpack");
+            setStep("modpack");
+          }}
+          onSelect={(t) => {
+            setCreationMode("standard");
+            setSelectedModpack(null);
+            const shouldRefetchSame =
+              data.serverType === t &&
+              (versionsState.error || versionsState.versions.length === 0);
+            if (shouldRefetchSame) {
+              setVersionsRetryKey((k) => k + 1);
+            }
+            update({
+              serverType: t,
+              minecraftVersion: "",
+              ...(data.serverType !== t ? { selectedAddons: [] } : {}),
+            });
+            setStep("version");
+          }}
+        />
+      )}
 
-          <SoftwareStep
-            softwareList={visibleSoftwareList}
-            selected={data.serverType}
-            onSelect={(t) => {
-              const shouldRefetchSame =
-                data.serverType === t &&
-                (versionsState.error || versionsState.versions.length === 0);
-              if (shouldRefetchSame) {
-                setVersionsRetryKey((k) => k + 1);
-              }
-              update({
-                serverType: t,
-                minecraftVersion: "",
-                ...(data.serverType !== t ? { selectedAddons: [] } : {}),
-              });
-              setStep("version");
-            }}
-          />
-        </div>
+      {step === "modpack" && (
+        <ModpackStep
+          selectedModpack={selectedModpack}
+          onSelectModpack={handleSelectModpack}
+          onNext={() => setStep("config")}
+          onBack={() => setStep("software")}
+        />
       )}
 
       {step === "version" && (
@@ -512,7 +519,7 @@ export function CreateServerPage() {
           advancedEnabled={advancedEnabled}
           onChange={update}
           onNext={() => setStep("properties")}
-          onBack={() => setStep("version")}
+          onBack={() => setStep(creationMode === "modpack" ? "modpack" : "version")}
         />
       )}
 
@@ -530,8 +537,6 @@ export function CreateServerPage() {
           serverType={data.serverType}
           minecraftVersion={data.minecraftVersion}
           selectedAddons={data.selectedAddons}
-          installModpack={creationMode === "modpack"}
-          onToggleModpack={(enabled) => setCreationMode(enabled ? "modpack" : "standard")}
           onChangeAddons={(selectedAddons) => update({ selectedAddons })}
           onNext={() => setStep("review")}
           onSkip={() => {
@@ -547,6 +552,7 @@ export function CreateServerPage() {
           data={data}
           creating={createServer.isPending || installingAddons}
           installModpack={creationMode === "modpack"}
+          selectedModpack={creationMode === "modpack" ? selectedModpack : null}
           statusMessage={addonInstallStatus}
           onCreate={handleCreate}
           onBack={() => setStep(hasAddonsStep ? "addons" : "properties")}
@@ -584,7 +590,11 @@ export function CreateServerPage() {
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-accent-primary/40 bg-accent-primary/10 hover:bg-accent-primary/20 text-accent-primary text-xs font-semibold transition-colors cursor-pointer"
                 >
                   <Icon name="download" size={14} />
-                  {modpackInstalled ? "Re-run Modpack Installer" : "Install Modpack"}
+                  {modpackInstalled
+                    ? "Re-run Modpack Installer"
+                    : selectedModpack
+                      ? "Install Selected Modpack"
+                      : "Install Modpack"}
                 </button>
               )}
               <button
@@ -632,6 +642,20 @@ export function CreateServerPage() {
           {createdId && creationMode === "modpack" && (
             <ModpackInstallWizardModal
               serverId={createdId}
+              branch={modpackBranch ?? undefined}
+              serverMode={data.mode}
+              serverStatus="stopped"
+              initialFile={selectedModpack?.source === "file" ? selectedModpack.file : null}
+              initialModrinthVersion={
+                selectedModpack?.source === "modrinth"
+                  ? {
+                      projectId: selectedModpack.projectId,
+                      versionId: selectedModpack.versionId,
+                      title: selectedModpack.title,
+                      versionNumber: selectedModpack.versionNumber,
+                    }
+                  : null
+              }
               isOpen={isModpackWizardOpen}
               onClose={() => setIsModpackWizardOpen(false)}
               onInstalled={() => setModpackInstalled(true)}

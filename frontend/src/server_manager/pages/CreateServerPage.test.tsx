@@ -25,6 +25,38 @@ const installFromMarketplaceMock = vi.fn().mockResolvedValue({
   notice: "",
   notice_kind: "",
 });
+const getMarketplaceProjectVersionsMock = vi.fn().mockResolvedValue({
+  project_id: "",
+  versions: [],
+  selected: null,
+  notice: "",
+  notice_kind: "",
+  total: 0,
+});
+const inspectModpackMock = vi.fn().mockResolvedValue({
+  server_id: "srv-modpack-1",
+  staged_pack_id: "staged-1",
+  source: "modrinth",
+  mc_version: "1.21.1",
+  loader_id: "fabric",
+  loader_version: "0.16.5",
+  has_unresolved_blockers: false,
+  plan: {
+    source: "modrinth",
+    mc_version: "1.21.1",
+    loader_id: "fabric",
+    loader_version: "0.16.5",
+    version_label: "FO 5.11.0",
+    files: [],
+    overrides: [],
+    manual_blockers: [],
+    skipped_client_files: [],
+    skipped_client_override_jars: [],
+    skipped_optional_files: [],
+    warnings: [],
+    has_unresolved_blockers: false,
+  },
+});
 const healthMock = vi.fn().mockResolvedValue({ docker: true });
 const getSetupStatusMock = vi.fn().mockResolvedValue({ advanced_mode_enabled: false });
 const mutateAsyncMock = vi.fn().mockResolvedValue({ server_id: "new-srv" });
@@ -43,6 +75,8 @@ vi.mock("@/services/api", async () => {
       getAvailablePort: getAvailablePortMock,
       listServers: listServersMock,
       searchMarketplaceGlobal: searchMarketplaceGlobalMock,
+      getMarketplaceProjectVersions: getMarketplaceProjectVersionsMock,
+      inspectModpack: inspectModpackMock,
       installFromMarketplace: installFromMarketplaceMock,
       createServerBranch: createServerBranchMock,
       createServerCommit: createServerCommitMock,
@@ -167,7 +201,7 @@ describe("CreateServerPage Forge version picker", () => {
     const user = userEvent.setup();
     renderPage();
 
-    await user.click(await screen.findByRole("button", { name: /Forge/i }));
+    await user.click(await screen.findByRole("button", { name: /^Forge/i }));
 
     expect(await screen.findByText("1.20.1")).toBeInTheDocument();
     expect(screen.getByText("1.19.4")).toBeInTheDocument();
@@ -184,7 +218,7 @@ describe("CreateServerPage Forge version picker", () => {
     const user = userEvent.setup();
     renderPage();
 
-    await user.click(await screen.findByRole("button", { name: /Forge/i }));
+    await user.click(await screen.findByRole("button", { name: /^Forge/i }));
     await user.click(await screen.findByRole("button", { name: "1.20.1" }));
 
     const nameInput = await screen.findByPlaceholderText("Server");
@@ -545,7 +579,7 @@ describe("CreateServerPage advanced mode flag gating", () => {
   });
 });
 
-describe("CreateServerPage Install Modpack creation mode", () => {
+describe("CreateServerPage mandatory Modpack creation flow", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     listSoftwareMock.mockResolvedValue([
@@ -559,34 +593,140 @@ describe("CreateServerPage Install Modpack creation mode", () => {
     healthMock.mockResolvedValue({ docker: true });
     getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: false });
     mutateAsyncMock.mockResolvedValue({ server_id: "srv-modpack-1" });
+    searchMarketplaceGlobalMock.mockResolvedValue({
+      items: [
+        {
+          project_id: "pack-fo",
+          slug: "fabulously-optimized",
+          title: "Fabulously Optimized",
+          description: "Fast Fabric modpack",
+          author: "robotkoer",
+          project_types: ["modpack"],
+          downloads: 500000,
+          follows: 12000,
+          icon_url: "",
+          latest_version_id: "ver-fo-21",
+          categories: ["fabric"],
+          loaders: ["fabric"],
+        },
+      ],
+      total_hits: 1,
+      offset: 0,
+      limit: 12,
+    });
+    getMarketplaceProjectVersionsMock.mockResolvedValue({
+      project_id: "pack-fo",
+      versions: [
+        {
+          version_id: "ver-fo-21",
+          project_id: "pack-fo",
+          name: "FO 5.11.0",
+          version_number: "5.11.0",
+          game_versions: ["1.21.1"],
+          loaders: ["fabric"],
+          files: [
+            {
+              url: "https://cdn.modrinth.com/fo.mrpack",
+              filename: "fo-5.11.0.mrpack",
+              size_bytes: 204800,
+              sha1: "a",
+              sha512: "b",
+              primary: true,
+            },
+          ],
+          dependencies: [],
+          version_type: "release",
+        },
+      ],
+      selected: null,
+      notice: "",
+      notice_kind: "",
+      total: 1,
+    });
   });
 
-  it("filters loaders to modded servers and opens the modpack installer upon creation", async () => {
+  it("standard Fabric Step 5 (AddonsStep) has no Include Modpack toggle card", async () => {
     const user = userEvent.setup();
     renderPage();
 
-    expect(await screen.findByRole("button", { name: /Paper/i })).toBeInTheDocument();
-    await user.click(screen.getByTestId("creation-mode-modpack"));
-
-    expect(screen.queryByRole("button", { name: /^Vanilla/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /^Paper/i })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Fabric/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /NeoForge/i })).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: /Fabric/i }));
+    await user.click(await screen.findByRole("button", { name: /Fabric/i }));
     await user.click(await screen.findByRole("button", { name: "1.21.1" }));
-    const modpackNameInput = await screen.findByPlaceholderText("Server");
-    await user.clear(modpackNameInput);
-    await user.type(modpackNameInput, "Modpack Server");
-    await user.click(screen.getByRole("button", { name: "Next" }));
-    await user.click(screen.getByRole("button", { name: "Next" }));
-    await user.click(screen.getByRole("button", { name: "Next" }));
+    await user.click(await screen.findByRole("button", { name: /^Next$/i }));
+    await user.click(await screen.findByRole("button", { name: /^Next$/i }));
+
+    expect(await screen.findByText("Browse Mods (Optional)")).toBeInTheDocument();
+    expect(screen.queryByTestId("addons-modpack-toggle")).not.toBeInTheDocument();
+  });
+
+  it("enforces mandatory Modpack selection, auto-fills loader + MC, and auto-inspects post-create", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByTestId("software-card-modpack"));
+    expect(await screen.findByText("Choose Modpack")).toBeInTheDocument();
+    expect(screen.getByTestId("modpack-step-continue-btn")).toBeDisabled();
+
+    await user.click(await screen.findByTestId("modpack-card-pack-fo"));
+    await user.click(await screen.findByTestId("modpack-version-row-ver-fo-21"));
+
+    expect(await screen.findByTestId("selected-modpack-summary")).toBeInTheDocument();
+    expect(screen.getByTestId("modpack-step-continue-btn")).toBeEnabled();
+    await user.click(screen.getByTestId("modpack-step-continue-btn"));
+
+    // Configuration step -> Properties -> Review
+    expect(await screen.findByText("Server Configuration")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^Next$/i }));
+    await user.click(await screen.findByRole("button", { name: /^Next$/i }));
+
+    expect(await screen.findByTestId("review-selected-modpack")).toHaveTextContent(
+      "Fabulously Optimized",
+    );
     await user.click(screen.getByRole("button", { name: "Create Server" }));
 
     expect(await screen.findByTestId("open-modpack-installer-btn")).toBeInTheDocument();
     expect(
       await screen.findByRole("dialog", { name: "Install Modpack" }),
     ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(inspectModpackMock).toHaveBeenCalledWith(
+        "srv-modpack-1",
+        { modrinthVersionId: "ver-fo-21", modrinthProjectId: "pack-fo" },
+        expect.any(Object),
+      ),
+    );
+  });
+
+  it("starts directly on Configuration when navigated with preselectedModpack router state", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter
+          initialEntries={[
+            {
+              pathname: "/servers/create",
+              state: {
+                preselectedModpack: {
+                  source: "modrinth",
+                  projectId: "pack-fo",
+                  versionId: "ver-fo-21",
+                  title: "Fabulously Optimized",
+                  versionNumber: "5.11.0",
+                  iconUrl: null,
+                  loader: "fabric",
+                  minecraftVersion: "1.21.1",
+                },
+              },
+            },
+          ]}
+        >
+          <CreateServerPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Server Configuration")).toBeInTheDocument();
+    const nameInput = screen.getByPlaceholderText("Server") as HTMLInputElement;
+    expect(nameInput.value).toBe("Fabulously Optimized");
   });
 });
 
@@ -670,7 +810,7 @@ describe("CreateServerPage sequential naming, stepper, and optional add-ons step
     await user.click(await screen.findByRole("button", { name: "Back" }));
     await user.click(await screen.findByRole("button", { name: /Fabric/i }));
     expect(screen.getByRole("navigation", { name: "Server creation steps" })).toHaveTextContent(
-      "Mods & Modpack",
+      "Mods",
     );
   });
 
