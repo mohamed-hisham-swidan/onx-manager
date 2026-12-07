@@ -20,11 +20,13 @@ Run Minecraft servers in containers, manage plugins, mods, and modpacks, and cha
 
 ## What It Does
 
+These features describe the current development branch. The quick start below installs the latest tagged release; see the [changelog](CHANGELOG.md#unreleased) for unreleased changes.
+
 - **Simple Mode & Git & Versioning**: Start in Simple Mode, or switch to Advanced Mode on Linux/macOS to test config and plugin changes on isolated Git branches before going live.
 - **Change Version**: Checks Modrinth compatibility, snapshots the server, checks health, and rolls back on failure. See the [software support matrix](docs/architecture/ARCHITECTURE.md#software-support) for creation, upgrade, and modpack loaders.
-- **Plugins, Mods & Modpacks**: Search Modrinth, install dependencies, or import a `.mrpack` or CurseForge `.zip` on a supported POSIX host.
+- **Plugins, Mods & Modpacks**: Browse all three tabs in the Marketplace. Install a Modrinth pack into a new server, or choose **Modpack** in **Create Server** to select a catalog pack or drop in a local `.mrpack` or CurseForge `.zip` on a supported POSIX host.
 - **Network Exposure**: Use Playit.gg, Cloudflare Tunnel, or UPnP. Companion services include Bedrock Edition (Geyser, `19132/UDP`), Simple Voice Chat (`24454/UDP`), and BlueMap (`8100/TCP`).
-- **Backups & Desktop**: Schedule backups, configure local or S3 archive storage, and use the optional Electron app to manage a local backend or connect to a remote panel.
+- **Backups & Desktop**: Schedule backups, configure local or S3 archive storage, and use the optional Electron app to start the Local Panel or connect to a remote panel.
 
 > **Security:** Servers run in hardened non-root Docker containers with role-based access control and fail-closed credential checks before external exposure. See [Security Architecture](docs/architecture/SECURITY.md) and the [Security Policy](.github/SECURITY.md).
 
@@ -62,7 +64,7 @@ Run Minecraft servers in containers, manage plugins, mods, and modpacks, and cha
 
 2. **Docker Compose with DooD.** Follow the [Compose setup and socket warning](docs/DEPLOYMENT.md#option-2-docker-compose-with-dood). The Compose service name for logs is `backend` (`docker compose logs backend`; use both Compose files for DooD).
 
-3. **Desktop App.** The [desktop wrapper](desktop/README.md) connects to a remote panel or uses a separately installed local backend.
+3. **Desktop App.** The [desktop app](desktop/README.md) connects to a Remote VPS or starts a separately installed Local Panel.
 
 See [Getting Started](docs/getting-started.md) for prerequisites and [Access and First Run](docs/DEPLOYMENT.md#access-and-first-run-matrix) for setup tokens, bind addresses, and panel URLs.
 
@@ -72,7 +74,7 @@ See [Getting Started](docs/getting-started.md) for prerequisites and [Access and
 
 - **Linux / macOS:** Simple Mode and Advanced Mode (Git & Versioning). Use Docker Desktop on macOS.
 - **Native Windows:** Simple Mode; Windows Advanced Mode is for a future release. A Windows desktop client can manage a remote Linux panel in Advanced Mode.
-- **Modpacks:** Start with Simple Mode. Advanced Mode already has branch-aware installs on POSIX; fuller Advanced Mode modpack workflows are tentatively targeted for [`v0.1.1`](docs/roadmap/v0.1.1.md).
+- **Modpacks:** Install in Simple Mode or on a branch in Advanced Mode on POSIX. Forge creation supports Minecraft 1.17.1–1.20.1.
 
 ---
 

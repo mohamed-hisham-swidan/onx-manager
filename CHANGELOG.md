@@ -5,6 +5,32 @@ All notable changes to ONX Manager are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Modpacks** tab in the global Marketplace. Install a Modrinth pack into a new server, or use the shared picker to browse Modrinth and drop in a local `.mrpack` or CurseForge `.zip`.
+- **Change Version** runs in the background by default in the panel, with six progress stages for live upgrades, including **Back up the server and merge changes** (`BACKUP_AND_MERGE`). Resolve merge conflicts in the wizard.
+- **World rehearsal** for forward Minecraft upgrades in Advanced Mode test sandboxes. The opt-in `--forceUpgrade` pre-pass checks chunk conversion on an isolated copy; chunk and region errors also fail the startup-log health check.
+- Live CPU and RAM metrics while Minecraft is still starting.
+- Electron **Local Panel** controls: a one-time install command with **Copy Command**, a **Stop** button to cancel startup or stop the running panel before switching to **Remote VPS**, and a saved **Start Local Panel automatically** toggle.
+
+### Changed
+
+- **Create Server** has a dedicated **Modpack** path that requires selecting and installing a pack. The installer opens automatically after asynchronous Forge or NeoForge provisioning. Forge creation now offers Minecraft 1.17.1–1.20.1 only.
+- Routine Stop, add-on Uninstall, and backup schedule deletion use a two-click **Sure?** confirmation instead of a blocking dialog.
+- The unified console retains its filters and display state when navigating away. **Clear** hides logs without bringing back older lines on repeat clicks; **Show All Logs** restores hidden history.
+- Native installers show updating single-line progress by default; use `--verbose` or `-VerboseOutput` for full command output. The minimum is Node.js 20, and the Windows browser shortcut is named **ONX Manager (Web)**.
+
+### Fixed
+
+- Live and branch servers use Docker’s `.State.StartedAt` and `docker logs --since` for readiness, so a previous boot’s logs no longer mark a starting server **Online**.
+- The Health Gate checks the reported Minecraft version against `target_mc`. Cross-version or cross-loader upgrades no longer reuse the old loader build and hit stale-build 404s. NeoForge `1.20.1-*` builds and automatic Fabric loader cache creation resolve correctly.
+- Forge and NeoForge mods with `displayTest = "NONE"` are no longer misclassified as client-only. Compatibility matrices omit `#optional:` rows for uninstalled dependencies.
+- Modpack replacement protects host-managed `server.properties` values (Class D) and respects protected `main` in Advanced Mode.
+- Console parsing recognizes `[INFO]` correctly. **Copy** and **Download** use the current filtered output, including live lines.
+- Windows installation retries moving portable Node.js files held by Defender and falls back to copying them.
+
 ## [0.1.0] - 2026-11-26
 
 Initial public release of **ONX Manager**.

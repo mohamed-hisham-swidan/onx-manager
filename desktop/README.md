@@ -1,22 +1,22 @@
 # ONX Manager Desktop App
 
-Lightweight Electron wrapper around ONX Manager (`v0.1.0`) designed with strict resource hygiene:
+The Electron app opens the same ONX Manager web panel in a native window. Use the system tray to open the window, switch connections, restart the Local Panel, or quit.
 
-- **Single window + system tray** (`Open`, `Switch Connection`, `Restart Local Backend`, `Quit`) and native edit context menu
-- **Zero duplicated frontend code** — serves the standard ONX React SPA directly
-- **Dual connection modes**:
-  1. **Local Mode (Default)**: Silently starts and supervises your local Python 3.12 ONX backend in the background (`uvicorn --loop asyncio` for cross-platform DNS stability on modern Linux/systemd, no console popups), waits for `/health`, and loads the GUI directly (`ONX_DEPLOYMENT_PROFILE=local`). If the local backend ever exits unexpectedly or fails to load, Electron automatically recovers back to `launcher.html` with the captured crash reason, logs, and a one-click **Restart Local Backend** action.
-  2. **Remote Mode**: Connect to any VPS or friend's shared ONX Manager URL (including Cloudflare Tunnels). Stops any unused local backend automatically to free RAM/CPU.
+- **Local Panel:** Starts an existing installation and waits for it to be ready. **Start Local Panel automatically** is on by default and remembers your choice. On the launcher, **Stop** cancels startup or stops a running Local Panel. If the Local Panel exits unexpectedly, the launcher shows the reason, logs, and a **Restart Local Panel** action.
+- **Remote VPS:** Connect to a VPS or a shared ONX Manager URL, including through Cloudflare Tunnel. Connecting remotely stops the Local Panel.
 
 ## Prerequisites & Standalone Installers
 
-- **Remote Mode (Out of the Box):** The standalone `.exe` (Windows) or `.AppImage` (Linux) connects to any **Remote VPS** or shared ONX Manager URL immediately — no local Python runtime or backend setup is needed.
-- **Standalone Local Mode:** Install the host backend first (`.\install.ps1 -Mode local` on Windows or `./install.sh --mode=local` on Linux/macOS).
+- **Remote VPS:** The standalone `.exe` (Windows) or `.AppImage` (Linux) needs only the remote panel URL.
+- **Local Panel:** Install it once with `.\install.ps1 -Mode local` on Windows or `./install.sh --mode=local` on Linux/macOS.
   - The Desktop App looks for the local installation under `%LOCALAPPDATA%\onx-manager` (Windows) or `~/.local/share/onx-manager` (Linux/macOS). The installer uses that location or links a custom Local installation there.
-  - If you open the Desktop App before installing a local backend, the launcher displays a **first-run setup card** with a **one-click copy** setup command for your platform (while still letting you connect to any Remote VPS immediately).
+  - If the Local Panel isn’t installed, the launcher shows the one-time setup command with a **Copy Command** button. Remote VPS connections still work.
+  - The Windows installer creates an **ONX Manager (Web)** shortcut for opening the panel in a browser, separate from the desktop app.
 - **Windows SmartScreen:** `v0.1.0` desktop binaries are unsigned, so Windows SmartScreen may show a warning on first launch (*More info → Run anyway*).
 
 ## Running & Testing
+
+Use Node.js 20 or newer. Node.js 22 LTS is recommended.
 
 ```bash
 cd desktop
@@ -38,7 +38,7 @@ Modern npm versions block package `postinstall` scripts (including `electron`'s 
 
 If `desktop/node_modules` lives on a filesystem mounted with `noexec` (`EACCES`), `ensure-electron.js` prints instructions to copy `dist/` to an executable folder and set `ELECTRON_OVERRIDE_DIST_PATH`.
 
-Press `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) or select **Switch Connection** from the system tray menu at any time to switch between Local Mode and saved Remote servers.
+Press `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) or select **Switch Connection** from the system tray to return to the launcher and switch between the Local Panel and saved remote servers.
 
 ## Packaging Installers
 

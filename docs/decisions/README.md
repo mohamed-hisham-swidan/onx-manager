@@ -23,3 +23,4 @@ These records explain enduring choices in ONX Manager: the problem, the decision
 | 0017 | [Two-Tier Backups and Safe Restore](0017-two-tier-encrypted-backups.md) | 2026-11-21 | Accepted |
 | 0018 | [Electron Shell and Local Backend Supervision](0018-electron-desktop-shell-and-supervision.md) | 2026-11-23 | Accepted |
 | 0019 | [Portable Installer Runtimes](0019-portable-installer-runtimes.md) | 2026-11-30 | Accepted |
+| 0020 | [Opt-in World Rehearsal and Chunk Error Scanning](0020-opt-in-world-rehearsal-and-chunk-error-scanning.md) | 2026-12-07 | Accepted |

@@ -134,6 +134,7 @@ Zustand stores expose selectors so components can subscribe to the state they us
 - **`activityStore`** (`frontend/src/stores/activityStore.ts`) — Server activity stream and notification logs.
 - **`lastUsedServerStore`** (`frontend/src/stores/lastUsedServerStore.ts`) — Remembers the active server context for marketplace searches and versioning.
 - **`marketplaceSourceStore`** (`frontend/src/stores/marketplaceSourceStore.ts`) — Selection between Modrinth marketplace and local addon upload views.
+- **`consoleUiStore`** (`frontend/src/stores/consoleUiStore.ts`) — Retains per-scope console UI state across navigation, including filters, command history, follow mode, timestamp format, and the clear position.
 - **`provisionProgressStore`** (`frontend/src/stores/provisionProgressStore.ts`) — Live stage and percentage tracking during server provisioning.
 - **`toastStore`** (`frontend/src/stores/toastStore.ts`) — Global toast notifications queue.
 - **`operationStore`** (`frontend/src/operations/stores/operationStore.ts`) — Multi-step operation state and step progress tracking.
@@ -152,7 +153,7 @@ Forms use controlled React inputs and submit through the API client, often via T
 | `/invite/:token` | `InvitePage` | Invitation-token registration |
 | `/` (index) | `AppShell` → `DashboardPage` | Overview cards (total/online/offline), recent servers, alerts |
 | `/servers` | `AppShell` → `ServersPage` | Server list table, inline create, start/stop/delete |
-| `/servers/create` | `AppShell` → `CreateServerPage` | Server creation form |
+| `/servers/create` | `AppShell` → `CreateServerPage` | Server creation, including a dedicated Modpack path |
 | `/servers/import` | `AppShell` → `ImportServerPage` | Import existing server from filesystem |
 | `/servers/:serverId` | `ServerShell` → `ServerDetailPage` | Server overview, console, live metrics, action buttons |
 | `/servers/:serverId/console` | `ServerShell` → `ServerDetailPage` | Direct link to server console tab |
@@ -165,8 +166,8 @@ Forms use controlled React inputs and submit through the API client, often via T
 | `/servers/:serverId/settings` | `ServerShell` → `ServerSettingsPage` | Per-server settings & deletion |
 | `/backups` | `AppShell` → `BackupListPage` | Backup table, create/restore/schedule |
 | `/plugins` | `AppShell` → `PluginListPage` | Global plugin view, install/enable/disable |
-| `/plugins/marketplace` | `AppShell` → `PluginMarketplacePage` | Modrinth catalog search & versions |
-| `/plugins/marketplace/:projectId` | `AppShell` → `PluginDetailPage` | Marketplace plugin details, versions, compatibility |
+| `/plugins/marketplace` | `AppShell` → `PluginMarketplacePage` | Modrinth catalog: Plugins, Mods, and Modpacks |
+| `/plugins/marketplace/:projectId` | `AppShell` → `PluginDetailPage` | Project details, versions, compatible add-on installs, or modpack install into a new server |
 | `/marketplace` | `AppShell` → `PluginMarketplacePage` | Alias for `/plugins/marketplace` |
 | `/marketplace/:projectId` | `AppShell` → `PluginDetailPage` | Alias for `/plugins/marketplace/:projectId` |
 | `/settings` | `AppShell` → `SettingsPage` | Global application settings, access mode, invitations |
@@ -187,9 +188,14 @@ For token-based setup, see [where to retrieve the setup token](../DEPLOYMENT.md#
 - **Empty**: Helpful message + suggested action (`EmptyState` in `components/ui/States.tsx`)
 - **Error**: Error message + retry button (`ErrorBoundary.tsx`)
 - **Mutations**: Toast on success/failure (via TanStack Query callbacks)
-- **Destructive actions**: Confirmation dialog before execution
+- **Routine confirmations**: `<InlineConfirmButton>` changes to **Sure?** on the first click and executes on the second. Use it for Stop, add-on Uninstall, and backup schedule deletion.
+- **Lifecycle wizards**: Change Version and Install Modpack share `LifecycleWizardModal` on top of `<Modal>`. `<ModpackSourcePicker>` is shared by Install Modpack and Create Server for Modrinth browsing and local archive drops.
 - **Responsive**: Sidebar collapses on mobile (`ml-56` ↔ `ml-0`)
 - **Theme**: Dark/light toggle persisted in localStorage, respects system preference
+
+### Unified Console
+
+Live and branch targets share `ServerConsole`. **Clear** advances the visible-log boundary without deleting history; **Show All Logs** restores it. **Copy** and **Download** use the active filters on the current stream.
 
 ## WebSocket Integration
 
@@ -253,6 +259,8 @@ Invalidation events are derived from domain event types: `ServerCreated`/`Server
 
 The REST metrics endpoint returns newest-first samples. Consumers that also handle WebSocket updates should select the latest point by timestamp rather than by array position.
 
+During `starting`, show live CPU and RAM without treating those metrics as readiness. The backend decides readiness using the [current Docker boot’s log cutoff](ARCHITECTURE.md#docker-only-runtime-hardening-and-reconciliation).
+
 ## Build Commands
 
 ```bash
@@ -302,4 +310,5 @@ resolves via `get_app_version()` from `backend/pyproject.toml`. The `frontend/pa
 
 - [Architecture](ARCHITECTURE.md) — system context, backend module map, and [software support](ARCHITECTURE.md#software-support)
 - [API docs](../API.md) — REST endpoints and WebSocket protocol reference
+- [World Rehearsal ADR](../decisions/0020-opt-in-world-rehearsal-and-chunk-error-scanning.md) — scope of chunk-conversion evidence in Advanced Mode test sandboxes
 - [Development guide](../DEVELOPMENT.md) — full setup instructions

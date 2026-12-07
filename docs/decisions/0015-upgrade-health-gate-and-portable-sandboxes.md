@@ -20,4 +20,4 @@ A container being up does not show that Minecraft is ready or that its world loa
 
 ## Related
 
-[ADR-0010: Simple and Advanced Server Modes](0010-simple-vs-advanced-mode.md).
+[ADR-0010: Simple and Advanced Server Modes](0010-simple-vs-advanced-mode.md) and [ADR-0020: Opt-in World Rehearsal and Chunk Error Scanning](0020-opt-in-world-rehearsal-and-chunk-error-scanning.md).

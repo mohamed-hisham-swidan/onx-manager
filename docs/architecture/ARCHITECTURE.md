@@ -1,10 +1,10 @@
 # Architecture Overview
 
-**Version:** `0.1.0` · **Scope:** Runtime topology, backend modules, frontend, desktop shell, deployment, and quality gates.
+**Scope:** Runtime topology, backend modules, frontend, desktop shell, deployment, and quality gates.
 
 Cross-references: [Database](DATABASE.md) · [Security](SECURITY.md) · [Frontend](FRONTEND.md) · [API](../API.md) · [Access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matrix) · [Development](../DEVELOPMENT.md) · [Server Lifecycle](LIFECYCLE.md) · [Providers](PROVIDERS.md)
 
-`v0.1.0` is a single-process FastAPI application for managing Docker-hosted Minecraft servers, with a React SPA and an Electron shell. The route contract covers **219 routes**: **218 HTTP** routes and one WebSocket route (`/ws`). [`scripts/check-route-contract`](../../scripts/check-route-contract) verifies every live route against [`contracts/permissions.yaml`](../../contracts/permissions.yaml).
+ONX Manager is a single-process FastAPI application for managing Docker-hosted Minecraft servers, with a React SPA and an Electron shell. The route contract covers **219 routes**: **218 HTTP** routes and one WebSocket route (`/ws`). [`scripts/check-route-contract`](../../scripts/check-route-contract) verifies every live route against [`contracts/permissions.yaml`](../../contracts/permissions.yaml).
 
 ---
 
@@ -13,7 +13,7 @@ Cross-references: [Database](DATABASE.md) · [Security](SECURITY.md) · [Fronten
 ```mermaid
 flowchart TB
     B["Browser SPA<br/>React + Vite"]
-    E["Electron Desktop App<br/>local backend or remote mode"]
+    E["Electron Desktop App<br/>Local Panel or Remote VPS"]
 
     subgraph FastAPI["FastAPI Backend (single async worker · uvicorn --loop asyncio)"]
         API["FastAPI app<br/>HTTP REST + /ws"]
@@ -200,6 +200,8 @@ Traversal uses `open_safe_path_fd` with descriptor-relative, no-follow semantics
 
 `FilesystemReconciliationService` treats the filesystem as the source of truth and runs the pipeline methods `_scan_filesystem`, `_build_plan`, and `_execute_plan`. It supports dry-run planning, identity repair, write-ahead identity writes, and startup/refresh reconciliation.
 
+Live and branch readiness use Docker’s `.State.StartedAt` as the boot boundary and read `docker logs --since <StartedAt>`. A previous boot’s `Done` line cannot make the current boot look ready. Docker liveness and Minecraft readiness are separate: the panel can report `starting` while container CPU and RAM metrics are already streaming.
+
 Runtime reconciliation covers server state, orphan safety checks, and stale branch runtimes. `reconcile_stale_branch_runtimes` checks Docker liveness before clearing or repairing branch-runtime rows, so dead containers do not leave ghost runtimes behind. Legacy `tmux`/`/proc` orphan checks remain as fail-safe cleanup paths even though host process providers were removed.
 
 ---
@@ -210,9 +212,9 @@ Runtime reconciliation covers server state, orphan safety checks, and stale bran
 |---|---|---|
 | Create a server | Vanilla, Paper, Purpur, Spigot, Fabric, Forge, NeoForge, Quilt | Installer-based Forge and NeoForge must be created in Simple Mode. Forge creation accepts Minecraft 1.17.1–1.20.1. |
 | Change Version | Paper, Purpur, Fabric, Forge, NeoForge, Quilt | Requires a POSIX backend. These are target choices, not a list of accepted source types. The wizard defaults Spigot, Bukkit, and Folia sources to Paper. |
-| Install a modpack | Fabric, Forge, NeoForge, Quilt | Requires a POSIX backend. Accepts ZIP-based Modrinth `.mrpack` and CurseForge `.zip` archives. |
+| Install a modpack | Fabric, Forge, NeoForge, Quilt | Requires a POSIX backend. Select a Modrinth catalog version or upload a Modrinth `.mrpack` or CurseForge `.zip`. |
 
-Start with Simple Mode for modpacks. Advanced Mode already has branch-aware install paths; fuller Advanced workflows are tentative for [v0.1.1](../roadmap/v0.1.1.md).
+**Modpack** is a dedicated path in Create Server. Existing servers support Simple Mode installs and branch-aware installs in Advanced Mode; `main` remains protected.
 
 ---
 
@@ -220,7 +222,7 @@ Start with Simple Mode for modpacks. Advanced Mode already has branch-aware inst
 
 ### Simple vs. Advanced Modes & Git Versioning
 
-Simple Mode runs servers without Git. Advanced Mode adds Git-backed versioning and requires a POSIX backend in `v0.1.0`; a native Windows backend supports Simple Mode only. `main` is protected; environment promotion uses Clean Export plus Live Refresh instead of in-place mutation of live files.
+Simple Mode runs servers without Git. Advanced Mode adds Git-backed versioning and requires a POSIX backend; a native Windows backend supports Simple Mode only. `main` is protected; environment promotion uses Clean Export plus Live Refresh instead of in-place mutation of live files.
 
 Key capabilities:
 
@@ -251,22 +253,23 @@ Versioning test runs exercise a selected commit in an isolated branch runtime ra
 
 ### Modpacks, Marketplace & Change Version
 
-Marketplace capabilities enforce a strict Plugins vs. Mods separation:
+The global Marketplace separates **Plugins**, **Mods**, and **Modpacks**. Plugin and mod installs target compatible servers; Marketplace modpacks start a new server through the Modpack creation path. Server-scoped catalog views stay constrained to the applicable add-on type.
 
 - Modrinth and CurseForge archive parsers with quarantine, and a Loader Environment Cache that supports Change Version. See [Software Support](#software-support) for supported formats and loaders.
 - CAS secondary hash index and concurrent download support.
 - **16 direct** HTTPS download hosts and **20 effective** hosts when the four GitHub-specific hosts are included; every redirect hop is validated.
 - Embedded JAR mod icons with a persistent disk cache and no database migration.
 - Hash-only Modrinth compatibility matrix with transitive dependency BFS.
-- NBT `level.dat` `DataVersion` verification.
 
-The upgrade health gate is a **5-check** evaluator:
+The upgrade health gate is a **5-check** evaluator ([ADR-0015](../decisions/0015-upgrade-health-gate-and-portable-sandboxes.md)):
 
-1. Startup-log readiness.
-2. Pure-Python local Server List Ping (SLP).
-3. RCON `save-all flush`.
-4. World `level.dat` NBT `DataVersion` plus optional dimension smoke.
+1. Startup-log readiness, including chunk, region, and `WorldUpdater` error scanning (`startup_log`).
+2. Pure-Python local Server List Ping (SLP), asserting the expected Minecraft version (`target_mc`) when supplied.
+3. RCON `save-all flush` when enabled.
+4. **World Metadata (`level.dat`)** (`world_nbt`): NBT `DataVersion` integrity and bounded dimension checks, not region conversion.
 5. Optional external network reachability (warning-only when checks 1–4 pass).
+
+[ADR-0020](../decisions/0020-opt-in-world-rehearsal-and-chunk-error-scanning.md) defines an opt-in, forward-only `--forceUpgrade` pre-pass for Advanced Mode test sandboxes. It uses a disposable container and checks the full conversion log. Rehearsed world files never merge into `main`.
 
 ### Unified Tracked Operations
 
@@ -276,6 +279,7 @@ The `operations` module provides the shared long-running task model:
 - Services: `OperationService`, `OperationExecutor`, and a startup recovery reconciler.
 - WebSocket projection streams step/log state into the frontend `OperationDrawer` and `OperationStepper`.
 - Tracked Refresh/Rollback operations verify local CAS/LEC state, expose ordered steps, and accept `run_health_gate` (default `true`).
+- Change Version and modpack installs run as tracked operations. Live Change Version exposes six stages, with `BACKUP_AND_MERGE` before file staging; branch-only upgrades use a shorter path.
 - Cancellation, retry, idempotency, and terminal-state recovery are handled by the operations subsystem.
 
 ### Monitoring & Persistent RCON
@@ -327,8 +331,8 @@ See [Frontend Architecture](FRONTEND.md) for component-level detail.
 - `main.js` — window lifecycle, navigation guards, and launcher-scoped IPC origin lock.
 - `preload.js` — narrow, validated IPC bridge.
 - `backendManager.js` — local Python backend supervision, health checks, crash recovery, and process-group teardown.
-- `connectionsStore.js` — local/remote connection switching and last-mode persistence.
-- `launcher.html` / `launcher.js` — local/remote chooser and recovery surface.
+- `connectionsStore.js` — saved remote connections, last connection mode, and Local Panel auto-start preference.
+- `launcher.html` / `launcher.js` — Local Panel and Remote VPS chooser, startup/stop controls, and crash recovery.
 
 The desktop app can run a local supervised backend with `ONX_DEPLOYMENT_PROFILE=local`, or connect to a remote VPS panel without duplicating frontend code. Privileged IPC handlers reject non-launcher origins. See [ADR-0018](../decisions/0018-electron-desktop-shell-and-supervision.md) for desktop supervision and crash recovery.
 

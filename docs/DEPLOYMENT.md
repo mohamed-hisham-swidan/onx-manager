@@ -2,7 +2,7 @@
 
 1. **[Native installer](#option-1-native-installer)** (recommended): manage Minecraft containers directly through host Docker, without forwarding the socket into a panel container.
 2. **[Docker Compose with DooD](#option-2-docker-compose-with-dood)**: run the panel in containers with opt-in access to host Docker.
-3. **[Desktop App](#option-3-desktop-app)**: use a native window with a local or remote backend.
+3. **[Desktop App](#option-3-desktop-app)**: launch an installed Local Panel or connect to a Remote VPS.
 
 ## Access and First-Run Matrix
 
@@ -39,6 +39,8 @@ On Windows, extract the [`v0.1.0` ZIP](https://github.com/mohamed-hisham-swidan/
 
 The native installers provision Python 3.12 via `uv`, build the SPA for FastAPI to serve, and run `alembic upgrade head`. `install.sh --mode=vps` can install `onx-manager.service` on Linux with systemd. It sets `WorkingDirectory=${INSTALL_DIR}/backend` and, when creating `.env`, writes the absolute SQLite URL `ONX_DATABASE_URL=sqlite+aiosqlite:///${BACKEND_DIR}/data/onx.db`.
 
+Current native installers require Node.js 20 or newer and provision portable Node.js 22 LTS if needed. Interactive installs update progress on one line. To stream full command output, pass `--verbose` to `install.sh` or `-VerboseOutput` to `install.ps1`.
+
 On Linux/macOS: `onx start`, `onx stop`, `onx restart`, `onx status`, `onx logs`, `onx open`, `onx update`, and `onx version`. The Windows shim supports `start`, `stop`, `restart`, `status`, `logs`, and `open`.
 
 > [!WARNING]
@@ -69,7 +71,7 @@ The override mounts the host servers directory at `/app/data/servers` and `${ONX
 
 ## Option 3: Desktop App
 
-The [desktop app](../desktop/README.md) connects to a remote panel without a local backend, or launches an existing native install in Local Mode. It does not replace either backend deployment path.
+The [desktop app](../desktop/README.md) connects to a **Remote VPS** without a local installation, or opens a native install as the **Local Panel**. The Desktop App does not replace the native installer. On Windows, **ONX Manager (Web)** opens the panel in a browser.
 
 ## Upgrading
 

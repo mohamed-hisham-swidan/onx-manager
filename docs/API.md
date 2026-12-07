@@ -384,7 +384,7 @@ Prefix `/api/v1/marketplace`. Global catalog routes with no `server_id` context.
 
 | Method | Path | Auth / Contract | Request body | Query params | Response | Notes |
 |---|---|---|---|---|---|---|
-| `GET` | `/api/v1/marketplace/search` | Contract: `plugin:manage`; runtime: `plugin:manage`, `admin:full`, or `server_admin` with server access and no `plugins` denial | — | `query`, `limit`, `offset`, `project_type`, `loader` | `200 PluginSearchResultsResponse` | Paginated Modrinth search `{items, total_hits, offset, limit}` |
+| `GET` | `/api/v1/marketplace/search` | Contract: `plugin:manage`; runtime: `plugin:manage`, `admin:full`, or `server_admin` with server access and no `plugins` denial | — | `query`, `limit`, `offset`, `project_type`, `loader` | `200 PluginSearchResultsResponse` | Paginated Modrinth search `{items, total_hits, offset, limit}`. Use `project_type=modpack` for server-installable packs. |
 | `GET` | `/api/v1/marketplace/projects/{project_id}` | Contract: `plugin:manage`; runtime: same guard as search | — | — | `200 PluginProjectResponse` | Full project detail (`description`, `body`, `game_versions`, `loaders`, nullable URLs) |
 | `GET` | `/api/v1/marketplace/projects/{project_id}/versions` | Contract: `plugin:manage`; runtime: same guard as search | — | `limit` (default 20, max 50), `offset` (default 0) | `200 PluginVersionsResponse` | All versions (`selected` is always `null`; `total` = full count) |
 
@@ -739,14 +739,14 @@ Defined in `backend/app/api/v1/routers/exposure.py`.
 
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
-| `POST` | `/api/v1/servers/{server_id}/modpacks/inspect` | `server.{id}.write` | `multipart/form-data` | `200 ModpackInspectResponse` | Inspect `.mrpack` or CurseForge `.zip` manifest |
-| `POST` | `/api/v1/servers/{server_id}/modpacks/install` | `server.{id}.write` | `ModpackInstallRequest` (JSON) | `200` or `202 ModpackInstallResponse` | POSIX only; `202` if `async_mode` is set |
+| `POST` | `/api/v1/servers/{server_id}/modpacks/inspect` | `server.{id}.write` | `multipart/form-data` | `200 ModpackInspectResponse` | Inspect one uploaded `.mrpack` or CurseForge `.zip`, or a Modrinth version |
+| `POST` | `/api/v1/servers/{server_id}/modpacks/install` | `server.{id}.write` | `ModpackInstallRequest` (JSON) | `200` or `202 ModpackInstallResponse` | POSIX only; `202` with `async_mode: true` |
 | `GET` | `/api/v1/servers/{server_id}/upgrades` | `server.{id}.view` | — | `200 list[dict]` | List Change Version upgrade plans |
 | `POST` | `/api/v1/servers/{server_id}/upgrades/plan` | `server.{id}.write` | `dict` | `201 dict` | Compute Change Version upgrade plan |
 | `GET` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}` | `server.{id}.view` | — | `200 dict` | Get upgrade plan details |
 | `POST` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}/manual-upload` | `server.{id}.write` | `multipart/form-data` | `200 dict` | Supply manual-download mod JAR |
-| `POST` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}/prepare-test` | `server.{id}.write` | — | `200 dict` | Stage upgrade in isolated test branch |
-| `POST` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}/apply` | `server.{id}.write` | — | `200 dict` | Apply upgrade to live server |
+| `POST` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}/prepare-test` | `server.{id}.write` | Optional `PrepareUpgradeTestRequest` (JSON) | `200` or `202 PrepareUpgradeTestResponse` | Stage an upgrade in an isolated Advanced Mode test branch; `202` with `async_mode: true` |
+| `POST` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}/apply` | `server.{id}.write` | Optional `ApplyUpgradeRequest` (JSON) | `200` or `202 ServerUpgradeResponse` | Apply to the selected target; `202` with `async_mode: true` |
 | `POST` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}/confirm` | `server.{id}.write` | — | `200 dict` | Confirm upgrade after health gate |
 | `POST` | `/api/v1/servers/{server_id}/upgrades/{upgrade_id}/rollback` | `server.{id}.write` | — | `200 dict` | Rollback upgrade |
 | `GET` | `/api/v1/servers/{server_id}/p55-settings` | `server.{id}.view` | — | `200 dict` | Get modpack/upgrade policy settings |
@@ -754,7 +754,13 @@ Defined in `backend/app/api/v1/routers/exposure.py`.
 | `POST` | `/api/v1/servers/{server_id}/convert/to-advanced` | `server.versioning.manage` | — | `200 dict` | Convert Simple Mode server to Advanced Mode |
 | `POST` | `/api/v1/servers/{server_id}/convert/to-simple` | `server.versioning.manage` | — | `200 dict` | Convert Advanced Mode server to Simple Mode |
 
-`p55-settings` is the current v0.1.0 path for modpack and Change Version policy. A descriptive path rename is tentative for v0.1.1.
+- **Inspect:** Send exactly one of `file` or `modrinth_version_id`. If `modrinth_project_id` is supplied with a version ID, the server checks the association against Modrinth.
+- **Install:** Set `async_mode: true` to return `202` with an `operation_id` while installation runs (the panel does this by default). Direct API calls default to `async_mode: false` and wait for completion. `excluded_paths` excludes archive entries by canonical relative path; `timeout_seconds` overrides the operation timeout (60–7200 seconds).
+- **Prepare test:** `force_upgrade_world` defaults to `false`. Set it to `true` with `start_test: true` (the default) to run a one-shot `--forceUpgrade` rehearsal before the test server starts. Only forward Minecraft upgrades are eligible. `force_upgrade_timeout_seconds` accepts 300–7200 seconds and defaults to 1800 when rehearsing, capped by the operation timeout.
+
+Health Gate Check 4 (`world_nbt`) verifies world metadata (`DataVersion` in `level.dat`), not every region. Check 1 (`startup_log`) scans startup logs for chunk and region errors; `force_upgrade_world` opts into chunk conversion and a full conversion-log scan on a disposable export. See [ADR-0020](decisions/0020-opt-in-world-rehearsal-and-chunk-error-scanning.md).
+
+`p55-settings` is the path for modpack and Change Version policy.
 
 ---
 

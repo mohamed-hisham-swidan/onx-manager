@@ -6,7 +6,7 @@
 |---|---|
 | [Getting Started](getting-started.md) | First-run instructions for Docker Compose, `install.sh` / `install.ps1`, the Desktop app, and manual development setup. |
 | [Deployment Guide](DEPLOYMENT.md) | [Access and first-run matrix](DEPLOYMENT.md#access-and-first-run-matrix), Docker Compose, DooD, bare-metal VPS `systemd`, and database compatibility. |
-| [Desktop App Wrapper](../desktop/README.md) | Thin Electron shell (`desktop/`) supporting Local auto-supervisor and Remote VPS/tunnel panels. |
+| [Desktop App Wrapper](../desktop/README.md) | Electron shell with Local Panel controls and Remote VPS connections. |
 | [Development Guide](DEVELOPMENT.md) | Local development workflow, `launcher.py`, preflight scripts, and troubleshooting. |
 | [Testing Guide](testing.md) | Backend, frontend, and desktop test suites and the six CI quality gates. |
 | [REST & WebSocket API](API.md) | 218 live HTTP routes and the `/ws` WebSocket protocol. |
@@ -35,6 +35,6 @@
 
 | Document | Purpose |
 |---|---|
-| [Architecture Decision Records](decisions/README.md) | Index of ADRs `0001`–`0019`. |
+| [Architecture Decision Records](decisions/README.md) | Index of ADRs `0001`–`0020`, including [Opt-in World Rehearsal and Chunk Error Scanning](decisions/0020-opt-in-world-rehearsal-and-chunk-error-scanning.md). |
 | [Forensic Findings Archive](findings/README.md) | Permanent root-cause records of verified live runtime incidents. |
 | [Contributing & Governance](../.github/CONTRIBUTING.md) | Development workflow, quality gates, and project decision/PR process. |
