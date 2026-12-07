@@ -28,10 +28,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate Compose manifests
+      - name: Validate Compose manifests and ingress boundary
         run: |
           docker compose -f docker-compose.yml config -q
           ONX_HOST_DATA_DIR=/tmp/onx-data docker compose -f docker-compose.yml -f docker-compose.dood.yml config -q
+          ./scripts/check-compose-ingress
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

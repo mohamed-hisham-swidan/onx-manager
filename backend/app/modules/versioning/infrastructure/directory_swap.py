@@ -41,6 +41,7 @@ PHASE_SWAPPING_OUT_LIVE = "SWAPPING_OUT_LIVE"
 PHASE_SWAPPING_IN_STAGING = "SWAPPING_IN_STAGING"
 PHASE_SWAP_COMPLETED = "SWAP_COMPLETED"
 PHASE_SWAP_ROLLED_BACK = "SWAP_ROLLED_BACK"
+PHASE_RECOVERY_REQUIRED = "RECOVERY_REQUIRED"
 
 SwapPhase = Literal[
     "PREPARED",
@@ -48,11 +49,21 @@ SwapPhase = Literal[
     "SWAPPING_IN_STAGING",
     "SWAP_COMPLETED",
     "SWAP_ROLLED_BACK",
+    "RECOVERY_REQUIRED",
 ]
-SwapRecoveryStatus = Literal["none", "unchanged", "completed", "rolled_back"]
-SwapClassificationState = Literal["unchanged", "already_swapped", "completed", "rolled_back"]
+SwapRecoveryStatus = Literal[
+    "none", "unchanged", "completed", "rolled_back", "recovery_required"
+]
+SwapClassificationState = Literal[
+    "unchanged", "already_swapped", "completed", "rolled_back", "ambiguous"
+]
 
 _EXPORT_MARKER_NAME = ".onx-complete.json"
+TREE_IDENTITY_MARKER_NAME = ".onx-tree-identity.json"
+ROLE_LIVE_PREIMAGE = "live_preimage"
+ROLE_STAGED_REPLACEMENT = "staged_replacement"
+TreeIdentityRole = Literal["live_preimage", "staged_replacement"]
+_TREE_IDENTITY_ROLES = frozenset({ROLE_LIVE_PREIMAGE, ROLE_STAGED_REPLACEMENT})
 
 _PHASES = frozenset(
     {
@@ -61,6 +72,7 @@ _PHASES = frozenset(
         PHASE_SWAPPING_IN_STAGING,
         PHASE_SWAP_COMPLETED,
         PHASE_SWAP_ROLLED_BACK,
+        PHASE_RECOVERY_REQUIRED,
     }
 )
 _SYS_RENAMEAT2 = {
@@ -135,10 +147,188 @@ def _fsync_parent(path: Path) -> None:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path.parent, flags)
     try:
-        with contextlib.suppress(OSError):
-            os.fsync(fd)
+        os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _fsync_modified_parents(*paths: Path) -> None:
+    """Fsync every distinct parent directory mutated by a swap or rename."""
+    seen: set[str] = set()
+    for path in paths:
+        parent_key = str(path.parent)
+        if parent_key in seen:
+            continue
+        seen.add(parent_key)
+        _fsync_parent(path)
+
+
+@dataclass(frozen=True)
+class TreeIdentityMarker:
+    """Durable physical identity marker stored inside a live or staged tree."""
+
+    operation_id: str
+    transaction_id: str
+    generation: str
+    server_id: str
+    role: TreeIdentityRole
+    written_at: str = ""
+    schema_version: int = 1
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.operation_id, str) or not self.operation_id:
+            raise ValidationError("operation_id must be a non-empty string", field="operation_id")
+        if not isinstance(self.transaction_id, str) or not self.transaction_id:
+            raise ValidationError(
+                "transaction_id must be a non-empty string", field="transaction_id"
+            )
+        if not isinstance(self.generation, str) or not self.generation:
+            raise ValidationError("generation must be a non-empty string", field="generation")
+        validate_server_segment(self.server_id)
+        if self.role not in _TREE_IDENTITY_ROLES:
+            raise ValidationError("Unknown tree identity role", field="role")
+
+
+def write_tree_identity_marker(directory: Path, marker: TreeIdentityMarker) -> Path:
+    """Atomically write and fsync a tree identity marker inside ``directory``."""
+    target = _existing_directory(directory, "directory")
+    marker_path = target / TREE_IDENTITY_MARKER_NAME
+    payload = (
+        json.dumps(
+            {
+                "schema_version": marker.schema_version,
+                "operation_id": marker.operation_id,
+                "transaction_id": marker.transaction_id,
+                "generation": marker.generation,
+                "server_id": marker.server_id,
+                "role": marker.role,
+                "written_at": marker.written_at or _utc_now(),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+    atomic_write_private(marker_path, payload, mode=0o600, fsync_parent=True)
+    return marker_path
+
+
+def inspect_tree_identity_marker(directory: Path) -> tuple[TreeIdentityMarker | None, str | None]:
+    """Read and validate a tree identity marker, distinguishing absent vs corrupt."""
+    marker_path = directory / TREE_IDENTITY_MARKER_NAME
+    if not os.path.lexists(marker_path):
+        return None, None
+    if marker_path.is_symlink() or not marker_path.is_file():
+        return None, f"tree identity marker is not a regular file: {marker_path}"
+    try:
+        raw = marker_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return None, f"unable to read tree identity marker: {exc}"
+    try:
+        data = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"tree identity marker is not valid JSON: {exc}"
+    if not isinstance(data, dict):
+        return None, "tree identity marker must be a JSON object"
+    required = ("operation_id", "transaction_id", "generation", "server_id", "role")
+    missing = [key for key in required if not isinstance(data.get(key), str) or not data.get(key)]
+    if missing:
+        return None, f"tree identity marker missing fields: {', '.join(missing)}"
+    try:
+        marker = TreeIdentityMarker(
+            operation_id=str(data["operation_id"]),
+            transaction_id=str(data["transaction_id"]),
+            generation=str(data["generation"]),
+            server_id=str(data["server_id"]),
+            role=data["role"],
+            written_at=str(data.get("written_at", "")),
+            schema_version=int(data.get("schema_version", 1)),
+        )
+    except (TypeError, ValueError, ValidationError) as exc:
+        return None, f"tree identity marker is invalid: {exc}"
+    return marker, None
+
+
+def read_tree_identity_marker(directory: Path) -> TreeIdentityMarker | None:
+    """Return a valid :class:`TreeIdentityMarker` or ``None`` if absent/invalid."""
+    marker, _ = inspect_tree_identity_marker(directory)
+    return marker
+
+
+def _matches_tree_identity(
+    marker: TreeIdentityMarker | None,
+    *,
+    server_id: str,
+    transaction_id: str,
+    generation: str,
+    role: TreeIdentityRole,
+) -> bool:
+    return (
+        marker is not None
+        and marker.server_id == server_id
+        and marker.transaction_id == transaction_id
+        and marker.generation == generation
+        and marker.role == role
+    )
+
+
+def _verify_tree_identity_on_disk(
+    directory: Path,
+    *,
+    server_id: str,
+    transaction_id: str,
+    generation: str,
+    role: TreeIdentityRole,
+) -> bool:
+    if not os.path.lexists(directory) or directory.is_symlink() or not directory.is_dir():
+        return False
+    marker, err = inspect_tree_identity_marker(directory)
+    if err is not None:
+        return False
+    return _matches_tree_identity(
+        marker,
+        server_id=server_id,
+        transaction_id=transaction_id,
+        generation=generation,
+        role=role,
+    )
+
+
+def safe_remove_staged_tree(
+    path: Path,
+    *,
+    expected_server_id: str,
+    expected_transaction_id: str | None = None,
+    live_preimage_generation: str | None = None,
+) -> bool:
+    """Delete ``path`` ONLY if its physical identity marker proves it is owned staged scratch.
+
+    Never deletes a directory carrying ``role == 'live_preimage'``, a matching
+    ``live_preimage_generation``, a missing/corrupt marker, or a foreign server/transaction.
+    """
+    import shutil
+
+    if not os.path.lexists(path) or path.is_symlink() or not path.is_dir():
+        return False
+    marker, err = inspect_tree_identity_marker(path)
+    if err is not None or marker is None:
+        return False
+    if marker.role != ROLE_STAGED_REPLACEMENT:
+        return False
+    if live_preimage_generation and marker.generation == live_preimage_generation:
+        return False
+    if marker.server_id != expected_server_id:
+        return False
+    if expected_transaction_id and (
+        marker.transaction_id != expected_transaction_id
+        and marker.operation_id != expected_transaction_id
+    ):
+        return False
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        return False
+    return True
 
 
 def _validated_digest(value: str, field: str) -> str:
@@ -168,6 +358,11 @@ class SwapJournalRecord:
     used_exchange: bool = False
     error: str = ""
     updated_at: str = ""
+    operation_id: str = ""
+    live_tree_generation: str = ""
+    staged_tree_generation: str = ""
+    operation_kind: str = ""
+    retained_previous_path: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.journal_id, str) or not self.journal_id:
@@ -266,6 +461,11 @@ class DirectorySwapJournal:
                 used_exchange=bool(data.get("used_exchange", False)),
                 error=str(data.get("error", "")),
                 updated_at=str(data.get("updated_at", "")),
+                operation_id=str(data.get("operation_id", "")),
+                live_tree_generation=str(data.get("live_tree_generation", "")),
+                staged_tree_generation=str(data.get("staged_tree_generation", "")),
+                operation_kind=str(data.get("operation_kind", "")),
+                retained_previous_path=str(data.get("retained_previous_path", "")),
             )
         except (TypeError, ValueError) as exc:
             raise ValidationError(
@@ -280,12 +480,15 @@ class SwapResult:
     previous_tree_path: Path
     journal_path: Path
     used_exchange: bool
+    live_tree_generation: str = ""
+    staged_tree_generation: str = ""
 
 
 @dataclass(frozen=True)
 class SwapRecoveryResult:
     status: SwapRecoveryStatus
     record: SwapJournalRecord | None = None
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -295,6 +498,10 @@ class SwapClassification:
     state: SwapClassificationState
     live_marker: dict[str, object] | None = None
     staging_marker: dict[str, object] | None = None
+    live_identity: TreeIdentityMarker | None = None
+    staging_identity: TreeIdentityMarker | None = None
+    previous_identity: TreeIdentityMarker | None = None
+    ambiguity_reason: str = ""
 
 
 def _read_export_marker(directory: Path) -> dict[str, object] | None:
@@ -313,33 +520,133 @@ def _read_export_marker(directory: Path) -> dict[str, object] | None:
 def classify_swap_state(record: SwapJournalRecord) -> SwapClassification:
     """Classify disk state for a journal record without touching any tree.
 
-    ``already_swapped`` is the critical post-``rename_exchange`` case: the live
-    tree already carries the staged export's completion marker, but the journal
-    may still say ``PREPARED`` because the process crashed before the
-    ``SWAP_COMPLETED`` write. Callers must treat ``staging_path`` as the old
-    live tree and never delete it as an unfinalized staging directory.
+    Uses physical :class:`TreeIdentityMarker` records when present on the
+    journal (``live_tree_generation`` / ``staged_tree_generation``) and falls
+    back to legacy ``export_id`` markers for older journals. Contradictory or
+    corrupt markers yield ``ambiguous`` so recovery fences rather than guesses.
     """
     live = _declared_path(record.live_path, "live_path")
     staging = _declared_path(record.staging_path, "staging_path")
+    previous = _declared_path(record.previous_path, "previous_path")
     live_marker = _read_export_marker(live)
     staging_marker = _read_export_marker(staging)
 
+    live_id, live_err = inspect_tree_identity_marker(live)
+    staging_id, staging_err = inspect_tree_identity_marker(staging)
+    previous_id, previous_err = inspect_tree_identity_marker(previous)
+
+    has_identity_contract = bool(record.live_tree_generation and record.staged_tree_generation)
+
+    def _result(state: SwapClassificationState, reason: str = "") -> SwapClassification:
+        return SwapClassification(
+            state=state,
+            live_marker=live_marker,
+            staging_marker=staging_marker,
+            live_identity=live_id,
+            staging_identity=staging_id,
+            previous_identity=previous_id,
+            ambiguity_reason=reason,
+        )
+
+    if record.phase == PHASE_RECOVERY_REQUIRED:
+        return _result("ambiguous", record.error or "journal already marked RECOVERY_REQUIRED")
+
+    if has_identity_contract:
+        for label, err in (
+            ("live", live_err),
+            ("staging", staging_err),
+            ("previous", previous_err),
+        ):
+            if err is not None:
+                return _result("ambiguous", f"{label} {err}")
+        for label, ident in (
+            ("live", live_id),
+            ("staging", staging_id),
+            ("previous", previous_id),
+        ):
+            if ident is not None and ident.server_id != record.server_id:
+                return _result(
+                    "ambiguous",
+                    f"{label} tree identity server_id {ident.server_id!r} != {record.server_id!r}",
+                )
+
+        live_is_new = _matches_tree_identity(
+            live_id,
+            server_id=record.server_id,
+            transaction_id=record.journal_id,
+            generation=record.staged_tree_generation,
+            role=ROLE_STAGED_REPLACEMENT,
+        )
+        live_is_old = _matches_tree_identity(
+            live_id,
+            server_id=record.server_id,
+            transaction_id=record.journal_id,
+            generation=record.live_tree_generation,
+            role=ROLE_LIVE_PREIMAGE,
+        )
+        staging_is_old = _matches_tree_identity(
+            staging_id,
+            server_id=record.server_id,
+            transaction_id=record.journal_id,
+            generation=record.live_tree_generation,
+            role=ROLE_LIVE_PREIMAGE,
+        )
+        staging_is_new = _matches_tree_identity(
+            staging_id,
+            server_id=record.server_id,
+            transaction_id=record.journal_id,
+            generation=record.staged_tree_generation,
+            role=ROLE_STAGED_REPLACEMENT,
+        )
+
+        if record.phase == PHASE_SWAP_COMPLETED:
+            if not os.path.lexists(live):
+                return _result("ambiguous", "SWAP_COMPLETED journal has missing live tree")
+            if live_is_old:
+                return _result(
+                    "ambiguous", "SWAP_COMPLETED journal contradicts live_preimage marker at live"
+                )
+            return _result("completed")
+
+        if record.phase == PHASE_SWAP_ROLLED_BACK:
+            if not os.path.lexists(live):
+                return _result("ambiguous", "SWAP_ROLLED_BACK journal has missing live tree")
+            if live_is_new:
+                return _result(
+                    "ambiguous",
+                    "SWAP_ROLLED_BACK journal contradicts staged_replacement marker at live",
+                )
+            return _result("rolled_back")
+
+        if record.phase == PHASE_PREPARED:
+            if live_is_new and (staging_is_old or not os.path.lexists(staging)):
+                return _result("already_swapped")
+            if live_is_old and (staging_is_new or not os.path.lexists(staging)):
+                return _result("unchanged")
+            return _result(
+                "ambiguous",
+                "PREPARED journal markers do not match either pre-swap or post-exchange state",
+            )
+
+        if record.phase in (PHASE_SWAPPING_OUT_LIVE, PHASE_SWAPPING_IN_STAGING):
+            if live_is_new:
+                return _result("already_swapped")
+            if live_is_old:
+                return _result("unchanged")
+            return _result("ambiguous", f"in-flight fallback phase {record.phase} requires check")
+
     if record.phase == PHASE_SWAP_COMPLETED:
-        state: SwapClassificationState = "completed"
-    elif record.phase == PHASE_SWAP_ROLLED_BACK:
-        state = "rolled_back"
-    elif (
+        return _result("completed")
+    if record.phase == PHASE_SWAP_ROLLED_BACK:
+        return _result("rolled_back")
+    if (
         record.export_id
         and record.phase in (PHASE_PREPARED, PHASE_SWAPPING_IN_STAGING)
         and live_marker is not None
         and live_marker.get("export_id") == record.export_id
     ):
-        state = "already_swapped"
-    else:
-        state = "unchanged"
-    return SwapClassification(
-        state=state, live_marker=live_marker, staging_marker=staging_marker
-    )
+        return _result("already_swapped")
+    return _result("unchanged")
 
 
 def _validate_pair(live: Path, staging: Path) -> Path:
@@ -439,6 +746,11 @@ def swap_directories(
     export_id: str = "",
     keep_previous: bool = False,
     exchange_supported: bool | None = None,
+    operation_id: str = "",
+    transaction_id: str = "",
+    live_tree_generation: str = "",
+    staged_tree_generation: str = "",
+    operation_kind: str = "",
 ) -> SwapResult:
     """Atomically replace ``live_dir`` with ``staging_dir``.
 
@@ -453,7 +765,53 @@ def swap_directories(
     staging = _existing_directory(staging_dir, "staging_dir")
     previous = _validate_pair(live, staging)
 
-    journal_id = uuid.uuid4().hex
+    journal_id = transaction_id or uuid.uuid4().hex
+    eff_operation_id = operation_id or journal_id
+    live_gen = live_tree_generation or uuid.uuid4().hex
+    staged_gen = staged_tree_generation or uuid.uuid4().hex
+    if live_gen == staged_gen:
+        raise ValidationError(
+            "Live and staged tree generations must differ", field="staged_tree_generation"
+        )
+
+    # Write durable, unique physical identity markers into both trees before
+    # persisting PREPARED or performing any filesystem rename.
+    if not _verify_tree_identity_on_disk(
+        live,
+        server_id=segment,
+        transaction_id=journal_id,
+        generation=live_gen,
+        role=ROLE_LIVE_PREIMAGE,
+    ):
+        write_tree_identity_marker(
+            live,
+            TreeIdentityMarker(
+                operation_id=eff_operation_id,
+                transaction_id=journal_id,
+                generation=live_gen,
+                server_id=segment,
+                role=ROLE_LIVE_PREIMAGE,
+                written_at=_utc_now(),
+            ),
+        )
+    if not _verify_tree_identity_on_disk(
+        staging,
+        server_id=segment,
+        transaction_id=journal_id,
+        generation=staged_gen,
+        role=ROLE_STAGED_REPLACEMENT,
+    ):
+        write_tree_identity_marker(
+            staging,
+            TreeIdentityMarker(
+                operation_id=eff_operation_id,
+                transaction_id=journal_id,
+                generation=staged_gen,
+                server_id=segment,
+                role=ROLE_STAGED_REPLACEMENT,
+                written_at=_utc_now(),
+            ),
+        )
 
     def record(
         phase: SwapPhase,
@@ -477,6 +835,10 @@ def swap_directories(
             used_exchange=used_exchange,
             error=error[:256],
             updated_at=_utc_now(),
+            operation_id=eff_operation_id,
+            live_tree_generation=live_gen,
+            staged_tree_generation=staged_gen,
+            operation_kind=operation_kind,
         )
 
     journal.write(record(PHASE_PREPARED))
@@ -485,12 +847,23 @@ def swap_directories(
         try:
             exchanged = rename_exchange(live, staging)
         except OSError as exc:
-            journal.write(record(PHASE_SWAP_ROLLED_BACK, error=str(exc)))
+            if _verify_tree_identity_on_disk(
+                live,
+                server_id=segment,
+                transaction_id=journal_id,
+                generation=live_gen,
+                role=ROLE_LIVE_PREIMAGE,
+            ):
+                with contextlib.suppress(Exception):
+                    journal.write(record(PHASE_SWAP_ROLLED_BACK, error=str(exc)))
+            else:
+                with contextlib.suppress(Exception):
+                    journal.write(
+                        record(PHASE_RECOVERY_REQUIRED, error=f"exchange error: {exc}")
+                    )
             raise
         if exchanged:
-            _fsync_parent(live)
-            if live.parent != staging.parent:
-                _fsync_parent(staging)
+            _fsync_modified_parents(live, staging)
             journal.write(record(PHASE_SWAP_COMPLETED, used_exchange=True))
             return SwapResult(
                 journal_id=journal_id,
@@ -498,6 +871,8 @@ def swap_directories(
                 previous_tree_path=staging,
                 journal_path=journal.path,
                 used_exchange=True,
+                live_tree_generation=live_gen,
+                staged_tree_generation=staged_gen,
             )
         if exchange_supported is True:
             journal.write(record(PHASE_SWAP_ROLLED_BACK, error="RENAME_EXCHANGE unsupported"))
@@ -513,14 +888,41 @@ def swap_directories(
 
         journal.write(record(PHASE_SWAPPING_IN_STAGING))
         os.rename(staging, live)
-        _fsync_parent(live)
+        _fsync_modified_parents(live, staging)
     except BaseException as exc:
+        rollback_error: str | None = None
         if not os.path.lexists(live) and os.path.lexists(previous):
-            with contextlib.suppress(OSError):
+            try:
                 os.rename(previous, live)
                 _fsync_parent(live)
-        with contextlib.suppress(Exception):
-            journal.write(record(PHASE_SWAP_ROLLED_BACK, error=str(exc)))
+            except OSError as rb_exc:
+                rollback_error = str(rb_exc)
+
+        # Write SWAP_ROLLED_BACK ONLY after physically verifying the original
+        # live preimage identity is back at live_path and .prev is gone.
+        live_verified = (
+            rollback_error is None
+            and os.path.lexists(live)
+            and not os.path.lexists(previous)
+            and _verify_tree_identity_on_disk(
+                live,
+                server_id=segment,
+                transaction_id=journal_id,
+                generation=live_gen,
+                role=ROLE_LIVE_PREIMAGE,
+            )
+        )
+        if live_verified:
+            with contextlib.suppress(Exception):
+                journal.write(record(PHASE_SWAP_ROLLED_BACK, error=str(exc)))
+        else:
+            detail = (
+                f"fallback rollback failed ({rollback_error}): {exc}"
+                if rollback_error is not None
+                else f"fallback rollback unverified: {exc}"
+            )
+            with contextlib.suppress(Exception):
+                journal.write(record(PHASE_RECOVERY_REQUIRED, error=detail))
         raise
 
     journal.write(record(PHASE_SWAP_COMPLETED))
@@ -530,6 +932,8 @@ def swap_directories(
         previous_tree_path=previous,
         journal_path=journal.path,
         used_exchange=False,
+        live_tree_generation=live_gen,
+        staged_tree_generation=staged_gen,
     )
 
 
@@ -538,9 +942,11 @@ def recover_interrupted_swap(
 ) -> SwapRecoveryResult:
     """Reconcile a swap interrupted by a crash, restoring a consistent tree.
 
-    ``SWAPPING_OUT_LIVE`` and ``SWAPPING_IN_STAGING`` are rolled back to the
-    pre-swap live tree when ``live`` is missing. A crash that happened after
-    the staging tree was renamed into place is marked ``SWAP_COMPLETED``.
+    Inspects physical :class:`TreeIdentityMarker` records on ``live``,
+    ``staging``, and ``.prev`` when recorded in the journal rather than
+    guessing by filename alone. Contradictory, missing, or corrupt states are
+    fenced as ``RECOVERY_REQUIRED`` with all candidate trees preserved.
+    Strictly idempotent across repeated invocations.
     """
     record = journal.read()
     if record is None:
@@ -550,7 +956,9 @@ def recover_interrupted_swap(
     staging = _declared_path(record.staging_path, "staging_path")
     previous = _declared_path(record.previous_path, "previous_path")
     live_exists = os.path.lexists(live)
+    staging_exists = os.path.lexists(staging)
     previous_exists = os.path.lexists(previous)
+    has_identity_contract = bool(record.live_tree_generation and record.staged_tree_generation)
 
     def finish(
         phase: SwapPhase,
@@ -558,6 +966,7 @@ def recover_interrupted_swap(
         *,
         error: str = "",
         used_exchange: bool | None = None,
+        reason: str = "",
     ) -> SwapRecoveryResult:
         updated = SwapJournalRecord(
             journal_id=record.journal_id,
@@ -577,21 +986,155 @@ def recover_interrupted_swap(
             ),
             error=error[:256],
             updated_at=_utc_now(),
+            operation_id=record.operation_id,
+            live_tree_generation=record.live_tree_generation,
+            staged_tree_generation=record.staged_tree_generation,
+            operation_kind=record.operation_kind,
+            retained_previous_path=record.retained_previous_path,
         )
-        journal.write(updated)
-        return SwapRecoveryResult(status=status, record=updated)
+        try:
+            journal.write(updated)
+        except OSError:
+            if phase == PHASE_RECOVERY_REQUIRED:
+                return SwapRecoveryResult(
+                    status="recovery_required",
+                    record=record,
+                    reason=reason or error,
+                )
+            raise
+        return SwapRecoveryResult(status=status, record=updated, reason=reason or error)
+
+    def fence(reason: str) -> SwapRecoveryResult:
+        if record.phase == PHASE_RECOVERY_REQUIRED:
+            return SwapRecoveryResult(
+                status="recovery_required",
+                record=record,
+                reason=record.error or reason,
+            )
+        return finish(
+            PHASE_RECOVERY_REQUIRED,
+            "recovery_required",
+            error=reason,
+            reason=reason,
+        )
+
+    if record.phase == PHASE_RECOVERY_REQUIRED:
+        return SwapRecoveryResult(
+            status="recovery_required",
+            record=record,
+            reason=record.error or "swap journal requires manual recovery",
+        )
+
+    classification = classify_swap_state(record)
 
     if record.phase in (PHASE_SWAP_COMPLETED, PHASE_SWAP_ROLLED_BACK):
+        if classification.state == "ambiguous":
+            return fence(
+                classification.ambiguity_reason
+                or f"disk markers contradict terminal phase {record.phase}"
+            )
         return SwapRecoveryResult(
             status="completed" if record.phase == PHASE_SWAP_COMPLETED else "rolled_back",
             record=record,
         )
 
+    if has_identity_contract:
+        live_is_new = _matches_tree_identity(
+            classification.live_identity,
+            server_id=record.server_id,
+            transaction_id=record.journal_id,
+            generation=record.staged_tree_generation,
+            role=ROLE_STAGED_REPLACEMENT,
+        )
+        live_is_old = _matches_tree_identity(
+            classification.live_identity,
+            server_id=record.server_id,
+            transaction_id=record.journal_id,
+            generation=record.live_tree_generation,
+            role=ROLE_LIVE_PREIMAGE,
+        )
+        prev_is_old = _matches_tree_identity(
+            classification.previous_identity,
+            server_id=record.server_id,
+            transaction_id=record.journal_id,
+            generation=record.live_tree_generation,
+            role=ROLE_LIVE_PREIMAGE,
+        )
+
+        if record.phase == PHASE_PREPARED:
+            if classification.state == "already_swapped":
+                _fsync_modified_parents(live, staging)
+                return finish(PHASE_SWAP_COMPLETED, "completed", used_exchange=True)
+            if classification.state == "unchanged" and live_exists:
+                return SwapRecoveryResult(status="unchanged", record=record)
+            return fence(
+                classification.ambiguity_reason
+                or "PREPARED swap journal has contradictory or missing tree markers"
+            )
+
+        if record.phase == PHASE_SWAPPING_OUT_LIVE:
+            if live_exists and previous_exists:
+                return fence("SWAPPING_OUT_LIVE found both live and .prev trees")
+            if previous_exists and not live_exists:
+                if not prev_is_old:
+                    return fence("SWAPPING_OUT_LIVE .prev tree does not carry live_preimage marker")
+                os.rename(previous, live)
+                _fsync_parent(live)
+                if not _verify_tree_identity_on_disk(
+                    live,
+                    server_id=record.server_id,
+                    transaction_id=record.journal_id,
+                    generation=record.live_tree_generation,
+                    role=ROLE_LIVE_PREIMAGE,
+                ):
+                    return fence("SWAPPING_OUT_LIVE rollback verification failed at live")
+                return finish(PHASE_SWAP_ROLLED_BACK, "rolled_back")
+            if live_exists and not previous_exists:
+                if not live_is_old:
+                    return fence("SWAPPING_OUT_LIVE live tree does not carry live_preimage marker")
+                return finish(PHASE_SWAP_ROLLED_BACK, "rolled_back")
+            return fence("SWAPPING_OUT_LIVE lost both live and .prev trees")
+
+        if record.phase == PHASE_SWAPPING_IN_STAGING:
+            if live_exists and previous_exists:
+                if live_is_new and prev_is_old:
+                    _fsync_modified_parents(live, staging)
+                    return finish(PHASE_SWAP_COMPLETED, "completed")
+                return fence(
+                    "SWAPPING_IN_STAGING found contradictory markers on live and .prev trees"
+                )
+            if previous_exists and not live_exists:
+                if not prev_is_old:
+                    return fence(
+                        "SWAPPING_IN_STAGING .prev tree does not carry live_preimage marker"
+                    )
+                os.rename(previous, live)
+                _fsync_parent(live)
+                if not _verify_tree_identity_on_disk(
+                    live,
+                    server_id=record.server_id,
+                    transaction_id=record.journal_id,
+                    generation=record.live_tree_generation,
+                    role=ROLE_LIVE_PREIMAGE,
+                ):
+                    return fence("SWAPPING_IN_STAGING rollback verification failed at live")
+                return finish(PHASE_SWAP_ROLLED_BACK, "rolled_back")
+            if live_exists and not previous_exists:
+                if live_is_old:
+                    return finish(PHASE_SWAP_ROLLED_BACK, "rolled_back")
+                if live_is_new:
+                    _fsync_modified_parents(live, staging)
+                    return finish(PHASE_SWAP_COMPLETED, "completed")
+                return fence(
+                    "SWAPPING_IN_STAGING live tree carries neither expected generation marker"
+                )
+            return fence("SWAPPING_IN_STAGING lost both live and .prev trees")
+
     if record.phase == PHASE_PREPARED:
-        classification = classify_swap_state(record)
         if classification.state == "already_swapped":
             # The exchange happened but the process died before the journal
             # recorded SWAP_COMPLETED. The old live tree is now at staging.
+            _fsync_modified_parents(live, staging)
             return finish(PHASE_SWAP_COMPLETED, "completed", used_exchange=True)
         if live_exists:
             return SwapRecoveryResult(status="unchanged", record=record)
@@ -618,12 +1161,7 @@ def recover_interrupted_swap(
         )
 
     if record.phase == PHASE_SWAPPING_IN_STAGING:
-        staging_exists = os.path.lexists(staging)
         if live_exists and previous_exists:
-            # Both the new live tree and .prev exist. A present staging tree
-            # means the staging rename never consumed it (or rollback restored
-            # live), so the swap did not complete; otherwise the swap finished
-            # and only the .prev cleanup is outstanding.
             if staging_exists:
                 return finish(PHASE_SWAP_ROLLED_BACK, "rolled_back")
             return finish(PHASE_SWAP_COMPLETED, "completed")
@@ -632,10 +1170,6 @@ def recover_interrupted_swap(
             _fsync_parent(live)
             return finish(PHASE_SWAP_ROLLED_BACK, "rolled_back")
         if live_exists:
-            # The staging rename completed before the crash (staging gone), or
-            # the failure path renamed .prev back to live before the journal
-            # write of SWAP_ROLLED_BACK failed. In the latter case the staging
-            # tree is still present, proving the new tree was never installed.
             if staging_exists:
                 return finish(PHASE_SWAP_ROLLED_BACK, "rolled_back")
             return finish(PHASE_SWAP_COMPLETED, "completed")
@@ -649,16 +1183,25 @@ def recover_interrupted_swap(
 __all__ = [
     "DirectorySwapJournal",
     "PHASE_PREPARED",
+    "PHASE_RECOVERY_REQUIRED",
     "PHASE_SWAP_COMPLETED",
     "PHASE_SWAP_ROLLED_BACK",
     "PHASE_SWAPPING_IN_STAGING",
     "PHASE_SWAPPING_OUT_LIVE",
+    "ROLE_LIVE_PREIMAGE",
+    "ROLE_STAGED_REPLACEMENT",
     "SwapClassification",
     "SwapJournalRecord",
     "SwapRecoveryResult",
     "SwapResult",
+    "TREE_IDENTITY_MARKER_NAME",
+    "TreeIdentityMarker",
     "classify_swap_state",
+    "inspect_tree_identity_marker",
+    "read_tree_identity_marker",
     "recover_interrupted_swap",
     "rename_exchange",
+    "safe_remove_staged_tree",
     "swap_directories",
+    "write_tree_identity_marker",
 ]

@@ -1475,25 +1475,15 @@ class ModpackUpgradeService:
                             _item["progress_pct"] = min(99, max(1, int((done * 100) / total)))
                         await _emit_artifact_progress()
 
-                    try:
-                        verified = await self._download_to_cas(
-                            entry.download_url,
-                            self._cas,
-                            expected_size=entry.target_size,
-                            expected_sha512=entry.target_sha512,
-                            expected_sha1=entry.target_sha1,
-                            extra_allowed_hosts=extra_allowed_hosts,
-                            on_progress=_on_addon_bytes,
-                        )
-                    except TypeError:
-                        verified = await self._download_to_cas(
-                            entry.download_url,
-                            self._cas,
-                            expected_size=entry.target_size,
-                            expected_sha512=entry.target_sha512,
-                            expected_sha1=entry.target_sha1,
-                            extra_allowed_hosts=extra_allowed_hosts,
-                        )
+                    verified = await self._download_to_cas(
+                        entry.download_url,
+                        self._cas,
+                        expected_size=entry.target_size,
+                        expected_sha512=entry.target_sha512,
+                        expected_sha1=entry.target_sha1,
+                        extra_allowed_hosts=extra_allowed_hosts,
+                        on_progress=_on_addon_bytes,
+                    )
                     sha256 = verified.sha256
                     sha512 = verified.sha512
                     sha1 = verified.sha1
@@ -1721,23 +1711,14 @@ class ModpackUpgradeService:
         last_dl_err: Exception | None = None
         for idx, candidate_url in enumerate(candidate_urls):
             try:
-                try:
-                    verified = await self._download_to_cas(
-                        candidate_url,
-                        self._cas,
-                        expected_sha256=expected_sha256,
-                        expected_size=expected_size,
-                        extra_allowed_hosts=effective_extra_hosts,
-                        on_progress=on_progress,
-                    )
-                except TypeError:
-                    verified = await self._download_to_cas(
-                        candidate_url,
-                        self._cas,
-                        expected_sha256=expected_sha256,
-                        expected_size=expected_size,
-                        extra_allowed_hosts=effective_extra_hosts,
-                    )
+                verified = await self._download_to_cas(
+                    candidate_url,
+                    self._cas,
+                    expected_sha256=expected_sha256,
+                    expected_size=expected_size,
+                    extra_allowed_hosts=effective_extra_hosts,
+                    on_progress=on_progress,
+                )
                 break
             except (DownloadError, DownloadTimeoutError, TimeoutError, OSError) as exc:
                 last_dl_err = exc
@@ -2295,102 +2276,6 @@ class ModpackUpgradeService:
             )
             await session.commit()
 
-    async def _reclaim_orphaned_until_confirm_journals(
-        self,
-        server_id: str,
-        *,
-        refresh_service: LiveRefreshService,
-    ) -> None:
-        """Reclaim orphaned journals when no active_pinned upgrade owns them."""
-        list_fn = getattr(self._upgrade_repo, "list_for_server", None)
-        upgrade_rows = await list_fn(server_id) if callable(list_fn) else []
-        pinned_rows = [
-            r for r in upgrade_rows if str(getattr(r, "status", "")) == "active_pinned"
-        ]
-        pinned_journal_ids = {
-            str(r.journal_id) for r in pinned_rows if getattr(r, "journal_id", None)
-        }
-        has_active_pinned = bool(pinned_rows)
-
-        journal_repo = refresh_service._repository
-        retained_list = [
-            r
-            for r in await journal_repo.list_retained_previous_trees()
-            if r.server_id == server_id
-        ]
-        active_journal = None
-        get_active_fn = getattr(journal_repo, "get_active_for_server", None)
-        if callable(get_active_fn):
-            active_journal = await get_active_fn(server_id)
-
-        candidates_by_id: dict[str, Any] = {r.journal_id: r for r in retained_list}
-        if active_journal is not None and active_journal.journal_id not in candidates_by_id:
-            candidates_by_id[active_journal.journal_id] = active_journal
-
-        for record in candidates_by_id.values():
-            phase_str = str(getattr(record, "phase", "") or "").upper()
-            # Never destroy a ROLLBACK_REQUIRED journal or an active in-flight upgrade!
-            if phase_str == "ROLLBACK_REQUIRED":
-                continue
-            if not getattr(record, "terminal", True) and phase_str not in (
-                "READY",
-                "CONFIRMED",
-                "FAILED_CLEAN",
-                "ROLLED_BACK",
-            ):
-                continue
-            if has_active_pinned and (
-                not pinned_journal_ids or record.journal_id in pinned_journal_ids
-            ):
-                # A real active_pinned upgrade still awaits confirmation/rollback.
-                continue
-
-            paths_to_check: list[str] = []
-            primary = record.staging_path if record.used_exchange else record.previous_path
-            if primary:
-                paths_to_check.append(primary)
-            if record.previous_path and record.previous_path not in paths_to_check:
-                paths_to_check.append(record.previous_path)
-
-            for raw_candidate in paths_to_check:
-                try:
-                    path = refresh_service._orchestrator._path_guard.validate_swap_path(
-                        record.server_id,
-                        raw_candidate,
-                        field="previous_path",
-                        live_root=getattr(record, "live_path", None),
-                    )
-                except ValidationError:
-                    continue
-                if os.path.lexists(path):
-                    if path.is_symlink() or not path.is_dir():
-                        raise ValidationError(
-                            "Retained previous tree is not a plain directory",
-                            field="previous_path",
-                            details={"path": str(path)[:256]},
-                        )
-                    await run_thread_shielded(partial(shutil.rmtree, path))
-
-            if getattr(record, "previous_tree_retained", False):
-                with contextlib.suppress(Exception):
-                    await journal_repo.mark_previous_tree_cleaned(record.journal_id)
-
-            if not getattr(record, "terminal", True):
-                with contextlib.suppress(Exception):
-                    await journal_repo.transition(
-                        record.journal_id,
-                        fencing_token=record.fencing_token,
-                        phase="FAILED_CLEAN",
-                        error=getattr(record, "error", None)
-                        or "Auto-reclaimed orphaned journal before upgrade",
-                    )
-
-            class_c_id = getattr(record, "class_c_snapshot_id", None)
-            if class_c_id and hasattr(refresh_service, "_class_c"):
-                unpin_fn = getattr(refresh_service._class_c, "unpin_snapshot", None)
-                if callable(unpin_fn):
-                    with contextlib.suppress(Exception):
-                        await asyncio.to_thread(unpin_fn, server_id, class_c_id)
 
     async def apply_advanced_upgrade_to_live(
         self,
@@ -2529,9 +2414,6 @@ class ModpackUpgradeService:
             force_full_upgrade_path=True,
             run_health_gate=run_health_gate,
         )
-        await self._reclaim_orphaned_until_confirm_journals(
-            upgrade.server_id, refresh_service=refresh_service
-        )
         if on_log is not None:
             await on_log("Creating pre-upgrade backup & merging upgrade branch into main...")
         try:
@@ -2558,16 +2440,6 @@ class ModpackUpgradeService:
                 "needs_resolution",
                 matrix_json=updated_mx,
             )
-            raise
-        except BaseException:
-            await self._unpin_pre_upgrade_backup(upgrade.pre_upgrade_backup_id)
-            await self._unpin_class_c_snapshot(
-                upgrade.server_id,
-                upgrade.class_c_snapshot_id,
-                refresh_service=refresh_service,
-            )
-            await self._unlink_pre_upgrade_lockfile(upgrade.server_id, upgrade.id)
-            await self._cleanup_upgrade_staging_dir(upgrade.server_id, upgrade.id)
             raise
 
         if res.rolled_back:
@@ -2630,7 +2502,6 @@ class ModpackUpgradeService:
         panel_properties: Mapping[str, str] = {},
         jvm_args: str = "",
         secrets: Mapping[str, str] = {},
-        ensure_baseline_fn: Callable[[str], Awaitable[Any]] | None = None,
         on_stage: Callable[[str], Awaitable[None]] | None = None,
         on_log: Callable[[str], Awaitable[None]] | None = None,
         on_progress: Callable[[float, dict[str, Any]], Awaitable[None]] | None = None,
@@ -2649,8 +2520,6 @@ class ModpackUpgradeService:
 
         if on_log is not None:
             await on_log("Verifying baseline lockfile...")
-        adopter = ensure_baseline_fn or ensure_simple_baseline_lockfile
-        await adopter(upgrade.server_id)
         previous_lockfile = await asyncio.to_thread(
             self._lockfile_service.read, upgrade.server_id
         )
@@ -2697,7 +2566,7 @@ class ModpackUpgradeService:
         if on_stage is not None:
             await on_stage("BACKUP_AND_MERGE")
         if on_log is not None:
-            await on_log("Merging server configurations & saving pre-upgrade lockfile...")
+            await on_log("Preparing server configuration changes...")
         live_dir = Path(os.path.abspath(str(server_root)))
         ours_files = await asyncio.to_thread(_collect_class_b_from_dir, live_dir)
         merge_result = await asyncio.to_thread(
@@ -2729,17 +2598,21 @@ class ModpackUpgradeService:
             new_base_overrides=merge_result.new_base_overrides,
             plan=plan,
         )
-        backup_lock_path = self._pre_upgrade_lockfile_backup_path(
-            upgrade.server_id, upgrade.id
-        )
-        backup_lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        await asyncio.to_thread(
-            atomic_write_private,
-            backup_lock_path,
-            dump_lockfile(previous_lockfile),
-            mode=0o600,
-            fsync_parent=True,
-        )
+
+        async def _save_previous_lockfile(_journal: RefreshJournalRecord) -> None:
+            backup_lock_path = self._pre_upgrade_lockfile_backup_path(
+                upgrade.server_id, upgrade.id
+            )
+            backup_lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            await run_thread_shielded(
+                partial(
+                    atomic_write_private,
+                    backup_lock_path,
+                    dump_lockfile(previous_lockfile),
+                    mode=0o600,
+                    fsync_parent=True,
+                )
+            )
 
         exporter = SimpleStagingExporter(
             self._layout,
@@ -2768,37 +2641,21 @@ class ModpackUpgradeService:
             run_health_gate=run_health_gate,
         )
 
-        try:
-            await self._reclaim_orphaned_until_confirm_journals(
-                upgrade.server_id, refresh_service=refresh_service
-            )
-            if on_log is not None:
-                await on_log("Creating pre-upgrade backup & Class-C snapshot...")
-            res = await refresh_service.refresh(
-                req,
-                health_gate=health_gate,
-                stage_export=exporter,
-                on_stage=on_stage,
-                on_backup_progress=on_backup_progress,
-                on_log=on_log,
-            )
-        except BaseException:
-            await asyncio.to_thread(
-                self._lockfile_service.write, upgrade.server_id, previous_lockfile
-            )
-            await self._unpin_pre_upgrade_backup(upgrade.pre_upgrade_backup_id)
-            await self._unpin_class_c_snapshot(
-                upgrade.server_id,
-                upgrade.class_c_snapshot_id,
-                refresh_service=refresh_service,
-            )
-            await self._unlink_pre_upgrade_lockfile(upgrade.server_id, upgrade.id)
-            await self._cleanup_upgrade_staging_dir(upgrade.server_id, upgrade.id)
-            raise
+        if on_log is not None:
+            await on_log("Creating pre-upgrade backup & Class-C snapshot...")
+        res = await refresh_service.refresh(
+            req,
+            pre_stage_hook=_save_previous_lockfile,
+            health_gate=health_gate,
+            stage_export=exporter,
+            on_stage=on_stage,
+            on_backup_progress=on_backup_progress,
+            on_log=on_log,
+        )
 
         if res.rolled_back:
-            await asyncio.to_thread(
-                self._lockfile_service.write, upgrade.server_id, previous_lockfile
+            await run_thread_shielded(
+                partial(self._lockfile_service.write, upgrade.server_id, previous_lockfile)
             )
             error_code, diag = _build_rollback_diagnostic(upgrade, res)
             await self._upgrade_repo.update_status(

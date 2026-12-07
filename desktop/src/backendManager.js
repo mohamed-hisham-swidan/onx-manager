@@ -300,18 +300,31 @@ class LocalBackendManager {
         clearTimeout(timer);
         reject(err);
       });
-      child.once("exit", (exitCode) => {
+      child.once("exit", (exitCode, signal) => {
         if (this._reconcilerChild === child) this._reconcilerChild = null;
         clearTimeout(timer);
         const stdoutText = Buffer.concat(outChunks).toString("utf8");
         const stderrText = Buffer.concat(errChunks).toString("utf8");
+        if (this._aborted) {
+          resolve({ code: 0, stdout: stdoutText, stderr: stderrText, cancelled: true });
+          return;
+        }
         if (timedOut) {
           reject(new Error("Database schema reconciliation timed out after 60s."));
           return;
         }
-        resolve({ code: exitCode ?? 1, stdout: stdoutText, stderr: stderrText });
+        resolve({
+          code: exitCode ?? (signal ? 1 : 1),
+          stdout: stdoutText,
+          stderr: stderrText,
+          cancelled: false,
+        });
       });
     });
+
+    if (this._aborted) {
+      return null;
+    }
 
     if (stderr && stderr.trim()) {
       this._appendLog(stderr);
@@ -417,7 +430,9 @@ class LocalBackendManager {
 
     const port = await findAvailablePort(this.preferredPort, 50);
     if (this._aborted) {
-      throw new Error("Local Panel startup was cancelled.");
+      this.port = null;
+      this._setStatus("stopped", null);
+      return this.getSnapshot();
     }
     this.port = port;
     const env = {
@@ -434,6 +449,11 @@ class LocalBackendManager {
       try {
         await this._reconcileDatabase(pyBin, backendDir, env);
       } catch (err) {
+        if (this._aborted) {
+          this.port = null;
+          this._setStatus("stopped", null);
+          return this.getSnapshot();
+        }
         const msg = err instanceof Error ? err.message : String(err);
         this.port = null;
         this._setStatus("error", msg);
@@ -443,7 +463,8 @@ class LocalBackendManager {
 
     if (this._aborted) {
       this.port = null;
-      throw new Error("Local Panel startup was cancelled.");
+      this._setStatus("stopped", null);
+      return this.getSnapshot();
     }
 
     const spawnOpts = {

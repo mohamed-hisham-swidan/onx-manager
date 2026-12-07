@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
 from pydantic import Field
 
 from app.core.command_bus import Command, CommandHandler, CommandResult
 from app.core.event_bus import EventBus
-from app.core.exceptions import ServerNotRunningError
+from app.core.exceptions import ConflictError, ServerNotRunningError
 from app.core.idempotency import IdempotencyKey
 from app.core.identity import IDENTITY
 from app.core.persistence.unit_of_work import UnitOfWork
@@ -50,11 +52,20 @@ def is_stop_confirmed(result: CommandResult | None) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class PinnedDockerStop:
+    """Versioning's Docker-verified stop, bound to the leased runtime identity."""
+
+    expected_external_id: str
+    stop: Callable[[], Awaitable[bool]]
+
+
 class StopServerCommand(Command):
     idempotency_key: IdempotencyKey = Field(default_factory=IdempotencyKey)
     server_id: str
     reason: str = ""
     force: bool = False
+    pinned_docker_stop: PinnedDockerStop | None = Field(default=None, exclude=True, repr=False)
 
 
 class StopServerHandler(CommandHandler[StopServerCommand]):
@@ -64,12 +75,25 @@ class StopServerHandler(CommandHandler[StopServerCommand]):
     async def handle(self, command: StopServerCommand) -> CommandResult:
         server_id = ServerId(command.server_id)
         sid = str(server_id)
+        pinned_stop = command.pinned_docker_stop
 
         async with UnitOfWork(self._event_bus) as uow:
             repo: ServerRepository = SQLServerRepository(uow.session)
             server = await repo.get(server_id)
             server_name = server.name
             initial_status = server.status
+            if pinned_stop is not None:
+                runtime = server.runtime
+                provider_type = (
+                    runtime.provider
+                    if runtime and runtime.provider
+                    else default_provider_for_platform()
+                )
+                external_id = str(runtime.external_id or "").strip() if runtime else ""
+                if provider_type != "docker" or external_id != pinned_stop.expected_external_id:
+                    raise ConflictError(
+                        f"Server '{sid}' runtime handle changed before the maintenance stop"
+                    )
             if server.status not in (
                 ServerStatus.RUNNING,
                 ServerStatus.STARTING,
@@ -118,7 +142,19 @@ class StopServerHandler(CommandHandler[StopServerCommand]):
                 and server.runtime.external_id
             )
 
-            if not has_runtime_handle:
+            if pinned_stop is not None:
+                # Never use the name/RCON-based provider fallback for offline
+                # maintenance. An unresolved timeout must escape this handler.
+                has_runtime_handle = True
+                runtime_verified = await pinned_stop.stop()
+                last_status = (
+                    ServerRuntimeStatus.STOPPED
+                    if runtime_verified
+                    else ServerRuntimeStatus.RUNNING
+                )
+                if not runtime_verified:
+                    provider_errors.append("Docker still reports the pinned container active")
+            elif not has_runtime_handle:
                 provider_errors.append("Cannot verify stop: server has no runtime handle")
                 runtime_verified = False
             else:
@@ -251,7 +287,7 @@ class StopServerHandler(CommandHandler[StopServerCommand]):
             )
 
             if stop_confirmed:
-                if server_dir:
+                if server_dir and pinned_stop is None:
                     from app.modules.server.infrastructure.providers.docker import (
                         _remove_persisted_rcon_port,
                     )

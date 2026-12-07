@@ -148,7 +148,7 @@ export function SetupPage() {
                 required
               />
               <p className="text-xs text-text-muted mt-1">
-                Find this token in your server logs (onx logs or docker compose logs onx-backend).
+                Find this token in your server logs (onx logs or docker compose logs backend).
               </p>
             </div>
           )}

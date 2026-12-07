@@ -217,11 +217,17 @@ async def lifespan(_app: FastAPI):
             if recovery.changed:
                 logger.info(
                     "Refresh startup recovery: %d swap(s), %d journal(s), "
-                    "%d staging dir(s), %d previous tree(s)",
+                    "%d staging dir(s), %d previous tree(s), %d fenced server(s)",
                     len(recovery.recovered_swaps),
                     len(recovery.transitioned_journals),
                     len(recovery.removed_staging),
                     len(recovery.pruned_previous_trees),
+                    len(recovery.fenced_servers),
+                )
+            if recovery.fenced_servers:
+                logger.error(
+                    "Startup recovery quarantined server(s) in RECOVERY_REQUIRED: %s",
+                    ", ".join(recovery.fenced_servers),
                 )
             if recovery.errors:
                 logger.warning("Refresh startup recovery errors: %s", recovery.errors)

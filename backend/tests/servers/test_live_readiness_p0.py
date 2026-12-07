@@ -12,12 +12,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from app.core.event_bus import EventBus
+from app.core.exceptions import ConflictError
 from app.core.persistence.db import database
 from app.modules.monitoring.infrastructure.collector import (
     ContainerStats,
     MetricsCollector,
 )
 from app.modules.server.application.commands.stop_server import (
+    PinnedDockerStop,
     StopServerCommand,
     StopServerHandler,
 )
@@ -285,6 +287,53 @@ async def test_failed_stop_on_starting_server_restores_starting_not_running() ->
         verify_repo = SQLServerRepository(verify_session)
         reloaded = await verify_repo.get(ServerId(sid))
         assert reloaded.status == ServerStatus.STARTING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handle_changed", [False, True], ids=["timeout", "changed-handle"])
+async def test_pinned_maintenance_stop_never_escalates_unknown(handle_changed: bool) -> None:
+    sid = "srv-pinned-stop-changed" if handle_changed else "srv-pinned-stop-timeout"
+    recorded_handle = f"onx-{sid}"
+    server = _make_server(
+        sid,
+        status=ServerStatus.STARTING,
+        external_id=f"{recorded_handle}-replacement" if handle_changed else recorded_handle,
+    )
+    async with database.session_factory() as session:
+        await SQLServerRepository(session).save(server)
+        await session.commit()
+
+    pinned_stop = AsyncMock(side_effect=TimeoutError("Docker stop timed out"))
+    provider = MagicMock(stop=AsyncMock(), status=AsyncMock())
+    command = StopServerCommand(
+        server_id=sid,
+        pinned_docker_stop=PinnedDockerStop(recorded_handle, pinned_stop),
+    )
+    with (
+        patch(
+            "app.modules.server.application.commands.stop_server.provider_factory.get",
+            return_value=provider,
+        ),
+        patch.object(RuntimeSupervisor, "stop_for", new=AsyncMock()) as stop_supervisor,
+    ):
+        handler = StopServerHandler(EventBus())
+        if handle_changed:
+            with pytest.raises(ConflictError, match="runtime handle changed"):
+                await handler.handle(command)
+            pinned_stop.assert_not_awaited()
+            stop_supervisor.assert_not_awaited()
+        else:
+            with pytest.raises(TimeoutError, match="Docker stop timed out"):
+                await handler.handle(command)
+            pinned_stop.assert_awaited_once()
+
+    provider.stop.assert_not_awaited()
+    provider.status.assert_not_awaited()
+    async with database.session_factory() as session:
+        reloaded = await SQLServerRepository(session).get(ServerId(sid))
+        assert reloaded.status == (
+            ServerStatus.STARTING if handle_changed else ServerStatus.STOPPING
+        )
 
 
 @pytest.mark.asyncio

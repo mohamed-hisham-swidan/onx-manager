@@ -139,7 +139,7 @@ async def bootstrap_instance(
                     status_code=403,
                     detail=(
                         "Invalid or missing setup token. Check your server logs "
-                        "(onx logs or docker compose logs onx-backend) for the "
+                        "(onx logs or docker compose logs backend) for the "
                         "one-time setup token."
                     ),
                 )

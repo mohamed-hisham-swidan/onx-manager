@@ -256,7 +256,7 @@ class BranchConcurrencyLimitError(ConflictError):
 
 
 class RefreshRecoveryRequiredError(ConflictError):
-    """A non-terminal refresh journal must be reconciled before boot."""
+    """A non-terminal refresh/restore journal or fence must be reconciled before use."""
 
     def __init__(
         self,
@@ -264,18 +264,22 @@ class RefreshRecoveryRequiredError(ConflictError):
         *,
         journal_id: str = "",
         phase: str = "",
+        reason: str = "",
     ) -> None:
         details: dict[str, Any] = {"server_id": server_id}
         if journal_id:
             details["journal_id"] = journal_id
         if phase:
             details["phase"] = phase
+        if reason:
+            details["reason"] = reason
+        detail_suffix = f": {reason}" if reason else ""
         MCSError.__init__(
             self,
             (
-                f"Server '{server_id}' has an unresolved refresh journal"
-                f"{f' ({phase})' if phase else ''}; run refresh recovery/rollback "
-                "before starting the server"
+                f"Server '{server_id}' requires recovery"
+                f"{f' ({phase})' if phase else ''}{detail_suffix}; "
+                "run recovery/rollback before starting or mutating the server"
             ),
             code="REFRESH_RECOVERY_REQUIRED",
             http_status=409,

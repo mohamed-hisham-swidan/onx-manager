@@ -280,3 +280,85 @@ def mock_os_killpg():
 
     with patch("os.killpg", create=True) as mock_killpg:
         yield mock_killpg
+
+
+class UnexpectedOutboundHttpError(BaseException):
+    """Raised when a hermetic test attempts a real external HTTP request.
+
+    Inherits from BaseException so provider ``except Exception:`` retry loops
+    cannot catch it and silently burn 1+2+4s backoff sleeps.
+    """
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver", "test"})
+
+
+def _is_loopback_url(raw_url: object) -> bool:
+    from urllib.parse import urlparse
+
+    text = str(raw_url or "")
+    parsed = urlparse(text)
+    host = (parsed.hostname or "").lower()
+    return host in _LOOPBACK_HOSTS or host.endswith(".localhost")
+
+
+@pytest.fixture(autouse=True)
+def _block_unexpected_outbound_http(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail fast on unexpected external HTTP in normal suites (P1-39 / D24).
+
+    Loopback/ASGI/mocked transports remain allowed. Opt out only via
+    ``@pytest.mark.allow_outbound_http`` or ``ONX_ALLOW_OUTBOUND_HTTP=1``.
+    """
+    if os.environ.get("ONX_ALLOW_OUTBOUND_HTTP") == "1" or request.node.get_closest_marker(
+        "allow_outbound_http"
+    ):
+        return
+
+    try:
+        import aiohttp
+
+        real_aiohttp_request = aiohttp.ClientSession._request
+
+        async def _guarded_aiohttp_request(
+            self: Any, method: str, str_or_url: Any, *args: Any, **kwargs: Any
+        ) -> Any:
+            if not _is_loopback_url(str_or_url):
+                raise UnexpectedOutboundHttpError(
+                    f"Unexpected outbound aiohttp {method} to {str_or_url!s} in hermetic test"
+                )
+            return await real_aiohttp_request(self, method, str_or_url, *args, **kwargs)
+
+        monkeypatch.setattr(aiohttp.ClientSession, "_request", _guarded_aiohttp_request)
+    except ImportError:
+        pass
+
+    try:
+        import httpx
+
+        real_async_send = httpx.AsyncClient._send_single_request
+        real_sync_send = httpx.Client._send_single_request
+
+        async def _guarded_httpx_async(self: Any, req: Any) -> Any:
+            if isinstance(getattr(self, "_transport", None), httpx.AsyncHTTPTransport) and (
+                not _is_loopback_url(req.url)
+            ):
+                raise UnexpectedOutboundHttpError(
+                    f"Unexpected outbound httpx {req.method} to {req.url!s} in hermetic test"
+                )
+            return await real_async_send(self, req)
+
+        def _guarded_httpx_sync(self: Any, req: Any) -> Any:
+            if isinstance(getattr(self, "_transport", None), httpx.HTTPTransport) and (
+                not _is_loopback_url(req.url)
+            ):
+                raise UnexpectedOutboundHttpError(
+                    f"Unexpected outbound httpx {req.method} to {req.url!s} in hermetic test"
+                )
+            return real_sync_send(self, req)
+
+        monkeypatch.setattr(httpx.AsyncClient, "_send_single_request", _guarded_httpx_async)
+        monkeypatch.setattr(httpx.Client, "_send_single_request", _guarded_httpx_sync)
+    except ImportError:
+        pass

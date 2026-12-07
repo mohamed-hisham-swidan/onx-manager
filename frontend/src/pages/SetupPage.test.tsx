@@ -122,7 +122,7 @@ describe("SetupPage", () => {
 
     const tokenInput = screen.getByLabelText(/One-Time Setup Token/i);
     expect(tokenInput).toBeInTheDocument();
-    expect(screen.getByText(/onx logs or docker compose logs onx-backend/i)).toBeInTheDocument();
+    expect(screen.getByText(/onx logs or docker compose logs backend/i)).toBeInTheDocument();
 
     const globalRadio = screen.getByDisplayValue("GLOBAL") as HTMLInputElement;
     expect(globalRadio.checked).toBe(true);
@@ -217,7 +217,7 @@ describe("SetupPage", () => {
   it("8. Surfaces backend 403 invalid/expired setup token errors in the error banner", async () => {
     mockBootstrapInstance.mockRejectedValueOnce(
       new Error(
-        "Invalid or missing setup token. Check your server logs (onx logs or docker compose logs onx-backend) for the one-time setup token.",
+        "Invalid or missing setup token. Check your server logs (onx logs or docker compose logs backend) for the one-time setup token.",
       ),
     );
 

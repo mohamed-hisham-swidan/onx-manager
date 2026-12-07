@@ -425,6 +425,8 @@ class RefreshServerHttpRequest(BaseModel):
     health_timeout_seconds: float = Field(default=60.0, ge=1.0, le=600.0)
     background: bool = False
     run_health_gate: bool = True
+    allow_unknown_runtime_override: bool = Field(default=False, strict=True)
+    runtime_override_reason: str | None = Field(default=None, min_length=1, max_length=500)
 
 
 class RefreshServerResponse(BaseModel):
@@ -446,6 +448,8 @@ class RollbackRefreshHttpRequest(BaseModel):
     health_timeout_seconds: float = Field(default=60.0, ge=1.0, le=600.0)
     background: bool = False
     run_health_gate: bool = True
+    allow_unknown_runtime_override: bool = Field(default=False, strict=True)
+    runtime_override_reason: str | None = Field(default=None, min_length=1, max_length=500)
 
 
 class RollbackRefreshResponse(BaseModel):

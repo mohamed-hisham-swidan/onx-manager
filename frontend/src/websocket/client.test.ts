@@ -34,9 +34,17 @@ function createMockWebSocket() {
 }
 
 let mockWs: ReturnType<typeof createMockWebSocket>;
+const activeClients: WSClient[] = [];
+
+function createClient(config: ConstructorParameters<typeof WSClient>[0]): WSClient {
+  const client = new WSClient(config);
+  activeClients.push(client);
+  return client;
+}
 
 describe("WSClient", () => {
   beforeEach(() => {
+    activeClients.length = 0;
     mockWs = createMockWebSocket();
     const wsMock = vi.fn(() => mockWs);
     // The stubbed global WebSocket must carry the standard readyState
@@ -52,18 +60,26 @@ describe("WSClient", () => {
   });
 
   afterEach(() => {
+    for (const client of activeClients) {
+      client.disconnect();
+    }
+    activeClients.length = 0;
+    if (vi.isFakeTimers()) {
+      expect(vi.getTimerCount()).toBe(0);
+      vi.useRealTimers();
+    }
     vi.unstubAllGlobals();
   });
 
   it("starts disconnected", () => {
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     expect(client.state).toBe(ConnectionState.DISCONNECTED);
   });
 
   it("supports dynamic token getter function on connect and reconnect", () => {
     vi.useFakeTimers();
     let currentToken = "initial-token";
-    const client = new WSClient({
+    const client = createClient({
       url: "ws://test",
       token: () => currentToken,
       autoReconnect: true,
@@ -80,7 +96,7 @@ describe("WSClient", () => {
   });
 
   it("connects and sets state to connected", () => {
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     const stateSpy = vi.fn();
     client.setHandlers({ onStateChange: stateSpy });
 
@@ -93,7 +109,7 @@ describe("WSClient", () => {
   });
 
   it("disconnects cleanly", () => {
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     client.connect();
     mockWs.trigger("open");
     client.disconnect();
@@ -102,7 +118,7 @@ describe("WSClient", () => {
   });
 
   it("sends messages when connected", () => {
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     client.connect();
     mockWs.trigger("open");
     client.send({ type: "ping" });
@@ -110,7 +126,7 @@ describe("WSClient", () => {
   });
 
   it("queues messages when disconnected", () => {
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     client.send({ type: "ping" });
     expect(mockWs.send).not.toHaveBeenCalled();
     client.connect();
@@ -119,7 +135,7 @@ describe("WSClient", () => {
   });
 
   it("subscribes to channels", () => {
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     client.connect();
     mockWs.trigger("open");
     client.subscribe(["server:s01", "backup:*"]);
@@ -130,7 +146,7 @@ describe("WSClient", () => {
   });
 
   it("unsubscribes from channels", () => {
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     client.connect();
     mockWs.trigger("open");
     client.subscribe(["server:s01"]);
@@ -139,7 +155,7 @@ describe("WSClient", () => {
   });
 
   it("handles incoming messages", () => {
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     const msgSpy = vi.fn();
     client.setHandlers({ onMessage: msgSpy });
     client.connect();
@@ -151,7 +167,7 @@ describe("WSClient", () => {
   });
 
   it("disconnects on auth_expired", () => {
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     const stateSpy = vi.fn();
     client.setHandlers({ onStateChange: stateSpy });
     client.connect();
@@ -163,7 +179,7 @@ describe("WSClient", () => {
   });
 
   it("can refresh token", () => {
-    const client = new WSClient({ url: "ws://test", token: "old-token" });
+    const client = createClient({ url: "ws://test", token: "old-token" });
     client.connect();
     mockWs.trigger("open");
     client.refreshToken("new-token", "user1");
@@ -174,7 +190,7 @@ describe("WSClient", () => {
 
   it("does not reconnect when destroyed", () => {
     vi.useFakeTimers();
-    const client = new WSClient({
+    const client = createClient({
       url: "ws://test",
       token: "test-token",
       autoReconnect: true,
@@ -190,7 +206,7 @@ describe("WSClient", () => {
   });
 
   it("marks a channel rejected on PERMISSION_DENIED and does not change connection state", () => {
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     const stateSpy = vi.fn();
     client.setHandlers({ onStateChange: stateSpy });
     client.connect();
@@ -215,7 +231,7 @@ describe("WSClient", () => {
   });
 
   it("triggers the unattributed-rejection callback on unparseable PERMISSION_DENIED", () => {
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     const unattributedSpy = vi.fn();
     client.setUnattributedRejectionHandler(unattributedSpy);
     client.connect();
@@ -231,7 +247,7 @@ describe("WSClient", () => {
 
   it("resubscribes a rejected channel with bounded exponential backoff, then settles", () => {
     vi.useFakeTimers();
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     client.connect();
     mockWs.trigger("open");
     client.subscribe(["server:s01"]);
@@ -289,7 +305,7 @@ describe("WSClient", () => {
 
   it("keeps per-channel retry timers isolated", () => {
     vi.useFakeTimers();
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     client.connect();
     mockWs.trigger("open");
     client.subscribe(["server:s01", "server:s02"]);
@@ -312,7 +328,7 @@ describe("WSClient", () => {
 
   it("resubscribes all active channels after a transport reconnect", () => {
     vi.useFakeTimers();
-    const client = new WSClient({
+    const client = createClient({
       url: "ws://test",
       token: "test-token",
       autoReconnect: true,
@@ -342,7 +358,7 @@ describe("WSClient", () => {
 
   it("clears pending resubscribe timers on disconnect", () => {
     vi.useFakeTimers();
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     client.connect();
     mockWs.trigger("open");
     client.subscribe(["server:s01"]);
@@ -360,7 +376,7 @@ describe("WSClient", () => {
 
   it("resets rejected channels on token refresh and resubscribes them", () => {
     vi.useFakeTimers();
-    const client = new WSClient({ url: "ws://test", token: "old-token" });
+    const client = createClient({ url: "ws://test", token: "old-token" });
     client.connect();
     mockWs.trigger("open");
     client.subscribe(["server:s01"]);
@@ -383,7 +399,7 @@ describe("WSClient", () => {
   });
 
   it("emits SUBSCRIBED channel state on subscribe", () => {
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     const channelSpy = vi.fn();
     client.setChannelStateChangeHandler(channelSpy);
     client.connect();
@@ -396,7 +412,7 @@ describe("WSClient", () => {
   });
 
   it("emits REJECTED channel state on PERMISSION_DENIED", () => {
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     const channelSpy = vi.fn();
     client.setChannelStateChangeHandler(channelSpy);
     client.connect();
@@ -415,7 +431,7 @@ describe("WSClient", () => {
   });
 
   it("emits null channel state on unsubscribe", () => {
-    const client = new WSClient({ url: "ws://test", token: "test-token" });
+    const client = createClient({ url: "ws://test", token: "test-token" });
     const channelSpy = vi.fn();
     client.setChannelStateChangeHandler(channelSpy);
     client.connect();
