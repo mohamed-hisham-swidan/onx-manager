@@ -28,7 +28,7 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { Icon } from "@/components/ui/Icon";
 import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState } from "@/components/ui/States";
-import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
 import { Pagination } from "@/components/ui/Pagination";
 import { TableSkeleton } from "@/components/Skeleton";
 import { toast } from "@/stores/toastStore";
@@ -307,16 +307,18 @@ const ModTableRow = memo(function ModTableRow({
         />
       </td>
       <td className="px-4 py-3 text-right">
-        <button
-          type="button"
-          onClick={() => onRequestUninstall(mod)}
+        <InlineConfirmButton
+          label="Uninstall"
+          confirmLabel="Sure?"
+          variant="ghost"
+          size="xs"
+          icon="trash"
+          iconOnly
           disabled={isActionDisabled || isUninstallPending}
-          aria-label={`Uninstall ${mod.name}`}
+          ariaLabel={`Uninstall ${mod.name}`}
           title="Uninstall"
-          className="rounded-lg p-1.5 text-status-danger transition-colors hover:bg-status-danger-bg disabled:opacity-40 disabled:hover:bg-transparent cursor-pointer"
-        >
-          <Icon name="trash" size={16} />
-        </button>
+          onConfirm={() => onRequestUninstall(mod)}
+        />
       </td>
     </tr>
   );
@@ -431,7 +433,6 @@ export function ServerModsPage() {
   const [touched, setTouched] = useState(false);
   const [selectedServerId, setSelectedServerId] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
-  const [uninstallTarget, setUninstallTarget] = useState<PluginResponse | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [isModpackWizardOpen, setIsModpackWizardOpen] = useState(false);
   const [droppedPackFile, setDroppedPackFile] = useState<File | null>(null);
@@ -605,22 +606,23 @@ export function ServerModsPage() {
     [toggleModMutate],
   );
 
-  function handleConfirmUninstall() {
-    if (!uninstallTarget) return;
-    uninstallMod.mutate(uninstallTarget.plugin_id, {
-      onSuccess: () => {
-        toast(
-          "success",
-          "Removal requested",
-          `"${uninstallTarget.name}" will be removed on next server restart.`,
-        );
-      },
-      onError: (err) => {
-        toast("error", "Remove failed", errorMessage(err));
-      },
-      onSettled: () => setUninstallTarget(null),
-    });
-  }
+  const handleUninstall = useCallback(
+    (mod: PluginResponse) => {
+      uninstallMod.mutate(mod.plugin_id, {
+        onSuccess: () => {
+          toast(
+            "success",
+            "Removal requested",
+            `"${mod.name}" will be removed on next server restart.`,
+          );
+        },
+        onError: (err) => {
+          toast("error", "Remove failed", errorMessage(err));
+        },
+      });
+    },
+    [uninstallMod],
+  );
 
   const handleSelectCustomIcon = useCallback(
     async (mod: PluginResponse, file: File) => {
@@ -949,7 +951,7 @@ export function ServerModsPage() {
                         isTogglePending={toggleMod.isPending}
                         isUninstallPending={uninstallMod.isPending}
                         onToggle={handleToggle}
-                        onRequestUninstall={setUninstallTarget}
+                        onRequestUninstall={handleUninstall}
                         onSelectCustomIcon={handleSelectCustomIconVoid}
                         onClearCustomIcon={handleClearCustomIcon}
                       />
@@ -1022,22 +1024,6 @@ export function ServerModsPage() {
         />
       )}
 
-      <ConfirmDialog
-        open={uninstallTarget !== null}
-        title="Uninstall mod?"
-        description={
-          uninstallTarget
-            ? `This removes "${uninstallTarget.name}" from this server. The file ${
-                uninstallTarget.filename ? `"${uninstallTarget.filename}" ` : ""
-              }will be deleted on the next server restart.`
-            : undefined
-        }
-        confirmLabel="Uninstall"
-        cancelLabel="Cancel"
-        variant="danger"
-        onConfirm={handleConfirmUninstall}
-        onCancel={() => setUninstallTarget(null)}
-      />
     </FullAreaDropOverlay>
   );
 }

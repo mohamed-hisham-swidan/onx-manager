@@ -260,7 +260,7 @@ describe("BranchRunModals", () => {
       fireEvent.change(screen.getByLabelText("Template Description (optional)"), {
         target: { value: "post verification" },
       });
-      fireEvent.click(screen.getByRole("button", { name: "Stop Branch Run" }));
+      fireEvent.click(screen.getByRole("button", { name: "Stop Branch" }));
 
       await waitFor(() => {
         expect(mockApi.stopBranchRun).toHaveBeenCalledWith("s1", "feat-trial", {
@@ -286,10 +286,36 @@ describe("BranchRunModals", () => {
       );
 
       fireEvent.click(screen.getByLabelText("Save Data Template before stop"));
-      expect(screen.getByRole("button", { name: "Stop Branch Run" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Stop Branch" })).toBeDisabled();
     });
 
-    it("surfaces a 409 HOT_CLONE_REFUSED inline", async () => {
+    it("closes immediately on plain stop without trapping the user and invokes onStopped", async () => {
+      const onStopped = vi.fn();
+      const onClose = vi.fn();
+      render(
+        <StopBranchRunModal
+          isOpen
+          serverId="s1"
+          branchName="feat-trial"
+          runtimeId="rt-1"
+          onStopped={onStopped}
+          onClose={onClose}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Stop Branch" }));
+      expect(onClose).toHaveBeenCalledTimes(1);
+
+      await waitFor(() => {
+        expect(mockApi.stopBranchRun).toHaveBeenCalledWith("s1", "feat-trial", {
+          runtime_id: "rt-1",
+          keep_port_assignment: false,
+        });
+        expect(onStopped).toHaveBeenCalled();
+      });
+    });
+
+    it("surfaces a 409 HOT_CLONE_REFUSED inline when saving a data template", async () => {
       mockApi.stopBranchRun.mockRejectedValueOnce(
         new ApiError(409, "HOT_CLONE_REFUSED", "Runtime is not quiescent"),
       );
@@ -304,7 +330,9 @@ describe("BranchRunModals", () => {
         />,
       );
 
-      fireEvent.click(screen.getByRole("button", { name: "Stop Branch Run" }));
+      fireEvent.click(screen.getByLabelText("Save Data Template before stop"));
+      fireEvent.change(screen.getByLabelText("Template Name"), { target: { value: "snap-1" } });
+      fireEvent.click(screen.getByRole("button", { name: "Stop Branch" }));
 
       expect(await screen.findByRole("alert")).toHaveTextContent("HOT_CLONE_REFUSED");
       expect(onClose).not.toHaveBeenCalled();

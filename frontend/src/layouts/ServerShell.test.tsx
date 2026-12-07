@@ -333,7 +333,7 @@ describe("ServerShell", () => {
     expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
   });
 
-  it("shows Stop and Restart buttons when server is running and calls stop mutation on confirm", async () => {
+  it("shows Stop and Restart buttons when server is running and uses two-click Sure? confirm without modal", async () => {
     const user = userEvent.setup();
     vi.mocked(useServerDetail).mockReturnValue({
       data: { ...mockServer, status: "running" },
@@ -347,12 +347,14 @@ describe("ServerShell", () => {
     const stopBtn = screen.getByRole("button", { name: "Stop" });
     expect(stopBtn).toBeInTheDocument();
 
+    // First click arms inline "Sure?" without opening a blocking modal
     await user.click(stopBtn);
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
-    expect(screen.getByText("Stop Test Server?")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(mockStopMutate).not.toHaveBeenCalled();
+    expect(stopBtn).toHaveTextContent("Sure?");
 
-    const confirmBtn = screen.getByRole("button", { name: "Stop Server" });
-    await user.click(confirmBtn);
+    // Second click triggers stop immediately
+    await user.click(stopBtn);
     expect(mockStopMutate).toHaveBeenCalledWith("srv-123");
   });
 

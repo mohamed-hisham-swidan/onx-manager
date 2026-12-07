@@ -4,6 +4,7 @@ import { QueryClientContext } from "@tanstack/react-query";
 import { Banner } from "@/components/ui/Banner";
 import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
+import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { OperationStepper } from "@/operations/components/OperationStepper";
 import { useOperationPoller } from "@/operations/hooks/useOperationPoller";
@@ -364,10 +365,8 @@ function ModpackInstallWizardModalInner({
   const [excludedPaths, setExcludedPaths] = useState<string[]>([]);
   const [modFilter, setModFilter] = useState("");
 
-  // Two-click Stop & Install confirmation state (Simple Mode running server)
-  const [confirmStopArm, setConfirmStopArm] = useState(false);
+  // Stop-before-install state (Simple Mode running server)
   const [isStoppingServer, setIsStoppingServer] = useState(false);
-  const stopArmTimerRef = useRef<number | null>(null);
 
   // Step 3 & 4 execution state
   const [isSubmittingInstall, setIsSubmittingInstall] = useState(false);
@@ -410,28 +409,12 @@ function ModpackInstallWizardModalInner({
     }
   }, [activeDrawerId, onClose]);
 
-  // Cleanup timers and aborts on unmount
+  // Cleanup aborts on unmount
   useEffect(() => {
     return () => {
       inspectAbortRef.current?.abort();
-      if (stopArmTimerRef.current !== null) {
-        window.clearTimeout(stopArmTimerRef.current);
-      }
     };
   }, []);
-
-  // Auto-reset two-click "Sure?" on Escape
-  useEffect(() => {
-    if (!confirmStopArm) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        setConfirmStopArm(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [confirmStopArm]);
 
   useEffect(() => {
     if (typeof api.getServerP55Settings !== "function" || !serverId) return;
@@ -886,44 +869,24 @@ function ModpackInstallWizardModalInner({
     }
   }
 
-  async function handlePrimaryInstallClick() {
-    if (isSimpleServerRunning) {
-      if (!confirmStopArm) {
-        setConfirmStopArm(true);
-        if (stopArmTimerRef.current !== null) {
-          window.clearTimeout(stopArmTimerRef.current);
-        }
-        stopArmTimerRef.current = window.setTimeout(() => {
-          setConfirmStopArm(false);
-          stopArmTimerRef.current = null;
-        }, 5000);
-        return;
+  async function handleStopAndInstall() {
+    setIsStoppingServer(true);
+    setInstallError(null);
+    try {
+      if (typeof api.stopServer === "function") {
+        await api.stopServer(serverId);
       }
-
-      // Second click ("Sure?"): stop server first, then start install
-      setConfirmStopArm(false);
-      if (stopArmTimerRef.current !== null) {
-        window.clearTimeout(stopArmTimerRef.current);
-        stopArmTimerRef.current = null;
-      }
-      setIsStoppingServer(true);
-      setInstallError(null);
-      try {
-        if (typeof api.stopServer === "function") {
-          await api.stopServer(serverId);
-        }
-        setFetchedServerStatus("stopped");
-      } catch (error) {
-        setInstallError(
-          error instanceof ApiError
-            ? `Could not stop server: ${error.message}`
-            : "Could not stop server before installing.",
-        );
-        setIsStoppingServer(false);
-        return;
-      } finally {
-        setIsStoppingServer(false);
-      }
+      setFetchedServerStatus("stopped");
+    } catch (error) {
+      setInstallError(
+        error instanceof ApiError
+          ? `Could not stop server: ${error.message}`
+          : "Could not stop server before installing.",
+      );
+      setIsStoppingServer(false);
+      return;
+    } finally {
+      setIsStoppingServer(false);
     }
 
     await launchInstall();
@@ -1080,7 +1043,6 @@ function ModpackInstallWizardModalInner({
             setInspection(null);
             setInspectError(null);
             setInstallError(null);
-            setConfirmStopArm(false);
           }}
         >
           Back to Upload
@@ -1091,31 +1053,42 @@ function ModpackInstallWizardModalInner({
               Upload required files above to continue
             </span>
           )}
-          <Button
-            type="button"
-            data-testid="confirm-install-modpack-btn"
-            variant={isSimpleServerRunning ? "danger" : "primary"}
-            icon={isSimpleServerRunning ? "stop" : "download"}
-            loading={isSubmittingInstall || isStoppingServer}
-            disabled={
-              hasUnresolvedBlockers ||
-              isSubmittingInstall ||
-              isStoppingServer ||
-              isMainProtectedBlocker
-            }
-            onBlur={() => {
-              if (confirmStopArm) setConfirmStopArm(false);
-            }}
-            onClick={() => void handlePrimaryInstallClick()}
-          >
-            {isStoppingServer
-              ? "Stopping server…"
-              : isSimpleServerRunning
-                ? confirmStopArm
-                  ? "Sure?"
-                  : "Stop & Install"
-                : "Install Modpack"}
-          </Button>
+          {isSimpleServerRunning ? (
+            <InlineConfirmButton
+              data-testid="confirm-install-modpack-btn"
+              variant="danger"
+              size="md"
+              icon="stop"
+              label="Stop & Install"
+              confirmLabel="Sure?"
+              loadingLabel="Stopping server…"
+              isLoading={isSubmittingInstall || isStoppingServer}
+              disabled={
+                hasUnresolvedBlockers ||
+                isSubmittingInstall ||
+                isStoppingServer ||
+                isMainProtectedBlocker
+              }
+              onConfirm={handleStopAndInstall}
+            />
+          ) : (
+            <Button
+              type="button"
+              data-testid="confirm-install-modpack-btn"
+              variant="primary"
+              icon="download"
+              loading={isSubmittingInstall || isStoppingServer}
+              disabled={
+                hasUnresolvedBlockers ||
+                isSubmittingInstall ||
+                isStoppingServer ||
+                isMainProtectedBlocker
+              }
+              onClick={() => void launchInstall()}
+            >
+              Install Modpack
+            </Button>
+          )}
         </div>
       </div>
     ) : currentStep === 3 ? (

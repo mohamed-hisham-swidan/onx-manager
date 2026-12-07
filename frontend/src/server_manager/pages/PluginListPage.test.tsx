@@ -68,6 +68,7 @@ let mockPluginsData: PluginResponse[] = mockPlugins;
 let mockIsLoading = false;
 let mockError: Error | null = null;
 const mockUploadPluginMutateAsync = vi.fn();
+const mockUninstallMutate = vi.fn();
 
 vi.mock("@/stores/toastStore", () => ({
   toast: vi.fn(),
@@ -88,7 +89,7 @@ vi.mock("@/server_manager/hooks/usePlugins", () => ({
   })),
   useEnablePlugin: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
   useDisablePlugin: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
-  useUninstallPlugin: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
+  useUninstallPlugin: vi.fn(() => ({ mutate: mockUninstallMutate, isPending: false })),
   useUploadPluginOrMod: vi.fn(() => ({
     mutateAsync: mockUploadPluginMutateAsync,
     isPending: false,
@@ -241,13 +242,17 @@ describe("PluginListPage", () => {
     expect(screen.getByText("No plugins installed")).toBeInTheDocument();
   });
 
-  it("opens uninstall confirmation dialog with deferred-deletion copy", () => {
+  it("uses inline two-click Sure? confirmation for plugin uninstall without modal", () => {
     renderPage();
     selectServer();
-    fireEvent.click(screen.getByLabelText("Uninstall Essentials"));
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
-    expect(screen.getByText("Uninstall plugin?")).toBeInTheDocument();
-    expect(screen.getByText(/will be deleted from disk the next time this server restarts/)).toBeInTheDocument();
+    const uninstallBtn = screen.getByLabelText("Uninstall Essentials");
+    fireEvent.click(uninstallBtn);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(uninstallBtn).toHaveTextContent("Sure?");
+    expect(mockUninstallMutate).not.toHaveBeenCalled();
+
+    fireEvent.click(uninstallBtn);
+    expect(mockUninstallMutate).toHaveBeenCalledWith("plg-1", expect.any(Object));
   });
 
   it("navigates to the marketplace when install is clicked", () => {

@@ -18,7 +18,7 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { Icon } from "@/components/ui/Icon";
 import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState } from "@/components/ui/States";
-import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
 import { Pagination } from "@/components/ui/Pagination";
 import { TableSkeleton } from "@/components/Skeleton";
 import { ViewModeToggle } from "@/components/ui/ViewModeToggle";
@@ -175,7 +175,6 @@ export function PluginListPage() {
   const lastUsedServerId = useLastUsedServerStore((s) => s.lastUsedServerId);
   const [touched, setTouched] = useState(false);
   const [selectedServerId, setSelectedServerId] = useState("");
-  const [uninstallTarget, setUninstallTarget] = useState<PluginResponse | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [searchQuery, setSearchQuery] = useState("");
   const [viewMode, setViewMode] = useState<"grid" | "list">(() => {
@@ -342,17 +341,16 @@ export function PluginListPage() {
     navigate(`/marketplace?server=${encodeURIComponent(effectiveServerId)}${branchSuffix}`);
   }
 
-  function handleConfirmUninstall() {
-    if (!uninstallTarget || isMainProtected) return;
-    uninstallPlugin.mutate(uninstallTarget.plugin_id, {
+  function handleUninstall(plugin: PluginResponse) {
+    if (isMainProtected) return;
+    uninstallPlugin.mutate(plugin.plugin_id, {
       onSuccess: () =>
         toast(
           "success",
           "Removal requested",
-          `"${uninstallTarget.name}" will be removed on the next server restart.`,
+          `"${plugin.name}" will be removed on the next server restart.`,
         ),
       onError: (err) => toast("error", "Remove failed", errorMessage(err)),
-      onSettled: () => setUninstallTarget(null),
     });
   }
 
@@ -908,17 +906,17 @@ export function PluginListPage() {
                         </button>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => setUninstallTarget(p)}
+                      <InlineConfirmButton
+                        label="Uninstall"
+                        confirmLabel="Sure?"
+                        variant="danger-soft"
+                        size="xs"
+                        icon="trash"
                         disabled={isMainProtected || !canManagePlugins || uninstallPlugin.isPending}
-                        aria-label={uninstallLabel}
+                        ariaLabel={uninstallLabel}
                         title={uninstallLabel}
-                        className="inline-flex items-center gap-1 rounded-md border border-status-danger/20 bg-status-danger-bg px-2.5 py-1 text-xs font-medium text-status-danger hover:bg-status-danger/20 transition-colors disabled:opacity-40 cursor-pointer"
-                      >
-                        <Icon name="trash" size={13} />
-                        Uninstall
-                      </button>
+                        onConfirm={() => handleUninstall(p)}
+                      />
                     </div>
                   </div>
                 );
@@ -1088,18 +1086,20 @@ export function PluginListPage() {
                               <Icon name="play" size={16} />
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => setUninstallTarget(p)}
+                          <InlineConfirmButton
+                            label="Uninstall"
+                            confirmLabel="Sure?"
+                            variant="ghost"
+                            size="xs"
+                            icon="trash"
+                            iconOnly
                             disabled={
                               isMainProtected || !canManagePlugins || uninstallPlugin.isPending
                             }
-                            aria-label={uninstallLabel}
+                            ariaLabel={uninstallLabel}
                             title={uninstallLabel}
-                            className="rounded-lg p-1.5 text-status-danger transition-colors hover:bg-status-danger-bg disabled:opacity-40 disabled:hover:bg-transparent cursor-pointer"
-                          >
-                            <Icon name="trash" size={16} />
-                          </button>
+                            onConfirm={() => handleUninstall(p)}
+                          />
                         </div>
                       </td>
                     </tr>
@@ -1141,20 +1141,6 @@ export function PluginListPage() {
         />
       )}
 
-      <ConfirmDialog
-        open={uninstallTarget !== null}
-        title="Uninstall plugin?"
-        description={
-          uninstallTarget
-            ? `This removes "${uninstallTarget.name}" from the list now. The ${uninstallTarget.filename || (uninstallTarget as { file_name?: string | null }).file_name ? `file ${uninstallTarget.filename || (uninstallTarget as { file_name?: string | null }).file_name} ` : "file "}will be deleted from disk the next time this server restarts.`
-            : undefined
-        }
-        confirmLabel="Uninstall"
-        cancelLabel="Cancel"
-        variant="danger"
-        onConfirm={handleConfirmUninstall}
-        onCancel={() => setUninstallTarget(null)}
-      />
     </div>
   );
 }

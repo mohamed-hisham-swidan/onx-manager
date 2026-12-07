@@ -39,9 +39,11 @@ export interface ConsoleToolbarProps {
   followLog: boolean;
   onToggleFollowLog: () => void;
   hasLines: boolean;
+  hasClearedLines?: boolean;
   onCopyLogs: () => void;
   onDownloadLogs: () => void;
   onClearLogs: () => void;
+  onShowAllLogs?: () => void;
 }
 
 function getStreamBadge(
@@ -125,9 +127,11 @@ export function ConsoleToolbar({
   followLog,
   onToggleFollowLog,
   hasLines,
+  hasClearedLines = false,
   onCopyLogs,
   onDownloadLogs,
   onClearLogs,
+  onShowAllLogs,
 }: ConsoleToolbarProps) {
   const inRouter = useInRouterContext();
   const isContainer = provider === "docker" || provider === "container";
@@ -318,7 +322,7 @@ export function ConsoleToolbar({
           <button
             type="button"
             data-testid="console-copy-btn"
-            disabled={!hasLines}
+            disabled={matchCount === 0}
             onClick={onCopyLogs}
             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-sans text-terminal-muted hover:text-terminal-text hover:bg-terminal-bg disabled:opacity-40 transition-colors cursor-pointer"
             title="Copy visible console logs"
@@ -331,7 +335,7 @@ export function ConsoleToolbar({
           <button
             type="button"
             data-testid="console-download-btn"
-            disabled={!hasLines}
+            disabled={matchCount === 0}
             onClick={onDownloadLogs}
             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-sans text-terminal-muted hover:text-terminal-text hover:bg-terminal-bg disabled:opacity-40 transition-colors cursor-pointer"
             title="Download visible console logs"
@@ -373,6 +377,19 @@ export function ConsoleToolbar({
               title="Clear console output"
             >
               Clear
+            </button>
+          )}
+
+          {/* Show All Logs (restore cleared history) */}
+          {hasClearedLines && onShowAllLogs && (
+            <button
+              type="button"
+              data-testid="console-show-all-btn"
+              onClick={onShowAllLogs}
+              className="px-1.5 py-0.5 rounded text-[11px] font-sans text-terminal-info hover:bg-terminal-bg transition-colors cursor-pointer"
+              title="Restore previously cleared log lines"
+            >
+              Show All Logs
             </button>
           )}
         </div>

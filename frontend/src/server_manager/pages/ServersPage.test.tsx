@@ -490,20 +490,25 @@ describe("ServersPage", () => {
     expect(screen.getAllByRole("button", { name: /clear filters/i }).length).toBeGreaterThanOrEqual(1);
   });
 
-  it("locks Stop ConfirmDialog when stopServer.isPending is true", async () => {
+  it("uses inline two-click Sure? confirmation for Stop without opening a blocking modal", async () => {
+    const stopMutate = vi.fn();
     vi.mocked(useStopServer).mockReturnValue({
-      mutate: vi.fn(),
-      isPending: true,
+      mutate: stopMutate,
+      isPending: false,
     } as unknown as ReturnType<typeof useStopServer>);
 
     const user = userEvent.setup();
     renderPage();
 
-    await user.click(screen.getByLabelText("Stop Alpha World"));
-    const dialog = screen.getByRole("dialog");
-    expect(dialog).toHaveAttribute("aria-busy", "true");
-    expect(screen.getByRole("button", { name: "Stopping..." })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    const stopBtn = screen.getByLabelText("Stop Alpha World");
+    await user.click(stopBtn);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(stopBtn).toHaveTextContent("Sure?");
+    expect(stopMutate).not.toHaveBeenCalled();
+
+    await user.click(stopBtn);
+    expect(stopMutate).toHaveBeenCalledWith("srv-1", expect.any(Object));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("hides New Server, Import, Delete, and power buttons for viewer-only users", async () => {

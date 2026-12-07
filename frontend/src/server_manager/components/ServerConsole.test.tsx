@@ -7,6 +7,8 @@ import { notifyConsoleListeners } from "@/hooks/useWebSocket";
 import { useWSStore } from "@/stores/wsStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { useAttentionAckStore } from "@/stores/attentionAckStore";
+import { useConsoleUiStore } from "@/stores/consoleUiStore";
+import { useToastStore } from "@/stores/toastStore";
 import { ChannelStatus, ConnectionState } from "@/websocket/types";
 import type { CrashReportSummary } from "@/server_manager/types";
 
@@ -106,6 +108,8 @@ describe("ServerConsole Component", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useAttentionAckStore.getState().clear();
+    useConsoleUiStore.getState().resetAll();
+    useToastStore.setState({ toasts: [] });
     useWSStore.setState({
       connected: false,
       connectionState: ConnectionState.DISCONNECTED,
@@ -840,5 +844,140 @@ describe("ServerConsole Component", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("keeps Clear monotonic on second click (never resurrecting older history) and restores all lines on Show All Logs", async () => {
+    const user = userEvent.setup();
+    mockGetServerConsole.mockResolvedValue({
+      lines: [
+        "[12:00:00] [main/INFO]: Boot line 1",
+        "[12:00:01] [main/INFO]: Boot line 2",
+      ],
+    });
+
+    renderConsole({ serverId: "srv-monotonic-clear" });
+    expect(await findConsoleLine("[12:00:00] [main/INFO]: Boot line 1")).toBeInTheDocument();
+    expect(await findConsoleLine("[12:00:01] [main/INFO]: Boot line 2")).toBeInTheDocument();
+
+    // First Clear hides initial lines and reveals Show All Logs
+    await user.click(screen.getByTestId("console-clear-btn"));
+    expect(queryConsoleLine("[12:00:00] [main/INFO]: Boot line 1")).not.toBeInTheDocument();
+    expect(screen.getByTestId("console-show-all-btn")).toBeInTheDocument();
+
+    // New live line arrives
+    act(() => {
+      notifyConsoleListeners("srv-monotonic-clear", ["[12:00:05] [main/INFO]: Post-clear line 3"]);
+    });
+    expect(await findConsoleLine("[12:00:05] [main/INFO]: Post-clear line 3")).toBeInTheDocument();
+    expect(queryConsoleLine("[12:00:00] [main/INFO]: Boot line 1")).not.toBeInTheDocument();
+
+    // Second Clear hides new line too and NEVER resurrects older history
+    await user.click(screen.getByTestId("console-clear-btn"));
+    expect(queryConsoleLine("[12:00:05] [main/INFO]: Post-clear line 3")).not.toBeInTheDocument();
+    expect(queryConsoleLine("[12:00:00] [main/INFO]: Boot line 1")).not.toBeInTheDocument();
+    expect(queryConsoleLine("[12:00:01] [main/INFO]: Boot line 2")).not.toBeInTheDocument();
+
+    // Show All Logs restores every hidden line
+    await user.click(screen.getByTestId("console-show-all-btn"));
+    expect(await findConsoleLine("[12:00:00] [main/INFO]: Boot line 1")).toBeInTheDocument();
+    expect(await findConsoleLine("[12:00:01] [main/INFO]: Boot line 2")).toBeInTheDocument();
+    expect(await findConsoleLine("[12:00:05] [main/INFO]: Post-clear line 3")).toBeInTheDocument();
+    expect(screen.queryByTestId("console-show-all-btn")).not.toBeInTheDocument();
+  });
+
+  it("persists clearedCount, searchQuery, and levelFilter across unmount and remount", async () => {
+    const user = userEvent.setup();
+    mockGetServerConsole.mockResolvedValue({
+      lines: [
+        "[12:00:00] [main/INFO]: Old line 1",
+        "[12:00:01] [main/WARN]: Warning Alpha",
+        "[12:00:02] [main/WARN]: Warning Beta",
+      ],
+    });
+
+    const { unmount } = renderConsole({ serverId: "srv-persist-ui" });
+    expect(await findConsoleLine("[12:00:00] [main/INFO]: Old line 1")).toBeInTheDocument();
+
+    // Clear initial 3 lines, then receive 2 new lines
+    await user.click(screen.getByTestId("console-clear-btn"));
+    act(() => {
+      notifyConsoleListeners("srv-persist-ui", [
+        "[12:00:03] [main/WARN]: Fresh warn alpha",
+        "[12:00:04] [main/INFO]: Fresh info alpha",
+      ]);
+    });
+    expect(await findConsoleLine("[12:00:03] [main/WARN]: Fresh warn alpha")).toBeInTheDocument();
+
+    // Apply search query and warn level filter
+    await user.type(screen.getByTestId("console-search-input"), "alpha");
+    await user.click(screen.getByTestId("console-filter-warn"));
+    expect(queryConsoleLine("[12:00:04] [main/INFO]: Fresh info alpha")).not.toBeInTheDocument();
+
+    // Unmount and remount
+    unmount();
+    renderConsole({ serverId: "srv-persist-ui" });
+
+    expect(screen.getByTestId("console-search-input")).toHaveValue("alpha");
+    expect(screen.getByTestId("console-filter-warn")).toHaveAttribute("aria-pressed", "true");
+    expect(await findConsoleLine("[12:00:03] [main/WARN]: Fresh warn alpha")).toBeInTheDocument();
+    expect(screen.getByTestId("console-show-all-btn")).toBeInTheDocument();
+    expect(queryConsoleLine("[12:00:00] [main/INFO]: Old line 1")).not.toBeInTheDocument();
+    expect(queryConsoleLine("[12:00:04] [main/INFO]: Fresh info alpha")).not.toBeInTheDocument();
+  });
+
+  it("disables Copy and Download when filtered matchCount is 0 and toasts exact copied line count using live searchQuery", async () => {
+    const user = userEvent.setup();
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      writable: true,
+      configurable: true,
+    });
+
+    mockGetServerConsole.mockResolvedValue({
+      lines: [
+        "[12:00:00] [main/INFO]: Player Alice joined",
+        "[12:00:01] [main/INFO]: Player Bob joined",
+        "[12:00:02] [main/WARN]: Alice connection slow",
+      ],
+    });
+
+    renderConsole({ serverId: "srv-copy-filter" });
+    expect(await findConsoleLine("[12:00:00] [main/INFO]: Player Alice joined")).toBeInTheDocument();
+
+    const copyBtn = screen.getByTestId("console-copy-btn");
+    const downloadBtn = screen.getByTestId("console-download-btn");
+    expect(copyBtn).toBeEnabled();
+    expect(downloadBtn).toBeEnabled();
+
+    // Copy unfiltered -> 3 lines
+    await user.click(copyBtn);
+    expect(writeTextMock).toHaveBeenCalledWith(
+      [
+        "[12:00:00] [main/INFO]: Player Alice joined",
+        "[12:00:01] [main/INFO]: Player Bob joined",
+        "[12:00:02] [main/WARN]: Alice connection slow",
+      ].join("\n"),
+    );
+    expect(useToastStore.getState().toasts.at(-1)?.message).toBe("Copied 3 log lines");
+
+    // Filter to "alice" -> 2 filtered lines
+    const searchInput = screen.getByTestId("console-search-input");
+    fireEvent.change(searchInput, { target: { value: "alice" } });
+    fireEvent.click(copyBtn);
+    expect(writeTextMock).toHaveBeenLastCalledWith(
+      [
+        "[12:00:00] [main/INFO]: Player Alice joined",
+        "[12:00:02] [main/WARN]: Alice connection slow",
+      ].join("\n"),
+    );
+    await vi.waitFor(() => {
+      expect(useToastStore.getState().toasts.at(-1)?.message).toBe("Copied 2 filtered log lines");
+    });
+
+    // Filter to 0 matches -> Copy & Download disabled
+    fireEvent.change(searchInput, { target: { value: "nonexistent-needle" } });
+    expect(copyBtn).toBeDisabled();
+    expect(downloadBtn).toBeDisabled();
   });
 });

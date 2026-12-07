@@ -5,6 +5,7 @@ import { SearchInput } from "@/components/ui/SearchInput";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
 import { ServerIcon } from "@/server_manager/components/ServerIcon";
 import { ProvisioningProgress } from "@/server_manager/components/ProvisioningProgress";
 import { formatDisplayMotd } from "@/server_manager/utils/motd";
@@ -322,15 +323,17 @@ export function DashboardFleetPanel({
                                 <span>Restart</span>
                               </button>
                             )}
-                            <button
-                              type="button"
+                            <InlineConfirmButton
+                              label="Stop"
+                              confirmLabel="Sure?"
+                              variant="danger-soft"
+                              size="sm"
+                              icon="stop"
+                              stopPropagation
                               disabled={isBusy}
-                              onClick={(e) => onStop(s, e)}
-                              className="inline-flex h-8 items-center gap-1 rounded-lg border border-status-danger/40 bg-status-danger-bg px-2.5 text-xs font-semibold text-status-danger transition-colors hover:opacity-90 disabled:opacity-50 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
-                            >
-                              <Icon name="stop" size={12} />
-                              <span>Stop</span>
-                            </button>
+                              onConfirm={() => onStop(s)}
+                              className="h-8 font-semibold"
+                            />
                           </>
                         )}
 

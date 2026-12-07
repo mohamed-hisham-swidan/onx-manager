@@ -50,6 +50,19 @@ describe("consoleLogParser", () => {
     expect(classifyConsoleLineLevel("Plain stdout line")).toBe("default");
   });
 
+  it("prioritizes explicit [INFO]/[WARN] tags over benign error/exception words in the message body", () => {
+    expect(classifyConsoleLineLevel("[12:00:00] [main/INFO]: Loaded 0 errors")).toBe("info");
+    expect(classifyConsoleLineLevel("[12:00:00] [main/INFO]: ErrorHandler registered")).toBe("info");
+    expect(
+      classifyConsoleLineLevel("[12:00:00 INFO]: [Plugin] ExceptionMonitor initialized cleanly"),
+    ).toBe("info");
+    expect(
+      classifyConsoleLineLevel("[12:00:00] [Server thread/WARN]: Retrying after IOException"),
+    ).toBe("warn");
+    expect(classifyConsoleLineLevel("[12:00:00] [main/ERROR]: Failed to bind port")).toBe("error");
+    expect(classifyConsoleLineLevel("java.lang.NullPointerException: boom")).toBe("error");
+  });
+
   it("tokenizes Paper, Vanilla, plugin source tags, milestones, and user commands accurately", () => {
     const pluginInfo = tokenizeConsoleLine(
       "[09:51:16 INFO]: [Veinminer] Loaded 12 vein blocks",

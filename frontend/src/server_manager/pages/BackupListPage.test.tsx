@@ -632,10 +632,14 @@ describe("BackupListPage", () => {
       }),
     );
 
-    // Delete schedule
-    await user.click(screen.getAllByLabelText("Delete schedule Alpha Daily Snapshot")[0]);
-    const deleteDialog = screen.getByRole("dialog", { name: "Delete schedule?" });
-    await user.click(within(deleteDialog).getByRole("button", { name: "Delete" }));
+    // Delete schedule (two-click inline Sure? confirm, no modal)
+    const deleteBtn = screen.getAllByLabelText("Delete schedule Alpha Daily Snapshot")[0];
+    await user.click(deleteBtn);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(deleteBtn).toHaveTextContent("Sure?");
+    expect(mockDeleteScheduleMutate).not.toHaveBeenCalled();
+
+    await user.click(deleteBtn);
     expect(mockDeleteScheduleMutate).toHaveBeenCalledWith("sched-1", expect.any(Object));
   });
 });

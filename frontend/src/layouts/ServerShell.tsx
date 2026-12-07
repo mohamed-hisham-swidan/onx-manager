@@ -20,7 +20,7 @@ import { StatusBadge } from "@/components/ui/StatusBadge";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { Chip } from "@/components/ui/Chip";
 import { Button } from "@/components/ui/Button";
-import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
 import { OperationDrawer } from "@/operations/components/OperationDrawer";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import {
@@ -510,7 +510,6 @@ export function ServerShell() {
   const stopMutation = useStopServer();
   const restartMutation = useRestartServer();
 
-  const [showStopDialog, setShowStopDialog] = useState(false);
   const [copiedAddress, setCopiedAddress] = useState(false);
 
   useEffect(() => {
@@ -992,10 +991,12 @@ export function ServerShell() {
                             Restart
                           </Button>
                         )}
-                        <Button
+                        <InlineConfirmButton
                           size="sm"
                           variant="danger"
                           icon="stop"
+                          label="Stop"
+                          confirmLabel="Sure?"
                           disabled={
                             isStopping ||
                             isServerLocked ||
@@ -1006,12 +1007,18 @@ export function ServerShell() {
                           title={
                             isServerLocked && activeLockLabel
                               ? `Locked while ${activeLockLabel.toLowerCase()}`
-                              : undefined
+                              : isNonMainBranch
+                                ? `Stop branch ${selectedBranch}`
+                                : "Stop server"
                           }
-                          onClick={() => setShowStopDialog(true)}
-                        >
-                          Stop
-                        </Button>
+                          onConfirm={() => {
+                            if (isNonMainBranch) {
+                              branchStopMutation.mutate();
+                            } else {
+                              stopMutation.mutate(serverId!);
+                            }
+                          }}
+                        />
                       </>
                     ) : (
                       <Button
@@ -1113,32 +1120,6 @@ export function ServerShell() {
           </ServerBranchContext.Provider>
         </div>
       </main>
-
-      {/* Stop Server Confirmation */}
-      <ConfirmDialog
-        open={showStopDialog}
-        title={
-          isNonMainBranch
-            ? `Stop branch ${selectedBranch}?`
-            : `Stop ${server?.name || "Server"}?`
-        }
-        description={
-          isNonMainBranch
-            ? `Stop the isolated container for branch "${selectedBranch}"?`
-            : "Stop this Minecraft server? Connected players will be disconnected while the server stops."
-        }
-        confirmLabel={isNonMainBranch ? "Stop Branch Container" : "Stop Server"}
-        variant="danger"
-        onConfirm={() => {
-          setShowStopDialog(false);
-          if (isNonMainBranch) {
-            branchStopMutation.mutate();
-          } else {
-            stopMutation.mutate(serverId!);
-          }
-        }}
-        onCancel={() => setShowStopDialog(false)}
-      />
 
       {activeDrawerId && (
         <OperationDrawer

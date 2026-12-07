@@ -298,17 +298,16 @@ describe("ServerModsPage", () => {
     expect(screen.getByText("Mod Item 1")).toBeInTheDocument();
   });
 
-  it("opens confirm dialog when clicking delete and triggers uninstall mutation on confirm", () => {
+  it("uses inline two-click Sure? confirmation when clicking delete and triggers uninstall mutation on second click", () => {
     renderServerModsPage();
     const deleteButton = screen.getByRole("button", { name: "Uninstall Sodium" });
     fireEvent.click(deleteButton);
 
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
-    expect(screen.getByText("Uninstall mod?")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(deleteButton).toHaveTextContent("Sure?");
+    expect(mockUninstallMutate).not.toHaveBeenCalled();
 
-    const confirmButton = screen.getByRole("button", { name: "Uninstall" });
-    fireEvent.click(confirmButton);
-
+    fireEvent.click(deleteButton);
     expect(mockUninstallMutate).toHaveBeenCalledWith("mod-1", expect.any(Object));
   });
 

@@ -13,6 +13,11 @@ import { ConnectionState } from "@/websocket/types";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { useClipboard } from "@/hooks/useClipboard";
 import { isAttentionStatus, useAttentionAckStore } from "@/stores/attentionAckStore";
+import {
+  DEFAULT_CONSOLE_SCOPE_STATE,
+  buildConsoleScopeKey,
+  useConsoleUiStore,
+} from "@/stores/consoleUiStore";
 import { Icon } from "@/components/ui/Icon";
 import { CrashReportViewerModal } from "./CrashReportViewerModal";
 import {
@@ -21,10 +26,8 @@ import {
   getLevelTextClass,
   mergeDeduplicatedLines,
   parseConsoleLine,
-  sliceLinesAfterWatermark,
   stripAnsiAndMcFormatting,
   tokenizeConsoleLine,
-  type ConsoleLevelFilter,
 } from "./console/consoleLogParser";
 import { ConsoleToolbar } from "./console/ConsoleToolbar";
 import { ConsoleCommandBar } from "./console/ConsoleCommandBar";
@@ -33,7 +36,6 @@ function useApi() {
   return createAuthenticatedApi();
 }
 
-const MAX_COMMAND_HISTORY = 50;
 const RECENT_CRASH_WINDOW_MS = 10 * 60 * 1000;
 
 interface ServerConsoleProps {
@@ -131,13 +133,29 @@ export function ServerConsole({
   const { copy } = useClipboard();
 
   const containerRef = useRef<HTMLDivElement>(null);
-  const [streamedLines, setStreamedLines] = useState<string[]>([]);
-  const [clearedWatermark, setClearedWatermark] = useState<string[] | null>(null);
-  const [sentCommands, setSentCommands] = useState<string[]>([]);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [levelFilter, setLevelFilter] = useState<ConsoleLevelFilter>("all");
-  const [showIsoTimestamps, setShowIsoTimestamps] = useState(false);
-  const [followLog, setFollowLog] = useState(true);
+  const consoleScopeKey = buildConsoleScopeKey(serverId, branch);
+  const scopeState = useConsoleUiStore(
+    (s) => s.scopes[consoleScopeKey] ?? DEFAULT_CONSOLE_SCOPE_STATE,
+  );
+  const {
+    clearedCount,
+    searchQuery,
+    levelFilter,
+    commandHistory,
+    followLog,
+    showIsoTimestamps,
+    streamedLines,
+  } = scopeState;
+  const setClearedCount = useConsoleUiStore((s) => s.setClearedCount);
+  const setSearchQueryStore = useConsoleUiStore((s) => s.setSearchQuery);
+  const setLevelFilterStore = useConsoleUiStore((s) => s.setLevelFilter);
+  const pushCommandHistory = useConsoleUiStore((s) => s.pushCommandHistory);
+  const setFollowLogStore = useConsoleUiStore((s) => s.setFollowLog);
+  const toggleFollowLogStore = useConsoleUiStore((s) => s.toggleFollowLog);
+  const toggleIsoTimestampsStore = useConsoleUiStore((s) => s.toggleIsoTimestamps);
+  const appendStreamedLines = useConsoleUiStore((s) => s.appendStreamedLines);
+  const mergeStreamedLines = useConsoleUiStore((s) => s.mergeStreamedLines);
+  const resetForBoot = useConsoleUiStore((s) => s.resetForBoot);
   const [isCrashModalOpen, setIsCrashModalOpen] = useState(false);
 
   const isWsConnected = useWSStore((s) => s.connected);
@@ -185,17 +203,6 @@ export function ServerConsole({
     hasActiveHealthGateUpgrade;
   const isRunning = serverStatus === "running" || isBooting;
 
-  const consoleScopeKey = `${serverId}:${branch ?? "main"}`;
-  const [prevScopeKey, setPrevScopeKey] = useState(consoleScopeKey);
-  if (prevScopeKey !== consoleScopeKey) {
-    setPrevScopeKey(consoleScopeKey);
-    setStreamedLines([]);
-    setClearedWatermark(null);
-    setSearchQuery("");
-    setLevelFilter("all");
-    setFollowLog(true);
-  }
-
   // Fetch initial console history (with offline fallback on disk).
   // Keep a short 1.5s safety poll while booting with 0 visible lines so early
   // boot stdout across a container swap is never stranded blank.
@@ -231,20 +238,14 @@ export function ServerConsole({
     },
   });
 
-  // Merge newly fetched HTTP tail lines without wiping existing live/command lines
-  // and without resurrecting lines already cleared by the user.
+  // Merge newly fetched HTTP tail lines without wiping existing live/command lines.
   const syncMissedTail = useCallback(async () => {
     const result = await refetchHistory();
     const fetched = result.data?.lines;
     if (fetched && fetched.length > 0) {
-      const linesToMerge = clearedWatermark
-        ? sliceLinesAfterWatermark(clearedWatermark, fetched)
-        : fetched;
-      if (linesToMerge.length > 0) {
-        setStreamedLines((prev) => mergeDeduplicatedLines(prev, linesToMerge, MAX_CONSOLE_LINES));
-      }
+      mergeStreamedLines(consoleScopeKey, fetched);
     }
-  }, [refetchHistory, clearedWatermark]);
+  }, [refetchHistory, consoleScopeKey, mergeStreamedLines]);
 
   // Reconnect re-tail: backfill missed lines on WS reconnect without wiping buffer
   const prevConnectionStateRef = useRef(connectionState);
@@ -292,13 +293,11 @@ export function ServerConsole({
     prevServerStatusRef.current = serverStatus;
     const wasInactive = prev === "crashed" || prev === "stopped" || prev === "created";
     if (wasInactive && serverStatus === "starting") {
-      setStreamedLines([]);
-      setClearedWatermark(null);
-      setFollowLog(true);
+      resetForBoot(consoleScopeKey);
       queryClient.setQueryData(queryKeys.console.history(serverId, branch), { lines: [] });
       void refetchHistory();
     }
-  }, [serverStatus, serverId, branch, queryClient, refetchHistory]);
+  }, [serverStatus, serverId, branch, consoleScopeKey, resetForBoot, queryClient, refetchHistory]);
 
   // Tab visibility re-tail: merge missed tail lines without clearing existing live lines
   useEffect(() => {
@@ -321,11 +320,14 @@ export function ServerConsole({
   });
 
   // Subscribe to WebSocket console stream (main runtime only)
-  const handleIncomingLines = useCallback((lines: string[]) => {
-    if (!lines.length) return;
-    // De-duplicate overlap with already-buffered lines (reconnect / backfill replays).
-    setStreamedLines((prev) => mergeDeduplicatedLines(prev, lines, MAX_CONSOLE_LINES));
-  }, []);
+  const handleIncomingLines = useCallback(
+    (lines: string[]) => {
+      if (!lines.length) return;
+      // De-duplicate overlap with already-buffered lines (reconnect / backfill replays).
+      mergeStreamedLines(consoleScopeKey, lines);
+    },
+    [consoleScopeKey, mergeStreamedLines],
+  );
 
   useConsoleStream(isBranchMode ? null : serverId, handleIncomingLines);
 
@@ -353,18 +355,14 @@ export function ServerConsole({
         .split("\n")
         .map((line) => stripAnsiAndMcFormatting(line).trimEnd())
         .filter((line) => line.length > 0);
-      setStreamedLines((prev) =>
-        [...prev, `> ${command}`, ...responseLines].slice(-MAX_CONSOLE_LINES),
-      );
+      appendStreamedLines(consoleScopeKey, [`> ${command}`, ...responseLines]);
       if (followLog && containerRef.current) {
         containerRef.current.scrollTop = containerRef.current.scrollHeight;
       }
     },
     onError: (err, command) => {
       const msg = err instanceof Error ? err.message : "Failed to execute command";
-      setStreamedLines((prev) =>
-        [...prev, `> ${command}`, `[ERROR] ${msg}`].slice(-MAX_CONSOLE_LINES),
-      );
+      appendStreamedLines(consoleScopeKey, [`> ${command}`, `[ERROR] ${msg}`]);
       if (followLog && containerRef.current) {
         containerRef.current.scrollTop = containerRef.current.scrollHeight;
       }
@@ -372,15 +370,25 @@ export function ServerConsole({
   });
 
   // Unified chronological ring buffer capped at MAX_CONSOLE_LINES
-  const rawLines = useMemo(() => {
+  const allLines = useMemo(() => {
     const historyLines = history?.lines ?? [];
-    const base = clearedWatermark
-      ? sliceLinesAfterWatermark(clearedWatermark, historyLines)
-      : historyLines;
-    if (base.length === 0) return streamedLines.slice(-MAX_CONSOLE_LINES);
-    if (streamedLines.length === 0) return base.slice(-MAX_CONSOLE_LINES);
-    return mergeDeduplicatedLines(base, streamedLines, MAX_CONSOLE_LINES);
-  }, [clearedWatermark, history?.lines, streamedLines]);
+    if (historyLines.length === 0) return streamedLines.slice(-MAX_CONSOLE_LINES);
+    if (streamedLines.length === 0) return historyLines.slice(-MAX_CONSOLE_LINES);
+    return mergeDeduplicatedLines(historyLines, streamedLines, MAX_CONSOLE_LINES);
+  }, [history?.lines, streamedLines]);
+
+  // Clamp clearedCount safely if a new boot / smaller history replaces allLines
+  const effectiveClearedCount = clearedCount > allLines.length ? 0 : clearedCount;
+  useEffect(() => {
+    if (history !== undefined && clearedCount > allLines.length) {
+      setClearedCount(consoleScopeKey, 0);
+    }
+  }, [history, clearedCount, allLines.length, consoleScopeKey, setClearedCount]);
+
+  const rawLines = useMemo(
+    () => (effectiveClearedCount > 0 ? allLines.slice(effectiveClearedCount) : allLines),
+    [allLines, effectiveClearedCount],
+  );
 
   const parsedLines = useMemo(
     () => rawLines.map((raw, idx) => parseConsoleLine(raw, idx)),
@@ -401,18 +409,26 @@ export function ServerConsole({
 
   const deferredSearchQuery = useDeferredValue(searchQuery);
 
+  const filterLinesForQuery = useCallback(
+    (queryText: string) => {
+      const query = queryText.trim().toLowerCase();
+      return parsedLines.filter((entry) => {
+        if (levelFilter !== "all" && entry.level !== levelFilter) {
+          return false;
+        }
+        if (!query) return true;
+        const text = showIsoTimestamps ? entry.clean : entry.display;
+        return text.toLowerCase().includes(query);
+      });
+    },
+    [parsedLines, levelFilter, showIsoTimestamps],
+  );
+
   // Apply level filter and search filter
-  const filteredLines = useMemo(() => {
-    const query = deferredSearchQuery.trim().toLowerCase();
-    return parsedLines.filter((entry) => {
-      if (levelFilter !== "all" && entry.level !== levelFilter) {
-        return false;
-      }
-      if (!query) return true;
-      const text = showIsoTimestamps ? entry.clean : entry.display;
-      return text.toLowerCase().includes(query);
-    });
-  }, [parsedLines, levelFilter, deferredSearchQuery, showIsoTimestamps]);
+  const filteredLines = useMemo(
+    () => filterLinesForQuery(deferredSearchQuery),
+    [filterLinesForQuery, deferredSearchQuery],
+  );
 
   // Auto-scroll when followLog is enabled
   useEffect(() => {
@@ -427,38 +443,51 @@ export function ServerConsole({
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distanceFromBottom > 40 && followLog) {
-      setFollowLog(false);
+      setFollowLogStore(consoleScopeKey, false);
     } else if (distanceFromBottom <= 8 && !followLog) {
-      setFollowLog(true);
+      setFollowLogStore(consoleScopeKey, true);
     }
   };
 
   const handleJumpToLatest = () => {
-    setFollowLog(true);
+    setFollowLogStore(consoleScopeKey, true);
     if (containerRef.current) {
       containerRef.current.scrollTop = containerRef.current.scrollHeight;
     }
   };
 
   const handleSendCommand = (cmd: string) => {
-    setSentCommands((prev) => [...prev, cmd].slice(-MAX_COMMAND_HISTORY));
+    pushCommandHistory(consoleScopeKey, cmd);
     sendCommand.mutate(cmd);
   };
 
   const handleClear = () => {
-    setClearedWatermark(rawLines.slice(-MAX_CONSOLE_LINES));
-    setStreamedLines([]);
+    setClearedCount(consoleScopeKey, allLines.length);
+  };
+
+  const handleShowAllLogs = () => {
+    setClearedCount(consoleScopeKey, 0);
   };
 
   const handleCopyLogs = () => {
-    const content = filteredLines
+    const liveFiltered = filterLinesForQuery(searchQuery);
+    if (liveFiltered.length === 0) return;
+    const content = liveFiltered
       .map((line) => (showIsoTimestamps ? line.clean : line.display))
       .join("\n");
-    void copy(content, "Console logs copied to clipboard");
+    const isFiltered = Boolean(searchQuery.trim() || levelFilter !== "all");
+    const count = liveFiltered.length;
+    const unit = count === 1 ? "line" : "lines";
+    const toastMessage = isFiltered
+      ? `Copied ${count} filtered log ${unit}`
+      : `Copied ${count} log ${unit}`;
+    void copy(content, toastMessage);
   };
 
   const handleDownloadLogs = () => {
-    const content = filteredLines
+    const liveFiltered = filterLinesForQuery(searchQuery);
+    if (liveFiltered.length === 0) return;
+    const content = liveFiltered
       .map((line) => (showIsoTimestamps ? line.clean : line.display))
       .join("\n");
     const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
@@ -545,27 +574,29 @@ export function ServerConsole({
           crashReportCount={crashReports?.length ?? 0}
           onOpenCrashReports={() => setIsCrashModalOpen(true)}
           searchQuery={searchQuery}
-          onSearchChange={setSearchQuery}
+          onSearchChange={(q) => setSearchQueryStore(consoleScopeKey, q)}
           matchCount={filteredLines.length}
           levelFilter={levelFilter}
-          onLevelFilterChange={setLevelFilter}
+          onLevelFilterChange={(level) => setLevelFilterStore(consoleScopeKey, level)}
           levelCounts={levelCounts}
           showIsoTimestamps={showIsoTimestamps}
-          onToggleIsoTimestamps={() => setShowIsoTimestamps((prev) => !prev)}
+          onToggleIsoTimestamps={() => toggleIsoTimestampsStore(consoleScopeKey)}
           followLog={followLog}
           onToggleFollowLog={() => {
-            setFollowLog((prev) => {
-              const next = !prev;
-              if (next && containerRef.current) {
-                containerRef.current.scrollTop = containerRef.current.scrollHeight;
-              }
-              return next;
-            });
+            const next = !followLog;
+            toggleFollowLogStore(consoleScopeKey);
+            if (next && containerRef.current) {
+              containerRef.current.scrollTop = containerRef.current.scrollHeight;
+            }
           }}
           hasLines={parsedLines.length > 0}
+          hasClearedLines={
+            clearedCount > 0 && (history === undefined || clearedCount <= allLines.length)
+          }
           onCopyLogs={handleCopyLogs}
           onDownloadLogs={handleDownloadLogs}
           onClearLogs={handleClear}
+          onShowAllLogs={handleShowAllLogs}
         />
 
         {/* Responsive Viewport with Floating Jump-to-Latest Pill */}
@@ -660,7 +691,7 @@ export function ServerConsole({
         isSending={sendCommand.isPending}
         isRunning={isRunning}
         canConsole={canConsole}
-        commandHistory={sentCommands}
+        commandHistory={commandHistory}
       />
 
       {/* Crash Report Modal */}

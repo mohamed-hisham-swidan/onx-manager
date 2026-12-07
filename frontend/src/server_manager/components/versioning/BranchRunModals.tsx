@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useContext, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
 import { Modal } from "@/components/ui/Modal";
 import { Icon } from "@/components/ui/Icon";
 import { createAuthenticatedApi } from "@/services/api";
+import { queryKeys } from "@/services/queryClient";
+import { toast } from "@/stores/toastStore";
 import { useHostResources } from "@/server_manager/hooks/useHostResources";
 import { HostResourceBudgetBar } from "@/server_manager/components/HostResourceBudgetBar";
 import type {
@@ -511,6 +514,8 @@ function StopBranchRunBody({
   onClose,
 }: StopBranchRunBodyProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
+  const queryClient = useContext(QueryClientContext);
+  const mountedRef = useRef(true);
   const [isPending, setIsPending] = useState(false);
   const [keepPortAssignment, setKeepPortAssignment] = useState(false);
   const [saveTemplate, setSaveTemplate] = useState(false);
@@ -518,29 +523,81 @@ function StopBranchRunBody({
   const [templateDescription, setTemplateDescription] = useState("");
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const submitDisabled = isPending || (saveTemplate && !templateName.trim());
 
   const submitStop = async () => {
     if (submitDisabled) return;
     setError(null);
     setIsPending(true);
-    try {
-      const result = await api.stopBranchRun(serverId, branchName, {
-        runtime_id: runtimeId ?? undefined,
-        keep_port_assignment: keepPortAssignment,
-        ...(saveTemplate
-          ? {
-              save_template_name: templateName.trim(),
-              save_template_description: templateDescription.trim(),
-            }
-          : {}),
-      });
-      onStopped(result);
+
+    const request = api.stopBranchRun(serverId, branchName, {
+      runtime_id: runtimeId ?? undefined,
+      keep_port_assignment: keepPortAssignment,
+      ...(saveTemplate
+        ? {
+            save_template_name: templateName.trim(),
+            save_template_description: templateDescription.trim(),
+          }
+        : {}),
+    });
+
+    if (!saveTemplate) {
+      // Plain stop: close immediately so the user is never trapped while the container shuts down.
+      toast("info", "Stopping branch", `Stopping "${branchName}"...`);
       onClose();
+      void request
+        .then((result) => {
+          onStopped(result);
+          toast("info", "Branch stopped", `Branch "${branchName}" stopped.`);
+        })
+        .catch((err: unknown) => {
+          toast("error", "Stop failed", describeError(err, "Failed to stop the branch."));
+        })
+        .finally(() => {
+          if (queryClient) {
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.versioning.branches(serverId),
+            });
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.versioning.branchRuntime(serverId, branchName),
+            });
+          }
+        });
+      return;
+    }
+
+    try {
+      const result = await request;
+      onStopped(result);
+      if (mountedRef.current) {
+        onClose();
+      }
     } catch (err: unknown) {
-      setError(describeError(err, "Failed to stop the branch run."));
+      const message = describeError(err, "Failed to stop the branch.");
+      if (mountedRef.current) {
+        setError(message);
+      } else {
+        toast("error", "Stop failed", message);
+      }
     } finally {
-      setIsPending(false);
+      if (mountedRef.current) {
+        setIsPending(false);
+      }
+      if (queryClient) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.versioning.branches(serverId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.versioning.branchRuntime(serverId, branchName),
+        });
+      }
     }
   };
 
@@ -553,18 +610,17 @@ function StopBranchRunBody({
     <Modal
       open={true}
       onClose={onClose}
-      title="Stop Branch Run"
-      description={`Stop the active runtime for branch '${branchName}'.`}
+      title="Stop Branch"
+      description={`Stop branch "${branchName}" and optionally keep its port or save a data template.`}
       size="md"
-      showCloseButton={false}
-      closeOnBackdrop={false}
-      closeOnEscape={!isPending}
+      showCloseButton={true}
+      closeOnBackdrop={true}
+      closeOnEscape={true}
       footer={
         <div className="flex justify-end gap-2">
           <button
             type="button"
             onClick={onClose}
-            disabled={isPending}
             className={secondaryButtonClass}
           >
             Cancel
@@ -576,7 +632,7 @@ function StopBranchRunBody({
             className={primaryButtonClass}
           >
             <Icon name="stop" size={13} />
-            {isPending ? "Stopping..." : "Stop Branch Run"}
+            {isPending ? "Stopping..." : "Stop Branch"}
           </button>
         </div>
       }

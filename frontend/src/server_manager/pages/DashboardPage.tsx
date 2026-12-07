@@ -20,7 +20,6 @@ import {
   computeServerCounts,
   getHostTelemetry,
 } from "@/server_manager/utils/telemetryAdapter";
-import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { EmptyState, ErrorState, Skeleton } from "@/components/ui/States";
 import { Icon } from "@/components/ui/Icon";
 import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
@@ -59,7 +58,6 @@ export function DashboardPage() {
   const [startCooldowns, setStartCooldowns] = useState<Record<string, number>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [copiedAddressId, setCopiedAddressId] = useState<string | null>(null);
-  const [stopTarget, setStopTarget] = useState<ServerResponse | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   const serverList = useMemo(() => servers ?? [], [servers]);
@@ -246,26 +244,18 @@ export function DashboardPage() {
     }
   }
 
-  function handleStopRequest(server: ServerResponse, e?: React.MouseEvent) {
-    if (e) e.stopPropagation();
-    setStopTarget(server);
-  }
+  function handleStop(server: ServerResponse) {
+    if (busyServerIds.has(server.server_id)) return;
+    markServerBusy(server.server_id, true);
 
-  function handleConfirmStop() {
-    if (!stopTarget || stopServer.isPending) return;
-    const target = stopTarget;
-    markServerBusy(target.server_id, true);
-
-    stopServer.mutate(target.server_id, {
+    stopServer.mutate(server.server_id, {
       onSuccess: () => {
-        setStopTarget(null);
-        toast("info", "Server stopping", `"${target.name}" is stopping.`);
+        toast("info", "Server stopping", `"${server.name}" is stopping.`);
       },
       onError: (err) => {
-        setStopTarget(null);
         toast("error", "Stop failed", extractErrorMessage(err));
       },
-      onSettled: () => markServerBusy(target.server_id, false),
+      onSettled: () => markServerBusy(server.server_id, false),
     });
   }
 
@@ -429,7 +419,7 @@ export function DashboardPage() {
                 canPower={permissions.canPower}
                 onStart={handleStart}
                 onStartAll={handleStartAll}
-                onStop={handleStopRequest}
+                onStop={handleStop}
                 onRestart={handleRestart}
                 onRetryProvisioning={handleRetryProvisioning}
                 onCopyAddress={handleCopyAddress}
@@ -447,24 +437,6 @@ export function DashboardPage() {
         </>
       )}
 
-      <ConfirmDialog
-        open={stopTarget !== null}
-        title="Stop server?"
-        description={
-          stopTarget
-            ? `Are you sure you want to stop "${stopTarget.name}"? Active players will be disconnected cleanly.`
-            : undefined
-        }
-        confirmLabel={stopServer.isPending ? "Stopping..." : "Stop Server"}
-        cancelLabel="Cancel"
-        variant="danger"
-        isPending={stopServer.isPending}
-        onConfirm={handleConfirmStop}
-        onCancel={() => {
-          if (stopServer.isPending) return;
-          setStopTarget(null);
-        }}
-      />
     </div>
   );
 }

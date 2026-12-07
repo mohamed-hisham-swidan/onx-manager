@@ -560,16 +560,20 @@ describe("DashboardPage", () => {
     expect(startMutateMock).toHaveBeenCalledTimes(3);
   });
 
-  it("locks Stop ConfirmDialog controls while stopServer.isPending is true", () => {
-    vi.mocked(useStopServer).mockReturnValue({
-      mutate: stopMutateMock,
-      isPending: true,
-    } as unknown as ReturnType<typeof useStopServer>);
-
+  it("uses two-click inline Sure? confirmation for Stop without opening a blocking modal", () => {
     renderPage();
-    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
-    expect(screen.getByRole("button", { name: "Stopping..." })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    const stopBtn = screen.getByRole("button", { name: "Stop" });
+
+    // First click arms "Sure?" without opening a modal or calling mutate
+    fireEvent.click(stopBtn);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(stopBtn).toHaveTextContent("Sure?");
+    expect(stopMutateMock).not.toHaveBeenCalled();
+
+    // Second click triggers stop immediately without blocking modal
+    fireEvent.click(stopBtn);
+    expect(stopMutateMock).toHaveBeenCalledWith("srv-1", expect.any(Object));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("filters servers by search text, status pills including crashed under Offline, and clears filters", () => {

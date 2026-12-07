@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { Modal } from "@/components/ui/Modal";
-import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
 import { EmptyState, ErrorState } from "@/components/ui/States";
 import { TableSkeleton } from "@/components/Skeleton";
 import {
@@ -48,7 +48,6 @@ export function BackupSchedulesTab({
   const deleteSchedule = useDeleteSchedule();
 
   const [createOpen, setCreateOpen] = useState(false);
-  const [deleteTarget, setDeleteTarget] = useState<ScheduleResponse | null>(null);
 
   const [selectedServerId, setSelectedServerId] = useState("");
   const [scheduleName, setScheduleName] = useState("");
@@ -127,16 +126,13 @@ export function BackupSchedulesTab({
     }
   };
 
-  const handleConfirmDelete = () => {
-    if (!deleteTarget) return;
-    deleteSchedule.mutate(deleteTarget.id, {
+  const handleDeleteSchedule = (sched: ScheduleResponse) => {
+    deleteSchedule.mutate(sched.id, {
       onSuccess: () => {
-        toast("success", "Schedule deleted", `Removed schedule "${deleteTarget.name}".`);
-        setDeleteTarget(null);
+        toast("success", "Schedule deleted", `Removed schedule "${sched.name}".`);
       },
       onError: (err) => {
         toast("error", "Delete failed", err instanceof Error ? err.message : "Could not delete schedule");
-        setDeleteTarget(null);
       },
     });
   };
@@ -260,16 +256,18 @@ export function BackupSchedulesTab({
                         </span>
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => setDeleteTarget(sched)}
-                          disabled={readOnlyMode}
-                          aria-label={`Delete schedule ${sched.name}`}
+                        <InlineConfirmButton
+                          label="Delete"
+                          confirmLabel="Sure?"
+                          variant="ghost"
+                          size="xs"
+                          icon="trash"
+                          iconOnly
+                          disabled={readOnlyMode || deleteSchedule.isPending}
+                          ariaLabel={`Delete schedule ${sched.name}`}
                           title={readOnlyMode ? "Settings permission required" : "Delete schedule"}
-                          className="rounded-md p-1.5 text-text-muted transition-colors hover:bg-status-danger-bg hover:text-status-danger disabled:opacity-40 cursor-pointer"
-                        >
-                          <Icon name="trash" size={15} />
-                        </button>
+                          onConfirm={() => handleDeleteSchedule(sched)}
+                        />
                       </td>
                     </tr>
                   );
@@ -322,16 +320,16 @@ export function BackupSchedulesTab({
                     <span>
                       Last run: {sched.last_run_at ? formatRelativeTime(sched.last_run_at) || "just now" : "Never"}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setDeleteTarget(sched)}
-                      disabled={readOnlyMode}
-                      aria-label={`Delete schedule ${sched.name}`}
-                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-status-danger hover:bg-status-danger-bg disabled:opacity-40 cursor-pointer"
-                    >
-                      <Icon name="trash" size={13} />
-                      <span>Delete</span>
-                    </button>
+                    <InlineConfirmButton
+                      label="Delete"
+                      confirmLabel="Sure?"
+                      variant="ghost"
+                      size="xs"
+                      icon="trash"
+                      disabled={readOnlyMode || deleteSchedule.isPending}
+                      ariaLabel={`Delete schedule ${sched.name}`}
+                      onConfirm={() => handleDeleteSchedule(sched)}
+                    />
                   </div>
                 </div>
               );
@@ -471,21 +469,6 @@ export function BackupSchedulesTab({
         </form>
       </Modal>
 
-      <ConfirmDialog
-        open={deleteTarget !== null}
-        title="Delete schedule?"
-        description={
-          deleteTarget
-            ? `Stop automated backups for "${deleteTarget.name}"? Existing backups will not be deleted.`
-            : undefined
-        }
-        confirmLabel="Delete"
-        cancelLabel="Cancel"
-        variant="danger"
-        isPending={deleteSchedule.isPending}
-        onConfirm={handleConfirmDelete}
-        onCancel={() => setDeleteTarget(null)}
-      />
     </div>
   );
 }

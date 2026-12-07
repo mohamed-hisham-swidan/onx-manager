@@ -46,12 +46,14 @@ const DOCKER_ISO_PREFIX_RE = /^(\d{4}-\d{2}-\d{2}T(\d{2}:\d{2}:\d{2})(?:\.\d+)?Z
 // Minecraft / Log4j2 leading timestamp: "[09:51:16 ..."
 const MC_TIME_PREFIX_RE = /^\[(\d{2}:\d{2}:\d{2})\b/;
 
-const ERROR_LEVEL_RE =
-  /\[(?:[^\]]*\/)?(?:ERROR|FATAL|SEVERE)\b|\[(?:\d{2}:\d{2}:\d{2}\s+)(?:ERROR|FATAL|SEVERE)\b|\b(?:ERROR|FATAL|SEVERE):|\b(?:[A-Za-z0-9_.$]*(?:Exception|Error))(?::|\s|$)|^\s*Caused by:|^\s+at\s+[\w.$]+\(/i;
+const EXPLICIT_ERROR_LEVEL_RE =
+  /\[(?:[^\]]*\/)?(?:ERROR|FATAL|SEVERE)\b|\[(?:\d{2}:\d{2}:\d{2}\s+)(?:ERROR|FATAL|SEVERE)\b|\b(?:ERROR|FATAL|SEVERE):/i;
 const WARN_LEVEL_RE =
   /\[(?:[^\]]*\/)?(?:WARN|WARNING)\b|\[(?:\d{2}:\d{2}:\d{2}\s+)(?:WARN|WARNING)\b|\bWARN(?:ING)?:/i;
 const INFO_LEVEL_RE =
   /\[(?:[^\]]*\/)?INFO\b|\[(?:\d{2}:\d{2}:\d{2}\s+)INFO\b|\bINFO:/i;
+const UNTAGGED_ERROR_HEURISTIC_RE =
+  /\b(?:[A-Za-z0-9_.$]*(?:Exception|Error))(?::|\s|$)|^\s*Caused by:|^\s+at\s+[\w.$]+\(/;
 
 const INFO_MILESTONE_RE =
   /\bDone \(\d+(?:\.\d+)?s\)!|\bjoined the game\b|\bRCON running\b|\bAll events enabled\b/i;
@@ -80,7 +82,7 @@ export function classifyConsoleLineLevel(cleanLine: string): ConsoleLogLevel {
   if (cleanLine.startsWith("> ")) {
     return "command";
   }
-  if (ERROR_LEVEL_RE.test(cleanLine)) {
+  if (EXPLICIT_ERROR_LEVEL_RE.test(cleanLine)) {
     return "error";
   }
   if (WARN_LEVEL_RE.test(cleanLine)) {
@@ -88,6 +90,9 @@ export function classifyConsoleLineLevel(cleanLine: string): ConsoleLogLevel {
   }
   if (INFO_LEVEL_RE.test(cleanLine)) {
     return "info";
+  }
+  if (UNTAGGED_ERROR_HEURISTIC_RE.test(cleanLine)) {
+    return "error";
   }
   return "default";
 }

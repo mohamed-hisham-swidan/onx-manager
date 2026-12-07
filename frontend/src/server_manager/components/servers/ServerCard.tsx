@@ -1,5 +1,6 @@
 import { Link, useNavigate } from "react-router-dom";
 import { Icon } from "@/components/ui/Icon";
+import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { ServerIcon } from "@/server_manager/components/ServerIcon";
@@ -406,16 +407,19 @@ export function ServerCard({
                   <Icon name="restart" size={15} />
                 </button>
               )}
-              <button
-                type="button"
-                onClick={(e) => onStop(s, e)}
+              <InlineConfirmButton
+                label="Stop"
+                confirmLabel="Sure?"
+                variant="ghost"
+                size="sm"
+                icon="stop"
+                iconOnly
+                stopPropagation
                 disabled={isBusy}
-                aria-label={`Stop ${s.name}`}
+                ariaLabel={`Stop ${s.name}`}
                 title="Stop"
-                className="rounded-lg p-1.5 text-status-danger transition-colors hover:bg-status-danger-bg disabled:opacity-40 disabled:hover:bg-transparent cursor-pointer"
-              >
-                <Icon name="stop" size={15} />
-              </button>
+                onConfirm={() => onStop(s)}
+              />
             </>
           )}
 

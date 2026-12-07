@@ -118,7 +118,6 @@ export function ServersPage() {
   const [deleteTarget, setDeleteTarget] = useState<ServerResponse | null>(null);
   const [deletingIds, setDeletingIds] = useState<Record<string, boolean>>({});
   const deletingRef = useRef<Set<string>>(new Set());
-  const [stopTarget, setStopTarget] = useState<ServerResponse | null>(null);
   const [busyServerIds, setBusyServerIds] = useState<Set<string>>(() => new Set());
   const [startCooldowns, setStartCooldowns] = useState<Record<string, number>>({});
   const [now, setNow] = useState<number>(() => getNow());
@@ -271,25 +270,17 @@ export function ServersPage() {
     });
   };
 
-  function handleStop(server: ServerResponse, e?: React.MouseEvent) {
-    if (e) e.stopPropagation();
-    setStopTarget(server);
-  }
-
-  function handleConfirmStop() {
-    if (!stopTarget || stopServer.isPending) return;
-    const s = stopTarget;
-    markServerBusy(s.server_id, true);
-    stopServer.mutate(s.server_id, {
+  function handleStop(server: ServerResponse) {
+    if (busyServerIds.has(server.server_id)) return;
+    markServerBusy(server.server_id, true);
+    stopServer.mutate(server.server_id, {
       onSuccess: () => {
-        setStopTarget(null);
-        toast("info", "Server stopping", `"${s.name}" is stopping.`);
+        toast("info", "Server stopping", `"${server.name}" is stopping.`);
       },
       onError: (err) => {
-        setStopTarget(null);
         toast("error", "Stop failed", errorMessage(err));
       },
-      onSettled: () => markServerBusy(s.server_id, false),
+      onSettled: () => markServerBusy(server.server_id, false),
     });
   }
 
@@ -648,25 +639,6 @@ export function ServersPage() {
         }}
       />
 
-      {/* Shared Stop Confirmation Dialog */}
-      <ConfirmDialog
-        open={stopTarget !== null}
-        title="Stop server?"
-        description={
-          stopTarget
-            ? `Are you sure you want to stop "${stopTarget.name}"? Active players will be safely disconnected.`
-            : undefined
-        }
-        confirmLabel={stopServer.isPending ? "Stopping..." : "Stop Server"}
-        cancelLabel="Cancel"
-        variant="danger"
-        isPending={stopServer.isPending}
-        onConfirm={handleConfirmStop}
-        onCancel={() => {
-          if (stopServer.isPending) return;
-          setStopTarget(null);
-        }}
-      />
     </div>
   );
 }
