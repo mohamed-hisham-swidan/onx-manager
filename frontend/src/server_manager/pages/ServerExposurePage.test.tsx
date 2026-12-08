@@ -210,8 +210,9 @@ describe("ServerExposurePage", () => {
     renderServerExposurePage();
 
     expect(await screen.findByText("Network & Public Exposure")).toBeInTheDocument();
-    expect(screen.getByText("Not Exposed")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Not Exposed/i, pressed: true })).toBeInTheDocument();
     expect(screen.getByText("No active targets configured")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add Companion Target" })).not.toBeInTheDocument();
   });
 
   it("updates draft method without autosaving when switching method cards", async () => {

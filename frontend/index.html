@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="dark" data-mode="dark" data-skin="graphite" data-accent="theme" data-corners="rounded">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -13,14 +13,7 @@
       (function() {
         try {
           var storedTheme = localStorage.getItem('onx_theme');
-          var mode;
-          if (storedTheme === 'light' || storedTheme === 'dark') {
-            mode = storedTheme;
-          } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
-            mode = 'light';
-          } else {
-            mode = 'dark';
-          }
+          var mode = storedTheme === 'light' ? 'light' : 'dark';
           var skin = localStorage.getItem('onx_skin') || 'graphite';
           var accent = localStorage.getItem('onx_accent') || 'theme';
           var corners = localStorage.getItem('onx_corner_style') || 'rounded';
@@ -29,11 +22,7 @@
           doc.dataset.skin = skin;
           doc.dataset.accent = accent;
           doc.dataset.corners = corners;
-          if (mode === 'dark') {
-            doc.classList.add('dark');
-          } else {
-            doc.classList.remove('dark');
-          }
+          doc.classList.toggle('dark', mode === 'dark');
         } catch (e) {}
       })();
     </script>

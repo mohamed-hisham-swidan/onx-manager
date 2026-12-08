@@ -4,6 +4,7 @@ import { IconButton } from "@/components/ui/Button";
 import { Pagination } from "@/components/ui/Pagination";
 import { EmptyState } from "@/components/ui/States";
 import { formatBytes, formatDateTime, formatRelativeTime } from "@/server_manager/utils/format";
+import { hasUploadFilePayload } from "@/utils/fileDrag";
 import {
   getFileClassBadge,
   getFileIconName,
@@ -36,6 +37,7 @@ export interface FilesTableProps {
   onNavigateFolder: (row: UnifiedFileRow) => void;
   onOpenFile: (row: UnifiedFileRow) => void;
   onDownload: (row: UnifiedFileRow) => void;
+  onDownloadDragStart?: (dataTransfer: DataTransfer, row: UnifiedFileRow) => void;
   onDelete: (row: UnifiedFileRow) => void;
   onOpenNewFile: () => void;
   onTriggerUpload: () => void;
@@ -73,6 +75,7 @@ export const FilesTable: React.FC<FilesTableProps> = ({
   onNavigateFolder,
   onOpenFile,
   onDownload,
+  onDownloadDragStart,
   onDelete,
   onOpenNewFile,
   onTriggerUpload,
@@ -86,7 +89,7 @@ export const FilesTable: React.FC<FilesTableProps> = ({
   const showCheckboxes = canMutateInTable && rows.length > 0;
 
   const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!hasUploadFilePayload(e.dataTransfer)) return;
     e.preventDefault();
     e.stopPropagation();
     dragCounterRef.current += 1;
@@ -98,13 +101,14 @@ export const FilesTable: React.FC<FilesTableProps> = ({
   };
 
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!hasUploadFilePayload(e.dataTransfer)) return;
     e.preventDefault();
     e.stopPropagation();
     e.dataTransfer.dropEffect = canMutateInTable ? "copy" : "none";
   };
 
   const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (dragCounterRef.current === 0) return;
     e.preventDefault();
     e.stopPropagation();
     dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
@@ -115,7 +119,7 @@ export const FilesTable: React.FC<FilesTableProps> = ({
   };
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!hasUploadFilePayload(e.dataTransfer)) return;
     e.preventDefault();
     e.stopPropagation();
     dragCounterRef.current = 0;
@@ -278,10 +282,13 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                   (isLiveState ? file.writable === false : file.editable === false);
 
                 const isRowSelectedInSplit = Boolean(activeFilePath && activeFilePath === file.path);
+                const canDragDownload = !file.is_dir && onDownloadDragStart !== undefined;
 
                 return (
                   <tr
                     key={file.path}
+                    draggable={canDragDownload}
+                    onDragStart={canDragDownload ? (e) => onDownloadDragStart(e.dataTransfer, file) : undefined}
                     className={`transition-colors ${
                       isRowSelectedInSplit
                         ? "bg-accent-primary/10"

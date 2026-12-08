@@ -18,24 +18,27 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { Icon } from "@/components/ui/Icon";
 import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState } from "@/components/ui/States";
-import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
-import { Pagination } from "@/components/ui/Pagination";
 import { TableSkeleton } from "@/components/Skeleton";
 import { ViewModeToggle } from "@/components/ui/ViewModeToggle";
+import {
+  InstalledAddon,
+  InstalledAddonToggle,
+  InstalledAddonUninstall,
+  InstalledAddonsCollection,
+} from "@/server_manager/components/addons/InstalledAddonsCollection";
+import {
+  isInstalledAddonEnabled,
+  useInstalledAddonViewMode,
+} from "@/server_manager/components/addons/installedAddonState";
 import { toast } from "@/stores/toastStore";
 import { useLastUsedServerStore } from "@/stores/lastUsedServerStore";
 import type { PluginResponse } from "@/types";
 
 const PAGE_SIZE = 15;
+const VIEW_MODE_STORAGE_KEY = "onx_plugins_view_mode";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Action failed";
-}
-
-function isPluginEnabled(plugin: PluginResponse): boolean {
-  if (plugin.is_disabled_on_disk) return false;
-  const status = (plugin.status || "").toLowerCase();
-  return status === "enabled" || status === "installed";
 }
 
 export interface ParsedPluginMetadata {
@@ -177,15 +180,7 @@ export function PluginListPage() {
   const [selectedServerId, setSelectedServerId] = useState("");
   const [currentPage, setCurrentPage] = useState(1);
   const [searchQuery, setSearchQuery] = useState("");
-  const [viewMode, setViewMode] = useState<"grid" | "list">(() => {
-    try {
-      const saved = localStorage.getItem("onx_plugins_view_mode");
-      if (saved === "grid" || saved === "list") return saved;
-    } catch {
-      // ignore
-    }
-    return "grid";
-  });
+  const [viewMode, setViewMode] = useInstalledAddonViewMode(VIEW_MODE_STORAGE_KEY);
 
   const pluginServers = useMemo(
     () => (servers ?? []).filter((s) => getServerCapabilities(s.server_type).supportsPlugins),
@@ -301,24 +296,18 @@ export function PluginListPage() {
           .filter(Boolean)
           .join("\0")
           .toLowerCase();
-        return { plugin, meta, haystack };
+        return { plugin, meta, filename, haystack };
       }),
     [plugins],
   );
 
-  const metaByPluginId = useMemo(
-    () => new Map(indexedPlugins.map((entry) => [entry.plugin.plugin_id, entry.meta])),
-    [indexedPlugins],
-  );
-
   const filteredPlugins = useMemo(() => {
     const q = deferredSearchQuery.trim().toLowerCase();
-    if (!q) return plugins ?? [];
-    return indexedPlugins.filter((entry) => entry.haystack.includes(q)).map((entry) => entry.plugin);
-  }, [plugins, indexedPlugins, deferredSearchQuery]);
+    return q ? indexedPlugins.filter((entry) => entry.haystack.includes(q)) : indexedPlugins;
+  }, [indexedPlugins, deferredSearchQuery]);
 
   const paginatedPlugins = useMemo(() => {
-    if (!filteredPlugins || filteredPlugins.length <= PAGE_SIZE) return filteredPlugins;
+    if (filteredPlugins.length <= PAGE_SIZE) return filteredPlugins;
     const startIdx = (currentPage - 1) * PAGE_SIZE;
     return filteredPlugins.slice(startIdx, startIdx + PAGE_SIZE);
   }, [filteredPlugins, currentPage]);
@@ -339,6 +328,28 @@ export function PluginListPage() {
     }
     const branchSuffix = isWorkingBranch && activeBranch ? `&branch=${encodeURIComponent(activeBranch)}` : "";
     navigate(`/marketplace?server=${encodeURIComponent(effectiveServerId)}${branchSuffix}`);
+  }
+
+  function handleOpenConfig() {
+    const branchSuffix =
+      isWorkingBranch && activeBranch ? `&branch=${encodeURIComponent(activeBranch)}` : "";
+    navigate(`/servers/${encodeURIComponent(effectiveServerId)}/files?path=plugins${branchSuffix}`);
+  }
+
+  function handleToggle(plugin: PluginResponse) {
+    const isEnabled = isInstalledAddonEnabled(plugin);
+    const mutation = isEnabled ? disablePlugin : enablePlugin;
+    const nextStatus = isEnabled ? "disabled" : "enabled";
+    mutation.mutate(plugin.plugin_id, {
+      onSuccess: () =>
+        toast(
+          "success",
+          `Plugin ${nextStatus}`,
+          `"${plugin.name}" is ${nextStatus}. Restart the server to apply.`,
+        ),
+      onError: (err) =>
+        toast("error", isEnabled ? "Disable failed" : "Enable failed", errorMessage(err)),
+    });
   }
 
   function handleUninstall(plugin: PluginResponse) {
@@ -693,7 +704,7 @@ export function PluginListPage() {
             <ViewModeToggle
               mode={viewMode}
               onChange={setViewMode}
-              storageKey="onx_plugins_view_mode"
+              storageKey={VIEW_MODE_STORAGE_KEY}
             />
           </div>
         </div>
@@ -756,364 +767,111 @@ export function PluginListPage() {
               },
             }}
           />
-        ) : viewMode === "grid" ? (
-          <div className="space-y-4">
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-              {paginatedPlugins.map((p) => {
-                const meta = metaByPluginId.get(p.plugin_id) ?? parsePluginMetadata(p);
-                const isEnabled = isPluginEnabled(p);
-                const filename = p.filename || (p as { file_name?: string | null }).file_name;
-                const toggleLabel = isEnabled ? `Disable ${p.name}` : `Enable ${p.name}`;
-                const uninstallLabel = `Uninstall ${p.name}`;
-
-                return (
-                  <div
-                    key={p.plugin_id}
-                    className="group relative flex h-full flex-col justify-between rounded-lg border border-border-subtle bg-surface-card p-4 transition-colors duration-150 hover:border-border-default"
-                  >
-                    <div>
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex min-w-0 flex-1 items-start gap-3">
-                          {p.icon_url ? (
-                            <img
-                              src={p.icon_url}
-                              alt={`${p.name} icon`}
-                              className="h-11 w-11 shrink-0 rounded-lg bg-surface-page object-cover border border-border-subtle"
-                            />
-                          ) : (
-                            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-border-subtle bg-surface-page text-text-muted font-bold text-sm select-none">
-                              {meta.title.slice(0, 2).toUpperCase()}
-                            </div>
-                          )}
-                          <div className="min-w-0 flex-1">
-                            <h3 className="truncate text-[15px] font-semibold text-text-primary" title={meta.title}>
-                              {meta.title}
-                            </h3>
-                            <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                              {meta.version && meta.version !== "unknown" && (
-                                <span
-                                  className="font-mono text-xs text-text-muted"
-                                  title={isWorkingBranch && p.checksum ? `sha256:${p.checksum}` : undefined}
-                                >
-                                  v{meta.version}
-                                </span>
-                              )}
-                              {p.author && (
-                                <span className="text-xs text-text-muted">by {p.author}</span>
-                              )}
-                              {isWorkingBranch && p.is_committed === false && (
-                                <span
-                                  data-testid={`plugin-commit-badge-${p.plugin_id}`}
-                                  className="inline-flex items-center rounded-full border border-status-warning-border bg-status-warning-bg px-2 py-0.5 text-[10px] font-medium text-status-warning"
-                                >
-                                  Uncommitted
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Interactive Enable / Disable Toggle Switch */}
-                        <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={isEnabled}
-                            onClick={() => {
-                              if (isEnabled) {
-                                disablePlugin.mutate(p.plugin_id, {
-                                  onSuccess: () =>
-                                    toast(
-                                      "success",
-                                      "Plugin disabled",
-                                      `"${p.name}" is disabled. Restart the server to apply.`,
-                                    ),
-                                  onError: (err) => toast("error", "Disable failed", errorMessage(err)),
-                                });
-                              } else {
-                                enablePlugin.mutate(p.plugin_id, {
-                                  onSuccess: () =>
-                                    toast(
-                                      "success",
-                                      "Plugin enabled",
-                                      `"${p.name}" is enabled. Restart the server to apply.`,
-                                    ),
-                                  onError: (err) => toast("error", "Enable failed", errorMessage(err)),
-                                });
-                              }
-                            }}
-                            disabled={
-                              isMainProtected ||
-                              !canManagePlugins ||
-                              disablePlugin.isPending ||
-                              enablePlugin.isPending
-                            }
-                            aria-label={toggleLabel}
-                            title={toggleLabel}
-                            className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-accent-primary focus:ring-offset-2 disabled:opacity-40 ${
-                              isEnabled ? "bg-status-success" : "bg-border-strong"
-                            }`}
-                          >
-                            <span className="sr-only">{toggleLabel}</span>
-                            <span
-                              aria-hidden="true"
-                              className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface-card shadow-sm ring-0 transition duration-200 ease-in-out ${
-                                isEnabled ? "translate-x-4" : "translate-x-0"
-                              }`}
-                            />
-                          </button>
-                        </div>
-                      </div>
-
-                      {p.description && (
-                        <p className="mt-3 line-clamp-2 text-[13px] text-text-muted leading-[1.45] min-h-[38px]">
-                          {p.description}
-                        </p>
-                      )}
-
-                      {filename && (
-                        <div
-                          className="mt-2.5 truncate rounded bg-surface-page px-2 py-1 font-mono text-[11px] text-text-muted border border-border-subtle/50"
-                          title={filename}
-                        >
-                          {filename}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Action Footer */}
-                    <div className="mt-3.5 flex items-center justify-between border-t border-border-subtle pt-3">
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const branchSuffix =
-                              isWorkingBranch && activeBranch
-                                ? `&branch=${encodeURIComponent(activeBranch)}`
-                                : "";
-                            navigate(
-                              `/servers/${encodeURIComponent(effectiveServerId)}/files?path=plugins${branchSuffix}`,
-                            );
-                          }}
-                          className="inline-flex items-center gap-1 rounded-md border border-border-subtle bg-surface-elevated px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
-                          title={`Configure ${meta.title}`}
-                        >
-                          <Icon name="settings" size={13} />
-                          <span>Config</span>
-                        </button>
-                      </div>
-
-                      <InlineConfirmButton
-                        label="Uninstall"
-                        confirmLabel="Sure?"
-                        variant="danger-soft"
-                        size="xs"
-                        icon="trash"
-                        disabled={isMainProtected || !canManagePlugins || uninstallPlugin.isPending}
-                        ariaLabel={uninstallLabel}
-                        title={uninstallLabel}
-                        onConfirm={() => handleUninstall(p)}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {filteredPlugins.length > PAGE_SIZE && (
-              <div className="pt-2">
-                <Pagination
-                  totalItems={filteredPlugins.length}
-                  pageSize={PAGE_SIZE}
-                  page={currentPage}
-                  onPageChange={setCurrentPage}
-                />
-              </div>
-            )}
-          </div>
         ) : (
-          <div className="overflow-hidden rounded-xl border border-border-default bg-surface-card shadow-xs">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-border-subtle bg-surface-page/50">
-                  <th scope="col" className="px-4 py-3 text-left font-medium text-text-muted">Name</th>
-                  <th scope="col" className="hidden px-4 py-3 text-left font-medium text-text-muted sm:table-cell">Version</th>
-                  <th scope="col" className="hidden px-4 py-3 text-left font-medium text-text-muted md:table-cell">Author</th>
-                  <th scope="col" className="px-4 py-3 text-left font-medium text-text-muted">Status</th>
-                  <th scope="col" className="px-4 py-3 text-right font-medium text-text-muted">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border-subtle">
-                {paginatedPlugins.map((p) => {
-                  const meta = metaByPluginId.get(p.plugin_id) ?? parsePluginMetadata(p);
-                  const isEnabled = isPluginEnabled(p);
-                  const filename = p.filename || (p as { file_name?: string | null }).file_name;
-                  const toggleLabel = isEnabled ? `Disable ${p.name}` : `Enable ${p.name}`;
-                  const uninstallLabel = `Uninstall ${p.name}`;
+          <InstalledAddonsCollection
+            mode={viewMode}
+            label="Installed plugins"
+            columns={["Name", "Version", "Author"]}
+            totalItems={filteredPlugins.length}
+            page={currentPage}
+            pageSize={PAGE_SIZE}
+            onPageChange={setCurrentPage}
+          >
+            {paginatedPlugins.map(({ plugin, meta, filename }) => {
+              const isList = viewMode === "list";
+              const isEnabled = isInstalledAddonEnabled(plugin);
+              const hasVersion = meta.version && meta.version !== "unknown";
+              const version = hasVersion ? (
+                <span
+                  className="font-mono text-xs text-text-muted"
+                  title={isWorkingBranch && plugin.checksum ? `sha256:${plugin.checksum}` : undefined}
+                >
+                  v{meta.version}
+                </span>
+              ) : isList ? (
+                <span className="text-text-muted opacity-50">unknown</span>
+              ) : null;
 
-                  return (
-                    <tr
-                      key={p.plugin_id}
-                      className="hover:bg-surface-hover/50 transition-colors"
-                    >
-                      <td className="px-4 py-3">
-                        <div className="flex items-start gap-3">
-                          {p.icon_url ? (
-                            <img
-                              src={p.icon_url}
-                              alt={`${p.name} icon`}
-                              className="h-10 w-10 shrink-0 rounded-lg bg-surface-page object-cover border border-border-subtle"
-                            />
-                          ) : (
-                            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-surface-page text-text-muted border border-border-subtle">
-                              <Icon name="plugin" size={24} />
-                            </div>
-                          )}
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <p className="font-medium text-text-primary">{meta.title}</p>
-                              <SourceBadge plugin={p} />
-                              {isWorkingBranch && p.is_committed === false && (
-                                <span className="inline-flex items-center rounded-full border border-status-warning-border bg-status-warning-bg px-2 py-0.5 text-[10px] font-medium text-status-warning">
-                                  Uncommitted
-                                </span>
-                              )}
-                            </div>
-                            {p.description && (
-                              <p className="mt-0.5 truncate text-xs text-text-muted" title={p.description}>
-                                {p.description}
-                              </p>
-                            )}
-                            {filename && (
-                              <p className="mt-0.5 truncate font-mono text-xs text-text-muted opacity-80" title={filename}>
-                                {filename}
-                              </p>
-                            )}
-                          </div>
-                        </div>
-                      </td>
-                      <td className="hidden px-4 py-3 text-text-muted sm:table-cell">
-                        {meta.version === "unknown" || !meta.version ? (
-                          <span className="text-text-muted opacity-50">unknown</span>
-                        ) : (
-                          <span className="inline-flex items-center gap-0.5 font-mono text-xs">
-                            <span className="text-text-muted">v</span>
-                            <span>{meta.version}</span>
-                          </span>
-                        )}
-                      </td>
-                      <td className="hidden px-4 py-3 text-text-muted md:table-cell">
-                        {p.author || "—"}
-                      </td>
-                      <td className="px-4 py-3">
+              return (
+                <InstalledAddon
+                  key={plugin.plugin_id}
+                  mode={viewMode}
+                  title={meta.title}
+                  description={plugin.description}
+                  filename={filename}
+                  icon={plugin.icon_url ? (
+                    <img
+                      src={plugin.icon_url}
+                      alt={`${plugin.name} icon`}
+                      className="h-10 w-10 shrink-0 rounded-lg border border-border-subtle bg-surface-page object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-border-subtle bg-surface-page text-sm font-bold text-text-muted select-none">
+                      {isList ? <Icon name="plugin" size={24} /> : meta.title.slice(0, 2).toUpperCase()}
+                    </div>
+                  )}
+                  badges={
+                    <>
+                      {isList && <SourceBadge plugin={plugin} />}
+                      {isWorkingBranch && plugin.is_committed === false && (
                         <span
-                          className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium border ${
+                          data-testid={`plugin-commit-badge-${plugin.plugin_id}`}
+                          className="inline-flex items-center rounded-full border border-status-warning-border bg-status-warning-bg px-2 py-0.5 text-[10px] font-medium text-status-warning"
+                        >
+                          Uncommitted
+                        </span>
+                      )}
+                    </>
+                  }
+                  metadata={[
+                    version,
+                    isList ? plugin.author || "—" : plugin.author ? `by ${plugin.author}` : null,
+                  ]}
+                  status={
+                    <div className="flex flex-wrap items-center gap-2">
+                      {isList && (
+                        <span
+                          className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium ${
                             isEnabled
-                              ? "bg-status-success-bg text-status-success border-status-success/30"
-                              : "bg-surface-page text-text-muted border-border-default"
+                              ? "border-status-success/30 bg-status-success-bg text-status-success"
+                              : "border-border-default bg-surface-page text-text-muted"
                           }`}
                         >
-                          <span className="mr-1.5 h-1.5 w-1.5 rounded-full bg-current opacity-70" aria-hidden="true" />
-                          {p.status}
+                          <span aria-hidden="true" className="mr-1.5 h-1.5 w-1.5 rounded-full bg-current opacity-70" />
+                          {plugin.status}
                         </span>
-                      </td>
-                      <td className="px-4 py-3">
-                        <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const branchSuffix =
-                                isWorkingBranch && activeBranch
-                                  ? `&branch=${encodeURIComponent(activeBranch)}`
-                                  : "";
-                              navigate(
-                                `/servers/${encodeURIComponent(effectiveServerId)}/files?path=plugins${branchSuffix}`,
-                              );
-                            }}
-                            className="inline-flex items-center gap-1 rounded-lg border border-border-subtle bg-surface-elevated px-2 py-1 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
-                            title={`Configure ${meta.title}`}
-                          >
-                            <Icon name="settings" size={13} />
-                            <span>Config</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={isEnabled}
-                            onClick={() => {
-                              if (isEnabled) {
-                                disablePlugin.mutate(p.plugin_id, {
-                                  onSuccess: () =>
-                                    toast(
-                                      "success",
-                                      "Plugin disabled",
-                                      `"${p.name}" is disabled. Restart the server to apply.`,
-                                    ),
-                                  onError: (err) => toast("error", "Disable failed", errorMessage(err)),
-                                });
-                              } else {
-                                enablePlugin.mutate(p.plugin_id, {
-                                  onSuccess: () =>
-                                    toast(
-                                      "success",
-                                      "Plugin enabled",
-                                      `"${p.name}" is enabled. Restart the server to apply.`,
-                                    ),
-                                  onError: (err) => toast("error", "Enable failed", errorMessage(err)),
-                                });
-                              }
-                            }}
-                            disabled={
-                              isMainProtected ||
-                              !canManagePlugins ||
-                              disablePlugin.isPending ||
-                              enablePlugin.isPending
-                            }
-                            aria-label={toggleLabel}
-                            title={toggleLabel}
-                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
-                              isEnabled ? "bg-status-success" : "bg-border-strong"
-                            }`}
-                          >
-                            <span
-                              className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface-card shadow-xs transition-transform ${
-                                isEnabled ? "translate-x-4" : "translate-x-0"
-                              }`}
-                            />
-                          </button>
-                          <InlineConfirmButton
-                            label="Uninstall"
-                            confirmLabel="Sure?"
-                            variant="ghost"
-                            size="xs"
-                            icon="trash"
-                            iconOnly
-                            disabled={
-                              isMainProtected || !canManagePlugins || uninstallPlugin.isPending
-                            }
-                            ariaLabel={uninstallLabel}
-                            title={uninstallLabel}
-                            onConfirm={() => handleUninstall(p)}
-                          />
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-
-            {filteredPlugins.length > PAGE_SIZE && (
-              <div className="border-t border-border-subtle p-3">
-                <Pagination
-                  totalItems={filteredPlugins.length}
-                  pageSize={PAGE_SIZE}
-                  page={currentPage}
-                  onPageChange={setCurrentPage}
+                      )}
+                      <InstalledAddonToggle
+                        name={plugin.name}
+                        enabled={isEnabled}
+                        disabled={isMainProtected || !canManagePlugins || disablePlugin.isPending || enablePlugin.isPending}
+                        onToggle={() => handleToggle(plugin)}
+                      />
+                    </div>
+                  }
+                  actions={
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleOpenConfig}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border-subtle bg-surface-elevated px-2.5 py-1 text-xs font-medium text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary"
+                        title={`Configure ${meta.title}`}
+                      >
+                        <Icon name="settings" size={13} />
+                        <span>Config</span>
+                      </button>
+                      <InstalledAddonUninstall
+                        name={plugin.name}
+                        disabled={isMainProtected || !canManagePlugins || uninstallPlugin.isPending}
+                        iconOnly={isList}
+                        onUninstall={() => handleUninstall(plugin)}
+                      />
+                    </>
+                  }
                 />
-              </div>
-            )}
-          </div>
+              );
+            })}
+          </InstalledAddonsCollection>
         )
       ) : (
         <EmptyState

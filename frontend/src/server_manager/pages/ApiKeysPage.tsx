@@ -3,6 +3,7 @@ import { useApiKeys, useCreateApiKey, useRevokeApiKey } from "@/server_manager/h
 import { TableSkeleton } from "@/components/Skeleton";
 import { ErrorState } from "@/components/ui/States";
 import { Icon } from "@/components/ui/Icon";
+import { PageHeader } from "@/components/ui/PageHeader";
 import { Button } from "@/components/ui/Button";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { useClipboard } from "@/hooks/useClipboard";
@@ -10,7 +11,7 @@ import { toast } from "@/stores/toastStore";
 import { parseServerDate } from "@/server_manager/utils/format";
 import { useSettingsPermissions } from "@/server_manager/components/settings/settingsModel";
 
-export function ApiKeysPage() {
+export function ApiKeysPage({ embedded = false }: { embedded?: boolean }) {
   const { data: apiKeys, isLoading, error, refetch } = useApiKeys();
   const createApiKey = useCreateApiKey();
   const revokeApiKey = useRevokeApiKey();
@@ -63,37 +64,37 @@ export function ApiKeysPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-semibold text-text-primary">API Keys</h2>
-          <p className="text-sm text-text-muted mt-0.5">
-            Tokens for Discord bots, scripts, and CI/CD.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          {!canManageApiKeys && (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface-muted px-3 py-1 text-xs font-medium text-text-muted">
-              <Icon name="lock" size={12} />
-              Read-only access
-            </span>
-          )}
-          {showHeaderAction && (
-            <Button
-              type="button"
-              variant={showCreate ? "outline" : "primary"}
-              size="sm"
-              icon={showCreate ? "x" : "plus"}
-              disabled={!canManageApiKeys}
-              onClick={() => {
-                setShowCreate((prev) => !prev);
-                setFormError(null);
-              }}
-            >
-              {showCreate ? "Cancel" : "Create Key"}
-            </Button>
-          )}
-        </div>
-      </div>
+      <PageHeader
+        as={embedded ? "h2" : "h1"}
+        title="API Keys"
+        description="Tokens for Discord bots, scripts, and CI/CD."
+        icon="key"
+        actions={(!canManageApiKeys || showHeaderAction) && (
+          <>
+            {!canManageApiKeys && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface-muted px-3 py-1 text-xs font-medium text-text-muted">
+                <Icon name="lock" size={12} />
+                Read-only access
+              </span>
+            )}
+            {showHeaderAction && (
+              <Button
+                type="button"
+                variant={showCreate ? "outline" : "primary"}
+                size="sm"
+                icon={showCreate ? "x" : "plus"}
+                disabled={!canManageApiKeys}
+                onClick={() => {
+                  setShowCreate((prev) => !prev);
+                  setFormError(null);
+                }}
+              >
+                {showCreate ? "Cancel" : "Create Key"}
+              </Button>
+            )}
+          </>
+        )}
+      />
 
       {isLoading ? (
         <TableSkeleton rows={4} cols={4} />

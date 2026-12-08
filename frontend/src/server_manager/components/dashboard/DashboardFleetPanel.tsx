@@ -136,10 +136,10 @@ export function DashboardFleetPanel({
   return (
     <div className="flex flex-col overflow-hidden rounded-xl border border-border-subtle bg-surface-card">
       {/* Header Toolbar */}
-      <div className="flex flex-col gap-3 border-b border-border-subtle px-4 py-3.5 @lg:flex-row @lg:items-center @lg:justify-between">
-        <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex flex-col gap-3 border-b border-border-subtle px-4 py-3 @lg:flex-row @lg:items-center @lg:justify-between">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
           <h2 className="text-sm font-semibold text-text-primary">Servers</h2>
-          <span className="inline-flex items-center rounded-full bg-surface-muted px-2 py-0.5 text-xs font-mono tabular-nums text-text-secondary">
+          <span className="inline-flex items-center rounded-full border border-border-subtle bg-surface-muted px-2 py-0.5 font-mono text-xs text-text-secondary tabular-nums">
             {hasActiveFilters ? `${filteredServers.length} of ${servers.length}` : servers.length}
           </span>
           <Link
@@ -167,7 +167,7 @@ export function DashboardFleetPanel({
           <div
             role="group"
             aria-label="Filter server list by status"
-            className="inline-flex rounded-lg bg-surface-muted p-0.5 text-xs"
+            className="inline-flex min-h-8 items-center rounded-lg bg-surface-muted p-0.5 text-xs"
           >
             {(
               [
@@ -279,7 +279,7 @@ export function DashboardFleetPanel({
                     />
 
                     <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5">
                         <Link
                           to={`/servers/${s.server_id}/console`}
                           className="truncate text-sm font-semibold text-text-primary transition-colors group-hover:text-text-accent after:absolute after:inset-0 after:z-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus rounded"
@@ -289,15 +289,15 @@ export function DashboardFleetPanel({
                         <StatusBadge status={s.status} />
                         <LoaderBadge loader={s.server_type} />
                         {s.minecraft_version && (
-                          <span className="rounded-md bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-text-secondary">
+                          <span className="rounded-md border border-border-subtle bg-surface-muted px-1.5 font-mono text-[11px] leading-4 text-text-secondary">
                             {s.minecraft_version}
                           </span>
                         )}
-                        <span className="rounded-md bg-surface-muted px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+                        <span className="rounded-md border border-border-subtle bg-surface-muted px-1.5 text-[10px] font-semibold leading-4 text-text-muted">
                           {modeLabel}
                         </span>
                         {s.active_branch && s.active_branch !== "main" && (
-                          <span className="inline-flex items-center gap-1 rounded-md bg-surface-muted px-1.5 py-0.5 font-mono text-[10px] text-text-accent">
+                          <span className="inline-flex items-center gap-1 rounded-md border border-border-subtle bg-surface-muted px-1.5 font-mono text-[10px] leading-4 text-text-accent">
                             <Icon name="version-branch" size={10} />
                             <span>{s.active_branch}</span>
                           </span>

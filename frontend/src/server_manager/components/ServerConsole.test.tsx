@@ -153,6 +153,14 @@ describe("ServerConsole Component", () => {
     expect(badge).toHaveTextContent("(99%)");
   });
 
+  it("keeps live metrics out of the compact terminal header without hiding output", async () => {
+    renderConsole({ compactHeader: true, tps: 19.8, players: 4 });
+    expect(await screen.findByText(/Done \(2\.4s\)!/)).toBeInTheDocument();
+    expect(screen.queryByTestId("console-tps-badge")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("console-players-badge")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("console-player-counter-capsule")).not.toBeInTheDocument();
+  });
+
   it("displays — for TPS and hides players badge when server is stopped", async () => {
     renderConsole({ serverStatus: "stopped", tps: 20.0, players: 4 });
     const badge = screen.getByTestId("console-tps-badge");
@@ -618,7 +626,7 @@ describe("ServerConsole Component", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("hides duplicated status, player, provider, and IP capsules when compactHeader is enabled", async () => {
+  it("hides duplicated status, metrics, provider, and IP capsules when compactHeader is enabled", () => {
     renderConsole({
       serverStatus: "stopped",
       provider: "docker",
@@ -627,7 +635,8 @@ describe("ServerConsole Component", () => {
       compactHeader: true,
     });
     expect(screen.getByText("Server Console")).toBeInTheDocument();
-    expect(screen.getByTestId("console-tps-badge")).toBeInTheDocument();
+    expect(screen.queryByTestId("console-tps-badge")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("console-players-badge")).not.toBeInTheDocument();
     expect(screen.queryByTestId("console-status-capsule")).not.toBeInTheDocument();
     expect(screen.queryByTestId("console-player-counter-capsule")).not.toBeInTheDocument();
     expect(screen.queryByTestId("console-provider-badge")).not.toBeInTheDocument();

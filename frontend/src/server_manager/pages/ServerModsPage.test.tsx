@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerModsPage } from "./ServerModsPage";
@@ -162,21 +162,40 @@ describe("ServerModsPage", () => {
     ).toBeInTheDocument();
   });
 
-  it("renders mod table with mod name, mod ID, version, and filenames", () => {
+  it("renders mod cards by default with names, IDs, versions, and filenames", () => {
     renderServerModsPage();
-    expect(screen.getByText("Sodium")).toBeInTheDocument();
-    expect(screen.getByText("sodium")).toBeInTheDocument();
-    expect(screen.getByText("0.5.8")).toBeInTheDocument();
-    expect(screen.getByText("JEI")).toBeInTheDocument();
-    expect(screen.getByText("Cloth Config")).toBeInTheDocument();
+    const cards = within(screen.getByRole("list", { name: "Installed mods" }));
+    expect(screen.getByRole("button", { name: "Grid card view" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("table", { name: "Installed mods" })).not.toBeInTheDocument();
+    expect(cards.getByRole("heading", { name: "Sodium" })).toBeInTheDocument();
+    expect(cards.getByText("sodium")).toBeInTheDocument();
+    expect(cards.getByText("0.5.8")).toBeInTheDocument();
+    expect(cards.getByText("sodium-fabric-0.5.8.jar")).toBeInTheDocument();
+    expect(cards.getByRole("heading", { name: "JEI" })).toBeInTheDocument();
+    expect(cards.getByRole("heading", { name: "Cloth Config" })).toBeInTheDocument();
   });
 
-  it("renders loader badges correctly", () => {
+  it.each(["list", "table"] as const)("renders loader badges correctly in the %s", (role) => {
     renderServerModsPage();
-    const table = screen.getByRole("table");
-    expect(table).toHaveTextContent("Fabric");
-    expect(table).toHaveTextContent("Forge");
-    expect(table).toHaveTextContent("NeoForge");
+    if (role === "table") fireEvent.click(screen.getByRole("button", { name: "Compact list view" }));
+    const collection = within(screen.getByRole(role, { name: "Installed mods" }));
+    expect(collection.getByText("Fabric")).toBeInTheDocument();
+    expect(collection.getByText("Forge")).toBeInTheDocument();
+    expect(collection.getByText("NeoForge")).toBeInTheDocument();
+  });
+
+  it("switches to List, restores it on return, and switches back to Cards", () => {
+    const { unmount } = renderServerModsPage();
+    fireEvent.click(screen.getByRole("button", { name: "Compact list view" }));
+    expect(within(screen.getByRole("table", { name: "Installed mods" })).getByText("Sodium")).toBeInTheDocument();
+    unmount();
+
+    renderServerModsPage();
+    expect(screen.getByRole("button", { name: "Compact list view" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("table", { name: "Installed mods" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Grid card view" }));
+    expect(screen.getByRole("heading", { name: "Sodium" })).toBeInTheDocument();
+    expect(screen.queryByRole("table", { name: "Installed mods" })).not.toBeInTheDocument();
   });
 
   it("renders client-only warning badge when warning is present", () => {
@@ -298,8 +317,9 @@ describe("ServerModsPage", () => {
     expect(screen.getByText("Mod Item 1")).toBeInTheDocument();
   });
 
-  it("uses inline two-click Sure? confirmation when clicking delete and triggers uninstall mutation on second click", () => {
+  it.each(["Cards", "List"])("uses inline two-click Sure? confirmation to uninstall in %s", (view) => {
     renderServerModsPage();
+    if (view === "List") fireEvent.click(screen.getByRole("button", { name: "Compact list view" }));
     const deleteButton = screen.getByRole("button", { name: "Uninstall Sodium" });
     fireEvent.click(deleteButton);
 
@@ -474,6 +494,10 @@ describe("ServerModsPage", () => {
         expect(screen.getByAltText("Sodium icon")).toHaveAttribute("src", fakeDataUrl);
       });
       expect(localStorage.getItem(CUSTOM_MOD_ICONS_STORAGE_KEY)).toContain(fakeDataUrl);
+
+      fireEvent.click(screen.getByRole("button", { name: "Compact list view" }));
+      const list = within(screen.getByRole("table", { name: "Installed mods" }));
+      expect(list.getByAltText("Sodium icon")).toHaveAttribute("src", fakeDataUrl);
 
       const resetBtn = screen.getByRole("button", { name: "Reset custom icon" });
       fireEvent.click(resetBtn);

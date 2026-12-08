@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Routes, Route, useLocation, useNavigate } from "react-router-dom";
@@ -182,6 +182,10 @@ describe("ServerDetailPage", () => {
     unsubscribeChannelsMock.mockClear();
   });
 
+  afterEach(() => {
+    window.localStorage.removeItem("onx_console_vitals_open_v1");
+  });
+
   it("shows loading skeletons", () => {
     mockIsLoading = true;
     const { container } = renderPage();
@@ -279,6 +283,35 @@ describe("ServerDetailPage", () => {
     renderPage();
     expect(screen.getByText("TPS & Tick Rate")).toBeInTheDocument();
     expect(screen.getByTestId("tps-usage-value")).toHaveTextContent("20.0 (100%)");
+  });
+
+  it("moves the live summary out of the facts strip when Vitals is shown without remounting the console", async () => {
+    const user = userEvent.setup();
+    mockMetricsData = [
+      {
+        tps: 19.8,
+        players: 3,
+        ram_used_mb: 1024,
+        cpu_percent: 10.0,
+        timestamp: "2026-08-18T19:00:00Z",
+      },
+    ];
+    renderPage();
+    const strip = screen.getByTestId("console-live-facts-strip");
+    const terminal = screen.getByTestId("server-console");
+    expect(screen.getByTestId("online-players-count")).toHaveTextContent("3 / 20");
+    expect(strip).not.toHaveTextContent(/19\.8 TPS|3 \/ 20/);
+
+    await user.click(screen.getByRole("button", { name: "Hide Vitals" }));
+    expect(screen.queryByRole("region", { name: "Server vitals and players" })).not.toBeInTheDocument();
+    expect(strip).toHaveTextContent("19.8 TPS");
+    expect(strip).toHaveTextContent("3 / 20");
+    expect(screen.getByTestId("server-console")).toBe(terminal);
+
+    await user.click(screen.getByRole("button", { name: "Show Vitals" }));
+    expect(screen.getByTestId("tps-usage-value")).toHaveTextContent("19.8");
+    expect(strip).not.toHaveTextContent(/19\.8 TPS|3 \/ 20/);
+    expect(screen.getByTestId("server-console")).toBe(terminal);
   });
 
   it("renders — for TPS Usage card when server is stopped despite metrics history", () => {

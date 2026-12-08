@@ -259,12 +259,12 @@ export function ServerVitalsRail({
   return (
     <div
       data-testid="server-vitals-grid"
-      className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 items-start"
+      className="grid grid-cols-1 gap-3 md:max-[1480px]:grid-cols-2 xl:max-[1480px]:grid-cols-3 items-start"
     >
       {/* Card 1: Connection & Health */}
       <div
         data-testid="connection-health-card"
-        className="rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs space-y-3"
+        className="min-w-0 rounded-xl border border-border-subtle bg-surface-card p-3 shadow-2xs space-y-2"
       >
         <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
           <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5 min-w-0">
@@ -378,7 +378,7 @@ export function ServerVitalsRail({
       {/* Card 2: Unified Live Performance Card */}
       <div
         data-testid="live-performance-card"
-        className="rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs space-y-3.5"
+        className="min-w-0 rounded-xl border border-border-subtle bg-surface-card p-3 shadow-2xs space-y-2.5"
       >
         <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
           <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5 min-w-0">
@@ -407,7 +407,7 @@ export function ServerVitalsRail({
             fillColor={cpuTone.fillVar}
             minDomain={0}
             maxDomain={Math.max(100, ...cpuData, 100)}
-            height={22}
+            height={18}
           />
         </div>
 
@@ -439,7 +439,7 @@ export function ServerVitalsRail({
             fillColor={ramTone.fillVar}
             minDomain={0}
             maxDomain={maxMemoryMb}
-            height={22}
+            height={18}
           />
         </div>
 
@@ -485,7 +485,7 @@ export function ServerVitalsRail({
             }
             minDomain={0}
             maxDomain={20}
-            height={22}
+            height={18}
           />
         </div>
       </div>

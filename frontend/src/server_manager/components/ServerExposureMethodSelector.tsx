@@ -1,5 +1,5 @@
 import { useState, useRef } from "react";
-import { Icon } from "@/components/ui/Icon";
+import { Icon, type IconName } from "@/components/ui/Icon";
 import { Modal } from "@/components/ui/Modal";
 import { PlayitClaimCard } from "@/server_manager/components/PlayitClaimCard";
 import type {
@@ -8,6 +8,41 @@ import type {
   AgentStatusResponse,
   ClaimResponse,
 } from "@/types";
+
+const EXPOSURE_METHODS: ReadonlyArray<{
+  id: ExposureMethodType;
+  icon: IconName;
+  title: string;
+  description: string;
+  badge?: { label: string; className: string };
+}> = [
+  {
+    id: "none",
+    icon: "lock",
+    title: "Not Exposed",
+    description: "Reachable only on the local network or through a private VPN.",
+  },
+  {
+    id: "playit",
+    icon: "globe",
+    title: "playit.gg",
+    description: "Shared tunnel for Java (TCP), Bedrock and voice (UDP), even behind CGNAT.",
+    badge: { label: "Recommended", className: "bg-accent-primary/12 text-text-accent" },
+  },
+  {
+    id: "port_forward",
+    icon: "network",
+    title: "Port Forward",
+    description: "UPnP router mapping for direct access via your public IP.",
+  },
+  {
+    id: "cloudflare_tcp",
+    icon: "shield",
+    title: "Cloudflare TCP",
+    description: "Encrypted TCP tunnel. Requires Modflared or cloudflared on the player’s device.",
+    badge: { label: "Advanced", className: "bg-status-warning-bg text-status-warning" },
+  },
+];
 
 const FQDN_REGEX = /^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$/;
 
@@ -203,13 +238,12 @@ export function ServerExposureMethodSelector({
   const isReclaimRequired = exposure?.aggregate_status === "RECLAIM_REQUIRED";
 
   return (
-    <div className="space-y-6">
-      {/* 4 Method Cards Grid */}
+    <section aria-label="Network Exposure Method" className="@container space-y-4 rounded-xl border border-border-subtle bg-surface-card p-4 sm:p-5">
       <div className="space-y-3">
-        <div className="flex items-center justify-between">
-          <span className="text-xs font-semibold uppercase tracking-wider text-text-muted">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-text-primary">
             Network Exposure Method
-          </span>
+          </h3>
           {isReadOnly && (
             <span className="text-[11px] text-text-muted italic">
               View-only mode
@@ -217,126 +251,61 @@ export function ServerExposureMethodSelector({
           )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          {/* 1. None / Local Only */}
-          <button
-            type="button"
-            disabled={isReadOnly}
-            onClick={() => handleCardClick("none")}
-            className={`p-4 rounded-xl border text-left transition-all ${
-              draftMethod === "none"
-                ? "border-accent-primary bg-accent-primary/10 shadow-xs"
-                : "border-border-default hover:border-border-strong bg-surface-card"
-            } ${isReadOnly ? "cursor-default opacity-90" : ""}`}
-          >
-            <div className="flex items-center justify-between mb-1.5">
-              <h4 className="text-sm font-semibold text-text-primary">Not Exposed</h4>
-              {draftMethod === "none" && (
-                <span className="text-xs font-medium text-accent-primary">Selected</span>
-              )}
-            </div>
-            <p className="text-xs text-text-muted leading-relaxed">
-              Disabled. Reachable only via local LAN or private VPN.
-            </p>
-          </button>
-
-          {/* 2. playit.gg (Recommended) */}
-          <button
-            type="button"
-            disabled={isReadOnly}
-            onClick={() => handleCardClick("playit")}
-            className={`p-4 rounded-xl border text-left transition-all ${
-              draftMethod === "playit"
-                ? "border-accent-primary bg-accent-primary/10 shadow-xs"
-                : "border-border-default hover:border-border-strong bg-surface-card"
-            } ${isReadOnly ? "cursor-default opacity-90" : ""}`}
-          >
-            <div className="flex items-center justify-between mb-1.5">
-              <div className="flex items-center gap-1.5">
-                <h4 className="text-sm font-semibold text-text-primary">playit.gg</h4>
-                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-accent-primary/10 text-accent-primary">
-                  Recommended
+        <div className="grid grid-cols-1 gap-3 @lg:grid-cols-2 @5xl:grid-cols-4">
+          {EXPOSURE_METHODS.map(({ id, icon, title, description, badge }) => {
+            const selected = draftMethod === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                disabled={isReadOnly}
+                aria-pressed={selected}
+                onClick={() => handleCardClick(id)}
+                className={`flex min-w-0 flex-col items-start gap-2 rounded-xl border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus ${
+                  selected
+                    ? "border-accent-primary bg-accent-primary/10 shadow-xs"
+                    : "border-border-subtle bg-surface-page enabled:hover:border-border-hover enabled:hover:bg-surface-hover"
+                } ${isReadOnly ? "cursor-default" : "cursor-pointer"}`}
+              >
+                <span className="flex w-full items-start justify-between gap-2">
+                  <span className={`flex size-8 shrink-0 items-center justify-center rounded-lg ${
+                    selected ? "bg-accent-primary/12 text-text-accent" : "bg-surface-muted text-text-secondary"
+                  }`}>
+                    <Icon name={icon} size={16} />
+                  </span>
+                  {selected && <Icon name="check" size={15} className="mt-0.5 shrink-0 text-text-accent" />}
                 </span>
-              </div>
-              {draftMethod === "playit" && (
-                <span className="text-xs font-medium text-accent-primary">Selected</span>
-              )}
-            </div>
-            <p className="text-xs text-text-muted leading-relaxed">
-              Public edge tunnel via shared agent. Supports Java (TCP) & Bedrock/Voice (UDP). Works behind CGNAT.
-            </p>
-          </button>
-
-          {/* 3. Port Forwarding */}
-          <button
-            type="button"
-            disabled={isReadOnly}
-            onClick={() => handleCardClick("port_forward")}
-            className={`p-4 rounded-xl border text-left transition-all ${
-              draftMethod === "port_forward"
-                ? "border-accent-primary bg-accent-primary/10 shadow-xs"
-                : "border-border-default hover:border-border-strong bg-surface-card"
-            } ${isReadOnly ? "cursor-default opacity-90" : ""}`}
-          >
-            <div className="flex items-center justify-between mb-1.5">
-              <h4 className="text-sm font-semibold text-text-primary">Port Forward</h4>
-              {draftMethod === "port_forward" && (
-                <span className="text-xs font-medium text-accent-primary">Selected</span>
-              )}
-            </div>
-            <p className="text-xs text-text-muted leading-relaxed">
-              Router port forwarding via UPnP IGD. Direct public IP access.
-            </p>
-          </button>
-
-          {/* 4. Cloudflare Named Tunnel (TCP) */}
-          <button
-            type="button"
-            disabled={isReadOnly}
-            onClick={() => handleCardClick("cloudflare_tcp")}
-            className={`p-4 rounded-xl border text-left transition-all ${
-              draftMethod === "cloudflare_tcp"
-                ? "border-accent-primary bg-accent-primary/10 shadow-xs"
-                : "border-border-default hover:border-border-strong bg-surface-card"
-            } ${isReadOnly ? "cursor-default opacity-90" : ""}`}
-          >
-            <div className="flex items-center justify-between mb-1.5">
-              <div className="flex items-center gap-1.5">
-                <h4 className="text-sm font-semibold text-text-primary">Cloudflare TCP</h4>
-                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-status-warning-bg text-status-warning">
-                  Advanced
+                <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="text-sm font-semibold text-text-primary">{title}</span>
+                  {badge && (
+                    <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${badge.className}`}>
+                      {badge.label}
+                    </span>
+                  )}
                 </span>
-              </div>
-              {draftMethod === "cloudflare_tcp" && (
-                <span className="text-xs font-medium text-accent-primary">Selected</span>
-              )}
-            </div>
-            <p className="text-xs text-text-muted leading-relaxed">
-              Encrypted TCP tunnel via custom domain. Requires client-side Modflared.
-            </p>
-          </button>
+                <span className="text-xs leading-relaxed text-text-muted">{description}</span>
+              </button>
+            );
+          })}
         </div>
       </div>
 
       {/* Configuration Panel for Selected Draft Method */}
-      {!isReadOnly && (
-        <div className="rounded-xl border border-border-default bg-surface-muted p-5 space-y-4">
-          {/* None Form */}
+      {!isReadOnly && (draftMethod !== "none" || isCurrentEnabled) && (
+        <div className="space-y-4 rounded-xl border border-border-subtle bg-surface-page/70 p-4 sm:p-5">
           {draftMethod === "none" && (
-            <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-text-secondary">
-                Network exposure is disabled. This Minecraft server is accessible only on the local network or through a configured VPN.
+                Saving this change removes public access. Players can still connect over LAN or a private VPN.
               </p>
-              {isCurrentEnabled && (
-                <button
-                  type="button"
-                  onClick={handleSave}
-                  disabled={isUpdating}
-                  className="px-4 py-2 rounded-lg bg-status-danger hover:opacity-90 text-white text-xs font-medium transition-colors disabled:opacity-50 shadow-xs"
-                >
-                  {isUpdating ? "Disabling..." : "Save & Disable Exposure"}
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={handleSave}
+                disabled={isUpdating}
+                className="rounded-lg border border-status-danger-border px-3 py-1.5 text-xs font-medium text-status-danger transition-colors hover:bg-status-danger-bg disabled:opacity-50"
+              >
+                {isUpdating ? "Disabling..." : "Save & Disable Exposure"}
+              </button>
             </div>
           )}
 
@@ -765,6 +734,6 @@ export function ServerExposureMethodSelector({
           </div>
         </form>
       </Modal>
-    </div>
+    </section>
   );
 }

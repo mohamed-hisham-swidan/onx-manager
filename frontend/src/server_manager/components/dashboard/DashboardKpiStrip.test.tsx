@@ -67,7 +67,9 @@ describe("DashboardKpiStrip", () => {
     expect(within(fleet).getByText("4 / 20 players")).toBeInTheDocument();
     expect(within(fleet).getByText("2 health warn")).toBeInTheDocument();
 
-    const compute = screen.getByRole("region", { name: "Compute and Tickrate" });
+    const compute = screen.getByRole("region", { name: "CPU & TPS" });
+    expect(within(compute).getByText("CPU usage")).toBeInTheDocument();
+    expect(within(compute).getByText("Tickrate")).toBeInTheDocument();
     expect(within(compute).getByText("41.2%")).toBeInTheDocument();
     expect(within(compute).getByText("19.6 TPS")).toBeInTheDocument();
     expect(within(compute).getByText("Server CPU (1 active)")).toBeInTheDocument();
@@ -160,7 +162,7 @@ describe("DashboardKpiStrip", () => {
       </MemoryRouter>,
     );
 
-    const compute = screen.getByRole("region", { name: "Compute and Tickrate" });
+    const compute = screen.getByRole("region", { name: "CPU & TPS" });
     expect(within(compute).getByText("23.4%")).toBeInTheDocument();
     expect(within(compute).getByText("Host CPU · 0 servers active")).toBeInTheDocument();
     expect(within(compute).getByText("Live")).toBeInTheDocument();
@@ -203,7 +205,7 @@ describe("DashboardKpiStrip", () => {
       </MemoryRouter>,
     );
 
-    const compute = screen.getByRole("region", { name: "Compute and Tickrate" });
+    const compute = screen.getByRole("region", { name: "CPU & TPS" });
     expect(within(compute).getByText("0.0%")).toBeInTheDocument();
     expect(within(compute).getByText("Server CPU (0 active)")).toBeInTheDocument();
     expect(within(compute).getByText("Standby")).toBeInTheDocument();

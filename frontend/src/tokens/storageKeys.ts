@@ -14,169 +14,56 @@ export const DEFAULT_SKIN: Skin = "graphite";
 export const DEFAULT_ACCENT: AccentColor = "theme";
 export const DEFAULT_CORNER_STYLE: CornerStyle = "rounded";
 
-export interface SkinPreset {
-  id: Skin;
-  name: string;
-  legacyName?: string;
-  tagline: string;
-  preview: {
-    bg: string;
-    card: string;
-    accent: string;
-  };
-}
-
-export const SKIN_PRESETS: SkinPreset[] = [
-  {
-    id: "graphite",
-    name: "Obsidian Graphite",
-    legacyName: "Graphite",
-    tagline: "Deep obsidian carbon & engineering cobalt",
-    preview: { bg: "rgb(8, 9, 14)", card: "rgb(17, 20, 31)", accent: "rgb(37, 99, 235)" },
-  },
-  {
-    id: "azure",
-    name: "Midnight Nord",
-    legacyName: "Azure",
-    tagline: "Deep arctic slate & ice cyan",
-    preview: { bg: "rgb(9, 13, 22)", card: "rgb(17, 25, 39)", accent: "rgb(56, 189, 248)" },
-  },
-  {
-    id: "emerald",
-    name: "Cyber Matrix",
-    legacyName: "Emerald",
-    tagline: "Deep pine obsidian & mint teal",
-    preview: { bg: "rgb(13, 15, 15)", card: "rgb(21, 24, 24)", accent: "rgb(79, 168, 155)" },
-  },
-  {
-    id: "amethyst",
-    name: "Tokyo Night",
-    legacyName: "Amethyst",
-    tagline: "Deep night indigo & soft periwinkle",
-    preview: { bg: "rgb(13, 14, 23)", card: "rgb(21, 23, 38)", accent: "rgb(129, 140, 248)" },
-  },
-  {
-    id: "amber",
-    name: "Titanium Monolith",
-    legacyName: "Amber",
-    tagline: "Warm gunmetal & crisp silver platinum",
-    preview: { bg: "rgb(12, 12, 14)", card: "rgb(21, 21, 25)", accent: "rgb(203, 213, 225)" },
-  },
-  {
-    id: "crimson",
-    name: "Deep Rosé / Wine",
-    legacyName: "Crimson",
-    tagline: "Muted dark plum & soft coral rosé",
-    preview: { bg: "rgb(16, 14, 18)", card: "rgb(24, 21, 27)", accent: "rgb(199, 125, 137)" },
-  },
-];
-
 export interface ThemeSkinDefinition {
   id: Skin;
   name: string;
-  legacyName?: string;
   tagline: string;
-  description: string;
-  paletteBadge: string;
-  canvasColor: string;
-  surfaceColor: string;
-  elevatedColor: string;
-  borderColor: string;
   accentColor: string;
   lightAccentColor: string;
-  badgeColor: string;
 }
 
 export const THEME_SKINS: ThemeSkinDefinition[] = [
   {
     id: "graphite",
     name: "Obsidian Graphite",
-    legacyName: "Graphite",
-    tagline: "Deep obsidian carbon & engineering cobalt",
-    description: "Pure obsidian canvas with deep navy-carbon elevations and high-contrast cobalt accents.",
-    paletteBadge: "Obsidian Graphite",
-    canvasColor: "rgb(8, 9, 14)",
-    surfaceColor: "rgb(17, 20, 31)",
-    elevatedColor: "rgb(23, 27, 41)",
-    borderColor: "rgb(100, 116, 139)",
+    tagline: "Neutral charcoal & cobalt",
     accentColor: "rgb(37, 99, 235)",
     lightAccentColor: "rgb(37, 99, 235)",
-    badgeColor: "rgb(59, 130, 246)",
   },
   {
     id: "azure",
     name: "Midnight Nord",
-    legacyName: "Azure",
-    tagline: "Deep arctic slate & ice cyan",
-    description: "Sub-zero arctic slate architecture with crystalline cyan telemetry highlights.",
-    paletteBadge: "Midnight Nord",
-    canvasColor: "rgb(9, 13, 22)",
-    surfaceColor: "rgb(17, 25, 39)",
-    elevatedColor: "rgb(24, 35, 56)",
-    borderColor: "rgb(95, 121, 158)",
-    accentColor: "rgb(56, 189, 248)",
+    tagline: "Slate charcoal & muted sky blue",
+    accentColor: "rgb(127, 170, 209)",
     lightAccentColor: "rgb(3, 105, 161)",
-    badgeColor: "rgb(2, 132, 199)",
   },
   {
     id: "emerald",
     name: "Cyber Matrix",
-    legacyName: "Emerald",
-    tagline: "Deep pine obsidian & mint teal",
-    description: "Bio-synthetic obsidian canvas with glowing terminal mint-teal vectors.",
-    paletteBadge: "Cyber Matrix",
-    canvasColor: "rgb(13, 15, 15)",
-    surfaceColor: "rgb(21, 24, 24)",
-    elevatedColor: "rgb(26, 30, 30)",
-    borderColor: "rgb(102, 117, 111)",
-    accentColor: "rgb(79, 168, 155)",
-    lightAccentColor: "rgb(47, 125, 115)",
-    badgeColor: "rgb(67, 143, 132)",
+    tagline: "Neutral obsidian & jade",
+    accentColor: "rgb(108, 177, 154)",
+    lightAccentColor: "rgb(45, 119, 109)",
   },
   {
     id: "amethyst",
     name: "Tokyo Night",
-    legacyName: "Amethyst",
-    tagline: "Deep night indigo & soft periwinkle",
-    description: "Cyberpunk midnight atmospheric indigo with electric periwinkle-violet accents.",
-    paletteBadge: "Tokyo Night",
-    canvasColor: "rgb(13, 14, 23)",
-    surfaceColor: "rgb(21, 23, 38)",
-    elevatedColor: "rgb(29, 32, 51)",
-    borderColor: "rgb(107, 117, 158)",
-    accentColor: "rgb(129, 140, 248)",
+    tagline: "Cool obsidian & soft violet",
+    accentColor: "rgb(156, 153, 214)",
     lightAccentColor: "rgb(109, 40, 217)",
-    badgeColor: "rgb(99, 102, 241)",
   },
   {
     id: "amber",
     name: "Titanium Monolith",
-    legacyName: "Amber",
-    tagline: "Warm gunmetal & crisp silver platinum",
-    description: "Precision engineered gunmetal monolith surfaces with high-clarity platinum-silver luster.",
-    paletteBadge: "Titanium Monolith",
-    canvasColor: "rgb(12, 12, 14)",
-    surfaceColor: "rgb(21, 21, 25)",
-    elevatedColor: "rgb(30, 30, 36)",
-    borderColor: "rgb(100, 116, 139)",
-    accentColor: "rgb(203, 213, 225)",
-    lightAccentColor: "rgb(51, 65, 85)",
-    badgeColor: "rgb(148, 163, 184)",
+    tagline: "Neutral zinc & amber",
+    accentColor: "rgb(203, 164, 103)",
+    lightAccentColor: "rgb(137, 80, 25)",
   },
   {
     id: "crimson",
     name: "Deep Rosé / Wine",
-    legacyName: "Crimson",
-    tagline: "Muted dark plum & soft coral rosé",
-    description: "Opulent dark plum baseline paired with soft neon coral-rosé focal highlights.",
-    paletteBadge: "Deep Rosé / Wine",
-    canvasColor: "rgb(16, 14, 18)",
-    surfaceColor: "rgb(24, 21, 27)",
-    elevatedColor: "rgb(30, 26, 34)",
-    borderColor: "rgb(114, 102, 115)",
+    tagline: "Warm charcoal & muted rose",
     accentColor: "rgb(199, 125, 137)",
     lightAccentColor: "rgb(168, 62, 80)",
-    badgeColor: "rgb(181, 107, 120)",
   },
 ];
 
@@ -211,10 +98,6 @@ export function initPrePaintAttributes(): {
     const rawMode = localStorage.getItem(THEME_KEY);
     if (rawMode === "light" || rawMode === "dark") {
       mode = rawMode;
-    } else if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches) {
-      mode = "dark";
-    } else if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: light)").matches) {
-      mode = "light";
     }
 
     const rawSkin = localStorage.getItem(SKIN_KEY);

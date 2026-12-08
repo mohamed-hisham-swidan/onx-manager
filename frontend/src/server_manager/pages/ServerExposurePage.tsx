@@ -255,7 +255,7 @@ export function ServerExposurePage() {
 
   if (isServerLoading || (isExposureLoading && !exposure)) {
     return (
-      <div className="space-y-6">
+      <div className="mx-auto w-full max-w-6xl space-y-4">
         <div className="flex items-center gap-3">
           <Skeleton className="h-6 w-32" />
           <Skeleton className="h-6 w-24" />
@@ -278,7 +278,7 @@ export function ServerExposurePage() {
       );
     }
     return (
-      <div className="space-y-4" data-testid="exposure-status-unavailable">
+      <div className="mx-auto w-full max-w-6xl space-y-4" data-testid="exposure-status-unavailable">
         <div className="flex flex-wrap items-center gap-3 border-b border-border-subtle pb-4">
           <h2 className="text-xl font-bold text-text-primary">Network & Public Exposure</h2>
           <span className="inline-flex items-center rounded-full border border-status-warning-border bg-status-warning-bg px-2.5 py-0.5 text-xs font-semibold text-status-warning">
@@ -307,27 +307,35 @@ export function ServerExposurePage() {
   const canManageHostAgent = !auth.user || auth.isOwner || auth.isAdmin;
 
   return (
-    <div className="space-y-6">
-      {/* Page Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border-subtle pb-4">
-        <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-3">
-            <h2 className="text-xl font-bold text-text-primary">
-              Network & Public Exposure
-            </h2>
-            <StatusBadge status={aggregateStatus} />
-            {gitBacked && activeBranch && (
-              <span
-                data-testid="exposure-branch-badge"
-                className="inline-flex items-center gap-1 rounded-md border border-accent-primary/30 bg-accent-primary/10 px-2.5 py-0.5 font-mono text-xs font-semibold text-accent-primary"
-              >
-                Branch: {activeBranch}
-              </span>
-            )}
+    <div className="@container mx-auto w-full max-w-6xl space-y-4">
+      <header className="flex flex-col justify-between gap-3 rounded-xl border border-border-subtle bg-surface-card p-4 @3xl:flex-row @3xl:items-center sm:p-5">
+        <div className="flex min-w-0 items-start gap-3">
+          <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-accent-primary/10 text-text-accent">
+            <Icon name="globe" size={18} />
+          </span>
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-semibold text-text-primary">Network & Public Exposure</h2>
+              <StatusBadge status={aggregateStatus} />
+              {gitBacked && activeBranch && (
+                <span
+                  data-testid="exposure-branch-badge"
+                  className="inline-flex min-w-0 items-center gap-1 break-all rounded-md border border-accent-primary/30 bg-accent-primary/10 px-2.5 py-0.5 font-mono text-xs font-semibold text-accent-primary"
+                >
+                  <Icon name="version-branch" size={12} className="shrink-0" />
+                  Branch: {activeBranch}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-text-muted">
+              {isEnabled
+                ? "Manage how players connect to this server over the internet."
+                : "Public exposure is off. Players can connect over LAN or a private VPN."}
+            </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           <button
             type="button"
             data-testid="test-reachability-btn"
@@ -346,7 +354,7 @@ export function ServerExposurePage() {
             title="Refresh status"
             aria-label="Refresh status"
           >
-            <Icon name="activity" size={16} />
+            <Icon name="restart" size={16} />
           </button>
 
           {!isReadOnly && isEnabled && (
@@ -360,7 +368,7 @@ export function ServerExposurePage() {
             </button>
           )}
         </div>
-      </div>
+      </header>
 
       {isNonMainBranch && (
         <div
@@ -517,21 +525,25 @@ export function ServerExposurePage() {
           </button>
         </div>
       ) : (
-        <div className="overflow-hidden rounded-xl border border-border-subtle bg-surface-card p-4 sm:p-5 shadow-2xs">
-        <div className="mb-3.5 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Icon name="activity" size={14} className="text-accent-primary" />
-            <span className="text-xs font-bold uppercase tracking-wider text-text-secondary">
-              Connection Flow &amp; Routing Topology
+        <details
+          className="group rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs"
+          open={isEnabled || aggregateStatus !== "DISABLED"}
+        >
+          <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus">
+            <span className="flex items-center gap-2">
+              <Icon name="chevron-right" size={14} className="shrink-0 text-text-muted transition-transform group-open:rotate-90" />
+              <Icon name="activity" size={14} className="shrink-0 text-text-accent" />
+              <span className="text-xs font-semibold text-text-secondary">
+                Connection Flow &amp; Routing Topology
+              </span>
             </span>
-          </div>
-          <span className="font-mono text-xs text-text-muted">
-            {server?.provider === "docker" ? "Container Port" : "Host Port"}:{" "}
-            {exposure?.allocated_game_port || server?.port || 25565}
-          </span>
-        </div>
+            <span className="font-mono text-xs text-text-muted">
+              {server?.provider === "docker" ? "Container Port" : "Host Port"}:{" "}
+              {exposure?.allocated_game_port || server?.port || 25565}
+            </span>
+          </summary>
 
-        <div className="grid grid-cols-1 items-center gap-3 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)]">
+        <div className="mt-3 grid grid-cols-1 items-center gap-3 @3xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)]">
           {/* Node 1: Server Runtime */}
           <div className="flex items-center gap-3 rounded-lg border border-border-subtle bg-surface-page p-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent-primary/10 text-accent-primary">
@@ -548,7 +560,7 @@ export function ServerExposurePage() {
           </div>
 
           {/* Connector 1 */}
-          <div className="hidden items-center justify-center md:flex">
+          <div className="hidden items-center justify-center @3xl:flex">
             <div className="flex items-center gap-1 text-text-muted">
               <div className="h-0.5 w-6 bg-border-default" />
               <Icon name="chevron-right" size={14} />
@@ -595,7 +607,7 @@ export function ServerExposurePage() {
           </div>
 
           {/* Connector 2 */}
-          <div className="hidden items-center justify-center md:flex">
+          <div className="hidden items-center justify-center @3xl:flex">
             <div className="flex items-center gap-1 text-text-muted">
               <div className="h-0.5 w-6 bg-border-default" />
               <Icon name="chevron-right" size={14} />
@@ -640,7 +652,7 @@ export function ServerExposurePage() {
             </div>
           </div>
         </div>
-        </div>
+        </details>
       )}
 
       {/* Aggregate Error Banner */}

@@ -1,9 +1,11 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { createAuthenticatedApi } from "@/services/api";
+import { createAuthenticatedApi, getServerFileDownloadUrl } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
+import { useAuthStore } from "@/stores/authStore";
 import { toast } from "@/stores/toastStore";
+import { setFileDownloadDragData } from "@/utils/fileDrag";
 import { useClipboard } from "@/hooks/useClipboard";
 import { useFleetPermissions } from "@/server_manager/components/servers/serversUtils";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
@@ -38,6 +40,7 @@ export function useServerFilesController() {
   const { copy } = useClipboard();
   const queryClient = useQueryClient();
   const api = useMemo(() => createAuthenticatedApi(), []);
+  const hasCookieSession = useAuthStore((state) => state.user?.auth_type === "cookie");
 
   const canAccessFiles = serverId ? permissions.canFiles(serverId) : false;
   const canViewLogsOnly = Boolean(
@@ -714,6 +717,15 @@ export function useServerFilesController() {
     }
   };
 
+  // Native downloads use the session cookie. Live Data's content API returns
+  // JSON, and the raw download route can resolve to a different branch worktree.
+  const onDownloadDragStart = hasCookieSession && serverId && !isLiveState
+    ? (dataTransfer: DataTransfer, file: Pick<FileItem, "name" | "path">) => {
+        const url = getServerFileDownloadUrl(serverId, file.path, activeBranch, isLogsView ? "logs" : undefined);
+        setFileDownloadDragData(dataTransfer, file.name, url);
+      }
+    : undefined;
+
   const dropBlockedReason = isLogsView
     ? "Logs & Crashes is read-only — file upload is disabled here."
     : isNonMainLiveStateReadOnly
@@ -865,6 +877,7 @@ export function useServerFilesController() {
     handleCloseEditor,
     navigateToDirectory,
     handleDownload,
+    onDownloadDragStart,
     handleUploadFiles,
     deleteMutation,
     bulkDeleteMutation,

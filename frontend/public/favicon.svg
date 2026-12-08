@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="ONX Manager">
   <style>
     :root {
-      --fav-bg: #101614;
-      --fav-mark: #D6F25C;
+      --fav-bg: #08090e;
+      --fav-mark: #cbd5e1;
     }
     @media (prefers-color-scheme: light) {
       :root {
-        --fav-bg: #08090e;
-        --fav-mark: #38bdf8;
+        --fav-bg: #f1f5f9;
+        --fav-mark: #1e293b;
       }
     }
     .fav-bg { fill: var(--fav-bg); }

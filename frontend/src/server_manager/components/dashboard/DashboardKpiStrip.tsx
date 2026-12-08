@@ -240,29 +240,32 @@ export function DashboardKpiStrip({
         </div>
       </section>
 
-      {/* Card 2: Compute & Tickrate */}
       <section
-        aria-label="Compute and Tickrate"
-        className="flex flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0 overflow-hidden"
+        aria-label="CPU & TPS"
+        className="flex min-w-0 flex-col justify-between gap-2.5 rounded-xl border border-border-subtle bg-surface-card p-4"
       >
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-text-secondary truncate">
-            Compute &amp; Tickrate
-          </span>
-          <span
-            className={`inline-flex h-6 items-center rounded-full px-2 text-[11px] font-mono font-semibold tabular-nums whitespace-nowrap shrink-0 ${getTpsToneClass(
-              counts.onlineCount > 0 ? telemetry.tpsAvg : null,
-            )}`}
-          >
-            {counts.onlineCount > 0 && telemetry.tpsAvg !== null
-              ? `${telemetry.tpsAvg.toFixed(1)} TPS`
-              : "Idle"}
-          </span>
-        </div>
+        <h2 className="text-xs font-semibold text-text-secondary">CPU &amp; TPS</h2>
 
-        <div className="text-xl 2xl:text-2xl font-semibold tracking-tight text-text-primary font-mono tabular-nums whitespace-nowrap shrink-0">
-          {safeCpuValue.toFixed(1)}%
-        </div>
+        <dl className="grid grid-cols-2 divide-x divide-border-subtle">
+          <div className="min-w-0 pr-2">
+            <dt className="text-xs text-text-muted">CPU usage</dt>
+            <dd className="font-mono text-xl font-semibold tracking-tight text-text-primary tabular-nums 2xl:text-2xl">
+              {safeCpuValue.toFixed(1)}%
+            </dd>
+          </div>
+          <div className="min-w-0 pl-3">
+            <dt className="text-xs text-text-muted">Tickrate</dt>
+            <dd className={`mt-0.5 inline-flex min-h-6 max-w-full items-center rounded-full px-2 font-mono text-[11px] font-semibold tabular-nums ${getTpsToneClass(
+              counts.onlineCount > 0 ? telemetry.tpsAvg : null,
+            )}`}>
+              {counts.onlineCount === 0
+                ? "Idle"
+                : telemetry.tpsAvg === null
+                  ? "No data"
+                  : `${telemetry.tpsAvg.toFixed(1)} TPS`}
+            </dd>
+          </div>
+        </dl>
 
         {showHostCpu ? (
           <div
@@ -291,10 +294,11 @@ export function DashboardKpiStrip({
               : `Server CPU (${counts.onlineCount} active)`}
           </span>
           <span
-            className={`font-medium whitespace-nowrap ${
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap font-medium ${
               hasRunningServers || showHostCpu ? "text-status-success" : "text-text-muted"
             }`}
           >
+            <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
             {hasRunningServers || showHostCpu ? "Live" : "Standby"}
           </span>
         </div>

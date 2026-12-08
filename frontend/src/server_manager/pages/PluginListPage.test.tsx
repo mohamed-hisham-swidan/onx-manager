@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { PluginListPage, parsePluginMetadata } from "./PluginListPage";
@@ -69,6 +69,8 @@ let mockIsLoading = false;
 let mockError: Error | null = null;
 const mockUploadPluginMutateAsync = vi.fn();
 const mockUninstallMutate = vi.fn();
+const mockEnableMutate = vi.fn();
+const mockDisableMutate = vi.fn();
 
 vi.mock("@/stores/toastStore", () => ({
   toast: vi.fn(),
@@ -87,8 +89,8 @@ vi.mock("@/server_manager/hooks/usePlugins", () => ({
     isLoading: mockIsLoading,
     error: mockError,
   })),
-  useEnablePlugin: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
-  useDisablePlugin: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
+  useEnablePlugin: vi.fn(() => ({ mutate: mockEnableMutate, isPending: false })),
+  useDisablePlugin: vi.fn(() => ({ mutate: mockDisableMutate, isPending: false })),
   useUninstallPlugin: vi.fn(() => ({ mutate: mockUninstallMutate, isPending: false })),
   useUploadPluginOrMod: vi.fn(() => ({
     mutateAsync: mockUploadPluginMutateAsync,
@@ -155,11 +157,13 @@ describe("PluginListPage", () => {
     expect(screen.getByText("Install Plugin")).toBeInTheDocument();
   });
 
-  it("renders plugin rows after selecting a server", () => {
+  it("renders plugin cards by default after selecting a server", () => {
     renderPage();
     selectServer();
-    expect(screen.getByText("Essentials")).toBeInTheDocument();
-    expect(screen.getByText("WorldGuard")).toBeInTheDocument();
+    const cards = within(screen.getByRole("list", { name: "Installed plugins" }));
+    expect(screen.queryByRole("table", { name: "Installed plugins" })).not.toBeInTheDocument();
+    expect(cards.getByRole("heading", { name: "Essentials" })).toBeInTheDocument();
+    expect(cards.getByRole("heading", { name: "WorldGuard" })).toBeInTheDocument();
     // State is communicated by the toggle switch, not a raw status pill
     expect(screen.queryByText("enabled")).not.toBeInTheDocument();
     expect(screen.queryByText("disabled")).not.toBeInTheDocument();
@@ -181,7 +185,7 @@ describe("PluginListPage", () => {
     expect(screen.getByText("WorldGuard-1.0.0.jar")).toBeInTheDocument();
   });
 
-  it("renders legacy manual rows without a Manual pill", () => {
+  it("renders legacy manual plugin cards without a Manual pill", () => {
     renderPage();
     selectServer();
     expect(screen.getByText("ManualPlugin")).toBeInTheDocument();
@@ -242,9 +246,10 @@ describe("PluginListPage", () => {
     expect(screen.getByText("No plugins installed")).toBeInTheDocument();
   });
 
-  it("uses inline two-click Sure? confirmation for plugin uninstall without modal", () => {
+  it.each(["Cards", "List"])("uses inline two-click Sure? confirmation to uninstall in %s", (view) => {
     renderPage();
     selectServer();
+    if (view === "List") fireEvent.click(screen.getByRole("button", { name: "Compact list view" }));
     const uninstallBtn = screen.getByLabelText("Uninstall Essentials");
     fireEvent.click(uninstallBtn);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -402,17 +407,37 @@ describe("PluginListPage", () => {
       expect(screen.getByRole("button", { name: "Config" })).toBeInTheDocument();
     });
 
-    it("allows toggling viewMode between Cards and List in PluginListPage", () => {
+    it("switches to List, restores it on return, and switches back to Cards", () => {
+      const { unmount } = renderPage();
+      selectServer();
+      expect(screen.getByRole("button", { name: "Grid card view" })).toHaveAttribute("aria-pressed", "true");
+
+      fireEvent.click(screen.getByRole("button", { name: "Compact list view" }));
+      const list = within(screen.getByRole("table", { name: "Installed plugins" }));
+      expect(list.getByText("Essentials")).toBeInTheDocument();
+      expect(list.getByText("v2.0.0")).toBeInTheDocument();
+      unmount();
+
       renderPage();
       selectServer();
+      expect(screen.getByRole("button", { name: "Compact list view" })).toHaveAttribute("aria-pressed", "true");
+      expect(screen.getByRole("table", { name: "Installed plugins" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Grid card view" }));
+      expect(screen.getByRole("heading", { name: "Essentials" })).toBeInTheDocument();
+      expect(screen.queryByRole("table", { name: "Installed plugins" })).not.toBeInTheDocument();
+    });
 
-      expect(screen.getByRole("button", { name: /Grid card view/i })).toHaveAttribute("aria-pressed", "true");
+    it.each(["Cards", "List"])("can toggle and configure installed plugins in %s", (view) => {
+      renderPage();
+      selectServer();
+      if (view === "List") fireEvent.click(screen.getByRole("button", { name: "Compact list view" }));
 
-      fireEvent.click(screen.getByRole("button", { name: /Compact list view/i }));
-      expect(screen.getByRole("table")).toBeInTheDocument();
-
-      fireEvent.click(screen.getByRole("button", { name: /Grid card view/i }));
-      expect(screen.queryByRole("table")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("switch", { name: "Disable Essentials" }));
+      expect(mockDisableMutate).toHaveBeenCalledWith("plg-1", expect.any(Object));
+      fireEvent.click(screen.getByRole("switch", { name: "Enable WorldGuard" }));
+      expect(mockEnableMutate).toHaveBeenCalledWith("plg-2", expect.any(Object));
+      fireEvent.click(screen.getByTitle("Configure Essentials"));
+      expect(mockNavigate).toHaveBeenCalledWith("/servers/srv-1/files?path=plugins");
     });
   });
 
