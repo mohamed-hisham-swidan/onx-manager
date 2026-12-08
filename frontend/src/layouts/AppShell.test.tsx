@@ -101,4 +101,55 @@ describe("AppShell", () => {
     expect(useUIStore.getState().sidebarOpen).toBe(true);
     expect(document.getElementById("main-content")?.className).not.toContain("lg:pr-[508px]");
   });
+
+  it("does not self-reference --sidebar-width and keeps workspace unreflowed when OperationDrawer opens", () => {
+    useUIStore.setState({
+      sidebarOpen: true,
+      sidebarSavedBeforeRightPanel: null,
+      changeVersionOpen: false,
+      rightPanelCount: 0,
+    });
+    useOperationStore.setState({
+      activeDrawerId: null,
+      operations: {
+        "op-1": {
+          id: "op-1",
+          type: "BACKUP_CREATE",
+          status: "RUNNING",
+          target_type: "server",
+          target_id: "srv-1",
+          actor_id: null,
+          idempotency_key: null,
+          current_step_id: "BACKUP",
+          last_event_seq: 1,
+          failure_code: null,
+          error_message: null,
+          cancellation_requested: false,
+          timeout_seconds: 600,
+          created_at: new Date().toISOString(),
+          started_at: new Date().toISOString(),
+          finished_at: null,
+          elapsed_ms: 1000,
+          steps: [],
+          metadata: {},
+        },
+      },
+    });
+
+    const { container } = renderShell();
+    const shellRoot = container.firstElementChild as HTMLElement;
+    expect(shellRoot.style.getPropertyValue("--sidebar-width")).toBe("");
+
+    act(() => {
+      useOperationStore.getState().openDrawer("op-1");
+    });
+
+    expect(useUIStore.getState().sidebarOpen).toBe(true);
+    expect(document.getElementById("main-content")?.className).not.toContain("lg:pr-[508px]");
+    expect(screen.getByTestId("operation-drawer")).toBeInTheDocument();
+
+    act(() => {
+      useOperationStore.getState().closeDrawer();
+    });
+  });
 });

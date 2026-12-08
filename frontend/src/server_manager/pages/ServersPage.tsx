@@ -538,9 +538,11 @@ export function ServersPage() {
                           copiedAddressId={copiedAddressId}
                           canPower={permissions.canPower(s.server_id)}
                           canFiles={permissions.canFiles(s.server_id)}
+                          canDelete={permissions.canDelete}
                           onStart={handleStart}
                           onStop={handleStop}
                           onRestart={handleRestart}
+                          onDelete={handleDeleteClick}
                           onRetryProvisioning={handleRetryProvisioning}
                           onCopyAddress={handleCopyAddress}
                         />
@@ -602,6 +604,7 @@ export function ServersPage() {
                 now={now}
                 copiedAddressId={copiedAddressId}
                 canPower={permissions.canPower}
+                canFiles={permissions.canFiles}
                 canDelete={permissions.canDelete}
                 onStart={handleStart}
                 onStop={handleStop}

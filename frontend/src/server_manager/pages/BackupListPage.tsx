@@ -9,6 +9,7 @@ import {
 } from "@/server_manager/hooks/useBackups";
 import { useServersList } from "@/server_manager/hooks/useServers";
 import { Icon } from "@/components/ui/Icon";
+import { PageHeader } from "@/components/ui/PageHeader";
 import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState } from "@/components/ui/States";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
@@ -356,48 +357,45 @@ export function BackupListPage() {
       }
     >
       {/* Header Row */}
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0">
-          <h1 className="text-2xl font-bold tracking-tight text-text-primary">
-            Backups
-          </h1>
-          <p className="mt-1 text-sm text-text-muted">
-            Snapshots, encrypted archives, and automated backup schedules.
-          </p>
-        </div>
+      <PageHeader
+        title="Backups"
+        description="Snapshots, encrypted archives, and automated backup schedules."
+        icon="backup"
+        className="mb-0"
+        actions={
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (
+                  scopedFilterServerId &&
+                  serverObjMap.get(scopedFilterServerId)?.mode === "advanced"
+                ) {
+                  navigate(`/servers/${scopedFilterServerId}/versioning?openVault=true`);
+                  return;
+                }
+                setVaultOpen(true);
+              }}
+              aria-label="Secret Vault"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3.5 py-2 text-xs font-medium text-text-primary hover:bg-surface-hover transition-colors cursor-pointer shadow-2xs"
+            >
+              <Icon name="lock" size={14} />
+              <span>Secret Vault</span>
+            </button>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              if (
-                scopedFilterServerId &&
-                serverObjMap.get(scopedFilterServerId)?.mode === "advanced"
-              ) {
-                navigate(`/servers/${scopedFilterServerId}/versioning?openVault=true`);
-                return;
-              }
-              setVaultOpen(true);
-            }}
-            aria-label="Secret Vault"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3.5 py-2 text-xs font-medium text-text-primary hover:bg-surface-hover transition-colors cursor-pointer shadow-2xs"
-          >
-            <Icon name="lock" size={14} />
-            <span>Secret Vault</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowCreate(true)}
-            disabled={!canCreate}
-            title={!canCreate ? "You do not have permission to create backups" : undefined}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3.5 py-2 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-40 disabled:cursor-not-allowed shadow-2xs transition-colors cursor-pointer"
-          >
-            <Icon name="plus" size={14} />
-            <span>New Backup</span>
-          </button>
-        </div>
-      </div>
+            <button
+              type="button"
+              onClick={() => setShowCreate(true)}
+              disabled={!canCreate}
+              title={!canCreate ? "You do not have permission to create backups" : undefined}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3.5 py-2 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-40 disabled:cursor-not-allowed shadow-2xs transition-colors cursor-pointer"
+            >
+              <Icon name="plus" size={14} />
+              <span>New Backup</span>
+            </button>
+          </div>
+        }
+      />
 
       {/* Underline Tab Bar */}
       <div

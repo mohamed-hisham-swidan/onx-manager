@@ -27,6 +27,7 @@ export interface ServerListTableProps {
   now: number;
   copiedAddressId: string | null;
   canPower: (serverId: string) => boolean;
+  canFiles?: (serverId: string) => boolean;
   canDelete: boolean;
   onStart: (server: ServerResponse, e?: React.MouseEvent) => void;
   onStop: (server: ServerResponse, e?: React.MouseEvent) => void;
@@ -46,6 +47,7 @@ export function ServerListTable({
   now,
   copiedAddressId,
   canPower,
+  canFiles,
   canDelete,
   onStart,
   onStop,
@@ -327,6 +329,44 @@ export function ServerListTable({
                       className="rounded-lg p-1.5 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary"
                     >
                       <Icon name="console" size={16} />
+                    </Link>
+
+                    {(!canFiles || canFiles(s.server_id)) && (
+                      <Link
+                        to={`/servers/${s.server_id}/files`}
+                        onClick={(e) => {
+                          if (isDeleting) e.preventDefault();
+                        }}
+                        title="Browse Files"
+                        aria-label={`Browse Files ${s.name}`}
+                        className="rounded-lg p-1.5 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary"
+                      >
+                        <Icon name="files" size={16} />
+                      </Link>
+                    )}
+
+                    <Link
+                      to={`/servers/${s.server_id}/backups`}
+                      onClick={(e) => {
+                        if (isDeleting) e.preventDefault();
+                      }}
+                      title="View Backups"
+                      aria-label={`View Backups ${s.name}`}
+                      className="rounded-lg p-1.5 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary"
+                    >
+                      <Icon name="backup" size={16} />
+                    </Link>
+
+                    <Link
+                      to={`/servers/${s.server_id}/settings`}
+                      onClick={(e) => {
+                        if (isDeleting) e.preventDefault();
+                      }}
+                      title="Server Settings"
+                      aria-label={`Server Settings ${s.name}`}
+                      className="rounded-lg p-1.5 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary"
+                    >
+                      <Icon name="settings" size={16} />
                     </Link>
 
                     {canDelete && (

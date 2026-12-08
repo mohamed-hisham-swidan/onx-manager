@@ -111,7 +111,7 @@ export function ConfirmDialog({
 
   const confirmColors =
     variant === "danger"
-      ? "bg-status-danger-solid hover:bg-status-danger-solid-hover text-white"
+      ? "bg-status-danger hover:opacity-90 text-text-inverse"
       : variant === "warning"
       ? "bg-status-warning hover:opacity-90 text-text-inverse"
       : "bg-accent-primary hover:bg-accent-hover text-accent-contrast-text";

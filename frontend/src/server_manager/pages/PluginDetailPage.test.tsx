@@ -3,6 +3,7 @@ import { render, screen, fireEvent } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { PluginDetailPage } from "./PluginDetailPage";
+import { useAuthStore } from "@/stores/authStore";
 
 const mockNavigate = vi.fn();
 
@@ -176,6 +177,24 @@ function renderDetailPage(
 describe("PluginDetailPage", () => {
   beforeEach(() => {
     mockNavigate.mockReset();
+    useAuthStore.setState({
+      isAuthenticated: true,
+      authStatus: "authenticated",
+      user: {
+        user_id: "u-owner",
+        username: "admin",
+        display_name: "Admin",
+        email: null,
+        global_role: "OWNER",
+        roles: ["OWNER"],
+        is_active: true,
+        all_servers_access: true,
+        assigned_server_ids: [],
+        denied_permissions: [],
+        created_at: "2026-01-01T00:00:00Z",
+        last_login_at: null,
+      },
+    });
     useMarketplaceProject.mockReturnValue({
       data: mockProject,
       isLoading: false,
@@ -270,6 +289,29 @@ describe("PluginDetailPage", () => {
     expect(mockNavigate).not.toHaveBeenCalled();
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(screen.getByText("Paper 1")).toBeInTheDocument();
+  });
+
+  it("keeps Install button disabled while user permissions are still loading to prevent read-only viewer flash", () => {
+    useAuthStore.setState({
+      isAuthenticated: true,
+      authStatus: "authenticated",
+      user: null,
+    });
+    useServersList.mockReturnValue({
+      data: [
+        {
+          server_id: "srv-paper",
+          name: "Paper 1",
+          server_type: "paper",
+          minecraft_version: "1.21",
+        },
+      ],
+      isLoading: false,
+      error: null,
+    });
+    renderDetailPage("/marketplace/essentialsx?serverId=srv-paper&branch=dev");
+    const installBtn = screen.getByRole("button", { name: /Install/i });
+    expect(installBtn).toBeDisabled();
   });
 
   it("renders dedicated 404 not-found state without retry and retryable ErrorState for transient errors", async () => {

@@ -125,14 +125,18 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
 
   const auth = useAuthPermissions();
   const { isServerLocked } = useServerActiveOperation(effectiveServerId || undefined);
+  const isPermissionLoading = auth.isLoading && !auth.user;
   const canManageTargetServer =
-    !effectiveServerId || !auth.user || auth.canManagePlugins(effectiveServerId);
+    !effectiveServerId ||
+    (!isPermissionLoading && (!auth.user || auth.canManagePlugins(effectiveServerId)));
   const installDisabled = Boolean(effectiveServerId && (!canManageTargetServer || isServerLocked));
-  const installDisabledReason = !canManageTargetServer
-    ? "You do not have permission to install plugins or mods on this server."
-    : isServerLocked
-      ? "Installation is locked while a server operation is running."
-      : undefined;
+  const installDisabledReason = isPermissionLoading
+    ? "Checking permissions..."
+    : !canManageTargetServer
+      ? "You do not have permission to install plugins or mods on this server."
+      : isServerLocked
+        ? "Installation is locked while a server operation is running."
+        : undefined;
 
   const [activeTab, setActiveTab] = useState<DetailTab>("description");
   const [installModalState, setInstallModalState] = useState<{

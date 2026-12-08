@@ -1036,10 +1036,12 @@ export function PluginListPage() {
                             <Icon name="settings" size={13} />
                             <span>Config</span>
                           </button>
-                          {isEnabled ? (
-                            <button
-                              type="button"
-                              onClick={() =>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={isEnabled}
+                            onClick={() => {
+                              if (isEnabled) {
                                 disablePlugin.mutate(p.plugin_id, {
                                   onSuccess: () =>
                                     toast(
@@ -1048,21 +1050,8 @@ export function PluginListPage() {
                                       `"${p.name}" is disabled. Restart the server to apply.`,
                                     ),
                                   onError: (err) => toast("error", "Disable failed", errorMessage(err)),
-                                })
-                              }
-                              disabled={
-                                isMainProtected || !canManagePlugins || disablePlugin.isPending
-                              }
-                              aria-label={toggleLabel}
-                              title={toggleLabel}
-                              className="rounded-lg p-1.5 text-status-warning transition-colors hover:bg-status-warning-bg disabled:opacity-40 disabled:hover:bg-transparent cursor-pointer"
-                            >
-                              <Icon name="stop" size={16} />
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() =>
+                                });
+                              } else {
                                 enablePlugin.mutate(p.plugin_id, {
                                   onSuccess: () =>
                                     toast(
@@ -1071,18 +1060,27 @@ export function PluginListPage() {
                                       `"${p.name}" is enabled. Restart the server to apply.`,
                                     ),
                                   onError: (err) => toast("error", "Enable failed", errorMessage(err)),
-                                })
+                                });
                               }
-                              disabled={
-                                isMainProtected || !canManagePlugins || enablePlugin.isPending
-                              }
-                              aria-label={toggleLabel}
-                              title={toggleLabel}
-                              className="rounded-lg p-1.5 text-status-success transition-colors hover:bg-status-success-bg disabled:opacity-40 disabled:hover:bg-transparent cursor-pointer"
-                            >
-                              <Icon name="play" size={16} />
-                            </button>
-                          )}
+                            }}
+                            disabled={
+                              isMainProtected ||
+                              !canManagePlugins ||
+                              disablePlugin.isPending ||
+                              enablePlugin.isPending
+                            }
+                            aria-label={toggleLabel}
+                            title={toggleLabel}
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
+                              isEnabled ? "bg-status-success" : "bg-border-strong"
+                            }`}
+                          >
+                            <span
+                              className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface-card shadow-xs transition-transform ${
+                                isEnabled ? "translate-x-4" : "translate-x-0"
+                              }`}
+                            />
+                          </button>
                           <InlineConfirmButton
                             label="Uninstall"
                             confirmLabel="Sure?"
