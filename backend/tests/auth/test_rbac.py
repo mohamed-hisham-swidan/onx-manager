@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -15,6 +16,7 @@ from sqlalchemy import text as sa_text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.deps import require_server_permission
+from app.core.browser_authority import ACCESS_COOKIE_NAME
 from app.core.event_bus import EventBus
 from app.core.exceptions import ConflictError, PermissionDenied
 from app.core.local_auth import resolve_local_auto_auth
@@ -29,7 +31,7 @@ from app.modules.auth.application.commands.update_user import (
     UpdateUserHandler,
 )
 from app.modules.auth.domain.aggregate import Role, User
-from app.modules.auth.infrastructure.audit import AuditLogger
+from app.modules.auth.infrastructure.audit import AuditLogger, AuditRetentionAnchorModel
 from app.modules.auth.infrastructure.jwt import create_access_token
 from app.modules.auth.infrastructure.permissions import PermissionEvaluator
 from app.modules.auth.infrastructure.repository import SQLUserRepository
@@ -39,6 +41,9 @@ from app.modules.server.infrastructure.models import ServerModel
 from app.modules.server.infrastructure.repository import SQLServerMembershipRepository
 from app.modules.shared.value_objects import EmailAddress, Permission, RoleId, UserId
 from tests.helpers import (
+    bootstrap_and_login_owner,
+    build_test_app,
+    login_browser_client,
     open_test_client,
     seed_admin_header,
     seed_api_key,
@@ -86,72 +91,66 @@ class TestRbacV2EscalationAndMatrix:
     async def test_escalation_blocks_admin_and_forged_jwt_and_quick_tunnel_locks_global(
         self,
     ) -> None:
-        from app.core.bootstrap_token import bootstrap_token_manager
-
-        token = bootstrap_token_manager.ensure_token(None, initialized=False)
-        async with open_test_client() as client:
-            boot = await client.post(
-                "/api/v1/setup/bootstrap",
-                json={
-                    "username": "rootowner",
-                    "password": "owner-password-123",
-                    "access_mode": "LOCAL",
-                    "bootstrap_token": token,
-                },
+        app, _, _, _ = build_test_app()
+        async with (
+            open_test_client(app) as owner_client,
+            open_test_client(app) as admin_client,
+            open_test_client(app) as viewer_client,
+            open_test_client(app) as anon_client,
+        ):
+            boot = await bootstrap_and_login_owner(
+                owner_client,
+                username="rootowner",
+                password="owner-password-123",
+                access_mode="LOCAL",
             )
-            assert boot.status_code == 201
-            owner_id = boot.json()["user_id"]
-            owner_hdr = _auth(boot.json()["access_token"])
+            owner_id = boot["user_id"]
 
             # Create Admin & Viewer
-            mk_admin = await client.post(
+            mk_admin = await owner_client.post(
                 "/api/v1/users/manage",
-                headers=owner_hdr,
                 json={"username": "secadmin", "password": "admin-password-123", "role": "admin"},
             )
             assert mk_admin.status_code == 201
-            admin_hdr = _auth(
-                (
-                    await client.post(
-                        "/api/v1/auth/login",
-                        json={"username": "secadmin", "password": "admin-password-123"},
-                    )
-                ).json()["access_token"]
+            await login_browser_client(
+                admin_client, username="secadmin", password="admin-password-123"
             )
 
-            mk_viewer = await client.post(
+            mk_viewer = await owner_client.post(
                 "/api/v1/users/manage",
-                headers=owner_hdr,
                 json={"username": "viewer1", "password": "viewer-password-123", "role": "viewer"},
             )
             assert mk_viewer.status_code == 201
             viewer_id = mk_viewer.json()["user_id"]
+            viewer_login = await login_browser_client(
+                viewer_client, username="viewer1", password="viewer-password-123"
+            )
 
-            # 1. Admin cannot mint Owner-level API keys
-            for req_perms in (["global:*"], ["global.*"], ["panel.exposure.manage"]):
-                res = await client.post(
+            # 1. Admin cannot mint Owner-level or unknown-scope API keys
+            assert (
+                await admin_client.post(
                     "/api/v1/auth/api-keys",
-                    headers=admin_hdr,
-                    json={"name": "escalated", "permissions": req_perms},
+                    json={"name": "escalated", "permissions": ["global:*"]},
                 )
-                assert res.status_code == 403
+            ).status_code == 403
+            for unknown_perms in (["global.*"], ["panel.exposure.manage"]):
+                res = await admin_client.post(
+                    "/api/v1/auth/api-keys",
+                    json={"name": "escalated-unknown", "permissions": unknown_perms},
+                )
+                assert res.status_code == 422
 
             # 2. Admin cannot mutate, re-scope, or delete Owner
             assert (
-                await client.patch(
-                    f"/api/v1/users/{owner_id}", headers=admin_hdr, json={"is_active": False}
-                )
+                await admin_client.patch(f"/api/v1/users/{owner_id}", json={"is_active": False})
             ).status_code == 403
             assert (
-                await client.put(
+                await admin_client.put(
                     f"/api/v1/users/{owner_id}/access",
-                    headers=admin_hdr,
                     json={"role": "viewer", "server_ids": [], "all_servers_access": False},
                 )
             ).status_code == 403
-            assert (
-                await client.delete(f"/api/v1/users/{owner_id}", headers=admin_hdr)
-            ).status_code == 403
+            assert (await admin_client.delete(f"/api/v1/users/{owner_id}")).status_code == 403
 
             # 3. Admin cannot touch Owner-only exposure / access-mode / setup-credentials
             for method, url, payload in (
@@ -165,42 +164,49 @@ class TestRbacV2EscalationAndMatrix:
                 ),
                 ("POST", "/api/v1/exposure/agent/claim", None),
             ):
-                assert (
-                    await client.request(method, url, headers=admin_hdr, json=payload)
-                ).status_code == 403
+                assert (await admin_client.request(method, url, json=payload)).status_code == 403
 
-            # 4. Forged JWT claims on Viewer account are ignored because live DB wins
-            forged_hdr = _auth(
+            # 4a. Forged Bearer JWT is rejected (401); production bearer auth accepts onx_* only
+            forged_bearer = _auth(
                 create_access_token(
                     user_id=viewer_id,
                     roles=["owner", "admin"],
                     permissions=["admin:full", "global:*", "user:write"],
                 )
             )
-            assert (await client.get("/api/v1/users", headers=forged_hdr)).status_code == 403
-            assert (
-                await client.get("/api/v1/exposure/panel", headers=forged_hdr)
-            ).status_code == 403
-            assert (
-                await client.post(
-                    "/api/v1/servers",
-                    headers=forged_hdr,
-                    json={
-                        "name": "forged",
-                        "server_type": "vanilla",
-                        "minecraft_version": "1.21.1",
-                    },
-                )
-            ).status_code == 403
+            forged = await anon_client.get("/api/v1/users", headers=forged_bearer)
+            assert forged.status_code == 401
+
+            # Forged claims on a real viewer session cannot override the live DB.
+            forged_cookie_jwt = create_access_token(
+                user_id=viewer_id,
+                roles=["owner", "admin"],
+                permissions=["admin:full", "global:*", "user:write"],
+                session_id=viewer_login["session_id"],
+            )
+            async with open_test_client(
+                app, cookies={ACCESS_COOKIE_NAME: forged_cookie_jwt}
+            ) as forged_cookie_client:
+                assert (await forged_cookie_client.get("/api/v1/users")).status_code == 403
+                assert (await forged_cookie_client.get("/api/v1/exposure/panel")).status_code == 403
+                assert (
+                    await forged_cookie_client.post(
+                        "/api/v1/servers",
+                        json={
+                            "name": "forged",
+                            "server_type": "vanilla",
+                            "minecraft_version": "1.21.1",
+                        },
+                    )
+                ).status_code == 403
 
             # 5. Enabling Cloudflare Quick Tunnel atomically flips LOCAL -> GLOBAL
             with patch(
                 "app.modules.exposure.application.commands.get_cloudflared_supervisor",
                 return_value=_FakeCloudflaredSupervisor(),
             ):
-                exp_res = await client.put(
+                exp_res = await owner_client.put(
                     "/api/v1/exposure/panel",
-                    headers=owner_hdr,
                     json={
                         "method": "cloudflare_tunnel",
                         "cloudflare_mode": "quick",
@@ -208,9 +214,9 @@ class TestRbacV2EscalationAndMatrix:
                     },
                 )
             assert exp_res.status_code == 200
-            assert (await client.get("/api/v1/setup/status")).json()["access_mode"] == "GLOBAL"
+            assert (await anon_client.get("/api/v1/setup/status")).json()["access_mode"] == "GLOBAL"
             assert (
-                await client.post(
+                await anon_client.post(
                     "/api/v1/users",
                     json={"username": "stranger", "password": "stranger-password-123"},
                 )
@@ -219,7 +225,17 @@ class TestRbacV2EscalationAndMatrix:
             assert database._session_factory is not None
             async with database._session_factory() as sess:
                 assert (
-                    await resolve_local_auto_auth("127.0.0.1", {"host": "127.0.0.1:8000"}, sess)
+                    await resolve_local_auto_auth(
+                        "127.0.0.1",
+                        {
+                            "host": "127.0.0.1:8000",
+                            "x-onx-intent": "1",
+                            "sec-fetch-site": "same-origin",
+                        },
+                        sess,
+                        method="GET",
+                        scheme="http",
+                    )
                     is None
                 )
 
@@ -230,32 +246,29 @@ class TestRbacV2EscalationAndMatrix:
         await seed_server("srv-a", "Survival A", tmp_path / "srv_a", port=25565)
         await seed_server("srv-b", "Creative B", tmp_path / "srv_b", port=25566)
 
-        from app.core.bootstrap_token import bootstrap_token_manager
-
-        token = bootstrap_token_manager.ensure_token(None, initialized=False)
-        async with open_test_client() as client:
-            boot = await client.post(
-                "/api/v1/setup/bootstrap",
-                json={
-                    "username": "owner",
-                    "password": "owner-password-123",
-                    "access_mode": "GLOBAL",
-                    "bootstrap_token": token,
-                },
+        app, _, _, _ = build_test_app()
+        async with (
+            open_test_client(app) as owner_client,
+            open_test_client(app) as sa_client,
+            open_test_client(app) as viewer_client,
+        ):
+            await bootstrap_and_login_owner(
+                owner_client,
+                username="owner",
+                password="owner-password-123",
+                access_mode="GLOBAL",
             )
-            owner_hdr = _auth(boot.json()["access_token"])
 
             # Server Admin scoped to srv-a with power denied
-            sa_inv = await client.post(
+            sa_inv = await owner_client.post(
                 "/api/v1/invites",
-                headers=owner_hdr,
                 json={
                     "role": "server_admin",
                     "server_ids": ["srv-a"],
                     "denied_permissions": ["power"],
                 },
             )
-            sa_acc = await client.post(
+            sa_acc = await sa_client.post(
                 "/api/v1/invites/accept",
                 json={
                     "token": sa_inv.json()["token"],
@@ -263,33 +276,32 @@ class TestRbacV2EscalationAndMatrix:
                     "password": "operator-password-123",
                 },
             )
-            sa_hdr = _auth(sa_acc.json()["access_token"])
+            assert sa_acc.status_code == 201
+            assert "access_token" not in sa_acc.json()
             sa_uid = sa_acc.json()["user_id"]
+            await login_browser_client(
+                sa_client, username="op_a", password="operator-password-123"
+            )
 
-            sa_me = (await client.get("/api/v1/auth/me", headers=sa_hdr)).json()
+            sa_me = (await sa_client.get("/api/v1/auth/me")).json()
             assert sa_me["global_role"] == "server_admin"
             assert sa_me["assigned_server_ids"] == ["srv-a"]
             assert sa_me["denied_permissions"] == ["power"]
 
-            assert [
-                s["server_id"] for s in (await client.get("/api/v1/servers", headers=sa_hdr)).json()
-            ] == ["srv-a"]
-            assert (await client.get("/api/v1/servers/srv-a", headers=sa_hdr)).status_code == 200
-            assert (await client.get("/api/v1/servers/srv-b", headers=sa_hdr)).status_code == 403
-            assert (
-                await client.post("/api/v1/servers/srv-a/start", headers=sa_hdr)
-            ).status_code == 403
-            assert (
-                await client.get("/api/v1/servers/srv-a/files", headers=sa_hdr)
-            ).status_code == 200
-            assert (await client.delete("/api/v1/servers/srv-a", headers=sa_hdr)).status_code == 403
-            assert (await client.get("/api/v1/settings", headers=sa_hdr)).status_code == 403
-            assert (await client.get("/api/v1/users", headers=sa_hdr)).status_code == 403
+            assert [s["server_id"] for s in (await sa_client.get("/api/v1/servers")).json()] == [
+                "srv-a"
+            ]
+            assert (await sa_client.get("/api/v1/servers/srv-a")).status_code == 200
+            assert (await sa_client.get("/api/v1/servers/srv-b")).status_code == 403
+            assert (await sa_client.post("/api/v1/servers/srv-a/start")).status_code == 403
+            assert (await sa_client.get("/api/v1/servers/srv-a/files")).status_code == 200
+            assert (await sa_client.delete("/api/v1/servers/srv-a")).status_code == 403
+            assert (await sa_client.get("/api/v1/settings")).status_code == 403
+            assert (await sa_client.get("/api/v1/users")).status_code == 403
 
             # Viewer scoped to srv-a
-            mk_v = await client.post(
+            mk_v = await owner_client.post(
                 "/api/v1/users/manage",
-                headers=owner_hdr,
                 json={
                     "username": "viewer_a",
                     "password": "viewer-password-123",
@@ -299,39 +311,26 @@ class TestRbacV2EscalationAndMatrix:
                 },
             )
             viewer_id = mk_v.json()["user_id"]
-            v_hdr = _auth(
-                (
-                    await client.post(
-                        "/api/v1/auth/login",
-                        json={"username": "viewer_a", "password": "viewer-password-123"},
-                    )
-                ).json()["access_token"]
+            await login_browser_client(
+                viewer_client, username="viewer_a", password="viewer-password-123"
             )
 
+            assert (await viewer_client.get("/api/v1/servers/srv-a/files")).status_code == 403
             assert (
-                await client.get("/api/v1/servers/srv-a/files", headers=v_hdr)
-            ).status_code == 403
-            assert (
-                await client.get("/api/v1/servers/srv-a/files?scope=logs", headers=v_hdr)
+                await viewer_client.get("/api/v1/servers/srv-a/files?scope=logs")
             ).status_code == 200
+            assert (await viewer_client.get("/api/v1/backups?server_id=srv-a")).status_code == 200
+            assert (await viewer_client.post("/api/v1/servers/srv-a/start")).status_code == 403
             assert (
-                await client.get("/api/v1/backups?server_id=srv-a", headers=v_hdr)
-            ).status_code == 200
-            assert (
-                await client.post("/api/v1/servers/srv-a/start", headers=v_hdr)
-            ).status_code == 403
-            assert (
-                await client.post(
+                await viewer_client.post(
                     "/api/v1/backups",
-                    headers=v_hdr,
                     json={"server_id": "srv-a", "tier": "tier_1", "scope": "full"},
                 )
             ).status_code == 403
 
             # Live permission update takes effect immediately without re-login
-            upd = await client.put(
+            upd = await owner_client.put(
                 f"/api/v1/users/{viewer_id}/access",
-                headers=owner_hdr,
                 json={
                     "role": "viewer",
                     "all_servers_access": True,
@@ -342,19 +341,16 @@ class TestRbacV2EscalationAndMatrix:
             )
             assert upd.status_code == 200
             assert {
-                s["server_id"] for s in (await client.get("/api/v1/servers", headers=v_hdr)).json()
+                s["server_id"] for s in (await viewer_client.get("/api/v1/servers")).json()
             } == {"srv-a", "srv-b"}
             assert (
-                await client.get("/api/v1/servers/srv-a/files?scope=logs", headers=v_hdr)
+                await viewer_client.get("/api/v1/servers/srv-a/files?scope=logs")
             ).status_code == 403
-            assert (
-                await client.get("/api/v1/backups?server_id=srv-a", headers=v_hdr)
-            ).status_code == 403
+            assert (await viewer_client.get("/api/v1/backups?server_id=srv-a")).status_code == 403
 
-            # Live deactivation immediately invalidates active JWT
-            deact = await client.put(
+            # Live deactivation immediately invalidates active browser session cookie
+            deact = await owner_client.put(
                 f"/api/v1/users/{sa_uid}/access",
-                headers=owner_hdr,
                 json={
                     "role": "server_admin",
                     "server_ids": ["srv-a"],
@@ -364,7 +360,7 @@ class TestRbacV2EscalationAndMatrix:
                 },
             )
             assert deact.status_code == 200
-            assert (await client.get("/api/v1/servers", headers=sa_hdr)).status_code == 401
+            assert (await sa_client.get("/api/v1/servers")).status_code == 401
 
 
 class TestServerScopedAuthorizationMatrices:
@@ -813,3 +809,111 @@ class TestAuditLogHashChain:
                     assert rows[idx][0] == rows[idx - 1][1]
         finally:
             await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_audit_prune_anchors_retained_suffix_detects_tamper_and_never_skips_interior_rows(
+        self,
+    ) -> None:
+        assert database._session_factory is not None
+        now = datetime.now(UTC)
+        old_ts = now - timedelta(days=45)
+        recent_ts = now - timedelta(days=5)
+        cutoff = now - timedelta(days=30)
+
+        async with database._session_factory() as session:
+            audit = AuditLogger(session)
+            for i in range(5):
+                await audit.log(
+                    action=f"evt.{i}",
+                    actor_type="user",
+                    actor_id="u1",
+                    resource_type="server",
+                    resource_id="s1",
+                    outcome="success",
+                )
+            await session.commit()
+
+            # Recompute hashes after adjusting timestamps:
+            # rows 1, 2 old; row 3 recent; row 4 old (interior old row!); row 5 recent
+            from app.modules.auth.infrastructure.audit import (
+                GENESIS_HASH,
+                AuditLogModel,
+                _build_hash_input,
+                _fmt_ts,
+            )
+
+            rows = list(
+                (await session.execute(select(AuditLogModel).order_by(AuditLogModel.id.asc())))
+                .scalars()
+                .all()
+            )
+            ts_plan = [old_ts, old_ts, recent_ts, old_ts, recent_ts]
+            prev = GENESIS_HASH
+            for row, ts in zip(rows, ts_plan, strict=True):
+                row.timestamp = ts
+                row.previous_hash = prev
+                row_data = {
+                    "timestamp": _fmt_ts(ts),
+                    "actor_type": row.actor_type,
+                    "actor_id": row.actor_id,
+                    "action": row.action,
+                    "resource_type": row.resource_type,
+                    "resource_id": row.resource_id,
+                    "old_value": row.old_value,
+                    "new_value": row.new_value,
+                    "ip_address": row.ip_address,
+                    "user_agent": row.user_agent,
+                    "outcome": row.outcome,
+                    "correlation_id": row.correlation_id,
+                    "previous_hash": prev,
+                }
+                row.hash = hashlib.sha256(_build_hash_input(row_data)).hexdigest()
+                prev = row.hash
+            await session.commit()
+
+            # Prune must delete ONLY the contiguous old prefix (rows 1, 2) and stop before row 3,
+            # leaving interior old row 4 untouched!
+            pruned = await audit.prune_older_than(cutoff)
+            await session.commit()
+            assert pruned == 2
+
+            remaining_ids = list(
+                (await session.execute(select(AuditLogModel.id).order_by(AuditLogModel.id.asc())))
+                .scalars()
+                .all()
+            )
+            assert remaining_ids == [3, 4, 5]
+
+            anchor = await session.get(AuditRetentionAnchorModel, 1)
+            assert anchor is not None
+            assert anchor.last_pruned_audit_id == 2
+            assert anchor.pruned_row_count == 2
+
+            # Anchored suffix verifies cleanly
+            verified = await audit.verify_chain()
+            assert verified["valid"] is True
+            assert verified["anchored"] is True
+            assert verified["anchor_last_pruned_id"] == 2
+            assert verified["checked"] == 3
+
+            # Appending after prune continues seamlessly from retained head
+            await audit.log(
+                action="evt.after_prune",
+                actor_type="user",
+                actor_id="u1",
+                resource_type="server",
+                resource_id="s1",
+                outcome="success",
+            )
+            await session.commit()
+            assert (await audit.verify_chain())["valid"] is True
+
+            # Tampering with the anchor fails verification
+            await session.execute(
+                sa_text("UPDATE audit_retention_anchor SET last_pruned_hash = :h WHERE id = 1"),
+                {"h": "f" * 64},
+            )
+            await session.commit()
+            tampered = await audit.verify_chain()
+            assert tampered["valid"] is False
+            assert len(tampered["errors"]) > 0

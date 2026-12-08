@@ -84,7 +84,6 @@ from app.modules.exposure.infrastructure.repository import (
 )
 from app.modules.exposure.infrastructure.upnp import UPnPResult
 from tests.helpers import (
-    bearer_header,
     open_test_client,
     seed_api_key,
     seed_server,
@@ -245,7 +244,7 @@ class TestExposureApiAndGrants:
         await seed_system_state()
         await seed_user("u-owner", "owner", role="owner")
         await seed_user("u-admin", "admin", role="admin")
-        owner = bearer_header("u-owner")
+        owner = await seed_api_key("u-owner", ["admin:full", "global:*"])
         cred_mgr = await seed_api_key("u-admin", ["exposure.credentials.manage"])
 
         with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()):
@@ -301,7 +300,7 @@ class TestExposureApiAndGrants:
             "srv-deny", "Deny Server", tmp_path / "srv2", port=25575, owner_id="u-owner"
         )
 
-        owner = bearer_header("u-owner")
+        owner = await seed_api_key("u-owner", ["admin:full", "global:*"])
         stranger = await seed_api_key("u-stranger", ["server.{id}.exposure"])
         grantee = await seed_api_key(
             "u-grantee", ["server.{id}.exposure", "server.{id}.exposure.view"]
@@ -362,7 +361,7 @@ class TestExposureApiAndGrants:
         await seed_user("u-owner", "owner", role="owner")
         await seed_server("srv-pf", "PF Server", tmp_path / "pf", port=25565, owner_id="u-owner")
         await seed_server("srv-cf", "CF Server", tmp_path / "cf", port=25566, owner_id="u-owner")
-        owner = bearer_header("u-owner")
+        owner = await seed_api_key("u-owner", ["admin:full", "global:*"])
 
         async with open_test_client() as ac:
             # Port forward enable auto-creates Java target when none exist; disable deletes mapping.

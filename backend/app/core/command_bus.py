@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import Any, Generic, TypeVar
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -13,9 +13,6 @@ logger = logging.getLogger(__name__)
 
 class Command(BaseModel):
     pass
-
-
-TCommand = TypeVar("TCommand", bound=Command)
 
 
 class CommandResult(BaseModel):
@@ -31,7 +28,7 @@ class CommandResult(BaseModel):
         return self.success
 
 
-class CommandHandler(ABC, Generic[TCommand]):
+class CommandHandler[TCommand: Command](ABC):
     @abstractmethod
     async def handle(self, command: TCommand) -> CommandResult: ...
 
@@ -112,10 +109,13 @@ class CommandBus:
                 details=e.details or None,
             )
         except Exception as e:
-            logger.exception("Unhandled command error")
+            logger.error(
+                "Unhandled command error: command_type=%s error_type=%s",
+                type(command).__name__,
+                type(e).__name__,
+            )
             return CommandResult(
                 success=False,
-                error=str(e),
+                error="Command failed unexpectedly",
                 error_code="UNEXPECTED_ERROR",
-                details={"exception": type(e).__name__},
             )

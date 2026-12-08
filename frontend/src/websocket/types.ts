@@ -75,12 +75,6 @@ export interface WSUnsubscribeMessage {
   channels: string[];
 }
 
-export interface WSRefreshTokenMessage {
-  type: "refresh_token";
-  token: string;
-  sub: string;
-}
-
 export interface WSPingMessage {
   type: "ping";
 }
@@ -95,7 +89,6 @@ export interface WSExecInputMessage {
 export type ClientMessage =
   | WSSubscribeMessage
   | WSUnsubscribeMessage
-  | WSRefreshTokenMessage
   | WSPingMessage
   | WSExecInputMessage;
 
@@ -115,10 +108,11 @@ export enum ConnectionState {
   DEGRADED = "degraded",
 }
 
+export type WSTicketProvider = () => Promise<string | null>;
+
 export interface WSConnectionConfig {
   url: string;
-  token: string | (() => string | null);
-  allowAnonymous?: boolean;
+  getTicket: WSTicketProvider;
   autoReconnect?: boolean;
   maxRetries?: number;
   baseDelay?: number;

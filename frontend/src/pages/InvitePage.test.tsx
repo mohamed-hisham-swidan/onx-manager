@@ -6,18 +6,12 @@ import { InvitePage } from "./InvitePage";
 
 const mockVerifyInvite = vi.fn();
 const mockAcceptInvite = vi.fn();
-const mockLogin = vi.fn();
 
 vi.mock("@/services/api", () => ({
   createApiClient: () => ({
     verifyInvite: mockVerifyInvite,
     acceptInvite: mockAcceptInvite,
   }),
-}));
-
-vi.mock("@/stores/authStore", () => ({
-  useAuthStore: (selector: (s: { login: typeof mockLogin }) => unknown) =>
-    selector({ login: mockLogin }),
 }));
 
 function renderInvitePage(token = "valid_token_123") {
@@ -27,9 +21,9 @@ function renderInvitePage(token = "valid_token_123") {
 
   return render(
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={[`/invite/${token}`]}>
+      <MemoryRouter initialEntries={[`/invite#token=${token}`]}>
         <Routes>
-          <Route path="/invite/:token" element={<InvitePage />} />
+          <Route path="/invite" element={<InvitePage />} />
           <Route path="/" element={<div data-testid="dashboard-page">Dashboard</div>} />
           <Route path="/login" element={<div data-testid="login-page">Login</div>} />
         </Routes>
@@ -94,7 +88,7 @@ describe("InvitePage", () => {
     expect(mockAcceptInvite).not.toHaveBeenCalled();
   });
 
-  it("4. Submits acceptInvite and authenticates user on success", async () => {
+  it("redeems the invitation and sends the new user to sign in", async () => {
     mockVerifyInvite.mockResolvedValueOnce({
       valid: true,
       email: "invited@example.com",
@@ -102,10 +96,7 @@ describe("InvitePage", () => {
     });
     mockAcceptInvite.mockResolvedValueOnce({
       user_id: "u-100",
-      access_token: "acc_token_999",
-      refresh_token: "ref_token_999",
-      token_type: "bearer",
-      expires_in: 900,
+      requires_login: true,
     });
 
     renderInvitePage("valid_token_123");
@@ -128,8 +119,7 @@ describe("InvitePage", () => {
         email: "invited@example.com",
         password: "password123",
       });
-      expect(mockLogin).toHaveBeenCalledWith("acc_token_999", "ref_token_999", 900);
-      expect(screen.getByTestId("dashboard-page")).toBeInTheDocument();
+      expect(screen.getByTestId("login-page")).toBeInTheDocument();
     });
   });
 });

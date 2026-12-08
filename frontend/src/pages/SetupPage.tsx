@@ -7,9 +7,9 @@ import { BrandLogo } from "@/components/brand/BrandLogo";
 import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 
 export function SetupPage() {
-  const api = useMemo(() => createApiClient(window.location.origin, () => null), []);
+  const api = useMemo(() => createApiClient(window.location.origin), []);
   const queryClient = useQueryClient();
-  const login = useAuthStore((s) => s.login);
+  const clearLocalSession = useAuthStore((s) => s.clearLocalSession);
   const navigate = useNavigate();
   const { isLocal, bootstrapTokenRequired } = useDeploymentProfile();
   const hasManuallySelectedAccessMode = useRef(false);
@@ -68,9 +68,9 @@ export function SetupPage() {
         ...(bootstrapTokenRequired && trimmedToken ? { bootstrap_token: trimmedToken } : {}),
       });
 
-      login(res.access_token, res.refresh_token, res.expires_in);
+      clearLocalSession();
       await queryClient.invalidateQueries({ queryKey: ["systemStatus"] });
-      navigate("/");
+      navigate(res.requires_login === false ? "/" : "/login", { replace: true });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Bootstrap failed";
       setError(msg);

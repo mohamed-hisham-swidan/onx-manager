@@ -17,7 +17,13 @@ from app.tasks.base import TaskQueue, TaskStatus
 from app.tasks.definitions.cleanup_task import run_cleanup_task
 from app.tasks.queue import InProcessQueue, TaskModel
 from app.tasks.scheduler import CronJobModel, Scheduler
-from tests.helpers import open_test_client, seed_server
+from tests.helpers import (
+    bootstrap_and_login_owner,
+    build_test_app,
+    login_browser_client,
+    open_test_client,
+    seed_server,
+)
 
 # ---------------------------------------------------------------------------
 # Local test doubles
@@ -383,27 +389,22 @@ async def test_scheduler_preserves_ordinary_exception_and_unrelated_cancellation
 
 
 async def test_scheduler_lockdown_task_allowlist_interval_and_retention(tmp_path: Path) -> None:
-    from app.core.bootstrap_token import bootstrap_token_manager
-
-    token = bootstrap_token_manager.ensure_token(None, initialized=False)
-    async with open_test_client(client_addr=("127.0.0.1", 50001)) as client:
-        boot = await client.post(
-            "/api/v1/setup/bootstrap",
-            json={
-                "username": "owner",
-                "password": "owner-password-123",
-                "access_mode": "GLOBAL",
-                "bootstrap_token": token,
-            },
+    app, _, _, _ = build_test_app()
+    async with (
+        open_test_client(app, client_addr=("127.0.0.1", 50001)) as owner_client,
+        open_test_client(app, client_addr=("127.0.0.1", 50002)) as sa_client,
+    ):
+        await bootstrap_and_login_owner(
+            owner_client,
+            username="owner",
+            password="owner-password-123",
+            access_mode="GLOBAL",
         )
-        owner_token = boot.json()["access_token"]
-        owner_headers = {"Authorization": f"Bearer {owner_token}"}
 
         await seed_server("srv-1", "Alpha", tmp_path / "srv-1")
 
-        sa_create = await client.post(
+        sa_create = await owner_client.post(
             "/api/v1/users/manage",
-            headers=owner_headers,
             json={
                 "username": "srvadmin",
                 "password": "srvadmin-password-123",
@@ -412,16 +413,13 @@ async def test_scheduler_lockdown_task_allowlist_interval_and_retention(tmp_path
             },
         )
         assert sa_create.status_code == 201
-        sa_login = await client.post(
-            "/api/v1/auth/login",
-            json={"username": "srvadmin", "password": "srvadmin-password-123"},
+        await login_browser_client(
+            sa_client, username="srvadmin", password="srvadmin-password-123"
         )
-        sa_headers = {"Authorization": f"Bearer {sa_login.json()['access_token']}"}
 
         # server_admin blocked from scheduling run_cleanup_task (403)
-        r_cleanup = await client.post(
+        r_cleanup = await sa_client.post(
             "/api/v1/schedules",
-            headers=sa_headers,
             json={
                 "cron_expression": "0 0 * * *",
                 "task_name": "run_cleanup_task",
@@ -431,9 +429,8 @@ async def test_scheduler_lockdown_task_allowlist_interval_and_retention(tmp_path
         assert r_cleanup.status_code == 403
 
         # server_admin allowed to schedule run_backup_task for assigned server
-        r_ok = await client.post(
+        r_ok = await sa_client.post(
             "/api/v1/schedules",
-            headers=sa_headers,
             json={
                 "cron_expression": "0 2 * * *",
                 "task_name": "run_backup_task",
@@ -443,9 +440,8 @@ async def test_scheduler_lockdown_task_allowlist_interval_and_retention(tmp_path
         assert r_ok.status_code == 201
 
         # Sub-floor interval rejected (400)
-        r_dos = await client.post(
+        r_dos = await owner_client.post(
             "/api/v1/schedules",
-            headers=owner_headers,
             json={
                 "cron_expression": "interval:0.01s",
                 "task_name": "run_backup_task",
@@ -460,9 +456,8 @@ async def test_scheduler_lockdown_task_allowlist_interval_and_retention(tmp_path
             {"metrics_retention_days": 0},
             {"log_retention_days": -1},
         ):
-            r_ret = await client.post(
+            r_ret = await owner_client.post(
                 "/api/v1/schedules",
-                headers=owner_headers,
                 json={
                     "cron_expression": "0 3 * * *",
                     "task_name": "run_cleanup_task",
@@ -472,9 +467,8 @@ async def test_scheduler_lockdown_task_allowlist_interval_and_retention(tmp_path
             assert r_ret.status_code == 400
 
         # Arbitrary unknown task rejected even for owner (400)
-        r_arb = await client.post(
+        r_arb = await owner_client.post(
             "/api/v1/schedules",
-            headers=owner_headers,
             json={
                 "cron_expression": "0 3 * * *",
                 "task_name": "os.system",

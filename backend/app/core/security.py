@@ -49,7 +49,7 @@ def verify_api_key(api_key: str, hashed: str) -> bool:
 
 
 def generate_api_key() -> str:
-    return "mcs_" + secrets.token_urlsafe(32)
+    return "onx_" + secrets.token_urlsafe(32)
 
 
 def generate_encryption_key() -> bytes:

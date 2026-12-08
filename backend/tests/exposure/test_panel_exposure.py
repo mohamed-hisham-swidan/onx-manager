@@ -61,7 +61,6 @@ from app.modules.exposure.infrastructure.repository import (
 from app.modules.exposure.infrastructure.upnp import UPnPResult
 from app.modules.storage.encryption import build_backup_encryption
 from tests.helpers import (
-    bearer_header,
     open_test_client,
     seed_api_key,
     seed_system_state,
@@ -274,7 +273,7 @@ class TestPanelExposureApi:
     ) -> None:
         await seed_system_state()
         await seed_user("u-owner", "owner", role="owner")
-        owner = bearer_header("u-owner")
+        owner = await seed_api_key("u-owner", ["admin:full", "global:*"])
 
         cf_client = FakeCloudflareClient()
         supervisor = FakeCloudflaredSupervisor()
@@ -348,7 +347,7 @@ class TestPanelExposureApi:
     ) -> None:
         await seed_system_state()
         await seed_user("u-owner", "owner", role="owner")
-        owner = bearer_header("u-owner")
+        owner = await seed_api_key("u-owner", ["admin:full", "global:*"])
 
         sup = FakeCloudflaredSupervisor(quick_url="https://api-quick.trycloudflare.com")
         _patch_cloudflare_boundaries(monkeypatch, FakeCloudflareClient(), sup)
@@ -397,7 +396,7 @@ class TestPanelExposureApi:
     async def test_playit_http_and_port_forward_api(self) -> None:
         await seed_system_state()
         await seed_user("u-owner", "owner", role="owner")
-        owner = bearer_header("u-owner")
+        owner = await seed_api_key("u-owner", ["admin:full", "global:*"])
 
         async with open_test_client() as ac:
             with patch(
@@ -452,7 +451,7 @@ class TestPanelExposureApi:
     async def test_strict_external_port_validation_422(self, bad_port: object) -> None:
         await seed_system_state()
         await seed_user("u-owner", "owner", role="owner")
-        owner = bearer_header("u-owner")
+        owner = await seed_api_key("u-owner", ["admin:full", "global:*"])
 
         async with open_test_client() as ac:
             resp = await ac.put(

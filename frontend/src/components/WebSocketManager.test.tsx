@@ -25,9 +25,6 @@ describe("WebSocketManager", () => {
     subscribeMock.mockClear();
     useAuthStore.setState({
       isAuthenticated: false,
-      accessToken: null,
-      refreshToken: null,
-      getAccessToken: () => null,
     });
   });
 
@@ -43,9 +40,6 @@ describe("WebSocketManager", () => {
   it("renders when authenticated", () => {
     useAuthStore.setState({
       isAuthenticated: true,
-      accessToken: "tok",
-      refreshToken: "rtok",
-      getAccessToken: () => "tok",
     });
     const { container } = renderWS();
     expect(container.innerHTML).toBe("");
@@ -54,9 +48,6 @@ describe("WebSocketManager", () => {
   it("subscribes to server:* when authenticated", () => {
     useAuthStore.setState({
       isAuthenticated: true,
-      accessToken: "tok",
-      refreshToken: "rtok",
-      getAccessToken: () => "tok",
     });
     renderWS();
     expect(subscribeMock).toHaveBeenCalledWith(["server:*"]);

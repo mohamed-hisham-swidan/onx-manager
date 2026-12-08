@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { useAuthStore } from "@/stores/authStore";
 import { useUIStore } from "@/stores/uiStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
-import { createAuthenticatedApi } from "@/services/api";
+import { toast } from "@/stores/toastStore";
 import { Icon } from "@/components/ui/Icon";
 import { BrandLogo } from "@/components/brand/BrandLogo";
 import { ConfigureCredentialsModal } from "@/components/auth/ConfigureCredentialsModal";
@@ -11,7 +11,6 @@ import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 
 export function TopBar() {
   const logout = useAuthStore((s) => s.logout);
-  const refreshToken = useAuthStore((s) => s.refreshToken);
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
 
   const theme = useUIStore((s) => s.theme);
@@ -31,20 +30,29 @@ export function TopBar() {
   const hasSessionAccess = isAuthenticated || isLocalZeroLogin;
 
   const [showCredentialsModal, setShowCredentialsModal] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
 
   const activeOpList = Object.values(operations).filter(
     (op) => op.status === "RUNNING" || op.status === "PREPARING" || op.status === "QUEUED",
   );
   const hasActiveOps = activeOpList.length > 0;
 
-  const handleLogout = useCallback(() => {
-    const api = createAuthenticatedApi();
-    if (refreshToken) {
-      api.logout({ refresh_token: refreshToken }).catch(() => {});
+  const handleLogout = useCallback(async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      await logout();
+      navigate("/login");
+    } catch (err: unknown) {
+      toast(
+        "error",
+        "Logout Failed",
+        err instanceof Error ? err.message : "Unable to sign out right now. Please try again.",
+      );
+    } finally {
+      setLoggingOut(false);
     }
-    logout();
-    navigate("/login");
-  }, [refreshToken, logout, navigate]);
+  }, [loggingOut, logout, navigate]);
 
   const handleToggleSidebar = () => {
     if (typeof window !== "undefined" && window.matchMedia("(min-width: 1024px)").matches) {
@@ -102,7 +110,7 @@ export function TopBar() {
           </button>
 
           {/* Logout / Set Password */}
-          {isLocalZeroLogin && !isAuthenticated ? (
+          {isLocalZeroLogin ? (
             <button
               type="button"
               onClick={() => setShowCredentialsModal(true)}
@@ -112,10 +120,12 @@ export function TopBar() {
             </button>
           ) : (
             <button
-              onClick={handleLogout}
-              className="rounded-lg px-3 py-1.5 text-sm font-medium text-text-secondary transition-colors hover:bg-status-danger-bg hover:text-status-danger cursor-pointer"
+              type="button"
+              onClick={() => void handleLogout()}
+              disabled={loggingOut}
+              className="rounded-lg px-3 py-1.5 text-sm font-medium text-text-secondary transition-colors hover:bg-status-danger-bg hover:text-status-danger disabled:opacity-50 cursor-pointer"
             >
-              Logout
+              {loggingOut ? "Logging out..." : "Logout"}
             </button>
           )}
         </div>

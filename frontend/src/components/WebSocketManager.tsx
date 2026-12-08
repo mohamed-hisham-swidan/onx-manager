@@ -7,7 +7,7 @@ import { useActivityStore, toActivityEvent } from "@/stores/activityStore";
 import { useProvisionProgressStore, toProvisionProgressEvent } from "@/stores/provisionProgressStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import type { OperationEvent } from "@/operations/types";
-import type { MetricsSnapshot } from "@/services/api";
+import { createAuthenticatedApi, type MetricsSnapshot } from "@/services/api";
 import { MAX_POINTS } from "@/server_manager/hooks/useServerMetrics";
 
 const WS_KEY_MAP: Record<string, string[]> = {
@@ -162,13 +162,18 @@ export function WebSocketManager() {
     [setEvents],
   );
 
+  const getTicket = useCallback(async (): Promise<string | null> => {
+    const res = await createAuthenticatedApi().getWsTicket();
+    return res.ticket ?? null;
+  }, []);
+
   const { subscribe } = useWebSocket({
     url: `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/ws`,
+    getTicket,
     onCacheUpdate,
     onEvent,
     onStateSync,
     autoConnect: canConnect,
-    allowAnonymous: isLocalZeroLogin,
   });
 
   useEffect(() => {

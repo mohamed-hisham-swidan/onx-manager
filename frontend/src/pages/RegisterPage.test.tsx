@@ -8,7 +8,6 @@ const mockCreateUser = vi.fn();
 const mockGetSetupStatus = vi.fn();
 const mockVerifyInvite = vi.fn();
 const mockAcceptInvite = vi.fn();
-const mockLogin = vi.fn();
 
 vi.mock("@/services/api", () => ({
   createApiClient: () => ({
@@ -17,11 +16,6 @@ vi.mock("@/services/api", () => ({
     verifyInvite: mockVerifyInvite,
     acceptInvite: mockAcceptInvite,
   }),
-}));
-
-vi.mock("@/stores/authStore", () => ({
-  useAuthStore: (selector: (s: { login: typeof mockLogin }) => unknown) =>
-    selector({ login: mockLogin }),
 }));
 
 function renderRegisterPage(initialRoute = "/register") {
@@ -119,10 +113,7 @@ describe("RegisterPage", () => {
     });
     mockAcceptInvite.mockResolvedValueOnce({
       user_id: "u-3",
-      access_token: "acc_tok",
-      refresh_token: "ref_tok",
-      token_type: "bearer",
-      expires_in: 900,
+      requires_login: true,
     });
 
     renderRegisterPage("/register?token=valid_token_123");
@@ -144,8 +135,7 @@ describe("RegisterPage", () => {
         email: "invited@test.com",
         password: "password123",
       });
-      expect(mockLogin).toHaveBeenCalledWith("acc_tok", "ref_tok", 900);
-      expect(screen.getByTestId("home-page")).toBeInTheDocument();
+      expect(screen.getByTestId("login-page")).toBeInTheDocument();
     });
   });
 });

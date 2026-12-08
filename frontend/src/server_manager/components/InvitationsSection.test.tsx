@@ -19,6 +19,11 @@ vi.mock("@/services/api", () => ({
   }),
 }));
 
+vi.mock("@/stores/authStore", () => ({
+  useAuthStore: (select: (state: { authStatus: "authenticated"; user: null }) => unknown) =>
+    select({ authStatus: "authenticated", user: null }),
+}));
+
 vi.mock("@/stores/toastStore", () => ({
   toast: vi.fn(),
 }));
@@ -78,6 +83,7 @@ describe("InvitationsSection (RBAC v2)", () => {
     mockCreateInvite.mockResolvedValue({
       invite_id: "inv-123",
       token: "mcis_secret_token_123",
+      invite_url: "https://panel.example.test/invite#token=mcis_secret_token_123",
       token_prefix: "mcis_secre",
       email: null,
       role: "viewer",
@@ -315,7 +321,10 @@ describe("InvitationsSection (RBAC v2)", () => {
       fireEvent.keyDown(window, { key: "Escape" });
       expect(screen.getByRole("dialog")).toBeInTheDocument();
 
-      resolveMutation({ token: "tok-123", expires_at: "2026-11-08T00:00:00Z" });
+      resolveMutation({
+        invite_url: "https://panel.example.test/invite#token=tok-123",
+        expires_at: "2026-11-08T00:00:00Z",
+      });
       await waitFor(() => {
         expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
       });

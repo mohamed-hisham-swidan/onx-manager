@@ -258,8 +258,11 @@ route_permissions:
   # auth
   "POST /api/v1/auth/login": {permission: null, status: not-applicable-public}
   "POST /api/v1/auth/refresh": {permission: null, status: not-applicable-public}
-  "POST /api/v1/auth/logout": {permission: null, status: missing, note: "self-service on own session; auth-only is sufficient, no resource permission needed"}
-  "POST /api/v1/auth/api-keys": {permission: "user:write", status: enforced}
+  "POST /api/v1/auth/logout": {permission: null, status: not-applicable-public, note: "idempotent CSRF-protected browser signout; resolves session from access/refresh cookies"}
+  "GET /api/v1/auth/sessions": {permission: null, status: missing, note: "self-service active browser sessions list; auth-only"}
+  "DELETE /api/v1/auth/sessions/{session_id}": {permission: null, status: missing, note: "self-service revoke single own browser session; auth-only"}
+  "POST /api/v1/auth/sessions/revoke-others": {permission: null, status: missing, note: "self-service revoke other own browser sessions; auth-only"}
+  "POST /api/v1/auth/api-keys": {permission: "user:write", status: enforced, note: "issues onx_ API keys only; validates canonical scopes and optional timezone-aware expires_at (max 1y); enforces caller and live-user privilege ceiling; Cache-Control: no-store"}
   "DELETE /api/v1/auth/api-keys/{api_key_id}": {permission: "user:write", status: enforced}
 
   # users
@@ -312,14 +315,14 @@ route_permissions:
   "POST /api/v1/servers/{server_id}/ports": {permission: "server.{id}.exposure", status: enforced, note: "register companion port; validates deny-list and single port per type"}
   "DELETE /api/v1/servers/{server_id}/ports/{port_id}": {permission: "server.{id}.exposure", status: enforced, note: "204 idempotent; deletes registered companion port and removes associated exposure target"}
 
-  "POST /api/v1/setup/bootstrap": {permission: null, status: not-applicable-public, note: "single-use first-run wizard; rejects with 409/400 once instance initialized"}
-  "POST /api/v1/setup/credentials": {permission: "owner", status: enforced, note: "Owner-only via require_owner(); upgrades passwordless local-admin to explicit username + password credentials"}
+  "POST /api/v1/setup/bootstrap": {permission: null, status: not-applicable-public, note: "single-use first-run wizard; exact Origin + X-ONX-Intent CSRF check; returns 201 nonsecret status without session/cookie; rejects with 409 once instance initialized"}
+  "POST /api/v1/setup/credentials": {permission: "owner", status: enforced, note: "Owner-only via require_owner(); upgrades passwordless local-admin to explicit username + password credentials, revokes sessions and local WS, requires explicit login"}
   "PUT /api/v1/setup/access-mode": {permission: "owner", status: enforced, note: "Owner-only via require_owner() — admin:full alone is NOT sufficient; requires owner role or global.* claim"}
 
   # invites
-  "POST /api/v1/invites": {permission: "user:write", status: enforced, note: "invitation issuance gated; handler also enforces owner/admin/server privilege checks on requested roles"}
+  "POST /api/v1/invites": {permission: "user:write", status: enforced, note: "invitation issuance gated; enforces presented-credential and live-user delegation ceiling plus target server permissions; returns canonical invite_url with Cache-Control: no-store"}
   "DELETE /api/v1/invites/{invite_id}": {permission: "user:write", status: enforced, note: "revokes an invitation"}
-  "POST /api/v1/invites/accept": {permission: null, status: not-applicable-public, note: "token-based registration replacing open /users self-registration"}
+  "POST /api/v1/invites/accept": {permission: null, status: not-applicable-public, note: "exact Origin + X-ONX-Intent CSRF check; atomic token consume + user creation; returns nonsecret success requiring explicit login"}
 
   # ── Read (GET) routes ───────────────────────────────────────────────────────
   # Public / no permission needed
@@ -329,7 +332,7 @@ route_permissions:
   "GET /redoc": {permission: null, status: not-applicable-public}
   "GET /.well-known/jwks.json": {permission: null, status: not-applicable-public}
   "GET /health": {permission: null, status: not-applicable-public}
-  "GET /metrics": {permission: null, status: not-applicable-public, note: "Prometheus scrape endpoint; intentionally public but exposes operational gauges"}
+  "GET /metrics": {permission: "admin:full", status: enforced, note: "Prometheus scrape endpoint; Admin or Owner only, no anonymous loopback bypass"}
   "GET /api/v1/servers/available-port": {permission: "server:create", status: enforced, note: "admin/owner port lookup for server creation"}
   "GET /api/v1/software": {permission: null, status: not-applicable-public, note: "static software metadata; auth-only is sufficient"}
   "GET /api/v1/software/{software_type}/versions": {permission: null, status: not-applicable-public, note: "version list; auth-only is sufficient"}
@@ -460,9 +463,10 @@ route_permissions:
 
   # ── WebSocket ───────────────────────────────────────────────────────────────
   # Status verified by code trace (2026-08-09). Evidence:
-  #   - Handshake token check BEFORE accept: app/websocket/endpoint.py
+  #   - Ticket-only handshake check BEFORE accept: app/websocket/endpoint.py
   #   - Per-channel gate at subscribe time: app/websocket/authorization.py
   #   - RESOLVED (Phase 3, commit b98da77/d096f75): plural/singular permission mismatch fixed
   #     (CHANNEL_PATTERNS uses singular permissions server:read, backup:read, plugin:read, user:read),
   #     admin:full bypass added, 3-part channel validation supported.
-  "WS /ws": {permission: null, status: enforced-external, note: "real handshake + subscription-time channel gate; K1/K2 resolved in Phase 3 (b98da77, d096f75, db1889d)"}
+  "POST /api/v1/ws/ticket": {permission: null, status: missing, note: "self-service single-use WebSocket ticket mint; auth-only (same-origin browser session or approved Local Owner; exact Origin + X-ONX-Intent: 1; rejects API keys)"}
+  "WS /ws": {permission: null, status: enforced-external, note: "ticket-only subprotocol handshake (onx.v1 + ticket.<opaque>) + subscription-time channel gate; ADR-0022"}

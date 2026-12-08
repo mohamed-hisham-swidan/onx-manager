@@ -1,16 +1,18 @@
 import { useState, useMemo, type FormEvent } from "react";
-import { useParams, useNavigate, Link } from "react-router-dom";
+import { useLocation, useNavigate, Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { createApiClient } from "@/services/api";
 import { Icon } from "@/components/ui/Icon";
-import { useAuthStore } from "@/stores/authStore";
 import { parseServerDate } from "@/server_manager/utils/format";
 
 export function InvitePage() {
-  const { token = "" } = useParams<{ token: string }>();
+  const location = useLocation();
+  const token = useMemo(() => {
+    const rawHash = location.hash.startsWith("#") ? location.hash.slice(1) : location.hash;
+    return new URLSearchParams(rawHash).get("token")?.trim() ?? "";
+  }, [location.hash]);
   const navigate = useNavigate();
-  const login = useAuthStore((s) => s.login);
-  const api = useMemo(() => createApiClient(window.location.origin, () => null), []);
+  const api = useMemo(() => createApiClient(window.location.origin), []);
 
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -51,7 +53,7 @@ export function InvitePage() {
 
     setSubmitting(true);
     try {
-      const res = await api.acceptInvite({
+      await api.acceptInvite({
         token,
         username: trimmedUsername,
         display_name: trimmedUsername,
@@ -59,8 +61,7 @@ export function InvitePage() {
         ...(boundEmail ? { email: boundEmail } : {}),
       });
 
-      login(res.access_token, res.refresh_token, res.expires_in);
-      navigate("/");
+      navigate("/login?registered=1", { replace: true });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to redeem invitation";
       setSubmitError(msg);

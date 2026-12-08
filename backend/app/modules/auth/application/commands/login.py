@@ -1,20 +1,42 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
+from app.core.authorization import (
+    compute_effective_global_permissions,
+    resolve_primary_role,
+)
 from app.core.command_bus import Command, CommandHandler, CommandResult
 from app.core.event_bus import EventBus
-from app.core.exceptions import AuthenticationError, InvalidCredentialsError
+from app.core.exceptions import InvalidCredentialsError
 from app.core.persistence.unit_of_work import UnitOfWork
-from app.core.security import verify_password
+from app.core.security import hash_password, verify_password
 from app.modules.auth.infrastructure.audit import AuditLogger
 from app.modules.auth.infrastructure.jwt import (
+    ACCESS_TOKEN_TTL,
     create_access_token,
-    create_refresh_token,
 )
-from app.modules.auth.infrastructure.models import RefreshTokenModel
 from app.modules.auth.infrastructure.permissions import PermissionEvaluator
 from app.modules.auth.infrastructure.repository import SQLUserRepository
+from app.modules.auth.infrastructure.sessions import issue_session
+
+_DUMMY_PASSWORD_HASH: str | None = None
+
+
+def _get_dummy_password_hash() -> str:
+    global _DUMMY_PASSWORD_HASH
+    if _DUMMY_PASSWORD_HASH is None:
+        _DUMMY_PASSWORD_HASH = hash_password("onx-login-timing-equalizer-v1")
+    return _DUMMY_PASSWORD_HASH
+
+
+def _ensure_utc(dt: datetime | None) -> datetime:
+    if dt is None:
+        return datetime.now(UTC)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 class LoginCommand(Command):
@@ -22,6 +44,10 @@ class LoginCommand(Command):
     email: str | None = None
     password: str
     ip_address: str = ""
+    user_agent: str | None = None
+    remember_me: bool = False
+    device_label: str | None = None
+    now: datetime | None = None
 
 
 class LoginHandler(CommandHandler[LoginCommand]):
@@ -30,31 +56,48 @@ class LoginHandler(CommandHandler[LoginCommand]):
         self._perm_evaluator = PermissionEvaluator()
 
     async def handle(self, command: LoginCommand) -> CommandResult:
+        now_utc = _ensure_utc(command.now)
         identifier = (command.username or command.email or "").strip()
-        if not identifier:
-            raise InvalidCredentialsError()
 
         async with UnitOfWork(self._event_bus) as uow:
             repo = SQLUserRepository(uow.session)
-            user = await repo.get_by_identifier(identifier)
+            user = await repo.get_by_identifier(identifier) if identifier else None
+
+            failure_reason: str | None = None
+            target_hash = _get_dummy_password_hash()
             if user is None:
-                raise InvalidCredentialsError()
-            if not user.is_active:
-                raise AuthenticationError("Account is deactivated")
-            if not user.password_hash or user.password_hash.startswith("!"):
-                raise InvalidCredentialsError()
-            if not verify_password(command.password, user.password_hash):
+                failure_reason = "invalid_credentials"
+            elif not user.is_active:
+                failure_reason = "account_inactive"
+            elif not user.password_hash or user.password_hash.startswith("!"):
+                failure_reason = "passwordless_account"
+            else:
+                target_hash = user.password_hash
+
+            # Exactly one Argon2id verification at the same configured cost on every path.
+            password_matches = verify_password(command.password, target_hash)
+            if failure_reason is not None or not password_matches:
+                reason = failure_reason or "invalid_credentials"
+                audit = AuditLogger(uow.session)
+                await audit.log(
+                    action="auth.login.failed",
+                    actor_type="user" if user is not None else "anonymous",
+                    actor_id=str(user.user_id) if user is not None else "unknown",
+                    resource_type="session",
+                    resource_id=str(user.user_id) if user is not None else "unknown",
+                    outcome="failure",
+                    new_value=json.dumps({"reason": reason}),
+                    ip_address=command.ip_address or None,
+                    user_agent=command.user_agent,
+                )
+                await uow.commit()
                 raise InvalidCredentialsError()
 
+            assert user is not None
             user.record_login(ip_address=command.ip_address)
             await repo.save(user)
             for event in user.collect_events():
                 uow.add_event(event)
-
-            from app.core.authorization import (
-                compute_effective_global_permissions,
-                resolve_primary_role,
-            )
 
             primary_role = resolve_primary_role([r.name for r in user.roles])
             user_perms = compute_effective_global_permissions(
@@ -62,23 +105,24 @@ class LoginHandler(CommandHandler[LoginCommand]):
                 denied_permissions=user.denied_permissions,
             )
             scope = ",".join(user_perms)
+
+            auth_session, raw_refresh_token = await issue_session(
+                uow.session,
+                str(user.user_id),
+                remember_me=bool(command.remember_me),
+                device_label=command.device_label,
+                now=now_utc,
+            )
+
             access_token = create_access_token(
                 user_id=str(user.user_id),
                 roles=[primary_role],
                 permissions=user_perms,
                 scope=scope,
+                ttl_seconds=ACCESS_TOKEN_TTL,
+                session_id=auth_session.id,
+                now_ts=int(now_utc.timestamp()),
             )
-            refresh_token = create_refresh_token()
-            from datetime import timedelta
-
-            from app.core.security import hash_api_key
-
-            rt_model = RefreshTokenModel(
-                user_id=str(user.user_id),
-                token_hash=hash_api_key(refresh_token),
-                expires_at=datetime.now(UTC) + timedelta(days=7),
-            )
-            uow.session.add(rt_model)
 
             audit = AuditLogger(uow.session)
             await audit.log(
@@ -86,9 +130,11 @@ class LoginHandler(CommandHandler[LoginCommand]):
                 actor_type="user",
                 actor_id=str(user.user_id),
                 resource_type="session",
-                resource_id=str(user.user_id),
+                resource_id=auth_session.id,
                 outcome="success",
+                new_value=json.dumps({"remember_me": bool(auth_session.remember_me)}),
                 ip_address=command.ip_address or None,
+                user_agent=command.user_agent,
             )
 
             await uow.commit()
@@ -97,13 +143,14 @@ class LoginHandler(CommandHandler[LoginCommand]):
             success=True,
             data={
                 "access_token": access_token,
-                "refresh_token": refresh_token,
-                "token_type": "bearer",
-                "expires_in": 900,
+                "refresh_token": raw_refresh_token,
+                "session_id": auth_session.id,
                 "user_id": str(user.user_id),
                 "username": user.username,
                 "display_name": user.display_name,
-                "roles": [primary_role],
-                "permissions": user_perms,
+                "remember_me": bool(auth_session.remember_me),
+                "expires_in": ACCESS_TOKEN_TTL,
+                "idle_expires_at": auth_session.idle_expires_at,
+                "absolute_expires_at": auth_session.absolute_expires_at,
             },
         )

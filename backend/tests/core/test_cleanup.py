@@ -45,7 +45,7 @@ from app.modules.shared.value_objects import PluginVersion
 from app.tasks.base import TaskQueue, TaskStatus
 from app.tasks.definitions.cleanup_task import run_cleanup_task
 from app.tasks.scheduler import CronJobModel, Scheduler
-from tests.helpers import bearer_header, open_test_client
+from tests.helpers import open_test_client, seed_principal_api_key, seed_user
 
 # ── Cleanup task & idempotent cron registration ─────────────────────────────
 
@@ -128,6 +128,84 @@ class TestCleanupTaskAndCron:
         finally:
             await scheduler.stop()
 
+    async def test_cleanup_retains_consumed_session_tokens_until_family_absolute_expiry(
+        self,
+    ) -> None:
+        from datetime import timedelta
+
+        from app.modules.auth.infrastructure.models import AuthSessionModel, RefreshTokenModel
+        from app.modules.auth.infrastructure.sessions import (
+            RotationOutcome,
+            issue_session,
+            rotate_session,
+        )
+
+        await seed_user("u-clean", "cleanuser", role="viewer")
+        now = datetime.now(UTC)
+
+        assert database._session_factory is not None
+        async with database._session_factory() as sess:
+            live_sess, live_tok = await issue_session(
+                sess, "u-clean", remember_me=False, device_label="Live", now=now
+            )
+            rot = await rotate_session(sess, live_tok, now=now + timedelta(minutes=1))
+            assert rot.outcome == RotationOutcome.ROTATED
+            live_sid = live_sess.id
+
+            expired_sess, expired_tok = await issue_session(
+                sess,
+                "u-clean",
+                remember_me=False,
+                device_label="Expired",
+                now=now - timedelta(days=2),
+            )
+            expired_sid = expired_sess.id
+            await sess.commit()
+
+        counts = await run_cleanup_task(
+            {
+                "cleanup_logs": False,
+                "cleanup_idempotency": False,
+                "cleanup_events": False,
+                "cleanup_task_queue": False,
+                "cleanup_metrics": False,
+                "cleanup_refresh_tokens": True,
+            }
+        )
+        assert counts["refresh_tokens_deleted"] == 1
+
+        async with database._session_factory() as sess:
+            # Expired family & its token are removed
+            assert await sess.get(AuthSessionModel, expired_sid) is None
+            exp_rows = (
+                (
+                    await sess.execute(
+                        select(RefreshTokenModel).where(RefreshTokenModel.session_id == expired_sid)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert exp_rows == []
+
+            # Live family's consumed + active tokens survive until absolute_expires_at
+            assert await sess.get(AuthSessionModel, live_sid) is not None
+            live_rows = (
+                (
+                    await sess.execute(
+                        select(RefreshTokenModel).where(RefreshTokenModel.session_id == live_sid)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(live_rows) == 2
+            assert any(r.consumed_at is not None for r in live_rows)
+            # Reuse detection still works against retained consumed evidence
+            reuse = await rotate_session(sess, live_tok, now=now + timedelta(minutes=2))
+            assert reuse.outcome == RotationOutcome.REUSE
+            await sess.commit()
+
 
 # ── CommandBus, QueryBus, EventBus & full pipeline ──────────────────────────
 
@@ -197,6 +275,18 @@ class TestBusesAndPipeline:
         query_bus.add_middleware(_QM("q2"))
         assert await query_bus.ask(_EchoQuery(item_id="abc")) == {"id": "abc"}
         assert q_order == ["q1", "q2"]
+
+    async def test_command_dispatch_redacts_unexpected_failure(self, command_bus, caplog) -> None:
+        class FailingCommand(CommandHandler[_EchoCmd]):
+            async def handle(self, command: _EchoCmd) -> CommandResult:
+                raise RuntimeError(command.value)
+
+        command_bus.register(_EchoCmd, FailingCommand())
+        error = await command_bus.send(_EchoCmd(value="private-test-credential"))
+
+        assert error.error_code == "UNEXPECTED_ERROR"
+        assert "private-test-credential" not in (error.error or "")
+        assert "private-test-credential" not in caplog.text
 
     async def test_event_bus_priority_tiers_unsubscribe_and_dlq(self, event_bus: EventBus) -> None:
         tier_order: list[str] = []
@@ -404,10 +494,35 @@ class TestUnitOfWork:
         uow = UnitOfWork(event_bus=bus)
         uow.add_event(DomainEvent(event_type="event.fail"))
         uow.add_event(DomainEvent(event_type="event.ok"))
-        with pytest.raises(RuntimeError, match="publish failed"):
-            await uow.commit()
+        await uow.commit()
+        await uow.commit()
         assert seen == ["event.fail", "event.ok"]
-        assert uow._events == []
+        assert [entry.event.event_type for entry in bus.dead_letter_queue] == ["event.fail"]
+
+        # Durable DB commit survives post-commit publish error without rolling back
+        from app.modules.auth.infrastructure.models import SystemStateModel
+
+        bus2 = EventBus()
+
+        async def _always_boom(_ev: DomainEvent) -> None:
+            raise RuntimeError("subscriber crashed")
+
+        bus2.publish = _always_boom  # type: ignore[method-assign]
+        async with UnitOfWork(event_bus=bus2) as live_uow:
+            live_uow.session.add(
+                SystemStateModel(
+                    id="uow-durable",
+                    initialized=True,
+                    access_mode="GLOBAL",
+                    password_configured=True,
+                )
+            )
+            live_uow.add_event(DomainEvent(event_type="post.commit.boom"))
+
+        assert [entry.event.event_type for entry in bus2.dead_letter_queue] == ["post.commit.boom"]
+        async with database.session_factory() as verify_sess:
+            persisted = await verify_sess.get(SystemStateModel, "uow-durable")
+            assert persisted is not None and persisted.access_mode == "GLOBAL"
 
     async def test_defer_cleanup_lifo_mixed_sync_async_and_exception_suppression(self) -> None:
         uow = UnitOfWork()
@@ -633,7 +748,7 @@ class TestSettingsPersistenceAndLogLifecycle:
         assert inst.timeout_seconds == 150.0
 
         async with open_test_client() as client:
-            no_perm = bearer_header("u-noperm", roles=[], permissions=[])
+            no_perm = await seed_principal_api_key("u-noperm", role="viewer", permissions=[])
             assert (await client.get("/api/v1/settings", headers=no_perm)).status_code == 403
             assert (
                 await client.patch(
@@ -641,7 +756,9 @@ class TestSettingsPersistenceAndLogLifecycle:
                 )
             ).status_code == 403
 
-            admin = bearer_header("u-admin", roles=["admin"], permissions=["admin:full"])
+            admin = await seed_principal_api_key(
+                "u-admin", role="admin", permissions=["admin:full"]
+            )
             res_get = await client.get("/api/v1/settings", headers=admin)
             assert res_get.status_code == 200
             data = res_get.json()

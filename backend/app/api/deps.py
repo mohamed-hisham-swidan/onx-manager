@@ -1,10 +1,10 @@
 import logging
 
-from fastapi import Depends, Header, HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth_utils import resolve_bearer_token
+from app.core.auth_utils import authenticate_request, store_auth_context_on_request
 from app.core.authorization import (
     authorize_server_action,
     is_admin_or_owner_context,
@@ -14,7 +14,7 @@ from app.core.authorization import (
 from app.core.command_bus import CommandBus
 from app.core.config import AppSettings, ConfigFactory
 from app.core.event_bus import EventBus
-from app.core.exceptions import PermissionDenied
+from app.core.exceptions import AuthenticationError, PermissionDenied
 from app.core.persistence.db import get_db
 from app.core.query_bus import QueryBus
 from app.modules.storage.base import StorageBackend
@@ -84,39 +84,34 @@ def get_optional_event_bus() -> EventBus | None:
 
 
 async def get_current_user(
-    request: Request = None,
+    request: Request,
     db: AsyncSession = Depends(get_db),  # noqa: B008
-    authorization: str = Header(default=""),
 ) -> dict:
-    if not authorization:
-        if request is not None:
-            from app.core.local_auth import resolve_local_auto_auth
+    existing = getattr(request.state, "auth_context", None)
+    if isinstance(existing, dict) and existing.get("db_resolved"):
+        return existing
 
-            client_host = request.client.host if request.client else None
-            local_claims = await resolve_local_auto_auth(client_host, request.headers, db)
-            if local_claims is not None:
-                return local_claims
-        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
-    if not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
-    token = authorization.removeprefix("Bearer ")
-    if not token:
-        raise HTTPException(status_code=401, detail="Empty token")
     try:
-        return await resolve_bearer_token(token, db)
+        ctx = await authenticate_request(request, db)
+    except PermissionDenied:
+        raise
+    except AuthenticationError as e:
+        raise HTTPException(status_code=401, detail=e.message) from e
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Unexpected error resolving bearer token: %s", e, exc_info=True)
+        logger.error("Authentication lookup failed: error_type=%s", type(e).__name__)
         raise HTTPException(status_code=401, detail="Authentication failed") from e
+
+    store_auth_context_on_request(request, ctx)
+    return ctx
 
 
 def require_permission(permission: str):
-    """FastAPI dependency factory: require a permission from the caller's token claims.
+    """Require a permission from the live authority of the presented credential.
 
-    `admin:full` always satisfies the check. Missing or expired tokens are
-    rejected by the underlying `get_current_user` (401); an authenticated
-    caller without the required permission gets a `PermissionDenied` (403).
+    `admin:full` satisfies the check. Reject missing or expired credentials
+    with 401 and insufficient permissions with 403.
     """
 
     async def _check(current_user: dict = Depends(get_current_user)) -> dict:  # noqa: B008
@@ -129,7 +124,7 @@ def require_permission(permission: str):
 
 
 def require_marketplace_access(permission: str = "plugin:manage"):
-    """FastAPI dependency factory: allow plugin admins OR assigned server_admins without plugins denied."""
+    """Allow plugin admins and server admins whose plugin capability is not denied."""
 
     async def _check(current_user: dict = Depends(get_current_user)) -> dict:  # noqa: B008
         permissions = current_user.get("permissions", [])

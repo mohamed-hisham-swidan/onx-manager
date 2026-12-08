@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import contextlib
 import logging
-import time
 import uuid
 from typing import Any
 
@@ -14,8 +14,11 @@ from app.core.authorization import (
     load_user_auth_context,
     load_user_model_with_roles,
 )
-from app.modules.auth.infrastructure.jwt import verify_access_token
-from app.websocket.authentication import WSAuthenticator
+from app.websocket.authentication import (
+    WS_AUTH_EXPIRED_CLOSE_CODE,
+    WS_AUTH_EXPIRED_CLOSE_REASON,
+    WSAuthenticator,
+)
 from app.websocket.authorization import MAX_CHANNELS_PER_CONNECTION, ChannelAuthorizer
 from app.websocket.buffer import OfflineMessageBuffer
 from app.websocket.manager import ConnectionRegistry
@@ -40,22 +43,27 @@ class WSConnectionHandler:
         self._buffer = buffer
         self._rate_limiter = rate_limiter
 
-    async def handle(self, ws: WebSocket, token: str, user_id: str, permissions: set[str]) -> None:
+    async def handle(
+        self,
+        ws: WebSocket,
+        user_id: str,
+        permissions: set[str],
+        *,
+        sid: str | None = None,
+        auth_expires_at: float | None = None,
+        is_local: bool = False,
+    ) -> None:
         connection_id = uuid.uuid4().hex
 
         await self._registry.register(connection_id, ws)
         await self._registry.link_user(user_id, connection_id)
-        initial_expires_at = time.time() + 3600
-        if token == "local_zero_login" or not token:
-            initial_expires_at = time.time() + 86400 * 365
-        else:
-            try:
-                claims = verify_access_token(token)
-                if "exp" in claims:
-                    initial_expires_at = float(claims["exp"])
-            except Exception:
-                pass
-        self._authenticator.register_connection(connection_id, user_id, token, initial_expires_at)
+        self._authenticator.register_connection(
+            connection_id,
+            user_id,
+            sid=sid,
+            auth_expires_at=auth_expires_at,
+            is_local=is_local,
+        )
         self._authorizer.set_permissions(user_id, permissions)
 
         try:
@@ -63,6 +71,15 @@ class WSConnectionHandler:
 
             while True:
                 raw = await ws.receive_text()
+
+                if self._authenticator.is_auth_expired(connection_id):
+                    await self._send_json(ws, MessageSerializer.auth_expired_message().to_dict())
+                    with contextlib.suppress(Exception):
+                        await ws.close(
+                            code=WS_AUTH_EXPIRED_CLOSE_CODE,
+                            reason=WS_AUTH_EXPIRED_CLOSE_REASON,
+                        )
+                    break
 
                 self._authenticator.update_activity(connection_id)
 
@@ -91,19 +108,12 @@ class WSConnectionHandler:
                     )
                     continue
 
-                if (
-                    self._authenticator.is_token_expired(connection_id)
-                    and data.get("type") != "refresh_token"
-                ):
-                    await self._send_json(ws, MessageSerializer.auth_expired_message().to_dict())
-                    continue
-
                 await self._handle_message(ws, connection_id, user_id, data)
 
         except WebSocketDisconnect:
             pass
-        except Exception as e:
-            logger.warning("WS handler error: %s", str(e))
+        except Exception as exc:
+            logger.warning("WS handler error: error_type=%s", type(exc).__name__)
         finally:
             self._authenticator.remove_connection(connection_id)
             await self._registry.deregister(connection_id)
@@ -216,60 +226,6 @@ class WSConnectionHandler:
                 # Decision 3: mirror removal so an explicitly-left channel is
                 # never buffered for this user while offline.
                 await self._registry.unbind_user_channel(user_id, channel)
-
-        elif msg_type == "refresh_token":
-            new_token = data.get("token", "")
-            if not new_token:
-                await self._send_json(
-                    ws,
-                    MessageSerializer.error_message(
-                        "INVALID_PAYLOAD", "token is required"
-                    ).to_dict(),
-                )
-                return
-            try:
-                claims = verify_access_token(new_token)
-            except Exception as e:
-                await self._send_json(
-                    ws,
-                    MessageSerializer.error_message("INVALID_TOKEN", str(e)).to_dict(),
-                )
-                return
-
-            token_sub = str(claims.get("sub", ""))
-            if token_sub != user_id or (data.get("sub") and str(data.get("sub")) != user_id):
-                await self._send_json(
-                    ws,
-                    MessageSerializer.error_message(
-                        "FORBIDDEN", "Token subject mismatch"
-                    ).to_dict(),
-                )
-                return
-
-            new_permissions = set(claims.get("permissions", []))
-            self._authorizer.set_permissions(user_id, new_permissions)
-            live_ctx = await self._refresh_user_context_from_db(
-                user_id, fallback_permissions=new_permissions
-            )
-            if live_ctx is not None and (
-                live_ctx.get("db_error") or not live_ctx.get("is_active", True)
-            ):
-                await self._send_json(
-                    ws,
-                    MessageSerializer.error_message(
-                        "PERMISSION_DENIED",
-                        "Authorization check failed"
-                        if live_ctx.get("db_error")
-                        else "User account is inactive or deleted",
-                    ).to_dict(),
-                )
-                if not live_ctx.get("db_error"):
-                    await ws.close(
-                        code=status.WS_1008_POLICY_VIOLATION, reason="Account disabled"
-                    )
-                return
-            expires_at = float(claims.get("exp", time.time() + 3600))
-            self._authenticator.refresh_token(connection_id, new_token, expires_at)
 
         elif msg_type == "exec_input":
             target_type = str(data.get("target_type", "server"))
@@ -529,7 +485,7 @@ class WSConnectionHandler:
             )
 
     async def _refresh_user_context_from_db(
-        self, user_id: str, *, fallback_permissions: set[str] | None = None
+        self, user_id: str
     ) -> dict[str, Any] | None:
         from app.core.persistence.db import database
 
@@ -542,8 +498,6 @@ class WSConnectionHandler:
                     if await database_has_users(db):
                         self._authorizer.clear_user(user_id)
                         return {"user_id": user_id, "is_active": False, "permissions": []}
-                    if fallback_permissions is not None:
-                        self._authorizer.set_permissions(user_id, fallback_permissions)
                     return None
                 if not user_model.is_active:
                     self._authorizer.clear_user(user_id)
@@ -553,7 +507,9 @@ class WSConnectionHandler:
                 return live_ctx
         except Exception as exc:
             logger.warning(
-                "WS DB context refresh failed for user %s: %s", user_id, exc
+                "WS DB context refresh failed for user %s: error_type=%s",
+                user_id,
+                type(exc).__name__,
             )
             err_ctx: dict[str, Any] = {
                 "user_id": user_id,

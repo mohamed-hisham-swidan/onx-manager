@@ -6,6 +6,7 @@ import { ServerExposurePage } from "./ServerExposurePage";
 import { ServerDetailPage } from "./ServerDetailPage";
 import { ServerShell } from "@/layouts/ServerShell";
 import { queryKeys } from "@/services/queryClient";
+import { useAuthStore } from "@/stores/authStore";
 import type {
   ServerExposureResponse,
   AgentStatusResponse,
@@ -1088,6 +1089,17 @@ describe("ServerExposurePage", () => {
 
   describe("Password gate in passwordless local mode", () => {
     it("shows passwordless local security notice, gates enabling exposure behind username+password setup, and retries exposure after saving credentials", async () => {
+      const login = vi.spyOn(useAuthStore.getState(), "login").mockResolvedValue({
+        authenticated: true,
+        session_id: "session-1",
+        user_id: "user-1",
+        username: "localowner",
+        display_name: "localowner",
+        remember_me: false,
+        expires_in: 900,
+        idle_expires_at: "2026-12-08T12:00:00Z",
+        absolute_expires_at: "2026-12-09T00:00:00Z",
+      });
       mockGetSetupStatus.mockResolvedValue({
         initialized: true,
         access_mode: "LOCAL",
@@ -1108,10 +1120,7 @@ describe("ServerExposurePage", () => {
           auth_mode: "jwt",
         });
         return {
-          access_token: "new-jwt-token",
-          refresh_token: "new-refresh-token",
-          token_type: "bearer",
-          expires_in: 3600,
+          requires_login: true,
           user_id: "user-1",
           username: "localowner",
           email: null,
@@ -1172,6 +1181,8 @@ describe("ServerExposurePage", () => {
           desired_state: "ENABLED",
         });
       });
+      expect(login).toHaveBeenCalledWith({ username: "localowner", password: "StrongPass123!" });
+      login.mockRestore();
     });
 
     it("opens ConfigureCredentialsModal when backend rejects exposure with PASSWORD_REQUIRED_FOR_EXPOSURE", async () => {

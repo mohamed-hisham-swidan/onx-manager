@@ -14,8 +14,8 @@ vi.mock("@/services/api", () => ({
 }));
 
 vi.mock("@/stores/authStore", () => ({
-  useAuthStore: (selector: (s: { accessToken: string | null }) => unknown) =>
-    selector({ accessToken: "fake.token.sig" }),
+  useAuthStore: (selector: (s: { authStatus: "authenticated"; user: null }) => unknown) =>
+    selector({ authStatus: "authenticated", user: null }),
 }));
 
 function renderPermissions(user: CurrentUserResponse) {

@@ -209,17 +209,38 @@ export interface LoginRequest {
   username: string;
   password: string;
   email?: string;
+  remember_me?: boolean;
+  device_label?: string | null;
 }
 
 export interface LoginResponse {
-  access_token: string;
-  refresh_token: string;
-  token_type: string;
+  authenticated: boolean;
+  session_id: string;
+  user_id: string;
+  username: string;
+  display_name: string;
+  remember_me: boolean;
   expires_in: number;
+  idle_expires_at: string;
+  absolute_expires_at: string;
 }
 
-export interface RefreshTokenRequest {
-  refresh_token: string;
+export interface RefreshResponse {
+  authenticated: boolean;
+  session_id: string;
+  remember_me: boolean;
+  expires_in: number;
+  idle_expires_at: string;
+  absolute_expires_at: string;
+}
+
+export interface LogoutResponse {
+  authenticated: boolean;
+  logged_out: boolean;
+}
+
+export interface WSTicketResponse {
+  ticket: string;
 }
 
 export interface ApiKeyCreateRequest {
@@ -476,12 +497,25 @@ export interface ConfigureCredentialsRequest {
 export interface BootstrapResponse {
   success: boolean;
   message: string;
+  initialized: boolean;
   user_id: string;
-  username?: string;
-  access_token: string;
-  refresh_token: string;
-  token_type: string;
-  expires_in: number;
+  username: string;
+  display_name: string;
+  access_mode: string;
+  password_configured: boolean;
+  requires_login: boolean;
+}
+
+export interface ConfigureCredentialsResponse {
+  success: boolean;
+  message: string;
+  initialized: boolean;
+  user_id: string;
+  username: string;
+  display_name: string;
+  password_configured: boolean;
+  requires_login: boolean;
+  revoked_sessions: number;
 }
 
 export interface CurrentUserResponse {
@@ -520,6 +554,7 @@ export interface CreateInviteResponse {
   invite_id: string;
   token: string;
   token_prefix: string;
+  invite_url: string | null;
   email: string | null;
   role?: CanonicalRole | string;
   global_role: string;
@@ -548,11 +583,12 @@ export interface AcceptInviteRequest {
 }
 
 export interface AcceptInviteResponse {
+  success: boolean;
+  message: string;
   user_id: string;
-  access_token: string;
-  refresh_token: string;
-  token_type: string;
-  expires_in: number;
+  username: string;
+  display_name: string;
+  requires_login: boolean;
 }
 
 export interface InvitationItem {

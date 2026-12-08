@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// WebSocket Client with Auto-Reconnect & Exponential Backoff
+// WebSocket Client with Auto-Reconnect, Single-Use Tickets & Exponential Backoff
 // ---------------------------------------------------------------------------
 
 import { ChannelManager, extractChannelFromErrorMessage } from "./channels";
@@ -13,11 +13,13 @@ import type {
   WSEventHandlers,
   WSErrorMessage,
 } from "./types";
-import { ChannelStatus as CH, ConnectionState as CS } from "./types";
+import { ConnectionState as CS } from "./types";
 
 const DEFAULT_BASE_DELAY = 1000;
 const DEFAULT_MAX_DELAY = 30000;
 const DEFAULT_MAX_RETRIES = 10;
+
+const WS_APP_PROTOCOL = "onx.v1";
 
 // Per-channel rejected resubscribe backoff (distinct from transport reconnect).
 const CHANNEL_RETRY_MAX = 3;
@@ -32,6 +34,8 @@ export class WSClient {
   private _retryTimer: ReturnType<typeof setTimeout> | null = null;
   private _pingTimer: ReturnType<typeof setInterval> | null = null;
   private _destroyed = false;
+  private _connecting = false;
+  private _connectGeneration = 0;
   private _messageQueue: ClientMessage[] = [];
 
   private _onMessage: MessageHandler | null = null;
@@ -68,34 +72,57 @@ export class WSClient {
     return this._state === CS.CONNECTED;
   }
 
-  private _getToken(): string | null {
-    if (typeof this._config.token === "function") {
-      return this._config.token();
-    }
-    return this._config.token;
-  }
-
   connect(): void {
-    if (this._destroyed) return;
-    if (this._ws && (this._ws.readyState === WebSocket.OPEN || this._ws.readyState === WebSocket.CONNECTING)) {
+    if (this._destroyed || this._connecting) return;
+    if (
+      this._ws &&
+      (this._ws.readyState === WebSocket.OPEN || this._ws.readyState === WebSocket.CONNECTING)
+    ) {
       return;
     }
 
-    const token = this._getToken();
-    if (!token && !this._config.allowAnonymous) {
-      this._setState(CS.DISCONNECTED);
-      return;
-    }
-
+    const attemptGen = ++this._connectGeneration;
+    this._connecting = true;
     this._setState(CS.CONNECTING);
 
-    const url = token
-      ? `${this._config.url}?token=${encodeURIComponent(token)}`
-      : this._config.url;
-    this._ws = new WebSocket(url);
-    this._ws.binaryType = "arraybuffer";
+    void this._connectWithTicket(attemptGen);
+  }
 
-    this._ws.onopen = () => {
+  private async _connectWithTicket(attemptGen: number): Promise<void> {
+    let ticket: string | null = null;
+    try {
+      ticket = await this._config.getTicket();
+    } catch {
+      if (this._destroyed || attemptGen !== this._connectGeneration) {
+        return;
+      }
+      this._connecting = false;
+      this._setState(CS.DISCONNECTED);
+      this._onError?.(new Error("WebSocket ticket request failed"));
+      this._scheduleReconnect();
+      return;
+    }
+
+    // Fence detached/disconnected attempts before constructing socket.
+    if (this._destroyed || attemptGen !== this._connectGeneration) {
+      return;
+    }
+
+    const trimmedTicket = typeof ticket === "string" ? ticket.trim() : "";
+    if (!trimmedTicket) {
+      this._connecting = false;
+      this._setState(CS.DISCONNECTED);
+      this._scheduleReconnect();
+      return;
+    }
+
+    const ws = new WebSocket(this._config.url, [WS_APP_PROTOCOL, `ticket.${trimmedTicket}`]);
+    ws.binaryType = "arraybuffer";
+    this._ws = ws;
+    this._connecting = false;
+
+    ws.onopen = () => {
+      if (this._destroyed || this._ws !== ws) return;
       this._retryCount = 0;
       this._setState(CS.CONNECTED);
       this._flushQueue();
@@ -103,7 +130,9 @@ export class WSClient {
       this._resubscribe();
     };
 
-    this._ws.onclose = () => {
+    ws.onclose = () => {
+      if (this._destroyed || this._ws !== ws) return;
+      this._ws = null;
       this._stopPing();
       if (this._state === CS.CONNECTED) {
         this._setState(CS.RECONNECTING);
@@ -113,11 +142,13 @@ export class WSClient {
       this._scheduleReconnect();
     };
 
-    this._ws.onerror = () => {
+    ws.onerror = () => {
+      if (this._destroyed || this._ws !== ws) return;
       this._onError?.(new Error("WebSocket connection error"));
     };
 
-    this._ws.onmessage = (event: MessageEvent) => {
+    ws.onmessage = (event: MessageEvent) => {
+      if (this._destroyed || this._ws !== ws) return;
       try {
         const data = typeof event.data === "string" ? event.data : new TextDecoder().decode(event.data);
         const message: ServerMessage = JSON.parse(data);
@@ -130,13 +161,19 @@ export class WSClient {
 
   disconnect(): void {
     this._destroyed = true;
+    this._connectGeneration++;
+    this._connecting = false;
     this._stopPing();
     this._clearRetry();
     this._clearAllChannelRetries();
     if (this._ws) {
-      this._ws.onclose = null;
-      this._ws.close(1000, "Client disconnect");
+      const ws = this._ws;
       this._ws = null;
+      ws.onopen = null;
+      ws.onclose = null;
+      ws.onerror = null;
+      ws.onmessage = null;
+      ws.close(1000, "Client disconnect");
     }
     this._setState(CS.DISCONNECTED);
   }
@@ -180,22 +217,6 @@ export class WSClient {
       target_type: targetType,
       input,
     });
-  }
-
-  refreshToken(token: string, sub: string): void {
-    if (typeof this._config.token !== "function") {
-      this._config.token = token;
-    }
-    this.send({ type: "refresh_token", token, sub });
-    // New credentials give previously-rejected channels a fresh chance:
-    // reset their retry counts and re-request each subscription.
-    for (const state of Object.values(this.channels.getAllChannelStates())) {
-      if (state.status === CH.REJECTED) {
-        this.channels.resetRetryCount(state.channel);
-        this._clearChannelRetry(state.channel);
-        this.send({ type: "subscribe", channels: [state.channel] });
-      }
-    }
   }
 
   ping(): void {
@@ -258,7 +279,7 @@ export class WSClient {
    * Schedules a bounded resubscribe attempt for a single rejected channel.
    * Independent per channel: rejecting channel A never affects channel B's
    * timer or retry count. After CHANNEL_RETRY_MAX rejections the channel
-   * settles as REJECTED permanently (until refreshToken resets it).
+   * settles as REJECTED permanently until reconnect.
    */
   private _scheduleChannelRetry(channel: string): void {
     const state = this.channels.getChannelState(channel);
@@ -336,8 +357,9 @@ export class WSClient {
   private _scheduleReconnect(): void {
     if (this._destroyed) return;
     if (!this._config.autoReconnect) return;
-    if (this._retryCount >= (this._config.maxRetries ?? DEFAULT_MAX_RETRIES)) {
-      this._onError?.(new Error(`Max reconnection attempts reached (${this._config.maxRetries})`));
+    const maxRetries = this._config.maxRetries ?? DEFAULT_MAX_RETRIES;
+    if (this._retryCount >= maxRetries) {
+      this._onError?.(new Error(`Max reconnection attempts reached (${maxRetries})`));
       return;
     }
 
@@ -347,7 +369,9 @@ export class WSClient {
     );
     this._retryCount++;
 
+    this._clearRetry();
     this._retryTimer = setTimeout(() => {
+      this._retryTimer = null;
       if (!this._destroyed) {
         this.connect();
       }

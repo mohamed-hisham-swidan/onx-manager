@@ -23,7 +23,6 @@ from app.core.exceptions import (
     UntrustedDownloadHostError,
 )
 from app.core.persistence.db import database
-from app.modules.auth.infrastructure.jwt import create_access_token
 from app.modules.plugin.application.commands.install_modrinth_plugin import (
     InstallModrinthPluginCommand,
     InstallModrinthPluginHandler,
@@ -507,11 +506,13 @@ class TestModrinthProvider:
                 await provider.download(CDN)
 
     async def test_marketplace_router_returns_404(self) -> None:
+        from tests.helpers import seed_principal_api_key
+
         app, _, _, _ = build_test_app()
-        token = create_access_token(
-            user_id="test",
-            roles=["admin", "owner"],
-            permissions=["admin:full", "plugin:manage", "global.settings"],
+        headers = await seed_principal_api_key(
+            "test-modrinth-owner",
+            role="owner",
+            permissions=["admin:full", "plugin:manage", "global:*"],
         )
 
         async def mock_get_project(_self, project_id: str) -> object:
@@ -521,7 +522,7 @@ class TestModrinthProvider:
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
                 resp = await ac.get(
                     "/api/v1/marketplace/projects/missing-plugin",
-                    headers={"Authorization": f"Bearer {token}"},
+                    headers=headers,
                 )
         assert resp.status_code == 404
 

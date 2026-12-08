@@ -179,18 +179,24 @@ def create_access_token(
     permissions: list[str] | None = None,
     scope: str = "",
     ttl_seconds: int = ACCESS_TOKEN_TTL,
+    *,
+    session_id: str | None = None,
+    now_ts: int | None = None,
 ) -> str:
     _ensure_keys()
+    effective_ttl = min(int(ttl_seconds), ACCESS_TOKEN_TTL)
     header = {"alg": "RS256", "typ": "JWT", "kid": _key_id}
-    now = int(time.time())
-    payload = {
+    now = int(time.time()) if now_ts is None else int(now_ts)
+    payload: dict[str, object] = {
         "sub": user_id,
         "roles": roles or [],
         "permissions": permissions or [],
         "scope": scope,
         "iat": now,
-        "exp": now + ttl_seconds,
+        "exp": now + effective_ttl,
     }
+    if session_id:
+        payload["sid"] = session_id
     header_b64 = _b64(json.dumps(header, separators=(",", ":")).encode())
     payload_b64 = _b64(json.dumps(payload, separators=(",", ":")).encode())
     message = f"{header_b64}.{payload_b64}".encode()
@@ -199,24 +205,40 @@ def create_access_token(
     return f"{header_b64}.{payload_b64}.{sig_b64}"
 
 
-def verify_access_token(token: str) -> dict:
+def verify_access_token(
+    token: str,
+    *,
+    now_ts: float | None = None,
+    allow_expired: bool = False,
+) -> dict:
     parts = token.split(".")
     if len(parts) != 3:
         raise AuthenticationError("Invalid token format")
     header_b64, payload_b64, sig_b64 = parts
+    try:
+        header = json.loads(_unb64(header_b64).decode())
+    except Exception:
+        raise AuthenticationError("Invalid token header") from None
+    if not isinstance(header, dict) or header.get("alg") != "RS256":
+        raise AuthenticationError("Unsupported token algorithm")
     message = f"{header_b64}.{payload_b64}".encode()
     try:
         sig = _unb64(sig_b64)
     except Exception:
-        raise AuthenticationError("Invalid token signature encoding")
+        raise AuthenticationError("Invalid token signature encoding") from None
     if not _verify_signature(message, sig):
         raise AuthenticationError("Invalid token signature")
     try:
         payload = json.loads(_unb64(payload_b64).decode())
     except Exception:
+        raise AuthenticationError("Invalid token payload") from None
+    if not isinstance(payload, dict):
         raise AuthenticationError("Invalid token payload")
-    now = time.time()
-    if payload.get("exp", 0) < now:
+    now = time.time() if now_ts is None else float(now_ts)
+    exp = payload.get("exp")
+    if not isinstance(exp, (int, float)):
+        raise AuthenticationError("Invalid token expiration")
+    if not allow_expired and exp <= now:
         raise TokenExpiredError()
     return payload
 

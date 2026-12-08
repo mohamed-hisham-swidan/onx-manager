@@ -1,79 +1,106 @@
 from __future__ import annotations
 
-import asyncio
+import json
 from datetime import UTC, datetime
 
-from sqlalchemy import select
-
+from app.core.authorization import (
+    compute_effective_global_permissions,
+    resolve_primary_role,
+)
 from app.core.command_bus import Command, CommandHandler, CommandResult
 from app.core.event_bus import EventBus
 from app.core.exceptions import AuthenticationError
 from app.core.persistence.unit_of_work import UnitOfWork
-from app.core.security import hash_api_key
+from app.modules.auth.infrastructure.audit import AuditLogger
 from app.modules.auth.infrastructure.jwt import (
+    ACCESS_TOKEN_TTL,
     create_access_token,
-    create_refresh_token,
 )
-from app.modules.auth.infrastructure.models import RefreshTokenModel
 from app.modules.auth.infrastructure.permissions import PermissionEvaluator
 from app.modules.auth.infrastructure.repository import SQLUserRepository
+from app.modules.auth.infrastructure.sessions import (
+    RotationOutcome,
+    rotate_session,
+)
 from app.modules.shared.value_objects import UserId
+
+
+def _ensure_utc(dt: datetime | None) -> datetime:
+    if dt is None:
+        return datetime.now(UTC)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 class RefreshTokenCommand(Command):
     refresh_token: str
+    ip_address: str = ""
+    user_agent: str | None = None
+    now: datetime | None = None
 
 
 class RefreshTokenHandler(CommandHandler[RefreshTokenCommand]):
-    _lock = asyncio.Lock()
-
     def __init__(self, event_bus: EventBus) -> None:
         self._event_bus = event_bus
         self._perm_evaluator = PermissionEvaluator()
 
     async def handle(self, command: RefreshTokenCommand) -> CommandResult:
-        token_hash = hash_api_key(command.refresh_token)
-        async with self._lock, UnitOfWork(self._event_bus) as uow:
-            stmt = (
-                select(RefreshTokenModel)
-                .where(
-                    RefreshTokenModel.token_hash == token_hash,
-                    RefreshTokenModel.is_revoked == False,
-                )
-                .with_for_update()
+        now_utc = _ensure_utc(command.now)
+
+        async with UnitOfWork(self._event_bus) as uow:
+            rotation = await rotate_session(
+                uow.session,
+                command.refresh_token,
+                now=now_utc,
             )
-            result = await uow.session.execute(stmt)
-            rt = result.scalar_one_or_none()
-            if rt is None:
+
+            if rotation.outcome == RotationOutcome.REUSE:
+                audit = AuditLogger(uow.session)
+                await audit.log(
+                    action="auth.refresh.reuse_detected",
+                    actor_type="user" if rotation.user_id else "anonymous",
+                    actor_id=rotation.user_id or "unknown",
+                    resource_type="session",
+                    resource_id=rotation.session_id or "unknown",
+                    outcome="failure",
+                    new_value=json.dumps({"reason": "refresh_token_reuse"}),
+                    ip_address=command.ip_address or None,
+                    user_agent=command.user_agent,
+                )
+                # Persist family revocation and audit event before returning denial.
+                await uow.commit()
+                if rotation.session_id:
+                    from app.websocket.endpoint import disconnect_session_ids
+
+                    await disconnect_session_ids((rotation.session_id,))
                 raise AuthenticationError("Invalid or revoked refresh token")
-            now_naive = datetime.now(UTC).replace(tzinfo=None)
-            expires = rt.expires_at
-            if expires and expires.tzinfo is not None:
-                expires = expires.replace(tzinfo=None)
-            if expires and now_naive > expires:
-                raise AuthenticationError("Refresh token has expired")
-            rt.is_revoked = True
-            rt.revoked_at = datetime.now(UTC)
+
+            if (
+                rotation.outcome != RotationOutcome.ROTATED
+                or rotation.session is None
+                or rotation.next_raw_token is None
+                or not rotation.user_id
+            ):
+                audit = AuditLogger(uow.session)
+                await audit.log(
+                    action="auth.refresh.denied",
+                    actor_type="anonymous",
+                    actor_id="unknown",
+                    resource_type="session",
+                    resource_id=rotation.session_id or "unknown",
+                    outcome="failure",
+                    new_value=json.dumps({"reason": "invalid_or_expired_refresh"}),
+                    ip_address=command.ip_address or None,
+                    user_agent=command.user_agent,
+                )
+                await uow.commit()
+                raise AuthenticationError("Invalid or revoked refresh token")
 
             repo = SQLUserRepository(uow.session)
-            user = await repo.get(UserId(rt.user_id))
+            user = await repo.get(UserId(rotation.user_id))
             if not user.is_active:
                 raise AuthenticationError("Account is deactivated")
-
-            new_refresh_token = create_refresh_token()
-            from datetime import timedelta
-
-            new_rt = RefreshTokenModel(
-                user_id=str(user.user_id),
-                token_hash=hash_api_key(new_refresh_token),
-                expires_at=datetime.now(UTC) + timedelta(days=7),
-            )
-            uow.session.add(new_rt)
-
-            from app.core.authorization import (
-                compute_effective_global_permissions,
-                resolve_primary_role,
-            )
 
             primary_role = resolve_primary_role([r.name for r in user.roles])
             user_perms = compute_effective_global_permissions(
@@ -86,6 +113,9 @@ class RefreshTokenHandler(CommandHandler[RefreshTokenCommand]):
                 roles=[primary_role],
                 permissions=user_perms,
                 scope=scope,
+                ttl_seconds=ACCESS_TOKEN_TTL,
+                session_id=rotation.session.id,
+                now_ts=int(now_utc.timestamp()),
             )
             await uow.commit()
 
@@ -93,8 +123,11 @@ class RefreshTokenHandler(CommandHandler[RefreshTokenCommand]):
             success=True,
             data={
                 "access_token": access_token,
-                "refresh_token": new_refresh_token,
-                "token_type": "bearer",
-                "expires_in": 900,
+                "refresh_token": rotation.next_raw_token,
+                "session_id": rotation.session.id,
+                "remember_me": bool(rotation.session.remember_me),
+                "expires_in": ACCESS_TOKEN_TTL,
+                "idle_expires_at": rotation.session.idle_expires_at,
+                "absolute_expires_at": rotation.session.absolute_expires_at,
             },
         )

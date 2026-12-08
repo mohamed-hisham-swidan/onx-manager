@@ -56,6 +56,7 @@ class AppSettings(BaseSettings):
     s3_prefix: str = ""
     panel_bind_host: str = "127.0.0.1"
     panel_bind_port: int = 8000
+    panel_origin: str = ""
     metrics_interval_seconds: float = 5.0
     post_running_grace_seconds: float = 30.0
     import_max_zip_size_mb: int = 1024
@@ -90,6 +91,19 @@ class AppSettings(BaseSettings):
         if isinstance(value, str):
             return value.strip().lower()
         return value
+
+    @field_validator("panel_origin", mode="before")
+    @classmethod
+    def _validate_panel_origin(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("panel_origin must be a string")
+        if value == "":
+            return ""
+        from app.core.browser_authority import validate_canonical_origin
+
+        return validate_canonical_origin(value)
 
     @classmethod
     def settings_customise_sources(

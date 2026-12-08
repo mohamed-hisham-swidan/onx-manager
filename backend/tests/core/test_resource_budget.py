@@ -55,7 +55,7 @@ from app.modules.versioning.infrastructure.models import (
 from app.modules.versioning.infrastructure.port_allocator import HostPortSet
 from app.modules.versioning.infrastructure.resource_probe import ResourcePreflightProbe
 from tests.conftest import _ORIGINAL_OS_KILL
-from tests.helpers import BACKEND_DIR, bearer_header, open_test_client
+from tests.helpers import BACKEND_DIR, open_test_client, seed_owner_header
 
 # ── ResourceBudgetService, admission, and Docker resource caps ──────────────
 
@@ -159,7 +159,7 @@ class TestHostBudgetAdmissionAndApi:
             )
             await session.commit()
 
-        headers = bearer_header("owner-1")
+        headers = await seed_owner_header("owner-1")
         async with open_test_client() as client:
             res = await client.get("/api/v1/monitoring/host-resources", headers=headers)
             assert res.status_code == 200

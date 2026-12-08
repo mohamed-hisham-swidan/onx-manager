@@ -81,10 +81,10 @@ from app.websocket.dispatcher import WS_DISPATCH_ALLOWLIST, EventDispatcher
 from app.websocket.manager import ConnectionRegistry
 from tests.helpers import (
     BACKEND_DIR,
-    bearer_header,
     build_test_app,
     open_test_client,
     seed_membership,
+    seed_principal_api_key,
     seed_server,
 )
 
@@ -381,9 +381,15 @@ async def test_operations_api_permissions() -> None:
     await seed_membership("mem-srv-1-admin", "srv-1", "usr-test-1", "server_admin")
     await seed_membership("mem-srv-1-viewer", "srv-1", "usr-viewer-1", "viewer")
 
-    outsider = bearer_header("usr-outsider", roles=["viewer"], permissions=["backup:read"])
-    viewer = bearer_header("usr-viewer-1", roles=["viewer"], permissions=["server:read"])
-    writer = bearer_header("usr-test-1", roles=["server_admin"], permissions=["server:write"])
+    outsider = await seed_principal_api_key(
+        "usr-outsider", role="viewer", permissions=["backup:read"]
+    )
+    viewer = await seed_principal_api_key(
+        "usr-viewer-1", role="viewer", permissions=["server:read"]
+    )
+    writer = await seed_principal_api_key(
+        "usr-test-1", role="server_admin", permissions=["server:write"]
+    )
 
     async with open_test_client(app) as client:
         assert (await client.get("/api/v1/operations")).status_code == 401
@@ -428,7 +434,9 @@ async def test_operations_api_idempotency_and_concurrency_exemption() -> None:
     await seed_server("srv-shared", "srv-shared", None, minecraft_version="1.21.4")
     await seed_membership("mem-shared", "srv-shared", "usr-test-1", "server_admin")
 
-    writer = bearer_header("usr-test-1", roles=["server_admin"], permissions=["server:write"])
+    writer = await seed_principal_api_key(
+        "usr-test-1", role="server_admin", permissions=["server:write"]
+    )
     async with open_test_client(app) as client:
         idem_headers = {**writer, "Idempotency-Key": "idem-key-123"}
         payload = {"type": "BACKUP_RESTORE", "target_type": "server", "target_id": "srv-idem"}
@@ -469,8 +477,12 @@ async def test_operations_api_cancel_and_retry_flow() -> None:
     await seed_server("srv-failed", "srv-failed", None, minecraft_version="1.21.4")
     await seed_membership("mem-fail", "srv-failed", "usr-test-1", "server_admin")
 
-    writer = bearer_header("usr-test-1", roles=["server_admin"], permissions=["server:write"])
-    reader = bearer_header("usr-test-1", roles=["server_admin"], permissions=["server:read"])
+    writer = await seed_principal_api_key(
+        "usr-test-1", role="server_admin", permissions=["server:write"]
+    )
+    reader = await seed_principal_api_key(
+        "usr-test-1", role="server_admin", permissions=["server:read"]
+    )
 
     async with open_test_client(app) as client:
         created = await client.post(
@@ -513,8 +525,12 @@ async def test_operations_api_stale_orphan_reaped_and_live_conflict_returns_op_i
     await seed_server("srv-orphan-reap", "srv-orphan-reap", None, minecraft_version="1.21.4")
     await seed_membership("mem-reap", "srv-orphan-reap", "usr-test-1", "server_admin")
 
-    writer = bearer_header("usr-test-1", roles=["server_admin"], permissions=["server:write"])
-    reader = bearer_header("usr-test-1", roles=["server_admin"], permissions=["server:read"])
+    writer = await seed_principal_api_key(
+        "usr-test-1", role="server_admin", permissions=["server:write"]
+    )
+    reader = await seed_principal_api_key(
+        "usr-test-1", role="server_admin", permissions=["server:read"]
+    )
 
     async with database.session_factory() as session:
         repo = SQLOperationRepository(session)
@@ -1168,9 +1184,9 @@ async def test_activity_api_auth_pagination_filters_and_not_found() -> None:
             )
         )
 
-    owner_hdr = bearer_header("usr-owner", roles=["user"], permissions=["server:read"])
-    viewer_hdr = bearer_header("usr-viewer", roles=["user"], permissions=["server:read"])
-    outsider_hdr = bearer_header("usr-other", roles=["user"], permissions=["server:read"])
+    owner_hdr = await seed_principal_api_key("usr-owner", role="viewer")
+    viewer_hdr = await seed_principal_api_key("usr-viewer", role="viewer")
+    outsider_hdr = await seed_principal_api_key("usr-other", role="viewer")
 
     async with open_test_client(app) as client:
         assert (await client.get("/api/v1/servers/srv-act-1/activity")).status_code == 401

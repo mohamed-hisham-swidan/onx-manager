@@ -156,7 +156,12 @@ async def set_panel_exposure(
             actor_id=current_user.get("user_id", ""),
         )
     )
-    return _to_panel_exposure_response(check_command_result(result))
+    exposure = _to_panel_exposure_response(check_command_result(result))
+    if exposure.desired_state == "ENABLED" and exposure.method != "none":
+        from app.websocket.endpoint import disconnect_ambient_local_sockets
+
+        await disconnect_ambient_local_sockets()
+    return exposure
 
 
 def _is_ip_blocked_for_ssrf(ip: object) -> bool:

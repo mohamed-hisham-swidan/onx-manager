@@ -7,7 +7,6 @@ import type { SystemStatusResponse } from "@/types";
 
 const mockBootstrapInstance = vi.fn();
 const mockGetSetupStatus = vi.fn<() => Promise<SystemStatusResponse>>();
-const mockLogin = vi.fn();
 
 vi.mock("@/services/api", () => {
   const client = {
@@ -16,14 +15,10 @@ vi.mock("@/services/api", () => {
   };
   return {
     createApiClient: () => client,
+    resetAuthenticatedApi: vi.fn(),
     createAuthenticatedApi: () => client,
   };
 });
-
-vi.mock("@/stores/authStore", () => ({
-  useAuthStore: (selector: (s: { login: typeof mockLogin }) => unknown) =>
-    selector({ login: mockLogin }),
-}));
 
 function renderSetupPage(prefillStatus?: SystemStatusResponse) {
   const queryClient = new QueryClient({
@@ -112,10 +107,7 @@ describe("SetupPage", () => {
       success: true,
       message: "Bootstrap successful",
       user_id: "u-123",
-      access_token: "access_token_123",
-      refresh_token: "refresh_token_123",
-      token_type: "bearer",
-      expires_in: 900,
+      requires_login: true,
     });
 
     renderSetupPage(VPS_STATUS);
@@ -142,8 +134,7 @@ describe("SetupPage", () => {
         access_mode: "GLOBAL",
         bootstrap_token: "vps-one-time-token-42",
       });
-      expect(mockLogin).toHaveBeenCalledWith("access_token_123", "refresh_token_123", 900);
-      expect(screen.getByTestId("dashboard-page")).toBeInTheDocument();
+      expect(screen.getByTestId("login-page")).toBeInTheDocument();
     });
   });
 
@@ -153,10 +144,7 @@ describe("SetupPage", () => {
       success: true,
       message: "Bootstrap successful",
       user_id: "u-local",
-      access_token: "access_local",
-      refresh_token: "refresh_local",
-      token_type: "bearer",
-      expires_in: 900,
+      requires_login: true,
     });
 
     renderSetupPage(LOCAL_STATUS);
@@ -186,10 +174,7 @@ describe("SetupPage", () => {
       success: true,
       message: "ok",
       user_id: "u-async",
-      access_token: "tok",
-      refresh_token: "rtok",
-      token_type: "bearer",
-      expires_in: 900,
+      requires_login: true,
     });
 
     renderSetupPage();

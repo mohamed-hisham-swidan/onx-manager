@@ -2,18 +2,18 @@ import { useEffect, useRef, useCallback } from "react";
 import { WSClient } from "@/websocket/client";
 import { WSHandler } from "@/websocket/handler";
 import type { CacheUpdater } from "@/websocket/handler";
-import { ConnectionState } from "@/websocket/types";
-import { useAuthStore } from "@/stores/authStore";
+import { ConnectionState, type WSTicketProvider } from "@/websocket/types";
+import { createAuthenticatedApi } from "@/services/api";
 import { useWSStore } from "@/stores/wsStore";
 
 interface UseWebSocketOptions {
   url: string;
+  getTicket?: WSTicketProvider;
   onCacheUpdate?: CacheUpdater;
   onEvent?: (event: Record<string, unknown>) => void;
   onStateSync?: (events: Array<Record<string, unknown>>) => void;
   onConsole?: (serverId: string, lines: string[]) => void;
   autoConnect?: boolean;
-  allowAnonymous?: boolean;
 }
 
 /**
@@ -24,16 +24,24 @@ interface UseWebSocketOptions {
  * ServerDetailPage) need to subscribe/unsubscribe scoped channels
  * (metrics:<serverId>) without creating a second connection, so they route
  * through these helpers, which delegate to whatever client useWebSocket has
- * registered. No-op until a client is registered.
+ * registered. Pending subscriptions are retained so they survive client
+ * recreations (e.g., Local -> credential transition while canConnect stays true).
  */
 let activeSubscribe: ((channels: string[]) => void) | null = null;
 let activeUnsubscribe: ((channels: string[]) => void) | null = null;
+const registeredChannels = new Set<string>();
 
 export function subscribeChannels(channels: string[]): void {
+  for (const ch of channels) {
+    registeredChannels.add(ch);
+  }
   activeSubscribe?.(channels);
 }
 
 export function unsubscribeChannels(channels: string[]): void {
+  for (const ch of channels) {
+    registeredChannels.delete(ch);
+  }
   activeUnsubscribe?.(channels);
 }
 
@@ -73,8 +81,20 @@ export function useConsoleStream(
   }, [serverId, onLines]);
 }
 
-export function useWebSocket({ url, onCacheUpdate, onEvent, onStateSync, onConsole, autoConnect = true, allowAnonymous = false }: UseWebSocketOptions) {
-  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+async function defaultTicketProvider(): Promise<string | null> {
+  const res = await createAuthenticatedApi().getWsTicket();
+  return res.ticket ?? null;
+}
+
+export function useWebSocket({
+  url,
+  getTicket,
+  onCacheUpdate,
+  onEvent,
+  onStateSync,
+  onConsole,
+  autoConnect = true,
+}: UseWebSocketOptions) {
   const setConnectionState = useWSStore((s) => s.setConnectionState);
   const setChannelState = useWSStore((s) => s.setChannelState);
   const removeChannelState = useWSStore((s) => s.removeChannelState);
@@ -82,31 +102,45 @@ export function useWebSocket({ url, onCacheUpdate, onEvent, onStateSync, onConso
 
   const clientRef = useRef<WSClient | null>(null);
   const handlerRef = useRef<WSHandler | null>(null);
+  const desiredChannelsRef = useRef<Set<string>>(new Set());
+
+  const callbacksRef = useRef({
+    getTicket,
+    onCacheUpdate,
+    onEvent,
+    onStateSync,
+    onConsole,
+  });
+  useEffect(() => {
+    callbacksRef.current = { getTicket, onCacheUpdate, onEvent, onStateSync, onConsole };
+  }, [getTicket, onCacheUpdate, onEvent, onStateSync, onConsole]);
 
   useEffect(() => {
-    if (!autoConnect || (!isAuthenticated && !allowAnonymous)) return;
+    if (!autoConnect) return;
 
     const handler = new WSHandler({
-      onCacheUpdate,
-      onEvent,
-      onStateSync,
+      onCacheUpdate: (update) => callbacksRef.current.onCacheUpdate?.(update),
+      onEvent: (event) => callbacksRef.current.onEvent?.(event),
+      onStateSync: (events) => callbacksRef.current.onStateSync?.(events),
       onConsole: (serverId, lines) => {
         notifyConsoleListeners(serverId, lines);
-        onConsole?.(serverId, lines);
+        callbacksRef.current.onConsole?.(serverId, lines);
       },
     });
     handlerRef.current = handler;
 
     const client = new WSClient(
-      { url, token: () => useAuthStore.getState().accessToken, allowAnonymous, autoReconnect: true },
+      {
+        url,
+        getTicket: () =>
+          callbacksRef.current.getTicket
+            ? callbacksRef.current.getTicket()
+            : defaultTicketProvider(),
+        autoReconnect: true,
+      },
       {
         onStateChange: (state) => {
           setConnectionState(state);
-          // A fresh transport connection re-negotiates every subscription
-          // (WSClient._resubscribe), so an earlier unattributed rejection no
-          // longer describes this connection's fate — clear the
-          // global-degraded flag. Per-channel REJECTED states survive (they
-          // describe persistent authorization failures until refreshToken()).
           if (state === ConnectionState.CONNECTED) {
             setUnattributedRejection(false);
           }
@@ -122,10 +156,20 @@ export function useWebSocket({ url, onCacheUpdate, onEvent, onStateSync, onConso
     );
     client.setUnattributedRejectionHandler(() => setUnattributedRejection(true));
     handler.attach(client);
+
     activeSubscribe = (channels) => client.subscribe(channels);
     activeUnsubscribe = (channels) => client.unsubscribe(channels);
-    client.connect();
     clientRef.current = client;
+
+    // Replay any subscriptions registered before or across client transitions.
+    const initialChannels = Array.from(
+      new Set([...desiredChannelsRef.current, ...registeredChannels]),
+    );
+    if (initialChannels.length > 0) {
+      client.subscribe(initialChannels);
+    }
+
+    client.connect();
 
     return () => {
       activeSubscribe = null;
@@ -133,19 +177,21 @@ export function useWebSocket({ url, onCacheUpdate, onEvent, onStateSync, onConso
       client.disconnect();
       clientRef.current = null;
       handlerRef.current = null;
-      // The client instance is gone; its channel states no longer describe
-      // the next connection. Reset so a fresh connection starts clean
-      // (prevents stale REJECTED entries from keeping effective state DEGRADED
-      // across a token refresh / reconnect).
       useWSStore.setState({ channelStates: {}, unattributedRejection: false });
     };
-  }, [url, isAuthenticated, autoConnect, allowAnonymous, onCacheUpdate, onEvent, onStateSync, onConsole, setConnectionState, setChannelState, removeChannelState, setUnattributedRejection]);
+  }, [url, autoConnect, setConnectionState, setChannelState, removeChannelState, setUnattributedRejection]);
 
   const subscribe = useCallback((channels: string[]) => {
+    for (const ch of channels) {
+      desiredChannelsRef.current.add(ch);
+    }
     clientRef.current?.subscribe(channels);
   }, []);
 
   const unsubscribe = useCallback((channels: string[]) => {
+    for (const ch of channels) {
+      desiredChannelsRef.current.delete(ch);
+    }
     clientRef.current?.unsubscribe(channels);
   }, []);
 

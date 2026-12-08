@@ -24,10 +24,7 @@ function resolveSetupStatusReader(): (() => Promise<SystemStatusResponse>) | nul
   try {
     const clientFactory = apiModule.createApiClient;
     if (typeof clientFactory === "function" && typeof window !== "undefined") {
-      const client = clientFactory(
-        window.location.origin,
-        () => null,
-      ) as Partial<ReturnType<typeof apiModule.createApiClient>>;
+      const client = clientFactory(window.location.origin);
       if (typeof client?.getSetupStatus === "function") {
         return () => client.getSetupStatus!();
       }

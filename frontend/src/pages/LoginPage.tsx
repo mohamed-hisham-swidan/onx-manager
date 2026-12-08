@@ -1,12 +1,10 @@
-import { useState, useMemo, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { useNavigate, useLocation, Link } from "react-router-dom";
 import { useAuthStore } from "@/stores/authStore";
-import { createApiClient } from "@/services/api";
 import { BrandLogo } from "@/components/brand/BrandLogo";
 import { VoxelBanner } from "@/components/brand/VoxelBanner";
 
 export function LoginPage() {
-  const api = useMemo(() => createApiClient(window.location.origin, () => null), []);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -40,8 +38,7 @@ export function LoginPage() {
 
     setLoading(true);
     try {
-      const res = await api.login({ username: username.trim(), password });
-      login(res.access_token, res.refresh_token, res.expires_in);
+      await login({ username: username.trim(), password });
       navigate(redirectTarget);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Login failed";

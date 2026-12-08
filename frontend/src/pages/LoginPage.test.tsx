@@ -6,11 +6,6 @@ import { LoginPage } from "./LoginPage";
 
 const mockLogin = vi.fn();
 const mockNavigate = vi.fn();
-const mockApiLogin = vi.fn().mockResolvedValue({
-  access_token: "tok1",
-  refresh_token: "rtok1",
-  expires_in: 3600,
-});
 
 vi.mock("@/stores/authStore", () => ({
   useAuthStore: vi.fn((selector: ((s: { login: typeof mockLogin }) => unknown) | undefined) => {
@@ -24,9 +19,6 @@ vi.mock("react-router-dom", async () => {
   return { ...actual as object, useNavigate: () => mockNavigate };
 });
 
-vi.mock("@/services/api", () => ({
-  createApiClient: vi.fn(() => ({ login: mockApiLogin })),
-}));
 
 function renderPage() {
   return render(
@@ -40,12 +32,7 @@ describe("LoginPage", () => {
   beforeEach(() => {
     mockLogin.mockReset();
     mockNavigate.mockReset();
-    mockApiLogin.mockReset();
-    mockApiLogin.mockResolvedValue({
-      access_token: "tok1",
-      refresh_token: "rtok1",
-      expires_in: 3600,
-    });
+    mockLogin.mockResolvedValue({ authenticated: true });
   });
 
   it("renders sign-in form", () => {
@@ -85,7 +72,7 @@ describe("LoginPage", () => {
     expect(screen.getByText("Username and password are required")).toBeInTheDocument();
   });
 
-  it("calls api.login on valid submit and navigates to /", async () => {
+  it("signs in with submitted credentials and then navigates", async () => {
     const user = userEvent.setup();
     renderPage();
 
@@ -93,13 +80,12 @@ describe("LoginPage", () => {
     await user.type(screen.getByLabelText("Password"), "secret");
     await user.click(screen.getByRole("button", { name: "Sign in" }));
 
-    expect(mockApiLogin).toHaveBeenCalledWith({ username: "admin", password: "secret" });
-    expect(mockLogin).toHaveBeenCalledWith("tok1", "rtok1", 3600);
+    expect(mockLogin).toHaveBeenCalledWith({ username: "admin", password: "secret" });
     expect(mockNavigate).toHaveBeenCalledWith("/");
   });
 
   it("displays error message on failed login", async () => {
-    mockApiLogin.mockRejectedValue(new Error("Invalid credentials"));
+    mockLogin.mockRejectedValue(new Error("Invalid credentials"));
 
     const user = userEvent.setup();
     renderPage();
@@ -113,7 +99,7 @@ describe("LoginPage", () => {
 
   it("disables button while loading", async () => {
     let resolvePromise!: (v: unknown) => void;
-    mockApiLogin.mockReturnValue(new Promise((resolve) => { resolvePromise = resolve; }));
+    mockLogin.mockReturnValue(new Promise((resolve) => { resolvePromise = resolve; }));
 
     const user = userEvent.setup();
     renderPage();
@@ -124,6 +110,6 @@ describe("LoginPage", () => {
 
     expect(screen.getByRole("button", { name: "Signing in..." })).toBeDisabled();
 
-    resolvePromise({ access_token: "t", refresh_token: "r", expires_in: 3600 });
+    resolvePromise({ authenticated: true });
   });
 });

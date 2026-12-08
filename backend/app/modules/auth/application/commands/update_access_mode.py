@@ -64,6 +64,11 @@ class UpdateAccessModeHandler(CommandHandler[UpdateAccessModeCommand]):
 
             await uow.commit()
 
+        if target_mode == AccessMode.GLOBAL:
+            from app.websocket.endpoint import disconnect_ambient_local_sockets
+
+            await disconnect_ambient_local_sockets()
+
         return CommandResult(
             success=True,
             data={

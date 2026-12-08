@@ -1,36 +1,19 @@
-import { useState, useEffect } from "react";
+import { useEffect } from "react";
 import { Navigate, Outlet } from "react-router-dom";
 import { useAuthStore } from "@/stores/authStore";
-import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 
 export function AuthGuard() {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
-  const refreshToken = useAuthStore((s) => s.refreshToken);
-  const refreshAuth = useAuthStore((s) => s.refreshAuth);
-  const { isLocalZeroLogin } = useDeploymentProfile();
-
-  const canAttemptRefresh = !isAuthenticated && !isLocalZeroLogin && !!refreshToken;
-  const [isRefreshing, setIsRefreshing] = useState(() => canAttemptRefresh);
+  const authStatus = useAuthStore((s) => s.authStatus);
+  const hydrateAuth = useAuthStore((s) => s.hydrateAuth);
 
   useEffect(() => {
-    let mounted = true;
-    if (canAttemptRefresh && refreshAuth) {
-      refreshAuth().finally(() => {
-        if (mounted) {
-          setIsRefreshing(false);
-        }
-      });
+    if (authStatus === "unknown") {
+      void hydrateAuth();
     }
-    return () => {
-      mounted = false;
-    };
-  }, [canAttemptRefresh, refreshAuth]);
+  }, [authStatus, hydrateAuth]);
 
-  if (isLocalZeroLogin) {
-    return <Outlet />;
-  }
-
-  if (canAttemptRefresh && isRefreshing) {
+  if (authStatus === "unknown") {
     return null;
   }
 

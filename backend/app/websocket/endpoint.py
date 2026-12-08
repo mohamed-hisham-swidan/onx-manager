@@ -2,14 +2,44 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from collections.abc import Iterable
+from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, WebSocket, status
+from fastapi import APIRouter, Depends, Request, WebSocket, status
+from fastapi.responses import JSONResponse
+from sqlalchemy import select
 
-from app.api.deps import get_event_bus
+from app.api.deps import get_current_user, get_event_bus
+from app.core import config as config_mod
+from app.core.authorization import (
+    database_has_users,
+    is_owner_context,
+    load_user_auth_context,
+    load_user_model_with_roles,
+)
+from app.core.browser_authority import (
+    ACCESS_COOKIE_NAME,
+    RequestAuthority,
+    apply_no_store_headers,
+    parse_origin_header,
+    require_valid_browser_authority,
+    resolve_request_authority,
+    validate_browser_mutation_csrf,
+    validate_local_ambient_request,
+)
+from app.core.config import AppSettings, ConfigFactory, get_panel_bind
 from app.core.event_bus import DomainEvent, EventBus, EventHandler
+from app.core.exceptions import AuthenticationError, PermissionDenied
+from app.core.local_auth import (
+    is_local_profile_and_loopback_bound,
+    is_loopback_client_ip,
+)
 from app.core.settings_store import get_live_settings
-from app.modules.auth.infrastructure.jwt import verify_ws_token
+from app.modules.auth.domain.aggregate import AccessMode
+from app.modules.auth.infrastructure.jwt import verify_access_token
+from app.modules.auth.infrastructure.repository import SQLSystemStateRepository
+from app.modules.auth.infrastructure.sessions import load_active_session
 from app.websocket.authentication import WSAuthenticator
 from app.websocket.authorization import ChannelAuthorizer
 from app.websocket.buffer import OfflineMessageBuffer
@@ -18,6 +48,12 @@ from app.websocket.handlers import WSConnectionHandler
 from app.websocket.manager import ConnectionRegistry
 from app.websocket.rate_limiter import WSRateLimiter
 from app.websocket.serializers import MessageSerializer
+from app.websocket.tickets import (
+    WS_SUBPROTOCOL,
+    TicketStoreOverloadError,
+    WSTicketStore,
+    parse_ws_ticket_subprotocols,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +70,7 @@ _batcher: MetricsBatcher | None = None
 _bridge: MetricsBridgeHandler | None = None
 _dispatcher: EventDispatcher | None = None
 _console_stream_manager: Any = None
+_ticket_store: WSTicketStore = WSTicketStore()
 
 
 class MetricsBridgeHandler(EventHandler):
@@ -57,7 +94,7 @@ class MetricsBridgeHandler(EventHandler):
 
 def init_websocket(event_bus: EventBus) -> None:
     global _registry, _authenticator, _authorizer, _buffer
-    global _rate_limiter, _handler, _event_bus, _console_stream_manager
+    global _rate_limiter, _handler, _event_bus, _console_stream_manager, _ticket_store
     _registry = ConnectionRegistry()
     _authenticator = WSAuthenticator()
     _authorizer = ChannelAuthorizer()
@@ -65,11 +102,17 @@ def init_websocket(event_bus: EventBus) -> None:
     _rate_limiter = WSRateLimiter()
     _handler = WSConnectionHandler(_registry, _authenticator, _authorizer, _buffer, _rate_limiter)
     _event_bus = event_bus
+    _ticket_store = WSTicketStore()
 
     from app.modules.server.infrastructure.console_stream import ConsoleStreamManager
 
     _console_stream_manager = ConsoleStreamManager(broadcast_channel_lines)
     _registry.add_subscription_listener(_console_stream_manager.on_subscription_change)
+
+
+def get_ticket_store() -> WSTicketStore:
+    """Return the active single-use WebSocket ticket store."""
+    return _ticket_store
 
 
 async def start_websocket_services() -> None:
@@ -143,6 +186,7 @@ async def broadcast_channel_lines(channel: str, lines: list[str]) -> int:
 
 async def disconnect_user_sessions(user_id: str, reason: str = "Session invalidated") -> None:
     """Force-close all active WebSocket connections for a user and clear bindings."""
+    _ticket_store.revoke_user(user_id)
     if _authorizer is not None:
         _authorizer.clear_user(user_id)
     if _registry is None:
@@ -157,15 +201,68 @@ async def disconnect_user_sessions(user_id: str, reason: str = "Session invalida
             _authenticator.remove_connection(cid)
 
 
+async def disconnect_session_ids(
+    session_ids: Iterable[str],
+    reason: str = "Session revoked",
+) -> int:
+    """Force-close active WebSocket connections bound to specific browser session IDs."""
+    target_sids = {str(s).strip() for s in session_ids if s and str(s).strip()}
+    if not target_sids:
+        return 0
+    _ticket_store.revoke_session_ids(target_sids)
+    if _registry is None or _authenticator is None:
+        return 0
+
+    conn_ids = _authenticator.get_connection_ids_by_session_ids(target_sids)
+    closed = 0
+    for cid in conn_ids:
+        ws = await _registry.get(cid)
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason=reason)
+        await _registry.deregister(cid)
+        _authenticator.remove_connection(cid)
+        closed += 1
+    return closed
+
+
+async def disconnect_ambient_local_sockets(
+    reason: str = "Local authority disabled",
+) -> int:
+    """Force-close all active ambient Local Owner WebSocket connections on authority transition."""
+    _ticket_store.revoke_local()
+    if _registry is None or _authenticator is None:
+        return 0
+
+    conn_ids = _authenticator.get_ambient_local_connection_ids()
+    affected_users: set[str] = set()
+    closed = 0
+    for cid in conn_ids:
+        info = _authenticator.get_connection(cid)
+        if info is not None and info.user_id:
+            affected_users.add(info.user_id)
+        ws = await _registry.get(cid)
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason=reason)
+        await _registry.deregister(cid)
+        _authenticator.remove_connection(cid)
+        closed += 1
+
+    for uid in affected_users:
+        remaining = await _registry.get_user_connection_entries(uid)
+        if not remaining:
+            if _authorizer is not None:
+                _authorizer.clear_user(uid)
+            await _registry.clear_user_bindings(uid)
+
+    return closed
+
+
 async def revalidate_user_sessions(user_id: str) -> None:
     """Recompute live DB context for connected WebSockets and prune revoked channels."""
     if _authorizer is None or _registry is None:
         return
-    from app.core.authorization import (
-        database_has_users,
-        load_user_auth_context,
-        load_user_model_with_roles,
-    )
     from app.core.persistence.db import database
 
     if database._session_factory is None:
@@ -194,103 +291,328 @@ async def revalidate_user_sessions(user_id: str) -> None:
                 await _registry.unbind_user_channel(user_id, ch)
 
 
+def _get_ws_header_values(ws: WebSocket, header_name: str) -> list[str]:
+    target = header_name.lower()
+    raw_headers = ws.scope.get("headers") or []
+    return [
+        v.decode("latin-1")
+        for k, v in raw_headers
+        if k.decode("latin-1").lower() == target
+    ]
+
+
+def _parse_sole_ws_origin(ws: WebSocket) -> str | None:
+    origin_values = _get_ws_header_values(ws, "origin")
+    if len(origin_values) != 1:
+        return None
+    return parse_origin_header(origin_values[0])
+
+
+def _validate_ws_fetch_site(ws: WebSocket) -> bool:
+    sfs_values = _get_ws_header_values(ws, "sec-fetch-site")
+    if len(sfs_values) > 1:
+        return False
+    if len(sfs_values) == 1:
+        cleaned = sfs_values[0].strip().lower()
+        if cleaned and cleaned != "same-origin":
+            return False
+    return True
+
+
+def _verified_bind_port() -> int:
+    if config_mod._ACTIVE_PANEL_BIND_PORT is not None:
+        return int(config_mod._ACTIVE_PANEL_BIND_PORT)
+    _, configured_port = get_panel_bind()
+    return int(configured_port)
+
+
+def _validate_ticket_proven_local_ws_authority(
+    ws: WebSocket,
+    settings: AppSettings,
+) -> RequestAuthority | None:
+    """Documented ticket-proven WebSocket branch for local ambient authority.
+
+    Browsers cannot attach custom ``X-ONX-Intent`` headers on a WebSocket
+    upgrade. Because the ticket was already minted via ``POST /api/v1/ws/ticket``
+    with strict same-origin + ``X-ONX-Intent: 1``, the upgrade re-verifies all
+    remaining local authority invariants (local profile + loopback bind,
+    loopback client peer IP, zero proxy headers, sole loopback Host on the
+    verified bind port, ``ws`` -> ``http`` scheme, and compatible Fetch Metadata).
+    """
+    if not is_local_profile_and_loopback_bound(settings):
+        return None
+
+    peer_host = ws.client.host if ws.client else None
+    if not is_loopback_client_ip(peer_host):
+        return None
+
+    authority = resolve_request_authority(ws, settings)
+    if authority is None:
+        return None
+    if authority.effective_scheme != "http":
+        return None
+    if authority.has_proxy_headers or not authority.is_loopback_host:
+        return None
+
+    effective_port = authority.port if authority.port is not None else 80
+    if effective_port != _verified_bind_port():
+        return None
+
+    if not _validate_ws_fetch_site(ws):
+        return None
+
+    return authority
+
+
+def _to_utc_timestamp(dt: datetime) -> float:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC).timestamp()
+    return dt.astimezone(UTC).timestamp()
+
+
+@router.post("/api/v1/ws/ticket")
+async def issue_ws_ticket(
+    request: Request,
+    current_user: dict[str, Any] = Depends(get_current_user),  # noqa: B008
+) -> JSONResponse:
+    """Mint a single-use, 30s opaque WebSocket ticket for same-origin browser/local clients."""
+    if request.headers.get("authorization"):
+        raise PermissionDenied("Bearer API keys cannot mint WebSocket tickets")
+
+    auth_type = str(current_user.get("auth_type") or "")
+    if auth_type not in ("cookie", "local_zero_login"):
+        raise PermissionDenied("WebSocket tickets require a browser session or local owner")
+
+    user_id = str(current_user.get("user_id") or "").strip()
+    if not user_id:
+        raise AuthenticationError("Invalid user authentication")
+
+    settings = ConfigFactory.global_settings()
+    sid: str | None = None
+    access_expires_at: float | None = None
+
+    if auth_type == "local_zero_login":
+        if not is_owner_context(current_user):
+            raise PermissionDenied("Local WebSocket tickets require Local Owner authority")
+        authority = validate_local_ambient_request(connection=request, settings=settings)
+        if authority is None:
+            raise PermissionDenied("Untrusted local browser authority")
+    else:
+        authority = validate_browser_mutation_csrf(request, settings)
+        sid = str(current_user.get("session_id") or "").strip()
+        if not sid:
+            raise AuthenticationError("Missing browser session")
+        raw_access_cookie = request.cookies.get(ACCESS_COOKIE_NAME, "")
+        if raw_access_cookie:
+            try:
+                claims = verify_access_token(raw_access_cookie)
+            except Exception:
+                raise AuthenticationError("Invalid session cookie") from None
+            if (
+                str(claims.get("sub") or "").strip() != user_id
+                or str(claims.get("sid") or "").strip() != sid
+            ):
+                raise AuthenticationError("Session cookie claim mismatch")
+            if "exp" in claims:
+                access_expires_at = float(claims["exp"])
+
+    try:
+        ticket = _ticket_store.issue(
+            user_id=user_id,
+            sid=sid,
+            origin=authority.canonical_origin,
+            authority=authority.canonical_origin,
+            auth_type=auth_type,  # type: ignore[arg-type]
+            access_expires_at=access_expires_at,
+        )
+    except TicketStoreOverloadError:
+        overload_resp = JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={
+                "error": "Too many pending WebSocket tickets",
+                "error_code": "RATE_LIMITED",
+            },
+        )
+        apply_no_store_headers(overload_resp)
+        return overload_resp
+
+    response = JSONResponse(content={"ticket": ticket})
+    apply_no_store_headers(response)
+    return response
+
+
 @router.websocket("/ws")
 async def websocket_endpoint(
     ws: WebSocket,
-    token: str = "",
-    event_bus: EventBus = Depends(get_event_bus),
+    event_bus: EventBus = Depends(get_event_bus),  # noqa: B008
 ) -> None:
     if _handler is None:
         init_websocket(event_bus)
 
-    token = token or ws.query_params.get("token", "")
-    live_ctx: dict[str, Any] | None = None
-    if not token:
-        from app.core.local_auth import resolve_local_auto_auth
-        from app.core.persistence.db import database
+    # Reject any query string (tickets/tokens are never permitted in URLs).
+    if ws.scope.get("query_string"):
+        await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+        return
 
-        local_claims = None
-        if database._session_factory is not None:
-            from app.core.authorization import (
-                load_user_auth_context,
-                load_user_model_with_roles,
-            )
+    raw_ticket = parse_ws_ticket_subprotocols(ws)
+    if raw_ticket is None:
+        await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+        return
 
-            client_host = ws.client.host if ws.client else None
-            async with database.session_factory() as db:
-                local_claims = await resolve_local_auto_auth(client_host, ws.headers, db)
-                if local_claims is not None:
-                    user_model = await load_user_model_with_roles(db, local_claims["user_id"])
-                    if user_model is not None and user_model.is_active:
-                        live_ctx = await load_user_auth_context(db, user_model)
-        if local_claims is None:
-            await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Missing token")
+    # Atomic single-use pop BEFORE any await (DB lookup or ws.accept()).
+    record = _ticket_store.consume(raw_ticket)
+    if record is None:
+        await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+        return
+
+    parsed_origin = _parse_sole_ws_origin(ws)
+    if parsed_origin is None or parsed_origin != record.origin:
+        await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+        return
+
+    settings = ConfigFactory.global_settings()
+    if record.is_local:
+        authority = _validate_ticket_proven_local_ws_authority(ws, settings)
+        if (
+            authority is None
+            or authority.canonical_origin != record.authority
+            or authority.canonical_origin != parsed_origin
+        ):
+            await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
             return
-        user_id = local_claims["user_id"]
-        if live_ctx is None:
-            live_ctx = {
-                **local_claims,
-                "is_active": True,
-                "db_resolved": True,
-                "denied_permissions": [],
-                "all_servers_access": True,
-            }
-        permissions = set(live_ctx.get("permissions", local_claims.get("permissions", [])))
-        token = "local_zero_login"
     else:
+        if not _validate_ws_fetch_site(ws):
+            await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+            return
         try:
-            claims = verify_ws_token(token)
-            user_id = claims["user_id"]
-            permissions = set(claims["permissions"])
-        except Exception as e:
-            await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason=str(e))
+            authority = require_valid_browser_authority(ws, settings)
+        except PermissionDenied:
+            await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+            return
+        if (
+            authority.canonical_origin != record.authority
+            or authority.canonical_origin != parsed_origin
+        ):
+            await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
             return
 
-        from app.core.authorization import (
-            database_has_users,
-            load_user_auth_context,
-            load_user_model_with_roles,
+    from app.core.persistence.db import database
+
+    if database._session_factory is None:
+        await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+        return
+
+    now_utc = datetime.now(UTC)
+    live_ctx: dict[str, Any] | None = None
+    permissions: set[str] = set()
+    auth_expires_at: float | None = None
+    sid: str | None = None
+
+    try:
+        async with database.session_factory() as db:
+            if record.is_local:
+                sys_state = await SQLSystemStateRepository(db).get("default")
+                access_mode_val = (
+                    sys_state.access_mode.value
+                    if isinstance(sys_state.access_mode, AccessMode)
+                    else str(sys_state.access_mode)
+                )
+                if (
+                    not sys_state.initialized
+                    or sys_state.password_configured
+                    or access_mode_val != AccessMode.LOCAL.value
+                ):
+                    await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+                    return
+
+                from app.modules.exposure.infrastructure.models import PanelExposureModel
+
+                panel_row = (
+                    await db.execute(select(PanelExposureModel).limit(1))
+                ).scalar_one_or_none()
+                if (
+                    panel_row is not None
+                    and str(panel_row.desired_state).upper() == "ENABLED"
+                    and str(panel_row.method).lower() != "none"
+                ):
+                    await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+                    return
+
+                user_model = await load_user_model_with_roles(db, record.user_id)
+                if user_model is None or not user_model.is_active:
+                    await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+                    return
+
+                live_ctx = await load_user_auth_context(db, user_model)
+                if not is_owner_context(live_ctx):
+                    await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+                    return
+
+                if (
+                    "admin:full" in live_ctx.get("permissions", [])
+                    and "plugin:manage" not in live_ctx["permissions"]
+                ):
+                    live_ctx["permissions"] = sorted({*live_ctx["permissions"], "plugin:manage"})
+                    live_ctx["scope"] = ",".join(live_ctx["permissions"])
+                live_ctx["auth_mode"] = "local_zero_login"
+                live_ctx["auth_type"] = "local_zero_login"
+                permissions = set(live_ctx.get("permissions", []))
+                auth_expires_at = None
+                sid = None
+            else:
+                if not record.sid:
+                    await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+                    return
+
+                auth_session = await load_active_session(db, record.sid, now=now_utc)
+                if auth_session is None or auth_session.user_id != record.user_id:
+                    await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+                    return
+
+                user_model = await load_user_model_with_roles(db, record.user_id)
+                if user_model is None or not user_model.is_active:
+                    await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+                    return
+
+                live_ctx = await load_user_auth_context(db, user_model)
+                live_ctx["auth_type"] = "cookie"
+                live_ctx["auth_mode"] = "cookie"
+                live_ctx["session_id"] = auth_session.id
+                permissions = set(live_ctx.get("permissions", []))
+
+                session_deadline = min(
+                    _to_utc_timestamp(auth_session.idle_expires_at),
+                    _to_utc_timestamp(auth_session.absolute_expires_at),
+                )
+                if record.access_expires_at is not None:
+                    session_deadline = min(session_deadline, record.access_expires_at)
+                if session_deadline <= now_utc.timestamp():
+                    await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+                    return
+
+                auth_expires_at = session_deadline
+                sid = auth_session.id
+    except Exception as exc:
+        logger.warning(
+            "WebSocket admission check failed: user_id=%s error_type=%s",
+            record.user_id,
+            type(exc).__name__,
         )
-        from app.core.persistence.db import database
+        await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+        return
 
-        if database._session_factory is not None:
-            try:
-                async with database.session_factory() as db:
-                    user_model = await load_user_model_with_roles(db, user_id)
-                    if user_model is None:
-                        if await database_has_users(db):
-                            await ws.close(
-                                code=status.WS_1008_POLICY_VIOLATION,
-                                reason="User account not found",
-                            )
-                            return
-                        if _authorizer is not None:
-                            _authorizer.set_empty_db_user(user_id, True)
-                    elif not user_model.is_active:
-                        await ws.close(
-                            code=status.WS_1008_POLICY_VIOLATION,
-                            reason="Account is deactivated",
-                        )
-                        return
-                    else:
-                        live_ctx = await load_user_auth_context(db, user_model)
-                        permissions = set(live_ctx.get("permissions", []))
-            except Exception as exc:
-                logger.warning(
-                    "WebSocket DB authorization lookup failed for user %s: %s",
-                    user_id,
-                    exc,
-                )
-                await ws.close(
-                    code=status.WS_1008_POLICY_VIOLATION,
-                    reason="Authorization check failed",
-                )
-                return
-
-    await ws.accept()
+    # Accept strictly with "onx.v1" so the offered ticket subprotocol is never echoed.
+    await ws.accept(subprotocol=WS_SUBPROTOCOL)
 
     handler = _handler
     if handler is not None:
         if _authorizer is not None and live_ctx is not None:
-            _authorizer.set_user_context(user_id, live_ctx)
-        await handler.handle(ws, token, user_id, permissions)
+            _authorizer.set_user_context(record.user_id, live_ctx)
+        await handler.handle(
+            ws,
+            record.user_id,
+            permissions,
+            sid=sid,
+            auth_expires_at=auth_expires_at,
+            is_local=record.is_local,
+        )

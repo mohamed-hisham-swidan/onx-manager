@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from pydantic import Field
 from sqlalchemy import update
 
@@ -11,8 +13,9 @@ from app.modules.auth.application.access_policy import (
     apply_user_access_policy,
     build_user_profile_dict,
 )
-from app.modules.auth.infrastructure.models import ApiKeyModel
+from app.modules.auth.infrastructure.models import ApiKeyModel, RefreshTokenModel
 from app.modules.auth.infrastructure.repository import SQLUserRepository
+from app.modules.auth.infrastructure.sessions import revoke_sessions
 from app.modules.shared.value_objects import UserId
 
 _ROLE_RANK: dict[str, int] = {
@@ -82,6 +85,7 @@ class UpdateUserAccessHandler(CommandHandler[UpdateUserAccessCommand]):
                 await repo.save(user)
 
             if demoted or command.is_active is False:
+                now_utc = datetime.now(UTC)
                 for api_key in user.api_keys:
                     if not api_key.is_revoked:
                         api_key.revoke(str(user.user_id))
@@ -93,6 +97,15 @@ class UpdateUserAccessHandler(CommandHandler[UpdateUserAccessCommand]):
                         ApiKeyModel.is_revoked.is_(False),
                     )
                     .values(is_revoked=True)
+                )
+                await revoke_sessions(uow.session, str(user.user_id), now=now_utc)
+                await uow.session.execute(
+                    update(RefreshTokenModel)
+                    .where(
+                        RefreshTokenModel.user_id == str(user.user_id),
+                        RefreshTokenModel.is_revoked.is_(False),
+                    )
+                    .values(is_revoked=True, revoked_at=now_utc, updated_at=now_utc)
                 )
 
             for event in user.collect_events():

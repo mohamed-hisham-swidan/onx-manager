@@ -17,9 +17,6 @@ function renderTopBar() {
 function setAuth() {
   useAuthStore.setState({
     isAuthenticated: true,
-    accessToken: "tok",
-    refreshToken: "rtok",
-    getAccessToken: () => "tok",
   });
 }
 
@@ -27,9 +24,6 @@ describe("TopBar", () => {
   beforeEach(() => {
     useAuthStore.setState({
       isAuthenticated: false,
-      accessToken: null,
-      refreshToken: null,
-      getAccessToken: () => null,
     });
     useUIStore.setState({
       sidebarOpen: true,
