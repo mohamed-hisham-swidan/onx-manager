@@ -1161,6 +1161,7 @@ export function createApiClient(
       sort?: string,
       gameVersion?: string,
       compatibleOnly?: boolean,
+      branch?: string,
     ) =>
       request<PluginSearchResultsResponse>(`/api/v1/servers/${serverId}/plugins/marketplace/search`, {
         params: {
@@ -1172,6 +1173,7 @@ export function createApiClient(
           sort: sort && sort !== "relevance" ? sort : undefined,
           game_version: gameVersion || undefined,
           compatible_only: compatibleOnly ? "true" : undefined,
+          branch: branch || undefined,
         },
       }),
     // Global variant: server-independent marketplace search (no server_id in the path).
@@ -1201,9 +1203,15 @@ export function createApiClient(
       request<PluginVersionsResponse>(`/api/v1/marketplace/projects/${projectId}/versions`, {
         params: { limit: limit?.toString(), offset: offset?.toString() },
       }),
-    getProjectVersions: (serverId: string, projectId: string, limit?: number, offset?: number) =>
+    getProjectVersions: (
+      serverId: string,
+      projectId: string,
+      limit?: number,
+      offset?: number,
+      branch?: string,
+    ) =>
       request<PluginVersionsResponse>(`/api/v1/servers/${serverId}/plugins/marketplace/projects/${projectId}/versions`, {
-        params: { limit: limit?.toString(), offset: offset?.toString() },
+        params: { limit: limit?.toString(), offset: offset?.toString(), branch: branch || undefined },
       }),
     installFromMarketplace: (serverId: string, body: InstallModrinthPluginRequest, branch?: string) =>
       request<InstallModrinthPluginResponse>(`/api/v1/servers/${serverId}/plugins/marketplace/install`, {
@@ -1326,8 +1334,18 @@ export function createApiClient(
       request<import("@/server_manager/types").FileItem[]>(`/api/v1/servers/${serverId}/files`, { params: { path, branch, scope } }),
     readServerFileContent: (serverId: string, path: string, branch?: string, scope?: string) =>
       request<import("@/server_manager/types").FileContentResponse>(`/api/v1/servers/${serverId}/files/content`, { params: { path, branch, scope } }),
-    writeServerFileContent: (serverId: string, path: string, content: string, branch?: string) =>
-      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/files/content`, { method: "PUT", params: { path, branch }, body: { content } }),
+    writeServerFileContent: (
+      serverId: string,
+      path: string,
+      content: string,
+      branch?: string,
+      options?: { createOnly?: boolean },
+    ) =>
+      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/files/content`, {
+        method: "PUT",
+        params: { path, branch },
+        body: options?.createOnly ? { content, create_only: true } : { content },
+      }),
     deleteServerFile: (serverId: string, path: string, branch?: string) =>
       request<void>(`/api/v1/servers/${serverId}/files`, { method: "DELETE", params: { path, branch } }),
     uploadServerFile: (serverId: string, path: string, file: File, branch?: string) => {

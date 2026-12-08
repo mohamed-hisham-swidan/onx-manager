@@ -158,15 +158,22 @@ export function LoginPage() {
             </div>
           </div>
 
-          <label className="flex items-center gap-2 text-sm text-text-secondary">
-            <input
-              type="checkbox"
-              name="remember-me"
-              checked={rememberMe}
-              onChange={(e) => setRememberMe(e.target.checked)}
-            />
-            Remember me
-          </label>
+          <div className="flex items-center">
+            <label
+              htmlFor="remember-me"
+              className="inline-flex items-center gap-2.5 text-sm text-text-secondary cursor-pointer select-none"
+            >
+              <input
+                id="remember-me"
+                type="checkbox"
+                name="remember-me"
+                checked={rememberMe}
+                onChange={(e) => setRememberMe(e.target.checked)}
+                className="onx-checkbox shrink-0"
+              />
+              <span>Remember this device</span>
+            </label>
+          </div>
 
           <button
             type="submit"

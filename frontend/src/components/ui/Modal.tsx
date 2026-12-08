@@ -1,6 +1,12 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useId, useRef } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { useBodyScrollLock } from "@/hooks/useBodyScrollLock";
+import {
+  createOverlayId,
+  getFocusableElements,
+  registerOverlay,
+  restoreOverlayFocus,
+} from "@/components/ui/overlayStack";
 
 export interface ModalProps {
   open: boolean;
@@ -15,6 +21,7 @@ export interface ModalProps {
   showCloseButton?: boolean;
   closeOnBackdrop?: boolean;
   closeOnEscape?: boolean;
+  disableClose?: boolean;
   closeButtonAriaLabel?: string;
   ariaLabel?: string;
   className?: string;
@@ -44,6 +51,7 @@ export const Modal: React.FC<ModalProps> = ({
   showCloseButton = true,
   closeOnBackdrop = true,
   closeOnEscape = true,
+  disableClose = false,
   closeButtonAriaLabel,
   ariaLabel,
   className = "",
@@ -52,8 +60,35 @@ export const Modal: React.FC<ModalProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const layerIdRef = useRef<string | null>(null);
+  if (layerIdRef.current === null) {
+    layerIdRef.current = createOverlayId("modal");
+  }
+  const titleId = useId();
+
+  const onCloseRef = useRef(onClose);
+  const closeOnEscapeRef = useRef(closeOnEscape);
+  const disableCloseRef = useRef(disableClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+    closeOnEscapeRef.current = closeOnEscape;
+    disableCloseRef.current = disableClose;
+  }, [onClose, closeOnEscape, disableClose]);
 
   useBodyScrollLock(open);
+
+  // Register with shared topmost overlay stack
+  useEffect(() => {
+    if (!open) return;
+    return registerOverlay({
+      id: layerIdRef.current!,
+      getContainer: () => dialogRef.current,
+      isModal: () => true,
+      canDismissOnEscape: () => closeOnEscapeRef.current && !disableCloseRef.current,
+      onEscapeDismiss: () => onCloseRef.current(),
+    });
+  }, [open]);
 
   // Focus management effect: keyed ONLY on `open` and initialFocusRef
   useEffect(() => {
@@ -66,9 +101,7 @@ export const Modal: React.FC<ModalProps> = ({
       if (initialFocusRef?.current) {
         initialFocusRef.current.focus();
       } else if (dialogRef.current) {
-        const focusable = dialogRef.current.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-        );
+        const focusable = getFocusableElements(dialogRef.current);
         if (focusable.length > 0) {
           focusable[0].focus();
         } else {
@@ -79,65 +112,25 @@ export const Modal: React.FC<ModalProps> = ({
 
     return () => {
       clearTimeout(timer);
-      previousFocusRef.current?.focus();
+      restoreOverlayFocus(previousFocusRef.current);
     };
   }, [open, initialFocusRef]);
 
-  // Keyboard navigation & Escape effect
-  useEffect(() => {
-    if (!open) return;
-
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        if (!closeOnEscape) return;
-        e.stopPropagation();
-        onClose();
-        return;
-      }
-
-      if (e.key === "Tab" && dialogRef.current) {
-        const focusable = dialogRef.current.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-        );
-        if (focusable.length === 0) {
-          e.preventDefault();
-          return;
-        }
-
-        const first = focusable[0];
-        const last = focusable[focusable.length - 1];
-
-        if (!dialogRef.current.contains(document.activeElement)) {
-          e.preventDefault();
-          first.focus();
-          return;
-        }
-
-        if (e.shiftKey) {
-          if (document.activeElement === first) {
-            e.preventDefault();
-            last.focus();
-          }
-        } else {
-          if (document.activeElement === last) {
-            e.preventDefault();
-            first.focus();
-          }
-        }
-      }
-    }
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open, closeOnEscape, onClose]);
-
   if (!open) return null;
 
-  const accessibleTitle = typeof title === "string" ? title : ariaLabel || "Dialog";
+  const hasExplicitAriaLabel = Boolean(ariaLabel);
+  const hasStringTitle = typeof title === "string" && title.trim().length > 0;
+  const computedAriaLabel = hasExplicitAriaLabel
+    ? ariaLabel
+    : hasStringTitle
+    ? title
+    : !title
+    ? "Dialog"
+    : undefined;
+  const computedAriaLabelledBy = !computedAriaLabel && title ? titleId : undefined;
 
   const isDrawer = variant === "drawer";
+  const canDismissBackdrop = closeOnBackdrop && !disableClose;
 
   return (
     <div
@@ -150,7 +143,7 @@ export const Modal: React.FC<ModalProps> = ({
       {/* Backdrop */}
       <div
         className="fixed inset-0 bg-black/60 backdrop-blur-xs transition-opacity"
-        onClick={closeOnBackdrop ? onClose : undefined}
+        onClick={canDismissBackdrop ? onClose : undefined}
         aria-hidden="true"
       />
 
@@ -159,7 +152,8 @@ export const Modal: React.FC<ModalProps> = ({
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label={accessibleTitle}
+        aria-label={computedAriaLabel}
+        aria-labelledby={computedAriaLabelledBy}
         tabIndex={-1}
         className={
           isDrawer
@@ -176,7 +170,7 @@ export const Modal: React.FC<ModalProps> = ({
           >
             <div className="min-w-0">
               {title && (
-                <h2 className="text-lg font-semibold text-text-primary">
+                <h2 id={titleId} className="text-lg font-semibold text-text-primary">
                   {title}
                 </h2>
               )}
@@ -190,9 +184,10 @@ export const Modal: React.FC<ModalProps> = ({
             {showCloseButton && (
               <button
                 type="button"
-                onClick={onClose}
+                disabled={disableClose}
+                onClick={disableClose ? undefined : onClose}
                 aria-label={closeButtonAriaLabel || "Close dialog"}
-                className="shrink-0 rounded-lg p-1 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary focus:outline-hidden focus:ring-2 focus:ring-border-focus cursor-pointer"
+                className="shrink-0 rounded-lg p-1 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary focus:outline-hidden focus:ring-2 focus:ring-border-focus disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
               >
                 <Icon name="x" size={18} />
               </button>

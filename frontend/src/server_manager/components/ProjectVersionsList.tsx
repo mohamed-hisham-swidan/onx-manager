@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useMemo, useState } from "react";
 import * as pluginHooks from "@/server_manager/hooks/usePlugins";
 import {
   MARKETPLACE_PAGE_SIZE,
@@ -29,6 +28,7 @@ import type { PluginVersionResponse } from "@/types";
 export interface ProjectVersionsListProps {
   projectId: string;
   serverId?: string;
+  branch?: string;
   onInstallVersion?: (version: PluginVersionResponse) => void;
 }
 
@@ -73,11 +73,16 @@ function releaseKey(version: string): string | null {
 export function ProjectVersionsList({
   projectId,
   serverId,
+  branch,
   onInstallVersion,
 }: ProjectVersionsListProps) {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const urlPage = Math.max(1, Number(searchParams.get("page")) || 1);
-  const offset = (urlPage - 1) * MARKETPLACE_PAGE_SIZE;
+  const [pageState, setPageState] = useState<{ projectId: string; page: number }>({
+    projectId,
+    page: 1,
+  });
+  const currentPage = pageState.projectId === projectId ? pageState.page : 1;
+  const setCurrentPage = (nextPage: number) => setPageState({ projectId, page: nextPage });
+  const offset = (currentPage - 1) * MARKETPLACE_PAGE_SIZE;
   const { data: servers } = useServersList();
   const lastUsedServerId = useLastUsedServerStore((s) => s.lastUsedServerId);
 
@@ -103,7 +108,7 @@ export function ProjectVersionsList({
   const serverVersionsQuery = serverVersionsHook(
     targetServer?.server_id ?? "",
     projectId,
-    { enabled: useServerQuery, offset },
+    { enabled: useServerQuery, offset, ...(branch ? { branch } : {}) },
   );
   const globalVersionsQuery = useMarketplaceProjectVersions(
     projectId,
@@ -123,13 +128,7 @@ export function ProjectVersionsList({
   const [expandedCards, setExpandedCards] = useState<Set<string>>(() => new Set());
   const [expandedNotes, setExpandedNotes] = useState<Set<string>>(() => new Set());
 
-  useEffect(() => {
-    if (versionsData && urlPage > totalPages) {
-      const nextParams = new URLSearchParams(searchParams);
-      nextParams.set("page", String(totalPages));
-      setSearchParams(nextParams, { replace: true });
-    }
-  }, [versionsData, urlPage, totalPages, searchParams, setSearchParams]);
+  const clampedPage = Math.min(currentPage, totalPages);
 
   const uniqueLoaders = useMemo(() => {
     const seen = new Set<string>();
@@ -595,7 +594,13 @@ export function ProjectVersionsList({
         </div>
       )}
 
-      {totalVersions > 0 && <Pagination totalItems={totalVersions} />}
+      {totalVersions > 0 && (
+        <Pagination
+          totalItems={totalVersions}
+          page={clampedPage}
+          onPageChange={setCurrentPage}
+        />
+      )}
     </div>
   );
 }

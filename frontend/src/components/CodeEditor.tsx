@@ -207,6 +207,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   const gutterRef = useRef<HTMLPreElement>(null);
 
   const [cursorPos, setCursorPos] = useState({ line: 1, col: 1 });
+  const [tabEscaped, setTabEscaped] = useState(false);
 
   const language = useMemo(() => detectLanguage(filename), [filename]);
   const normalizedValue = useMemo(() => value.replace(/\r\n/g, "\n"), [value]);
@@ -260,9 +261,22 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
       return;
     }
 
+    if (e.key === "Escape" && !readOnly) {
+      setTabEscaped((prev) => !prev);
+      return;
+    }
+
     if (e.key === "Tab") {
+      if (readOnly || tabEscaped) {
+        // Allow native Tab / Shift+Tab focus movement
+        setTabEscaped(false);
+        return;
+      }
+      if (e.shiftKey) {
+        // Allow Shift+Tab to exit backward without trapping
+        return;
+      }
       e.preventDefault();
-      if (readOnly) return;
       const textarea = textareaRef.current;
       if (!textarea) return;
 
@@ -277,6 +291,11 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
           updateCursor();
         }
       }, 0);
+      return;
+    }
+
+    if (tabEscaped) {
+      setTabEscaped(false);
     }
   };
 
@@ -359,7 +378,11 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
               }}
               onKeyDown={handleKeyDown}
               onKeyUp={updateCursor}
-              onClick={updateCursor}
+              onClick={() => {
+                setTabEscaped(false);
+                updateCursor();
+              }}
+              onBlur={() => setTabEscaped(false)}
               onSelect={updateCursor}
               readOnly={readOnly}
               aria-readonly={readOnly || undefined}
@@ -394,6 +417,14 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
           )}
         </div>
         <div className="flex items-center gap-4">
+          {!readOnly && (
+            <span
+              data-testid="editor-tab-hint"
+              className="hidden sm:inline font-mono text-[11px] text-text-muted"
+            >
+              {tabEscaped ? "Tab moves focus" : "Esc then Tab to exit"}
+            </span>
+          )}
           {!readOnly && onSave && (
             <span className="hidden sm:inline font-mono text-[11px] text-text-muted">
               Ctrl+S to save

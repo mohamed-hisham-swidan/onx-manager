@@ -95,7 +95,7 @@ export function BackupDetailsDrawer({
               : null}
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            {isCompleted && canRestore && (
+            {isCompleted && canRestore && !server.deleted && (
               <button
                 type="button"
                 onClick={() => onRestore(backup)}
@@ -173,36 +173,67 @@ export function BackupDetailsDrawer({
             {verification ? (
               <div className="space-y-2 text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="text-text-muted">Overall Status</span>
+                  <span className="text-text-muted">Verified Bytes</span>
                   <span
+                    data-testid="verification-bytes-status"
                     className={`font-semibold ${
-                      verification.valid ? "text-status-success" : "text-status-danger"
+                      verification.valid && verification.artifact_matches !== false
+                        ? "text-status-success"
+                        : "text-status-danger"
                     }`}
                   >
-                    {verification.valid ? "Verified" : "Integrity Failed"}
+                    {verification.valid && verification.artifact_matches !== false
+                      ? "Verified"
+                      : "Integrity Failed"}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-text-muted">Checksum Valid</span>
-                  <span className="font-medium text-text-primary">
-                    {verification.checksum_valid ? "Yes" : "No"}
+                  <span className="text-text-muted">Artifact Present</span>
+                  <span
+                    className={`font-medium ${
+                      verification.artifact_present === false
+                        ? "text-status-danger"
+                        : "text-text-primary"
+                    }`}
+                  >
+                    {verification.artifact_present === undefined || verification.artifact_present === null
+                      ? "Unknown"
+                      : verification.artifact_present
+                        ? "Yes"
+                        : "No"}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-text-muted">Size Valid</span>
-                  <span className="font-medium text-text-primary">
-                    {verification.size_valid ? "Yes" : "No"}
+                  <span className="text-text-muted">Artifact Checksum Match</span>
+                  <span
+                    data-testid="verification-artifact-matches"
+                    className={`font-medium ${
+                      verification.artifact_matches === true
+                        ? "text-status-success"
+                        : verification.artifact_matches === false
+                          ? "text-status-danger"
+                          : "text-text-muted"
+                    }`}
+                  >
+                    {verification.artifact_matches === true
+                      ? "Yes"
+                      : verification.artifact_matches === false
+                        ? "No"
+                        : "Not checked"}
                   </span>
                 </div>
-                {verification.artifact_present !== undefined &&
-                  verification.artifact_present !== null && (
-                    <div className="flex items-center justify-between">
-                      <span className="text-text-muted">Artifact Present</span>
-                      <span className="font-medium text-text-primary">
-                        {verification.artifact_present ? "Yes" : "No"}
-                      </span>
-                    </div>
-                  )}
+                <div className="flex items-center justify-between">
+                  <span className="text-text-muted">Recorded Metadata (Checksum / Size)</span>
+                  <span className="font-medium text-text-secondary">
+                    {verification.checksum_valid && verification.size_valid ? "Recorded" : "Missing"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-text-muted">Tested Boot</span>
+                  <span className="font-medium text-text-muted">
+                    Not tested (byte integrity only)
+                  </span>
+                </div>
                 {verification.artifact_error && (
                   <div className="rounded-lg border border-status-danger-border bg-status-danger-bg/50 p-2.5 font-mono text-[11px] text-status-danger break-words">
                     {verification.artifact_error}

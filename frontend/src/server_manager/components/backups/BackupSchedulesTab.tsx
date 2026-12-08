@@ -160,7 +160,7 @@ export function BackupSchedulesTab({
       {readOnlyMode && (
         <div className="rounded-xl border border-status-info-border bg-status-info-bg/40 px-4 py-2.5 text-xs text-status-info flex items-center gap-2">
           <Icon name="lock" size={14} className="shrink-0" />
-          <span>Read-only access: administrator permissions are required to create or delete backup schedules.</span>
+          <span>Read-only access: you do not have permission to create or delete backup schedules.</span>
         </div>
       )}
 
@@ -204,7 +204,8 @@ export function BackupSchedulesTab({
                   <th className="px-4 py-3 text-left">Server</th>
                   <th className="px-4 py-3 text-left">Frequency</th>
                   <th className="px-4 py-3 text-left">Backup Type</th>
-                  <th className="px-4 py-3 text-left">Last Run</th>
+                  <th className="px-4 py-3 text-left">Next Run</th>
+                  <th className="px-4 py-3 text-left">Last Dispatched</th>
                   <th className="px-4 py-3 text-left">Status</th>
                   <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
@@ -239,8 +240,34 @@ export function BackupSchedulesTab({
                         </div>
                       </td>
                       <td
+                        className="px-4 py-3 text-xs text-text-secondary"
+                        title={
+                          sched.next_run_at
+                            ? `${formatDateTime(sched.next_run_at)}${sched.timezone ? ` (${sched.timezone})` : ""}`
+                            : undefined
+                        }
+                      >
+                        {sched.next_run_at ? (
+                          <div>
+                            <div className="font-medium text-text-primary">
+                              {formatRelativeTime(sched.next_run_at) || "soon"}
+                            </div>
+                            <div className="text-[11px] text-text-muted">
+                              {formatDateTime(sched.next_run_at)}
+                              {sched.timezone ? ` · ${sched.timezone}` : ""}
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-text-muted">—</span>
+                        )}
+                      </td>
+                      <td
                         className="px-4 py-3 text-xs text-text-muted"
-                        title={sched.last_run_at ? formatDateTime(sched.last_run_at) : undefined}
+                        title={
+                          sched.last_run_at
+                            ? `Last dispatched at ${formatDateTime(sched.last_run_at)} (dispatch time only — check Backups list for completion status)`
+                            : "Never dispatched"
+                        }
                       >
                         {sched.last_run_at ? formatRelativeTime(sched.last_run_at) || "just now" : "Never"}
                       </td>
@@ -317,9 +344,17 @@ export function BackupSchedulesTab({
                     <span>{scopeMeta.shortLabel}</span>
                   </div>
                   <div className="flex items-center justify-between pt-2 border-t border-border-subtle text-xs text-text-muted">
-                    <span>
-                      Last run: {sched.last_run_at ? formatRelativeTime(sched.last_run_at) || "just now" : "Never"}
-                    </span>
+                    <div className="space-y-0.5">
+                      {sched.next_run_at && (
+                        <div>
+                          Next run: {formatRelativeTime(sched.next_run_at) || "soon"}
+                          {sched.timezone ? ` (${sched.timezone})` : ""}
+                        </div>
+                      )}
+                      <div>
+                        Last dispatched: {sched.last_run_at ? formatRelativeTime(sched.last_run_at) || "just now" : "Never"}
+                      </div>
+                    </div>
                     <InlineConfirmButton
                       label="Delete"
                       confirmLabel="Sure?"
@@ -347,6 +382,7 @@ export function BackupSchedulesTab({
         size="lg"
         closeOnEscape={!createSchedule.isPending}
         closeOnBackdrop={!createSchedule.isPending}
+        disableClose={createSchedule.isPending}
       >
         <form onSubmit={handleCreateSubmit} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -360,18 +396,33 @@ export function BackupSchedulesTab({
               <select
                 id="schedule-server"
                 aria-label="Target server"
-                value={selectedServerId}
+                value={scopedServerId ?? selectedServerId}
                 onChange={(e) => handleServerChange(e.target.value)}
-                disabled={createSchedule.isPending}
-                className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:border-border-focus focus:outline-hidden focus:ring-2 focus:ring-border-focus"
+                disabled={Boolean(scopedServerId) || createSchedule.isPending}
+                aria-readonly={Boolean(scopedServerId) || undefined}
+                className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:border-border-focus focus:outline-hidden focus:ring-2 focus:ring-border-focus disabled:opacity-50"
               >
-                <option value="">Select a server...</option>
-                {servers.map((s) => (
-                  <option key={s.server_id} value={s.server_id}>
-                    {s.name}
+                {scopedServerId ? (
+                  <option value={scopedServerId}>
+                    {serverMap.get(scopedServerId) ?? scopedServerId}
                   </option>
-                ))}
+                ) : (
+                  <>
+                    <option value="">Select a server...</option>
+                    {servers.map((s) => (
+                      <option key={s.server_id} value={s.server_id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </>
+                )}
               </select>
+              {scopedServerId && (
+                <p className="mt-1 flex items-center gap-1 text-[11px] text-text-muted">
+                  <Icon name="lock" size={11} className="shrink-0" />
+                  <span>Locked to this server.</span>
+                </p>
+              )}
             </div>
 
             <div>
@@ -413,8 +464,15 @@ export function BackupSchedulesTab({
               <select
                 id="schedule-tier"
                 value={tier}
-                onChange={(e) => setTier(e.target.value as "tier_1" | "tier_2")}
-                className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:border-border-focus focus:outline-hidden"
+                disabled={createSchedule.isPending}
+                onChange={(e) => {
+                  const nextTier = e.target.value as "tier_1" | "tier_2";
+                  setTier(nextTier);
+                  if (nextTier === "tier_2") {
+                    setBackupType("full");
+                  }
+                }}
+                className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:border-border-focus focus:outline-hidden disabled:opacity-50"
               >
                 <option value="tier_1">Quick Snapshot</option>
                 <option value="tier_2">Encrypted Archive</option>
@@ -430,9 +488,10 @@ export function BackupSchedulesTab({
               </label>
               <select
                 id="schedule-scope"
-                value={backupType}
+                value={tier === "tier_2" ? "full" : backupType}
+                disabled={createSchedule.isPending || tier === "tier_2"}
                 onChange={(e) => setBackupType(e.target.value)}
-                className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:border-border-focus focus:outline-hidden"
+                className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:border-border-focus focus:outline-hidden disabled:opacity-50"
               >
                 {BACKUP_SCOPES.map((s) => (
                   <option key={s.value} value={s.value}>
@@ -440,6 +499,11 @@ export function BackupSchedulesTab({
                   </option>
                 ))}
               </select>
+              {tier === "tier_2" && (
+                <p className="mt-1 text-[11px] text-text-muted">
+                  Encrypted Archives always capture the full server.
+                </p>
+              )}
             </div>
           </div>
 

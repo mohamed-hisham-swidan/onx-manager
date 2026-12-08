@@ -287,6 +287,7 @@ export function InstallModal({
   const versionsQuery = useProjectVersions(selectedServerId, project.project_id, {
     enabled: isOpen && !!selectedServerId,
     limit: 50,
+    ...(branch ? { branch } : {}),
   });
 
   const versionsResponse: PluginVersionsResponse | undefined = versionsQuery.data;

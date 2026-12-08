@@ -194,6 +194,7 @@ export function ProjectCard({
         <div className="flex items-center gap-3">
           <Link
             to={detailPath}
+            aria-label={`View ${project.title} details`}
             onClick={(e) => e.stopPropagation()}
             className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-surface-muted overflow-hidden"
           >

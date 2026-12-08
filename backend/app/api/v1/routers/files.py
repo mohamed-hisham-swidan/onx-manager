@@ -1106,6 +1106,32 @@ async def write_file_content(
             http_status=413,
         )
 
+    if body.create_only:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(str(target_path), flags, 0o644)
+        except FileExistsError:
+            raise MCSError(
+                message=f"File '{rel_str}' already exists.",
+                code="FILE_ALREADY_EXISTS",
+                details={"path": rel_str},
+                http_status=409,
+            ) from None
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(encoded)
+                fh.flush()
+                with contextlib.suppress(OSError):
+                    os.fsync(fh.fileno())
+        except Exception:
+            with contextlib.suppress(OSError):
+                target_path.unlink()
+            raise
+        return FileContentResponse(path=rel_str, content=body.content)
+
     # Use write_binary_atomic to prevent partial file writes on failure
     local_fs.write_binary_atomic(str(target_path), encoded)
     return FileContentResponse(path=rel_str, content=body.content)

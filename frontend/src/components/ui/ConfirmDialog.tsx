@@ -1,9 +1,16 @@
-import { useEffect, useRef } from "react";
+import React, { useEffect, useId, useRef } from "react";
 import { Icon } from "@/components/ui/Icon";
+import { useBodyScrollLock } from "@/hooks/useBodyScrollLock";
+import {
+  createOverlayId,
+  registerOverlay,
+  restoreOverlayFocus,
+} from "@/components/ui/overlayStack";
 
 export interface ConfirmDialogProps {
   open: boolean;
-  title: string;
+  title: React.ReactNode;
+  ariaLabel?: string;
   description?: string;
   children?: React.ReactNode;
   confirmLabel?: string;
@@ -17,6 +24,7 @@ export interface ConfirmDialogProps {
 export function ConfirmDialog({
   open,
   title,
+  ariaLabel,
   description,
   children,
   confirmLabel = "Confirm",
@@ -31,6 +39,24 @@ export function ConfirmDialog({
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const confirmLockRef = useRef(false);
+  const titleId = useId();
+
+  const layerIdRef = useRef<string | null>(null);
+  if (layerIdRef.current === null) {
+    layerIdRef.current = createOverlayId("confirm");
+  }
+
+  const onCancelRef = useRef(onCancel);
+  const isPendingRef = useRef(isPending);
+  const variantRef = useRef(variant);
+
+  useEffect(() => {
+    onCancelRef.current = onCancel;
+    isPendingRef.current = isPending;
+    variantRef.current = variant;
+  }, [onCancel, isPending, variant]);
+
+  useBodyScrollLock(open);
 
   useEffect(() => {
     if (!open || !isPending) {
@@ -38,60 +64,43 @@ export function ConfirmDialog({
     }
   }, [open, isPending]);
 
+  // Register with shared topmost overlay stack (no focus recapture on prop updates)
+  useEffect(() => {
+    if (!open) return;
+    return registerOverlay({
+      id: layerIdRef.current!,
+      getContainer: () => dialogRef.current,
+      isModal: () => true,
+      canDismissOnEscape: () => !isPendingRef.current,
+      onEscapeDismiss: () => onCancelRef.current(),
+    });
+  }, [open]);
+
+  // Initial focus and restoration keyed ONLY on `open`
   useEffect(() => {
     if (!open) return;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
-    if (variant === "danger") {
+    if (variantRef.current === "danger") {
       cancelButtonRef.current?.focus();
     } else {
       confirmButtonRef.current?.focus();
     }
 
-    function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        if (isPending) return;
-        onCancel();
-        return;
-      }
-      if (e.key === "Tab" && dialogRef.current) {
-        const focusable = dialogRef.current.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-        );
-        if (focusable.length === 0) {
-          e.preventDefault();
-          return;
-        }
-        const first = focusable[0];
-        const last = focusable[focusable.length - 1];
-
-        if (!dialogRef.current.contains(document.activeElement)) {
-          e.preventDefault();
-          first.focus();
-          return;
-        }
-
-        if (e.shiftKey) {
-          if (document.activeElement === first) {
-            e.preventDefault();
-            last.focus();
-          }
-        } else {
-          if (document.activeElement === last) {
-            e.preventDefault();
-            first.focus();
-          }
-        }
-      }
-    }
-
-    window.addEventListener("keydown", onKey);
     return () => {
-      window.removeEventListener("keydown", onKey);
-      previousFocusRef.current?.focus();
+      restoreOverlayFocus(previousFocusRef.current);
     };
-  }, [open, onCancel, variant, isPending]);
+  }, [open]);
 
   if (!open) return null;
+
+  const hasExplicitAriaLabel = Boolean(ariaLabel);
+  const hasStringTitle = typeof title === "string" && title.trim().length > 0;
+  const computedAriaLabel = hasExplicitAriaLabel
+    ? ariaLabel
+    : hasStringTitle
+    ? title
+    : undefined;
+  const computedAriaLabelledBy = !computedAriaLabel ? titleId : undefined;
 
   const iconColors =
     variant === "danger"
@@ -122,15 +131,17 @@ export function ConfirmDialog({
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label={title}
+        aria-label={computedAriaLabel}
+        aria-labelledby={computedAriaLabelledBy}
         aria-busy={isPending ? "true" : undefined}
+        tabIndex={-1}
         className="relative z-10 flex w-full max-w-sm max-h-[calc(100vh-2rem)] max-h-[calc(100dvh-2rem)] flex-col overflow-hidden rounded-xl border border-border-subtle bg-surface-card p-5 sm:p-6 shadow-2xl transition-all"
       >
         <div className="shrink-0">
           <div className={`mb-4 flex h-11 w-11 items-center justify-center rounded-xl ${iconColors}`}>
             <Icon name="alert" size={22} />
           </div>
-          <h2 className="mb-1 text-base font-semibold text-text-primary">{title}</h2>
+          <h2 id={titleId} className="mb-1 text-base font-semibold text-text-primary">{title}</h2>
         </div>
         {(description || children) && (
           <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">

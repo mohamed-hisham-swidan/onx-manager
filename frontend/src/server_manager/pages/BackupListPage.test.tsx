@@ -608,7 +608,7 @@ describe("BackupListPage", () => {
     expect(toastSpy).toHaveBeenCalledWith(
       "info",
       "Restore Scheduled",
-      "Server is active. Restore will execute once the server is stopped.",
+      "Server is active. Restore is queued and will apply automatically on the next server start or restart.",
     );
   });
 

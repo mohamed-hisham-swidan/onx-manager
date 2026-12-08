@@ -43,7 +43,8 @@ describe("LoginPage", () => {
     expect(screen.queryByLabelText("Email")).not.toBeInTheDocument();
     expect(screen.getByLabelText("Password")).toHaveAttribute("name", "password");
     expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
-    expect(screen.getByRole("checkbox", { name: "Remember me" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Remember this device" })).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "Remember this device" })).not.toBeChecked();
   });
 
   it("renders enlarged sign-in header with welcome subtitle and h-11 controls in max-w-md card", () => {
@@ -96,7 +97,7 @@ describe("LoginPage", () => {
     renderPage([{ pathname: "/login", state: { from } }]);
     await user.type(screen.getByLabelText("Username"), "admin");
     await user.type(screen.getByLabelText("Password"), "secret");
-    await user.click(screen.getByRole("checkbox", { name: "Remember me" }));
+    await user.click(screen.getByRole("checkbox", { name: "Remember this device" }));
     await user.click(screen.getByRole("button", { name: "Sign in" }));
     expect(mockLogin).toHaveBeenCalledWith({ username: "admin", password: "secret", remember_me: true });
     expect(mockNavigate).toHaveBeenCalledWith(expected, { replace: true });

@@ -127,6 +127,13 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     ? extractApiErrorMessage(contentError, "Unable to read file content")
     : "";
 
+  const canSave =
+    isDirty &&
+    !isReadOnly &&
+    !isSaving &&
+    !isContentLoading &&
+    !contentError;
+
   return (
     <div className="flex flex-col flex-1 min-h-0 min-w-0 h-full bg-surface-card rounded-xl shadow-xs border border-border-subtle overflow-hidden">
       {/* Editor Header */}
@@ -244,12 +251,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
                 size="sm"
                 icon="save"
                 onClick={onSave}
-                disabled={
-                  !isDirty ||
-                  isSaving ||
-                  isContentLoading ||
-                  Boolean(contentError)
-                }
+                disabled={!canSave}
                 loading={isSaving}
               >
                 {isLiveState ? "Save Live State" : "Save"}
@@ -401,7 +403,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
             filename={editingFile.name}
             readOnly={isReadOnly}
             onChange={onChangeContent}
-            onSave={isDirty && !isReadOnly ? onSave : undefined}
+            onSave={canSave ? onSave : undefined}
             className="flex-1 min-h-0 h-full"
           />
         )}

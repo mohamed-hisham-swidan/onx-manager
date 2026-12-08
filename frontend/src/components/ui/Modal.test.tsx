@@ -397,5 +397,80 @@ describe("Modal Primitive", () => {
       expect(screen.queryByRole("dialog", { name: "Confirm Action" })).not.toBeInTheDocument();
       expect(screen.getByRole("dialog", { name: "Parent Modal" })).toBeInTheDocument();
     });
+
+    it("closes only the topmost stacked dialog on Escape and suppresses Escape when topmost is pending", () => {
+      const parentClose = vi.fn();
+      const childCancel = vi.fn();
+
+      function StackedEscape({ childPending }: { childPending: boolean }) {
+        const [confirmOpen, setConfirmOpen] = useState(true);
+        return (
+          <Modal open={true} onClose={parentClose} title="Parent Modal">
+            <button>Parent Button</button>
+            <ConfirmDialog
+              open={confirmOpen}
+              title="Child Confirm"
+              isPending={childPending}
+              onConfirm={() => {}}
+              onCancel={() => {
+                childCancel();
+                setConfirmOpen(false);
+              }}
+            />
+          </Modal>
+        );
+      }
+
+      const { rerender } = render(<StackedEscape childPending={true} />);
+      // Pending topmost ConfirmDialog must consume Escape and NOT close parent Modal
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(childCancel).not.toHaveBeenCalled();
+      expect(parentClose).not.toHaveBeenCalled();
+
+      // When no longer pending, first Escape closes only Child Confirm
+      rerender(<StackedEscape childPending={false} />);
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(childCancel).toHaveBeenCalledTimes(1);
+      expect(parentClose).not.toHaveBeenCalled();
+
+      // Second Escape closes Parent Modal
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(parentClose).toHaveBeenCalledTimes(1);
+    });
+
+    it("supports JSX title with aria-labelledby instead of falling back to generic Dialog label", () => {
+      render(
+        <Modal
+          open
+          onClose={() => {}}
+          title={
+            <span>
+              <span aria-hidden="true">!</span> Restore Backup
+            </span>
+          }
+        >
+          <div>Body</div>
+        </Modal>
+      );
+
+      expect(screen.getByRole("dialog", { name: /Restore Backup/i })).toBeInTheDocument();
+    });
+
+    it("guards header close button, backdrop, and Escape when disableClose is true", () => {
+      const onClose = vi.fn();
+      render(
+        <Modal open onClose={onClose} disableClose={true} title="Busy Modal">
+          <div>Saving...</div>
+        </Modal>
+      );
+
+      const closeBtn = screen.getByLabelText("Close dialog");
+      expect(closeBtn).toBeDisabled();
+      fireEvent.click(closeBtn);
+      fireEvent.keyDown(window, { key: "Escape" });
+      const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60");
+      fireEvent.click(backdrop!);
+      expect(onClose).not.toHaveBeenCalled();
+    });
   });
 });

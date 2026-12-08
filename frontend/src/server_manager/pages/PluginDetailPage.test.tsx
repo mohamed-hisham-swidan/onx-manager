@@ -195,9 +195,9 @@ describe("PluginDetailPage", () => {
 
     // Detail tabs present (Description, enabled Changelog, Versions)
     expect(screen.getByTestId("detail-tabs")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Description" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Changelog" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Versions" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Description" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Changelog" })).toBeEnabled();
+    expect(screen.getByRole("tab", { name: "Versions" })).toBeInTheDocument();
 
     // Real followers stat rendered (1.2k)
     expect(screen.getByText("1.2k")).toBeInTheDocument();
@@ -239,11 +239,11 @@ describe("PluginDetailPage", () => {
   it("switches to Changelog and Versions tabs when clicked", () => {
     renderDetailPage();
 
-    fireEvent.click(screen.getByRole("button", { name: "Changelog" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Changelog" }));
     expect(screen.getByTestId("project-changelog-list")).toBeInTheDocument();
     expect(screen.getByText("Performance fix")).toBeInTheDocument();
 
-    const versionsTab = screen.getByRole("button", { name: "Versions" });
+    const versionsTab = screen.getByRole("tab", { name: "Versions" });
     fireEvent.click(versionsTab);
 
     expect(screen.queryByTestId("description-section")).not.toBeInTheDocument();

@@ -106,20 +106,74 @@ export function useServerFilesController() {
   const [sortDirection, setSortDirection] = useState<SortDirection>("asc");
   const [currentPage, setCurrentPage] = useState(1);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
-  const [fileToDelete, setFileToDelete] = useState<UnifiedFileRow | null>(null);
-  const [showBulkDelete, setShowBulkDelete] = useState(false);
+  const [fileToDelete, setFileToDeleteState] = useState<{
+    row: UnifiedFileRow;
+    serverId: string;
+    branch?: string;
+    currentPath: string;
+    viewMode: FilesViewMode;
+  } | null>(null);
+  const [bulkDeleteTarget, setBulkDeleteTarget] = useState<{
+    paths: string[];
+    serverId: string;
+    branch?: string;
+    currentPath: string;
+  } | null>(null);
   const [showNewFile, setShowNewFile] = useState(false);
   const [showNewFolder, setShowNewFolder] = useState(false);
   const [showCommitDialog, setShowCommitDialog] = useState(false);
   const [reloadCommand, setReloadCommand] = useState("");
   const [copiedPath, setCopiedPath] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
-  const [pendingOverwrite, setPendingOverwrite] = useState<{ files: File[]; collisions: string[] } | null>(null);
+  const [pendingOverwrite, setPendingOverwrite] = useState<{
+    files: File[];
+    collisions: string[];
+    serverId: string;
+    branch?: string;
+    currentPath: string;
+  } | null>(null);
+
+  const setFileToDelete = useCallback(
+    (row: UnifiedFileRow | null) => {
+      if (!row || !serverId) {
+        setFileToDeleteState(null);
+        return;
+      }
+      setFileToDeleteState({
+        row,
+        serverId,
+        branch: activeBranch,
+        currentPath,
+        viewMode,
+      });
+    },
+    [serverId, activeBranch, currentPath, viewMode],
+  );
+
+  const setShowBulkDelete = useCallback(
+    (open: boolean) => {
+      if (!open || !serverId) {
+        setBulkDeleteTarget(null);
+        return;
+      }
+      setBulkDeleteTarget({
+        paths: Array.from(selectedPaths),
+        serverId,
+        branch: activeBranch,
+        currentPath,
+      });
+    },
+    [serverId, activeBranch, currentPath, selectedPaths],
+  );
 
   const [prevPath, setPrevPath] = useState(currentPath);
   if (currentPath !== prevPath) {
     setPrevPath(currentPath);
     setSelectedPaths(new Set());
+    setCurrentPage(1);
+    setFileToDeleteState(null);
+    setBulkDeleteTarget(null);
+    setPendingOverwrite(null);
   }
 
   const [prevFileParam, setPrevFileParam] = useState<string | null>(fileParam);
@@ -127,6 +181,7 @@ export function useServerFilesController() {
     setPrevFileParam(fileParam);
     setUserEdited(false);
     setEditContent("");
+    setReloadCommand("");
     if (fileParam && !splitView) {
       setActiveFileSource(viewMode);
     }
@@ -139,10 +194,18 @@ export function useServerFilesController() {
     previousScopeRef.current = scopeKey;
     setUserEdited(false);
     setEditContent("");
+    setReloadCommand("");
     setOpenedFileMeta(null);
     setPendingFileSwitch(null);
     setPendingViewSwitch(null);
     setSelectedPaths(new Set());
+    setFileToDeleteState(null);
+    setBulkDeleteTarget(null);
+    setPendingOverwrite(null);
+    setShowNewFile(false);
+    setShowNewFolder(false);
+    setShowCommitDialog(false);
+    setCurrentPage(1);
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
       next.delete("file");
@@ -175,7 +238,7 @@ export function useServerFilesController() {
   const logsQuery = useQuery({
     queryKey: queryKeys.files.logsList(serverId!, activeBranch),
     queryFn: () => api.listServerFiles(serverId!, "", activeBranch, "logs"),
-    enabled: Boolean(serverId && canAccessFiles && isLogsView),
+    enabled: Boolean(serverId && (canAccessFiles || canViewLogsOnly) && isLogsView),
   });
 
   const activeEditorIsLiveState = activeFileSource === "live-state";
@@ -248,7 +311,9 @@ export function useServerFilesController() {
   const logContentQuery = useQuery<FileContentResponse>({
     queryKey: queryKeys.files.logsContent(serverId!, editingFile?.path ?? "", activeBranch),
     queryFn: () => api.readServerFileContent(serverId!, editingFile!.path, activeBranch, "logs"),
-    enabled: Boolean(serverId && canAccessFiles && editingFile && activeFileSource === "logs"),
+    enabled: Boolean(
+      serverId && (canAccessFiles || canViewLogsOnly) && editingFile && activeFileSource === "logs",
+    ),
   });
 
   const savedContent = activeEditorIsLogs
@@ -268,6 +333,9 @@ export function useServerFilesController() {
     setSearchQuery("");
     setCurrentPage(1);
     setSelectedPaths(new Set());
+    setFileToDeleteState(null);
+    setBulkDeleteTarget(null);
+    setPendingOverwrite(null);
     if (!splitView) {
       setUserEdited(false);
       setEditContent("");
@@ -340,6 +408,7 @@ export function useServerFilesController() {
     });
     setUserEdited(false);
     setEditContent("");
+    setReloadCommand("");
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
       next.set("file", row.path);
@@ -352,6 +421,9 @@ export function useServerFilesController() {
     sourceOverride?: FilesViewMode,
   ) => {
     const targetSource = sourceOverride ?? viewMode;
+    if (editingFile && row.path === editingFile.path && targetSource === activeFileSource) {
+      return;
+    }
     if (
       editingFile &&
       isDirty &&
@@ -382,7 +454,6 @@ export function useServerFilesController() {
     setOpenedFileMeta(null);
     setPendingFileSwitch(null);
     setPendingViewSwitch(null);
-    setSplitView(false);
     const closedSource = activeFileSource;
     setActiveFileSource(viewMode);
     setSearchParams((prev) => {
@@ -418,29 +489,60 @@ export function useServerFilesController() {
   };
 
   const deleteMutation = useMutation({
-    mutationFn: (path: string) =>
-      activeBranch ? api.deleteServerFile(serverId!, path, activeBranch) : api.deleteServerFile(serverId!, path),
-    onSuccess: () => {
+    mutationFn: (target: { path: string; serverId: string; branch?: string }) =>
+      target.branch
+        ? api.deleteServerFile(target.serverId, target.path, target.branch)
+        : api.deleteServerFile(target.serverId, target.path),
+    onSuccess: (_data, target) => {
       toast("success", "Item deleted");
-      queryClient.invalidateQueries({ queryKey: queryKeys.files.list(serverId!, currentPath, activeBranch) });
-      setFileToDelete(null);
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.files.list(target.serverId, currentPath, target.branch),
+      });
+      setFileToDeleteState(null);
     },
     onError: (err) => handleMutationError("Failed to delete item", err),
   });
 
   const bulkDeleteMutation = useMutation({
-    mutationFn: async (paths: string[]) => {
-      for (const p of paths) {
-        if (activeBranch) await api.deleteServerFile(serverId!, p, activeBranch);
-        else await api.deleteServerFile(serverId!, p);
+    mutationFn: async (target: { paths: string[]; serverId: string; branch?: string }) => {
+      const succeeded: string[] = [];
+      const failed: Array<{ path: string; reason: string }> = [];
+      for (const p of target.paths) {
+        try {
+          if (target.branch) await api.deleteServerFile(target.serverId, p, target.branch);
+          else await api.deleteServerFile(target.serverId, p);
+          succeeded.push(p);
+        } catch (err) {
+          failed.push({ path: p, reason: extractApiErrorMessage(err, "Delete failed") });
+        }
       }
-      return paths.length;
+      return { succeeded, failed };
     },
-    onSuccess: (count) => {
-      toast("success", "Items deleted", `Successfully deleted ${count} item(s).`);
-      queryClient.invalidateQueries({ queryKey: queryKeys.files.list(serverId!, currentPath, activeBranch) });
-      setSelectedPaths(new Set());
-      setShowBulkDelete(false);
+    onSuccess: ({ succeeded, failed }, target) => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.files.list(target.serverId, currentPath, target.branch),
+      });
+      if (succeeded.length > 0) {
+        setSelectedPaths((prev) => {
+          const next = new Set(prev);
+          for (const p of succeeded) next.delete(p);
+          return next;
+        });
+      }
+      setBulkDeleteTarget(null);
+      if (failed.length === 0) {
+        toast("success", "Items deleted", `Successfully deleted ${succeeded.length} item(s).`);
+      } else if (succeeded.length > 0) {
+        const failedList = failed.map((f) => f.path.split("/").pop() || f.path).join(", ");
+        toast(
+          "error",
+          "Partial delete completed",
+          `Deleted ${succeeded.length} item(s). Failed (${failed.length}): ${failedList}. Failed items remain selected.`,
+        );
+      } else {
+        const failedList = failed.map((f) => `${f.path.split("/").pop() || f.path}: ${f.reason}`).join("; ");
+        toast("error", "Failed to delete selected items", failedList);
+      }
     },
     onError: (err) => {
       queryClient.invalidateQueries({ queryKey: queryKeys.files.list(serverId!, currentPath, activeBranch) });
@@ -449,23 +551,29 @@ export function useServerFilesController() {
   });
 
   const uploadBatchMutation = useMutation({
-    mutationFn: async (selectedFiles: File[]) => {
-      for (let i = 0; i < selectedFiles.length; i++) {
-        const file = selectedFiles[i];
-        setUploadProgress({ current: i + 1, total: selectedFiles.length, fileName: file.name });
-        if (activeBranch) await api.uploadServerFile(serverId!, currentPath, file, activeBranch);
-        else await api.uploadServerFile(serverId!, currentPath, file);
+    mutationFn: async (target: { files: File[]; serverId: string; branch?: string; path: string }) => {
+      for (let i = 0; i < target.files.length; i++) {
+        const file = target.files[i];
+        setUploadProgress({ current: i + 1, total: target.files.length, fileName: file.name });
+        if (target.branch) await api.uploadServerFile(target.serverId, target.path, file, target.branch);
+        else await api.uploadServerFile(target.serverId, target.path, file);
       }
-      return selectedFiles.length;
+      return target.files.length;
     },
-    onSuccess: (count) => {
+    onSuccess: (count, target) => {
       toast("success", count === 1 ? "File uploaded" : `${count} files uploaded`);
-      queryClient.invalidateQueries({ queryKey: queryKeys.files.list(serverId!, currentPath, activeBranch) });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.files.list(target.serverId, target.path, target.branch),
+      });
     },
     onError: (err) => handleMutationError("Failed to upload file", err),
-    onSettled: () => {
+    onSettled: (_data, _err, target) => {
       setUploadProgress(null);
-      queryClient.invalidateQueries({ queryKey: queryKeys.files.list(serverId!, currentPath, activeBranch) });
+      if (target) {
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.files.list(target.serverId, target.path, target.branch),
+        });
+      }
     },
   });
 
@@ -487,21 +595,26 @@ export function useServerFilesController() {
   const newFileMutation = useMutation({
     mutationFn: async ({ fileName, initialContent }: { fileName: string; initialContent: string }) => {
       const fullPath = joinRelativePath(currentPath, fileName);
-      if (activeBranch) await api.writeServerFileContent(serverId!, fullPath, initialContent, activeBranch);
-      else await api.writeServerFileContent(serverId!, fullPath, initialContent);
+      await api.writeServerFileContent(serverId!, fullPath, initialContent, activeBranch, {
+        createOnly: true,
+      });
       return fullPath;
     },
     onSuccess: (fullPath) => {
       toast("success", "File created");
       queryClient.invalidateQueries({ queryKey: queryKeys.files.list(serverId!, currentPath, activeBranch) });
       setShowNewFile(false);
-      setUserEdited(false);
-      setEditContent("");
-      setSearchParams((prev) => {
-        const next = new URLSearchParams(prev);
-        next.set("file", fullPath);
-        return next;
-      });
+      const newFileRow = {
+        name: fullPath.split("/").pop() || fullPath,
+        path: fullPath,
+        is_dir: false,
+        editable: true,
+      };
+      if (splitView && editingFile && isDirty && !activeEditorReadOnly) {
+        openFileEditor(newFileRow, "branch");
+        return;
+      }
+      applyOpenFile(newFileRow, "branch");
     },
     onError: (err) => handleMutationError("Failed to create file", err),
   });
@@ -612,7 +725,7 @@ export function useServerFilesController() {
           : null;
 
   const handleUploadFiles = (selected: File[]) => {
-    if (selected.length === 0) return;
+    if (selected.length === 0 || !serverId) return;
     if (dropBlockedReason) {
       toast("error", "Upload disabled", dropBlockedReason);
       return;
@@ -620,10 +733,21 @@ export function useServerFilesController() {
     const existingNames = new Set((filesQuery.data ?? []).map((f) => f.name));
     const collisions = selected.filter((f) => existingNames.has(f.name)).map((f) => f.name);
     if (collisions.length > 0) {
-      setPendingOverwrite({ files: selected, collisions });
+      setPendingOverwrite({
+        files: selected,
+        collisions,
+        serverId,
+        branch: activeBranch,
+        currentPath,
+      });
       return;
     }
-    uploadBatchMutation.mutate(selected);
+    uploadBatchMutation.mutate({
+      files: selected,
+      serverId,
+      branch: activeBranch,
+      path: currentPath,
+    });
   };
 
   const unifiedRows = useMemo<UnifiedFileRow[]>(() => {
@@ -639,11 +763,14 @@ export function useServerFilesController() {
     return sortFileRows(filtered, sortField, sortDirection);
   }, [unifiedRows, deferredSearchQuery, sortField, sortDirection]);
 
+  const totalPages = Math.max(1, Math.ceil(filteredAndSorted.length / FILES_PAGE_SIZE));
+  const effectivePage = Math.min(currentPage, totalPages);
+
   const paginatedRows = useMemo(() => {
     if (filteredAndSorted.length <= FILES_PAGE_SIZE) return filteredAndSorted;
-    const startIdx = (currentPage - 1) * FILES_PAGE_SIZE;
+    const startIdx = (effectivePage - 1) * FILES_PAGE_SIZE;
     return filteredAndSorted.slice(startIdx, startIdx + FILES_PAGE_SIZE);
-  }, [filteredAndSorted, currentPage]);
+  }, [filteredAndSorted, effectivePage]);
 
   const allSelectablePaths = useMemo(() => paginatedRows.map((f) => f.path), [paginatedRows]);
   const isAllSelected = allSelectablePaths.length > 0 && allSelectablePaths.every((p) => selectedPaths.has(p));
@@ -657,6 +784,7 @@ export function useServerFilesController() {
   return {
     serverId,
     canAccessFiles,
+    canViewLogsOnly,
     activeBranch,
     readOnlyBranch,
     currentPath,
@@ -698,7 +826,7 @@ export function useServerFilesController() {
     setSortField,
     sortDirection,
     setSortDirection,
-    currentPage,
+    currentPage: effectivePage,
     setCurrentPage,
     selectedPaths,
     setSelectedPaths,
@@ -709,7 +837,8 @@ export function useServerFilesController() {
     breadcrumbs,
     fileToDelete,
     setFileToDelete,
-    showBulkDelete,
+    showBulkDelete: bulkDeleteTarget !== null,
+    bulkDeleteTarget,
     setShowBulkDelete,
     showNewFile,
     setShowNewFile,

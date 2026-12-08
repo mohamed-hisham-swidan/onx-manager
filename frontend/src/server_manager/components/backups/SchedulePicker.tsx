@@ -314,12 +314,21 @@ export function SchedulePicker({
                 ? "Valid custom cron schedule."
                 : "Enter a valid 5-field cron expression.")}
         </span>
-        <code
-          data-testid="schedule-cron"
-          className="font-mono text-[11px] text-text-muted"
-        >
-          {value.trim() || "—"}
-        </code>
+        <div className="flex items-center gap-2">
+          <span
+            data-testid="schedule-timezone"
+            className="rounded bg-surface-card border border-border-subtle px-1.5 py-0.5 text-[10px] font-medium text-text-muted"
+            title="Panel / browser timezone"
+          >
+            {Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"}
+          </span>
+          <code
+            data-testid="schedule-cron"
+            className="font-mono text-[11px] text-text-muted"
+          >
+            {value.trim() || "—"}
+          </code>
+        </div>
       </div>
     </div>
   );

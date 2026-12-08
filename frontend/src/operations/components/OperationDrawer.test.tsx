@@ -208,4 +208,49 @@ describe("OperationDrawer", () => {
       expect(mockApi.cancelOperation).toHaveBeenCalledWith("op-drawer-1");
     });
   });
+
+  it("traps and restores focus on mobile backdrop overlay and respects topmost Escape", () => {
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query === "(max-width: 1023px)",
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    });
+
+    const opener = document.createElement("button");
+    opener.textContent = "Open Operations";
+    document.body.appendChild(opener);
+    opener.focus();
+
+    const onClose = vi.fn();
+    const { unmount } = render(<OperationDrawer operationId="op-drawer-1" onClose={onClose} />);
+
+    const drawer = screen.getByRole("dialog", { name: "Operation Progress" });
+    expect(drawer).toHaveAttribute("aria-modal", "true");
+    expect(drawer.contains(document.activeElement)).toBe(true);
+    expect(document.body.style.overflow).toBe("hidden");
+
+    const closeBtn = screen.getByTestId("operation-drawer-close");
+    const cancelBtn = screen.getByTestId("operation-cancel-button");
+    cancelBtn.focus();
+    fireEvent.keyDown(window, { key: "Tab", shiftKey: false });
+    expect(document.activeElement).toBe(closeBtn);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    unmount();
+    expect(document.activeElement).toBe(opener);
+    expect(document.body.style.overflow).toBe("");
+
+    document.body.removeChild(opener);
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      value: originalMatchMedia,
+    });
+  });
 });

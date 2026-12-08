@@ -1,5 +1,12 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Icon } from "@/components/ui/Icon";
+import { useBodyScrollLock } from "@/hooks/useBodyScrollLock";
+import {
+  createOverlayId,
+  getFocusableElements,
+  registerOverlay,
+  restoreOverlayFocus,
+} from "@/components/ui/overlayStack";
 import { createAuthenticatedApi } from "@/services/api";
 import { invalidateServerMutationQueries, queryClient } from "@/services/queryClient";
 import { useOperationStore } from "../stores/operationStore";
@@ -39,6 +46,30 @@ function getStatusBadgeClass(status: OperationStatus): string {
   }
 }
 
+function useIsMobileOverlay(): boolean {
+  const [isMobile, setIsMobile] = useState(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return window.matchMedia("(max-width: 1023px)").matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mql = window.matchMedia("(max-width: 1023px)");
+    const handler = (event: MediaQueryListEvent) => setIsMobile(event.matches);
+    if (typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", handler);
+      return () => mql.removeEventListener("change", handler);
+    }
+    return undefined;
+  }, []);
+
+  return isMobile;
+}
+
 export const OperationDrawer: React.FC<OperationDrawerProps> = ({
   operationId,
   onClose,
@@ -60,6 +91,21 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
   const [isRetrying, setIsRetrying] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const prevStatusRef = useRef<OperationStatus | undefined>(undefined);
+  const drawerRef = useRef<HTMLElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const layerIdRef = useRef<string | null>(null);
+  if (layerIdRef.current === null) {
+    layerIdRef.current = createOverlayId("operation-drawer");
+  }
+  const isMobileOverlay = useIsMobileOverlay();
+  const isOpen = Boolean(operationId);
+  const isMobileModal = isOpen && isMobileOverlay;
+  const isMobileModalRef = useRef(isMobileModal);
+  useEffect(() => {
+    isMobileModalRef.current = isMobileModal;
+  }, [isMobileModal]);
+
+  useBodyScrollLock(isMobileModal);
 
   const opStatus = storeOp?.status;
   const isTerminal = storeOp
@@ -103,17 +149,38 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
     closeDrawer();
   }, [onClose, closeDrawer]);
 
+  const handleCloseRef = useRef(handleClose);
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        handleClose();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-    };
+    handleCloseRef.current = handleClose;
   }, [handleClose]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    return registerOverlay({
+      id: layerIdRef.current!,
+      getContainer: () => drawerRef.current,
+      isModal: () => isMobileModalRef.current,
+      canDismissOnEscape: () => true,
+      onEscapeDismiss: () => handleCloseRef.current(),
+    });
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isMobileModal) return;
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    const container = drawerRef.current;
+    if (container) {
+      const focusable = getFocusableElements(container);
+      if (focusable.length > 0) {
+        focusable[0].focus();
+      } else {
+        container.focus();
+      }
+    }
+    return () => {
+      restoreOverlayFocus(previousFocusRef.current);
+    };
+  }, [isMobileModal]);
 
   if (!operationId) {
     return null;
@@ -166,8 +233,11 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
         className="fixed inset-x-0 top-14 bottom-0 z-40 bg-black/50 backdrop-blur-xs lg:hidden"
       />
       <aside
-        role="complementary"
+        ref={drawerRef}
+        role={isMobileOverlay ? "dialog" : "complementary"}
+        aria-modal={isMobileOverlay ? "true" : undefined}
         aria-label="Operation Progress"
+        tabIndex={isMobileOverlay ? -1 : undefined}
         data-testid="operation-drawer"
         className="fixed inset-x-3 top-16 z-50 mx-auto flex max-h-[calc(100dvh-5rem)] max-w-xl flex-col overflow-hidden rounded-xl border border-border-subtle bg-surface-card shadow-2xl lg:inset-x-auto lg:left-auto lg:top-16 lg:right-4 lg:bottom-auto lg:mx-0 lg:h-fit lg:max-h-[calc(100dvh-5.5rem)] lg:w-[460px] xl:w-[500px] lg:shadow-xl"
       >
