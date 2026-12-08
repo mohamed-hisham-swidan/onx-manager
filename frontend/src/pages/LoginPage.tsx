@@ -1,33 +1,53 @@
-import { useState, useMemo, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useNavigate, useLocation, Link } from "react-router-dom";
 import { useAuthStore } from "@/stores/authStore";
-import { createApiClient } from "@/services/api";
 import { BrandLogo } from "@/components/brand/BrandLogo";
 import { VoxelBanner } from "@/components/brand/VoxelBanner";
 
+function safeRedirect(from: unknown): string {
+  if (typeof from !== "string" || !from.startsWith("/") || from.startsWith("//")) return "/";
+  try {
+    const target = new URL(from, window.location.origin);
+    const path = decodeURIComponent(target.pathname).toLowerCase().replace(/\/+$/, "");
+    if (
+      target.origin !== window.location.origin ||
+      /^\/(?:login|register|setup|invite)(?:\/|$)/.test(path)
+    ) return "/";
+    return `${target.pathname}${target.search}${target.hash}`;
+  } catch {
+    return "/";
+  }
+}
+
 export function LoginPage() {
-  const api = useMemo(() => createApiClient(window.location.origin, () => null), []);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [rememberMe, setRememberMe] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const login = useAuthStore((s) => s.login);
   const navigate = useNavigate();
   const location = useLocation();
-  const fromState = (
-    location.state as {
-      from?: string | { pathname?: string; search?: string; hash?: string };
-    } | null
-  )?.from;
-  const redirectTarget =
-    typeof fromState === "string"
-      ? fromState.startsWith("/")
-        ? fromState
-        : "/"
-      : fromState && typeof fromState.pathname === "string"
-        ? `${fromState.pathname}${fromState.search ?? ""}${fromState.hash ?? ""}`
-        : "/";
+  const redirectTarget = safeRedirect((location.state as { from?: unknown } | null)?.from);
+  const [confirmation] = useState(() => {
+    const params = new URLSearchParams(location.search);
+    if (params.get("setup") === "1") return "Setup complete. Sign in with your Owner account.";
+    if (params.get("registered") === "1") return "Account created. Sign in to continue.";
+    return "";
+  });
+
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    if (params.get("setup") !== "1" && params.get("registered") !== "1") return;
+    params.delete("setup");
+    params.delete("registered");
+    const search = params.toString();
+    navigate(
+      { pathname: location.pathname, search: search ? `?${search}` : "", hash: location.hash },
+      { replace: true, state: location.state },
+    );
+  }, [location.hash, location.pathname, location.search, location.state, navigate]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -40,9 +60,8 @@ export function LoginPage() {
 
     setLoading(true);
     try {
-      const res = await api.login({ username: username.trim(), password });
-      login(res.access_token, res.refresh_token, res.expires_in);
-      navigate(redirectTarget);
+      await login({ username: username.trim(), password, remember_me: rememberMe });
+      navigate(redirectTarget, { replace: true });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Login failed";
       setError(msg);
@@ -76,6 +95,12 @@ export function LoginPage() {
             <p className="text-sm text-text-muted mt-1">Sign in to manage your Minecraft servers.</p>
           </div>
 
+          {confirmation && (
+            <p role="status" className="rounded-lg border border-status-success-border bg-status-success-bg px-3 py-2 text-sm text-status-success">
+              {confirmation}
+            </p>
+          )}
+
           {error && (
             <div role="alert" className="px-3 py-2 text-sm text-status-danger bg-status-danger/10 border border-status-danger/20 rounded-lg">
               {error}
@@ -88,6 +113,7 @@ export function LoginPage() {
             </label>
             <input
               id="username"
+              name="username"
               type="text"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
@@ -104,6 +130,7 @@ export function LoginPage() {
             <div className="relative">
               <input
                 id="password"
+                name="password"
                 type={showPassword ? "text" : "password"}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -130,6 +157,16 @@ export function LoginPage() {
               </button>
             </div>
           </div>
+
+          <label className="flex items-center gap-2 text-sm text-text-secondary">
+            <input
+              type="checkbox"
+              name="remember-me"
+              checked={rememberMe}
+              onChange={(e) => setRememberMe(e.target.checked)}
+            />
+            Remember me
+          </label>
 
           <button
             type="submit"

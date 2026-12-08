@@ -11,6 +11,72 @@ const { spawn, execFileSync } = require("node:child_process");
 const { normalizePanelUrl } = require("./connectionsStore");
 
 const MAX_LOG_LINES = 120;
+const MAX_PROBE_RESPONSE_BYTES = 256 * 1024; // 256 KiB hard response cap for probes
+
+const TLS_ERROR_CODES = new Set([
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "CERT_UNTRUSTED",
+  "CERT_REVOKED",
+  "CERT_REJECTED",
+  "HOSTNAME_MISMATCH",
+]);
+
+function classifyProbeError(err, urlString) {
+  const code = err && typeof err.code === "string" ? err.code : "";
+  const message = err instanceof Error ? err.message : String(err);
+
+  if (code === "ONX_PROBE_ABORTED" || (err && err.name === "AbortError")) {
+    return {
+      errorKind: "cancelled",
+      error: "Connection check was cancelled.",
+    };
+  }
+  if (code === "ONX_PROBE_TIMEOUT") {
+    return {
+      errorKind: "timeout",
+      error: `Timed out waiting for ${urlString} to respond.`,
+    };
+  }
+  if (code === "ONX_PROBE_TOO_LARGE") {
+    return {
+      errorKind: "unsupported",
+      error: `Endpoint at ${urlString} returned an unexpectedly large response and does not appear to be an ONX Manager panel.`,
+    };
+  }
+  if (
+    TLS_ERROR_CODES.has(code) ||
+    /certificate|tls|ssl|self[- ]signed|altname/i.test(message)
+  ) {
+    return {
+      errorKind: "tls",
+      error: `TLS certificate verification failed for ${urlString} (${code || message}). Install a valid certificate or add your private CA to the OS trust store; ONX Desktop does not bypass TLS verification.`,
+    };
+  }
+  if (
+    code === "ECONNREFUSED" ||
+    code === "ENOTFOUND" ||
+    code === "EHOSTUNREACH" ||
+    code === "ENETUNREACH" ||
+    code === "ECONNRESET" ||
+    code === "ETIMEDOUT"
+  ) {
+    return {
+      errorKind: "unreachable",
+      error: `Could not reach ${urlString} (${code}). Verify the hostname, port, firewall, and that ONX Manager is running.`,
+    };
+  }
+  return {
+    errorKind: "unreachable",
+    error: message || `Could not reach ${urlString}.`,
+  };
+}
 
 function addAncestors(list, startPath, depth = 4) {
   if (!startPath) return;
@@ -126,40 +192,185 @@ async function findAvailablePort(preferredPort = 8000, span = 50) {
   throw new Error(`No free loopback port found between ${preferredPort} and ${preferredPort + span - 1}.`);
 }
 
-function httpGetJson(urlString, timeoutMs = 5000) {
+function httpGetJson(urlString, timeoutOrOptions = 5000) {
+  const opts =
+    typeof timeoutOrOptions === "number"
+      ? { timeoutMs: timeoutOrOptions }
+      : timeoutOrOptions || {};
+  const timeoutMs = Math.max(100, Number(opts.timeoutMs || 5000));
+  const maxBytes = Math.max(1024, Number(opts.maxBytes || MAX_PROBE_RESPONSE_BYTES));
+  const signal = opts.signal || null;
+
   return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      const abortErr = new Error("Request aborted");
+      abortErr.code = "ONX_PROBE_ABORTED";
+      reject(abortErr);
+      return;
+    }
+
     const parsed = new URL(urlString);
     const transport = parsed.protocol === "https:" ? https : http;
-    const req = transport.request(
+    let settled = false;
+    let req = null;
+    let overallTimer = null;
+
+    const cleanup = () => {
+      if (overallTimer) {
+        clearTimeout(overallTimer);
+        overallTimer = null;
+      }
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const succeed = (result) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const onAbort = () => {
+      const abortErr = new Error("Request aborted");
+      abortErr.code = "ONX_PROBE_ABORTED";
+      if (req) req.destroy(abortErr);
+      fail(abortErr);
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    // Hard overall wall-clock deadline covering DNS, TCP, TLS, headers, and full body read.
+    overallTimer = setTimeout(() => {
+      const timeoutErr = new Error(`Request timed out after ${timeoutMs}ms`);
+      timeoutErr.code = "ONX_PROBE_TIMEOUT";
+      if (req) req.destroy(timeoutErr);
+      fail(timeoutErr);
+    }, timeoutMs);
+    overallTimer.unref();
+
+    req = transport.request(
       parsed,
-      { method: "GET", timeout: timeoutMs, headers: { Accept: "application/json" } },
+      {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        // Strict TLS verification is always enforced (rejectUnauthorized stays default true).
+      },
       (res) => {
         const chunks = [];
-        res.on("data", (c) => chunks.push(c));
-        res.on("end", () => {
-          const body = Buffer.concat(chunks).toString("utf8");
-          try {
-            const json = JSON.parse(body);
-            resolve({ status: res.statusCode || 0, data: json });
-          } catch {
-            resolve({ status: res.statusCode || 0, data: null });
+        let totalBytes = 0;
+        res.on("data", (chunk) => {
+          totalBytes += chunk.length;
+          if (totalBytes > maxBytes) {
+            const sizeErr = new Error(`Response exceeded ${maxBytes} bytes`);
+            sizeErr.code = "ONX_PROBE_TOO_LARGE";
+            res.destroy(sizeErr);
+            req.destroy(sizeErr);
+            fail(sizeErr);
+            return;
           }
+          chunks.push(chunk);
+        });
+        res.on("error", fail);
+        res.on("end", () => {
+          if (settled) return;
+          const body = Buffer.concat(chunks).toString("utf8");
+          let json = null;
+          try {
+            json = JSON.parse(body);
+          } catch {
+            json = null;
+          }
+          succeed({
+            status: res.statusCode || 0,
+            headers: res.headers || {},
+            location: res.headers && typeof res.headers.location === "string" ? res.headers.location : null,
+            data: json,
+          });
         });
       },
     );
-    req.on("timeout", () => {
-      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
-    });
-    req.on("error", reject);
+    req.on("error", fail);
     req.end();
   });
 }
 
-async function probePanelEndpoint(rawUrl, timeoutMs = 8000) {
-  const baseUrl = normalizePanelUrl(rawUrl);
+function makeProbeError(baseUrl, errorKind, error) {
+  return {
+    ok: false,
+    url: baseUrl,
+    version: null,
+    initialized: null,
+    deploymentProfile: null,
+    authMode: null,
+    passwordConfigured: null,
+    errorKind,
+    error,
+  };
+}
+
+async function probePanelEndpoint(rawUrl, timeoutOrOptions = 8000) {
+  const opts =
+    typeof timeoutOrOptions === "number"
+      ? { timeoutMs: timeoutOrOptions }
+      : timeoutOrOptions || {};
+  const totalTimeoutMs = Math.max(200, Number(opts.timeoutMs || 8000));
+  const maxBytes = Math.max(1024, Number(opts.maxBytes || MAX_PROBE_RESPONSE_BYTES));
+  const signal = opts.signal || null;
+
+  let baseUrl;
   try {
-    const statusRes = await httpGetJson(`${baseUrl}/api/v1/setup/status`, timeoutMs);
-    if (statusRes.status >= 200 && statusRes.status < 300 && statusRes.data && typeof statusRes.data.initialized === "boolean") {
+    baseUrl = normalizePanelUrl(rawUrl);
+  } catch (err) {
+    return makeProbeError(
+      typeof rawUrl === "string" ? rawUrl.trim() : "",
+      "invalid_url",
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+
+  const deadline = Date.now() + totalTimeoutMs;
+  const remainingMs = () => Math.max(50, deadline - Date.now());
+
+  try {
+    const statusRes = await httpGetJson(`${baseUrl}/api/v1/setup/status`, {
+      timeoutMs: remainingMs(),
+      maxBytes,
+      signal,
+    });
+    if (statusRes.status >= 300 && statusRes.status < 400) {
+      let redirectMsg = `Remote panel returned an unexpected HTTP ${statusRes.status} redirect.`;
+      if (statusRes.location) {
+        try {
+          const redirected = new URL(statusRes.location, baseUrl);
+          if (redirected.origin !== baseUrl) {
+            redirectMsg = `Remote panel redirected to a different origin (${redirected.origin}). Cross-origin redirects are blocked.`;
+          } else {
+            redirectMsg = `Remote panel redirected (HTTP ${statusRes.status}) to ${redirected.href}. Verify the canonical panel URL.`;
+          }
+        } catch {
+          redirectMsg = `Remote panel returned an invalid HTTP ${statusRes.status} redirect.`;
+        }
+      }
+      return makeProbeError(baseUrl, "redirect", redirectMsg);
+    }
+    if (
+      statusRes.status >= 200 &&
+      statusRes.status < 300 &&
+      statusRes.data &&
+      typeof statusRes.data === "object" &&
+      typeof statusRes.data.initialized === "boolean"
+    ) {
       return {
         ok: true,
         url: baseUrl,
@@ -168,11 +379,34 @@ async function probePanelEndpoint(rawUrl, timeoutMs = 8000) {
         deploymentProfile: statusRes.data.deployment_profile || "vps",
         authMode: statusRes.data.auth_mode || "jwt",
         passwordConfigured: Boolean(statusRes.data.password_configured),
+        errorKind: null,
         error: null,
       };
     }
-    const healthRes = await httpGetJson(`${baseUrl}/health`, timeoutMs);
-    if (healthRes.status >= 200 && healthRes.status < 300 && healthRes.data && healthRes.data.status === "ok") {
+
+    if (Date.now() >= deadline) {
+      return makeProbeError(baseUrl, "timeout", `Timed out waiting for ${baseUrl} to respond.`);
+    }
+
+    const healthRes = await httpGetJson(`${baseUrl}/health`, {
+      timeoutMs: remainingMs(),
+      maxBytes,
+      signal,
+    });
+    if (healthRes.status >= 300 && healthRes.status < 400) {
+      return makeProbeError(
+        baseUrl,
+        "redirect",
+        `Remote panel returned an unexpected HTTP ${healthRes.status} redirect on /health.`,
+      );
+    }
+    if (
+      healthRes.status >= 200 &&
+      healthRes.status < 300 &&
+      healthRes.data &&
+      typeof healthRes.data === "object" &&
+      healthRes.data.status === "ok"
+    ) {
       return {
         ok: true,
         url: baseUrl,
@@ -181,30 +415,18 @@ async function probePanelEndpoint(rawUrl, timeoutMs = 8000) {
         deploymentProfile: healthRes.data.deployment_profile || "vps",
         authMode: null,
         passwordConfigured: null,
+        errorKind: null,
         error: null,
       };
     }
-    return {
-      ok: false,
-      url: baseUrl,
-      version: null,
-      initialized: null,
-      deploymentProfile: null,
-      authMode: null,
-      passwordConfigured: null,
-      error: `Panel responded with HTTP ${statusRes.status || healthRes.status || "error"}.`,
-    };
+    return makeProbeError(
+      baseUrl,
+      "unsupported",
+      `Endpoint at ${baseUrl} did not respond as a compatible ONX Manager panel (HTTP ${statusRes.status || healthRes.status || "error"}).`,
+    );
   } catch (err) {
-    return {
-      ok: false,
-      url: baseUrl,
-      version: null,
-      initialized: null,
-      deploymentProfile: null,
-      authMode: null,
-      passwordConfigured: null,
-      error: err instanceof Error ? err.message : String(err),
-    };
+    const classified = classifyProbeError(err, baseUrl);
+    return makeProbeError(baseUrl, classified.errorKind, classified.error);
   }
 }
 
@@ -630,9 +852,12 @@ class LocalBackendManager {
 
 module.exports = {
   LocalBackendManager,
+  MAX_PROBE_RESPONSE_BYTES,
+  classifyProbeError,
   findAvailablePort,
   findVenvPython,
   hasLocalInstallation,
+  httpGetJson,
   isPortFree,
   probePanelEndpoint,
   resolveInstallDir,

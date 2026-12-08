@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { useAuthStore } from "@/stores/authStore";
 import { useUIStore } from "@/stores/uiStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
-import { createAuthenticatedApi } from "@/services/api";
+import { toast } from "@/stores/toastStore";
 import { Icon } from "@/components/ui/Icon";
 import { BrandLogo } from "@/components/brand/BrandLogo";
 import { ConfigureCredentialsModal } from "@/components/auth/ConfigureCredentialsModal";
@@ -11,7 +11,6 @@ import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 
 export function TopBar() {
   const logout = useAuthStore((s) => s.logout);
-  const refreshToken = useAuthStore((s) => s.refreshToken);
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
 
   const theme = useUIStore((s) => s.theme);
@@ -31,20 +30,55 @@ export function TopBar() {
   const hasSessionAccess = isAuthenticated || isLocalZeroLogin;
 
   const [showCredentialsModal, setShowCredentialsModal] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [switchingConnection, setSwitchingConnection] = useState(false);
+
+  const desktopBridge =
+    typeof window !== "undefined" &&
+    window.onxDesktop?.isDesktop === true &&
+    typeof window.onxDesktop.switchConnection === "function"
+      ? window.onxDesktop
+      : null;
+
+  const handleSwitchConnection = useCallback(async () => {
+    if (!desktopBridge || switchingConnection) return;
+    setSwitchingConnection(true);
+    try {
+      await desktopBridge.switchConnection();
+    } catch (err: unknown) {
+      toast(
+        "error",
+        "Switch Connection Failed",
+        err instanceof Error ? err.message : "Could not open the connection switcher.",
+      );
+    } finally {
+      setSwitchingConnection(false);
+    }
+  }, [desktopBridge, switchingConnection]);
 
   const activeOpList = Object.values(operations).filter(
     (op) => op.status === "RUNNING" || op.status === "PREPARING" || op.status === "QUEUED",
   );
   const hasActiveOps = activeOpList.length > 0;
 
-  const handleLogout = useCallback(() => {
-    const api = createAuthenticatedApi();
-    if (refreshToken) {
-      api.logout({ refresh_token: refreshToken }).catch(() => {});
+  const handleLogout = useCallback(async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      await logout();
+      navigate("/login", { replace: true });
+    } catch (err: unknown) {
+      toast(
+        "error",
+        "Logout Failed",
+        err instanceof TypeError
+          ? "Could not reach the server. Your session was not confirmed revoked. Try again."
+          : err instanceof Error ? err.message : "Unable to sign out right now. Please try again.",
+      );
+    } finally {
+      setLoggingOut(false);
     }
-    logout();
-    navigate("/login");
-  }, [refreshToken, logout, navigate]);
+  }, [loggingOut, logout, navigate]);
 
   const handleToggleSidebar = () => {
     if (typeof window !== "undefined" && window.matchMedia("(min-width: 1024px)").matches) {
@@ -77,9 +111,23 @@ export function TopBar() {
         <BrandLogo variant="full" size="sm" />
       </div>
 
-      {hasSessionAccess && (
+      {(hasSessionAccess || desktopBridge) && (
         <div className="flex items-center gap-2">
-          {hasActiveOps && (
+          {desktopBridge && (
+            <button
+              type="button"
+              onClick={() => void handleSwitchConnection()}
+              disabled={switchingConnection}
+              aria-label="Switch Connection"
+              title="Switch Connection (Ctrl+Shift+K)"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-elevated px-2.5 py-1.5 text-xs font-medium text-text-primary transition-colors hover:border-border-hover hover:bg-surface-hover focus:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus disabled:opacity-50 cursor-pointer"
+            >
+              <Icon name="network" size={14} />
+              <span>Switch Connection</span>
+            </button>
+          )}
+
+          {hasSessionAccess && hasActiveOps && (
             <button
               type="button"
               onClick={handleToggleOpsDrawer}
@@ -91,32 +139,38 @@ export function TopBar() {
             </button>
           )}
 
-          {/* Theme Toggle (Dark / Light) */}
-          <button
-            onClick={toggleTheme}
-            className="rounded-lg p-2 text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary cursor-pointer"
-            aria-label="Toggle theme"
-            title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-          >
-            <Icon name={theme === "dark" ? "sun" : "moon"} size={18} />
-          </button>
+          {hasSessionAccess && (
+            <>
+              {/* Theme Toggle (Dark / Light) */}
+              <button
+                onClick={toggleTheme}
+                className="rounded-lg p-2 text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary cursor-pointer"
+                aria-label="Toggle theme"
+                title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+              >
+                <Icon name={theme === "dark" ? "sun" : "moon"} size={18} />
+              </button>
 
-          {/* Logout / Set Password */}
-          {isLocalZeroLogin && !isAuthenticated ? (
-            <button
-              type="button"
-              onClick={() => setShowCredentialsModal(true)}
-              className="rounded-lg border border-border-subtle bg-surface-elevated px-3 py-1.5 text-xs font-medium text-text-primary transition-colors hover:border-border-hover hover:bg-surface-hover cursor-pointer"
-            >
-              Set Password
-            </button>
-          ) : (
-            <button
-              onClick={handleLogout}
-              className="rounded-lg px-3 py-1.5 text-sm font-medium text-text-secondary transition-colors hover:bg-status-danger-bg hover:text-status-danger cursor-pointer"
-            >
-              Logout
-            </button>
+              {/* Logout / Set Password */}
+              {isLocalZeroLogin ? (
+                <button
+                  type="button"
+                  onClick={() => setShowCredentialsModal(true)}
+                  className="rounded-lg border border-border-subtle bg-surface-elevated px-3 py-1.5 text-xs font-medium text-text-primary transition-colors hover:border-border-hover hover:bg-surface-hover cursor-pointer"
+                >
+                  Set Password
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  disabled={loggingOut}
+                  className="rounded-lg px-3 py-1.5 text-sm font-medium text-text-secondary transition-colors hover:bg-status-danger-bg hover:text-status-danger disabled:opacity-50 cursor-pointer"
+                >
+                  {loggingOut ? "Logging out..." : "Logout"}
+                </button>
+              )}
+            </>
           )}
         </div>
       )}

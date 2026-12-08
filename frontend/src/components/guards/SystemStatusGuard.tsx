@@ -1,9 +1,17 @@
-import { useQuery } from "@tanstack/react-query";
+import { useEffect } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Navigate, Outlet, useLocation } from "react-router-dom";
 import { createAuthenticatedApi } from "@/services/api";
 
 export function SystemStatusGuard() {
   const location = useLocation();
+  const queryClient = useQueryClient();
+
+  useEffect(() => {
+    if (location.pathname !== "/setup" && queryClient.getQueryData<boolean>(["setupJustCompleted"])) {
+      queryClient.removeQueries({ queryKey: ["setupJustCompleted"], exact: true });
+    }
+  }, [location.pathname, queryClient]);
 
   const { data: status, isLoading, isError, refetch } = useQuery({
     queryKey: ["systemStatus"],
@@ -46,6 +54,15 @@ export function SystemStatusGuard() {
   const isLoginRoute = location.pathname === "/login";
 
   if (status.auth_mode === "local_zero_login") {
+    if (isLoginRoute && status.require_local_capability) {
+      return (
+        <main className="min-h-screen flex items-center justify-center bg-surface-page p-4">
+          <p role="status" className="text-text-primary">
+            This Local panel requires a launcher capability. Open the Local panel from ONX Manager Desktop, or use the Local CLI.
+          </p>
+        </main>
+      );
+    }
     if (isSetupRoute || isLoginRoute) {
       return <Navigate to="/" replace />;
     }
@@ -58,7 +75,8 @@ export function SystemStatusGuard() {
     }
   } else {
     if (isSetupRoute) {
-      return <Navigate to="/login" replace />;
+      const justCompleted = Boolean(queryClient.getQueryData<boolean>(["setupJustCompleted"]));
+      return <Navigate to={justCompleted ? "/login?setup=1" : "/login"} replace />;
     }
   }
 

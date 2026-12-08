@@ -18,10 +18,15 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.core import config as config_mod
 from app.core.event_bus import DomainEvent, EventBus, EventHandler
+from app.core.local_capability import (
+    LOCAL_CAPABILITY_HEADER,
+    issue_local_capability,
+    read_local_capability,
+)
 from app.core.persistence.base import Base
 from app.core.persistence.db import database
+from app.core.security import hash_password
 from app.core.settings_store import LiveSettings
-from app.modules.auth.infrastructure.jwt import create_access_token
 from app.modules.auth.infrastructure.models import RoleModel, UserModel, UserRoleModel
 from app.modules.health.application.event_handlers.server_crashed_handler import (
     HandleServerCrashHandler,
@@ -45,7 +50,16 @@ from app.websocket.handlers import WSConnectionHandler
 from app.websocket.manager import ConnectionRegistry
 from app.websocket.rate_limiter import WSRateLimiter
 from app.websocket.serializers import MAX_MESSAGE_SIZE, MessageSerializer, WSMessage
-from tests.helpers import build_test_app, seed_server
+from app.websocket.tickets import WS_SUBPROTOCOL, WSTicketStore
+from tests.helpers import (
+    TEST_BROWSER_ORIGIN,
+    TEST_LOCAL_ORIGIN,
+    browser_headers,
+    build_test_app,
+    local_browser_headers,
+    seed_api_key,
+    seed_server,
+)
 
 
 def _bind_file_db_factory(db_file: Path):
@@ -81,6 +95,24 @@ class _FakeWS:
 
     def frames(self) -> list[dict[str, Any]]:
         return [json.loads(b.decode("utf-8")) for b in self.sent_bytes]
+
+
+class _QuietWS(_FakeWS):
+    def __init__(self) -> None:
+        super().__init__()
+        self.receiving = asyncio.Event()
+        self.disconnected = asyncio.Event()
+        self.close_details: dict[str, Any] = {}
+
+    async def receive_text(self) -> str:
+        self.receiving.set()
+        await self.disconnected.wait()
+        raise WebSocketDisconnect
+
+    async def close(self, **kwargs: Any) -> None:
+        await super().close(**kwargs)
+        self.close_details = kwargs
+        self.disconnected.set()
 
 
 class _ServerStartedEvent(DomainEvent):
@@ -144,10 +176,14 @@ def test_ws_rbac_v2_wildcard_scope_exec_input_and_live_revocation(tmp_path: Path
     from app.core.bootstrap_token import bootstrap_token_manager
 
     token = bootstrap_token_manager.ensure_token(None, initialized=False)
-    with TestClient(app) as tc:
-        engine = tc.portal.call(_setup)
+    hdrs = browser_headers(TEST_BROWSER_ORIGIN)
+    with (
+        TestClient(app, base_url=TEST_BROWSER_ORIGIN, headers=hdrs) as owner_tc,
+        TestClient(app, base_url=TEST_BROWSER_ORIGIN, headers=hdrs) as viewer_tc,
+    ):
+        engine = owner_tc.portal.call(_setup)
         try:
-            boot = tc.post(
+            boot = owner_tc.post(
                 "/api/v1/setup/bootstrap",
                 json={
                     "username": "wsowner",
@@ -156,11 +192,17 @@ def test_ws_rbac_v2_wildcard_scope_exec_input_and_live_revocation(tmp_path: Path
                     "bootstrap_token": token,
                 },
             )
-            owner_hdr = {"Authorization": f"Bearer {boot.json()['access_token']}"}
+            assert boot.status_code == 201
             assert (
-                tc.post(
+                owner_tc.post(
+                    "/api/v1/auth/login",
+                    json={"username": "wsowner", "password": "owner-password-123"},
+                ).status_code
+                == 200
+            )
+            assert (
+                owner_tc.post(
                     "/api/v1/users/manage",
-                    headers=owner_hdr,
                     json={
                         "username": "wsviewer",
                         "password": "viewer-password-123",
@@ -171,13 +213,25 @@ def test_ws_rbac_v2_wildcard_scope_exec_input_and_live_revocation(tmp_path: Path
                 ).status_code
                 == 201
             )
-            viewer_tok = tc.post(
-                "/api/v1/auth/login",
-                json={"username": "wsviewer", "password": "viewer-password-123"},
-            ).json()["access_token"]
-            viewer_id = tc.portal.call(_get_uid, "wsviewer")
+            assert (
+                viewer_tc.post(
+                    "/api/v1/auth/login",
+                    json={"username": "wsviewer", "password": "viewer-password-123"},
+                ).status_code
+                == 200
+            )
+            viewer_id = owner_tc.portal.call(_get_uid, "wsviewer")
 
-            with tc.websocket_connect(f"/ws?token={viewer_tok}") as ws:
+            ticket_res = viewer_tc.post("/api/v1/ws/ticket")
+            assert ticket_res.status_code == 200
+            ticket = ticket_res.json()["ticket"]
+
+            with viewer_tc.websocket_connect(
+                f"{TEST_BROWSER_ORIGIN.replace('https:', 'wss:', 1)}/ws",
+                subprotocols=[WS_SUBPROTOCOL, f"ticket.{ticket}"],
+                headers={"Origin": TEST_BROWSER_ORIGIN},
+            ) as ws:
+                assert ws.accepted_subprotocol == WS_SUBPROTOCOL
                 ws.send_text('{"type": "subscribe", "channels": ["server:*"]}')
                 assert b"PERMISSION_DENIED" in ws.receive_bytes()
 
@@ -192,11 +246,14 @@ def test_ws_rbac_v2_wildcard_scope_exec_input_and_live_revocation(tmp_path: Path
                 ws.send_text('{"type": "ping"}')
                 assert b"pong" in ws.receive_bytes()
                 assert (
-                    len(tc.portal.call(ws_endpoint._registry.get_by_channel, "server:srv-a")) == 1
+                    len(owner_tc.portal.call(ws_endpoint._registry.get_by_channel, "server:srv-a"))
+                    == 1
                 )
                 assert (
                     len(
-                        tc.portal.call(ws_endpoint._registry.get_by_channel, "server:srv-a:console")
+                        owner_tc.portal.call(
+                            ws_endpoint._registry.get_by_channel, "server:srv-a:console"
+                        )
                     )
                     == 1
                 )
@@ -215,9 +272,8 @@ def test_ws_rbac_v2_wildcard_scope_exec_input_and_live_revocation(tmp_path: Path
 
                 # Live console denial prunes console subscription
                 assert (
-                    tc.put(
+                    owner_tc.put(
                         f"/api/v1/users/{viewer_id}/access",
-                        headers=owner_hdr,
                         json={
                             "role": "viewer",
                             "server_ids": ["srv-a"],
@@ -230,18 +286,21 @@ def test_ws_rbac_v2_wildcard_scope_exec_input_and_live_revocation(tmp_path: Path
                 )
                 assert (
                     len(
-                        tc.portal.call(ws_endpoint._registry.get_by_channel, "server:srv-a:console")
+                        owner_tc.portal.call(
+                            ws_endpoint._registry.get_by_channel, "server:srv-a:console"
+                        )
                     )
                     == 0
                 )
 
                 # Live disconnect clears remaining subscriptions
-                tc.portal.call(ws_endpoint.disconnect_user_sessions, viewer_id)
+                owner_tc.portal.call(ws_endpoint.disconnect_user_sessions, viewer_id)
                 assert (
-                    len(tc.portal.call(ws_endpoint._registry.get_by_channel, "server:srv-a")) == 0
+                    len(owner_tc.portal.call(ws_endpoint._registry.get_by_channel, "server:srv-a"))
+                    == 0
                 )
         finally:
-            tc.portal.call(unbind, engine)
+            owner_tc.portal.call(unbind, engine)
 
 
 @pytest.mark.no_isolated_db
@@ -256,32 +315,110 @@ def test_ws_local_zero_login_and_proxy_header_rejection(
 
     app, _, _, _ = build_test_app()
     bind, unbind = _bind_file_db_factory(tmp_path / "ws_local.db")
+    local_hdrs = local_browser_headers(TEST_LOCAL_ORIGIN)
 
-    with TestClient(app, client=("127.0.0.1", 50010), base_url="http://127.0.0.1:8000") as tc:
+    with TestClient(
+        app,
+        client=("127.0.0.1", 50010),
+        base_url=TEST_LOCAL_ORIGIN,
+        headers=local_hdrs,
+    ) as tc:
         engine = tc.portal.call(bind, True)
         try:
-            with tc.websocket_connect("/ws", headers={"Host": "127.0.0.1:8000"}) as ws:
+            # Positive local origin proof: mint ticket and connect with subprotocol
+            t_res = tc.post("/api/v1/ws/ticket")
+            assert t_res.status_code == 200
+            ticket = t_res.json()["ticket"]
+
+            with tc.websocket_connect(
+                "/ws",
+                subprotocols=[WS_SUBPROTOCOL, f"ticket.{ticket}"],
+                headers={
+                    "Host": "127.0.0.1:8000",
+                    "Origin": TEST_LOCAL_ORIGIN,
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            ) as ws:
+                assert ws.accepted_subprotocol == WS_SUBPROTOCOL
                 ws.send_text('{"type": "ping"}')
                 assert json.loads(ws.receive_bytes().decode("utf-8"))["type"] == "pong"
 
+            # Forwarding, foreign Host and foreign Origin all fail closed.
             for spoofed in (
-                {"X-Forwarded-For": "198.51.100.1"},
-                {"Forwarded": "for=203.0.113.5"},
-                {"Host": "evil.attacker.com:8000"},
+                {
+                    "Host": "127.0.0.1:8000",
+                    "Origin": TEST_LOCAL_ORIGIN,
+                    "X-Forwarded-For": "198.51.100.1",
+                },
+                {
+                    "Host": "127.0.0.1:8000",
+                    "Origin": TEST_LOCAL_ORIGIN,
+                    "Forwarded": "for=203.0.113.5",
+                },
+                {"Host": "evil.attacker.com:8000", "Origin": TEST_LOCAL_ORIGIN},
+                {"Host": "127.0.0.1:8000", "Origin": "http://evil.attacker.com:8000"},
             ):
+                fresh = tc.post("/api/v1/ws/ticket").json()["ticket"]
                 with (
                     pytest.raises(WebSocketDisconnect),
-                    tc.websocket_connect("/ws", headers=spoofed),
+                    tc.websocket_connect(
+                        "/ws",
+                        subprotocols=[WS_SUBPROTOCOL, f"ticket.{fresh}"],
+                        headers=spoofed,
+                    ),
                 ):
                     pass
+
+            # The policy change invalidates both quiet sockets and unconsumed local tickets.
+            monkeypatch.chdir(tmp_path)
+            issue_local_capability()
+            capability = read_local_capability()
+            assert capability is not None
+            proof = {LOCAL_CAPABILITY_HEADER: capability}
+            policy = "/api/v1/setup/local-capability"
+            assert tc.put(policy, json={"require_local_capability": True}).status_code == 403
+            upgrade_headers = {"Host": "127.0.0.1:8000", "Origin": TEST_LOCAL_ORIGIN}
+            unused = tc.post("/api/v1/ws/ticket").json()["ticket"]
+            live = tc.post("/api/v1/ws/ticket").json()["ticket"]
+            with tc.websocket_connect(
+                "/ws",
+                subprotocols=[WS_SUBPROTOCOL, f"ticket.{live}"],
+                headers=dict(upgrade_headers),
+            ) as ws:
+                assert tc.put(
+                    policy, json={"require_local_capability": True}, headers=proof,
+                ).json() == {"require_local_capability": True}
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    ws.receive_bytes()
+                assert closed.value.code == 1008
+                assert closed.value.reason == "Local authority changed"
+
+            with (
+                pytest.raises(WebSocketDisconnect),
+                tc.websocket_connect(
+                    "/ws", subprotocols=[WS_SUBPROTOCOL, f"ticket.{unused}"],
+                    headers=dict(upgrade_headers),
+                ),
+            ):
+                pytest.fail("A ticket minted before the policy transition was admitted")
+            assert tc.post("/api/v1/ws/ticket").status_code == 401
+            fresh = tc.post("/api/v1/ws/ticket", headers=proof).json()["ticket"]
+            with tc.websocket_connect(
+                "/ws",
+                subprotocols=[WS_SUBPROTOCOL, f"ticket.{fresh}"],
+                headers=dict(upgrade_headers),
+            ) as ws:
+                ws.send_text('{"type":"ping"}')
+                assert json.loads(ws.receive_bytes())["type"] == "pong"
         finally:
             tc.portal.call(unbind, engine)
 
     with TestClient(
-        app, client=("198.51.100.5", 50011), base_url="http://127.0.0.1:8000"
+        app, client=("198.51.100.5", 50011), base_url=TEST_LOCAL_ORIGIN, headers=local_hdrs
     ) as remote:
         engine = remote.portal.call(bind, False)
         try:
+            assert remote.post("/api/v1/ws/ticket").status_code == 401
             with pytest.raises(WebSocketDisconnect), remote.websocket_connect("/ws"):
                 pass
         finally:
@@ -300,6 +437,7 @@ def test_ws_local_zero_login_populates_live_ctx_and_authorizes_console_channels(
 
     app, _, _, _ = build_test_app()
     bind, unbind = _bind_file_db_factory(tmp_path / "ws_local_subs.db")
+    local_hdrs = local_browser_headers(TEST_LOCAL_ORIGIN)
 
     async def _setup():
         engine = await bind(True)
@@ -313,10 +451,24 @@ def test_ws_local_zero_login_populates_live_ctx_and_authorizes_console_channels(
         cid = entries[0][0]
         return set(await ws_endpoint._registry.get_subscriptions(cid))
 
-    with TestClient(app, client=("127.0.0.1", 50012), base_url="http://127.0.0.1:8000") as tc:
+    with TestClient(
+        app,
+        client=("127.0.0.1", 50012),
+        base_url=TEST_LOCAL_ORIGIN,
+        headers=local_hdrs,
+    ) as tc:
         engine = tc.portal.call(_setup)
         try:
-            with tc.websocket_connect("/ws", headers={"Host": "127.0.0.1:8000"}) as ws:
+            ticket = tc.post("/api/v1/ws/ticket").json()["ticket"]
+            with tc.websocket_connect(
+                "/ws",
+                subprotocols=[WS_SUBPROTOCOL, f"ticket.{ticket}"],
+                headers={
+                    "Host": "127.0.0.1:8000",
+                    "Origin": TEST_LOCAL_ORIGIN,
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            ) as ws:
                 assert ws_endpoint._authorizer is not None
                 live_ctx = ws_endpoint._authorizer.get_user_context("local-admin")
                 assert live_ctx is not None
@@ -325,8 +477,6 @@ def test_ws_local_zero_login_populates_live_ctx_and_authorizes_console_channels(
 
                 channels = ["server:*", "server:srv-local-1:console", "metrics:srv-local-1"]
                 ws.send_text(json.dumps({"type": "subscribe", "channels": channels}))
-                # Send ping immediately after subscribe; if any channel was rejected,
-                # a PERMISSION_DENIED error frame would arrive before pong.
                 ws.send_text('{"type": "ping"}')
                 reply = json.loads(ws.receive_bytes().decode("utf-8"))
                 assert reply["type"] == "pong", f"Unexpected frame before pong: {reply}"
@@ -338,7 +488,7 @@ def test_ws_local_zero_login_populates_live_ctx_and_authorizes_console_channels(
 
     # Remote / unauthenticated connection must still fail closed.
     with TestClient(
-        app, client=("203.0.113.10", 50013), base_url="http://127.0.0.1:8000"
+        app, client=("203.0.113.10", 50013), base_url=TEST_LOCAL_ORIGIN, headers=local_hdrs
     ) as remote:
         engine = remote.portal.call(bind, False)
         try:
@@ -362,7 +512,7 @@ def test_ws_handshake_and_console_permissions_fail_closed(tmp_path: Path) -> Non
                 UserModel(
                     id="u-ws",
                     username="wsuser",
-                    password_hash="h",
+                    password_hash=hash_password("WsUserPass123!"),
                     display_name="WS",
                     is_active=True,
                 )
@@ -371,7 +521,7 @@ def test_ws_handshake_and_console_permissions_fail_closed(tmp_path: Path) -> Non
                 UserModel(
                     id="u_writer",
                     username="wswriter",
-                    password_hash="h",
+                    password_hash=hash_password("WsWriterPass123!"),
                     display_name="WS Writer",
                     is_active=True,
                 )
@@ -381,35 +531,230 @@ def test_ws_handshake_and_console_permissions_fail_closed(tmp_path: Path) -> Non
             await sess.commit()
         return engine
 
-    with TestClient(app) as tc:
-        engine = tc.portal.call(_setup)
+    hdrs = browser_headers(TEST_BROWSER_ORIGIN)
+    with (
+        TestClient(app, base_url=TEST_BROWSER_ORIGIN, headers=hdrs) as ws_tc,
+        TestClient(app, base_url=TEST_BROWSER_ORIGIN, headers=hdrs) as writer_tc,
+    ):
+        engine = ws_tc.portal.call(_setup)
         try:
-            # Missing token rejected with 1008
+            # Missing subprotocol/ticket rejected with 1008
             with (
                 pytest.raises(WebSocketDisconnect) as missing_exc,
-                tc.websocket_connect("/ws") as ws,
+                ws_tc.websocket_connect("/ws", headers={"Origin": TEST_BROWSER_ORIGIN}) as ws,
             ):
                 ws.receive_bytes()
             assert missing_exc.value.code == 1008
 
+            assert (
+                ws_tc.post(
+                    "/api/v1/auth/login",
+                    json={"username": "wsuser", "password": "WsUserPass123!"},
+                ).status_code
+                == 200
+            )
+            tok_db = ws_tc.post("/api/v1/ws/ticket").json()["ticket"]
+
+            # Query credential protocol is unsupported (rejected with 1008)
+            with (
+                pytest.raises(WebSocketDisconnect) as query_exc,
+                ws_tc.websocket_connect(
+                    f"/ws?ticket={tok_db}",
+                    subprotocols=[WS_SUBPROTOCOL, f"ticket.{tok_db}"],
+                    headers={"Origin": TEST_BROWSER_ORIGIN},
+                ) as ws,
+            ):
+                ws.receive_bytes()
+            assert query_exc.value.code == 1008
+
             # Handshake fails closed with 1008 on DB error
-            tok = create_access_token(user_id="u-ws", roles=["admin"], permissions=["admin:full"])
+            tok_db2 = ws_tc.post("/api/v1/ws/ticket").json()["ticket"]
             with (
                 patch(
-                    "app.core.authorization.load_user_model_with_roles",
+                    "app.websocket.endpoint.load_user_model_with_roles",
                     side_effect=OperationalError("stmt", {}, Exception("database is locked")),
                 ),
                 pytest.raises(WebSocketDisconnect) as db_exc,
-                tc.websocket_connect(f"/ws?token={tok}") as ws,
+                ws_tc.websocket_connect(
+                    f"{TEST_BROWSER_ORIGIN.replace('https:', 'wss:', 1)}/ws",
+                    subprotocols=[WS_SUBPROTOCOL, f"ticket.{tok_db2}"],
+                    headers={"Origin": TEST_BROWSER_ORIGIN},
+                ) as ws,
             ):
                 ws.receive_bytes()
             assert db_exc.value.code == 1008
 
             # Writer without server:read denied console subscription
-            writer_tok = create_access_token(user_id="u_writer", permissions=["server:write"])
-            with tc.websocket_connect(f"/ws?token={writer_tok}") as ws:
+            assert (
+                writer_tc.post(
+                    "/api/v1/auth/login",
+                    json={"username": "wswriter", "password": "WsWriterPass123!"},
+                ).status_code
+                == 200
+            )
+            writer_ticket = writer_tc.post("/api/v1/ws/ticket").json()["ticket"]
+            with writer_tc.websocket_connect(
+                f"{TEST_BROWSER_ORIGIN.replace('https:', 'wss:', 1)}/ws",
+                subprotocols=[WS_SUBPROTOCOL, f"ticket.{writer_ticket}"],
+                headers={"Origin": TEST_BROWSER_ORIGIN},
+            ) as ws:
                 ws.send_text('{"type": "subscribe", "channels": ["server:s01:console"]}')
                 assert b"PERMISSION_DENIED" in ws.receive_bytes()
+        finally:
+            ws_tc.portal.call(unbind, engine)
+
+
+@pytest.mark.no_isolated_db
+def test_ws_ticket_strict_origin_fake_clock_expiry_one_use_and_revocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _, _, _ = build_test_app()
+    bind, unbind = _bind_file_db_factory(tmp_path / "ws_tickets.db")
+
+    fake_now = [1000.0]
+    monkeypatch.setattr(
+        ws_endpoint,
+        "_ticket_store",
+        WSTicketStore(ttl_seconds=30.0, clock=lambda: fake_now[0]),
+    )
+
+    async def _setup():
+        engine = await bind(True)
+        assert database._session_factory is not None
+        async with database._session_factory() as sess:
+            sess.add(RoleModel(id="r-own", name="owner", permissions='["admin:full","global:*"]'))
+            sess.add(
+                UserModel(
+                    id="u-tkt",
+                    username="tktuser",
+                    password_hash=hash_password("TicketPass123!"),
+                    display_name="Ticket User",
+                    is_active=True,
+                )
+            )
+            await sess.flush()
+            sess.add(UserRoleModel(user_id="u-tkt", role_id="r-own"))
+            await sess.commit()
+        return engine
+
+    async def _deactivate_user():
+        assert database._session_factory is not None
+        async with database._session_factory() as sess:
+            user = await sess.get(UserModel, "u-tkt")
+            assert user is not None
+            user.is_active = False
+            await sess.commit()
+
+    hdrs = browser_headers(TEST_BROWSER_ORIGIN)
+    with TestClient(app, base_url=TEST_BROWSER_ORIGIN, headers=hdrs) as tc:
+        engine = tc.portal.call(_setup)
+        try:
+            # API key cannot mint WS ticket (403)
+            api_key_hdr = tc.portal.call(seed_api_key, "u-tkt", ["admin:full", "global:*"])
+            assert tc.post("/api/v1/ws/ticket", headers=api_key_hdr).status_code == 403
+
+            assert (
+                tc.post(
+                    "/api/v1/auth/login",
+                    json={"username": "tktuser", "password": "TicketPass123!"},
+                ).status_code
+                == 200
+            )
+
+            # Strict origin mint: foreign Origin rejected with 403
+            assert (
+                tc.post(
+                    "/api/v1/ws/ticket",
+                    headers={"Origin": "https://evil.test.local", "X-ONX-Intent": "1"},
+                ).status_code
+                == 403
+            )
+
+            # 1. One-use exactly once + subprotocol negotiated as onx.v1
+            t1 = tc.post("/api/v1/ws/ticket").json()["ticket"]
+            with tc.websocket_connect(
+                f"{TEST_BROWSER_ORIGIN.replace('https:', 'wss:', 1)}/ws",
+                subprotocols=[WS_SUBPROTOCOL, f"ticket.{t1}"],
+                headers={"Origin": TEST_BROWSER_ORIGIN},
+            ) as ws:
+                assert ws.accepted_subprotocol == WS_SUBPROTOCOL
+                ws.send_text('{"type": "ping"}')
+                assert b"pong" in ws.receive_bytes()
+
+            with (
+                pytest.raises(WebSocketDisconnect) as replay_exc,
+                tc.websocket_connect(
+                    f"{TEST_BROWSER_ORIGIN.replace('https:', 'wss:', 1)}/ws",
+                    subprotocols=[WS_SUBPROTOCOL, f"ticket.{t1}"],
+                    headers={"Origin": TEST_BROWSER_ORIGIN},
+                ) as ws,
+            ):
+                ws.receive_bytes()
+            assert replay_exc.value.code == 1008
+
+            # 2. Strict origin mismatch on handshake rejects ticket
+            t_origin = tc.post("/api/v1/ws/ticket").json()["ticket"]
+            with (
+                pytest.raises(WebSocketDisconnect) as origin_exc,
+                tc.websocket_connect(
+                    "/ws",
+                    subprotocols=[WS_SUBPROTOCOL, f"ticket.{t_origin}"],
+                    headers={"Origin": "https://evil.test.local"},
+                ) as ws,
+            ):
+                ws.receive_bytes()
+            assert origin_exc.value.code == 1008
+
+            # 3. 30s deterministic fake clock expiry
+            t_exp = tc.post("/api/v1/ws/ticket").json()["ticket"]
+            fake_now[0] = 1030.0
+            with (
+                pytest.raises(WebSocketDisconnect) as exp_exc,
+                tc.websocket_connect(
+                    f"{TEST_BROWSER_ORIGIN.replace('https:', 'wss:', 1)}/ws",
+                    subprotocols=[WS_SUBPROTOCOL, f"ticket.{t_exp}"],
+                    headers={"Origin": TEST_BROWSER_ORIGIN},
+                ) as ws,
+            ):
+                ws.receive_bytes()
+            assert exp_exc.value.code == 1008
+
+            # 4. Revoked (logged-out) cookie session cannot mint or admit a ticket
+            t_before_logout = tc.post("/api/v1/ws/ticket").json()["ticket"]
+            assert tc.post("/api/v1/auth/logout").status_code == 200
+            assert tc.post("/api/v1/ws/ticket").status_code == 401
+            with (
+                pytest.raises(WebSocketDisconnect) as revoked_exc,
+                tc.websocket_connect(
+                    f"{TEST_BROWSER_ORIGIN.replace('https:', 'wss:', 1)}/ws",
+                    subprotocols=[WS_SUBPROTOCOL, f"ticket.{t_before_logout}"],
+                    headers={"Origin": TEST_BROWSER_ORIGIN},
+                ) as ws,
+            ):
+                ws.receive_bytes()
+            assert revoked_exc.value.code == 1008
+
+            # 5. Deactivated user cannot mint or admit a pending ticket
+            assert (
+                tc.post(
+                    "/api/v1/auth/login",
+                    json={"username": "tktuser", "password": "TicketPass123!"},
+                ).status_code
+                == 200
+            )
+            t_before_deact = tc.post("/api/v1/ws/ticket").json()["ticket"]
+            tc.portal.call(_deactivate_user)
+            assert tc.post("/api/v1/ws/ticket").status_code == 401
+            with (
+                pytest.raises(WebSocketDisconnect) as deact_exc,
+                tc.websocket_connect(
+                    f"{TEST_BROWSER_ORIGIN.replace('https:', 'wss:', 1)}/ws",
+                    subprotocols=[WS_SUBPROTOCOL, f"ticket.{t_before_deact}"],
+                    headers={"Origin": TEST_BROWSER_ORIGIN},
+                ) as ws,
+            ):
+                ws.receive_bytes()
+            assert deact_exc.value.code == 1008
         finally:
             tc.portal.call(unbind, engine)
 
@@ -439,10 +784,9 @@ async def test_ws_handler_subscribe_and_exec_fail_closed_on_db_error() -> None:
         side_effect=OperationalError("stmt", {}, Exception("database is locked")),
     ):
         await handler._handle_message(
-            ws, "c1", "u-1", {"type": "subscribe", "channels": ["server:srv-1"]}
+            "c1", "u-1", {"type": "subscribe", "channels": ["server:srv-1"]}
         )
         await handler._handle_message(
-            ws,
             "c1",
             "u-1",
             {"type": "exec_input", "target_type": "server", "target_id": "srv-1", "input": "stop"},
@@ -481,19 +825,21 @@ def test_ws_rate_limiter_enforces_limit_per_connection() -> None:
     assert limiter.check("conn2") is True
 
 
-def test_ws_authenticator_token_expiry_refresh_and_idle() -> None:
+def test_ws_authenticator_expiry_session_lookup_and_idle() -> None:
     auth = WSAuthenticator()
     now = time.time()
-    auth.register_connection("expired", "u1", "old", now - 10)
-    assert auth.is_token_expired("expired") is True
+    auth.register_connection("expired", "u1", sid="sid-old", auth_expires_at=now - 10)
+    assert auth.is_auth_expired("expired", now=now) is True
 
-    auth.register_connection("live", "u1", "tok1", now + 60)
-    assert auth.is_token_expired("live") is False
-    assert auth.refresh_token("live", "tok2", now + 3600) is True
-    assert auth.refresh_token("missing", "tok", now + 3600) is False
+    auth.register_connection("live", "u1", sid="sid-live", auth_expires_at=now + 60)
+    auth.register_connection("local", "local-admin", is_local=True)
+    assert auth.is_auth_expired("live", now=now) is False
+    assert auth.is_auth_expired("local", now=now) is False
+    assert auth.get_connection_ids_by_session_ids(["sid-live"]) == ["live"]
+    assert auth.get_ambient_local_connection_ids() == ["local"]
 
     info = auth.get_connection("live")
-    assert info is not None and info.token == "tok2"
+    assert info is not None and info.sid == "sid-live"
     info.last_activity = now - (WSAuthenticator.IDLE_TIMEOUT + 10)
     assert auth.is_idle("live") is True
     auth.update_activity("live")
@@ -593,6 +939,82 @@ async def test_connection_registry_broadcast_unsubscribe_and_failed_cleanup() ->
     assert await reg.broadcast("server:s01", b"again") == 0
 
 
+@pytest.mark.asyncio
+async def test_ws_quiet_session_expires_without_an_inbound_or_outbound_frame() -> None:
+    registry = ConnectionRegistry()
+    handler = WSConnectionHandler(
+        registry, WSAuthenticator(), ChannelAuthorizer(), OfflineMessageBuffer(), WSRateLimiter()
+    )
+    ws = _QuietWS()
+    await asyncio.wait_for(
+        handler.handle(ws, "u", {"server:read"}, sid="s", auth_expires_at=time.time() + 0.05),
+        timeout=1,
+    )
+    assert ws.receiving.is_set()
+    assert ws.close_details == {"code": 1008, "reason": "Authentication expired"}
+    assert ws.sent_bytes == []
+    assert registry.active_connections == 0
+
+
+@pytest.mark.asyncio
+async def test_ws_fanout_isolates_blocked_and_unauthorized_recipients() -> None:
+    registry = ConnectionRegistry(send_timeout=0.25)
+    slow_started = asyncio.Event()
+    good_received = asyncio.Event()
+
+    class Slow(_FakeWS):
+        async def send_bytes(self, data: bytes) -> None:
+            slow_started.set()
+            await asyncio.Future()
+            await super().send_bytes(data)
+
+    class Good(_FakeWS):
+        async def send_bytes(self, data: bytes) -> None:
+            await super().send_bytes(data)
+            good_received.set()
+
+    good, slow, denied = Good(), Slow(), _FakeWS()
+    await registry.register("good", good)
+    await registry.register("slow", slow)
+    await registry.register("denied", denied, channel_authorizer=lambda _channel: False)
+    for connection_id in ("good", "slow", "denied"):
+        await registry.subscribe(connection_id, "server:s01")
+    await registry.subscribe("good", "server:*")
+
+    fanout = asyncio.create_task(registry.broadcast_channels({"server:s01", "server:*"}, b"frame"))
+    await asyncio.wait_for(slow_started.wait(), 1)
+    await asyncio.wait_for(good_received.wait(), 1)
+    assert not fanout.done()
+    assert await fanout == 1
+    assert good.sent_bytes == [b"frame"]
+    assert denied.sent_bytes == []
+    assert slow.closed
+
+
+@pytest.mark.asyncio
+async def test_ws_revoke_cancels_a_blocked_send_before_deregistering() -> None:
+    registry = ConnectionRegistry()
+    sending, cancelled = asyncio.Event(), asyncio.Event()
+
+    class Blocked(_FakeWS):
+        async def send_bytes(self, data: bytes) -> None:
+            sending.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            await super().send_bytes(data)
+
+    ws = Blocked()
+    await registry.register("connection", ws)
+    sending_task = asyncio.create_task(registry.send("connection", b"private"))
+    await asyncio.wait_for(sending.wait(), 1)
+    await registry.invalidate_connections(["connection"], reason="Session revoked")
+    assert not await sending_task
+    assert cancelled.is_set() and ws.closed and ws.sent_bytes == []
+
+
 # ---------------------------------------------------------------------------
 # Offline buffer, reconnect state_sync drain, and refresh_token validation
 # ---------------------------------------------------------------------------
@@ -648,6 +1070,7 @@ async def test_offline_buffer_preserves_bindings_fills_on_disconnect_and_drains_
         ws2 = _FakeWS()
         await reg.register("c2", ws2)
         await reg.link_user("alice", "c2")
+        auth.register_connection("c2", "alice")
         await handler._send_pending_events("c2", "alice")
 
         sync_frames = [f for f in ws2.frames() if f.get("type") == "state_sync"]
@@ -663,7 +1086,8 @@ async def test_offline_buffer_drain_filters_events_after_permission_downgrade() 
     reg = ConnectionRegistry()
     authz = ChannelAuthorizer()
     buf = OfflineMessageBuffer()
-    handler = WSConnectionHandler(reg, WSAuthenticator(), authz, buf, WSRateLimiter())
+    auth = WSAuthenticator()
+    handler = WSConnectionHandler(reg, auth, authz, buf, WSRateLimiter())
 
     buf.add(
         "bob",
@@ -677,6 +1101,7 @@ async def test_offline_buffer_drain_filters_events_after_permission_downgrade() 
     ws = _FakeWS()
     await reg.register("c-new", ws)
     await reg.link_user("bob", "c-new")
+    auth.register_connection("c-new", "bob")
     authz.set_permissions("bob", set())  # downgraded: no server:read
 
     await handler._send_pending_events("c-new", "bob")
@@ -685,7 +1110,7 @@ async def test_offline_buffer_drain_filters_events_after_permission_downgrade() 
 
 
 @pytest.mark.asyncio
-async def test_ws_refresh_token_validation_and_permission_update() -> None:
+async def test_ws_handler_rejects_deprecated_refresh_token_message() -> None:
     reg = ConnectionRegistry()
     auth = WSAuthenticator()
     authz = ChannelAuthorizer()
@@ -693,43 +1118,14 @@ async def test_ws_refresh_token_validation_and_permission_update() -> None:
 
     ws = _FakeWS()
     await reg.register("c1", ws)
-    auth.register_connection("c1", "user-1", "old-token", time.time() + 300)
+    auth.register_connection("c1", "user-1", sid="sid-1", auth_expires_at=time.time() + 300)
     authz.set_permissions("user-1", set())
 
-    # 1. Missing token -> INVALID_PAYLOAD
-    await handler._handle_message(ws, "c1", "user-1", {"type": "refresh_token", "token": ""})
-    assert ws.frames()[-1]["code"] == "INVALID_PAYLOAD"
-
-    # 2. Invalid signature -> INVALID_TOKEN
     await handler._handle_message(
-        ws, "c1", "user-1", {"type": "refresh_token", "token": "bad.jwt.token"}
+        "c1", "user-1", {"type": "refresh_token", "token": "legacy.jwt.token"}
     )
-    assert ws.frames()[-1]["code"] == "INVALID_TOKEN"
-
-    # 3. Expired token -> INVALID_TOKEN
-    expired_tok = create_access_token("user-1", ttl_seconds=-100)
-    await handler._handle_message(
-        ws, "c1", "user-1", {"type": "refresh_token", "token": expired_tok}
-    )
-    assert ws.frames()[-1]["code"] == "INVALID_TOKEN"
-
-    # 4. Subject mismatch -> FORBIDDEN
-    other_tok = create_access_token("user-other", ttl_seconds=600)
-    await handler._handle_message(ws, "c1", "user-1", {"type": "refresh_token", "token": other_tok})
-    assert ws.frames()[-1]["code"] == "FORBIDDEN"
-
-    # 5. Valid token updates authenticator and channel permissions without sending errors
-    count_before = len(ws.sent_bytes)
+    assert ws.frames()[-1]["type"] == "error"
     assert authz.can_subscribe("user-1", "server:s01") is False
-    valid_tok = create_access_token("user-1", permissions=["server:read"], ttl_seconds=1800)
-    await handler._handle_message(ws, "c1", "user-1", {"type": "refresh_token", "token": valid_tok})
-
-    assert len(ws.sent_bytes) == count_before
-    conn = auth.get_connection("c1")
-    assert conn is not None
-    assert conn.token == valid_tok
-    assert conn.token_expires_at > time.time() + 1700
-    assert authz.can_subscribe("user-1", "server:s01") is True
 
 
 # ---------------------------------------------------------------------------
@@ -1016,6 +1412,7 @@ async def test_ws_exec_input_live_server_auth_dispatch_and_no_runtime() -> None:
     # 1. Authorized console user -> exec_result
     handler._authorizer.set_permissions("u_admin", {"server.s01.console"})
     ws_ok = _FakeWS()
+    await handler._registry.register("c_1", ws_ok)
     with (
         patch(
             "app.modules.server.infrastructure.repository.SQLServerRepository",
@@ -1027,7 +1424,6 @@ async def test_ws_exec_input_live_server_auth_dispatch_and_no_runtime() -> None:
         ),
     ):
         await handler._handle_message(
-            ws_ok,
             "c_1",
             "u_admin",
             {"type": "exec_input", "target_type": "server", "target_id": "s01", "input": "say Hi"},
@@ -1040,12 +1436,12 @@ async def test_ws_exec_input_live_server_auth_dispatch_and_no_runtime() -> None:
     # 2. Viewer with server:read -> PERMISSION_DENIED
     handler._authorizer.set_permissions("u_viewer", {"server:read"})
     ws_denied = _FakeWS()
+    await handler._registry.register("c_2", ws_denied)
     with patch(
         "app.modules.server.infrastructure.repository.SQLServerRepository",
         return_value=mock_repo,
     ):
         await handler._handle_message(
-            ws_denied,
             "c_2",
             "u_viewer",
             {"type": "exec_input", "target_type": "server", "target_id": "s01", "input": "stop"},
@@ -1055,12 +1451,12 @@ async def test_ws_exec_input_live_server_auth_dispatch_and_no_runtime() -> None:
     # 3. Server without active runtime -> EXEC_FAILED
     fake_server.runtime = None
     ws_no_rt = _FakeWS()
+    await handler._registry.register("c_3", ws_no_rt)
     with patch(
         "app.modules.server.infrastructure.repository.SQLServerRepository",
         return_value=mock_repo,
     ):
         await handler._handle_message(
-            ws_no_rt,
             "c_3",
             "u_admin",
             {"type": "exec_input", "target_type": "server", "target_id": "s01", "input": "say Hi"},
@@ -1098,6 +1494,7 @@ async def test_ws_exec_input_test_container_and_exec_resize() -> None:
     # 1. Authorized test executor -> dispatches to onx-test-tr-100
     handler._authorizer.set_permissions("u_tester", {"server:test:execute"})
     ws_ok = _FakeWS()
+    await handler._registry.register("c_1", ws_ok)
     with (
         patch.object(database, "_session_factory", mock_factory),
         patch(
@@ -1106,7 +1503,6 @@ async def test_ws_exec_input_test_container_and_exec_resize() -> None:
         ),
     ):
         await handler._handle_message(
-            ws_ok,
             "c_1",
             "u_tester",
             {
@@ -1125,9 +1521,9 @@ async def test_ws_exec_input_test_container_and_exec_resize() -> None:
     # 2. User with console perm on unrelated server -> PERMISSION_DENIED
     handler._authorizer.set_permissions("u_other", {"server.other_server.console"})
     ws_denied = _FakeWS()
+    await handler._registry.register("c_2", ws_denied)
     with patch.object(database, "_session_factory", mock_factory):
         await handler._handle_message(
-            ws_denied,
             "c_2",
             "u_other",
             {
@@ -1141,7 +1537,8 @@ async def test_ws_exec_input_test_container_and_exec_resize() -> None:
 
     # 3. exec_resize ack
     ws_resize = _FakeWS()
+    await handler._registry.register("c_3", ws_resize)
     await handler._handle_message(
-        ws_resize, "c_3", "u_tester", {"type": "exec_resize", "cols": 120, "rows": 40}
+        "c_3", "u_tester", {"type": "exec_resize", "cols": 120, "rows": 40}
     )
     assert ws_resize.frames()[0] == {"type": "exec_resize_ack", "cols": 120, "rows": 40}

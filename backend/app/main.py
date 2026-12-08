@@ -6,12 +6,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.encoders import ENCODERS_BY_TYPE
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.deps import init_buses, init_storage
+from app.api.deps import init_buses, init_storage, require_admin_or_owner
 from app.api.errors import register_error_handlers
 from app.api.v1.middleware.audit import AuditMiddleware
 from app.api.v1.middleware.auth import AuthMiddleware
@@ -709,17 +709,22 @@ def create_app(static_dir: str | Path | None = None) -> FastAPI:
     app.add_middleware(AuthMiddleware)
     app.add_middleware(RateLimitMiddleware)
     app.add_middleware(RequestIDMiddleware)
-    # Origins come from settings (cors_origins). Authentication is Bearer-token
-    # based (no cookies), so credentialed CORS is only enabled for an explicit
-    # origin allowlist; a wildcard origin must never be combined with
-    # allow_credentials=True (Starlette would reflect any Origin with credentials).
-    cors_origins = ConfigFactory.global_settings().cors_origins
+    from app.core.browser_authority import resolve_cors_origins
+
+    app_settings = ConfigFactory.global_settings()
+    cors_origins, cors_allow_credentials = resolve_cors_origins(app_settings)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
-        allow_credentials="*" not in cors_origins,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=cors_allow_credentials,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-ONX-Intent",
+            "X-Request-ID",
+            "Idempotency-Key",
+        ],
         expose_headers=["X-ONX-Has-Uncommitted"],
     )
 
@@ -782,7 +787,9 @@ def create_app(static_dir: str | Path | None = None) -> FastAPI:
         }
 
     @app.get("/metrics")
-    async def prometheus_metrics():
+    async def prometheus_metrics(
+        _: dict = Depends(require_admin_or_owner("admin:full")),  # noqa: B008
+    ):
         try:
             from prometheus_client import REGISTRY, generate_latest
             from starlette.responses import Response

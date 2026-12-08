@@ -238,11 +238,11 @@ from app.modules.versioning.infrastructure.test_runner import (
 )
 from app.registration import register_handlers
 from tests.helpers import (
-    bearer_header,
     build_test_app,
     open_test_client,
     seed_admin_header,
     seed_membership,
+    seed_principal_api_key,
     seed_server,
     seed_system_state,
 )
@@ -1815,10 +1815,10 @@ class TestHttpServerModeGuardsAndOrdering:
                     assert r.json().get("error_code") == "AUTHENTICATION_ERROR"
 
             # 2. Authenticated non-owner: simple -> 409, advanced -> not 409 on POSIX, 404 missing
-            headers = bearer_header(
+            headers = await seed_principal_api_key(
                 "usr-ord",
-                roles=["user"],
-                permissions=["server:version:read", "server:version:commit"],
+                role="server_admin",
+                permissions=["server:read", "server:version:read", "server:version:commit"],
             )
             r_sr = await client.get(
                 "/api/v1/servers/srv-ord-simple/versioning/branches", headers=headers
@@ -1864,7 +1864,9 @@ class TestHttpServerModeGuardsAndOrdering:
             ).status_code == 404
 
             # 3. Mode guard runs before body validation (409, not 422)
-            admin_hdr = bearer_header("usr-ord-admin", roles=["admin"], permissions=["admin:full"])
+            admin_hdr = await seed_principal_api_key(
+                "usr-ord-admin", role="admin", permissions=["admin:full"]
+            )
             for invalid_body in ({}, {"name": 123}):
                 r_bad = await client.post(
                     "/api/v1/servers/srv-ord-simple/versioning/branches",
@@ -1875,8 +1877,8 @@ class TestHttpServerModeGuardsAndOrdering:
                 assert r_bad.json().get("code") == "SERVER_MODE_VERSIONING_DISABLED"
 
             # 4. Mode guard runs before route permission check (409, not 403)
-            ro_hdr = bearer_header(
-                "usr-ord-ro", roles=["user"], permissions=["server:version:read"]
+            ro_hdr = await seed_principal_api_key(
+                "usr-ord-ro", role="viewer", permissions=["server:version:read"]
             )
             r_perm = await client.post(
                 "/api/v1/servers/srv-ord-simple/versioning/branches",
@@ -1891,7 +1893,7 @@ class TestHttpServerModeGuardsAndOrdering:
         app, _, _, _ = build_test_app()
         sid = "srv-mode-gate-simple"
         await seed_server(sid, "mode-gate", None, mode="simple")
-        headers = bearer_header("usr-mg", roles=["admin"], permissions=["admin:full"])
+        headers = await seed_principal_api_key("usr-mg", role="admin", permissions=["admin:full"])
 
         async with open_test_client(app) as client:
             for method, suffix, body in _VERSIONING_ROUTES:
@@ -1928,7 +1930,7 @@ class TestHttpServerModeGuardsAndOrdering:
         app, _, _, _ = build_test_app()
         sid = "srv-mode-gate-adv"
         await seed_server(sid, "mode-gate-adv", None, mode="advanced")
-        headers = bearer_header("usr-mg", roles=["admin"], permissions=["admin:full"])
+        headers = await seed_principal_api_key("usr-mg", role="admin", permissions=["admin:full"])
 
         async with open_test_client(app) as client:
             for method, suffix, body in _VERSIONING_ROUTES:
@@ -1954,7 +1956,7 @@ class TestHttpServerModeGuardsAndOrdering:
         app, _, _, _ = build_test_app()
         sid = "srv-mode-gate-nt"
         await seed_server(sid, "mode-gate-nt", None, mode="advanced")
-        headers = bearer_header("usr-mg", roles=["admin"], permissions=["admin:full"])
+        headers = await seed_principal_api_key("usr-mg", role="admin", permissions=["admin:full"])
         monkeypatch.setattr(os, "name", "nt")
 
         async with open_test_client(app) as client:
@@ -2388,17 +2390,23 @@ class TestModeConversionServiceAndApi:
 
         async with open_test_client(app) as client:
             assert (await client.post(adv_path)).status_code == 401
-            outsider = bearer_header("usr-outsider", roles=[], permissions=["server.read"])
+            outsider = await seed_principal_api_key(
+                "usr-outsider", role="viewer", permissions=["server.read"]
+            )
             assert (await client.post(adv_path, headers=outsider)).status_code == 403
 
-            mgr = bearer_header("usr-p72-api", roles=[], permissions=["server.versioning.manage"])
+            mgr = await seed_principal_api_key(
+                "usr-p72-api", role="admin", permissions=["server.versioning.manage"]
+            )
             r_adv = await client.post(adv_path, headers=mgr, json={})
             assert r_adv.status_code == 200
             body = r_adv.json()
             assert body["mode"] == "advanced" and body["backup_id"] == "backup-1"
             assert body["worktree_path"].endswith(".onx/worktrees/main")
 
-            admin = bearer_header("usr-p72-api", roles=["admin"], permissions=["admin:full"])
+            admin = await seed_principal_api_key(
+                "usr-p72-api", role="admin", permissions=["admin:full"]
+            )
             assert (await client.post(adv_path, headers=admin)).status_code == 200
             assert len(stub.calls) == 2 and stub.calls[0][1]["actor_id"] == "usr-p72-api"
 
@@ -3241,12 +3249,12 @@ class TestVersionControlCommandsQueriesAndProtection:
 @POSIX_ONLY
 class TestBranchVersionControlAndProtectionApi:
     @staticmethod
-    def _headers(perms: list[str]) -> dict[str, str]:
+    async def _headers(perms: list[str]) -> dict[str, str]:
         if perms == ["server:other"]:
-            return bearer_header("usr-outsider", roles=["viewer"], permissions=perms)
+            return await seed_principal_api_key("usr-outsider", role="viewer", permissions=perms)
         if perms == ["server:version:read"]:
-            return bearer_header("usr-viewer", roles=["viewer"], permissions=perms)
-        return bearer_header("usr-test", roles=["server_admin"], permissions=perms)
+            return await seed_principal_api_key("usr-viewer", role="viewer", permissions=perms)
+        return await seed_principal_api_key("usr-test", role="admin", permissions=perms)
 
     @pytest.mark.asyncio
     async def test_archive_tags_diff_merge_and_history_api(self, tmp_path: Path) -> None:
@@ -3286,12 +3294,12 @@ class TestBranchVersionControlAndProtectionApi:
             assert (
                 await client.post(
                     f"/api/v1/servers/{sid}/versioning/branches/dev/archive",
-                    headers=self._headers(["server:version:read"]),
+                    headers=await self._headers(["server:version:read"]),
                 )
             ).status_code == 403
             r_arch = await client.post(
                 f"/api/v1/servers/{sid}/versioning/branches/dev/archive",
-                headers=self._headers(["server:version:commit"]),
+                headers=await self._headers(["server:version:commit"]),
             )
             assert r_arch.status_code == 200 and r_arch.json()["status"] == "archived"
 
@@ -3306,30 +3314,30 @@ class TestBranchVersionControlAndProtectionApi:
                 await client.post(
                     f"/api/v1/servers/{sid}/versioning/tags",
                     json={"name": "v1.0.0", "commit_id": "c-1"},
-                    headers=self._headers(["server:version:commit"]),
+                    headers=await self._headers(["server:version:commit"]),
                 )
             ).status_code == 201
             r_tags = await client.get(
                 f"/api/v1/servers/{sid}/versioning/tags",
-                headers=self._headers(["server:version:read"]),
+                headers=await self._headers(["server:version:read"]),
             )
             assert r_tags.status_code == 200 and r_tags.json()[0]["name"] == "v1.0.0"
             r_tag = await client.get(
                 f"/api/v1/servers/{sid}/versioning/tags/v1.0.0",
-                headers=self._headers(["server:version:read"]),
+                headers=await self._headers(["server:version:read"]),
             )
             assert r_tag.status_code == 200 and r_tag.json()["commit_id"] == "c-1"
             assert (
                 await client.get(
                     f"/api/v1/servers/{sid}/versioning/tags/v9.9.9",
-                    headers=self._headers(["server:version:read"]),
+                    headers=await self._headers(["server:version:read"]),
                 )
             ).status_code == 404
 
             # Diff commits API
             r_diff = await client.get(
                 f"/api/v1/servers/{sid}/versioning/commits/diff?from=c-1&to=c-2",
-                headers=self._headers(["server:version:read"]),
+                headers=await self._headers(["server:version:read"]),
             )
             assert r_diff.status_code == 200
             assert r_diff.json()["configs"]["added"]["extra.txt"] == "added"
@@ -3348,12 +3356,12 @@ class TestBranchVersionControlAndProtectionApi:
             r_m = await client.post(
                 f"/api/v1/servers/{sid}/versioning/commits/merge",
                 json=merge_body,
-                headers=self._headers(["server:version:commit"]),
+                headers=await self._headers(["server:version:commit"]),
             )
             assert r_m.status_code == 201 and "commit_id" in r_m.json()
             r_hist = await client.get(
                 f"/api/v1/servers/{sid}/versioning/branches/release/history",
-                headers=self._headers(["server:version:read"]),
+                headers=await self._headers(["server:version:read"]),
             )
             assert r_hist.status_code == 200 and len(r_hist.json()) == 3
 
@@ -3385,9 +3393,9 @@ class TestBranchVersionControlAndProtectionApi:
             prot_url = f"/api/v1/servers/{sid}/versioning/branches/release/protection"
             assert (await client.get(prot_url)).status_code == 401
             assert (
-                await client.get(prot_url, headers=self._headers(["server:other"]))
+                await client.get(prot_url, headers=await self._headers(["server:other"]))
             ).status_code == 403
-            r_get = await client.get(prot_url, headers=self._headers(["server:version:read"]))
+            r_get = await client.get(prot_url, headers=await self._headers(["server:version:read"]))
             assert r_get.status_code == 200 and r_get.json()["is_protected"] is False
 
             assert (
@@ -3396,13 +3404,13 @@ class TestBranchVersionControlAndProtectionApi:
             assert (
                 await client.put(
                     prot_url,
-                    headers=self._headers(["server:version:read"]),
+                    headers=await self._headers(["server:version:read"]),
                     json={"policy": {"require_test_pass": True}},
                 )
             ).status_code == 403
             r_put = await client.put(
                 prot_url,
-                headers=self._headers(["server:version:branch:protect"]),
+                headers=await self._headers(["server:version:branch:protect"]),
                 json={
                     "policy": {
                         "require_test_pass": True,
@@ -3415,10 +3423,10 @@ class TestBranchVersionControlAndProtectionApi:
             assert r_put.status_code == 200 and r_put.json()["is_protected"] is True
 
             assert (
-                await client.delete(prot_url, headers=self._headers(["server:version:read"]))
+                await client.delete(prot_url, headers=await self._headers(["server:version:read"]))
             ).status_code == 403
             r_del = await client.delete(
-                prot_url, headers=self._headers(["server:version:branch:protect"])
+                prot_url, headers=await self._headers(["server:version:branch:protect"])
             )
             assert r_del.status_code == 200 and r_del.json()["is_protected"] is False
 
@@ -3442,14 +3450,14 @@ class TestBranchVersionControlAndProtectionApi:
             ):
                 r1 = await client.post(
                     f"/api/v1/servers/{sid}/versioning/commits",
-                    headers=self._headers(["server:version:commit"]),
+                    headers=await self._headers(["server:version:commit"]),
                     json={"branch_name": "prod", "message": "Direct commit"},
                 )
                 assert r1.status_code == 409
 
                 r2 = await client.post(
                     f"/api/v1/servers/{sid}/versioning/commits",
-                    headers=self._headers(["server:version:commit"]),
+                    headers=await self._headers(["server:version:commit"]),
                     json={
                         "branch_name": "prod",
                         "message": "Forced",
@@ -3461,7 +3469,7 @@ class TestBranchVersionControlAndProtectionApi:
 
                 r3 = await client.post(
                     f"/api/v1/servers/{sid}/versioning/commits",
-                    headers=self._headers(
+                    headers=await self._headers(
                         ["server:version:commit", "server:version:branch:bypass_protection"]
                     ),
                     json={
@@ -5930,12 +5938,12 @@ class TestVersioningRemediation:
 @POSIX_ONLY
 class TestGeneralVersioningApi:
     @staticmethod
-    def _headers(perms: list[str]) -> dict[str, str]:
+    async def _headers(perms: list[str]) -> dict[str, str]:
         if not perms or perms == ["server:read"]:
-            return bearer_header("usr-outsider", roles=["viewer"], permissions=perms)
+            return await seed_principal_api_key("usr-outsider", role="viewer", permissions=perms)
         if perms == ["server:version:read"]:
-            return bearer_header("usr-viewer", roles=["viewer"], permissions=perms)
-        return bearer_header("usr-1", roles=["server_admin"], permissions=perms)
+            return await seed_principal_api_key("usr-viewer", role="viewer", permissions=perms)
+        return await seed_principal_api_key("usr-1", role="admin", permissions=perms)
 
     @pytest.mark.asyncio
     async def test_branches_settings_preflight_commits_and_test_runs_api(
@@ -5964,12 +5972,12 @@ class TestGeneralVersioningApi:
             assert (
                 await client.get(
                     f"/api/v1/servers/{sid}/versioning/branches",
-                    headers=self._headers(["server:read"]),
+                    headers=await self._headers(["server:read"]),
                 )
             ).status_code == 403
             r_empty = await client.get(
                 f"/api/v1/servers/{sid}/versioning/branches",
-                headers=self._headers(["server:version:read"]),
+                headers=await self._headers(["server:version:read"]),
             )
             assert r_empty.status_code == 200 and r_empty.json() == []
 
@@ -5977,38 +5985,38 @@ class TestGeneralVersioningApi:
                 await client.post(
                     f"/api/v1/servers/{sid}/versioning/branches",
                     json={"name": "feat-test"},
-                    headers=self._headers(["server:version:read"]),
+                    headers=await self._headers(["server:version:read"]),
                 )
             ).status_code == 403
             r_cr = await client.post(
                 f"/api/v1/servers/{sid}/versioning/branches",
                 json={"name": "feat-test"},
-                headers=self._headers(["server:version:commit"]),
+                headers=await self._headers(["server:version:commit"]),
             )
             assert r_cr.status_code == 201 and r_cr.json()["name"] == "feat-test"
             r_list = await client.get(
                 f"/api/v1/servers/{sid}/versioning/branches",
-                headers=self._headers(["server:version:read"]),
+                headers=await self._headers(["server:version:read"]),
             )
             assert len(r_list.json()) == 1 and r_list.json()[0]["name"] == "feat-test"
 
             # Bot verification settings GET/PUT + RBAC
             r_set_get = await client.get(
                 f"/api/v1/servers/{sid}/versioning/settings",
-                headers=self._headers(["server:version:read"]),
+                headers=await self._headers(["server:version:read"]),
             )
             assert r_set_get.status_code == 200 and r_set_get.json()["effective_bot_count"] == 5
             assert (
                 await client.put(
                     f"/api/v1/servers/{sid}/versioning/settings",
                     json={"bot_count": 20, "duration_minutes": 30},
-                    headers=self._headers(["server:version:read"]),
+                    headers=await self._headers(["server:version:read"]),
                 )
             ).status_code == 403
             r_set_put = await client.put(
                 f"/api/v1/servers/{sid}/versioning/settings",
                 json={"bot_count": 20, "duration_minutes": 30},
-                headers=self._headers(["server:test:configure"]),
+                headers=await self._headers(["server:test:configure"]),
             )
             assert r_set_put.status_code == 200 and r_set_put.json()["effective_bot_count"] == 20
 
@@ -6019,7 +6027,7 @@ class TestGeneralVersioningApi:
             ):
                 r_pre = await client.get(
                     f"/api/v1/servers/{sid}/versioning/preflight?bot_count=10",
-                    headers=self._headers(["server:version:read"]),
+                    headers=await self._headers(["server:version:read"]),
                 )
                 assert r_pre.status_code == 200 and r_pre.json()["reflink_supported"] is True
                 assert {"available_ram_mb", "available_cores"} <= set(r_pre.json())
@@ -6040,25 +6048,25 @@ class TestGeneralVersioningApi:
                     await client.post(
                         f"/api/v1/servers/{sid}/versioning/commits",
                         json={"message": "Initial commit", "branch_name": "main"},
-                        headers=self._headers(["server:version:read"]),
+                        headers=await self._headers(["server:version:read"]),
                     )
                 ).status_code == 403
                 r_c = await client.post(
                     f"/api/v1/servers/{sid}/versioning/commits",
                     json={"message": "Initial commit", "branch_name": "main"},
-                    headers=self._headers(["server:version:commit"]),
+                    headers=await self._headers(["server:version:commit"]),
                 )
                 assert r_c.status_code == 201
                 commit_id = r_c.json()["commit_id"]
 
                 assert (
                     await client.get(
-                        f"/api/v1/servers/{sid}/versioning/commits", headers=self._headers([])
+                        f"/api/v1/servers/{sid}/versioning/commits", headers=await self._headers([])
                     )
                 ).status_code == 403
                 r_cl = await client.get(
                     f"/api/v1/servers/{sid}/versioning/commits",
-                    headers=self._headers(["server:version:read"]),
+                    headers=await self._headers(["server:version:read"]),
                 )
                 assert r_cl.status_code == 200 and r_cl.json()[0]["id"] == commit_id
 
@@ -6067,7 +6075,7 @@ class TestGeneralVersioningApi:
                     await client.post(
                         f"/api/v1/servers/{sid}/versioning/tests",
                         json={"commit_id": commit_id, "bot_count": 5, "duration_minutes": 2},
-                        headers=self._headers(["server:version:read"]),
+                        headers=await self._headers(["server:version:read"]),
                     )
                 ).status_code == 403
 
@@ -6094,14 +6102,14 @@ class TestGeneralVersioningApi:
                     r_t = await client.post(
                         f"/api/v1/servers/{sid}/versioning/tests",
                         json={"commit_id": commit_id, "bot_count": 5, "duration_minutes": 2},
-                        headers=self._headers(["server:test:execute"]),
+                        headers=await self._headers(["server:test:execute"]),
                     )
                     assert r_t.status_code == 202
                     test_id = r_t.json()["test_id"]
 
                     r_ts = await client.get(
                         f"/api/v1/servers/{sid}/versioning/tests/{test_id}",
-                        headers=self._headers(["server:version:read"]),
+                        headers=await self._headers(["server:version:read"]),
                     )
                     assert r_ts.status_code == 200 and r_ts.json()["status"] in (
                         "BOOTING",
@@ -6111,24 +6119,24 @@ class TestGeneralVersioningApi:
                     assert (
                         await client.get(
                             f"/api/v1/servers/{sid}/versioning/tests",
-                            headers=self._headers(["server:read"]),
+                            headers=await self._headers(["server:read"]),
                         )
                     ).status_code == 403
                     r_tl = await client.get(
                         f"/api/v1/servers/{sid}/versioning/tests",
-                        headers=self._headers(["server:version:read"]),
+                        headers=await self._headers(["server:version:read"]),
                     )
                     assert r_tl.status_code == 200 and r_tl.json()[0]["id"] == test_id
 
                     assert (
                         await client.post(
                             f"/api/v1/servers/{sid}/versioning/tests/{test_id}/discard",
-                            headers=self._headers(["server:version:read"]),
+                            headers=await self._headers(["server:version:read"]),
                         )
                     ).status_code == 403
                     assert (
                         await client.post(
                             f"/api/v1/servers/{sid}/versioning/tests/{test_id}/discard",
-                            headers=self._headers(["server:test:execute"]),
+                            headers=await self._headers(["server:test:execute"]),
                         )
                     ).status_code == 200

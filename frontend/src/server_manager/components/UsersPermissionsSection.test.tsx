@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { UsersPermissionsSection } from "./UsersPermissionsSection";
+import { useAuthStore } from "@/stores/authStore";
 
 const mockListUsers = vi.fn();
 const mockGetMe = vi.fn();
@@ -123,6 +124,7 @@ function renderSection(initialSubTab?: "users" | "invitations") {
 describe("UsersPermissionsSection (RBAC v2)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    useAuthStore.setState({ authStatus: "authenticated", isAuthenticated: true, user: null });
     mockListUsers.mockResolvedValue(SAMPLE_USERS);
     mockListServers.mockResolvedValue(SAMPLE_SERVERS);
     mockListInvites.mockResolvedValue([]);

@@ -30,7 +30,7 @@ export function InvitationsSection() {
   const auth = useAuthPermissions();
 
   const [isModalOpen, setIsModalOpen] = useState(false);
-  const [createdInvite, setCreatedInvite] = useState<{ token: string; link: string } | null>(null);
+  const [createdInvite, setCreatedInvite] = useState<{ token: string; link: string | null } | null>(null);
   const [copiedField, setCopiedField] = useState<"link" | "token" | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<{ id: string; prefix: string } | null>(null);
 
@@ -70,14 +70,19 @@ export function InvitationsSection() {
   const createMutation = useMutation({
     mutationFn: (req: CreateInviteRequest) => api.createInvite(req),
     onSuccess: (res) => {
-      const origin = typeof window !== "undefined" ? window.location.origin : "";
       setCreatedInvite({
         token: res.token,
-        link: `${origin}/invite/${res.token}`,
+        link: res.invite_url ?? null,
       });
       setIsModalOpen(false);
       queryClient.invalidateQueries({ queryKey: ["invites"] });
-      toast("success", "Invitation generated", "Copy the invite link to share access safely.");
+      toast(
+        "success",
+        "Invitation generated",
+        res.invite_url
+          ? "Copy the invite link to share access safely."
+          : "Invitation token generated. Configure ONX_PANEL_ORIGIN to issue canonical invite links.",
+      );
     },
     onError: (err) => {
       setFormError(err instanceof Error ? err.message : "Failed to generate invitation");
@@ -187,18 +192,24 @@ export function InvitationsSection() {
       {createdInvite && (
         <Banner
           variant="success"
-          title="Invitation generated — copy link now"
+          title={
+            createdInvite.link
+              ? "Invitation generated — copy link now"
+              : "Invitation generated — copy token now"
+          }
           onDismiss={() => setCreatedInvite(null)}
           action={
             <div className="flex flex-wrap gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={copiedField === "link" ? "check" : "copy"}
-                onClick={() => handleCopy(createdInvite.link, "link")}
-              >
-                {copiedField === "link" ? "Copied Link" : "Copy Link"}
-              </Button>
+              {createdInvite.link && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={copiedField === "link" ? "check" : "copy"}
+                  onClick={() => handleCopy(createdInvite.link!, "link")}
+                >
+                  {copiedField === "link" ? "Copied Link" : "Copy Link"}
+                </Button>
+              )}
               <Button
                 variant="secondary"
                 size="sm"
@@ -213,9 +224,20 @@ export function InvitationsSection() {
           <p className="text-xs opacity-90 mb-2">
             The invitation secret is shown only once and will not be visible again after closing this alert.
           </p>
-          <code className="block rounded-lg bg-surface-page/70 border border-border-subtle px-3 py-2 text-xs font-mono break-all text-text-primary select-all">
-            {createdInvite.link}
-          </code>
+          {createdInvite.link ? (
+            <code className="block rounded-lg bg-surface-page/70 border border-border-subtle px-3 py-2 text-xs font-mono break-all text-text-primary select-all">
+              {createdInvite.link}
+            </code>
+          ) : (
+            <div className="space-y-2">
+              <p className="text-xs text-status-warning">
+                Canonical invite URL unavailable: set <code>ONX_PANEL_ORIGIN</code> on the server to your panel&apos;s public origin to generate shareable invite links.
+              </p>
+              <code className="block rounded-lg bg-surface-page/70 border border-border-subtle px-3 py-2 text-xs font-mono break-all text-text-primary select-all">
+                {createdInvite.token}
+              </code>
+            </div>
+          )}
         </Banner>
       )}
 

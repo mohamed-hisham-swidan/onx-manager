@@ -1767,6 +1767,12 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
 
             repo: PanelExposureRepository = SQLPanelExposureRepository(uow.session)
             state_repo = SQLSystemStateRepository(uow.session)
+
+            async def close_local_authority() -> None:
+                from app.websocket.endpoint import disconnect_ambient_local_sockets
+
+                await disconnect_ambient_local_sockets()
+
             panel = await repo.get()
             system_state = await state_repo.get_with_lock("default")
             access_mode = system_state.access_mode
@@ -1839,11 +1845,15 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
                     )
                 ):
                     await uow.commit()
+                    await close_local_authority()
                     return CommandResult(
                         success=True, data=_panel_payload(panel, access_mode=access_mode)
                     )
 
             prev_method = panel.method
+            boundary_changed = prev_method != method or panel.desired_state != desired
+            if boundary_changed and not access_mode_changed:
+                await state_repo.save(system_state, advance_authority=True)
             prev_ext_port = panel.external_port
             prev_playit_tunnel_id = panel.playit_tunnel_id
 
@@ -1883,6 +1893,8 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
             for event in panel.collect_events():
                 uow.add_event(event)
             await uow.commit()
+        if boundary_changed or access_mode_changed:
+            await close_local_authority()
 
         for action in post_commit:
             try:

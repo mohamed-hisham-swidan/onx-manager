@@ -21,6 +21,11 @@ from app.core.local_auth import (
     ensure_local_admin_provisioned,
     resolve_local_auto_auth,
 )
+from app.core.local_capability import (
+    LOCAL_CAPABILITY_HEADER,
+    issue_local_capability,
+    read_local_capability,
+)
 from app.core.persistence.db import database
 from app.core.settings_store import get_live_settings
 from app.modules.auth.infrastructure.models import RoleModel, SystemStateModel
@@ -31,12 +36,64 @@ from app.modules.versioning.infrastructure.vault_crypto import (
     load_master_kek,
 )
 from tests.helpers import (
-    bearer_header,
+    bootstrap_and_login_owner,
     build_test_app,
+    login_browser_client,
+    open_local_test_client,
     open_test_client,
+    seed_api_key,
     seed_system_state,
     seed_user,
 )
+
+
+@pytest.mark.asyncio
+async def test_local_capability_native_proof_policy_and_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ONX_DEPLOYMENT_PROFILE", "local")
+    monkeypatch.setenv("ONX_PANEL_BIND_HOST", "127.0.0.1")
+    monkeypatch.setattr(config_mod, "_ACTIVE_PANEL_BIND_HOST", "127.0.0.1")
+    monkeypatch.setattr(config_mod, "_ACTIVE_PANEL_BIND_PORT", 8000)
+    path = issue_local_capability()
+    secret = read_local_capability()
+    assert secret is not None
+    assert issue_local_capability() == path and read_local_capability() == secret
+    if os.name == "posix":
+        path.chmod(0o644)
+        assert read_local_capability() is None
+        path.chmod(0o600)
+    policy = "/api/v1/setup/local-capability"
+    async with open_local_test_client(include_origin=False, fetch_site=None) as native:
+        me = "/api/v1/auth/me"
+        assert (await native.get(me)).status_code == 401
+        proof = {LOCAL_CAPABILITY_HEADER: secret}
+        for invalid in (
+            {"Host": "127.0.0.1:8001"},
+            {"Origin": "http://localhost:8000"},
+            {"Forwarded": "for=127.0.0.1"},
+            {"Sec-Fetch-Site": "cross-site"},
+        ):
+            assert (await native.get(me, headers={**proof, **invalid})).status_code == 401
+        assert (await native.get(me, headers=proof)).json()["user_id"] == LOCAL_ADMIN_USER_ID
+        assert (await native.put(
+            policy, json={"require_local_capability": True},
+            headers={**proof, "Sec-Fetch-Site": "same-origin"},
+        )).status_code == 401
+        assert (await native.put(
+            policy, json={"require_local_capability": True}, headers=proof,
+        )).json() == {"require_local_capability": True}
+        assert (await native.get("/api/v1/setup/status")).json()["require_local_capability"]
+
+        issue_local_capability(rotate=True)
+        assert (await native.get(me, headers=proof)).status_code == 401
+        replacement = read_local_capability()
+        assert replacement and replacement != secret
+        assert (await native.put(
+            policy, json={"require_local_capability": False},
+            headers={LOCAL_CAPABILITY_HEADER: replacement},
+        )).json() == {"require_local_capability": False}
 
 
 class TestBootstrapAndAccessMode:
@@ -69,7 +126,20 @@ class TestBootstrapAndAccessMode:
                 },
             )
             assert boot.status_code == 201
-            assert boot.json()["access_token"] and boot.json()["refresh_token"]
+            boot_data = boot.json()
+            assert boot_data["initialized"] is True
+            assert boot_data["requires_login"] is True
+            assert "access_token" not in boot_data
+            assert "refresh_token" not in boot_data
+            assert not boot.headers.get_list("set-cookie")
+
+            # Explicit login succeeds after bootstrap
+            login = await client.post(
+                "/api/v1/auth/login",
+                json={"username": "owner1", "password": "OwnerPassword123!"},
+            )
+            assert login.status_code == 200
+            assert login.json()["authenticated"] is True
 
             after = (await client.get("/api/v1/setup/status")).json()
             assert after["initialized"] is True and after["access_mode"] == "GLOBAL"
@@ -100,11 +170,9 @@ class TestBootstrapAndAccessMode:
         await seed_user("u_admin", "admin", role="admin")
         await seed_user("u_member", "member", role="member")
 
-        owner_hdr = bearer_header("u_owner", roles=["owner"], permissions=[])
-        admin_hdr = bearer_header(
-            "u_admin", roles=["admin"], permissions=["admin:full", "global.*"]
-        )
-        member_hdr = bearer_header("u_member", roles=["member"], permissions=["user:read"])
+        owner_hdr = await seed_api_key("u_owner", ["admin:full", "global:*"])
+        admin_hdr = await seed_api_key("u_admin", ["admin:full", "global:*"])
+        member_hdr = await seed_api_key("u_member", ["user:read"])
 
         async with open_test_client() as client:
             # Non-owners and unauthenticated callers rejected (including forged global.* on admin)
@@ -182,10 +250,7 @@ class TestLocalZeroLoginAndVpsLockdown:
             await session.commit()
 
         app, _, _, _ = build_test_app()
-        async with AsyncClient(
-            transport=ASGITransport(app=app, client=("127.0.0.1", 50001)),
-            base_url="http://127.0.0.1:8000",
-        ) as loopback:
+        async with open_local_test_client(app) as loopback:
             st = (await loopback.get("/api/v1/setup/status")).json()
             assert st["auth_mode"] == "local_zero_login" and st["password_configured"] is False
 
@@ -246,25 +311,29 @@ class TestLocalZeroLoginAndVpsLockdown:
                 assert r.json()["code"] == "PASSWORD_REQUIRED_FOR_EXPOSURE"
             assert get_live_settings().panel_bind_host == "127.0.0.1"
 
-            # Configuring credentials permanently disables zero-login and unlocks settings/exposure
+            # Configuring credentials permanently disables zero-login and requires explicit login
             cred = await loopback.post(
                 "/api/v1/setup/credentials",
                 json={"username": "localowner", "password": "SecureLocalPassword123!"},
             )
             assert cred.status_code == 200
-            jwt_hdr = {"Authorization": f"Bearer {cred.json()['access_token']}"}
+            assert "access_token" not in cred.json()
             assert (await loopback.get("/api/v1/servers")).status_code == 401
+
+        async with open_test_client(app) as authed_owner:
+            await login_browser_client(
+                authed_owner,
+                username="localowner",
+                password="SecureLocalPassword123!",
+            )
             assert (
-                await loopback.post(
+                await authed_owner.post(
                     "/api/v1/setup/credentials",
                     json={"username": "hijack", "password": "AnotherPassword123!"},
-                    headers=jwt_hdr,
                 )
             ).status_code == 409
             assert (
-                await loopback.patch(
-                    "/api/v1/settings", json={"panel_bind_host": "0.0.0.0"}, headers=jwt_hdr
-                )
+                await authed_owner.patch("/api/v1/settings", json={"panel_bind_host": "0.0.0.0"})
             ).status_code == 200
 
         # Non-loopback IP fails closed even before credentials
@@ -296,7 +365,17 @@ class TestLocalZeroLoginAndVpsLockdown:
             await session.commit()
             assert await ensure_local_admin_provisioned(session) is True
             await session.commit()
-            claims = await resolve_local_auto_auth("127.0.0.1", {"host": "127.0.0.1:8000"}, session)
+            claims = await resolve_local_auto_auth(
+                "127.0.0.1",
+                {
+                    "host": "127.0.0.1:8000",
+                    "x-onx-intent": "1",
+                    "sec-fetch-site": "same-origin",
+                },
+                session,
+                method="GET",
+                scheme="http",
+            )
             assert claims is not None and "plugin:manage" in claims["permissions"]
 
         class _FakeProvider:
@@ -311,10 +390,7 @@ class TestLocalZeroLoginAndVpsLockdown:
             "app.api.v1.routers.marketplace.build_plugin_catalog_provider",
             return_value=_FakeProvider(),
         ):
-            async with AsyncClient(
-                transport=ASGITransport(app=app, client=("127.0.0.1", 50123)),
-                base_url="http://127.0.0.1:8000",
-            ) as client:
+            async with open_local_test_client(app, client_addr=("127.0.0.1", 50123)) as client:
                 ok = await client.get("/api/v1/marketplace/search", params={"query": "lithium"})
                 assert ok.status_code == 200 and ok.json()["total_hits"] == 1
 
@@ -329,35 +405,37 @@ class TestLocalZeroLoginAndVpsLockdown:
                 assert denied.status_code in (401, 403)
 
     @pytest.mark.asyncio
-    async def test_vps_lockdown_hides_docs_locks_metrics_and_defaults_global(
+    async def test_vps_lockdown_hides_docs_even_in_debug_locks_metrics_and_defaults_global(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("ONX_DEPLOYMENT_PROFILE", "vps")
         monkeypatch.setenv("ONX_PANEL_BIND_HOST", "0.0.0.0")
-        monkeypatch.setenv("ONX_DEBUG", "false")
+        monkeypatch.setenv("ONX_DEBUG", "true")
 
-        async with open_test_client(client_addr=("198.51.100.50", 54321)) as client:
-            assert (await client.get("/docs")).status_code == 404
-            assert (await client.get("/openapi.json")).status_code == 404
-            assert (await client.get("/metrics")).status_code == 401
+        app, _, _, _ = build_test_app()
+        async with (
+            open_test_client(app, client_addr=("198.51.100.50", 54321)) as owner_client,
+            open_test_client(app, client_addr=("198.51.100.50", 54322)) as viewer_client,
+            open_test_client(app, client_addr=("198.51.100.50", 54323)) as sa_client,
+            open_test_client(app, client_addr=("198.51.100.50", 54324)) as anon_client,
+        ):
+            # Docs, redoc, and OpenAPI are masked (404) in VPS profile even when ONX_DEBUG=true
+            assert (await anon_client.get("/docs")).status_code == 404
+            assert (await anon_client.get("/redoc")).status_code == 404
+            assert (await anon_client.get("/openapi.json")).status_code == 404
+            assert (await anon_client.get("/metrics")).status_code == 401
 
-            token = bootstrap_token_manager.ensure_token(None, initialized=False)
-            assert token is not None
-            boot = await client.post(
-                "/api/v1/setup/bootstrap",
-                json={
-                    "username": "vpsowner",
-                    "password": "owner-password-123",
-                    "bootstrap_token": token,
-                },
+            await bootstrap_and_login_owner(
+                owner_client,
+                username="vpsowner",
+                password="owner-password-123",
+                access_mode=None,
             )
-            assert boot.status_code == 201
-            owner_hdr = {"Authorization": f"Bearer {boot.json()['access_token']}"}
-            assert (await client.get("/api/v1/setup/status")).json()["access_mode"] == "GLOBAL"
+            assert (await anon_client.get("/api/v1/setup/status")).json()["access_mode"] == "GLOBAL"
 
             # Anonymous self-registration blocked in VPS mode
             assert (
-                await client.post(
+                await anon_client.post(
                     "/api/v1/users",
                     json={"username": "attacker", "password": "attacker-password-123"},
                 )
@@ -366,29 +444,19 @@ class TestLocalZeroLoginAndVpsLockdown:
             # Viewer vs server_admin on /metrics and /monitoring/host-resources
             for uname, role in (("v1", "viewer"), ("sa1", "server_admin")):
                 assert (
-                    await client.post(
+                    await owner_client.post(
                         "/api/v1/users/manage",
-                        headers=owner_hdr,
                         json={"username": uname, "password": f"{uname}-password-123", "role": role},
                     )
                 ).status_code == 201
-            v_login = await client.post(
-                "/api/v1/auth/login", json={"username": "v1", "password": "v1-password-123"}
-            )
-            v_hdr = {"Authorization": f"Bearer {v_login.json()['access_token']}"}
-            sa_login = await client.post(
-                "/api/v1/auth/login", json={"username": "sa1", "password": "sa1-password-123"}
-            )
-            sa_hdr = {"Authorization": f"Bearer {sa_login.json()['access_token']}"}
+            await login_browser_client(viewer_client, username="v1", password="v1-password-123")
+            await login_browser_client(sa_client, username="sa1", password="sa1-password-123")
 
-            assert (await client.get("/metrics", headers=v_hdr)).status_code == 403
-            assert (
-                await client.get("/api/v1/monitoring/host-resources", headers=v_hdr)
-            ).status_code == 403
-            assert (
-                await client.get("/api/v1/monitoring/host-resources", headers=sa_hdr)
-            ).status_code == 200
-            assert (await client.get("/metrics", headers=owner_hdr)).status_code in (200, 501)
+            assert (await viewer_client.get("/metrics")).status_code == 403
+            assert (await sa_client.get("/metrics")).status_code == 403
+            assert (await viewer_client.get("/api/v1/monitoring/host-resources")).status_code == 403
+            assert (await sa_client.get("/api/v1/monitoring/host-resources")).status_code == 200
+            assert (await owner_client.get("/metrics")).status_code in (200, 501)
 
 
 class TestDeploymentProfileAndSecretBootstrap:

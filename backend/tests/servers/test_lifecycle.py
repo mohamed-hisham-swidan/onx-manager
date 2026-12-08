@@ -44,7 +44,6 @@ from app.core.process_utils import ProcessIdentityCheck, verify_process_identity
 from app.core.query_bus import QueryBus
 from app.core.settings_store import _DEFAULTS, _coerce, get_live_settings, init_settings_store
 from app.main import app
-from app.modules.auth.infrastructure.jwt import create_access_token
 from app.modules.exposure.infrastructure.models import (
     ServerExposureModel,
     ServerExposureTargetModel,
@@ -138,14 +137,15 @@ from app.modules.versioning.application.loader_ref import derive_loader_ref_from
 from app.modules.versioning.domain.lockfile import LoaderRef, LockfileV21
 from app.modules.versioning.infrastructure.models import ServerUpgradeModel
 from app.registration import register_handlers
-from tests.helpers import seed_admin_header, seed_server
+from tests.helpers import seed_admin_header, seed_principal_api_key, seed_server
 
 pytestmark = pytest.mark.usefixtures("init_test_db")
 
 
-def _auth_header(perms: list[str], roles: list[str] | None = None) -> dict[str, str]:
-    tok = create_access_token(user_id="usr-srv-test", roles=roles or ["user"], permissions=perms)
-    return {"Authorization": f"Bearer {tok}"}
+async def _auth_header(perms: list[str], roles: list[str] | None = None) -> dict[str, str]:
+    role = (roles or ["viewer"])[0]
+    uid = f"usr-srv-{role}"
+    return await seed_principal_api_key(uid, role=role, permissions=perms)
 
 
 async def _seed_runtime_server(
@@ -378,8 +378,8 @@ class TestServerApiAndModePolicy:
 
         await seed_server("srv-simple-ord", "Simple Ord", None, mode="simple")
         await seed_server("srv-adv-ord", "Adv Ord", None, mode="advanced")
-        hdr = _auth_header(["server:version:read"])
-        admin_hdr = _auth_header(["admin:full"], roles=["admin"])
+        hdr = await _auth_header(["server:version:read"])
+        admin_hdr = await _auth_header(["admin:full"], roles=["admin"])
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             # Unauthenticated gets 401 regardless of server existence/mode

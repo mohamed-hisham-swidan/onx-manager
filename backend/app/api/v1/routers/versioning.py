@@ -898,7 +898,8 @@ def _effective_commit_permissions(current_user: dict[str, Any]) -> list[str]:
 
     perms = list(current_user.get("permissions", []))
     if (
-        (current_user.get("db_resolved") or is_admin_or_owner_context(current_user))
+        current_user.get("auth_type") != "api_key"
+        and is_admin_or_owner_context(current_user)
         and "server:version:branch:bypass_protection" not in perms
     ):
         perms.append("server:version:branch:bypass_protection")

@@ -4,12 +4,14 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, text
+from sqlalchemy import delete, or_, select, text, update
 
 from app.core.persistence.db import database
 from app.tasks.scheduler import validate_cleanup_params
 
 logger = logging.getLogger(__name__)
+
+_REFRESH_CLEANUP_BATCH_SIZE = 5000
 
 
 async def run_cleanup_task(params: dict[str, Any]) -> dict[str, Any]:
@@ -18,13 +20,11 @@ async def run_cleanup_task(params: dict[str, Any]) -> dict[str, Any]:
         counts: dict[str, int] = {}
 
         if validated.get("cleanup_logs", True):
-            from app.modules.auth.infrastructure.audit import AuditLogModel
+            from app.modules.auth.infrastructure.audit import AuditLogger
 
             cutoff = datetime.now(UTC) - timedelta(days=validated.get("log_retention_days", 30))
-            result = await session.execute(
-                delete(AuditLogModel).where(AuditLogModel.timestamp < cutoff),
-            )
-            counts["logs_deleted"] = result.rowcount if result.rowcount != -1 else 0
+            audit_logger = AuditLogger(session)
+            counts["logs_deleted"] = await audit_logger.prune_older_than(cutoff)
 
         if validated.get("cleanup_idempotency", True):
             ttl_hours = validated.get("idempotency_ttl_hours")
@@ -61,14 +61,80 @@ async def run_cleanup_task(params: dict[str, Any]) -> dict[str, Any]:
             counts["metric_points_deleted"] = result.rowcount if result.rowcount != -1 else 0
 
         if validated.get("cleanup_refresh_tokens", True):
-            now_utc = datetime.now(UTC)
-            result = await session.execute(
-                text(
-                    "DELETE FROM refresh_tokens WHERE expires_at < :now OR is_revoked = 1"
-                ),
-                {"now": now_utc},
+            from app.modules.auth.infrastructure.models import (
+                AuthSessionModel,
+                RefreshTokenModel,
             )
-            counts["refresh_tokens_deleted"] = result.rowcount if result.rowcount != -1 else 0
+
+            now_utc = datetime.now(UTC)
+            refresh_deleted = 0
+
+            # Retain session-scoped refresh_tokens (including revoked and consumed rows)
+            # through each family's absolute_expires_at horizon for reuse detection.
+            # Delete only families whose absolute horizon has elapsed, clearing self-FK
+            # references first and deleting child rows explicitly for SQLite/PG FK parity.
+            expired_session_ids = list(
+                (
+                    await session.execute(
+                        select(AuthSessionModel.id)
+                        .where(AuthSessionModel.absolute_expires_at <= now_utc)
+                        .limit(_REFRESH_CLEANUP_BATCH_SIZE)
+                    )
+                ).scalars().all()
+            )
+            if expired_session_ids:
+                await session.execute(
+                    update(RefreshTokenModel)
+                    .where(RefreshTokenModel.session_id.in_(expired_session_ids))
+                    .values(replaces_token_id=None)
+                    .execution_options(synchronize_session=False)
+                )
+                del_family_tokens = await session.execute(
+                    delete(RefreshTokenModel)
+                    .where(RefreshTokenModel.session_id.in_(expired_session_ids))
+                    .execution_options(synchronize_session=False)
+                )
+                if del_family_tokens.rowcount and del_family_tokens.rowcount > 0:
+                    refresh_deleted += int(del_family_tokens.rowcount)
+
+                await session.execute(
+                    delete(AuthSessionModel)
+                    .where(AuthSessionModel.id.in_(expired_session_ids))
+                    .execution_options(synchronize_session=False)
+                )
+
+            # Expired or revoked legacy tokens have no session family to retain.
+            legacy_token_ids = list(
+                (
+                    await session.execute(
+                        select(RefreshTokenModel.id)
+                        .where(
+                            RefreshTokenModel.session_id.is_(None),
+                            or_(
+                                RefreshTokenModel.expires_at <= now_utc,
+                                RefreshTokenModel.is_revoked.is_(True),
+                            ),
+                        )
+                        .limit(_REFRESH_CLEANUP_BATCH_SIZE)
+                    )
+                ).scalars().all()
+            )
+            if legacy_token_ids:
+                await session.execute(
+                    update(RefreshTokenModel)
+                    .where(RefreshTokenModel.replaces_token_id.in_(legacy_token_ids))
+                    .values(replaces_token_id=None)
+                    .execution_options(synchronize_session=False)
+                )
+                del_legacy = await session.execute(
+                    delete(RefreshTokenModel)
+                    .where(RefreshTokenModel.id.in_(legacy_token_ids))
+                    .execution_options(synchronize_session=False)
+                )
+                if del_legacy.rowcount and del_legacy.rowcount > 0:
+                    refresh_deleted += int(del_legacy.rowcount)
+
+            counts["refresh_tokens_deleted"] = refresh_deleted
 
         if validated.get("cleanup_task_queue", True):
             cutoff = datetime.now(UTC) - timedelta(days=validated.get("task_retention_days", 7))

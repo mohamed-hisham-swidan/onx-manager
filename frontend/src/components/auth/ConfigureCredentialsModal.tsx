@@ -57,13 +57,19 @@ export function ConfigureCredentialsModal({
     setSubmitting(true);
     try {
       const api = createAuthenticatedApi();
-      const res = await api.configureCredentials({
+      await api.configureCredentials({
         username: trimmedUsername,
         display_name: trimmedUsername,
         password,
       });
 
-      login(res.access_token, res.refresh_token, res.expires_in);
+      try {
+        await login({ username: trimmedUsername, password });
+      } catch {
+        toast("success", "Credentials Configured", "Sign in with your new credentials.");
+        window.location.assign("/login");
+        return;
+      }
       await queryClient.invalidateQueries({ queryKey: ["systemStatus"] });
       await queryClient.invalidateQueries({ queryKey: ["currentUser"] });
       await queryClient.invalidateQueries({ queryKey: ["auth", "me"] });

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from sqlalchemy import func, select
+from datetime import UTC, datetime
+
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.exceptions import ConflictError
 from app.modules.auth.domain.aggregate import (
-    AccessMode,
     ApiKey,
     Invitation,
     InviteStatus,
@@ -264,20 +266,31 @@ class SQLSystemStateRepository:
             )
         return self._model_to_domain(model)
 
-    async def save(self, system_state: SystemState) -> None:
+    async def save(self, system_state: SystemState, *, advance_authority: bool = False) -> None:
         model = await self._session.get(SystemStateModel, system_state.id)
+        values = {
+            "initialized": system_state.initialized,
+            "access_mode": system_state.access_mode.value,
+            "password_configured": system_state.password_configured,
+            "require_local_capability": system_state.require_local_capability,
+        }
         if model is None:
-            model = SystemStateModel(id=system_state.id)
-            self._session.add(model)
-
-        model.initialized = system_state.initialized
-        model.access_mode = str(
-            system_state.access_mode.value
-            if isinstance(system_state.access_mode, AccessMode)
-            else system_state.access_mode
+            self._session.add(SystemStateModel(id=system_state.id, **values))
+            await self._session.flush()
+            return
+        if not advance_authority and all(getattr(model, k) == v for k, v in values.items()):
+            return
+        result = await self._session.execute(
+            update(SystemStateModel)
+            .where(
+                SystemStateModel.id == system_state.id,
+                SystemStateModel.local_authority_epoch == system_state.local_authority_epoch,
+            )
+            .values(**values, local_authority_epoch=SystemStateModel.local_authority_epoch + 1)
+            .returning(SystemStateModel.id)
         )
-        model.password_configured = bool(system_state.password_configured)
-        await self._session.flush()
+        if result.scalar_one_or_none() is None:
+            raise ConflictError("Local authority changed; reload and retry")
 
     def _model_to_domain(self, model: SystemStateModel) -> SystemState:
         return SystemState(
@@ -287,6 +300,8 @@ class SQLSystemStateRepository:
             password_configured=bool(model.password_configured),
             created_at=model.created_at,
             updated_at=model.updated_at,
+            require_local_capability=bool(model.require_local_capability),
+            local_authority_epoch=int(model.local_authority_epoch),
         )
 
 
@@ -340,26 +355,87 @@ class SQLInvitationRepository:
         model.used_at = invitation.used_at
         await self._session.flush()
 
-    async def atomic_consume(self, invitation_id: str) -> bool:
-        """Atomically verifies, consumes, and saves invitation status under row lock."""
-        stmt = select(InvitationModel).where(InvitationModel.id == invitation_id).with_for_update()
-        result = await self._session.execute(stmt)
-        model = result.scalar_one_or_none()
-        if model is None:
-            return False
-
-        domain = self._model_to_domain(model)
-        if not domain.is_valid:
-            return False
-
-        domain.consume()
-        model.use_count = domain.use_count
-        model.status = str(
-            domain.status.value if isinstance(domain.status, InviteStatus) else domain.status
+    async def atomic_consume(
+        self,
+        invitation_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> bool:
+        """Atomically verify and consume one invitation use in a single conditional UPDATE."""
+        now_utc = (
+            datetime.now(UTC)
+            if now is None
+            else (now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC))
         )
-        model.used_at = domain.used_at
-        await self._session.flush()
-        return True
+        stmt = (
+            update(InvitationModel)
+            .where(
+                InvitationModel.id == invitation_id,
+                InvitationModel.status == InviteStatus.ACTIVE.value,
+                or_(
+                    InvitationModel.expires_at.is_(None),
+                    InvitationModel.expires_at > now_utc,
+                ),
+                InvitationModel.use_count < InvitationModel.max_uses,
+            )
+            .values(
+                use_count=InvitationModel.use_count + 1,
+                used_at=now_utc,
+                updated_at=now_utc,
+                status=case(
+                    (
+                        InvitationModel.use_count + 1 >= InvitationModel.max_uses,
+                        InviteStatus.USED.value,
+                    ),
+                    else_=InvitationModel.status,
+                ),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        result = await self._session.execute(stmt)
+        return (result.rowcount or 0) == 1
+
+    async def atomic_consume_by_token_hash(
+        self,
+        token_hash: str,
+        *,
+        now: datetime | None = None,
+    ) -> Invitation | None:
+        """First-write atomic consume by token digest to avoid SQLite stale read snapshots."""
+        now_utc = (
+            datetime.now(UTC)
+            if now is None
+            else (now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC))
+        )
+        stmt = (
+            update(InvitationModel)
+            .where(
+                InvitationModel.token_hash == token_hash,
+                InvitationModel.status == InviteStatus.ACTIVE.value,
+                or_(
+                    InvitationModel.expires_at.is_(None),
+                    InvitationModel.expires_at > now_utc,
+                ),
+                InvitationModel.use_count < InvitationModel.max_uses,
+            )
+            .values(
+                use_count=InvitationModel.use_count + 1,
+                used_at=now_utc,
+                updated_at=now_utc,
+                status=case(
+                    (
+                        InvitationModel.use_count + 1 >= InvitationModel.max_uses,
+                        InviteStatus.USED.value,
+                    ),
+                    else_=InvitationModel.status,
+                ),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        result = await self._session.execute(stmt)
+        if (result.rowcount or 0) != 1:
+            return None
+        return await self.get_by_token_hash(token_hash)
 
     def _model_to_domain(self, model: InvitationModel) -> Invitation:
         raw_server_ids = getattr(model, "server_ids_json", None)

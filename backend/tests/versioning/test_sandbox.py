@@ -139,12 +139,12 @@ from app.modules.versioning.infrastructure.verifiers import (
 )
 from app.registration import register_handlers
 from tests.helpers import (
-    bearer_header,
     build_test_app,
     open_test_client,
     seed_admin_header,
     seed_api_key,
     seed_membership,
+    seed_principal_api_key,
     seed_server,
     seed_system_state,
     seed_user,
@@ -1069,11 +1069,11 @@ class TestMaterializationCommands:
 )
 class TestMaterializationAndImportReviewAPI:
     @staticmethod
-    def _headers(permissions: list[str]) -> dict[str, str]:
+    async def _headers(permissions: list[str]) -> dict[str, str]:
         is_viewer = permissions == ["server:version:read"]
         user_id = "usr-viewer" if is_viewer else "usr-test"
-        roles = ["viewer"] if is_viewer else ["server_admin"]
-        return bearer_header(user_id, roles=roles, permissions=permissions)
+        role = "viewer" if is_viewer else "server_admin"
+        return await seed_principal_api_key(user_id, role=role, permissions=permissions)
 
     async def _seed_api_env(self, tmp_path: Path) -> tuple[str, Path]:
         srv_id = "srv-c-api"
@@ -1100,7 +1100,7 @@ class TestMaterializationAndImportReviewAPI:
             res = await client.post(
                 base,
                 json={"revision_type": "commit", "ref": "c-api-initial", "mode": "readonly"},
-                headers=self._headers(["server:version:commit"]),
+                headers=await self._headers(["server:version:commit"]),
             )
             assert res.status_code == 201
             data = res.json()
@@ -1109,8 +1109,8 @@ class TestMaterializationAndImportReviewAPI:
             assert data["status"] == "ready"
 
             # 3. List, tree, file read with read permission
-            read_h = self._headers(["server:version:read"])
-            commit_h = self._headers(["server:version:commit"])
+            read_h = await self._headers(["server:version:read"])
+            commit_h = await self._headers(["server:version:commit"])
 
             res = await client.get(base, headers=read_h)
             assert res.status_code == 200
@@ -1175,14 +1175,14 @@ class TestMaterializationAndImportReviewAPI:
             res = await client.post(
                 base,
                 json={"revision_type": "commit", "ref": "c-api-big", "mode": "readonly"},
-                headers=self._headers(["server:version:commit"]),
+                headers=await self._headers(["server:version:commit"]),
             )
             assert res.status_code == 201
             mat_id = res.json()["materialization_id"]
 
             res = await client.get(
                 f"{base}/{mat_id}/files?path=big.dat",
-                headers=self._headers(["server:version:read"]),
+                headers=await self._headers(["server:version:read"]),
             )
             assert res.status_code == 413
             assert "big.dat" in res.json()["detail"]
@@ -1191,8 +1191,8 @@ class TestMaterializationAndImportReviewAPI:
         srv_id, server_dir = await self._seed_api_env(tmp_path)
         app, _, _, _ = build_test_app()
         base = f"/api/v1/servers/{srv_id}/versioning/import-review"
-        read_h = self._headers(["server:version:read"])
-        commit_h = self._headers(["server:version:commit"])
+        read_h = await self._headers(["server:version:read"])
+        commit_h = await self._headers(["server:version:commit"])
 
         with (
             patch(

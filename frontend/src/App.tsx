@@ -73,7 +73,7 @@ export default function App() {
               <Route path="/setup" element={<SetupPage />} />
               <Route path="/login" element={<LoginPage />} />
               <Route path="/register" element={<RegisterPage />} />
-              <Route path="/invite/:token" element={<InvitePage />} />
+              <Route path="/invite" element={<InvitePage />} />
               <Route element={<AuthGuard />}>
                 <Route element={<AppShell />}>
                   <Route index element={<DashboardPage />} />

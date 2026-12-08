@@ -42,39 +42,76 @@ async def _probe_runtime_version() -> str:
     """Start the real FastAPI app in-process and query GET /api/v1/settings.
 
     Uses the existing test/application startup infrastructure (httpx ASGITransport)
-    with an in-memory SQLite engine and a freshly-generated JWT. Requires no developer
-    server, no DB file, no secrets, and no external services.
+    with an in-memory SQLite engine and a seeded DB user + ONX API key. Requires no
+    developer server, no DB file, no secrets, and no external services.
     """
     if str(_BACKEND_DIR) not in sys.path:
         sys.path.insert(0, str(_BACKEND_DIR))
+
+    import secrets
+    import uuid
 
     import httpx
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
     from app.core.persistence.base import Base
     from app.core.persistence.db import database
+    from app.core.security import hash_api_key
     from app.main import create_app
-    from app.modules.auth.infrastructure.jwt import create_access_token
+    from app.modules.auth.infrastructure.models import ApiKeyModel, RoleModel, UserModel
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    database._engine = engine
-    database._session_factory = async_sessionmaker(
-        bind=engine, class_=AsyncSession, expire_on_commit=False
-    )
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        session_factory = async_sessionmaker(
+            bind=engine, class_=AsyncSession, expire_on_commit=False
+        )
+        database._engine = engine
+        database._session_factory = session_factory
 
-    app = create_app()
-    token = create_access_token(user_id="ci-version-check", permissions=["settings:read"])
+        raw_key = f"onx_{secrets.token_hex(24)}"
+        async with session_factory() as session:
+            role = RoleModel(
+                id=str(uuid.uuid4()),
+                name="owner",
+                description="CI version propagation probe",
+                permissions="settings:read,global:*",
+            )
+            user = UserModel(
+                id=str(uuid.uuid4()),
+                username="ci-version-check",
+                display_name="CI Version Check",
+                password_hash="!ci-probe-disabled",
+                is_active=True,
+                roles=[role],
+            )
+            api_key = ApiKeyModel(
+                id=str(uuid.uuid4()),
+                user_id=user.id,
+                name="ci-version-check",
+                prefix=raw_key[:12],
+                key_hash=hash_api_key(raw_key),
+                permissions="settings:read",
+                is_revoked=False,
+            )
+            session.add_all([role, user, api_key])
+            await session.commit()
 
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://test",
-    ) as client:
-        resp = await client.get("/api/v1/settings", headers={"Authorization": f"Bearer {token}"})
-        resp.raise_for_status()
-        data = resp.json()
-        return data["version"]
+        app = create_app()
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            resp = await client.get(
+                "/api/v1/settings", headers={"Authorization": f"Bearer {raw_key}"}
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return data["version"]
+    finally:
+        await engine.dispose()
 
 
 def probe_runtime_version() -> str:

@@ -1,22 +1,25 @@
 from __future__ import annotations
 
+import contextlib
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
+from sqlalchemy import update
+
+from app.api.errors import record_redacted_auth_audit
 from app.core.command_bus import Command, CommandHandler, CommandResult
 from app.core.event_bus import EventBus
 from app.core.exceptions import ConflictError, InvalidValueError, NotFoundError
 from app.core.local_auth import LOCAL_ADMIN_USER_ID, LOCAL_ADMIN_USERNAME
 from app.core.persistence.unit_of_work import UnitOfWork
-from app.core.security import hash_api_key, hash_password
+from app.core.security import hash_password
 from app.modules.auth.domain.aggregate import Role, User
-from app.modules.auth.infrastructure.jwt import create_access_token, create_refresh_token
 from app.modules.auth.infrastructure.models import RefreshTokenModel
-from app.modules.auth.infrastructure.permissions import PermissionEvaluator
 from app.modules.auth.infrastructure.repository import (
     SQLSystemStateRepository,
     SQLUserRepository,
 )
+from app.modules.auth.infrastructure.sessions import revoke_sessions
 from app.modules.shared.value_objects import (
     EmailAddress,
     Permission,
@@ -24,6 +27,7 @@ from app.modules.shared.value_objects import (
     UserId,
     Username,
 )
+from app.websocket.endpoint import disconnect_ambient_local_sockets, disconnect_user_sessions
 
 
 class ConfigureCredentialsCommand(Command):
@@ -32,6 +36,8 @@ class ConfigureCredentialsCommand(Command):
     password: str
     display_name: str | None = None
     email: str | None = None
+    ip_address: str | None = None
+    user_agent: str | None = None
 
 
 class ConfigureCredentialsHandler(CommandHandler[ConfigureCredentialsCommand]):
@@ -39,12 +45,11 @@ class ConfigureCredentialsHandler(CommandHandler[ConfigureCredentialsCommand]):
 
     def __init__(self, event_bus: EventBus) -> None:
         self._event_bus = event_bus
-        self._perm_evaluator = PermissionEvaluator()
 
     async def handle(self, command: ConfigureCredentialsCommand) -> CommandResult:
         if len(command.password) < 8:
             raise InvalidValueError(
-                "password", "too short", "Password must be at least 8 characters"
+                "password", "[redacted]", "Password must be at least 8 characters"
             )
 
         try:
@@ -58,6 +63,10 @@ class ConfigureCredentialsHandler(CommandHandler[ConfigureCredentialsCommand]):
                 email_vo = EmailAddress(command.email.strip())
             except ValueError as e:
                 raise InvalidValueError("email", command.email, str(e)) from e
+
+        now_utc = datetime.now(UTC)
+        revoked_session_ids: list[str] = []
+        target_disconnect_ids: list[str] = []
 
         async with UnitOfWork(self._event_bus) as uow:
             sys_repo = SQLSystemStateRepository(uow.session)
@@ -126,33 +135,67 @@ class ConfigureCredentialsHandler(CommandHandler[ConfigureCredentialsCommand]):
             for event in user.collect_events():
                 uow.add_event(event)
 
-            user_perms = await self._perm_evaluator.get_effective_permissions(user)
-            scope = ",".join(str(p) for p in user_perms)
-            access_token = create_access_token(
-                user_id=str(user.user_id),
-                roles=[r.name for r in user.roles],
-                permissions=user_perms,
-                scope=scope,
+            # Revoke all existing durable browser sessions and any legacy refresh tokens.
+            target_disconnect_ids = list(
+                dict.fromkeys(
+                    uid
+                    for uid in (str(user.user_id), command.actor_user_id, LOCAL_ADMIN_USER_ID)
+                    if uid
+                )
             )
-            refresh_token = create_refresh_token()
-            rt_model = RefreshTokenModel(
-                user_id=str(user.user_id),
-                token_hash=hash_api_key(refresh_token),
-                expires_at=datetime.now(UTC) + timedelta(days=7),
+            for uid in target_disconnect_ids:
+                affected = await revoke_sessions(uow.session, uid, now=now_utc)
+                revoked_session_ids.extend(affected)
+
+            await uow.session.execute(
+                update(RefreshTokenModel)
+                .where(
+                    RefreshTokenModel.user_id.in_(target_disconnect_ids),
+                    RefreshTokenModel.session_id.is_(None),
+                    RefreshTokenModel.is_revoked.is_(False),
+                )
+                .values(is_revoked=True, revoked_at=now_utc, updated_at=now_utc)
+                .execution_options(synchronize_session=False)
             )
-            uow.session.add(rt_model)
+
+            await record_redacted_auth_audit(
+                uow.session,
+                action="setup.credentials.configured",
+                actor_type="user",
+                actor_id=str(user.user_id),
+                resource_type="user",
+                resource_id=str(user.user_id),
+                outcome="success",
+                ip_address=command.ip_address,
+                user_agent=command.user_agent,
+                metadata={
+                    "username": user.username,
+                    "revoked_sessions": len(revoked_session_ids),
+                },
+            )
+
             await uow.commit()
+
+        # Invalidate ambient Local WS and any connected user sockets AFTER commit.
+        await disconnect_ambient_local_sockets()
+        for uid in target_disconnect_ids:
+            with contextlib.suppress(Exception):
+                await disconnect_user_sessions(
+                    uid,
+                    reason="Owner credentials configured; please sign in",
+                )
 
         return CommandResult(
             success=True,
             data={
                 "success": True,
-                "message": "Credentials configured successfully",
+                "message": "Credentials configured successfully. Please sign in.",
+                "initialized": True,
                 "user_id": str(user.user_id),
                 "username": user.username,
-                "access_token": access_token,
-                "refresh_token": refresh_token,
-                "token_type": "bearer",
-                "expires_in": 900,
+                "display_name": user.display_name,
+                "password_configured": True,
+                "requires_login": True,
+                "revoked_sessions": len(revoked_session_ids),
             },
         )

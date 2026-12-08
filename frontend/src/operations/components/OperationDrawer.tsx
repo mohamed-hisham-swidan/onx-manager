@@ -49,6 +49,7 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
   const storeOp = useOperationStore((state) =>
     operationId ? state.operations[operationId] : undefined
   );
+  const loadFailed = useOperationStore((state) => Boolean(operationId && state.loadErrors[operationId]));
   const logs = useOperationStore((state) =>
     operationId && state.logs[operationId] ? state.logs[operationId] : EMPTY_LOGS
   );
@@ -66,7 +67,7 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
     : false;
 
   // Single shared poller per active operation so Drawer, Banner, and Wizards never triple-poll.
-  useOperationPoller(operationId, Boolean(operationId) && !isTerminal);
+  const retryLoad = useOperationPoller(operationId, Boolean(operationId) && !isTerminal);
 
   // Live ticking timer for the overall elapsed clock and active step duration.
   useEffect(() => {
@@ -185,7 +186,7 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
                     : "bg-surface-muted text-text-secondary border border-border-subtle"
                 }`}
               >
-                {storeOp?.status ?? "LOADING"}
+                {storeOp?.status ?? (loadFailed ? "UNAVAILABLE" : "LOADING")}
               </span>
             </div>
             <p className="text-[11px] text-text-muted mt-0.5 font-mono truncate" title={operationId}>
@@ -207,10 +208,20 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
 
         {/* Content */}
         <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-5">
-          {!storeOp ? (
-            <div className="rounded-lg bg-surface-muted p-4 text-xs text-text-secondary">
-              Loading live operation state…
+          {loadFailed && (
+            <div role="alert" className="rounded-lg border border-status-warning-border bg-status-warning-bg p-4 text-xs text-text-primary">
+              <p>{storeOp ? "Could not refresh. Showing last known operation state." : "Could not load operation state."}</p>
+              <button type="button" onClick={retryLoad} className="mt-2 font-semibold underline">
+                Retry loading status
+              </button>
             </div>
+          )}
+          {!storeOp ? (
+            !loadFailed && (
+              <div role="status" className="rounded-lg bg-surface-muted p-4 text-xs text-text-secondary">
+                Loading live operation state…
+              </div>
+            )
           ) : (
             <>
               {/* Metadata banner */}

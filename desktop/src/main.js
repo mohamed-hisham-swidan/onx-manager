@@ -3,32 +3,58 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell } = require("electron");
+const {
+  app,
+  BrowserWindow,
+  Menu,
+  Tray,
+  ipcMain,
+  nativeImage,
+  session,
+  shell,
+} = require("electron");
 
 const { LocalBackendManager, probePanelEndpoint } = require("./backendManager");
+const { ConnectionCoordinator } = require("./connectionCoordinator");
 const { buildContextMenuTemplate } = require("./contextMenu");
 const {
+  LAUNCHER_PARTITION,
+  LOCAL_PARTITION,
+  getRemotePartitionName,
   loadStore,
   removeRemote,
   setActiveTarget,
   setAutoStartLocal,
   upsertRemote,
 } = require("./connectionsStore");
+const {
+  LOCAL_CAPABILITY_HEADER,
+  isAllowedPermission,
+  isSameOrigin,
+  isSafeExternalHttpUrl,
+  readLocalCapabilityToken,
+  shouldAttachLocalCapability,
+  validateLauncherSender,
+  validatePanelSender,
+} = require("./securityPolicy");
 
 // Disable unused heavy background features to keep memory footprint lean.
 app.commandLine.appendSwitch("disable-features", "HardwareMediaKeyHandling");
 
 const LAUNCHER_HTML_PATH = path.join(__dirname, "launcher.html");
 const LAUNCHER_FILE_URL = pathToFileURL(LAUNCHER_HTML_PATH).href;
+const PANEL_LOAD_TIMEOUT_MS = 20000;
 
-let mainWindow = null;
+const coordinator = new ConnectionCoordinator();
+const configuredSessions = new WeakSet();
+let localCapabilityMediationInstalled = false;
+
+let launcherWindow = null;
+let panelWindow = null;
 let tray = null;
 let backendManager = null;
 let isQuitting = false;
-let isLoadingLauncher = false;
-let lastRemoteError = null;
-let localConnectSeq = 0;
-let activeTarget = { mode: "launcher", url: null, label: "Connection Launcher" };
+let activeLocalOrigin = null;
 
 function getStorePath() {
   return path.join(app.getPath("userData"), "connections.json");
@@ -51,21 +77,109 @@ function getBrandIconPath(relativePath = null) {
   return path.join(candidateDirs[candidateDirs.length - 1], "icon.png");
 }
 
-function createWindow() {
+function getWindowIcon() {
   const iconPath = getBrandIconPath();
   const windowIcon = nativeImage.createFromPath(iconPath);
-  mainWindow = new BrowserWindow({
+  return windowIcon.isEmpty() ? iconPath : windowIcon;
+}
+
+function configureSessionSecurity(ses) {
+  if (!ses || configuredSessions.has(ses)) return;
+  configuredSessions.add(ses);
+
+  ses.setPermissionRequestHandler((_webContents, permission, callback) => {
+    callback(isAllowedPermission(permission));
+  });
+  ses.setPermissionCheckHandler((_webContents, permission) => {
+    return isAllowedPermission(permission);
+  });
+}
+
+function configureLocalCapabilityMediation(ses) {
+  if (!ses || localCapabilityMediationInstalled) return;
+  localCapabilityMediationInstalled = true;
+
+  ses.webRequest.onBeforeSendHeaders((details, callback) => {
+    const requestHeaders = { ...(details.requestHeaders || {}) };
+    if (activeLocalOrigin && shouldAttachLocalCapability(details.url, activeLocalOrigin)) {
+      const token = backendManager ? readLocalCapabilityToken(backendManager.installDir) : null;
+      if (token) {
+        requestHeaders[LOCAL_CAPABILITY_HEADER] = token;
+      }
+    }
+    callback({ requestHeaders });
+  });
+}
+
+function destroyWindowQuietly(win) {
+  if (!win || win.isDestroyed()) return;
+  try {
+    win.removeAllListeners("close");
+    win.destroy();
+  } catch {
+    // Ignore destroy races
+  }
+}
+
+function attachSharedWindowShortcuts(win) {
+  win.webContents.on("context-menu", (_event, params) => {
+    if (win.isDestroyed()) return;
+    const template = buildContextMenuTemplate(params);
+    if (template.length === 0) return;
+    Menu.buildFromTemplate(template).popup({ window: win });
+  });
+
+  win.webContents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown") return;
+    const mod = input.control || input.meta;
+    const key = String(input.key || "").toLowerCase();
+    if (mod && input.shift && key === "k") {
+      event.preventDefault();
+      openChooser();
+    } else if ((mod && input.shift && key === "r") || key === "f5") {
+      event.preventDefault();
+      if (!win.isDestroyed()) {
+        win.webContents.reloadIgnoringCache();
+      }
+    } else if (mod && !input.shift && key === "r") {
+      event.preventDefault();
+      if (!win.isDestroyed()) {
+        win.webContents.reload();
+      }
+    } else if (key === "f12" || (mod && input.shift && key === "i")) {
+      event.preventDefault();
+      if (!win.isDestroyed()) {
+        win.webContents.toggleDevTools();
+      }
+    } else if (mod && key === "q") {
+      event.preventDefault();
+      isQuitting = true;
+      app.quit();
+    }
+  });
+}
+
+function createLauncherWindow() {
+  if (launcherWindow && !launcherWindow.isDestroyed()) {
+    return launcherWindow;
+  }
+
+  const launcherSession = session.fromPartition(LAUNCHER_PARTITION);
+  configureSessionSecurity(launcherSession);
+
+  launcherWindow = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 960,
     minHeight: 640,
     title: "ONX Manager",
-    icon: windowIcon.isEmpty() ? iconPath : windowIcon,
+    icon: getWindowIcon(),
     autoHideMenuBar: true,
     backgroundColor: "#0b0e14",
     show: false,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
+      partition: LAUNCHER_PARTITION,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -74,112 +188,262 @@ function createWindow() {
     },
   });
 
-  mainWindow.setMenuBarVisibility(false);
-  if (typeof mainWindow.removeMenu === "function") {
-    mainWindow.removeMenu();
+  launcherWindow.setMenuBarVisibility(false);
+  if (typeof launcherWindow.removeMenu === "function") {
+    launcherWindow.removeMenu();
   }
 
-  mainWindow.once("ready-to-show", () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.show();
-    }
-  });
+  attachSharedWindowShortcuts(launcherWindow);
 
-  mainWindow.webContents.on("context-menu", (_event, params) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    const template = buildContextMenuTemplate(params);
-    if (template.length === 0) return;
-    Menu.buildFromTemplate(template).popup({ window: mainWindow });
-  });
-
-  mainWindow.webContents.on("before-input-event", (event, input) => {
-    if (input.type !== "keyDown") return;
-    const mod = input.control || input.meta;
-    const key = String(input.key || "").toLowerCase();
-    if (mod && input.shift && key === "k") {
-      event.preventDefault();
-      loadLauncherScreen();
-    } else if ((mod && input.shift && key === "r") || key === "f5") {
-      event.preventDefault();
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.reloadIgnoringCache();
-      }
-    } else if (mod && !input.shift && key === "r") {
-      event.preventDefault();
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.reload();
-      }
-    } else if (key === "f12" || (mod && input.shift && key === "i")) {
-      event.preventDefault();
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.toggleDevTools();
-      }
-    } else if (mod && key === "q") {
-      event.preventDefault();
-      isQuitting = true;
-      app.quit();
-    }
-  });
-
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith("http://") || url.startsWith("https://")) {
+  launcherWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (isSafeExternalHttpUrl(url)) {
       shell.openExternal(url);
     }
     return { action: "deny" };
   });
 
-  mainWindow.webContents.on("will-navigate", (event, url) => {
+  launcherWindow.webContents.on("will-navigate", (event, url) => {
     if (url === LAUNCHER_FILE_URL) return;
-    if (activeTarget.url) {
-      try {
-        const expected = new URL(activeTarget.url);
-        const target = new URL(url);
-        if (target.origin === expected.origin) return;
-      } catch {
-        // Fall through and block invalid URLs
-      }
-    }
     event.preventDefault();
-    if (url.startsWith("http://") || url.startsWith("https://")) {
+    if (isSafeExternalHttpUrl(url)) {
       shell.openExternal(url);
     }
   });
 
-  mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
-    if (!isMainFrame || errorCode === -3 || isQuitting || isLoadingLauncher) return;
-    if (activeTarget.mode !== "local" && activeTarget.mode !== "remote") return;
-    if (!validatedURL || validatedURL === LAUNCHER_FILE_URL) return;
-    let matchesActiveOrigin = false;
-    if (activeTarget.url) {
-      try {
-        matchesActiveOrigin = new URL(validatedURL).origin === new URL(activeTarget.url).origin;
-      } catch {
-        matchesActiveOrigin = false;
-      }
-    }
-    if (!matchesActiveOrigin) return;
-    if (activeTarget.mode === "remote") {
-      const targetUrl = activeTarget.url || validatedURL;
-      const reason = errorDescription || `error code ${errorCode}`;
-      lastRemoteError = `Could not reach remote panel (${targetUrl}): ${reason}. Verify the server is running and reachable, or choose another panel.`;
-    }
-    loadLauncherScreen().catch(() => {
-      // Best-effort fallback to launcher UI
-    });
+  launcherWindow.webContents.on("will-redirect", (event, url) => {
+    if (url === LAUNCHER_FILE_URL) return;
+    event.preventDefault();
   });
 
-  mainWindow.on("close", (event) => {
+  launcherWindow.on("close", (event) => {
     if (!isQuitting && tray) {
       event.preventDefault();
-      mainWindow.hide();
+      launcherWindow.hide();
     }
   });
 
-  mainWindow.on("closed", () => {
-    mainWindow = null;
+  launcherWindow.on("closed", () => {
+    launcherWindow = null;
   });
 
-  return mainWindow;
+  return launcherWindow;
+}
+
+function loadCandidatePanelWindow({ mode, url, label, partition, signal, gen }) {
+  return new Promise((resolve) => {
+    if (signal && signal.aborted) {
+      resolve({ ok: false, error: "Connection was cancelled." });
+      return;
+    }
+
+    const panelSession = session.fromPartition(partition);
+    configureSessionSecurity(panelSession);
+    if (partition === LOCAL_PARTITION) {
+      configureLocalCapabilityMediation(panelSession);
+      activeLocalOrigin = new URL(url).origin;
+    }
+
+    const candidateWin = new BrowserWindow({
+      width: 1280,
+      height: 820,
+      minWidth: 960,
+      minHeight: 640,
+      title: label ? `ONX Manager — ${label}` : "ONX Manager",
+      icon: getWindowIcon(),
+      autoHideMenuBar: true,
+      backgroundColor: "#0b0e14",
+      show: false,
+      webPreferences: {
+        preload: path.join(__dirname, "panelPreload.js"),
+        partition,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        spellcheck: false,
+        backgroundThrottling: true,
+      },
+    });
+
+    candidateWin.setMenuBarVisibility(false);
+    if (typeof candidateWin.removeMenu === "function") {
+      candidateWin.removeMenu();
+    }
+
+    attachSharedWindowShortcuts(candidateWin);
+
+    let settled = false;
+    let redirectBlockedReason = null;
+    let loadTimer = null;
+
+    const cleanup = () => {
+      if (loadTimer) {
+        clearTimeout(loadTimer);
+        loadTimer = null;
+      }
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const failLoad = (errorMsg) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      destroyWindowQuietly(candidateWin);
+      resolve({ ok: false, error: errorMsg });
+    };
+
+    const onAbort = () => {
+      failLoad("Connection was cancelled.");
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    loadTimer = setTimeout(() => {
+      failLoad(`Timed out loading panel at ${url}.`);
+    }, PANEL_LOAD_TIMEOUT_MS);
+    loadTimer.unref();
+
+    candidateWin.webContents.setWindowOpenHandler(({ url: openUrl }) => {
+      if (isSafeExternalHttpUrl(openUrl)) {
+        shell.openExternal(openUrl);
+      }
+      return { action: "deny" };
+    });
+
+    candidateWin.webContents.on("will-navigate", (event, navUrl) => {
+      if (isSameOrigin(navUrl, url)) return;
+      event.preventDefault();
+      if (isSafeExternalHttpUrl(navUrl)) {
+        shell.openExternal(navUrl);
+      }
+    });
+
+    candidateWin.webContents.on("will-redirect", (event, redirectUrl) => {
+      if (isSameOrigin(redirectUrl, url)) return;
+      event.preventDefault();
+      redirectBlockedReason = `Panel redirected to an untrusted origin (${redirectUrl}). Cross-origin redirects are blocked.`;
+      if (!settled) {
+        failLoad(redirectBlockedReason);
+      }
+    });
+
+    const onInitialFail = (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
+      if (!isMainFrame || settled) return;
+      if (errorCode === -3 && !redirectBlockedReason) return;
+      const reason = redirectBlockedReason || errorDescription || `error code ${errorCode}`;
+      failLoad(
+        mode === "remote"
+          ? `Could not load remote panel (${url}): ${reason}.`
+          : `Could not load Local Panel (${url}): ${reason}.`,
+      );
+    };
+
+    const onInitialFinish = () => {
+      if (settled) return;
+      if (!coordinator.isCurrent(gen) || (signal && signal.aborted)) {
+        failLoad("Connection was cancelled.");
+        return;
+      }
+      const loadedUrl = candidateWin.webContents.getURL();
+      if (redirectBlockedReason || !isSameOrigin(loadedUrl, url)) {
+        failLoad(
+          redirectBlockedReason ||
+            `Loaded document origin (${loadedUrl || "unknown"}) did not match expected panel origin (${url}).`,
+        );
+        return;
+      }
+      settled = true;
+      cleanup();
+      candidateWin.webContents.removeListener("did-fail-load", onInitialFail);
+      candidateWin.webContents.removeListener("did-finish-load", onInitialFinish);
+      resolve({
+        ok: true,
+        window: candidateWin,
+        discard: () => destroyWindowQuietly(candidateWin),
+      });
+    };
+
+    candidateWin.webContents.on("did-fail-load", onInitialFail);
+    candidateWin.webContents.on("did-finish-load", onInitialFinish);
+
+    candidateWin.loadURL(url).catch((err) => {
+      if (!settled) {
+        const msg = redirectBlockedReason || (err instanceof Error ? err.message : String(err));
+        failLoad(`Could not load panel (${url}): ${msg}`);
+      }
+    });
+  });
+}
+
+async function commitPanelWindow(candidate, target) {
+  const previousPanel = panelWindow;
+  panelWindow = candidate.window;
+
+  if (target.mode === "local" && target.url) {
+    activeLocalOrigin = new URL(target.url).origin;
+  } else {
+    activeLocalOrigin = null;
+  }
+
+  const committedWin = panelWindow;
+  committedWin.webContents.on(
+    "did-fail-load",
+    (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3 || isQuitting) return;
+      if (committedWin !== panelWindow) return;
+      const current = coordinator.getActiveTarget();
+      if (current.mode !== "local" && current.mode !== "remote") return;
+      if (!validatedURL || !isSameOrigin(validatedURL, current.url)) return;
+      let remoteError = null;
+      if (current.mode === "remote") {
+        const reason = errorDescription || `error code ${errorCode}`;
+        remoteError = `Could not reach remote panel (${current.url}): ${reason}. Verify the server is running and reachable, or choose another panel.`;
+      }
+      openChooser({ remoteError }).catch(() => {
+        broadcastStatus();
+      });
+    },
+  );
+
+  committedWin.on("close", (event) => {
+    if (!isQuitting && tray) {
+      event.preventDefault();
+      committedWin.hide();
+    }
+  });
+
+  committedWin.on("closed", () => {
+    if (panelWindow === committedWin) {
+      panelWindow = null;
+    }
+  });
+
+  if (launcherWindow && !launcherWindow.isDestroyed()) {
+    launcherWindow.hide();
+  }
+  if (!committedWin.isDestroyed()) {
+    committedWin.show();
+    committedWin.focus();
+  }
+  if (previousPanel && previousPanel !== committedWin) {
+    destroyWindowQuietly(previousPanel);
+  }
+}
+
+function getVisibleWindow() {
+  if (panelWindow && !panelWindow.isDestroyed() && panelWindow.isVisible()) {
+    return panelWindow;
+  }
+  if (launcherWindow && !launcherWindow.isDestroyed()) {
+    return launcherWindow;
+  }
+  if (panelWindow && !panelWindow.isDestroyed()) {
+    return panelWindow;
+  }
+  return null;
 }
 
 function buildTray() {
@@ -200,25 +464,27 @@ function buildTray() {
       {
         label: "Open ONX Manager",
         click: () => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.show();
-            mainWindow.focus();
+          const win = getVisibleWindow();
+          if (win) {
+            if (win.isMinimized()) win.restore();
+            win.show();
+            win.focus();
           }
         },
       },
       {
         label: "Switch Connection (Local / Remote)...",
         click: () => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.show();
-            mainWindow.focus();
-          }
-          loadLauncherScreen();
+          openChooser();
         },
       },
       {
         label: "Restart Local Panel",
-        click: () => restartLocalBackend(),
+        click: () => {
+          restartLocalBackend().catch(() => {
+            broadcastStatus();
+          });
+        },
       },
       { type: "separator" },
       {
@@ -231,134 +497,169 @@ function buildTray() {
     ]),
   );
   tray.on("click", () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.show();
-      mainWindow.focus();
+    const win = getVisibleWindow();
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
     }
   });
 }
 
+/**
+ * Push status updates strictly to the isolated launcher window — NEVER to panel windows.
+ */
 function broadcastStatus() {
-  if (mainWindow && !mainWindow.isDestroyed()) {
+  if (launcherWindow && !launcherWindow.isDestroyed()) {
     const hasLocalInstall = backendManager ? backendManager.hasLocalInstallation() : false;
     const store = loadStore(getStorePath());
-    mainWindow.webContents.send("desktop:status-change", {
+    launcherWindow.webContents.send("desktop:status-change", {
       backend: backendManager ? backendManager.getSnapshot() : null,
-      target: activeTarget,
+      target: coordinator.getActiveTarget(),
       hasLocalInstall,
       autoStartLocal: store.autoStartLocal !== false,
       installDir: backendManager ? backendManager.installDir : null,
       platform: process.platform,
-      remoteError: lastRemoteError,
+      remoteError: coordinator.lastRemoteError,
+      migrationErrors: store.migrationErrors || [],
     });
   }
 }
 
-async function loadLauncherScreen() {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  const currentUrl = mainWindow.webContents.getURL();
-  activeTarget = { mode: "launcher", url: null, label: "Connection Launcher" };
-  if (currentUrl === LAUNCHER_FILE_URL || isLoadingLauncher) {
-    broadcastStatus();
-    return;
+async function openChooser({ remoteError } = {}) {
+  coordinator.openChooser({ remoteError });
+  const win = createLauncherWindow();
+  if (panelWindow && !panelWindow.isDestroyed()) {
+    panelWindow.hide();
   }
-  isLoadingLauncher = true;
-  try {
-    await mainWindow.loadFile(path.join(__dirname, "launcher.html"));
-  } finally {
-    isLoadingLauncher = false;
+  if (win.webContents.getURL() !== LAUNCHER_FILE_URL) {
+    await win.loadFile(LAUNCHER_HTML_PATH);
+  }
+  if (!win.isDestroyed()) {
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
   }
   broadcastStatus();
 }
 
 async function connectLocal() {
-  const seq = ++localConnectSeq;
-  const snap = await backendManager.start();
-  if (seq !== localConnectSeq || backendManager._aborted || snap.status !== "running" || !snap.url) {
-    broadcastStatus();
-    return backendManager.getSnapshot();
-  }
-  lastRemoteError = null;
-  setActiveTarget(getStorePath(), "local", null);
-  activeTarget = { mode: "local", url: snap.url, label: "Local Panel" };
-  if (mainWindow && !mainWindow.isDestroyed() && snap.url) {
-    await mainWindow.loadURL(snap.url);
-  }
-  broadcastStatus();
-  return snap;
+  const result = await coordinator.connectLocal({
+    startBackend: () => backendManager.start(),
+    loadPanel: (opts) => loadCandidatePanelWindow(opts),
+    commitPanel: (candidate, target) => commitPanelWindow(candidate, target),
+    persistActiveLocal: () => setActiveTarget(getStorePath(), "local", null),
+    onBroadcast: () => broadcastStatus(),
+  });
+  return result.snapshot || backendManager.getSnapshot();
 }
 
 async function stopLocalPanel() {
-  localConnectSeq += 1;
-  await backendManager.stop();
-  if (activeTarget.mode === "local") {
-    await loadLauncherScreen();
-  } else {
-    broadcastStatus();
-  }
+  await coordinator.stopLocal({
+    stopBackend: async () => {
+      activeLocalOrigin = null;
+      await backendManager.stop();
+      if (panelWindow && !panelWindow.isDestroyed()) {
+        const current = coordinator.getActiveTarget();
+        if (current.mode === "local" || current.partition === LOCAL_PARTITION) {
+          destroyWindowQuietly(panelWindow);
+          panelWindow = null;
+        }
+      }
+    },
+    showChooser: () => openChooser(),
+    onBroadcast: () => broadcastStatus(),
+  });
   return backendManager.getSnapshot();
 }
 
 async function connectRemote({ id, name, url }) {
-  // Cancel any in-flight Local Panel startup immediately so it cannot hijack navigation.
-  localConnectSeq += 1;
-  const probe = await probePanelEndpoint(url);
-  if (!probe.ok) {
-    throw new Error(probe.error || "Unable to reach remote ONX Manager panel.");
-  }
-  const { store, entry } = upsertRemote(getStorePath(), { id, name, url: probe.url });
-  setActiveTarget(getStorePath(), "remote", entry.id);
-  lastRemoteError = null;
-  // Stop Local Panel when connecting remotely to minimize RAM/CPU footprint.
-  await backendManager.stop();
-  activeTarget = { mode: "remote", url: entry.url, label: entry.name };
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    await mainWindow.loadURL(entry.url);
-  }
-  broadcastStatus();
-  return { entry, store, probe };
+  const result = await coordinator.connectRemote(
+    { id, name, url },
+    {
+      probeRemote: (targetUrl, opts) => probePanelEndpoint(targetUrl, opts),
+      loadPanel: (opts) => loadCandidatePanelWindow(opts),
+      commitPanel: (candidate, target) => commitPanelWindow(candidate, target),
+      persistRemote: ({ id: profileId, name: displayName, url: normalizedUrl }) => {
+        const { store, entry } = upsertRemote(getStorePath(), {
+          id: profileId,
+          name: displayName,
+          url: normalizedUrl,
+        });
+        setActiveTarget(getStorePath(), "remote", entry.id);
+        return { store: loadStore(getStorePath()), entry };
+      },
+      stopLocalBackend: async () => {
+        activeLocalOrigin = null;
+        await backendManager.stop();
+      },
+      onBroadcast: () => broadcastStatus(),
+    },
+  );
+  return result;
 }
 
 async function restartLocalBackend() {
-  const seq = ++localConnectSeq;
-  const snap = await backendManager.restart();
-  if (seq !== localConnectSeq || backendManager._aborted || snap.status !== "running" || !snap.url) {
-    broadcastStatus();
-    return backendManager.getSnapshot();
+  const result = await coordinator.restartLocal({
+    restartBackend: () => backendManager.restart(),
+    loadPanel: (opts) => loadCandidatePanelWindow(opts),
+    commitPanel: (candidate, target) => commitPanelWindow(candidate, target),
+    persistActiveLocal: () => setActiveTarget(getStorePath(), "local", null),
+    onBroadcast: () => broadcastStatus(),
+  });
+  return result.snapshot || backendManager.getSnapshot();
+}
+
+async function deleteRemoteProfile(profileId) {
+  const updated = removeRemote(getStorePath(), profileId);
+  try {
+    const partitionName = getRemotePartitionName(String(profileId));
+    const ses = session.fromPartition(partitionName);
+    // Evict local partition cookies/storage on this machine (distinct from server-side logout).
+    await ses.clearStorageData();
+    await ses.clearAuthCache();
+    await ses.clearCache();
+  } catch {
+    // Best-effort local storage eviction
   }
-  if (
-    (activeTarget.mode === "local" || activeTarget.mode === "launcher") &&
-    mainWindow &&
-    !mainWindow.isDestroyed() &&
-    snap.url
-  ) {
-    activeTarget = { mode: "local", url: snap.url, label: "Local Panel" };
-    await mainWindow.loadURL(snap.url);
+  const current = coordinator.getActiveTarget();
+  if (current.mode === "remote" && current.profileId === profileId && panelWindow) {
+    destroyWindowQuietly(panelWindow);
+    panelWindow = null;
+    await openChooser();
   }
-  broadcastStatus();
-  return snap;
+  return updated;
 }
 
 function assertLauncherSender(event) {
-  const senderUrl = event?.senderFrame?.url || event?.sender?.getURL?.() || "";
-  if (senderUrl !== LAUNCHER_FILE_URL) {
-    throw new Error("Unauthorized IPC caller: desktop bridge is restricted to the local launcher.");
-  }
+  validateLauncherSender(event, {
+    launcherWindow,
+    launcherFileUrl: LAUNCHER_FILE_URL,
+  });
+}
+
+function assertPanelSender(event) {
+  validatePanelSender(event, {
+    panelWindow,
+    activeTarget: coordinator.getActiveTarget(),
+  });
 }
 
 function registerIpc() {
   ipcMain.handle("desktop:get-state", (evt) => {
     assertLauncherSender(evt);
     const hasLocalInstall = backendManager.hasLocalInstallation();
+    const store = loadStore(getStorePath());
     return {
-      store: loadStore(getStorePath()),
+      store,
       backend: backendManager.getSnapshot(),
-      target: activeTarget,
+      target: coordinator.getActiveTarget(),
       version: app.getVersion(),
       hasLocalInstall,
       installDir: backendManager.installDir,
       platform: process.platform,
-      remoteError: lastRemoteError,
+      remoteError: coordinator.lastRemoteError,
+      migrationErrors: store.migrationErrors || [],
     };
   });
 
@@ -372,11 +673,12 @@ function registerIpc() {
   });
   ipcMain.handle("desktop:probe-remote", (evt, url) => {
     assertLauncherSender(evt);
+    // Test Connection is strictly read-only: never persists or stops incumbent.
     return probePanelEndpoint(url);
   });
   ipcMain.handle("desktop:delete-remote", (evt, id) => {
     assertLauncherSender(evt);
-    return removeRemote(getStorePath(), id);
+    return deleteRemoteProfile(id);
   });
   ipcMain.handle("desktop:restart-backend", (evt) => {
     assertLauncherSender(evt);
@@ -394,11 +696,17 @@ function registerIpc() {
   });
   ipcMain.handle("desktop:open-launcher", (evt) => {
     assertLauncherSender(evt);
-    return loadLauncherScreen();
+    return openChooser();
   });
   ipcMain.handle("desktop:get-backend-logs", (evt) => {
     assertLauncherSender(evt);
     return backendManager.getLogs();
+  });
+
+  // Narrow no-argument panel bridge channel for Switch Connection control.
+  ipcMain.handle("desktop:panel-switch-connection", (evt) => {
+    assertPanelSender(evt);
+    return openChooser();
   });
 }
 
@@ -407,10 +715,11 @@ if (!gotSingleInstanceLock) {
   app.quit();
 } else {
   app.on("second-instance", () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
+    const win = getVisibleWindow();
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
     }
   });
 
@@ -420,13 +729,9 @@ if (!gotSingleInstanceLock) {
     }
     backendManager = new LocalBackendManager({
       onStatusChange: (snap) => {
-        if (
-          !isQuitting &&
-          activeTarget.mode === "local" &&
-          snap &&
-          snap.status === "error"
-        ) {
-          loadLauncherScreen().catch(() => {
+        const current = coordinator.getActiveTarget();
+        if (!isQuitting && current.mode === "local" && snap && snap.status === "error") {
+          openChooser().catch(() => {
             broadcastStatus();
           });
           return;
@@ -437,12 +742,13 @@ if (!gotSingleInstanceLock) {
     registerIpc();
     Menu.setApplicationMenu(null);
     buildTray();
-    createWindow();
+    createLauncherWindow();
 
-    await loadLauncherScreen();
+    await openChooser();
 
     // Auto-start default Local Panel unless user disabled auto-start, explicitly
-    // opened the switcher, or a standalone packaged build has no Local Panel installed yet.
+    // opened the switcher (--chooser), or a standalone packaged build has no Local Panel installed yet.
+    // Never auto-open a remote connection on startup.
     const store = loadStore(getStorePath());
     const shouldAutoStartLocal =
       store.lastMode === "local" &&

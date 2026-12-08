@@ -3,6 +3,7 @@ import type {
   ApiKeyCreateRequest,
   ApiKeyResponse,
   BackupResponse,
+  BrowserSession,
   CreateAlertRuleRequest,
   CreateBackupRequest,
   CreateScheduleRequest,
@@ -14,11 +15,12 @@ import type {
   InstallModrinthPluginResponse,
   LoginRequest,
   LoginResponse,
+  LogoutResponse,
   PluginResponse,
   PluginProjectResponse,
   PluginSearchResultsResponse,
   PluginVersionsResponse,
-  RefreshTokenRequest,
+  RefreshResponse,
   SettingsResponse,
   SettingsUpdateRequest,
   SettingsUpdateResponse,
@@ -34,6 +36,8 @@ import type {
   BootstrapRequest,
   BootstrapResponse,
   ConfigureCredentialsRequest,
+  ConfigureCredentialsResponse,
+  WSTicketResponse,
   CreateInviteRequest,
   CreateInviteResponse,
   VerifyInviteResponse,
@@ -55,7 +59,7 @@ import type {
   RegisteredPortCreateRequest,
   StopAllResponse,
 } from "@/types";
-import { useAuthStore } from "@/stores/authStore";
+import { getAuthSessionSnapshot, useAuthStore } from "@/stores/authStore";
 import type {
   ActivityLogListResponse,
   AllocatePortSetRequest,
@@ -176,20 +180,33 @@ export class ApiError extends Error {
   }
 }
 
-export function isTokenExpiredOrNearExpiry(token: string | null, thresholdSeconds = 30): boolean {
-  if (!token) return true;
-  try {
-    const parts = token.split(".");
-    if (parts.length === 3) {
-      const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
-      if (typeof payload.exp === "number") {
-        return Date.now() >= (payload.exp - thresholdSeconds) * 1000;
-      }
-    }
-  } catch {
-    // Non-JWT token
+export interface SessionSnapshot {
+  generation: number;
+  userId: string | null;
+  authType?: string | null;
+  sessionId?: string | null;
+  syncRevision?: string | null;
+  syncSignalType?: "logout" | "session-updated" | "refresh" | null;
+}
+
+export interface ApiClientOptions {
+  onUnauthorized?: () => Promise<boolean>;
+  getSessionSnapshot?: () => SessionSnapshot;
+}
+
+function getCurrentOrigin(): string {
+  if (typeof window !== "undefined" && window.location && window.location.origin) {
+    return window.location.origin;
   }
-  return false;
+  return "http://localhost:8000";
+}
+
+function isSameOriginUrl(targetUrl: string): boolean {
+  try {
+    return new URL(targetUrl, getCurrentOrigin()).origin === getCurrentOrigin();
+  } catch {
+    return false;
+  }
 }
 
 let sharedAuthenticatedApi: ReturnType<typeof createApiClient> | null = null;
@@ -200,31 +217,17 @@ export function resetAuthenticatedApi(): void {
 
 export function createAuthenticatedApi() {
   if (!sharedAuthenticatedApi) {
-    const origin =
-      typeof window !== "undefined" && window.location && window.location.origin
-        ? window.location.origin
-        : "http://localhost:8000";
-    sharedAuthenticatedApi = createApiClient(
-      origin,
-      () => useAuthStore.getState().getAccessToken(),
-      async () => {
-        const s = useAuthStore.getState();
-        if (!s.refreshToken) return null;
-        const api = createApiClient(origin, () => null);
-        try {
-          const result = await api.refreshToken({ refresh_token: s.refreshToken });
-          s.setTokens(result.access_token, result.refresh_token, result.expires_in);
-          return { accessToken: result.access_token, refreshToken: result.refresh_token, expiresIn: result.expires_in };
-        } catch {
-          s.logout();
-          return null;
-        }
-      },
-    );
+    const origin = getCurrentOrigin();
+    sharedAuthenticatedApi = createApiClient(origin, {
+      onUnauthorized: () => useAuthStore.getState().refreshAuth(),
+      getSessionSnapshot: () => getAuthSessionSnapshot(),
+    });
   }
   return sharedAuthenticatedApi;
 }
 
+
+export type RequestKind = "user" | "poll";
 
 interface RequestConfig {
   method?: string;
@@ -234,6 +237,21 @@ interface RequestConfig {
   responseType?: "json" | "blob" | "text";
   headers?: Record<string, string>;
   onResponse?: (response: Response) => void;
+  requestKind?: RequestKind;
+  signal?: AbortSignal;
+}
+
+const SAFE_RETRY_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const NO_REFRESH_PATHS = new Set([
+  "/api/v1/auth/refresh",
+  "/api/v1/auth/login",
+  "/api/v1/auth/logout",
+  "/api/v1/auth/me",
+  "/api/v1/ws/ticket",
+]);
+
+function isAuthRequestPath(path: string): boolean {
+  return path.startsWith("/api/v1/auth/") || path === "/api/v1/ws/ticket";
 }
 
 function buildUrl(base: string, path: string, params?: Record<string, string | undefined>): string {
@@ -248,19 +266,16 @@ function buildUrl(base: string, path: string, params?: Record<string, string | u
 
 export function createApiClient(
   baseUrl: string,
-  getToken: () => string | null,
-  onRefresh?: () => Promise<{ accessToken: string; refreshToken: string; expiresIn: number } | null>,
-  isTokenExpiring?: (token: string | null) => boolean,
+  options?: ApiClientOptions,
 ) {
   let refreshing: Promise<boolean> | null = null;
 
   async function refreshAuth(): Promise<boolean> {
-    if (!onRefresh) return false;
+    if (!options?.onUnauthorized) return false;
     if (refreshing) return refreshing;
     refreshing = (async () => {
       try {
-        const result = await onRefresh();
-        return result !== null;
+        return await options.onUnauthorized!();
       } catch {
         return false;
       } finally {
@@ -270,26 +285,64 @@ export function createApiClient(
     return refreshing;
   }
 
-  async function request<T>(path: string, config: RequestConfig = {}): Promise<T> {
-    let token = getToken();
-
-    // Proactively refresh expired token before making authenticated request
-    const shouldProactivelyRefresh = isTokenExpiring
-      ? isTokenExpiring(token)
-      : (!token || isTokenExpiredOrNearExpiry(token, 30) || (useAuthStore.getState().isTokenExpiringSoon ? useAuthStore.getState().isTokenExpiringSoon(30) : false));
-
-    if (
-      shouldProactivelyRefresh &&
-      onRefresh &&
-      path !== "/api/v1/auth/refresh" &&
-      path !== "/api/v1/auth/login" &&
-      !path.startsWith("/api/v1/invites/verify")
-    ) {
-      const refreshed = await refreshAuth();
-      if (refreshed) {
-        token = getToken();
-      }
+  function hasSessionAuthorityChanged(
+    before: SessionSnapshot | undefined,
+    after: SessionSnapshot | undefined,
+  ): boolean {
+    if (!before || !after) {
+      return false;
     }
+    if (before.generation !== after.generation) {
+      return true;
+    }
+    if (
+      before.syncRevision !== undefined &&
+      after.syncRevision !== undefined &&
+      before.syncRevision !== after.syncRevision &&
+      after.syncSignalType !== "refresh"
+    ) {
+      return true;
+    }
+    // Safe initial hydration may update identity from null to a live authority
+    // as long as generation and non-refresh sync revision did not change.
+    if (before.userId === null) {
+      return false;
+    }
+    if (after.userId === null || before.userId !== after.userId) {
+      return true;
+    }
+    if (
+      before.authType != null &&
+      after.authType != null &&
+      before.authType !== after.authType
+    ) {
+      return true;
+    }
+    if (
+      before.sessionId !== undefined &&
+      after.sessionId !== undefined &&
+      before.sessionId !== after.sessionId
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function assertSessionUnchanged(before: SessionSnapshot | undefined): void {
+    if (!before || !options?.getSessionSnapshot) {
+      return;
+    }
+    const current = options.getSessionSnapshot();
+    if (hasSessionAuthorityChanged(before, current)) {
+      throw new ApiError(401, "SESSION_CHANGED", "Session changed while request was in flight.");
+    }
+  }
+
+  async function request<T>(path: string, config: RequestConfig = {}): Promise<T> {
+    const method = (config.method ?? "GET").toUpperCase();
+    const url = buildUrl(baseUrl, path, config.params);
+    const sameOrigin = isSameOriginUrl(url);
+    const beforeSnapshot = options?.getSessionSnapshot?.();
 
     const headers: Record<string, string> = {
       ...config.headers,
@@ -297,44 +350,79 @@ export function createApiClient(
     if (!headers["Content-Type"] && !(config.body instanceof FormData)) {
       headers["Content-Type"] = "application/json";
     }
-    if (token) headers["Authorization"] = `Bearer ${token}`;
+    if (sameOrigin) {
+      headers["X-ONX-Intent"] = "1";
+      if (config.requestKind === "poll") {
+        headers["X-ONX-Request-Kind"] = "poll";
+      }
+    } else {
+      delete headers["X-ONX-Intent"];
+      delete headers["X-ONX-Request-Kind"];
+    }
 
-    const url = buildUrl(baseUrl, path, config.params);
+    const requestBody =
+      config.body instanceof FormData
+        ? config.body
+        : typeof config.body === "string"
+          ? config.body
+          : config.body
+            ? JSON.stringify(config.body)
+            : undefined;
+
+    const fetchInit: RequestInit = {
+      method,
+      headers,
+      body: requestBody,
+      credentials: sameOrigin ? "same-origin" : "omit",
+      cache: config.cache ?? "no-store",
+      ...(isAuthRequestPath(path) ? { redirect: "error" as const } : {}),
+      ...(config.signal ? { signal: config.signal } : {}),
+    };
 
     let response: Response;
     try {
-      response = await fetch(url, {
-        method: config.method ?? "GET",
-        headers,
-        body: config.body instanceof FormData ? config.body : (typeof config.body === "string" ? config.body : (config.body ? JSON.stringify(config.body) : undefined)),
-        cache: config.cache ?? "no-store",
-      });
-    } catch {
+      response = await fetch(url, fetchInit);
+    } catch (err) {
+      assertSessionUnchanged(beforeSnapshot);
+      if (config.signal?.aborted) {
+        throw err;
+      }
       throw new ApiError(0, "NETWORK_ERROR", "Unable to reach server. Check your connection.");
     }
 
-    if (response.status === 401 && onRefresh && path !== "/api/v1/auth/refresh") {
+    assertSessionUnchanged(beforeSnapshot);
+
+    if (
+      response.status === 401 &&
+      sameOrigin &&
+      options?.onUnauthorized &&
+      SAFE_RETRY_METHODS.has(method) &&
+      !NO_REFRESH_PATHS.has(path) &&
+      !path.startsWith("/api/v1/invites/verify")
+    ) {
       const refreshed = await refreshAuth();
+      assertSessionUnchanged(beforeSnapshot);
+
       if (refreshed) {
-        const newToken = getToken();
-        if (newToken) {
-          headers["Authorization"] = `Bearer ${newToken}`;
-          try {
-            response = await fetch(url, {
-              method: config.method ?? "GET",
-              headers,
-              body: config.body instanceof FormData ? config.body : (typeof config.body === "string" ? config.body : (config.body ? JSON.stringify(config.body) : undefined)),
-              cache: config.cache ?? "no-store",
-            });
-          } catch {
-            throw new ApiError(0, "NETWORK_ERROR", "Unable to reach server. Check your connection.");
+        try {
+          response = await fetch(url, {
+            ...fetchInit,
+            credentials: "same-origin",
+          });
+        } catch (err) {
+          assertSessionUnchanged(beforeSnapshot);
+          if (config.signal?.aborted) {
+            throw err;
           }
+          throw new ApiError(0, "NETWORK_ERROR", "Unable to reach server. Check your connection.");
         }
+        assertSessionUnchanged(beforeSnapshot);
       }
     }
 
     console.debug(`%c${config.method ?? "GET"} %c${path} %c${response.status}`, "color:#64b5f6", "color:#e0e0e0", `color:${response.status < 400 ? "#81c784" : "#e57373"}`);
 
+    assertSessionUnchanged(beforeSnapshot);
     if (response.status === 204) return undefined as T;
 
     let data: unknown;
@@ -347,11 +435,14 @@ export function createApiClient(
         data = await response.json();
       }
     } catch {
+      assertSessionUnchanged(beforeSnapshot);
       if (!response.ok) {
         throw new ApiError(response.status, "UNKNOWN", `Request failed with status ${response.status}`);
       }
       throw new ApiError(0, "PARSE_ERROR", "Invalid response from server");
     }
+
+    assertSessionUnchanged(beforeSnapshot);
 
     if (!response.ok) {
       const body = data as Record<string, unknown>;
@@ -402,18 +493,27 @@ export function createApiClient(
 
   return {
     // Health
-    health: () => request<HealthResponse>("/health"),
-    getHealthDashboard: () => request<HealthDashboardResponse>("/api/v1/health/dashboard"),
+    health: () => request<HealthResponse>("/health", { requestKind: "poll" }),
+    getHealthDashboard: (requestKind: RequestKind = "poll") =>
+      request<HealthDashboardResponse>("/api/v1/health/dashboard", { requestKind }),
 
     // Auth
     login: (body: LoginRequest) =>
       request<LoginResponse>("/api/v1/auth/login", { method: "POST", body }),
-    refreshToken: (body: RefreshTokenRequest) =>
-      request<LoginResponse>("/api/v1/auth/refresh", { method: "POST", body }),
-    logout: (body: { refresh_token: string }) =>
-      request<Record<string, unknown>>("/api/v1/auth/logout", { method: "POST", body }),
+    refreshSession: () =>
+      request<RefreshResponse>("/api/v1/auth/refresh", { method: "POST" }),
+    logout: () =>
+      request<LogoutResponse>("/api/v1/auth/logout", { method: "POST" }),
     getMe: () =>
       request<CurrentUserResponse>("/api/v1/auth/me"),
+    getWsTicket: (signal?: AbortSignal) =>
+      request<WSTicketResponse>("/api/v1/ws/ticket", { method: "POST", requestKind: "poll", signal }),
+    listBrowserSessions: () =>
+      request<BrowserSession[]>("/api/v1/auth/sessions"),
+    revokeBrowserSession: (sessionId: string) =>
+      request<void>(`/api/v1/auth/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" }),
+    revokeOtherBrowserSessions: () =>
+      request<{ revoked_count: number }>("/api/v1/auth/sessions/revoke-others", { method: "POST" }),
     listApiKeys: () =>
       request<ApiKeyResponse[]>("/api/v1/auth/api-keys"),
     createApiKey: (body: ApiKeyCreateRequest) =>
@@ -1113,10 +1213,13 @@ export function createApiClient(
       }),
 
     // Monitoring & Health
-    getMetrics: (serverId: string, limit?: number) =>
-      request<MetricsSnapshot[]>("/api/v1/monitoring/metrics", { params: { server_id: serverId, limit: limit?.toString() } }),
-    getServerHealthStatus: (serverId: string) =>
-      request<ServerHealthStatusResponse>(`/api/v1/health/status/${serverId}`),
+    getMetrics: (serverId: string, limit?: number, requestKind: RequestKind = "poll") =>
+      request<MetricsSnapshot[]>("/api/v1/monitoring/metrics", {
+        params: { server_id: serverId, limit: limit?.toString() },
+        requestKind,
+      }),
+    getServerHealthStatus: (serverId: string, requestKind: RequestKind = "poll") =>
+      request<ServerHealthStatusResponse>(`/api/v1/health/status/${serverId}`, { requestKind }),
     listAlerts: () =>
       request<Record<string, unknown>[]>("/api/v1/monitoring/alerts"),
     createAlertRule: (serverId: string, body: CreateAlertRuleRequest) =>
@@ -1152,26 +1255,16 @@ export function createApiClient(
       const formData = new FormData();
       formData.append("file", file);
 
-      let token = getToken();
-      const shouldProactivelyRefresh = isTokenExpiring
-        ? isTokenExpiring(token)
-        : (!token || isTokenExpiredOrNearExpiry(token, 30) || (useAuthStore.getState().isTokenExpiringSoon ? useAuthStore.getState().isTokenExpiringSoon(30) : false));
-
-      if (shouldProactivelyRefresh && onRefresh) {
-        const refreshed = await refreshAuth();
-        if (refreshed) {
-          token = getToken();
-        }
-      }
-
       if (typeof XMLHttpRequest !== "undefined") {
         return new Promise<ScanResult>((resolve, reject) => {
           const xhr = new XMLHttpRequest();
           const url = buildUrl(baseUrl, "/api/v1/servers/import/upload");
+          const sameOrigin = isSameOriginUrl(url);
           xhr.open("POST", url);
+          xhr.withCredentials = sameOrigin;
 
-          if (token) {
-            xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+          if (sameOrigin) {
+            xhr.setRequestHeader("X-ONX-Intent", "1");
           }
 
           if (xhr.upload && onProgress) {
@@ -1288,9 +1381,14 @@ export function createApiClient(
       });
     },
     configureCredentials: (body: ConfigureCredentialsRequest) =>
-      request<BootstrapResponse>("/api/v1/setup/credentials", { method: "POST", body }),
+      request<ConfigureCredentialsResponse>("/api/v1/setup/credentials", { method: "POST", body }),
     updateAccessMode: (body: { access_mode: string }) =>
       request<SystemStatusResponse>("/api/v1/setup/access-mode", { method: "PUT", body }),
+    setLocalCapabilityRequired: (required: boolean) =>
+      request<{ require_local_capability: boolean }>("/api/v1/setup/local-capability", {
+        method: "PUT",
+        body: { require_local_capability: required },
+      }),
     listInvites: () =>
       request<InvitationItem[]>("/api/v1/invites"),
     createInvite: (body: CreateInviteRequest) =>
@@ -1306,15 +1404,15 @@ export function createApiClient(
       request<AcceptInviteResponse>("/api/v1/invites/accept", { method: "POST", body }),
 
     // Exposure - Panel & Agent
-    getPanelExposure: () =>
-      request<PanelExposureResponse>("/api/v1/exposure/panel"),
+    getPanelExposure: (requestKind: RequestKind = "poll") =>
+      request<PanelExposureResponse>("/api/v1/exposure/panel", { requestKind }),
     setPanelExposure: (body: PanelExposureUpdateRequest) =>
       request<PanelExposureResponse>("/api/v1/exposure/panel", {
         method: "PUT",
         body,
       }),
-    getAgentStatus: () =>
-      request<AgentStatusResponse>("/api/v1/exposure/agent"),
+    getAgentStatus: (requestKind: RequestKind = "poll") =>
+      request<AgentStatusResponse>("/api/v1/exposure/agent", { requestKind }),
     generateClaim: () =>
       request<ClaimResponse>("/api/v1/exposure/agent/claim", {
         method: "POST",
@@ -1325,12 +1423,18 @@ export function createApiClient(
       }),
 
     // Server Exposure & Targets
-    getServerExposure: (serverId: string, branch?: string, probe?: boolean) => {
+    getServerExposure: (
+      serverId: string,
+      branch?: string,
+      probe?: boolean,
+      requestKind: RequestKind = "poll",
+    ) => {
       const params: Record<string, string | undefined> = {};
       if (branch && branch !== "main") params.branch = branch;
       if (probe) params.probe = "true";
       return request<ServerExposureResponse>(`/api/v1/servers/${serverId}/exposure`, {
         params: Object.keys(params).length > 0 ? params : undefined,
+        requestKind,
       });
     },
     setServerExposure: (serverId: string, body: ServerExposureUpdateRequest, branch?: string) =>
@@ -1472,22 +1576,6 @@ export function createApiClient(
       const path = `/api/v1/servers/${serverId}/modpacks/inspect`;
 
       if (typeof XMLHttpRequest !== "undefined") {
-        let token = getToken();
-        const shouldProactivelyRefresh = isTokenExpiring
-          ? isTokenExpiring(token)
-          : !token ||
-            isTokenExpiredOrNearExpiry(token, 30) ||
-            (useAuthStore.getState().isTokenExpiringSoon
-              ? useAuthStore.getState().isTokenExpiringSoon(30)
-              : false);
-
-        if (shouldProactivelyRefresh && onRefresh) {
-          const refreshed = await refreshAuth();
-          if (refreshed) {
-            token = getToken();
-          }
-        }
-
         if (options?.signal?.aborted) {
           throw new ApiError(0, "ABORTED", "Modpack upload cancelled.");
         }
@@ -1495,10 +1583,12 @@ export function createApiClient(
         return new Promise<ModpackInspectResponse>((resolve, reject) => {
           const xhr = new XMLHttpRequest();
           const url = buildUrl(baseUrl, path);
+          const sameOrigin = isSameOriginUrl(url);
           xhr.open("POST", url);
+          xhr.withCredentials = sameOrigin;
 
-          if (token) {
-            xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+          if (sameOrigin) {
+            xhr.setRequestHeader("X-ONX-Intent", "1");
           }
 
           const cleanupSignal = () => {
@@ -1676,9 +1766,12 @@ export function createApiClient(
         body,
         headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
       }),
-    getOperation: (operationId: string) =>
-      request<OperationDetail>(`/api/v1/operations/${operationId}`),
-    listOperations: (params?: { target_type?: string; target_id?: string; status?: string; limit?: number }) =>
+    getOperation: (operationId: string, signal?: AbortSignal) =>
+      request<OperationDetail>(`/api/v1/operations/${operationId}`, { signal }),
+    listOperations: (
+      params?: { target_type?: string; target_id?: string; status?: string; limit?: number },
+      signal?: AbortSignal,
+    ) =>
       request<OperationSummary[]>("/api/v1/operations", {
         params: params
           ? {
@@ -1688,6 +1781,7 @@ export function createApiClient(
               limit: params.limit !== undefined ? String(params.limit) : undefined,
             }
           : undefined,
+        signal,
       }),
     cancelOperation: (operationId: string, idempotencyKey?: string) =>
       request<OperationDetail>(`/api/v1/operations/${operationId}/cancel`, {
@@ -1699,7 +1793,8 @@ export function createApiClient(
         method: "POST",
         headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
       }),
-    getHostResources: () => request<HostResourceBudget>("/api/v1/monitoring/host-resources"),
+    getHostResources: (requestKind: RequestKind = "poll") =>
+      request<HostResourceBudget>("/api/v1/monitoring/host-resources", { requestKind }),
   };
 }
 

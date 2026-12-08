@@ -1,154 +1,88 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const STORAGE_KEY = "onx_auth";
+const user = { user_id: "owner-1", username: "owner" };
+const ok = (body: unknown) => Response.json(body);
+const unauthorized = () => Response.json({ error: "Not signed in" }, { status: 401 });
 
-function setStoredAuth(data: unknown) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+// Dynamic imports exercise the fresh store and listener setup after each vi.resetModules().
+beforeEach(() => {
+  vi.resetModules();
+  localStorage.clear();
+  vi.stubGlobal("fetch", vi.fn());
+});
+afterEach(() => vi.unstubAllGlobals());
+
+function remoteSignal(type: "logout" | "session-updated", rev: string) {
+  const key = "onx:auth:sync";
+  const newValue = JSON.stringify({ type, rev });
+  localStorage.setItem(key, newValue);
+  window.dispatchEvent(new StorageEvent("storage", { key, newValue }));
 }
 
-describe("authStore", () => {
-  beforeEach(() => {
-    localStorage.clear();
-    vi.resetModules();
-  });
-
-  it("starts unauthenticated when no stored auth", async () => {
+describe("browser auth store", () => {
+  it("discards old stored bearer credentials and hydrates from the live cookie session", async () => {
+    localStorage.setItem("onx_auth", JSON.stringify({ accessToken: "legacy" }));
+    vi.mocked(fetch).mockResolvedValueOnce(ok(user));
     const { useAuthStore } = await import("./authStore");
-    const state = useAuthStore.getState();
-    expect(state.isAuthenticated).toBe(false);
-    expect(state.accessToken).toBeNull();
-    expect(state.refreshToken).toBeNull();
+    expect(localStorage.getItem("onx_auth")).toBeNull();
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+    expect(await useAuthStore.getState().hydrateAuth()).toBe(true);
+    expect(useAuthStore.getState().user).toEqual(user);
+    expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/\/auth\/me$/), expect.objectContaining({ credentials: "same-origin" }));
   });
 
-  it("starts authenticated with valid stored auth", async () => {
-    setStoredAuth({
-      accessToken: "tok1",
-      refreshToken: "rtok1",
-      expiresIn: 3600,
-      acquiredAt: Date.now() - 60 * 1000,
-    });
+  it("does not rotate a cookie without a browser-wide lock", async () => {
+    vi.mocked(fetch).mockImplementation(async () => unauthorized());
     const { useAuthStore } = await import("./authStore");
-    const state = useAuthStore.getState();
-    expect(state.isAuthenticated).toBe(true);
-    expect(state.accessToken).toBe("tok1");
-    expect(state.refreshToken).toBe("rtok1");
+    expect(await useAuthStore.getState().hydrateAuth()).toBe(false);
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith("/auth/refresh"))).toBe(false);
   });
 
-  it("starts unauthenticated with expired stored auth", async () => {
-    setStoredAuth({
-      accessToken: "tok1",
-      refreshToken: "rtok1",
-      expiresIn: 1,
-      acquiredAt: Date.now() - 5000,
-    });
+  it("does not clear visible auth state or cached data when logout fails", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(ok(user)).mockRejectedValueOnce(new Error("offline"));
     const { useAuthStore } = await import("./authStore");
-    const state = useAuthStore.getState();
-    expect(state.isAuthenticated).toBe(false);
-    expect(state.accessToken).toBeNull();
+    await useAuthStore.getState().hydrateAuth();
+    await expect(useAuthStore.getState().logout()).rejects.toThrow("offline");
+    expect(useAuthStore.getState().user).toEqual(user);
   });
 
-  it("login stores tokens and sets authenticated", async () => {
+  it("confirmed logout clears cached data and local activity", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(ok(user)).mockResolvedValueOnce(ok({ logged_out: true }));
     const { useAuthStore } = await import("./authStore");
-    useAuthStore.getState().login("access1", "refresh1", 3600);
-    const state = useAuthStore.getState();
-    expect(state.isAuthenticated).toBe(true);
-    expect(state.accessToken).toBe("access1");
-    expect(state.refreshToken).toBe("refresh1");
-  });
-
-  it("login persists to localStorage", async () => {
-    const { useAuthStore } = await import("./authStore");
-    useAuthStore.getState().login("access2", "refresh2", 3600);
-    const raw = localStorage.getItem(STORAGE_KEY);
-    expect(raw).not.toBeNull();
-    const parsed = JSON.parse(raw!);
-    expect(parsed.accessToken).toBe("access2");
-    expect(parsed.refreshToken).toBe("refresh2");
-  });
-
-  it("logout clears tokens and localStorage", async () => {
-    const { useAuthStore } = await import("./authStore");
-    useAuthStore.getState().login("a", "r", 3600);
-    useAuthStore.getState().logout();
-    const state = useAuthStore.getState();
-    expect(state.isAuthenticated).toBe(false);
-    expect(state.accessToken).toBeNull();
-    expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
-  });
-
-  it("logout clears the queryClient cache", async () => {
     const { queryClient } = await import("../services/queryClient");
-    const { useAuthStore } = await import("./authStore");
-
-    queryClient.setQueryData(["servers", "list"], [{ server_id: "srv-1", name: "Alpha" }]);
-    expect(queryClient.getQueryData(["servers", "list"])).toBeDefined();
-
-    useAuthStore.getState().login("a", "r", 3600);
-    useAuthStore.getState().logout();
-
-    expect(queryClient.getQueryData(["servers", "list"])).toBeUndefined();
-    expect(queryClient.getQueryCache().getAll().length).toBe(0);
-  });
-
-  it("setTokens updates tokens", async () => {
-    const { useAuthStore } = await import("./authStore");
-    useAuthStore.getState().setTokens("newA", "newR", 7200);
-    const state = useAuthStore.getState();
-    expect(state.accessToken).toBe("newA");
-    expect(state.refreshToken).toBe("newR");
-    expect(state.isAuthenticated).toBe(true);
-  });
-
-  it("getAccessToken returns current token", async () => {
-    const { useAuthStore } = await import("./authStore");
-    useAuthStore.getState().login("tok3", "rtok3", 3600);
-    expect(useAuthStore.getState().getAccessToken()).toBe("tok3");
-  });
-
-  it("handles corrupt localStorage gracefully", async () => {
-    localStorage.setItem(STORAGE_KEY, "not-json");
-    const { useAuthStore } = await import("./authStore");
-    const state = useAuthStore.getState();
-    expect(state.isAuthenticated).toBe(false);
-    expect(state.accessToken).toBeNull();
-  });
-
-  it("logout resets sharedAuthenticatedApi singleton so next call returns new instance", async () => {
-    const { useAuthStore } = await import("./authStore");
-    const { createAuthenticatedApi } = await import("../services/api");
-
-    const clientBefore = createAuthenticatedApi();
-    expect(createAuthenticatedApi()).toBe(clientBefore);
-
-    useAuthStore.getState().logout();
-
-    const clientAfter = createAuthenticatedApi();
-    expect(clientAfter).not.toBe(clientBefore);
-  });
-
-  it("logout clears activityStore and provisionProgressStore (F095)", async () => {
-    const { useAuthStore } = await import("./authStore");
     const { useActivityStore } = await import("./activityStore");
-    const { useProvisionProgressStore } = await import("./provisionProgressStore");
+    await useAuthStore.getState().hydrateAuth();
+    queryClient.setQueryData(["servers", "list"], [{ server_id: "srv-1" }]);
+    useActivityStore.getState().addEvent({ event_type: "ServerStartedEvent", server_id: "srv-1", timestamp: Date.now() });
+    await useAuthStore.getState().logout();
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+    expect(queryClient.getQueryData(["servers", "list"])).toBeUndefined();
+    expect(useActivityStore.getState().events).toEqual([]);
+  });
 
-    useActivityStore.getState().addEvent({
-      event_type: "ServerStartedEvent",
-      server_id: "srv-1",
-      timestamp: Date.now(),
-    });
-    expect(useActivityStore.getState().events.length).toBe(1);
+  it("does not restore a session from a probe that completes after cross-tab logout", async () => {
+    let settle!: (response: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise((resolve) => { settle = resolve; }));
+    const { useAuthStore } = await import("./authStore");
+    const hydrate = useAuthStore.getState().hydrateAuth();
+    remoteSignal("logout", "next-session-revision");
+    settle(ok(user));
+    expect(await hydrate).toBe(false);
+    expect(useAuthStore.getState()).toMatchObject({ authStatus: "anonymous", user: null });
+  });
 
-    useProvisionProgressStore.getState().setProgress("srv-1", {
-      stage: "downloading",
-      percent: 50,
-      message: "Downloading forge...",
-      timestamp: Date.now(),
-    });
-    expect(useProvisionProgressStore.getState().progress.size).toBe(1);
-
-    useAuthStore.getState().logout();
-
-    expect(useActivityStore.getState().events.length).toBe(0);
-    expect(useProvisionProgressStore.getState().progress.size).toBe(0);
+  it("rejects a late sign-in after a newer cross-tab logout", async () => {
+    let settle!: (response: Response) => void;
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(ok({ authenticated: true }))
+      .mockImplementationOnce(() => new Promise((resolve) => { settle = resolve; }));
+    const { useAuthStore } = await import("./authStore");
+    const login = useAuthStore.getState().login({ username: "owner", password: "local-test" });
+    const outcome = expect(login).rejects.toThrow("Session changed");
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    remoteSignal("logout", "logout-after-probe");
+    settle(ok(user));
+    await outcome;
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
   });
 });

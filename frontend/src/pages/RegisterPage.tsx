@@ -1,8 +1,7 @@
 import { useState, useMemo, type FormEvent } from "react";
-import { useNavigate, useSearchParams, Link } from "react-router-dom";
+import { Navigate, useNavigate, useSearchParams, Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { createApiClient } from "@/services/api";
-import { useAuthStore } from "@/stores/authStore";
 import { BrandLogo } from "@/components/brand/BrandLogo";
 import { VoxelBanner } from "@/components/brand/VoxelBanner";
 
@@ -10,13 +9,11 @@ function extractInviteToken(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "";
 
-  const pathMatch = trimmed.match(/\/invite\/([^/?#]+)/i);
-  if (pathMatch?.[1]) {
-    try {
-      return decodeURIComponent(pathMatch[1]).trim();
-    } catch {
-      return pathMatch[1].trim();
-    }
+  const hashIndex = trimmed.indexOf("#");
+  if (hashIndex !== -1) {
+    const hashParams = new URLSearchParams(trimmed.slice(hashIndex + 1));
+    const hashToken = hashParams.get("token")?.trim();
+    if (hashToken) return hashToken;
   }
 
   const queryMatch = trimmed.match(/[?&]token=([^&#]+)/i);
@@ -32,13 +29,12 @@ function extractInviteToken(raw: string): string {
 }
 
 export function RegisterPage() {
-  const api = useMemo(() => createApiClient(window.location.origin, () => null), []);
+  const api = useMemo(() => createApiClient(window.location.origin), []);
   const [searchParams] = useSearchParams();
   const tokenFromUrl = searchParams.get("token") || "";
   const initialToken = extractInviteToken(tokenFromUrl);
 
   const navigate = useNavigate();
-  const login = useAuthStore((s) => s.login);
 
   const { data: systemStatus, isLoading: statusLoading } = useQuery({
     queryKey: ["systemStatus"],
@@ -122,15 +118,14 @@ export function RegisterPage() {
       const verifiedTok = activeVerifyToken || extractInviteToken(inviteToken);
       if (tokenVerified && verifiedTok) {
         // Token invitation registration
-        const res = await api.acceptInvite({
+        await api.acceptInvite({
           token: verifiedTok,
           username: trimmedUsername,
           display_name: trimmedUsername,
           password,
           ...(verifiedEmail ? { email: verifiedEmail } : {}),
         });
-        login(res.access_token, res.refresh_token, res.expires_in);
-        navigate("/");
+        navigate("/login?registered=1", { replace: true });
       } else {
         // Standard LOCAL registration
         await api.createUser({
@@ -138,7 +133,7 @@ export function RegisterPage() {
           display_name: trimmedUsername,
           password,
         });
-        navigate("/login?registered=1");
+        navigate("/login?registered=1", { replace: true });
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Registration failed";
@@ -154,6 +149,9 @@ export function RegisterPage() {
         <p className="text-sm text-text-muted">Loading registration status...</p>
       </div>
     );
+  }
+  if (systemStatus?.deployment_profile === "local" && !systemStatus.initialized) {
+    return <Navigate to="/setup" replace />;
   }
 
   return (
@@ -175,7 +173,7 @@ export function RegisterPage() {
           </h2>
 
           {displayError && (
-            <div className="px-3 py-2 text-sm text-status-danger bg-status-danger/10 border border-status-danger/20 rounded-lg">
+            <div role="alert" className="px-3 py-2 text-sm text-status-danger bg-status-danger/10 border border-status-danger/20 rounded-lg">
               {displayError}
             </div>
           )}

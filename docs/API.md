@@ -46,18 +46,12 @@
 
 ## Authentication
 
-Two Bearer token mechanisms are accepted via the `Authorization` header:
+Browser authentication uses host-only `HttpOnly; Secure; SameSite=Lax` cookies.
+`POST /api/v1/auth/login` accepts `remember_me` (default `false`). Login and refresh return nonsecret session metadata, not bearer credentials. Use the panel origin, `X-ONX-Intent: 1`, and an exact matching `Origin` for browser mutations. The cookie is session-only unless Remember Me is selected; the server enforces idle and absolute deadlines in both cases.
 
-```
-Authorization: Bearer <jwt>
-Authorization: Bearer <api_key>
-```
+Machine callers use `Authorization: Bearer onx_…` API keys, scoped to the presented key and live account. Keys are shown once at creation and stored hashed; `mcs_` keys must be reissued. The RS256 browser access token lives only in its cookie and is not accepted as an API bearer token.
 
-**JWTs** are RS256-signed (`alg: RS256`, `kid` header). Access tokens expire after 15 minutes (`exp: 900s`) and include `sub`, `roles`, `permissions`, and `scope` claims. Public keys are published at `GET /.well-known/jwks.json`. The RSA keypair is auto-generated on first boot unless `ONX_JWT_PRIVATE_KEY` / `ONX_JWT_PRIVATE_KEY_PATH` (or legacy `MCS_*`) are set (see [Environment Variables](DEPLOYMENT.md#environment-variables)).
-
-**API keys** are currently generated with `mcs_`; authentication accepts both `onx_` and `mcs_`. Keys are stored hashed, carry their own permissions, and are shown in plaintext only on creation. The planned first-public-release cutover is `onx_` only, with consistent enforcement of the presented credential's scopes. Do not treat that tightening as shipped.
-
-The current web UI persists access and refresh tokens in `localStorage` (`onx_auth`), not HttpOnly cookies. Scripts running in the panel origin can read them. Browser cookie sessions and short-lived WebSocket tickets are planned; the current interface still uses bearer tokens and the WebSocket query credential described below.
+Browser clients can list their own active sessions (`GET /api/v1/auth/sessions`), revoke one (`DELETE /api/v1/auth/sessions/{session_id}`), or revoke the others (`POST /api/v1/auth/sessions/revoke-others`). The list marks the current session explicitly. Successful bootstrap creates the Owner without signing in.
 
 ### Scope of authentication
 
@@ -81,15 +75,9 @@ The current web UI persists access and refresh tokens in `localStorage` (`onx_au
 
 #### Loopback auto-authentication (`local_zero_login`)
 
-When the `Authorization` header is omitted, `AuthMiddleware` resolves `local_zero_login` **only** when all of the following hold (`local_auth.py`):
+When no browser session or API key is presented, the `local` profile can resolve the passwordless Local Owner on a direct loopback HTTP connection. The peer and listener must be loopback, with one valid loopback `Host` on the verified listener port and no forwarding headers. Browser requests use `X-ONX-Intent: 1`; browser reads require same-origin Fetch Metadata, and mutations require exact `Origin`. An explicit host-private launcher/CLI capability can be required in Settings, without exposing it to the browser. See [Local capability operations](DEPLOYMENT.md#local-capability).
 
-- `deployment_profile == "local"`
-- Panel is bound to loopback (`127.0.0.1` / `::1`)
-- Request is a strict direct loopback request (loopback client IP, no proxy forwarding headers, loopback `Host` header)
-- No owner password is configured yet
-- Instance is uninitialized or in `LOCAL` access mode
-
-The WebSocket endpoint checks the same local eligibility when no token is supplied. Enabling external exposure or a non-loopback panel bind without an Owner password fails with `403 PASSWORD_REQUIRED_FOR_EXPOSURE`. See the [access and first-run matrix](DEPLOYMENT.md#access-and-first-run-matrix).
+Setting a password or changing the Local authority boundary revokes affected tickets and sockets. Managed panel exposure and non-loopback binding require an Owner password.
 
 <a id="authorization-model"></a>
 ### Authorization model (RBAC v2)
@@ -830,14 +818,13 @@ Defined directly on `FastAPI` in `backend/app/main.py`:
 
 | Method | Path | Auth / Contract |
 |---|---|---|
-| `WS` | `/ws` | JWT query parameter or eligible `local_zero_login`; externally enforced |
+| `POST` | `/api/v1/ws/ticket` | Same-origin browser session or proven Local Owner; returns one short-lived ticket |
+| `WS` | `/ws` | Exactly `onx.v1` and `ticket.<opaque>` offered as subprotocols; server selects `onx.v1` |
 
-- **Authentication:** Pass the access JWT as `/ws?token=<jwt>`. If omitted or empty, the endpoint attempts local auto-auth. If the caller is ineligible or the JWT is invalid or expired, the endpoint rejects the upgrade before accepting the socket.
-- **Transport:** Use `wss://` outside direct local development. The URL contains a credential: omit the query string or redact `token` in access logs and traces for `/ws`, including at the bundled Nginx proxy and application server. Don't log full upgrade URLs.
+- **Authentication:** Request a new ticket before each connection. It is single-use, valid for 30 seconds before admission, and bound to the exact Origin (scheme, host, port) and current session or Local authority. Do not put credentials in the URL or log subprotocol headers. Use WSS for remote panels.
 - **Framing:** Client sends text JSON; server sends binary UTF-8 JSON. The outgoing serializer limits payloads to 256 KiB.
 - **Limits:** 50 channel subscriptions and 50 messages per second per connection (`RATE_LIMITED` when exceeded).
-- **Token lifetime:** See [WebSocket token lifetime](architecture/SECURITY.md#websocket-token-lifetime) for JWT expiry, the no-`exp` fallback, and the local zero-login session window.
-- **Browser limitation:** The protocol supports in-band renewal, but the current web client disconnects on `auth_expired` and does not automatically renew or recover that socket merely because REST refresh succeeded. Ordinary transport closes are retried separately. Do not treat continuing REST requests as proof that console or operation streams are live.
+- **Lifetime:** Admission does not extend browser session idle time. The socket closes when access-cookie/session validity expires, including on quiet connections, and on revocation. Reconnect with a new ticket; operation status is recovered from REST, not from a guaranteed stream replay.
 
 ### Client → server messages
 
@@ -846,7 +833,6 @@ Defined directly on `FastAPI` in `backend/app/main.py`:
 | `ping` | `{}` | Keepalive; replies `pong` |
 | `subscribe` | `{"channels":["server:abc","metrics:abc"]}` | Subscribe to authorized channels |
 | `unsubscribe` | `{"channels":["metrics:abc"]}` | Unsubscribe |
-| `refresh_token` | `{"token":"<new-access-jwt>"}` | Update session with a fresh access JWT for the same user, not a REST refresh token |
 | `exec_input` | `{"target_type":"server","target_id":"abc","input":"..."}` | Send input to a server (default) or a test run (`target_type: "test"`). Requires console rights and, for tests, versioning rights |
 | `exec_resize` | `{"cols":120,"rows":40}` | No-op: replies `exec_resize_ack` with the dimensions (defaults `80` by `24`) but does not resize a PTY |
 
@@ -864,7 +850,6 @@ Unknown message types and invalid payloads return an `error` message (`UNKNOWN_T
 | `exec_result` | `{"target_id":"abc","target_type":"server","output":"...","exit_code":0}` | Success; failures are `error` frames |
 | `exec_resize_ack` | `{"cols":120,"rows":40}` | Echoed dimensions; no target ID |
 | `error` | `{"code":"PERMISSION_DENIED","message":"..."}` | Protocol or operation error |
-| `auth_expired` | `{}` | The authentication deadline passed; sent in response to a valid message other than `refresh_token` |
 
 `state` (`server_id`, `status`) and `metrics` (`server_id`, `tps`, `players`, `ram_mb`) are serializer-only formats. The live dispatcher sends `event` for state changes and `metrics_batch` for metrics samples; clients should not expect `state` or `metrics` on the wire.
 

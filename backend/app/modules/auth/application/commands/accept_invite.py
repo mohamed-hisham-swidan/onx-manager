@@ -2,21 +2,18 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from datetime import UTC, datetime, timedelta
 
-from app.core.authorization import compute_effective_global_permissions
+from app.api.errors import record_redacted_auth_audit
 from app.core.command_bus import Command, CommandHandler, CommandResult
 from app.core.event_bus import EventBus
 from app.core.exceptions import ConflictError, InvalidValueError
 from app.core.persistence.unit_of_work import UnitOfWork
-from app.core.security import hash_api_key, hash_password
+from app.core.security import hash_password
 from app.modules.auth.application.access_policy import (
     ensure_canonical_role,
     resolve_invite_policy,
 )
 from app.modules.auth.domain.aggregate import User
-from app.modules.auth.infrastructure.jwt import create_access_token, create_refresh_token
-from app.modules.auth.infrastructure.models import RefreshTokenModel
 from app.modules.auth.infrastructure.repository import SQLInvitationRepository, SQLUserRepository
 from app.modules.server.infrastructure.repository import SQLServerMembershipRepository
 from app.modules.shared.value_objects import EmailAddress, UserId, Username
@@ -28,6 +25,8 @@ class AcceptInviteCommand(Command):
     email: str | None = None
     password: str
     display_name: str | None = None
+    ip_address: str | None = None
+    user_agent: str | None = None
 
 
 class AcceptInviteHandler(CommandHandler[AcceptInviteCommand]):
@@ -37,7 +36,7 @@ class AcceptInviteHandler(CommandHandler[AcceptInviteCommand]):
     async def handle(self, command: AcceptInviteCommand) -> CommandResult:
         if len(command.password) < 8:
             raise InvalidValueError(
-                "password", "too short", "Password must be at least 8 characters"
+                "password", "[redacted]", "Password must be at least 8 characters"
             )
 
         raw_username = (command.username or command.email or "").strip()
@@ -54,14 +53,21 @@ class AcceptInviteHandler(CommandHandler[AcceptInviteCommand]):
             except ValueError as e:
                 raise InvalidValueError("email", raw_email, str(e)) from e
 
-        token_hash = hashlib.sha256(command.token.encode("utf-8")).hexdigest()
+        raw_token = (command.token or "").strip()
+        if not raw_token:
+            raise InvalidValueError(
+                "token", "[redacted]", "Invalid, expired, or revoked invitation token"
+            )
+
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
         async with UnitOfWork(self._event_bus) as uow:
             invite_repo = SQLInvitationRepository(uow.session)
-            invitation = await invite_repo.get_by_token_hash(token_hash)
-            if invitation is None or not invitation.is_valid:
+            # First write by token digest acquires the SQLite writer lock before any read snapshot.
+            invitation = await invite_repo.atomic_consume_by_token_hash(token_hash)
+            if invitation is None:
                 raise InvalidValueError(
-                    "token", command.token, "Invalid, expired, or revoked invitation token"
+                    "token", "[redacted]", "Invalid, expired, or revoked invitation token"
                 )
 
             if invitation.email:
@@ -69,15 +75,9 @@ class AcceptInviteHandler(CommandHandler[AcceptInviteCommand]):
                 if effective_email.lower() != invitation.email.lower():
                     raise InvalidValueError(
                         "email",
-                        command.email,
+                        "[redacted]",
                         "Invitation email does not match token destination",
                     )
-
-            consumed = await invite_repo.atomic_consume(invitation.invitation_id)
-            if not consumed:
-                raise InvalidValueError(
-                    "token", command.token, "Invitation token could not be consumed"
-                )
 
             user_repo = SQLUserRepository(uow.session)
             if await user_repo.get_by_username(str(username_vo)):
@@ -119,33 +119,35 @@ class AcceptInviteHandler(CommandHandler[AcceptInviteCommand]):
             for event in user.collect_events():
                 uow.add_event(event)
 
-            user_perms = compute_effective_global_permissions(
-                target_role, denied_permissions=denied_caps
+            await record_redacted_auth_audit(
+                uow.session,
+                action="auth.invite.accepted",
+                actor_type="user",
+                actor_id=str(user.user_id),
+                resource_type="invitation",
+                resource_id=invitation.invitation_id,
+                outcome="success",
+                ip_address=command.ip_address,
+                user_agent=command.user_agent,
+                metadata={
+                    "username": user.username,
+                    "role": target_role,
+                    "server_count": len(server_ids),
+                    "use_count": invitation.use_count,
+                    "max_uses": invitation.max_uses,
+                },
             )
-            scope = ",".join(user_perms)
-            access_token = create_access_token(
-                user_id=str(user.user_id),
-                roles=[target_role],
-                permissions=user_perms,
-                scope=scope,
-            )
-            refresh_token = create_refresh_token()
-            rt_model = RefreshTokenModel(
-                user_id=str(user.user_id),
-                token_hash=hash_api_key(refresh_token),
-                expires_at=datetime.now(UTC) + timedelta(days=7),
-            )
-            uow.session.add(rt_model)
 
             await uow.commit()
 
         return CommandResult(
             success=True,
             data={
+                "success": True,
+                "message": "Invitation accepted successfully. Please sign in.",
                 "user_id": str(user.user_id),
-                "access_token": access_token,
-                "refresh_token": refresh_token,
-                "token_type": "bearer",
-                "expires_in": 900,
+                "username": user.username,
+                "display_name": user.display_name,
+                "requires_login": True,
             },
         )

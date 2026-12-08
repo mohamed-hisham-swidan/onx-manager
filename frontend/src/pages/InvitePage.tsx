@@ -1,16 +1,19 @@
 import { useState, useMemo, type FormEvent } from "react";
-import { useParams, useNavigate, Link } from "react-router-dom";
+import { useLocation, useNavigate, Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { createApiClient } from "@/services/api";
+import { BrandLogo } from "@/components/brand/BrandLogo";
 import { Icon } from "@/components/ui/Icon";
-import { useAuthStore } from "@/stores/authStore";
 import { parseServerDate } from "@/server_manager/utils/format";
 
 export function InvitePage() {
-  const { token = "" } = useParams<{ token: string }>();
+  const location = useLocation();
+  const token = useMemo(() => {
+    const rawHash = location.hash.startsWith("#") ? location.hash.slice(1) : location.hash;
+    return new URLSearchParams(rawHash).get("token")?.trim() ?? "";
+  }, [location.hash]);
   const navigate = useNavigate();
-  const login = useAuthStore((s) => s.login);
-  const api = useMemo(() => createApiClient(window.location.origin, () => null), []);
+  const api = useMemo(() => createApiClient(window.location.origin), []);
 
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -20,11 +23,11 @@ export function InvitePage() {
   const [submitError, setSubmitError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  const { data: inviteStatus, isLoading, isError, error } = useQuery({
+  const { data: inviteStatus, isFetching, isError, refetch } = useQuery({
     queryKey: ["verifyInvite", token],
     queryFn: () => api.verifyInvite(token),
     enabled: Boolean(token),
-    retry: 1,
+    retry: false,
   });
 
   const boundEmail = inviteStatus?.valid && inviteStatus.email ? inviteStatus.email : "";
@@ -51,7 +54,7 @@ export function InvitePage() {
 
     setSubmitting(true);
     try {
-      const res = await api.acceptInvite({
+      await api.acceptInvite({
         token,
         username: trimmedUsername,
         display_name: trimmedUsername,
@@ -59,8 +62,7 @@ export function InvitePage() {
         ...(boundEmail ? { email: boundEmail } : {}),
       });
 
-      login(res.access_token, res.refresh_token, res.expires_in);
-      navigate("/");
+      navigate("/login?registered=1", { replace: true });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to redeem invitation";
       setSubmitError(msg);
@@ -69,7 +71,7 @@ export function InvitePage() {
     }
   };
 
-  if (isLoading) {
+  if (isFetching && !inviteStatus?.valid) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-surface-page px-4">
         <div className="flex flex-col items-center gap-3">
@@ -88,12 +90,19 @@ export function InvitePage() {
             <Icon name="x" size={20} />
           </div>
           <h2 className="text-lg font-semibold text-text-primary">
-            Invalid or Expired Invitation
+            {isError ? "Unable to Verify Invitation" : "Invalid or Expired Invitation"}
           </h2>
-          <p className="text-xs text-text-muted">
-            {error instanceof Error ? error.message : "This invitation link is invalid, expired, revoked, or has already reached its maximum usage count."}
+          <p role="alert" className="text-xs text-text-muted">
+            {isError
+              ? "The server could not verify this invitation. Try again."
+              : "This invitation link is invalid, expired, revoked, or has already reached its maximum usage count."}
           </p>
           <div className="pt-2 flex justify-center gap-3">
+            {isError && (
+              <button type="button" onClick={() => void refetch()} className="px-4 py-2 rounded-lg border border-border-default text-xs font-medium text-text-primary">
+                Retry
+              </button>
+            )}
             <Link
               to="/login"
               className="px-4 py-2 bg-accent-primary hover:bg-accent-hover text-accent-contrast-text text-xs font-medium rounded-lg transition-colors"
@@ -110,8 +119,8 @@ export function InvitePage() {
     <div className="min-h-screen flex items-center justify-center bg-surface-page px-4 py-8">
       <div className="w-full max-w-md">
         <div className="text-center mb-6">
-          <h1 className="text-2xl font-bold text-text-primary">
-            onx-manager
+          <h1 className="flex justify-center">
+            <BrandLogo variant="full" size="md" />
           </h1>
           <p className="text-sm text-text-muted mt-1">
             Redeem Invitation

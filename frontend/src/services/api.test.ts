@@ -18,7 +18,7 @@ describe("createApiClient", () => {
 
   beforeEach(() => {
     vi.stubGlobal("fetch", vi.fn());
-    api = createApiClient("http://localhost:8000", () => null);
+    api = createApiClient("http://localhost:8000");
   });
 
   afterEach(() => {
@@ -34,7 +34,7 @@ describe("createApiClient", () => {
   });
 
   it("login sends POST with body", async () => {
-    const resp = { access_token: "tok", refresh_token: "rtok", token_type: "bearer", expires_in: 3600 };
+    const resp = { authenticated: true };
     vi.mocked(fetch).mockImplementationOnce(mockFetch(resp));
     const result = await api.login({ username: "admin", password: "secret" });
 
@@ -45,7 +45,7 @@ describe("createApiClient", () => {
         body: JSON.stringify({ username: "admin", password: "secret" }),
       }),
     );
-    expect(result.access_token).toBe("tok");
+    expect(result.authenticated).toBe(true);
   });
 
   it("configureCredentials sends POST to /api/v1/setup/credentials", async () => {
@@ -54,10 +54,7 @@ describe("createApiClient", () => {
       message: "ok",
       user_id: "local-admin",
       username: "admin",
-      access_token: "tok",
-      refresh_token: "rtok",
-      token_type: "bearer",
-      expires_in: 900,
+      requires_login: true,
     };
     vi.mocked(fetch).mockImplementationOnce(mockFetch(resp));
     const result = await api.configureCredentials({
@@ -80,17 +77,28 @@ describe("createApiClient", () => {
     expect(result.username).toBe("admin");
   });
 
-  it("injects authorization header when token available", async () => {
-    api = createApiClient("http://localhost:8000", () => "my-token");
-    vi.mocked(fetch).mockImplementationOnce(mockFetch({ status: "ok", version: "", database: "", uptime_seconds: null }));
+  it("sends same-origin session intent without an Authorization header", async () => {
+    api = createApiClient(window.location.origin);
+    vi.mocked(fetch).mockImplementationOnce(mockFetch({ status: "ok" }));
     await api.health();
+    const request = vi.mocked(fetch).mock.calls[0][1];
+    const headers = new Headers(request?.headers);
+    expect(request?.credentials).toBe("same-origin");
+    expect(headers.get("X-ONX-Intent")).toBe("1");
+    expect(headers.has("Authorization")).toBe(false);
+  });
 
-    expect(fetch).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.objectContaining({
-        headers: expect.objectContaining({ Authorization: "Bearer my-token" }),
-      }),
-    );
+  it("does not expose a stale successful body after another session signs in", async () => {
+    let generation = 1;
+    const client = createApiClient(window.location.origin, {
+      getSessionSnapshot: () => ({ userId: "same-account", generation }),
+    });
+    vi.mocked(fetch).mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => { generation++; return [{ server_id: "previous-session-server" }]; },
+    } as Response);
+    await expect(client.listServers()).rejects.toMatchObject({ code: "SESSION_CHANGED" });
   });
 
   it("listServers sends GET with no body", async () => {
@@ -306,75 +314,31 @@ describe("createApiClient", () => {
     expect(client1).toBe(client2);
   });
 
-  it("concurrent 401s on shared client execute only ONE refresh call and all succeed", async () => {
-    let token = "expired-token";
-    const onRefresh = vi.fn(async () => {
-      token = "fresh-token";
-      return { accessToken: "fresh-token", refreshToken: "fresh-refresh", expiresIn: 3600 };
+  it("coalesces concurrent 401s into one refresh before retrying safe reads", async () => {
+    let refreshed = false;
+    const onUnauthorized = vi.fn(async () => {
+      await Promise.resolve();
+      refreshed = true;
+      return true;
     });
-
-    const client = createApiClient(
-      "http://localhost:8000",
-      () => token,
-      onRefresh,
-      () => false, // disable proactive to specifically test concurrent 401 reactive refresh
+    const client = createApiClient(window.location.origin, { onUnauthorized });
+    vi.mocked(fetch).mockImplementation(async () =>
+      Response.json(refreshed ? { status: "ok" } : { detail: "Unauthorized" }, {
+        status: refreshed ? 200 : 401,
+      }),
     );
-
-    // Mock responses: initial calls return 401, retry calls return 200
-    vi.mocked(fetch).mockImplementation(async (_url, init) => {
-      const auth = (init?.headers as Record<string, string>)?.Authorization;
-      if (auth === "Bearer fresh-token") {
-        return {
-          status: 200,
-          ok: true,
-          json: async () => ({ status: "ok" }),
-        } as Response;
-      }
-      return {
-        status: 401,
-        ok: false,
-        json: async () => ({ detail: "Unauthorized" }),
-      } as Response;
-    });
-
-    const [res1, res2] = await Promise.all([
-      client.health(),
-      client.health(),
-    ]);
-
-    expect(onRefresh).toHaveBeenCalledTimes(1);
-    expect(res1).toEqual({ status: "ok" });
-    expect(res2).toEqual({ status: "ok" });
+    const results = await Promise.all([client.health(), client.health()]);
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(results).toEqual([{ status: "ok" }, { status: "ok" }]);
   });
 
-  it("proactive refresh triggers before request when token is expired/near-expiry", async () => {
-    let token: string | null = "stale-token";
-    const onRefresh = vi.fn(async () => {
-      token = "fresh-proactive-token";
-      return { accessToken: "fresh-proactive-token", refreshToken: "new-rt", expiresIn: 3600 };
-    });
-
-    // Custom isTokenExpiring returns true to simulate expired/near-expiry token
-    const client = createApiClient(
-      "http://localhost:8000",
-      () => token,
-      onRefresh,
-      () => true,
-    );
-
-    vi.mocked(fetch).mockImplementation(async (_url, init) => {
-      const auth = (init?.headers as Record<string, string>)?.Authorization;
-      expect(auth).toBe("Bearer fresh-proactive-token");
-      return {
-        status: 200,
-        ok: true,
-        json: async () => ({ status: "ok" }),
-      } as Response;
-    });
-
-    const res = await client.health();
-    expect(onRefresh).toHaveBeenCalledTimes(1);
-    expect(res).toEqual({ status: "ok" });
+  it("does not replay a mutation after a 401", async () => {
+    const onUnauthorized = vi.fn(async () => true);
+    const client = createApiClient(window.location.origin, { onUnauthorized });
+    vi.mocked(fetch).mockImplementationOnce(mockFetch({ detail: "Unauthorized" }, 401));
+    await expect(client.deleteServer("s1")).rejects.toMatchObject({ status: 401 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(onUnauthorized).not.toHaveBeenCalled();
   });
 
   it("formats FastAPI 422 validation error array into a readable message", async () => {

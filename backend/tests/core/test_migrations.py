@@ -235,6 +235,128 @@ def test_migration_b1e2100000035_rbac_v2_roundtrip_and_backfill(tmp_path: Path) 
         }
 
 
+@pytest.mark.no_isolated_db
+def test_migration_b1e2100000036_browser_sessions_and_retention_anchor_roundtrip(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "mig_36.db"
+    cfg = make_alembic_cfg(db_path)
+
+    command.upgrade(cfg, "b1e2100000035")
+    now = "2026-12-08T10:00:00"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO users (id, username, email, password_hash, display_name, is_active, "
+            "denied_permissions, all_servers_access, created_at, updated_at) "
+            "VALUES ('u-36', 'sessowner', 'sess@example.com', 'h', 'Sess Owner', 1, '[]', 1, ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO refresh_tokens (user_id, token_hash, expires_at, is_revoked, "
+            "created_at, updated_at) VALUES ('u-36', 'legacy-unscoped-hash', ?, 0, ?, ?)",
+            ("2026-12-20T10:00:00", now, now),
+        )
+        conn.commit()
+
+    command.upgrade(cfg, "b1e2100000036")
+    engine, insp = _sync_inspect(db_path)
+    try:
+        tables = set(insp.get_table_names())
+        assert {"auth_sessions", "audit_retention_anchor"} <= tables
+
+        session_cols = {c["name"] for c in insp.get_columns("auth_sessions")}
+        assert {
+            "id",
+            "user_id",
+            "remember_me",
+            "last_activity_at",
+            "idle_expires_at",
+            "absolute_expires_at",
+            "revoked_at",
+            "device_label",
+        } <= session_cols
+        session_indexes = {i["name"] for i in insp.get_indexes("auth_sessions")}
+        assert "ix_auth_sessions_user_id" in session_indexes
+
+        rt_cols = {c["name"] for c in insp.get_columns("refresh_tokens")}
+        assert {"session_id", "consumed_at", "replaces_token_id"} <= rt_cols
+        rt_indexes = {i["name"] for i in insp.get_indexes("refresh_tokens")}
+        assert {"ix_refresh_tokens_session_id", "ix_refresh_tokens_replaces_token_id"} <= rt_indexes
+        rt_fks = {fk["name"] for fk in insp.get_foreign_keys("refresh_tokens")}
+        assert {"fk_refresh_tokens_session_id", "fk_refresh_tokens_replaces_token_id"} <= rt_fks
+
+        # Singleton check constraint on audit_retention_anchor (id = 1 only)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO audit_retention_anchor "
+                    "(id, last_pruned_audit_id, last_pruned_hash, pruned_row_count, "
+                    "created_at, updated_at) VALUES (1, 10, :h, 10, :t, :t)"
+                ),
+                {"h": "a" * 64, "t": now},
+            )
+        with pytest.raises(IntegrityError), engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO audit_retention_anchor "
+                    "(id, last_pruned_audit_id, last_pruned_hash, pruned_row_count, "
+                    "created_at, updated_at) VALUES (2, 11, :h, 1, :t, :t)"
+                ),
+                {"h": "b" * 64, "t": now},
+            )
+
+        # Insert a browser session and session-bound refresh token with lineage
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO auth_sessions "
+                    "(id, user_id, remember_me, last_activity_at, idle_expires_at, "
+                    "absolute_expires_at, created_at, updated_at) "
+                    "VALUES ('sess-1', 'u-36', 0, :t, :t, :t, :t, :t)"
+                ),
+                {"t": now},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO refresh_tokens "
+                    "(user_id, session_id, token_hash, expires_at, is_revoked, consumed_at, "
+                    "created_at, updated_at) "
+                    "VALUES ('u-36', 'sess-1', 'browser-sess-hash', :t, 0, :t, :t, :t)"
+                ),
+                {"t": now},
+            )
+    finally:
+        engine.dispose()
+
+    # Downgrade drops new tables/columns and MUST delete browser-session credentials
+    command.downgrade(cfg, "b1e2100000035")
+    with sqlite3.connect(db_path) as conn:
+        tables_down = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert "auth_sessions" not in tables_down
+        assert "audit_retention_anchor" not in tables_down
+        rt_cols_down = {
+            row[1] for row in conn.execute("PRAGMA table_info(refresh_tokens)").fetchall()
+        }
+        assert "session_id" not in rt_cols_down
+        assert "consumed_at" not in rt_cols_down
+        assert "replaces_token_id" not in rt_cols_down
+        remaining_hashes = {
+            r[0] for r in conn.execute("SELECT token_hash FROM refresh_tokens").fetchall()
+        }
+        assert "browser-sess-hash" not in remaining_hashes
+        assert "legacy-unscoped-hash" in remaining_hashes
+
+    # Re-upgrade to head succeeds cleanly
+    command.upgrade(cfg, "head")
+    with sqlite3.connect(db_path) as conn:
+        tables_up = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert {"auth_sessions", "audit_retention_anchor"} <= tables_up
+
+
 # ── Head schema integrity, constraints, cascades, and behavioral migrations ─
 
 
@@ -265,6 +387,8 @@ def test_alembic_head_schema_constraints_and_cascades(tmp_path: Path) -> None:
             "server_upgrades",
             "loader_env_cache_entries",
             "panel_integration_secrets",
+            "auth_sessions",
+            "audit_retention_anchor",
         } <= tables
 
         # Partial unique index on active (terminal=0) refresh_journals per server

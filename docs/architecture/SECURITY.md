@@ -29,25 +29,13 @@ signing key instead of silently rotating it. Key material is never logged.
 
 ### Token Format
 
-| Token | TTL | Storage | Notes |
-|---|---|---|---|
-| Access token | 15 minutes | Persisted in the frontend `authStore` (localStorage key `onx_auth`) | Short-lived, stateless |
-| Refresh token | 7 days | Returned in the login body and stored in the frontend `authStore`; DB keeps `token_hash`, `expires_at`, `is_revoked`, and `revoked_at` | Individually revocable, rotated on use |
+The host-only browser access cookie expires after 15 minutes. The host-only refresh cookie is restricted to `/api/v1/auth`. Both are `Secure; HttpOnly; SameSite=Lax`; neither appears in JSON or JavaScript storage.
 
-Both browser tokens are accessible to JavaScript in the panel origin. No HttpOnly cookie is used; XSS can expose either token.
-
-### Refresh Token Rotation
-
-- Opaque 48-byte random tokens stored as SHA-256 hash in the database
-- Each refresh operation revokes the old token and issues a new one
-- Logout revokes only the matching refresh row for the authenticated user; it does not revoke access JWTs or follow successors.
-- Refresh without a valid token returns HTTP 401
-- Each replacement has a new seven-day expiry; there is no session family, absolute cap or family-level reuse detection.
+The server stores refresh credential digests and consumes each refresh once in a database transaction. Reuse revokes the session family. Tabs serialize rotation with a same-origin browser lock and share only nonsecret change signals.
 
 ### API Keys
 
-- Generation prefix: `mcs_` (`generate_api_key()` in `backend/app/core/security.py`)
-- Authentication accepts `onx_` and `mcs_` today. D18 schedules an `onx_`-only cutover in Wave 1, without API-key prefix compatibility.
+- Generation and authentication use only the `onx_` prefix. Reissue legacy keys rather than converting them to browser sessions.
 - Storage: SHA-256 hash via `hash_api_key()` (`backend/app/core/security.py`) — **unsalted** (not currently salted or peppered)
 - Display: Shown once at creation, never retrievable afterward
 
@@ -55,28 +43,12 @@ Both browser tokens are accessible to JavaScript in the panel origin. No HttpOnl
 
 The four documentation paths are public contract entries. Runtime visibility is a separate check:
 
-- `/docs`, `/docs/oauth2-redirect`, `/redoc`, and `/openapi.json` return **404**
-  when `debug` is off **and** either `ONX_DEPLOYMENT_PROFILE=vps` or the request
-  is not a direct loopback caller. Otherwise they pass through without auth.
-- `/metrics` bypasses auth only for direct loopback callers. Non-loopback
-  callers must authenticate and hold `owner` or `admin`; anyone else gets
-  `403 PERMISSION_DENIED`. A direct loopback request is one whose socket address
-  is loopback and which carries no proxy forwarding headers
-  (`backend/app/api/v1/middleware/auth.py`).
-- The bundled Compose Nginx proxy on port 80 independently blocks `/docs`, `/docs/oauth2-redirect`, `/redoc`, `/openapi.json`, and `/metrics`. Compose publishes direct backend port `8000` on `0.0.0.0` by default, so these proxy rules do not protect direct requests. Firewall the backend port or publish it on loopback only to prevent remote requests from bypassing Nginx.
+- `/docs`, `/docs/oauth2-redirect`, `/redoc`, `/openapi.json`, and `/metrics` are not public on VPS, including in debug mode.
+- On Local, docs require direct loopback and metrics require direct loopback or an authenticated Owner/admin. The bundled Compose frontend blocks these endpoints.
 
 ### Login Flow
 
-```
-1. Client sends `username` or `email` plus password to `/api/v1/auth/login`. A nonempty `username` wins; the chosen identifier is looked up as a username before email. The web UI posts `username` even for email input.
-2. Server validates credentials (Argon2id password verification)
-3. Server generates access token (RS256, 15 min TTL)
-4. Server generates opaque refresh token, stores SHA-256 hash in DB
-5. Returns access + refresh tokens in the response body for browser storage.
-6. Client uses access token for API calls (Authorization: Bearer <token>)
-7. On expiration, client calls /auth/refresh sending the refresh token in the JSON body
-8. Server rotates refresh token, issues new access token
-```
+`POST /api/v1/auth/login` validates the identifier and password and sets the cookies if the exact browser Origin and intent proof match. Sign-in returns nonsecret session metadata. `POST /api/v1/auth/refresh` rotates cookies, without extending the session idle deadline. A successful remote bootstrap goes to sign-in; it does not set session cookies.
 
 ---
 
@@ -214,13 +186,7 @@ lifecycle status is `ACTIVE` / `USED` / `REVOKED` / `EXPIRED`.
 
 ### Local zero-login & exposure gate
 
-When the `local` profile is bound to loopback and no Owner password is set, setup status reports `local_zero_login`. The HTTP middleware and WebSocket endpoint only grant local auto-auth when the instance is uninitialized or in `LOCAL` access mode and the request is strictly loopback:
-
-- the client socket address is a loopback IP literal (`127.0.0.0/8` or `::1`);
-- none of the checked forwarding headers are present (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`, `X-Client-IP`);
-- a supplied nonblank `Host` must target loopback (DNS-rebinding defense).
-
-The resolver also denies a configured Owner password or known enabled panel exposure. It does not validate the browser's `Origin`, treats a missing/blank `Host` as acceptable, and tolerates an operational error querying exposure state. CORS is not an authorization check for ambient local access or WebSocket upgrades. Product-managed exposure and non-loopback bind setting changes require a local Owner password (`403 PASSWORD_REQUIRED_FOR_EXPOSURE`); this does not police external proxies, firewall changes or independently started listeners. See [ADR-0013](../decisions/0013-local-zero-login-and-exposure-gate.md) for the D12 target.
+When the `local` profile is bound only to loopback and no Owner password or external exposure is configured, the panel supports passwordless Local Owner access. It verifies one valid loopback Host at the active port, direct loopback peer, no proxy headers, and browser Origin/intent or explicit native capability proof. Opt-in capability enforcement, rotation, and recovery are documented in [Local capability operations](../DEPLOYMENT.md#local-capability). Managed exposure and non-loopback binds require an Owner password.
 
 ### One-time setup token
 
@@ -234,7 +200,7 @@ Scoped authorization uses the live `ServerModel.owner_id` and `ServerMembershipM
 
 ### WebSocket channel authorization
 
-The handshake authenticates before accepting a socket. It takes an access JWT from `/ws?token=…`, or uses local zero-login for eligible tokenless requests. Use WSS for remote access, and omit query strings or redact `token` from `/ws` logs and traces, including at Nginx and the application server.
+The backend consumes a single-use, 30-second opaque ticket presented in the WebSocket subprotocol list alongside `onx.v1`. Admission uses exact Origin and live session or Local authority. No cookie JWT or ticket is accepted in the URL. Remote panels use WSS.
 
 At subscription, authorization refreshes the live user, server memberships, and ownership (`owner_id`). `server:{id}` and `metrics:{id}` require server `view`; `server:{id}:console` requires `console.view`. Instance admins and Owners may use valid wildcard streams (`operation:*` requires admin authority, `admin:full`); server-level ownership alone is not enough. For non-admin/Owner callers, `operation:{id}` must resolve to an operation targeting a server on which the caller has `view`. See [WebSocket channels](../API.md#channels) for the complete rules.
 
@@ -242,10 +208,9 @@ The live admin/Owner predicate also recognizes a loaded legacy `global.servers.m
 
 ### WebSocket token lifetime
 
-- The access JWT's `exp` sets the connection's authentication deadline. Standard access JWTs expire 15 minutes after issuance, not 15 minutes after connection. A JWT without `exp` uses a one-hour fallback from connection or token refresh.
-- An eligible tokenless `local_zero_login` connection uses a 365-day session window.
-- Clients can send `refresh_token` with a fresh access JWT for the same user to update the deadline; the message does not accept the opaque REST refresh token.
-- Expired connections reject inbound non-refresh messages but existing console broadcasts do not independently enforce this deadline. The frontend disconnects on `auth_expired` and does not currently forward ordinary HTTP token rotation to its existing socket.
+- Browser socket deadline is the earliest of the access-cookie, idle, and absolute deadlines. No traffic is required to close an expired connection.
+- Subscription and outbound authority are checked. Slow recipients are bounded and can be disconnected without delaying healthy delivery.
+- Logout, deactivation, and relevant Local or privilege changes invalidate affected connections and tickets. A reconnect starts with a new ticket; REST, not socket history, is authoritative for operation state. Run one backend worker.
 
 ---
 
@@ -344,34 +309,21 @@ There are no `X-RateLimit-*` headers. On exceeding the limit the middleware retu
 
 ## Session Management
 
-### Session Tokens
+### Browser session limits
 
-- No durable device/session-family record or user-facing remembered-device controls
-- Refresh tokens are stored as SHA-256 hashes in the database
-- Rotated on each refresh — old token is revoked, new token is issued
-- Not bound to a user agent or IP: the `refresh_tokens` table stores `token_hash`, `expires_at`, `user_id`, `is_revoked`, and `revoked_at` (IP/user-agent fields exist only on `audit_log`, for a different purpose)
-
-### Revocation
-
-| Mechanism | Scope | Method |
+| Browser choice | Idle limit | Absolute limit |
 |---|---|---|
-| User logout | Supplied refresh credential | Revokes the matching unrevoked hash owned by the caller; existing JWTs can survive until expiry |
-| Account deactivation | Account, API keys and connected sockets | Blocks normal JWT/refresh use while inactive, revokes API keys and disconnects sockets; outstanding refresh rows are not revoked |
-| Token rotation | Single refresh | Revokes the old token and issues a replacement |
+| Default (session-only cookies) | 12 hours | 24 hours |
+| Remember Me | 14 days | 30 days |
 
-There is no shipped administrator force-logout endpoint. Reactivating an account can make an otherwise valid refresh row usable again. Asynchronous rotation can race logout because logout targets the presented row, not its successor.
+Background reads, socket pings, ticket minting, focus and renewal do not extend idle time. Authorized meaningful mutations can extend idle time but not the absolute deadline.
 
-### Inactive Session Cleanup
+Logout and session revocation invalidate the durable session including current access-cookie authority. Password changes and deactivation revoke affected sessions; later reactivation does not restore them. Users can inspect and revoke their own sessions from **Settings → Sessions & Devices**.
 
-- Expired and revoked refresh tokens (`expires_at < now` or `is_revoked = 1`) are pruned automatically by `run_cleanup_task` (`backend/app/tasks/definitions/cleanup_task.py`), which is registered and scheduled idempotently on startup via `ensure_cleanup_cron_job()` (`backend/app/main.py`) as the daily cron job `system_cleanup_daily` (`interval:86400s`, `cleanup_refresh_tokens: True`)
+### Other v0.1.1 targets
 
-### Accepted v0.1.1 targets — pending implementation
-
-- **D11/D12:** Canonical HTTPS and private API ingress ([ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md)); enforce exact loopback Host/Origin and browser intent independently of native credentials, and close stale local sockets when the boundary changes ([ADR-0013](../decisions/0013-local-zero-login-and-exposure-gate.md)).
-- **D13/D15/D16 (Wave 1):** Secure HttpOnly cookie sessions, opt-in Remember Me, idle and absolute limits, CSRF proof, coordinated rotation and revocation; one-use, 30-second WebSocket tickets with exact Origin and outbound authorization; bootstrap completes on Login without issuing a browser session. Administrative revocation is planned as part of account deactivation, not currently available as a force-logout action. See [ADR-0022](../decisions/0022-cookie-sessions-csrf-and-ws-tickets.md).
 - **D14 (Waves 0/1):** Isolated Electron launcher and panel profiles, coordinated connection intent and no certificate bypass ([ADR-0018](../decisions/0018-electron-desktop-shell-and-supervision.md)).
 - **D17 (post-v0.1.1):** [Passkeys and break-glass account recovery](../roadmap/v0.1.1.md#planned-for-future-releases-post-v011) need a stable RP origin, operator recovery, domain migration and tested authenticators/clients.
-- **D18 (Wave 1):** Check the presented credential's scope when issuing invites and on other restricted actions; restrict VPS docs and metrics, redact secrets, anchor the audit chain before pruning, and use only `onx_` API keys. See [ADR-0012](../decisions/0012-rbac-v2-and-http-ws-authorization.md).
 
 ---
 

@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
 const {
   LocalBackendManager,
+  classifyProbeError,
   findAvailablePort,
   hasLocalInstallation,
   probePanelEndpoint,
@@ -197,6 +198,79 @@ test("probePanelEndpoint validates live ONX status and reports offline errors", 
     const failResult = await probePanelEndpoint("http://127.0.0.1:1");
     assert.equal(failResult.ok, false);
     assert.ok(failResult.error);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("probePanelEndpoint enforces overall wall-clock timeout, response byte cap, cross-origin redirect block, and TLS error classification", async () => {
+  const server = http.createServer((req, res) => {
+    if (req.url === "/api/v1/setup/status" && req.headers.host) {
+      // Controlled per test via server behavior switch below
+      server._handler(req, res);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Cross-origin redirect must be rejected
+    server._handler = (_req, res) => {
+      res.writeHead(302, { Location: "https://evil.example.com/phish" });
+      res.end();
+    };
+    const redirectRes = await probePanelEndpoint(baseUrl, { timeoutMs: 2000 });
+    assert.equal(redirectRes.ok, false);
+    assert.equal(redirectRes.errorKind, "redirect");
+    assert.match(redirectRes.error, /Cross-origin redirects are blocked/i);
+
+    // 2. Oversized response must be rejected immediately
+    server._handler = (_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("x".repeat(4096));
+    };
+    const bigRes = await probePanelEndpoint(baseUrl, { timeoutMs: 2000, maxBytes: 1024 });
+    assert.equal(bigRes.ok, false);
+    assert.equal(bigRes.errorKind, "unsupported");
+    assert.match(bigRes.error, /large response/i);
+
+    // 3. Slow trickling response must hit overall wall-clock timeout
+    const activeTimers = [];
+    server._handler = (_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      const iv = setInterval(() => {
+        if (!res.destroyed) res.write(" ");
+      }, 40);
+      activeTimers.push(iv);
+      res.on("close", () => clearInterval(iv));
+    };
+    const start = Date.now();
+    const timeoutRes = await probePanelEndpoint(baseUrl, { timeoutMs: 250 });
+    const elapsed = Date.now() - start;
+    for (const iv of activeTimers) clearInterval(iv);
+    assert.equal(timeoutRes.ok, false);
+    assert.equal(timeoutRes.errorKind, "timeout");
+    assert.ok(elapsed < 1500, `expected bounded wall-clock timeout, got ${elapsed}ms`);
+
+    // 4. AbortSignal cancels probe cleanly
+    const ac = new AbortController();
+    ac.abort();
+    const abortRes = await probePanelEndpoint(baseUrl, { timeoutMs: 2000, signal: ac.signal });
+    assert.equal(abortRes.ok, false);
+    assert.equal(abortRes.errorKind, "cancelled");
+
+    // 5. TLS certificate error classification gives actionable trust message without bypass
+    const tlsErr = Object.assign(new Error("self-signed certificate"), {
+      code: "DEPTH_ZERO_SELF_SIGNED_CERT",
+    });
+    const classified = classifyProbeError(tlsErr, "https://vps.example.com");
+    assert.equal(classified.errorKind, "tls");
+    assert.match(classified.error, /TLS certificate verification failed/i);
+    assert.match(classified.error, /does not bypass TLS/i);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

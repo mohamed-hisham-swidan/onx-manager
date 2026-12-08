@@ -1,16 +1,46 @@
+from __future__ import annotations
+
+import logging
 import re
+from datetime import UTC, datetime
+from typing import Any
 
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from app.core.auth_utils import _is_api_key, _resolve_api_key, resolve_bearer_token
+from app.core.auth_utils import authenticate_request, store_auth_context_on_request
 from app.core.authorization import is_admin_or_owner_context
+from app.core.browser_authority import (
+    apply_no_store_headers,
+    validate_browser_mutation_csrf,
+)
 from app.core.config import ConfigFactory
-from app.core.exceptions import AuthenticationError
-from app.core.local_auth import has_proxy_forwarding_headers, is_loopback_client_ip
-from app.core.settings_store import get_live_settings
-from app.modules.auth.infrastructure.jwt import verify_access_token
+from app.core.exceptions import AuthenticationError, PermissionDenied
+from app.core.local_auth import is_strict_loopback_request
+from app.modules.auth.infrastructure.sessions import touch_session
+
+logger = logging.getLogger(__name__)
+
+_MUTATION_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+_PUBLIC_BROWSER_AUTH_MUTATIONS: frozenset[str] = frozenset(
+    {
+        "/api/v1/auth/login",
+        "/api/v1/auth/refresh",
+        "/api/v1/auth/logout",
+    }
+)
+
+_NON_TOUCH_EXACT_PATHS: frozenset[str] = frozenset(
+    {
+        "/api/v1/auth/login",
+        "/api/v1/auth/refresh",
+        "/api/v1/auth/logout",
+        "/api/v1/auth/ws-ticket",
+        "/api/v1/ws/ticket",
+    }
+)
 
 
 def _is_docs_path(path: str) -> bool:
@@ -21,11 +51,31 @@ def _is_docs_path(path: str) -> bool:
     )
 
 
-def _is_debug_enabled() -> bool:
-    try:
-        return bool(get_live_settings().debug)
-    except RuntimeError:
-        return bool(ConfigFactory.global_settings().debug)
+def _should_touch_session(
+    request: Request,
+    response: Response,
+    auth_ctx: dict[str, Any] | None,
+) -> bool:
+    """Return True only for meaningful authorized successful browser mutations."""
+    if not auth_ctx or auth_ctx.get("auth_type") != "cookie":
+        return False
+    if not auth_ctx.get("session_id"):
+        return False
+    if request.method.upper() not in _MUTATION_METHODS:
+        return False
+    if not (200 <= response.status_code < 300):
+        return False
+
+    path = request.url.path
+    if path in _NON_TOUCH_EXACT_PATHS:
+        return False
+    return not (path.endswith("/preflight") or path.startswith("/api/v1/health/"))
+
+
+def _no_store_json(status_code: int, content: dict[str, Any]) -> JSONResponse:
+    resp = JSONResponse(status_code=status_code, content=content)
+    apply_no_store_headers(resp)
+    return resp
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
@@ -36,6 +86,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             "/.well-known/jwks.json",
             "/api/v1/auth/login",
             "/api/v1/auth/refresh",
+            "/api/v1/auth/logout",
             "/api/v1/setup/status",
             "/api/v1/setup/bootstrap",
             "/api/v1/invites/accept",
@@ -54,166 +105,131 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         path = request.url.path
         client_host = request.client.host if request.client else None
-        is_direct_loopback = (
-            is_loopback_client_ip(client_host)
-            and not has_proxy_forwarding_headers(request.headers)
-        )
 
         if _is_docs_path(path):
             settings = ConfigFactory.global_settings()
-            if not _is_debug_enabled() and (
-                settings.deployment_profile == "vps" or not is_direct_loopback
-            ):
-                return JSONResponse(status_code=404, content={"detail": "Not found"})
+            if settings.deployment_profile == "vps":
+                return _no_store_json(404, {"detail": "Not found"})
+            if not is_strict_loopback_request(client_host, request.headers):
+                return _no_store_json(404, {"detail": "Not found"})
             return await call_next(request)
 
-        if path == "/metrics" and is_direct_loopback:
-            return await call_next(request)
-
-        # Bearer authentication applies only to the API surface. Frontend SPA
-        # routes, static assets, and the root page must never be blocked here;
-        # /metrics keeps its own admin check below.
+        # Static / SPA routes remain untouched.
         if path != "/metrics" and not path.startswith("/api/"):
             return await call_next(request)
 
+        # Public browser auth mutation routes still require CSRF protection.
+        if path in _PUBLIC_BROWSER_AUTH_MUTATIONS and request.method.upper() in _MUTATION_METHODS:
+            settings = ConfigFactory.global_settings()
+            try:
+                validate_browser_mutation_csrf(request, settings)
+            except PermissionDenied as e:
+                return _no_store_json(
+                    403,
+                    {"error": e.message, "error_code": "PERMISSION_DENIED"},
+                )
+
         if path in self._public_routes:
-            return await call_next(request)
+            response = await call_next(request)
+            apply_no_store_headers(response)
+            return response
+
         if request.method == "POST" and path in self._public_post_only:
-            return await call_next(request)
+            response = await call_next(request)
+            apply_no_store_headers(response)
+            return response
+
         if request.method == "POST" and any(
             pattern.fullmatch(path) for pattern in self._public_post_patterns
         ):
             ct = request.headers.get("content-type", "")
             if ct and "application/json" not in ct.lower():
-                return JSONResponse(
-                    status_code=415,
-                    content={
+                return _no_store_json(
+                    415,
+                    {
                         "error": "Content-Type must be application/json",
                         "error_code": "VALIDATION_ERROR",
                     },
                 )
-            return await call_next(request)
+            response = await call_next(request)
+            apply_no_store_headers(response)
+            return response
 
         if request.method in ("POST", "PUT", "PATCH") and path not in self._public_routes:
             ct = request.headers.get("content-type", "").lower()
             if ct and "application/json" not in ct and "multipart/form-data" not in ct:
-                return JSONResponse(
-                    status_code=415,
-                    content={
+                return _no_store_json(
+                    415,
+                    {
                         "error": "Content-Type must be application/json or multipart/form-data",
                         "error_code": "VALIDATION_ERROR",
                     },
                 )
 
-        auth_header = request.headers.get("Authorization", "")
-        if not auth_header:
-            from app.core.local_auth import resolve_local_auto_auth
-            from app.core.persistence.db import database
+        from app.core.persistence.db import database
 
-            if database._session_factory is not None:
-                client_host = request.client.host if request.client else None
-                async with database.session_factory() as db:
-                    claims = await resolve_local_auto_auth(client_host, request.headers, db)
-                if claims is not None:
-                    request.state.user_id = claims["user_id"]
-                    request.state.roles = claims["roles"]
-                    request.state.permissions = claims["permissions"]
-                    request.state.auth_mode = claims.get("auth_mode", "local_zero_login")
-                    return await call_next(request)
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "error": "Missing or invalid Authorization header",
-                    "error_code": "AUTHENTICATION_ERROR",
+        if database._session_factory is None:
+            return _no_store_json(
+                503,
+                {
+                    "error": "Database not initialized",
+                    "error_code": "SERVICE_UNAVAILABLE",
                 },
             )
 
-        if not auth_header.startswith("Bearer "):
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "error": "Missing or invalid Authorization header",
-                    "error_code": "AUTHENTICATION_ERROR",
-                },
-            )
-
-        token = auth_header.removeprefix("Bearer ")
-        if not token:
-            return JSONResponse(
-                status_code=401,
-                content={"error": "Empty token", "error_code": "AUTHENTICATION_ERROR"},
-            )
-
-        if _is_api_key(token):
-            from app.core.persistence.db import database
-
-            if database._session_factory is None:
-                return JSONResponse(
-                    status_code=503,
-                    content={
-                        "error": "Database not initialized",
-                        "error_code": "SERVICE_UNAVAILABLE",
-                    },
-                )
+        settings = ConfigFactory.global_settings()
+        try:
             async with database.session_factory() as db:
-                try:
-                    claims = await _resolve_api_key(token, db)
-                    request.state.user_id = claims["user_id"]
-                    request.state.roles = claims["roles"]
-                    request.state.permissions = claims["permissions"]
-                    request.state.auth_type = "api_key"
-                except AuthenticationError as e:
-                    return JSONResponse(
-                        status_code=401,
-                        content={"error": e.message, "error_code": "AUTHENTICATION_ERROR"},
-                    )
-                except Exception:
-                    return JSONResponse(
-                        status_code=401,
-                        content={
-                            "error": "Authentication failed",
-                            "error_code": "AUTHENTICATION_ERROR",
-                        },
-                    )
-        else:
-            from app.core.persistence.db import database
-
-            try:
-                if database._session_factory is not None:
-                    async with database.session_factory() as db:
-                        claims = await resolve_bearer_token(token, db)
-                    request.state.user_id = claims["user_id"]
-                    request.state.roles = claims.get("roles", [])
-                    request.state.permissions = claims.get("permissions", [])
-                    request.state.denied_permissions = claims.get("denied_permissions", [])
-                    request.state.all_servers_access = claims.get("all_servers_access", False)
-                else:
-                    claims = verify_access_token(token)
-                    request.state.user_id = claims["sub"]
-                    request.state.roles = claims.get("roles", [])
-                    request.state.permissions = claims.get("permissions", [])
-            except AuthenticationError as e:
-                return JSONResponse(
-                    status_code=401,
-                    content={"error": e.message, "error_code": "AUTHENTICATION_ERROR"},
+                auth_ctx = await authenticate_request(
+                    request,
+                    db,
+                    settings=settings,
+                    now=datetime.now(UTC),
                 )
-            except Exception:
-                return JSONResponse(
-                    status_code=401,
-                    content={
-                        "error": "Invalid or expired token",
-                        "error_code": "AUTHENTICATION_ERROR",
-                    },
-                )
+        except PermissionDenied as e:
+            return _no_store_json(
+                403,
+                {"error": e.message, "error_code": "PERMISSION_DENIED"},
+            )
+        except AuthenticationError as e:
+            return _no_store_json(
+                401,
+                {"error": e.message, "error_code": "AUTHENTICATION_ERROR"},
+            )
+        except Exception as exc:
+            logger.error("Authentication lookup failed: error_type=%s", type(exc).__name__)
+            return _no_store_json(
+                401,
+                {
+                    "error": "Authentication failed",
+                    "error_code": "AUTHENTICATION_ERROR",
+                },
+            )
 
-        if path == "/metrics" and not is_admin_or_owner_context(claims):
-            return JSONResponse(
-                status_code=403,
-                content={
+        store_auth_context_on_request(request, auth_ctx)
+
+        if path == "/metrics" and not is_admin_or_owner_context(auth_ctx):
+            return _no_store_json(
+                403,
+                {
                     "error": "Admin or Owner access required for /metrics",
                     "error_code": "PERMISSION_DENIED",
                 },
             )
 
         response = await call_next(request)
+        apply_no_store_headers(response)
+
+        if _should_touch_session(request, response, auth_ctx):
+            try:
+                async with database.session_factory() as touch_db:
+                    await touch_session(
+                        touch_db,
+                        str(auth_ctx["session_id"]),
+                        now=datetime.now(UTC),
+                    )
+                    await touch_db.commit()
+            except Exception as exc:
+                logger.warning("Session idle touch failed: error_type=%s", type(exc).__name__)
+
         return response

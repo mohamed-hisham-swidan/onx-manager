@@ -3,6 +3,7 @@ import { render, screen, fireEvent, waitFor, within } from "@testing-library/rea
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { SettingsPage } from "./SettingsPage";
+import { useAuthStore } from "@/stores/authStore";
 
 const mockDefaults = {
   app_name: "onx-manager",
@@ -34,6 +35,8 @@ let mockError: Error | null = null;
 let mockMutateAsync = vi.fn();
 let mockIsPending = false;
 const mockToast = vi.fn();
+const listBrowserSessions = vi.fn();
+const revokeOtherBrowserSessions = vi.fn();
 
 vi.mock("@/server_manager/hooks/useSettings", () => ({
   useSettings: vi.fn(() => ({
@@ -73,6 +76,8 @@ vi.mock("@/services/api", () => ({
       version: "0.1.0",
       deployment_profile: "vps",
     }),
+    listBrowserSessions,
+    revokeOtherBrowserSessions,
     listInvites: vi.fn().mockResolvedValue([]),
     listServers: vi.fn().mockResolvedValue([]),
     createInvite: vi.fn(),
@@ -137,6 +142,7 @@ function renderPage(initialEntry = "/settings") {
 describe("SettingsPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    useAuthStore.setState({ authStatus: "authenticated", isAuthenticated: true, user: null });
     mockData = mockSettings;
     mockIsLoading = false;
     mockError = null;
@@ -340,6 +346,33 @@ describe("SettingsPage", () => {
     expect(tabPanel).toHaveClass("max-w-4xl", "2xl:max-w-5xl");
   });
 
+  it("shows the exact current session and refetches after revoking other devices", async () => {
+    mockData = null;
+    mockError = new Error("403 Forbidden");
+    const now = new Date().toISOString();
+    useAuthStore.setState({ user: {
+      user_id: "viewer", email: null, display_name: "Viewer", is_active: true,
+      roles: ["viewer"], created_at: now, last_login_at: null, auth_type: "cookie",
+      session_id: "current-session",
+    } });
+    const current = {
+      session_id: "current-session", current: true, device_label: "Laptop",
+      remember_me: false, created_at: now, last_activity_at: now,
+      idle_expires_at: now, absolute_expires_at: now,
+    };
+    listBrowserSessions
+      .mockResolvedValueOnce([{ ...current, session_id: "other", current: false, device_label: "Tablet" }, current])
+      .mockResolvedValueOnce([current]);
+    revokeOtherBrowserSessions.mockResolvedValueOnce({ revoked_count: 1 });
+    renderPage("/settings?tab=sessions");
+    expect(await screen.findByText("This device")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Revoke current session on Laptop" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Revoke session on Tablet" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Revoke other sessions" }));
+    await waitFor(() => expect(screen.queryByText("Tablet")).not.toBeInTheDocument());
+    expect(revokeOtherBrowserSessions).toHaveBeenCalledOnce();
+    expect(screen.getByText("This device")).toBeInTheDocument();
+  });
   it("allows non-admin users to access Appearance and API Keys tabs when global settings returns 403", async () => {
     mockData = null;
     mockError = new Error("403 Forbidden - permission 'settings:read' required");

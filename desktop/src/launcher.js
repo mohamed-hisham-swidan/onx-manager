@@ -32,12 +32,13 @@
   let setupCommand = "";
   let copyResetTimer = null;
   let lastDisplayedRemoteError = null;
+  let testProbeSeq = 0;
 
   function getZeroGitInstallCommand(platform) {
     if (platform === "win32") {
       return 'Invoke-WebRequest -Uri "https://github.com/mohamed-hisham-swidan/onx-manager/archive/refs/heads/master.zip" -OutFile "onx-manager.zip"; Expand-Archive -Path "onx-manager.zip" -DestinationPath "." -Force; cd onx-manager-master; powershell -ExecutionPolicy Bypass -File .\\install.ps1';
     }
-    return "curl -fsSL https://raw.githubusercontent.com/mohamed-hisham-swidan/onx-manager/master/install.sh | bash";
+    return "curl -fsSL https://raw.githubusercontent.com/mohamed-hisham-swidan/onx-manager/master/install.sh | bash -s -- --mode=local";
   }
 
   function isMissingVenvError(message) {
@@ -285,6 +286,7 @@
 
   btnToggleLogs.addEventListener("click", async () => {
     const isOpen = backendLogs.classList.toggle("open");
+    btnToggleLogs.setAttribute("aria-expanded", String(isOpen));
     if (isOpen) {
       const lines = await api.getBackendLogs();
       backendLogs.textContent = lines.length > 0 ? lines.join("\n") : "(no Local Panel output captured yet)";
@@ -297,16 +299,18 @@
       showRemoteMessage("Enter a remote panel URL first.", "error");
       return;
     }
+    const seq = ++testProbeSeq;
     btnTestRemote.disabled = true;
     showRemoteMessage("Checking remote ONX panel...");
     try {
       const res = await api.probeRemote(url);
+      if (seq !== testProbeSeq) return;
       if (res.ok) {
         const authLabel =
           res.authMode === "local_zero_login"
             ? "Passwordless Local"
-            : res.authMode === "jwt"
-              ? "JWT Login"
+            : res.authMode === "jwt" || res.authMode === "cookie_session"
+              ? "Session Login"
               : null;
         const meta = [
           res.version ? `v${res.version}` : null,
@@ -320,9 +324,12 @@
         showRemoteMessage(res.error || "Remote panel did not respond as ONX Manager.", "error");
       }
     } catch (err) {
+      if (seq !== testProbeSeq) return;
       showRemoteMessage(err.message || "Probe failed.", "error");
     } finally {
-      btnTestRemote.disabled = false;
+      if (seq === testProbeSeq) {
+        btnTestRemote.disabled = false;
+      }
     }
   });
 
@@ -369,6 +376,14 @@
       if (payload.remoteError !== lastDisplayedRemoteError) {
         lastDisplayedRemoteError = payload.remoteError;
         showRemoteMessage(payload.remoteError, "error");
+      }
+    } else if (Array.isArray(payload.migrationErrors) && payload.migrationErrors.length > 0) {
+      const summary = payload.migrationErrors
+        .map((m) => `${m.name || m.url}: ${m.error}`)
+        .join("\n");
+      if (summary !== lastDisplayedRemoteError) {
+        lastDisplayedRemoteError = summary;
+        showRemoteMessage(`Some legacy remote profiles were skipped:\n${summary}`, "error");
       }
     } else {
       lastDisplayedRemoteError = null;

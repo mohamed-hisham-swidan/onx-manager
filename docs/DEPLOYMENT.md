@@ -73,9 +73,44 @@ docker compose -f docker-compose.yml -f docker-compose.dood.yml logs backend
 
 The override mounts the host servers directory at `/app/data/servers` and `${ONX_HOST_DATA_DIR}/../host-state` at `/app/data/host-state` (override the latter with `ONX_HOST_STATE_HOST_DIR`).
 
+## Local capability
+
+The passwordless Local panel keeps direct same-origin browser access by default.
+To require a host-private launcher or CLI capability, run these commands from the
+installed backend directory using its Python environment and the same OS account
+that runs the backend:
+
+```sh
+python -m app.core.local_capability issue
+python -m app.core.local_capability verify
+python -m app.core.local_capability enable
+```
+
+Use `verify --port PORT` and `enable --port PORT` if the running Local panel chose a
+different port. You can also enable the requirement from **Settings → Sessions &
+Devices** when connected through a launcher that presents the capability. A
+plain browser cannot enable the switch or retain passwordless access after it is on.
+
+The credential lives at `config/local-authority/capability`, never in a URL,
+terminal output, environment variable, or browser storage. POSIX requires a
+service-account-owned `0700` directory and `0600` regular file. Windows requires
+NTFS with a protected ACL for the running account (and optionally SYSTEM); do
+not move the file to a shared directory, junction, or network drive.
+
+To rotate or recover a lost credential, stop the Local backend, run `rotate`
+in place of `issue` as the backend account, then restart and run `verify`.
+Rotation preserves the persisted requirement. To restore ordinary direct
+browser access, run `disable` after verification. Do not remove the protection
+or print the credential to work around a permission error.
+
+Keep the backend on one worker: WebSocket tickets and active socket revocation
+are process-local. Do not enable a multi-worker deployment.
+
 ## Remote Panel Ingress
 
 Use one canonical HTTPS origin at the domain root, e.g. `https://panel.example.com/`. The SPA, `/api/v1`, `/health`, and `/ws` must be on the same origin; mounting under a subpath is not supported. Set this up before submitting `/setup` credentials. The preferred reference topology is Nginx:
+
+Set `ONX_PANEL_ORIGIN=https://panel.example.com` on the backend to pin that origin for browser sessions and invite links. Use an origin only: no trailing slash, path, query, or fragment. Include the port if it is not the default HTTPS port.
 
 - **Native Linux:** Bind the backend to `127.0.0.1` with the `vps` profile; serve the built SPA from that backend. Terminate TLS at host Nginx and proxy `/` (including API and WebSocket paths) to the backend's loopback port.
 - **Compose:** Proxy to the frontend Nginx, not directly to `backend:8000`. For host Nginx, bind the frontend publish to loopback; for an Nginx edge in Compose, join the frontend's network and publish only the edge. Keep `backend` reachable by service DNS without a host port. The shipped Compose files do **not** implement that private-by-default layout yet; adjust binds/publishes and firewall rules before opening the edge. The planned default removes the backend publish from base and DooD, with a separate opt-in `127.0.0.1:8000` diagnostic override and corrected forwarded-scheme handling.
@@ -117,9 +152,7 @@ server {
 
 Keep access logging at downstream hops credential-safe as well. A path-only edge log does not prevent the bundled frontend or backend from logging the query string.
 
-Use a publicly trusted certificate or a private CA trusted by every client, including both Electron's connection probe and its browser renderer. Do not bypass certificate verification. For private administration without HTTPS ingress, use SSH local forwarding to a loopback-only **panel** listener (native backend with SPA built, or Compose frontend), keeping the `vps` auth profile; don't tunnel to the raw Compose API expecting the UI. Treat other proxies/tunnels as unverified equivalents rather than assuming their TLS, WebSocket, forwarding and body-limit behavior matches the reference.
-
-For a native panel listening on the VPS's loopback port `8000`, run `ssh -N -L 127.0.0.1:8080:127.0.0.1:8000 admin@vps.example.com` and open `http://127.0.0.1:8080/`. For Compose, replace the final `8000` with the loopback-published **frontend** port.
+Use a publicly trusted certificate or a private CA trusted by every client, including both Electron's connection probe and its browser renderer. Do not bypass certificate verification. VPS browser sign-in requires HTTPS, even if the panel is reachable only over SSH. To keep the panel private, bind the **TLS edge** to loopback, forward that listener over SSH, and open the configured HTTPS hostname and port locally. The certificate must still match that hostname. Do not tunnel directly to the plaintext backend or the raw Compose API for browser sign-in.
 
 ### Outbound Network Access
 

@@ -1,10 +1,10 @@
-"""Authentication, JWT, password hashing, middleware, and SPA public serving tests."""
+"""Authentication, browser cookie login/logout/refresh, JWT, middleware, and SPA tests."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -23,6 +23,7 @@ from app.api.v1.middleware.auth import AuthMiddleware
 from app.api.v1.middleware.request_id import RequestIDMiddleware
 from app.api.v1.middleware.spa_static import SpaStaticMiddleware
 from app.api.v1.schemas.common import ErrorResponse, PaginatedResponse
+from app.core.browser_authority import ACCESS_COOKIE_NAME, REFRESH_COOKIE_NAME
 from app.core.config import AppSettings
 from app.core.exceptions import AuthenticationError, SecurityPermissionError, TokenExpiredError
 from app.core.security import decrypt_data, encrypt_data, hash_password, verify_password
@@ -30,6 +31,7 @@ from app.core.security_files import ensure_private_key_permissions
 from app.main import create_app
 from app.modules.auth.infrastructure import jwt as jwt_mod
 from app.modules.auth.infrastructure.jwt import (
+    ACCESS_TOKEN_TTL,
     _unb64,
     create_access_token,
     create_refresh_token,
@@ -37,7 +39,26 @@ from app.modules.auth.infrastructure.jwt import (
     verify_access_token,
     verify_ws_token,
 )
-from tests.helpers import build_test_app, open_test_client, seed_system_state
+from app.modules.auth.infrastructure.sessions import REMEMBER_ABSOLUTE_TTL
+from tests.helpers import (
+    TEST_BROWSER_ORIGIN,
+    build_test_app,
+    open_test_client,
+    seed_system_state,
+    seed_user,
+)
+
+
+def _find_set_cookie(headers: httpx.Headers, name: str) -> str:
+    for header_val in headers.get_list("set-cookie"):
+        if header_val.startswith(f"{name}="):
+            return header_val
+    raise AssertionError(f"Missing Set-Cookie header for {name!r}")
+
+
+def _extract_max_age(set_cookie_header: str) -> int | None:
+    match = re.search(r"(?i)(?:^|;\s*)max-age=(\d+)", set_cookie_header)
+    return int(match.group(1)) if match else None
 
 
 class TestPasswordAndCrypto:
@@ -162,65 +183,145 @@ class TestJWTAndKeyPermissions:
 
 class TestLoginAndRefreshFlow:
     @pytest.mark.asyncio
-    async def test_login_logout_and_invalid_credentials(self) -> None:
+    async def test_login_cookie_contract_uniform_401_legacy_rejection_and_logout(self) -> None:
         await seed_system_state(initialized=True, access_mode="LOCAL")
-        async with open_test_client() as client:
+        await seed_user(
+            "u-inactive",
+            "inactive_user",
+            role="viewer",
+            email="inactive@test.com",
+            password_hash=hash_password("InactivePass123!"),
+            is_active=False,
+        )
+
+        app, _, _, _ = build_test_app()
+        async with open_test_client(app) as client:
             reg = await client.post(
                 "/api/v1/users",
                 json={"email": "flow@test.com", "password": "SecurePass1", "display_name": "Flow"},
             )
             assert reg.status_code == 201
 
+            # Default: host-only Secure HttpOnly Lax cookies with no Max-Age.
             login = await client.post(
                 "/api/v1/auth/login",
-                json={"email": "flow@test.com", "password": "SecurePass1"},
+                json={"email": "flow@test.com", "password": "SecurePass1", "remember_me": False},
             )
             assert login.status_code == 200
+            assert login.headers.get("cache-control") == "no-store"
             data = login.json()
-            assert data["token_type"] == "bearer"
-            assert data["expires_in"] == 900
+            assert data["authenticated"] is True
+            assert data["remember_me"] is False
+            assert data["expires_in"] == ACCESS_TOKEN_TTL
+            assert data["session_id"]
+            for forbidden in ("access_token", "refresh_token", "token_type"):
+                assert forbidden not in data
 
-            servers = await client.get(
-                "/api/v1/servers",
-                headers={"Authorization": f"Bearer {data['access_token']}"},
-            )
+            access_sc = _find_set_cookie(login.headers, ACCESS_COOKIE_NAME)
+            refresh_sc = _find_set_cookie(login.headers, REFRESH_COOKIE_NAME)
+            for sc, expected_path in ((access_sc, "Path=/"), (refresh_sc, "Path=/api/v1/auth")):
+                lower = sc.lower()
+                assert "secure" in lower
+                assert "httponly" in lower
+                assert "samesite=lax" in lower
+                assert "domain=" not in lower
+                assert expected_path.lower() in lower
+                assert _extract_max_age(sc) is None
+
+            saved_access = client.cookies.get(ACCESS_COOKIE_NAME)
+            saved_refresh = client.cookies.get(REFRESH_COOKIE_NAME)
+            assert saved_access and saved_refresh
+
+            # Cookie-authenticated request succeeds
+            servers = await client.get("/api/v1/servers")
             assert servers.status_code == 200
 
-            # Wrong password & unknown user both 401
-            bad_pw = await client.post(
-                "/api/v1/auth/login",
-                json={"email": "flow@test.com", "password": "WrongPassword"},
-            )
-            assert bad_pw.status_code == 401
-            ghost = await client.post(
-                "/api/v1/auth/login",
-                json={"email": "ghost@test.com", "password": "anypassword"},
-            )
-            assert ghost.status_code == 401
+            # Logout immediately revokes session and clears cookies
+            logout = await client.post("/api/v1/auth/logout")
+            assert logout.status_code == 200
+            assert logout.json() == {"authenticated": False, "logged_out": True}
+            assert logout.headers.get("cache-control") == "no-store"
 
-            # Missing/invalid bearer token rejected
-            assert (await client.get("/api/v1/servers")).status_code == 401
+        # Replay of prior access cookie & prior refresh cookie both fail immediately after logout
+        async with open_test_client(app) as replay_client:
+            replay_access = await replay_client.get(
+                "/api/v1/servers",
+                cookies={ACCESS_COOKIE_NAME: saved_access},
+            )
+            assert replay_access.status_code == 401
+
+            replay_refresh = await replay_client.post(
+                "/api/v1/auth/refresh",
+                cookies={REFRESH_COOKIE_NAME: saved_refresh},
+            )
+            assert replay_refresh.status_code == 401
+
+        # Remember-me login sets bounded explicit Max-Age on both cookies
+        async with open_test_client(app) as remember_client:
+            rem_login = await remember_client.post(
+                "/api/v1/auth/login",
+                json={"email": "flow@test.com", "password": "SecurePass1", "remember_me": True},
+            )
+            assert rem_login.status_code == 200
+            assert rem_login.json()["remember_me"] is True
+            rem_access_age = _extract_max_age(
+                _find_set_cookie(rem_login.headers, ACCESS_COOKIE_NAME)
+            )
+            rem_refresh_age = _extract_max_age(
+                _find_set_cookie(rem_login.headers, REFRESH_COOKIE_NAME)
+            )
+            assert rem_access_age is not None and 1 <= rem_access_age <= ACCESS_TOKEN_TTL
             assert (
-                await client.get("/api/v1/servers", headers={"Authorization": "Bearer invalid"})
+                rem_refresh_age is not None
+                and 1 <= rem_refresh_age <= int(REMEMBER_ABSOLUTE_TTL.total_seconds())
+            )
+
+        # Uniform safe 401 for wrong password, unknown user, and deactivated user (no secret echo)
+        async with open_test_client(app) as anon:
+            bad_pw = await anon.post(
+                "/api/v1/auth/login",
+                json={"email": "flow@test.com", "password": "WrongSecretPassword999!"},
+            )
+            ghost = await anon.post(
+                "/api/v1/auth/login",
+                json={"email": "ghost@test.com", "password": "GhostSecretPassword999!"},
+            )
+            inactive = await anon.post(
+                "/api/v1/auth/login",
+                json={"email": "inactive@test.com", "password": "InactivePass123!"},
+            )
+            for resp, secret in (
+                (bad_pw, "WrongSecretPassword999!"),
+                (ghost, "GhostSecretPassword999!"),
+                (inactive, "InactivePass123!"),
+            ):
+                assert resp.status_code == 401
+                assert secret not in resp.text
+                assert resp.headers.get("cache-control") == "no-store"
+            assert bad_pw.json()["error"] == ghost.json()["error"] == inactive.json()["error"]
+
+            # Missing credential, legacy Bearer JWT, and legacy mcs_ key are all rejected (401)
+            assert (await anon.get("/api/v1/servers")).status_code == 401
+            legacy_jwt = create_access_token(
+                user_id="u-any",
+                roles=["owner"],
+                permissions=["admin:full", "global:*"],
+            )
+            assert (
+                await anon.get("/api/v1/servers", headers={"Authorization": f"Bearer {legacy_jwt}"})
+            ).status_code == 401
+            assert (
+                await anon.get(
+                    "/api/v1/servers",
+                    headers={"Authorization": "Bearer mcs_legacy_key_0123456789abcdef"},
+                )
             ).status_code == 401
 
-            # Logout revokes refresh token
-            logout = await client.post(
-                "/api/v1/auth/logout",
-                json={"refresh_token": data["refresh_token"]},
-                headers={"Authorization": f"Bearer {data['access_token']}"},
-            )
-            assert logout.status_code == 200
-            after_logout = await client.post(
-                "/api/v1/auth/refresh",
-                json={"refresh_token": data["refresh_token"]},
-            )
-            assert after_logout.status_code == 401
-
     @pytest.mark.asyncio
-    async def test_refresh_rotates_token_and_blocks_concurrent_replay(self) -> None:
+    async def test_refresh_rotates_cookies_and_replay_revokes_family(self) -> None:
         await seed_system_state(initialized=True, access_mode="LOCAL")
-        async with open_test_client() as client:
+        app, _, _, _ = build_test_app()
+        async with open_test_client(app) as client:
             await client.post(
                 "/api/v1/users",
                 json={"username": "rotator", "password": "Pass12345"},
@@ -230,30 +331,50 @@ class TestLoginAndRefreshFlow:
                 json={"username": "rotator", "password": "Pass12345"},
             )
             assert login.status_code == 200
-            refresh_token = login.json()["refresh_token"]
+            initial_refresh = client.cookies.get(REFRESH_COOKIE_NAME)
+            assert initial_refresh
 
-            r1, r2 = await asyncio.gather(
-                client.post("/api/v1/auth/refresh", json={"refresh_token": refresh_token}),
-                client.post("/api/v1/auth/refresh", json={"refresh_token": refresh_token}),
-            )
-            assert sorted([r1.status_code, r2.status_code]) == [200, 401]
-            winner = r1 if r1.status_code == 200 else r2
-            assert winner.json()["refresh_token"] != refresh_token
+            rotated = await client.post("/api/v1/auth/refresh")
+            assert rotated.status_code == 200
+            assert rotated.headers.get("cache-control") == "no-store"
+            assert "access_token" not in rotated.json()
+            assert "refresh_token" not in rotated.json()
+            next_refresh = client.cookies.get(REFRESH_COOKIE_NAME)
+            assert next_refresh and next_refresh != initial_refresh
 
-            # Replaying the original token after rotation fails
-            replay = await client.post(
-                "/api/v1/auth/refresh", json={"refresh_token": refresh_token}
+        # Replaying the consumed refresh cookie returns 401, clears cookies, and revokes the family
+        async with open_test_client(app) as replay_client:
+            replay = await replay_client.post(
+                "/api/v1/auth/refresh",
+                cookies={REFRESH_COOKIE_NAME: initial_refresh},
             )
             assert replay.status_code == 401
+            assert replay.headers.get("cache-control") == "no-store"
+            assert _find_set_cookie(replay.headers, ACCESS_COOKIE_NAME)
+            assert _find_set_cookie(replay.headers, REFRESH_COOKIE_NAME)
+
+            after_revoke = await replay_client.post(
+                "/api/v1/auth/refresh",
+                cookies={REFRESH_COOKIE_NAME: next_refresh},
+            )
+            assert after_revoke.status_code == 401
 
     @pytest.mark.asyncio
     async def test_get_current_user_masks_unexpected_exceptions(self) -> None:
+        req = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/api/v1/servers",
+                "headers": [],
+            }
+        )
         with patch(
-            "app.api.deps.resolve_bearer_token",
+            "app.api.deps.authenticate_request",
             AsyncMock(side_effect=RuntimeError("Internal database credentials leaked")),
         ):
             with pytest.raises(HTTPException) as exc:
-                await get_current_user(db=MagicMock(), authorization="Bearer valid_token")
+                await get_current_user(request=req, db=MagicMock())
             assert exc.value.status_code == 401
             assert exc.value.detail == "Authentication failed"
             assert "credentials" not in exc.value.detail
@@ -261,18 +382,38 @@ class TestLoginAndRefreshFlow:
 
 class TestMiddlewareAndSpaPublicServing:
     @pytest.mark.asyncio
-    async def test_cors_outermost_and_preflight_bypasses_auth(self) -> None:
-        app, _, _, _ = build_test_app()
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async def test_cors_explicit_origin_no_wildcard_and_preflight_bypasses_auth(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Default (unconfigured): no wildcard CORS emitted
+        monkeypatch.delenv("ONX_PANEL_ORIGIN", raising=False)
+        monkeypatch.delenv("ONX_CORS_ORIGINS", raising=False)
+        app_default, _, _, _ = build_test_app()
+        async with AsyncClient(
+            transport=ASGITransport(app=app_default), base_url=TEST_BROWSER_ORIGIN
+        ) as client:
             unauth = await client.get(
                 "/api/v1/servers", headers={"Origin": "http://localhost:5173"}
             )
             assert unauth.status_code == 401
-            assert unauth.headers.get("access-control-allow-origin") in (
-                "*",
-                "http://localhost:5173",
+            assert unauth.headers.get("access-control-allow-origin") is None
+
+            auth_mw = AuthMiddleware(app=MagicMock())
+            assert "/api/v1/schedules" not in auth_mw._public_routes
+            assert (await client.get("/api/v1/schedules")).status_code == 401
+
+        # Explicit configured origin: echoed with credentials and preflight bypasses auth
+        monkeypatch.setenv("ONX_CORS_ORIGINS", '["http://localhost:5173"]')
+        app_cors, _, _, _ = build_test_app()
+        async with AsyncClient(
+            transport=ASGITransport(app=app_cors), base_url=TEST_BROWSER_ORIGIN
+        ) as client:
+            unauth = await client.get(
+                "/api/v1/servers", headers={"Origin": "http://localhost:5173"}
             )
-            assert unauth.headers.get("access-control-allow-credentials") is None
+            assert unauth.status_code == 401
+            assert unauth.headers.get("access-control-allow-origin") == "http://localhost:5173"
+            assert unauth.headers.get("access-control-allow-credentials") == "true"
 
             preflight = await client.options(
                 "/api/v1/servers",
@@ -282,12 +423,7 @@ class TestMiddlewareAndSpaPublicServing:
                 },
             )
             assert preflight.status_code != 401
-            assert "access-control-allow-origin" in preflight.headers
-
-            # Schedules gateway endpoint requires authentication
-            auth_mw = AuthMiddleware(app=MagicMock())
-            assert "/api/v1/schedules" not in auth_mw._public_routes
-            assert (await client.get("/api/v1/schedules")).status_code == 401
+            assert preflight.headers.get("access-control-allow-origin") == "http://localhost:5173"
 
     @pytest.mark.asyncio
     async def test_request_id_and_dual_envelope_schemas(self) -> None:

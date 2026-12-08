@@ -6,18 +6,12 @@ import { InvitePage } from "./InvitePage";
 
 const mockVerifyInvite = vi.fn();
 const mockAcceptInvite = vi.fn();
-const mockLogin = vi.fn();
 
 vi.mock("@/services/api", () => ({
   createApiClient: () => ({
     verifyInvite: mockVerifyInvite,
     acceptInvite: mockAcceptInvite,
   }),
-}));
-
-vi.mock("@/stores/authStore", () => ({
-  useAuthStore: (selector: (s: { login: typeof mockLogin }) => unknown) =>
-    selector({ login: mockLogin }),
 }));
 
 function renderInvitePage(token = "valid_token_123") {
@@ -27,9 +21,9 @@ function renderInvitePage(token = "valid_token_123") {
 
   return render(
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={[`/invite/${token}`]}>
+      <MemoryRouter initialEntries={[`/invite#token=${token}`]}>
         <Routes>
-          <Route path="/invite/:token" element={<InvitePage />} />
+          <Route path="/invite" element={<InvitePage />} />
           <Route path="/" element={<div data-testid="dashboard-page">Dashboard</div>} />
           <Route path="/login" element={<div data-testid="login-page">Login</div>} />
         </Routes>
@@ -54,6 +48,19 @@ describe("InvitePage", () => {
 
     expect(await screen.findByText(/Invalid or Expired Invitation/i)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Go to Sign In/i })).toBeInTheDocument();
+  });
+
+  it("retries a failed verification without treating the invitation as invalid", async () => {
+    mockVerifyInvite
+      .mockRejectedValueOnce(new TypeError("Offline"))
+      .mockResolvedValueOnce({ valid: true, email: null, expires_at: null });
+    renderInvitePage();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/could not verify/i);
+    expect(screen.queryByText(/Invalid or Expired Invitation/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/Invitation Verified!/i)).toBeInTheDocument();
+    expect(mockVerifyInvite).toHaveBeenCalledTimes(2);
   });
 
   it("2. Renders redemption form when token is valid", async () => {
@@ -94,7 +101,7 @@ describe("InvitePage", () => {
     expect(mockAcceptInvite).not.toHaveBeenCalled();
   });
 
-  it("4. Submits acceptInvite and authenticates user on success", async () => {
+  it("redeems the invitation and sends the new user to sign in", async () => {
     mockVerifyInvite.mockResolvedValueOnce({
       valid: true,
       email: "invited@example.com",
@@ -102,10 +109,7 @@ describe("InvitePage", () => {
     });
     mockAcceptInvite.mockResolvedValueOnce({
       user_id: "u-100",
-      access_token: "acc_token_999",
-      refresh_token: "ref_token_999",
-      token_type: "bearer",
-      expires_in: 900,
+      requires_login: true,
     });
 
     renderInvitePage("valid_token_123");
@@ -128,8 +132,7 @@ describe("InvitePage", () => {
         email: "invited@example.com",
         password: "password123",
       });
-      expect(mockLogin).toHaveBeenCalledWith("acc_token_999", "ref_token_999", 900);
-      expect(screen.getByTestId("dashboard-page")).toBeInTheDocument();
+      expect(screen.getByTestId("login-page")).toBeInTheDocument();
     });
   });
 });

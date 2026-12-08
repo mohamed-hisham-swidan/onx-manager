@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { useWebSocket, useConsoleStream, notifyConsoleListeners } from "./useWebSocket";
-import { useAuthStore } from "@/stores/authStore";
 import { useWSStore } from "@/stores/wsStore";
 import { ConnectionState, ChannelStatus } from "@/websocket/types";
 import type { ChannelState } from "@/websocket/types";
@@ -27,7 +26,6 @@ function rejectedState(channel: string): ChannelState {
 describe("useWebSocket store wiring", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    useAuthStore.setState({ isAuthenticated: true, accessToken: "tok", refreshToken: "rtok" });
     useWSStore.setState({
       connectionState: ConnectionState.DISCONNECTED,
       connected: false,
@@ -37,6 +35,7 @@ describe("useWebSocket store wiring", () => {
 
     WSClientMock.mockImplementation(() => ({
       connect: vi.fn(),
+      wake: vi.fn(),
       disconnect: vi.fn(),
       subscribe: vi.fn(),
       unsubscribe: vi.fn(),
@@ -110,38 +109,45 @@ describe("useWebSocket store wiring", () => {
     expect(WSClientMock.mock.results[0].value.disconnect).toHaveBeenCalled();
   });
 
-  it("does not create a client when not authenticated", () => {
-    useAuthStore.setState({ isAuthenticated: false, accessToken: null, refreshToken: null });
-    renderHook(() => useWebSocket({ url: "ws://test", autoConnect: true }));
+  it("does not connect when its owner disables the transport", () => {
+    renderHook(() => useWebSocket({ url: "ws://test", autoConnect: false }));
     expect(WSClientMock).not.toHaveBeenCalled();
   });
 
-  it("preserves client instance across token refresh", () => {
-    renderHook(() => useWebSocket({ url: "ws://test", autoConnect: true }));
+  it("uses the latest ticket provider without replacing the client", async () => {
+    const { rerender } = renderHook(
+      ({ ticket }) => useWebSocket({ url: "ws://test", getTicket: async () => ticket }),
+      { initialProps: { ticket: "first-ticket" } },
+    );
+    const config = WSClientMock.mock.calls[0][0];
+    expect(await config.getTicket()).toBe("first-ticket");
+    rerender({ ticket: "next-ticket" });
+    expect(await config.getTicket()).toBe("next-ticket");
     expect(WSClientMock).toHaveBeenCalledTimes(1);
+  });
 
-    const client = WSClientMock.mock.results[0].value;
-
-    // Simulate token refresh updating accessToken in useAuthStore
-    act(() => {
-      useAuthStore.setState({ accessToken: "refreshed_access_token" });
-    });
-
-    // Client should NOT be recreated, and disconnect should not have been called
-    expect(WSClientMock).toHaveBeenCalledTimes(1);
-    expect(client.disconnect).not.toHaveBeenCalled();
-
-    // Verify client config token getter dynamically returns the refreshed token
-    const clientConfig = WSClientMock.mock.calls[0][0];
-    expect(typeof clientConfig.token).toBe("function");
-    expect(clientConfig.token()).toBe("refreshed_access_token");
+  it("moves subscriptions once to the new authority while remaining enabled", () => {
+    const { result, rerender, unmount } = renderHook(
+      ({ authority }) => useWebSocket({ url: "ws://test", transportKey: authority }),
+      { initialProps: { authority: "local" } },
+    );
+    act(() => result.current.subscribe(["server:*"]));
+    const local = WSClientMock.mock.results[0].value;
+    rerender({ authority: "cookie" });
+    const credential = WSClientMock.mock.results[1].value;
+    expect(local.disconnect).toHaveBeenCalledOnce();
+    expect(credential.subscribe.mock.calls).toEqual([[["server:*"]]]);
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(credential.wake).toHaveBeenCalledOnce();
+    unmount();
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(credential.wake).toHaveBeenCalledOnce();
   });
 });
 
 describe("useConsoleStream hook", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    useAuthStore.setState({ isAuthenticated: true, accessToken: "tok", refreshToken: "rtok" });
     useWSStore.setState({
       connectionState: ConnectionState.DISCONNECTED,
       connected: false,

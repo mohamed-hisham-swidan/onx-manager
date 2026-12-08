@@ -12,10 +12,12 @@ export interface OperationStoreState {
   activeDrawerId: string | null;
   logs: Record<string, OperationLogLine[]>;
   gapDetectedOperations: Record<string, boolean>;
+  loadErrors: Record<string, boolean>;
 
   openDrawer: (operationId: string) => void;
   closeDrawer: () => void;
   setOperation: (operation: OperationDetail) => void;
+  setLoadError: (operationId: string, failed: boolean) => void;
   removeOperation: (operationId: string) => void;
   appendLog: (operationId: string, level: string, line: string, timestamp?: number) => void;
   clearGap: (operationId: string) => void;
@@ -30,10 +32,22 @@ export const useOperationStore = create<OperationStoreState>((set, get) => ({
   activeDrawerId: null,
   logs: {},
   gapDetectedOperations: {},
+  loadErrors: {},
 
   openDrawer: (operationId: string) => set({ activeDrawerId: operationId }),
   closeDrawer: () => set({ activeDrawerId: null }),
-  reset: () => set({ operations: {}, activeDrawerId: null, logs: {}, gapDetectedOperations: {} }),
+  reset: () => set({
+    operations: {}, activeDrawerId: null, logs: {}, gapDetectedOperations: {}, loadErrors: {},
+  }),
+
+  setLoadError: (operationId, failed) =>
+    set((state) => {
+      if (Boolean(state.loadErrors[operationId]) === failed) return state;
+      const loadErrors = { ...state.loadErrors };
+      if (failed) loadErrors[operationId] = true;
+      else delete loadErrors[operationId];
+      return { loadErrors };
+    }),
 
   setOperation: (operation: OperationDetail) =>
     set((state) => {
@@ -54,12 +68,18 @@ export const useOperationStore = create<OperationStoreState>((set, get) => ({
       if (metaLogs.length > 0 && metaLogs.length >= existingLogs.length) {
         nextLogs = metaLogs.slice(-MAX_LOG_LINES);
       }
+      let loadErrors = state.loadErrors;
+      if (loadErrors[operation.id]) {
+        loadErrors = { ...loadErrors };
+        delete loadErrors[operation.id];
+      }
       return {
         operations: { ...state.operations, [operation.id]: operation },
         logs:
           nextLogs !== existingLogs
             ? { ...state.logs, [operation.id]: nextLogs }
             : state.logs,
+        loadErrors,
       };
     }),
 
@@ -70,11 +90,14 @@ export const useOperationStore = create<OperationStoreState>((set, get) => ({
       const nextLogs = { ...state.logs };
       delete nextLogs[operationId];
       const nextGaps = { ...state.gapDetectedOperations };
+      const loadErrors = { ...state.loadErrors };
+      delete loadErrors[operationId];
       delete nextGaps[operationId];
       return {
         operations: nextOps,
         logs: nextLogs,
         gapDetectedOperations: nextGaps,
+        loadErrors,
         activeDrawerId: state.activeDrawerId === operationId ? null : state.activeDrawerId,
       };
     }),

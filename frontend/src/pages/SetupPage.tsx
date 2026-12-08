@@ -5,11 +5,12 @@ import { useAuthStore } from "@/stores/authStore";
 import { createApiClient } from "@/services/api";
 import { BrandLogo } from "@/components/brand/BrandLogo";
 import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
+import type { SystemStatusResponse } from "@/types";
 
 export function SetupPage() {
-  const api = useMemo(() => createApiClient(window.location.origin, () => null), []);
+  const api = useMemo(() => createApiClient(window.location.origin), []);
   const queryClient = useQueryClient();
-  const login = useAuthStore((s) => s.login);
+  const clearLocalSession = useAuthStore((s) => s.clearLocalSession);
   const navigate = useNavigate();
   const { isLocal, bootstrapTokenRequired } = useDeploymentProfile();
   const hasManuallySelectedAccessMode = useRef(false);
@@ -60,7 +61,7 @@ export function SetupPage() {
     setLoading(true);
     try {
       const trimmedToken = bootstrapToken.trim();
-      const res = await api.bootstrapInstance({
+      await api.bootstrapInstance({
         username: username.trim(),
         display_name: username.trim(),
         password,
@@ -68,9 +69,22 @@ export function SetupPage() {
         ...(bootstrapTokenRequired && trimmedToken ? { bootstrap_token: trimmedToken } : {}),
       });
 
-      login(res.access_token, res.refresh_token, res.expires_in);
-      await queryClient.invalidateQueries({ queryKey: ["systemStatus"] });
-      navigate("/");
+      const previous = queryClient.getQueryData<SystemStatusResponse>(["systemStatus"]);
+      await queryClient.cancelQueries({ queryKey: ["systemStatus"] });
+      clearLocalSession();
+      queryClient.setQueryData(["setupJustCompleted"], true);
+      if (previous) {
+        queryClient.setQueryData<SystemStatusResponse>(["systemStatus"], {
+          ...previous,
+          initialized: true,
+          user_count: 1,
+          access_mode: accessMode,
+          password_configured: true,
+          auth_mode: "jwt",
+          bootstrap_token_required: false,
+        });
+      }
+      navigate("/login?setup=1", { replace: true });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Bootstrap failed";
       setError(msg);

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useCallback, useEffect } from "react";
 import { createAuthenticatedApi } from "@/services/api";
 import { useOperationStore } from "../stores/operationStore";
 import { isOperationTerminalStatus } from "./useServerActiveOperation";
@@ -9,6 +9,7 @@ interface PollerEntry {
   timer: number | null;
   inFlight: boolean;
   fetchFn: (id: string) => Promise<OperationDetail>;
+  pollOnce: () => Promise<void>;
 }
 
 const activePollers = new Map<string, PollerEntry>();
@@ -48,16 +49,8 @@ export function useOperationPoller(
       };
     }
 
-    const entry: PollerEntry = {
-      refCount: 1,
-      timer: null,
-      inFlight: false,
-      fetchFn: (id) => api.getOperation(id),
-    };
-    activePollers.set(operationId, entry);
-
     const pollOnce = async () => {
-      if (entry.inFlight || !activePollers.has(operationId)) return;
+      if (entry.inFlight || activePollers.get(operationId) !== entry) return;
       const current = useOperationStore.getState().operations[operationId];
       if (current && isOperationTerminalStatus(current.status)) {
         if (entry.timer !== null) {
@@ -69,19 +62,36 @@ export function useOperationPoller(
       entry.inFlight = true;
       try {
         const detail = await entry.fetchFn(operationId);
-        if (detail && activePollers.has(operationId)) {
-          useOperationStore.getState().setOperation(detail);
+        if (activePollers.get(operationId) === entry) {
+          const store = useOperationStore.getState();
+          const currentSequence = store.operations[operationId]?.last_event_seq ?? 0;
+          if (detail.last_event_seq >= currentSequence) {
+            store.setOperation(detail);
+          } else {
+            store.setLoadError(operationId, false);
+          }
           if (isOperationTerminalStatus(detail.status) && entry.timer !== null) {
             window.clearInterval(entry.timer);
             entry.timer = null;
           }
         }
       } catch {
-        // Ignore transient polling failures
+        if (activePollers.get(operationId) === entry) {
+          useOperationStore.getState().setLoadError(operationId, true);
+        }
       } finally {
         entry.inFlight = false;
       }
     };
+
+    const entry: PollerEntry = {
+      refCount: 1,
+      timer: null,
+      inFlight: false,
+      fetchFn: (id) => api.getOperation(id),
+      pollOnce,
+    };
+    activePollers.set(operationId, entry);
 
     void pollOnce();
     entry.timer = window.setInterval(() => {
@@ -95,6 +105,10 @@ export function useOperationPoller(
       }
     };
   }, [operationId, enabled, pollIntervalMs]);
+
+  return useCallback(() => {
+    if (operationId) void activePollers.get(operationId)?.pollOnce();
+  }, [operationId]);
 }
 
 export function resetOperationPollersForTests() {

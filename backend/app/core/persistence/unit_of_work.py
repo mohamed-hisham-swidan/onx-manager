@@ -8,7 +8,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.event_bus import DomainEvent, EventBus
+from app.core.event_bus import DeadLetterEntry, DomainEvent, EventBus
 from app.core.persistence.base import BaseRepository
 from app.core.persistence.db import database
 
@@ -62,18 +62,27 @@ class UnitOfWork:
     async def commit(self) -> None:
         if self._session:
             await self._session.commit()
-        if self._event_bus and self._events:
-            events_to_publish = list(self._events)
-            self._events.clear()
-            errors: list[Exception] = []
-            for event in events_to_publish:
-                try:
-                    await self._event_bus.publish(event)
-                except Exception as exc:
-                    logger.error("Failed to publish domain event %s: %s", event, exc)
-                    errors.append(exc)
-            if errors:
-                raise errors[0]
+        self._cleanups.clear()
+        if not self._event_bus:
+            return
+
+        events, self._events = self._events, []
+        for event in events:
+            try:
+                await self._event_bus.publish(event)
+            except Exception as exc:
+                # The write already committed. Do not replay a potentially
+                # partially delivered event or report the write as failed.
+                error_type = type(exc).__name__
+                self._event_bus._dead_letter_queue.append(
+                    DeadLetterEntry(event=event, error=f"post_commit_publish_failed:{error_type}")
+                )
+                logger.error(
+                    "Post-commit publish failed: event_type=%s correlation_id=%s error_type=%s",
+                    event.event_type,
+                    getattr(event, "correlation_id", ""),
+                    error_type,
+                )
 
     async def rollback(self) -> None:
         if self._session:
