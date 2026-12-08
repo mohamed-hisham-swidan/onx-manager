@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useMemo, useState } from "react";
 import {
   MARKETPLACE_PAGE_SIZE,
   useProjectVersionsGlobal,
@@ -24,9 +23,13 @@ export function ProjectChangelogList({
   projectId,
   onInstallVersion,
 }: ProjectChangelogListProps) {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const urlPage = Math.max(1, Number(searchParams.get("page")) || 1);
-  const offset = (urlPage - 1) * MARKETPLACE_PAGE_SIZE;
+  const [pageState, setPageState] = useState<{ projectId: string; page: number }>({
+    projectId,
+    page: 1,
+  });
+  const currentPage = pageState.projectId === projectId ? pageState.page : 1;
+  const setCurrentPage = (nextPage: number) => setPageState({ projectId, page: nextPage });
+  const offset = (currentPage - 1) * MARKETPLACE_PAGE_SIZE;
 
   const versionsQuery = useProjectVersionsGlobal(projectId, { offset });
   const { data: versionsData, isLoading, error } = versionsQuery;
@@ -34,16 +37,9 @@ export function ProjectChangelogList({
   const versions = useMemo(() => versionsData?.versions ?? [], [versionsData?.versions]);
   const totalVersions = versionsData?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(totalVersions / MARKETPLACE_PAGE_SIZE));
+  const clampedPage = Math.min(currentPage, totalPages);
 
   const [showEmptyNotes, setShowEmptyNotes] = useState(false);
-
-  useEffect(() => {
-    if (versionsData && urlPage > totalPages) {
-      const nextParams = new URLSearchParams(searchParams);
-      nextParams.set("page", String(totalPages));
-      setSearchParams(nextParams, { replace: true });
-    }
-  }, [versionsData, urlPage, totalPages, searchParams, setSearchParams]);
 
   const versionsWithNotes = useMemo(
     () => versions.filter((v) => Boolean(v.changelog && v.changelog.trim().length > 0)),
@@ -223,7 +219,13 @@ export function ProjectChangelogList({
         })}
       </div>
 
-      {totalVersions > 0 && <Pagination totalItems={totalVersions} />}
+      {totalVersions > 0 && (
+        <Pagination
+          totalItems={totalVersions}
+          page={clampedPage}
+          onPageChange={setCurrentPage}
+        />
+      )}
     </div>
   );
 }

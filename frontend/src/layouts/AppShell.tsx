@@ -20,7 +20,7 @@ export function AppShell() {
   const closeDrawer = useOperationStore((s) => s.closeDrawer);
   const location = useLocation();
   const navigate = useNavigate();
-  const rightPanelOpen = Boolean(activeDrawerId) || changeVersionOpen || rightPanelCount > 0;
+  const rightPanelOpen = changeVersionOpen || rightPanelCount > 0;
 
   const handleRetryOperation = useCallback(
     async (opId: string) => {
@@ -53,10 +53,7 @@ export function AppShell() {
   }, [rightPanelOpen, syncRightPanelSidebarCollapse]);
 
   return (
-    <div
-      className="min-h-screen bg-surface-page text-text-primary transition-colors flex flex-col"
-      style={{ "--sidebar-width": "var(--sidebar-width, 224px)" } as React.CSSProperties}
-    >
+    <div className="min-h-screen bg-surface-page text-text-primary transition-colors flex flex-col">
       <a
         href="#main-content"
         className="sr-only focus:not-sr-only focus:fixed focus:inset-block-start-3 focus:inset-inline-start-3 focus:z-50 focus:rounded-lg focus:bg-surface-elevated focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-accent-primary focus:shadow-lg focus:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus"

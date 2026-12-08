@@ -1969,7 +1969,7 @@ function SafeUpgradeWizardModalInner({
                       applyResult.upgrade_branch ?? activeBranch;
                     onClose();
                     navigate(
-                      `/servers/${serverId}/settings?tab=versioning&branch=${encodeURIComponent(targetBranch)}`,
+                      `/servers/${serverId}/versioning?branch=${encodeURIComponent(targetBranch)}`,
                     );
                   }}
                 >
@@ -2077,7 +2077,7 @@ function SafeUpgradeWizardModalInner({
           workflow="upgrade"
           onSwitchBranch={() => {
             onClose();
-            navigate(`/servers/${serverId}/settings?tab=versioning`);
+            navigate(`/servers/${serverId}/versioning`);
           }}
         />
       )}

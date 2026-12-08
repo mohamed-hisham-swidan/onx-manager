@@ -1,7 +1,7 @@
 import json
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
@@ -35,6 +35,31 @@ def _normalize_task_name(task_name: str | None) -> str:
     if not cleaned or cleaned == "backup":
         return "run_backup_task"
     return cleaned
+
+
+def _compute_schedule_next_run(
+    cron_expression: str,
+    enabled: bool,
+) -> tuple[str | None, str]:
+    now_local = datetime.now().astimezone()
+    tz_info = now_local.tzinfo or UTC
+    tz_name = getattr(tz_info, "key", None) or now_local.tzname() or "UTC"
+    if not enabled:
+        return None, tz_name
+    try:
+        if cron_expression.startswith("interval:"):
+            secs = float(cron_expression.split(":", 1)[1].rstrip("s"))
+            return format_datetime_utc(datetime.now(UTC) + timedelta(seconds=secs)), tz_name
+        from apscheduler.triggers.cron import CronTrigger
+
+        parsed = Scheduler._parse_cron(cron_expression)
+        trigger = CronTrigger(**parsed, timezone=tz_info)
+        next_fire = trigger.get_next_fire_time(None, now_local)
+        if next_fire is None:
+            return None, tz_name
+        return format_datetime_utc(next_fire.astimezone(UTC)), tz_name
+    except Exception:
+        return None, tz_name
 
 
 class CreateScheduleRequest(BaseModel):
@@ -77,6 +102,9 @@ async def list_schedules(
             or not authorize_server_action(current_user, str(job_sid), "backups.view")
         ):
             continue
+        next_run_at, tz_name = _compute_schedule_next_run(
+            j.cron_expression, bool(j.enabled)
+        )
         out.append({
             "id": j.id,
             "name": j.name,
@@ -85,6 +113,8 @@ async def list_schedules(
             "params": params,
             "enabled": bool(j.enabled),
             "last_run_at": format_datetime_utc(j.last_run_at) if j.last_run_at else None,
+            "next_run_at": next_run_at,
+            "timezone": tz_name,
             "created_at": format_datetime_utc(j.created_at) if j.created_at else None,
         })
     return out

@@ -48,6 +48,11 @@ class CreateBackupHandler(CommandHandler[CreateBackupCommand]):
                 f"Unsupported archive_format: {command.archive_format!r}",
                 field="archive_format",
             )
+        if tier == BackupTier.TIER_2 and backup_type != BackupType.FULL:
+            raise ValidationError(
+                "Encrypted archives (tier_2) only support full server scope.",
+                field="backup_type",
+            )
         backup_id = BackupJobId()
 
         async with UnitOfWork(self._event_bus) as uow:
@@ -79,6 +84,7 @@ class CreateBackupHandler(CommandHandler[CreateBackupCommand]):
                     "server_id": str(server_id),
                     "backup_type": backup_type.value,
                     "tier": tier.value,
+                    "two_tier": tier == BackupTier.TIER_2 or backup_type == BackupType.FULL,
                     "archive_format": command.archive_format,
                     "include_cas_jars": command.include_cas_jars,
                     "encrypt": command.encrypt,

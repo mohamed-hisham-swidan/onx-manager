@@ -68,3 +68,4 @@ class FileContentResponse(BaseResponse):
 
 class WriteFileContentRequest(BaseModel):
     content: str
+    create_only: bool = False

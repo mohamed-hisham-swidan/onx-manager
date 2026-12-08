@@ -552,7 +552,7 @@ export function ServerConsole({
             type="button"
             data-testid="crash-banner-view-btn"
             onClick={() => setIsCrashModalOpen(true)}
-            className="px-3 py-1.5 rounded-lg bg-status-danger hover:opacity-90 text-accent-contrast-text text-xs font-semibold shrink-0 transition-opacity shadow-xs cursor-pointer"
+            className="px-3 py-1.5 rounded-lg bg-status-danger-solid hover:bg-status-danger-solid-hover text-white text-xs font-semibold shrink-0 transition-colors shadow-xs cursor-pointer"
           >
             View Crash Report
           </button>
@@ -631,7 +631,7 @@ export function ServerConsole({
                     key={entry.id}
                     data-log-level={entry.level}
                     title={entry.isoTimestamp ? `Timestamp: ${entry.isoTimestamp}` : undefined}
-                    className="whitespace-pre-wrap break-all text-terminal-text"
+                    className="whitespace-pre-wrap break-words text-terminal-text"
                   >
                     {tokens.isoPrefix && (
                       <span data-log-token="iso" className="text-terminal-timestamp">

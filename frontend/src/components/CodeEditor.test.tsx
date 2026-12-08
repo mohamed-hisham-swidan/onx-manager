@@ -195,4 +195,37 @@ describe("CodeEditor (ISS-051)", () => {
     expect(textarea.scrollTop).toBe(0);
     expect(textarea.scrollLeft).toBe(0);
   });
+
+  it("does not trap Tab in readOnly mode and allows Esc then Tab to exit in editable mode", () => {
+    const handleChange = vi.fn();
+    const { rerender } = render(
+      <CodeEditor
+        value="hello"
+        onChange={handleChange}
+        filename="config.yml"
+        readOnly
+      />
+    );
+
+    const textarea = screen.getByRole("textbox", { name: /code editor/i });
+    const roTab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    textarea.dispatchEvent(roTab);
+    expect(roTab.defaultPrevented).toBe(false);
+    expect(handleChange).not.toHaveBeenCalled();
+
+    // Editable mode: Esc toggles tab-escape so next Tab does not preventDefault or indent
+    rerender(
+      <CodeEditor
+        value="hello"
+        onChange={handleChange}
+        filename="config.yml"
+      />
+    );
+    fireEvent.keyDown(textarea, { key: "Escape" });
+    expect(screen.getByTestId("editor-tab-hint")).toHaveTextContent("Tab moves focus");
+    const escapedTab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    textarea.dispatchEvent(escapedTab);
+    expect(escapedTab.defaultPrevented).toBe(false);
+    expect(handleChange).not.toHaveBeenCalled();
+  });
 });

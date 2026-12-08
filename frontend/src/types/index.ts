@@ -60,6 +60,8 @@ export interface ScheduleResponse {
   params: Record<string, unknown>;
   enabled: boolean;
   last_run_at: string | null;
+  next_run_at?: string | null;
+  timezone?: string | null;
   created_at: string | null;
 }
 

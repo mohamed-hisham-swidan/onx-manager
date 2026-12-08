@@ -38,6 +38,7 @@ export const CommitBranchModal: React.FC<CommitBranchModalProps> = ({
       size="sm"
       closeOnBackdrop={!isPending}
       closeOnEscape={!isPending}
+      disableClose={isPending}
     >
       <form
         onSubmit={(e) => {

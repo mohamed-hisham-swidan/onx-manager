@@ -213,4 +213,57 @@ describe("ConfirmDialog", () => {
     expect(confirmBtn.className).not.toContain("text-white");
     expect(confirmBtn.className).not.toContain("text-black");
   });
+
+  it("acquires shared body scroll lock and does not recapture focus when props change", () => {
+    document.body.style.overflow = "auto";
+    const { rerender, unmount } = render(
+      <ConfirmDialog
+        open
+        variant="danger"
+        title="Delete backup?"
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      >
+        <input aria-label="Confirm note" />
+      </ConfirmDialog>,
+    );
+
+    expect(document.body.style.overflow).toBe("hidden");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
+
+    const input = screen.getByLabelText("Confirm note");
+    input.focus();
+    expect(document.activeElement).toBe(input);
+
+    // Rerender with new callback identity and isPending=true -> must NOT steal focus back
+    rerender(
+      <ConfirmDialog
+        open
+        variant="danger"
+        title="Delete backup?"
+        isPending={true}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      >
+        <input aria-label="Confirm note" />
+      </ConfirmDialog>,
+    );
+
+    expect(document.activeElement).toBe(input);
+    unmount();
+    expect(document.body.style.overflow).toBe("auto");
+    document.body.style.overflow = "";
+  });
+
+  it("supports JSX title via aria-labelledby", () => {
+    render(
+      <ConfirmDialog
+        open
+        title={<span><span aria-hidden="true">⚠</span> Purge Cache</span>}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    expect(screen.getByRole("dialog", { name: /Purge Cache/i })).toBeInTheDocument();
+  });
 });

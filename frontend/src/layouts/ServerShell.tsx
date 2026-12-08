@@ -282,7 +282,7 @@ export function ServerShell() {
   const closeDrawer = useOperationStore((s) => s.closeDrawer);
   const openDrawer = useOperationStore((s) => s.openDrawer);
   const setOperation = useOperationStore((s) => s.setOperation);
-  const rightPanelOpen = Boolean(activeDrawerId) || changeVersionOpen || rightPanelCount > 0;
+  const rightPanelOpen = changeVersionOpen || rightPanelCount > 0;
 
   useEffect(() => {
     syncRightPanelSidebarCollapse(rightPanelOpen);
@@ -655,18 +655,50 @@ export function ServerShell() {
       ? "console"
       : location.pathname.split("/").pop() || "console");
 
+  const canConsoleView = permissions.canConsoleView
+    ? permissions.canConsoleView(effectiveServerId)
+    : permissions.canConsole(effectiveServerId);
+  const canFilesNav = canAccessFiles || Boolean(permissions.canViewLogs?.(effectiveServerId));
+  const canSettingsNav = permissions.canSettings
+    ? permissions.canSettings(effectiveServerId)
+    : permissions.canWrite(effectiveServerId);
+  const canPluginsView = permissions.canViewPlugins
+    ? permissions.canViewPlugins(effectiveServerId)
+    : permissions.canManagePlugins(effectiveServerId);
+  const canExposureView = permissions.canViewExposure(effectiveServerId);
+  const canBackupsView = permissions.canViewBackups
+    ? permissions.canViewBackups(effectiveServerId)
+    : true;
+  const canVersioningView = permissions.canViewVersioning
+    ? permissions.canViewVersioning(effectiveServerId)
+    : Boolean(permissions.canManageVersioning);
+
   const navPills = [
-    { id: "console", label: "Console", path: withBranch(`/servers/${effectiveServerId}/console`), icon: "dashboard" as const },
-    ...(canAccessFiles ? [{ id: "files", label: "Files", path: withBranch(`/servers/${effectiveServerId}/files`), icon: "folder" as const }] : []),
-    ...(supportsPlugins ? [{ id: "plugins", label: "Plugins", path: withBranch(`/servers/${effectiveServerId}/plugins`), icon: "plugin" as const }] : []),
-    ...(supportsMods ? [{ id: "mods", label: "Mods", path: withBranch(`/servers/${effectiveServerId}/mods`), icon: "plugin" as const }] : []),
-    ...(serverMode === "advanced"
+    ...(canConsoleView
+      ? [{ id: "console", label: "Console", path: withBranch(`/servers/${effectiveServerId}/console`), icon: "terminal" as const }]
+      : []),
+    ...(canFilesNav
+      ? [{ id: "files", label: "Files", path: withBranch(`/servers/${effectiveServerId}/files`), icon: "folder" as const }]
+      : []),
+    ...(canPluginsView && supportsPlugins
+      ? [{ id: "plugins", label: "Plugins", path: withBranch(`/servers/${effectiveServerId}/plugins`), icon: "plugin" as const }]
+      : []),
+    ...(canPluginsView && supportsMods
+      ? [{ id: "mods", label: "Mods", path: withBranch(`/servers/${effectiveServerId}/mods`), icon: "mod" as const }]
+      : []),
+    ...(serverMode === "advanced" && canVersioningView
       ? [{ id: "versioning", label: "Git & Versioning", path: withBranch(`/servers/${effectiveServerId}/versioning`), icon: "version-branch" as const }]
       : []),
-    { id: "network", label: "Network & Exposure", path: withBranch(`/servers/${effectiveServerId}/network`), icon: "activity" as const },
-    { id: "backups", label: "Backups", path: withBranch(`/servers/${effectiveServerId}/backups`), icon: "backup" as const },
+    ...(canExposureView
+      ? [{ id: "network", label: "Network & Exposure", path: withBranch(`/servers/${effectiveServerId}/network`), icon: "network" as const }]
+      : []),
+    ...(canBackupsView
+      ? [{ id: "backups", label: "Backups", path: `/servers/${effectiveServerId}/backups`, icon: "backup" as const }]
+      : []),
     { id: "activity", label: "Change History", path: withBranch(`/servers/${effectiveServerId}/activity`), icon: "clock" as const },
-    { id: "settings", label: "Settings", path: withBranch(`/servers/${effectiveServerId}/settings`), icon: "settings" as const },
+    ...(canSettingsNav
+      ? [{ id: "settings", label: "Settings", path: withBranch(`/servers/${effectiveServerId}/settings`), icon: "settings" as const }]
+      : []),
   ];
 
   const pendingSettings = server?.pending_settings_branch;
@@ -722,23 +754,13 @@ export function ServerShell() {
           serverType: effectiveServerType,
           supportsMods,
           supportsPlugins,
-          canConsoleView: permissions.canConsoleView
-            ? permissions.canConsoleView(serverId!)
-            : permissions.canConsole(serverId!),
-          canFiles: canAccessFiles || Boolean(permissions.canViewLogs?.(serverId!)),
-          canSettings: permissions.canSettings
-            ? permissions.canSettings(serverId!)
-            : permissions.canWrite(serverId!),
-          canPluginsView: permissions.canViewPlugins
-            ? permissions.canViewPlugins(serverId!)
-            : permissions.canManagePlugins(serverId!),
-          canExposureView: permissions.canViewExposure(serverId!),
-          canBackupsView: permissions.canViewBackups
-            ? permissions.canViewBackups(serverId!)
-            : true,
-          canVersioningView: permissions.canViewVersioning
-            ? permissions.canViewVersioning(serverId!)
-            : Boolean(permissions.canManageVersioning),
+          canConsoleView,
+          canFiles: canFilesNav,
+          canSettings: canSettingsNav,
+          canPluginsView,
+          canExposureView,
+          canBackupsView,
+          canVersioningView,
           mode: serverMode,
           branch: isNonMainBranch ? selectedBranch : undefined,
         }}
@@ -808,15 +830,15 @@ export function ServerShell() {
             )}
           </nav>
 
-          {/* Unified Server Workspace Header */}
+          {/* Pinned Server Workspace Identity & Power Header */}
           <div
             data-testid="server-context-header"
-            className={`flex flex-col gap-3 rounded-xl border px-4 py-3.5 transition-all ${
+            className={`sticky top-14 z-20 flex flex-col gap-3 rounded-xl border px-4 py-3 backdrop-blur-sm transition-all ${
               isRunning
-                ? "border-status-success-border/40 bg-status-success-bg/10 shadow-2xs"
+                ? "border-status-success-border/50 bg-surface-card/95 shadow-xs"
                 : isStarting
-                  ? "border-status-warning-border/40 bg-status-warning-bg/10 shadow-2xs"
-                  : "border-border-subtle bg-surface-card shadow-2xs"
+                  ? "border-status-warning-border/50 bg-surface-card/95 shadow-xs"
+                  : "border-border-subtle bg-surface-card/95 shadow-2xs"
             }`}
           >
             <div
@@ -934,10 +956,12 @@ export function ServerShell() {
                       {serverAddress && (
                         <>
                           <span className="text-border-subtle">•</span>
-                          <span
+                          <button
+                            type="button"
                             data-testid="server-header-copy-address"
                             onClick={handleCopyAddress}
-                            className="inline-flex items-center gap-1 cursor-pointer"
+                            aria-label={copiedAddress ? "Join address copied" : `Copy join address ${serverAddress}`}
+                            className="inline-flex items-center gap-1 rounded-md cursor-pointer focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus"
                             title={
                               isHeaderAddressPublic
                                 ? "Public exposure address — click to copy"
@@ -952,9 +976,9 @@ export function ServerShell() {
                               label={copiedAddress ? "Copied!" : serverAddress}
                               size="xs"
                               variant="inset"
-                              className="font-mono text-[11px] cursor-pointer"
+                              className="font-mono text-[11px]"
                             />
-                          </span>
+                          </button>
                         </>
                       )}
                     </div>

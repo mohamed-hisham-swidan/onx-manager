@@ -109,7 +109,7 @@ describe("TopBar", () => {
     expect(useUIStore.getState().theme).toBe("light");
   });
 
-  it("shows active background operations pill only while an operation is running", () => {
+  it("opens Operation Inbox popover with readable task names and opens OperationDrawer on selection", () => {
     setAuth();
     useOperationStore.setState({
       operations: {
@@ -132,6 +132,27 @@ describe("TopBar", () => {
           finished_at: null,
           elapsed_ms: 1000,
           steps: [],
+          metadata: { server_name: "Survival" },
+        },
+        "op-2": {
+          id: "op-2",
+          type: "BACKUP_CREATE",
+          target_type: "server",
+          target_id: "srv-1",
+          actor_id: null,
+          status: "FAILED",
+          idempotency_key: null,
+          current_step_id: null,
+          last_event_seq: 2,
+          failure_code: "DISK_FULL",
+          error_message: "Disk full",
+          cancellation_requested: false,
+          timeout_seconds: 600,
+          created_at: "2026-11-22T00:00:00Z",
+          started_at: "2026-11-22T00:00:00Z",
+          finished_at: "2026-11-22T00:01:00Z",
+          elapsed_ms: 60000,
+          steps: [],
           metadata: {},
         },
       },
@@ -141,7 +162,15 @@ describe("TopBar", () => {
     const opBtn = screen.getByLabelText("Background Operations");
     expect(opBtn).toHaveTextContent("Running (1)");
     fireEvent.click(opBtn);
+
+    expect(screen.getByTestId("operation-inbox-popover")).toBeInTheDocument();
+    const modpackItem = screen.getByRole("menuitem", { name: /Modpack Install/i });
+    expect(modpackItem).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /Create Backup/i })).toBeInTheDocument();
+
+    fireEvent.click(modpackItem);
     expect(useOperationStore.getState().activeDrawerId).toBe("op-1");
+    expect(screen.queryByTestId("operation-inbox-popover")).not.toBeInTheDocument();
   });
 
   it("hides Switch Connection button in a standard web browser", () => {

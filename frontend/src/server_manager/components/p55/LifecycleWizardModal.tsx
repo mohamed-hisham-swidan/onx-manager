@@ -68,7 +68,10 @@ export function LifecycleWizardModal({
             const isDone = item.step < currentStep;
             return (
               <React.Fragment key={item.step}>
-                <div className="inline-flex items-center gap-1.5">
+                <div
+                  aria-current={isCurrent ? "step" : undefined}
+                  className="inline-flex items-center gap-1.5"
+                >
                   <span
                     className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-bold transition-colors ${
                       isCurrent
@@ -116,6 +119,7 @@ export function LifecycleWizardModal({
       showCloseButton={!blockDismiss}
       closeOnBackdrop={!blockDismiss}
       closeOnEscape={!blockDismiss}
+      disableClose={blockDismiss}
       closeButtonAriaLabel={`Close ${title}`}
       footer={footer}
       bodyClassName="space-y-4"

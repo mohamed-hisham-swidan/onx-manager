@@ -1049,7 +1049,7 @@ function ServerVersioningPageInner() {
             selectBranch(branchName);
             navigate(
               branchName === "main"
-                ? `/servers/${serverId}/files`
+                ? `/servers/${serverId}/files?view=live-state`
                 : `/servers/${serverId}/files?branch=${encodeURIComponent(branchName)}`,
             );
           }}
@@ -1718,6 +1718,7 @@ function ServerVersioningPageInner() {
           serverId={serverId}
           webhookEnabled={Boolean(githubStatus?.webhook_enabled)}
           webhookPath={githubStatus?.webhook_path ?? null}
+          canEdit={canEdit}
           onRedelivered={(res) => {
             setActionSuccess(
               `Webhook delivery ${res.delivery_id} (${res.status}).`,

@@ -27,6 +27,7 @@ export interface MarketplaceSearchOptions {
   sort?: string;
   gameVersion?: string;
   compatibleOnly?: boolean;
+  branch?: string;
 }
 
 export function useMarketplaceSearch(
@@ -41,6 +42,7 @@ export function useMarketplaceSearch(
   const sort = options?.sort;
   const gameVersion = options?.gameVersion;
   const compatibleOnly = options?.compatibleOnly ?? false;
+  const branch = options?.branch;
   return useQuery({
     queryKey: queryKeys.plugins.marketplace.search(
       serverId,
@@ -51,6 +53,7 @@ export function useMarketplaceSearch(
       sort ?? "relevance",
       gameVersion,
       compatibleOnly,
+      branch,
     ),
     queryFn: () =>
       api.searchMarketplace(
@@ -63,6 +66,7 @@ export function useMarketplaceSearch(
         sort,
         gameVersion,
         compatibleOnly,
+        branch,
       ),
     enabled: (options?.enabled ?? true) && !!serverId,
     placeholderData: keepPreviousData,
@@ -138,12 +142,13 @@ export function useProjectVersions(
   const api = useApi();
   const offset = options?.offset ?? 0;
   const limit = options?.limit ?? MARKETPLACE_PAGE_SIZE;
+  const branch = options?.branch;
   return useQuery({
     queryKey: [
-      ...queryKeys.plugins.marketplace.versions(serverId, projectId, offset),
+      ...queryKeys.plugins.marketplace.versions(serverId, projectId, offset, branch),
       limit,
     ] as const,
-    queryFn: () => api.getProjectVersions(serverId, projectId, limit, offset),
+    queryFn: () => api.getProjectVersions(serverId, projectId, limit, offset, branch),
     enabled: (options?.enabled ?? true) && !!serverId && !!projectId,
   });
 }

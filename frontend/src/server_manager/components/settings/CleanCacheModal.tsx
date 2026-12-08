@@ -36,7 +36,7 @@ export function CleanCacheModal({ open, onClose, onSuccess }: CleanCacheModalPro
   const api = createAuthenticatedApi();
   const queryClient = useQueryClient();
 
-  const [minAgeDays, setMinAgeDays] = useState(7);
+  const [minAgeInput, setMinAgeInput] = useState("7");
   const [isPending, setIsPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -49,6 +49,12 @@ export function CleanCacheModal({ open, onClose, onSuccess }: CleanCacheModalPro
   async function handleClean(e: React.FormEvent) {
     e.preventDefault();
     if (typeof api.gcLecEntries !== "function") return;
+    const trimmed = minAgeInput.trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) {
+      setError("Enter a valid whole number of days between 0 and 3650.");
+      return;
+    }
+    const minAgeDays = Number(trimmed);
     if (!Number.isFinite(minAgeDays) || minAgeDays < 0 || minAgeDays > 3650) {
       setError("Age must be between 0 and 3650 days.");
       return;
@@ -84,6 +90,7 @@ export function CleanCacheModal({ open, onClose, onSuccess }: CleanCacheModalPro
       size="sm"
       closeOnBackdrop={!isPending}
       closeOnEscape={!isPending}
+      disableClose={isPending}
     >
       <form onSubmit={handleClean} className="space-y-4">
         {error && <Banner variant="danger" title="Cleanup failed" description={error} />}
@@ -95,10 +102,10 @@ export function CleanCacheModal({ open, onClose, onSuccess }: CleanCacheModalPro
             type="number"
             min={0}
             max={3650}
-            value={minAgeDays}
+            value={minAgeInput}
             onChange={(e) => {
               setError(null);
-              setMinAgeDays(Number(e.target.value));
+              setMinAgeInput(e.target.value);
             }}
             className="w-20 rounded-lg border border-border-subtle bg-surface-page px-2.5 py-1 text-center font-mono text-sm text-text-primary focus:outline-hidden focus:ring-2 focus:ring-border-focus"
           />

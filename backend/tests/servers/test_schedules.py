@@ -628,3 +628,30 @@ async def test_delayed_task_survives_gc_and_handler_exception_is_logged(
         "fail_op" in record.message or "kaboom failure" in str(record.exc_info)
         for record in caplog.records
     )
+
+
+def test_weekly_cron_day_names_fire_on_exact_weekday_in_apscheduler() -> None:
+    """Canonical 3-letter weekday names ('sun', 'mon', 'wed') eliminate APScheduler 0=Mon shift."""
+    from apscheduler.triggers.cron import CronTrigger
+
+    # Fixed reference: Friday 2026-01-02 00:00:00 UTC
+    ref = datetime(2026, 1, 2, 0, 0, 0, tzinfo=UTC)
+
+    sun_trigger = CronTrigger(**Scheduler._parse_cron("30 3 * * sun"), timezone=UTC)
+    next_sun = sun_trigger.get_next_fire_time(None, ref)
+    assert next_sun is not None
+    assert next_sun.weekday() == 6  # Python datetime Sunday == 6
+    assert (next_sun.year, next_sun.month, next_sun.day, next_sun.hour, next_sun.minute) == (
+        2026,
+        1,
+        4,
+        3,
+        30,
+    )
+
+    mon_trigger = CronTrigger(**Scheduler._parse_cron("30 3 * * mon"), timezone=UTC)
+    next_mon = mon_trigger.get_next_fire_time(None, ref)
+    assert next_mon is not None
+    assert next_mon.weekday() == 0  # Python datetime Monday == 0
+    assert (next_mon.year, next_mon.month, next_mon.day) == (2026, 1, 5)
+

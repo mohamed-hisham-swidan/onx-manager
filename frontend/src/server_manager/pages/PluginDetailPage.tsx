@@ -11,6 +11,9 @@ import { ProjectVersionsList } from "@/server_manager/components/ProjectVersions
 import { ProjectChangelogList } from "@/server_manager/components/ProjectChangelogList";
 import { MarketplaceMarkdown } from "@/server_manager/components/MarketplaceMarkdown";
 import { InstallModal } from "@/server_manager/components/InstallModal";
+import { ModpackVersionModal } from "@/server_manager/components/ModpackVersionModal";
+import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
+import { useAuthPermissions } from "@/hooks/useAuthPermissions";
 import {
   inferProjectTypes,
   platformProjectType,
@@ -71,13 +74,22 @@ function DetailTabs({ activeTab, onTabChange }: DetailTabsProps) {
   ];
 
   return (
-    <div className="flex border-b border-border-subtle gap-1" data-testid="detail-tabs">
+    <div
+      role="tablist"
+      aria-label="Project details"
+      className="flex border-b border-border-subtle gap-1"
+      data-testid="detail-tabs"
+    >
       {tabs.map((tab) => {
         const active = activeTab === tab.id;
         return (
           <button
             key={tab.id}
+            id={`detail-tab-${tab.id}`}
+            role="tab"
             type="button"
+            aria-selected={active}
+            aria-controls={`detail-panel-${tab.id}`}
             onClick={() => onTabChange(tab.id)}
             className={`px-4 py-2.5 text-sm border-b-2 -mb-px transition-colors cursor-pointer focus:outline-hidden focus-visible:text-text-primary ${
               active
@@ -111,6 +123,21 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
   const effectiveSection: "plugin" | "mod" =
     lockedProjectType ?? (location.pathname.includes("/mods/marketplace") ? "mod" : "plugin");
 
+  const auth = useAuthPermissions();
+  const { isServerLocked } = useServerActiveOperation(effectiveServerId || undefined);
+  const isPermissionLoading = auth.isLoading && !auth.user;
+  const canManageTargetServer =
+    !effectiveServerId ||
+    (!isPermissionLoading && (!auth.user || auth.canManagePlugins(effectiveServerId)));
+  const installDisabled = Boolean(effectiveServerId && (!canManageTargetServer || isServerLocked));
+  const installDisabledReason = isPermissionLoading
+    ? "Checking permissions..."
+    : !canManageTargetServer
+      ? "You do not have permission to install plugins or mods on this server."
+      : isServerLocked
+        ? "Installation is locked while a server operation is running."
+        : undefined;
+
   const [activeTab, setActiveTab] = useState<DetailTab>("description");
   const [installModalState, setInstallModalState] = useState<{
     open: boolean;
@@ -136,15 +163,28 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
       ? `/servers/${encodeURIComponent(routeServerId)}/${effectiveSection === "mod" ? "mods" : "plugins"}/marketplace${location.search}`
       : `/marketplace${location.search}`;
 
-  const effectiveTypes = useMemo(
-    () => (project ? inferProjectTypes(project.project_types, project.loaders) : []),
+  const normalizedProjectTypes = useMemo(
+    () => (project?.project_types ?? []).map((t) => t.trim().toLowerCase()),
     [project],
   );
+  const isModpack =
+    normalizedProjectTypes.includes("modpack") ||
+    (!isInServerShell && searchParams.get("type")?.toLowerCase() === "modpack");
+
+  const effectiveTypes = useMemo<ReadonlyArray<"plugin" | "mod" | "modpack">>(
+    () =>
+      project
+        ? isModpack
+          ? ["modpack"]
+          : inferProjectTypes(project.project_types, project.loaders)
+        : [],
+    [project, isModpack],
+  );
   const isDualModAndPlugin =
-    effectiveTypes.includes("mod") && effectiveTypes.includes("plugin");
+    !isModpack && effectiveTypes.includes("mod") && effectiveTypes.includes("plugin");
   const projectType: "plugin" | "mod" = isInServerShell
     ? effectiveSection
-    : effectiveTypes.includes("mod") && !effectiveTypes.includes("plugin")
+    : !isModpack && effectiveTypes.includes("mod") && !effectiveTypes.includes("plugin")
       ? "mod"
       : "plugin";
 
@@ -154,7 +194,7 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
 
   function buildPlatformHref(loader: string): string {
     const params = new URLSearchParams(location.search);
-    const targetType = platformProjectType(loader, projectType);
+    const targetType = isModpack ? "modpack" : platformProjectType(loader, projectType);
     params.delete("page");
     if (isInServerShell && routeServerId) {
       params.delete("type");
@@ -168,6 +208,7 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
   }
 
   function openInstallModal(version?: PluginVersionResponse) {
+    if (installDisabled && !isModpack) return;
     setInstallModalState({
       open: true,
       initialVersionId: version?.version_id,
@@ -253,10 +294,13 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
     );
   }
 
-  const primaryType = effectiveTypes[0] || project.project_types[0] || "plugin";
+  const primaryType = isModpack
+    ? "modpack"
+    : effectiveTypes[0] || project.project_types[0] || "plugin";
   const modrinthUrl = `https://modrinth.com/${primaryType}/${project.slug || project.project_id}`;
-  const formattedTypesLabel =
-    effectiveTypes.map((t) => (t === "mod" ? "Mod" : "Plugin")).join(" · ") || "—";
+  const formattedTypesLabel = isModpack
+    ? "Modpack"
+    : effectiveTypes.map((t) => (t === "mod" ? "Mod" : "Plugin")).join(" · ") || "—";
 
   const modalProject: PluginSearchResultResponse = {
     project_id: project.project_id,
@@ -264,7 +308,11 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
     title: project.title,
     description: project.description,
     author: project.author,
-    project_types: effectiveTypes.length > 0 ? effectiveTypes : project.project_types,
+    project_types: isModpack
+      ? ["modpack"]
+      : effectiveTypes.length > 0
+        ? [...effectiveTypes]
+        : project.project_types,
     downloads: project.downloads,
     follows: project.follows,
     icon_url: project.icon_url,
@@ -378,11 +426,13 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
             </a>
             <button
               type="button"
+              disabled={installDisabled && !isModpack}
+              title={!isModpack ? installDisabledReason : undefined}
               onClick={() => openInstallModal()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-sm font-medium text-accent-contrast-text transition-colors hover:bg-accent-hover cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-sm font-medium text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
               <Icon name="plus" size={16} />
-              Install
+              {isModpack ? "Create Server" : "Install"}
             </button>
           </div>
         </div>
@@ -394,6 +444,9 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
 
           {activeTab === "description" && (
             <div
+              id="detail-panel-description"
+              role="tabpanel"
+              aria-labelledby="detail-tab-description"
               className="rounded-xl border border-border-subtle bg-surface-card p-6"
               data-testid="description-section"
             >
@@ -408,18 +461,31 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
           )}
 
           {activeTab === "changelog" && (
-            <ProjectChangelogList
-              projectId={project.project_id}
-              onInstallVersion={openInstallModal}
-            />
+            <div
+              id="detail-panel-changelog"
+              role="tabpanel"
+              aria-labelledby="detail-tab-changelog"
+            >
+              <ProjectChangelogList
+                projectId={project.project_id}
+                onInstallVersion={installDisabled && !isModpack ? undefined : openInstallModal}
+              />
+            </div>
           )}
 
           {activeTab === "versions" && (
-            <ProjectVersionsList
-              projectId={project.project_id}
-              serverId={effectiveServerId || undefined}
-              onInstallVersion={openInstallModal}
-            />
+            <div
+              id="detail-panel-versions"
+              role="tabpanel"
+              aria-labelledby="detail-tab-versions"
+            >
+              <ProjectVersionsList
+                projectId={project.project_id}
+                serverId={effectiveServerId || undefined}
+                branch={effectiveBranch}
+                onInstallVersion={installDisabled && !isModpack ? undefined : openInstallModal}
+              />
+            </div>
           )}
         </div>
 
@@ -445,17 +511,23 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
         </div>
       </div>
 
-      {installModalState.open && (
-        <InstallModal
-          project={modalProject}
-          projectType={isInServerShell ? effectiveSection : isDualModAndPlugin ? undefined : projectType}
-          serverId={effectiveServerId || undefined}
-          branch={effectiveBranch}
-          initialVersionId={installModalState.initialVersionId}
-          initialVersion={installModalState.initialVersion}
-          onClose={() => setInstallModalState({ open: false })}
-        />
-      )}
+      {installModalState.open &&
+        (isModpack ? (
+          <ModpackVersionModal
+            project={modalProject}
+            onClose={() => setInstallModalState({ open: false })}
+          />
+        ) : (
+          <InstallModal
+            project={modalProject}
+            projectType={isInServerShell ? effectiveSection : isDualModAndPlugin ? undefined : projectType}
+            serverId={effectiveServerId || undefined}
+            branch={effectiveBranch}
+            initialVersionId={installModalState.initialVersionId}
+            initialVersion={installModalState.initialVersion}
+            onClose={() => setInstallModalState({ open: false })}
+          />
+        ))}
     </div>
   );
 }

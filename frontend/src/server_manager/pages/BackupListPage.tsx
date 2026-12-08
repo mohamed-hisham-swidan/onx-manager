@@ -9,6 +9,7 @@ import {
 } from "@/server_manager/hooks/useBackups";
 import { useServersList } from "@/server_manager/hooks/useServers";
 import { Icon } from "@/components/ui/Icon";
+import { PageHeader } from "@/components/ui/PageHeader";
 import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState } from "@/components/ui/States";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
@@ -51,8 +52,11 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Action failed";
 }
 
-function restoreDescription(): string {
-  return "Replaces current server files with this verified backup.";
+function restoreDescription(verification?: VerifyBackupResponse | null): string {
+  if (verification?.valid && verification.artifact_matches !== false) {
+    return "Replaces current server files with this byte-verified backup.";
+  }
+  return "Replaces current server files with this backup. Run an integrity check first if you want to verify artifact bytes before restoring.";
 }
 
 function getBackupOrigin(b: BackupResponse): "user" | "system" {
@@ -98,7 +102,8 @@ export function BackupListPage() {
   const restoreBackup = useRestoreBackup();
   const verifyBackup = useVerifyBackup();
   const deleteBackup = useDeleteBackup();
-  const { canCreate, canRestore, canDelete, canManageSchedules } = useBackupPermissions(routeServerId);
+  const { canCreate, canManageSchedules, canManageForServer } =
+    useBackupPermissions(routeServerId);
 
   const [showCreate, setShowCreate] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
@@ -112,7 +117,12 @@ export function BackupListPage() {
   const [originFilter, setOriginFilter] = useState<"all" | "user" | "system">("all");
   const [deleteTarget, setDeleteTarget] = useState<BackupResponse | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<BackupResponse | null>(null);
-  const [drawerBackup, setDrawerBackup] = useState<BackupResponse | null>(null);
+  const [drawerBackupId, setDrawerBackupId] = useState<string | null>(null);
+  const drawerBackup = useMemo(
+    () => (drawerBackupId ? (backups ?? []).find((b) => b.backup_id === drawerBackupId) ?? null : null),
+    [backups, drawerBackupId],
+  );
+  const setDrawerBackup = (b: BackupResponse | null) => setDrawerBackupId(b?.backup_id ?? null);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [verifyResults, setVerifyResults] = useState<Record<string, VerifyBackupResponse>>({});
 
@@ -270,7 +280,7 @@ export function BackupListPage() {
           toast(
             "info",
             "Restore Scheduled",
-            "Server is active. Restore will execute once the server is stopped.",
+            "Server is active. Restore is queued and will apply automatically on the next server start or restart.",
           );
         } else {
           toast("success", "Restore Started", "Restoring server data from backup.");
@@ -347,48 +357,45 @@ export function BackupListPage() {
       }
     >
       {/* Header Row */}
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0">
-          <h1 className="text-2xl font-bold tracking-tight text-text-primary">
-            Backups
-          </h1>
-          <p className="mt-1 text-sm text-text-muted">
-            Snapshots, encrypted archives, and automated backup schedules.
-          </p>
-        </div>
+      <PageHeader
+        title="Backups"
+        description="Snapshots, encrypted archives, and automated backup schedules."
+        icon="backup"
+        className="mb-0"
+        actions={
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (
+                  scopedFilterServerId &&
+                  serverObjMap.get(scopedFilterServerId)?.mode === "advanced"
+                ) {
+                  navigate(`/servers/${scopedFilterServerId}/versioning?openVault=true`);
+                  return;
+                }
+                setVaultOpen(true);
+              }}
+              aria-label="Secret Vault"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3.5 py-2 text-xs font-medium text-text-primary hover:bg-surface-hover transition-colors cursor-pointer shadow-2xs"
+            >
+              <Icon name="lock" size={14} />
+              <span>Secret Vault</span>
+            </button>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              if (
-                scopedFilterServerId &&
-                serverObjMap.get(scopedFilterServerId)?.mode === "advanced"
-              ) {
-                navigate(`/servers/${scopedFilterServerId}/versioning?openVault=true`);
-                return;
-              }
-              setVaultOpen(true);
-            }}
-            aria-label="Secret Vault"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3.5 py-2 text-xs font-medium text-text-primary hover:bg-surface-hover transition-colors cursor-pointer shadow-2xs"
-          >
-            <Icon name="lock" size={14} />
-            <span>Secret Vault</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowCreate(true)}
-            disabled={!canCreate}
-            title={!canCreate ? "You do not have permission to create backups" : undefined}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3.5 py-2 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-40 disabled:cursor-not-allowed shadow-2xs transition-colors cursor-pointer"
-          >
-            <Icon name="plus" size={14} />
-            <span>New Backup</span>
-          </button>
-        </div>
-      </div>
+            <button
+              type="button"
+              onClick={() => setShowCreate(true)}
+              disabled={!canCreate}
+              title={!canCreate ? "You do not have permission to create backups" : undefined}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3.5 py-2 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-40 disabled:cursor-not-allowed shadow-2xs transition-colors cursor-pointer"
+            >
+              <Icon name="plus" size={14} />
+              <span>New Backup</span>
+            </button>
+          </div>
+        }
+      />
 
       {/* Underline Tab Bar */}
       <div
@@ -647,7 +654,7 @@ export function BackupListPage() {
                         b.pinned && b.can_unpin === false && !b.server_deleted,
                       );
                       const canUnlockOrForceDelete = Boolean(
-                        b.pinned && !isActivelyLocked && canDelete,
+                        b.pinned && !isActivelyLocked && canManageForServer(b.server_id),
                       );
 
                       return (
@@ -748,7 +755,9 @@ export function BackupListPage() {
                             onClick={(e) => e.stopPropagation()}
                           >
                             <div className="flex items-center justify-end gap-1.5">
-                              {b.status === "completed" && canRestore && (
+                              {b.status === "completed" &&
+                                !server.deleted &&
+                                canManageForServer(b.server_id) && (
                                 <button
                                   type="button"
                                   onClick={() => setRestoreTarget(b)}
@@ -835,12 +844,14 @@ export function BackupListPage() {
                                 </button>
                               )}
 
-                              {canDelete && (
+                              {canManageForServer(b.server_id) && (
                                 <button
                                   type="button"
                                   onClick={() => setDeleteTarget(b)}
                                   disabled={
-                                    !canDelete || isActivelyLocked || deleteBackup.isPending
+                                    !canManageForServer(b.server_id) ||
+                                    isActivelyLocked ||
+                                    deleteBackup.isPending
                                   }
                                   aria-label="Delete backup"
                                   title={
@@ -874,8 +885,9 @@ export function BackupListPage() {
                   const isActivelyLocked = Boolean(
                     b.pinned && b.can_unpin === false && !b.server_deleted,
                   );
+                  const rowCanManage = canManageForServer(b.server_id);
                   const canUnlockOrForceDelete = Boolean(
-                    b.pinned && !isActivelyLocked && canDelete,
+                    b.pinned && !isActivelyLocked && rowCanManage,
                   );
 
                   return (
@@ -948,7 +960,7 @@ export function BackupListPage() {
                         className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-border-subtle"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        {b.status === "completed" && canRestore && (
+                        {b.status === "completed" && !server.deleted && rowCanManage && (
                           <button
                             type="button"
                             onClick={() => setRestoreTarget(b)}
@@ -1002,12 +1014,12 @@ export function BackupListPage() {
                             <span>Unpin</span>
                           </button>
                         )}
-                        {canDelete && (
+                        {rowCanManage && (
                           <button
                             type="button"
                             onClick={() => setDeleteTarget(b)}
                             disabled={
-                              !canDelete || isActivelyLocked || deleteBackup.isPending
+                              !rowCanManage || isActivelyLocked || deleteBackup.isPending
                             }
                             title={
                               isActivelyLocked
@@ -1045,8 +1057,8 @@ export function BackupListPage() {
         serversResolved={serversResolved}
         verification={drawerBackup ? verifyResults[drawerBackup.backup_id] : null}
         isVerifying={Boolean(drawerBackup && verifyingId === drawerBackup.backup_id)}
-        canRestore={canRestore}
-        canDelete={canDelete}
+        canRestore={drawerBackup ? canManageForServer(drawerBackup.server_id) : false}
+        canDelete={drawerBackup ? canManageForServer(drawerBackup.server_id) : false}
         onClose={() => setDrawerBackup(null)}
         onVerify={handleVerify}
         onRestore={(b) => setRestoreTarget(b)}
@@ -1084,7 +1096,11 @@ export function BackupListPage() {
       <ConfirmDialog
         open={restoreTarget !== null}
         title="Restore backup?"
-        description={restoreTarget ? restoreDescription() : undefined}
+        description={
+          restoreTarget
+            ? restoreDescription(verifyResults[restoreTarget.backup_id])
+            : undefined
+        }
         confirmLabel="Restore"
         cancelLabel="Cancel"
         variant="danger"
@@ -1096,7 +1112,7 @@ export function BackupListPage() {
           <div className="rounded-lg border border-status-warning-border bg-status-warning-bg/50 p-3 text-xs text-status-warning flex items-start gap-2">
             <Icon name="alert" size={14} className="shrink-0 mt-0.5" />
             <span>
-              This server is currently running. Restoring now will queue the restore to apply automatically on next startup.
+              This server is currently running. Restoring now will queue the restore to apply automatically on the next server start or restart.
             </span>
           </div>
         )}

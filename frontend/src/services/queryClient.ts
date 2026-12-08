@@ -43,6 +43,7 @@ export const queryKeys = {
         sort = "relevance",
         gameVersion?: string,
         compatibleOnly = false,
+        branch?: string,
       ) =>
         [
           "plugins",
@@ -56,6 +57,7 @@ export const queryKeys = {
           sort,
           gameVersion ?? "all",
           compatibleOnly,
+          branch ?? null,
         ] as const,
       // Global (no server_id) marketplace search — distinct from the server-scoped `search` key to avoid cache collisions.
       global: (
@@ -79,7 +81,8 @@ export const queryKeys = {
         ] as const,
       project: (projectId: string) => ["plugins", "marketplace", "project", projectId] as const,
       projectVersions: (projectId: string, offset = 0) => ["plugins", "marketplace", "project-versions", projectId, offset] as const,
-      versions: (serverId: string, projectId: string, offset = 0) => ["plugins", "marketplace", "versions", serverId, projectId, offset] as const,
+      versions: (serverId: string, projectId: string, offset = 0, branch?: string) =>
+        ["plugins", "marketplace", "versions", serverId, projectId, offset, branch ?? null] as const,
     },
   },
   auth: {

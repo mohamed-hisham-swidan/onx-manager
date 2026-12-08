@@ -173,6 +173,7 @@ export function ServerSettingsShell({
               return (
                 <button
                   key={item.id}
+                  id={`server-settings-tab-mobile-${item.id}`}
                   ref={(el) => {
                     tabRefs.current[`horizontal-${item.id}`] = el;
                   }}

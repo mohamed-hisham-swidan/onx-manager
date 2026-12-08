@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { Modal } from "@/components/ui/Modal";
 import { StatusBadge } from "@/components/ui/StatusBadge";
@@ -8,7 +8,8 @@ import { SERVICE_METADATA, type TargetResponse } from "@/types";
 export interface TargetCardProps {
   target: TargetResponse;
   onEditAddress: (target: TargetResponse) => void;
-  onRemoveTarget: (targetId: string) => void;
+  onRemoveTarget: (targetId: string) => Promise<void> | void;
+  isDeleting?: boolean;
   isReadOnly?: boolean;
 }
 
@@ -16,10 +17,12 @@ export function TargetCard({
   target,
   onEditAddress,
   onRemoveTarget,
+  isDeleting = false,
   isReadOnly = false,
 }: TargetCardProps) {
   const { copy } = useClipboard();
   const [isConfirmDeleteOpen, setIsConfirmDeleteOpen] = useState(false);
+  const cancelDeleteRef = useRef<HTMLButtonElement>(null);
 
   const meta = SERVICE_METADATA[target.service_type] || {
     label: target.service_type,
@@ -210,12 +213,16 @@ export function TargetCard({
       {/* Confirm Target Delete Dialog */}
       <Modal
         open={isConfirmDeleteOpen}
-        onClose={() => setIsConfirmDeleteOpen(false)}
+        onClose={() => {
+          if (!isDeleting) setIsConfirmDeleteOpen(false);
+        }}
         title="Remove Companion Target?"
         size="sm"
         closeOnBackdrop={false}
-        closeOnEscape={true}
+        closeOnEscape={!isDeleting}
+        disableClose={isDeleting}
         closeButtonAriaLabel="Close dialog"
+        initialFocusRef={cancelDeleteRef}
       >
         <div className="space-y-4">
           <p className="text-xs text-text-secondary">
@@ -223,21 +230,28 @@ export function TargetCard({
           </p>
           <div className="flex justify-end gap-3 pt-2">
             <button
+              ref={cancelDeleteRef}
               type="button"
+              disabled={isDeleting}
               onClick={() => setIsConfirmDeleteOpen(false)}
-              className="px-3 py-1.5 rounded-lg border border-border-default text-xs font-medium text-text-secondary hover:bg-surface-hover"
+              className="px-3 py-1.5 rounded-lg border border-border-default text-xs font-medium text-text-secondary hover:bg-surface-hover disabled:opacity-50"
             >
               Cancel
             </button>
             <button
               type="button"
-              onClick={() => {
-                onRemoveTarget(target.id);
-                setIsConfirmDeleteOpen(false);
+              disabled={isDeleting}
+              onClick={async () => {
+                try {
+                  await onRemoveTarget(target.id);
+                  setIsConfirmDeleteOpen(false);
+                } catch {
+                  // Error toast handled by mutation
+                }
               }}
-              className="px-3 py-1.5 rounded-lg bg-status-danger hover:opacity-90 text-white text-xs font-medium shadow-xs"
+              className="px-3 py-1.5 rounded-lg bg-status-danger hover:opacity-90 text-white text-xs font-medium shadow-xs disabled:opacity-50"
             >
-              Remove Target
+              {isDeleting ? "Removing..." : "Remove Target"}
             </button>
           </div>
         </div>

@@ -26,9 +26,11 @@ export interface ServerCardProps {
   copiedAddressId: string | null;
   canPower: boolean;
   canFiles?: boolean;
+  canDelete?: boolean;
   onStart: (server: ServerResponse, e?: React.MouseEvent) => void;
   onStop: (server: ServerResponse, e?: React.MouseEvent) => void;
   onRestart: (server: ServerResponse, e?: React.MouseEvent) => void;
+  onDelete?: (server: ServerResponse, e?: React.MouseEvent) => void;
   onRetryProvisioning: (server: ServerResponse, e?: React.MouseEvent) => void;
   onCopyAddress: (address: string, serverId: string, e: React.MouseEvent) => void;
 }
@@ -49,9 +51,11 @@ export function ServerCard({
   copiedAddressId,
   canPower,
   canFiles = true,
+  canDelete = false,
   onStart,
   onStop,
   onRestart,
+  onDelete,
   onRetryProvisioning,
   onCopyAddress,
 }: ServerCardProps) {
@@ -376,6 +380,18 @@ export function ServerCard({
           >
             <Icon name="settings" size={15} />
           </Link>
+          {canDelete && onDelete && (
+            <button
+              type="button"
+              onClick={(e) => onDelete(s, e)}
+              disabled={isDeleting}
+              aria-label={`Delete ${s.name}`}
+              title="Delete"
+              className="rounded-lg p-1.5 text-text-muted transition-colors hover:bg-status-danger-bg hover:text-status-danger disabled:opacity-40 disabled:hover:bg-transparent cursor-pointer"
+            >
+              <Icon name="trash" size={15} />
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-1">

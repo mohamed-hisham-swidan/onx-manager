@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "@/stores/authStore";
 import { createApiClient } from "@/services/api";
-import { BrandLogo } from "@/components/brand/BrandLogo";
+import { AuthPasswordInput, AuthShell } from "@/components/auth/AuthShell";
 import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import type { SystemStatusResponse } from "@/types";
 
@@ -104,157 +104,136 @@ export function SetupPage() {
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-surface-page px-4 py-8">
-      <div className="w-full max-w-md">
-        <div className="text-center mb-6">
-          <div className="flex justify-center mb-2">
-            <BrandLogo variant="full" size="md" />
-          </div>
-          <p className="text-sm text-text-muted mt-1">
-            {isLocal
-              ? "Local Desktop Setup — create your owner account to get started"
-              : "First-time Instance Setup"}
+    <AuthShell
+      subtitle={
+        isLocal
+          ? "Local Desktop Setup — create your owner account to get started"
+          : "First-time Instance Setup"
+      }
+    >
+      <form
+        onSubmit={handleSubmit}
+        className="bg-surface-card rounded-xl shadow-xs border border-border-subtle p-6 sm:p-8 space-y-5"
+      >
+        <div className="border-b border-border-subtle pb-3">
+          <h1 className="text-xl font-bold tracking-tight text-text-primary">
+            Create Owner Account
+          </h1>
+          <p className="text-xs text-text-muted mt-1">
+            This account will have full Owner privileges over this instance.
           </p>
         </div>
 
-        <form
-          onSubmit={handleSubmit}
-          className="bg-surface-card rounded-xl shadow-xs border border-border-default p-6 space-y-5"
-        >
-          <div className="border-b border-border-subtle pb-3">
-            <h2 className="text-lg font-semibold text-text-primary">
-              Create Owner Account
-            </h2>
-            <p className="text-xs text-text-muted mt-0.5">
-              This account will have full Owner privileges over this instance.
-            </p>
-          </div>
-
-          {error && (
-            <div role="alert" className="px-3 py-2 text-sm text-status-danger bg-status-danger-bg border border-status-danger-border rounded-lg space-y-2">
-              <p>{error}</p>
-              {alreadyInitialized && (
-                <button
-                  type="button"
-                  onClick={handleGoToLogin}
-                  className="px-3 py-1 bg-status-danger hover:opacity-90 text-white text-xs font-medium rounded-lg transition-colors"
-                >
-                  Go to Login Page
-                </button>
-              )}
-            </div>
-          )}
-
-          {bootstrapTokenRequired && (
-            <div>
-              <label htmlFor="bootstrapToken" className="block text-sm font-medium text-text-secondary mb-1">
-                One-Time Setup Token
-              </label>
-              <input
-                id="bootstrapToken"
-                type="text"
-                value={bootstrapToken}
-                onChange={(e) => setBootstrapToken(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-border-default bg-surface-card text-text-primary text-sm font-mono focus:outline-none focus:ring-2 focus:ring-border-focus"
-                placeholder="Paste one-time setup token"
-                autoComplete="off"
-                spellCheck={false}
-                required
-              />
-              <p className="text-xs text-text-muted mt-1">
-                Find this token in your server logs (onx logs or docker compose logs backend).
-              </p>
-            </div>
-          )}
-
-          <div>
-            <label htmlFor="username" className="block text-sm font-medium text-text-secondary mb-1">
-              Username
-            </label>
-            <input
-              id="username"
-              type="text"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-border-default bg-surface-card text-text-primary text-sm focus:outline-none focus:ring-2 focus:ring-border-focus"
-              placeholder="admin"
-              autoComplete="username"
-              required
-            />
-          </div>
-
-          <div>
-            <label htmlFor="password" className="block text-sm font-medium text-text-secondary mb-1">
-              Password
-            </label>
-            <div className="relative">
-              <input
-                id="password"
-                type={showPassword ? "text" : "password"}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full px-3 py-2 pr-10 rounded-lg border border-border-default bg-surface-card text-text-primary text-sm focus:outline-none focus:ring-2 focus:ring-border-focus"
-                placeholder="At least 8 characters"
-                autoComplete="new-password"
-                required
-              />
+        {error && (
+          <div role="alert" className="px-3 py-2 text-sm text-status-danger bg-status-danger-bg border border-status-danger-border rounded-lg space-y-2">
+            <p>{error}</p>
+            {alreadyInitialized && (
               <button
                 type="button"
-                onClick={() => setShowPassword((v) => !v)}
-                className="absolute inset-y-0 right-0 flex items-center px-3 text-text-muted hover:text-text-secondary"
-                aria-label={showPassword ? "Hide password" : "Show password"}
+                onClick={handleGoToLogin}
+                className="px-3 py-1.5 bg-status-danger-solid hover:bg-status-danger-solid-hover text-white text-xs font-medium rounded-lg transition-colors cursor-pointer"
               >
-                {showPassword ? (
-                  <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.878 9.878L3 3m6.878 6.878L21 21" />
-                  </svg>
-                ) : (
-                  <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
-                  </svg>
-                )}
+                Go to Login Page
               </button>
-            </div>
+            )}
           </div>
+        )}
 
+        {bootstrapTokenRequired && (
           <div>
-            <label htmlFor="confirmPassword" className="block text-sm font-medium text-text-secondary mb-1">
-              Confirm Password
+            <label htmlFor="bootstrapToken" className="block text-sm font-medium text-text-secondary mb-1.5">
+              One-Time Setup Token
             </label>
             <input
-              id="confirmPassword"
-              type={showPassword ? "text" : "password"}
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-border-default bg-surface-card text-text-primary text-sm focus:outline-none focus:ring-2 focus:ring-border-focus"
-              placeholder="Re-enter password"
-              autoComplete="new-password"
+              id="bootstrapToken"
+              type="text"
+              value={bootstrapToken}
+              onChange={(e) => setBootstrapToken(e.target.value)}
+              className="h-11 w-full px-3.5 rounded-lg border border-border-default bg-surface-page text-text-primary text-sm font-mono focus:outline-none focus:ring-2 focus:ring-border-focus"
+              placeholder="Paste one-time setup token"
+              autoComplete="off"
+              spellCheck={false}
               required
             />
+            <p className="text-xs text-text-muted mt-1">
+              Find this token in your server logs (onx logs or docker compose logs backend).
+            </p>
           </div>
+        )}
 
-          <div className="space-y-2 pt-2 border-t border-border-subtle">
-            {isLocal ? (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs text-text-muted">
-                  Access Mode: <strong className="text-text-primary">{accessMode}</strong> (default for personal desktop)
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setShowAccessOptions((v) => !v)}
-                  className="text-xs font-medium text-text-accent hover:underline cursor-pointer"
-                >
-                  {showAccessOptions ? "Hide options" : "Network access options"}
-                </button>
-              </div>
-            ) : (
-              <label className="block text-sm font-medium text-text-secondary">
-                Access Mode
-              </label>
-            )}
-            {(!isLocal || showAccessOptions) && (
-            <div className="grid grid-cols-1 gap-3">
+        <div>
+          <label htmlFor="username" className="block text-sm font-medium text-text-secondary mb-1.5">
+            Username
+          </label>
+          <input
+            id="username"
+            type="text"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            className="h-11 w-full px-3.5 rounded-lg border border-border-default bg-surface-page text-text-primary text-sm focus:outline-none focus:ring-2 focus:ring-border-focus"
+            placeholder="admin"
+            autoComplete="username"
+            required
+          />
+        </div>
+
+        <AuthPasswordInput
+          id="password"
+          label="Password"
+          value={password}
+          onChange={setPassword}
+          placeholder="At least 8 characters"
+          autoComplete="new-password"
+          required
+          showPassword={showPassword}
+          onToggleShowPassword={() => setShowPassword((v) => !v)}
+        />
+
+        <div>
+          <label htmlFor="confirmPassword" className="block text-sm font-medium text-text-secondary mb-1.5">
+            Confirm Password
+          </label>
+          <input
+            id="confirmPassword"
+            type={showPassword ? "text" : "password"}
+            value={confirmPassword}
+            onChange={(e) => setConfirmPassword(e.target.value)}
+            className="h-11 w-full px-3.5 rounded-lg border border-border-default bg-surface-page text-text-primary text-sm focus:outline-none focus:ring-2 focus:ring-border-focus"
+            placeholder="Re-enter password"
+            autoComplete="new-password"
+            required
+          />
+        </div>
+
+        <div className="space-y-2.5 pt-2 border-t border-border-subtle">
+          {isLocal ? (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs text-text-muted">
+                Access Mode: <strong className="text-text-primary">{accessMode}</strong>
+                {accessMode === "LOCAL" ? " (default for personal desktop)" : " (invite-only)"}
+              </span>
+              <button
+                type="button"
+                aria-expanded={showAccessOptions}
+                aria-controls="setup-access-options"
+                onClick={() => setShowAccessOptions((v) => !v)}
+                className="text-xs font-medium text-text-accent hover:underline cursor-pointer shrink-0"
+              >
+                {showAccessOptions ? "Hide options" : "Network access options"}
+              </button>
+            </div>
+          ) : (
+            <span id="setup-access-mode-label" className="block text-sm font-medium text-text-secondary">
+              Access Mode
+            </span>
+          )}
+          {(!isLocal || showAccessOptions) && (
+            <div
+              id="setup-access-options"
+              role="radiogroup"
+              aria-label="Access Mode"
+              className="grid grid-cols-1 gap-2.5"
+            >
               <label
                 className={`flex items-start p-3 rounded-lg border cursor-pointer transition-colors ${
                   accessMode === "LOCAL"
@@ -271,7 +250,7 @@ export function SetupPage() {
                     hasManuallySelectedAccessMode.current = true;
                     setAccessMode("LOCAL");
                   }}
-                  className="mt-0.5 text-accent-primary focus:ring-accent-primary"
+                  className="mt-0.5 text-accent-primary focus:ring-border-focus"
                 />
                 <div className="ml-3">
                   <span className="block text-sm font-medium text-text-primary">
@@ -299,7 +278,7 @@ export function SetupPage() {
                     hasManuallySelectedAccessMode.current = true;
                     setAccessMode("GLOBAL");
                   }}
-                  className="mt-0.5 text-accent-primary focus:ring-accent-primary"
+                  className="mt-0.5 text-accent-primary focus:ring-border-focus"
                 />
                 <div className="ml-3">
                   <span className="block text-sm font-medium text-text-primary">
@@ -311,18 +290,17 @@ export function SetupPage() {
                 </div>
               </label>
             </div>
-            )}
-          </div>
+          )}
+        </div>
 
-          <button
-            type="submit"
-            disabled={loading}
-            className="w-full py-2.5 px-4 rounded-lg bg-accent-primary hover:bg-accent-hover text-accent-contrast-text text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed mt-4"
-          >
-            {loading ? "Initializing System..." : "Complete Setup & Create Owner"}
-          </button>
-        </form>
-      </div>
-    </div>
+        <button
+          type="submit"
+          disabled={loading}
+          className="h-11 w-full px-4 rounded-lg bg-accent-primary hover:bg-accent-hover active:bg-accent-active text-accent-contrast-text text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+        >
+          {loading ? "Initializing System..." : "Complete Setup & Create Owner"}
+        </button>
+      </form>
+    </AuthShell>
   );
 }

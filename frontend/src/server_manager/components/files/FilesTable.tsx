@@ -227,6 +227,11 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                       <input
                         type="checkbox"
                         aria-label="Select all"
+                        title={
+                          totalFilteredCount > pageSize
+                            ? `Select all ${rows.length} items on this page`
+                            : "Select all items in this folder"
+                        }
                         checked={isAllSelected}
                         onChange={onToggleSelectAll}
                         className="onx-checkbox"

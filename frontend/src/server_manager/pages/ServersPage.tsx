@@ -167,7 +167,12 @@ export function ServersPage() {
   ) => {
     const next = new URLSearchParams(searchParams);
     for (const [key, value] of Object.entries(updates)) {
-      if (!value || value === "all" || (key === "sort" && value === "name") || (key === "page" && value === "1")) {
+      if (
+        !value ||
+        (key !== "q" && value === "all") ||
+        (key === "sort" && value === "name") ||
+        (key === "page" && value === "1")
+      ) {
         next.delete(key);
       } else {
         next.set(key, value);
@@ -203,7 +208,7 @@ export function ServersPage() {
   const currentPage = Math.min(requestedPage, totalPages);
 
   useEffect(() => {
-    if (requestedPage > totalPages) {
+    if (servers !== undefined && requestedPage > totalPages) {
       const next = new URLSearchParams(searchParams);
       if (totalPages <= 1) {
         next.delete("page");
@@ -212,7 +217,7 @@ export function ServersPage() {
       }
       setSearchParams(next, { replace: true });
     }
-  }, [requestedPage, totalPages, searchParams, setSearchParams]);
+  }, [servers, requestedPage, totalPages, searchParams, setSearchParams]);
 
   const paginatedServers = useMemo(() => {
     const startIdx = (currentPage - 1) * PAGE_SIZE;
@@ -533,9 +538,11 @@ export function ServersPage() {
                           copiedAddressId={copiedAddressId}
                           canPower={permissions.canPower(s.server_id)}
                           canFiles={permissions.canFiles(s.server_id)}
+                          canDelete={permissions.canDelete}
                           onStart={handleStart}
                           onStop={handleStop}
                           onRestart={handleRestart}
+                          onDelete={handleDeleteClick}
                           onRetryProvisioning={handleRetryProvisioning}
                           onCopyAddress={handleCopyAddress}
                         />
@@ -597,6 +604,7 @@ export function ServersPage() {
                 now={now}
                 copiedAddressId={copiedAddressId}
                 canPower={permissions.canPower}
+                canFiles={permissions.canFiles}
                 canDelete={permissions.canDelete}
                 onStart={handleStart}
                 onStop={handleStop}

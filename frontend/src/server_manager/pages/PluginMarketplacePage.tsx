@@ -243,6 +243,7 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
     offset,
     ...extraFilterOpts,
     ...(compatibleOnly ? { compatibleOnly: true } : {}),
+    ...(urlBranch ? { branch: urlBranch } : {}),
   });
   const search = serverId ? searchScoped : searchGlobal;
 
@@ -291,7 +292,7 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
   }, [liveMcVersions, scopedMcVersion, urlMc]);
 
   const hasActiveFilters = Boolean(
-    urlQuery || urlLoader || urlMc || urlSort !== "relevance",
+    urlQuery || urlLoader || urlMc || urlSort !== "relevance" || (serverId && !compatibleOnly),
   );
 
   function handleSearch(e: React.FormEvent) {
@@ -388,6 +389,7 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
     newParams.delete("loader");
     newParams.delete("mc");
     newParams.delete("sort");
+    newParams.delete("compat");
     newParams.delete("page");
     setSearchParams(newParams);
   }

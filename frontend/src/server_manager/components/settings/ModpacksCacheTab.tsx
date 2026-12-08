@@ -95,7 +95,6 @@ function CurseForgeCard({ canWrite }: { canWrite: boolean }) {
     } catch (err) {
       const msg = errorMessage(err);
       setError(msg);
-      setApiKey("");
       toast("error", "Failed to save key", msg);
     } finally {
       setIsSaving(false);
@@ -134,6 +133,14 @@ function CurseForgeCard({ canWrite }: { canWrite: boolean }) {
 
         {statusQuery.isLoading ? (
           <Skeleton className="h-5 w-24 rounded-full" />
+        ) : statusQuery.isError ? (
+          <span
+            data-testid="curseforge-status-unavailable"
+            className="inline-flex items-center gap-1.5 rounded-full border border-status-warning-border bg-status-warning-bg px-2.5 py-0.5 text-xs font-medium text-status-warning"
+          >
+            <Icon name="alert" size={12} />
+            <span>Status Unavailable</span>
+          </span>
         ) : (
           <StatusPill
             configured={status?.configured ?? false}

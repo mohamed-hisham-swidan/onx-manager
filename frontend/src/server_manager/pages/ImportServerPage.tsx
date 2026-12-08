@@ -87,9 +87,21 @@ export function ImportServerPage() {
     }
   };
 
+  const [manualMcVersion, setManualMcVersion] = useState("");
+  const isUnknownVersion =
+    !scanResult?.minecraft_version ||
+    scanResult.minecraft_version.trim().toLowerCase() === "unknown";
+  const resolvedMcVersion = isUnknownVersion
+    ? manualMcVersion.trim()
+    : (scanResult?.minecraft_version ?? "").trim();
+
   const handleImport = async () => {
     if (!scanResult || !scanResult.import_id) {
       setError("Missing import identifier from scan results.");
+      return;
+    }
+    if (!resolvedMcVersion || resolvedMcVersion.toLowerCase() === "unknown") {
+      setError("Please enter the server's Minecraft version before importing.");
       return;
     }
     setError("");
@@ -99,7 +111,7 @@ export function ImportServerPage() {
         import_id: scanResult.import_id,
         name: scanResult.name,
         server_type: scanResult.server_type,
-        minecraft_version: scanResult.minecraft_version || "1.20.4",
+        minecraft_version: resolvedMcVersion,
         port: scanResult.properties.port,
         motd: scanResult.properties.motd,
         max_players: scanResult.properties.max_players,
@@ -128,8 +140,10 @@ export function ImportServerPage() {
       <div className="flex items-center justify-between mb-6">
         <h2 className="text-xl font-semibold text-text-primary">Import Server</h2>
         <button
+          type="button"
+          disabled={importing}
           onClick={() => navigate("/servers")}
-          className="text-sm text-text-muted hover:text-text-primary"
+          className="text-sm text-text-muted hover:text-text-primary disabled:opacity-40 disabled:cursor-not-allowed"
         >
           &larr; Back to Servers
         </button>
@@ -222,6 +236,9 @@ export function ImportServerPage() {
                         onClick={() => {
                           setSelectedFile(null);
                           setUploadProgress(0);
+                          if (fileInputRef.current) {
+                            fileInputRef.current.value = "";
+                          }
                         }}
                         className="text-xs text-status-danger hover:underline shrink-0 ml-3"
                       >
@@ -284,9 +301,23 @@ export function ImportServerPage() {
               <span className="text-text-muted">Software</span>
               <span className="text-text-primary font-medium capitalize">{scanResult.server_type}</span>
             </div>
-            <div className="flex justify-between">
+            <div className="flex justify-between items-center gap-3">
               <span className="text-text-muted">Version</span>
-              <span className="text-text-primary font-medium">{scanResult.minecraft_version || "Unknown"}</span>
+              {isUnknownVersion ? (
+                <input
+                  type="text"
+                  aria-label="Minecraft Version"
+                  value={manualMcVersion}
+                  onChange={(e) => {
+                    setError("");
+                    setManualMcVersion(e.target.value);
+                  }}
+                  placeholder="Enter MC version (e.g. 1.21.4)"
+                  className="rounded-lg border border-status-warning-border bg-surface-page px-2.5 py-1 text-xs font-mono text-text-primary focus:border-border-focus focus:outline-hidden"
+                />
+              ) : (
+                <span className="text-text-primary font-medium">{scanResult.minecraft_version}</span>
+              )}
             </div>
             <div className="flex justify-between">
               <span className="text-text-muted">Path</span>

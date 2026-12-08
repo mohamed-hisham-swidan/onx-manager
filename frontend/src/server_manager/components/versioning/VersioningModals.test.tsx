@@ -79,7 +79,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
       expect(onClose).toHaveBeenCalled();
 
       // Backdrop click should not close (preserving closeOnBackdrop=false)
-      const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60");
+      const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay");
       expect(backdrop).toBeInTheDocument();
       fireEvent.click(backdrop!);
       expect(onClose).toHaveBeenCalledTimes(1);

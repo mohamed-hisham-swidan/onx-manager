@@ -147,7 +147,7 @@ describe("MaterializationBrowserModal", () => {
       />
     );
 
-    const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60");
+    const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay");
     expect(backdrop).toBeInTheDocument();
     fireEvent.click(backdrop!);
     expect(handleClose).toHaveBeenCalledTimes(1);
@@ -177,7 +177,7 @@ describe("MaterializationBrowserModal", () => {
     const createBtn = screen.getByRole("button", { name: "Create Worktree" });
     await user.click(createBtn);
 
-    const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60");
+    const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay");
     expect(backdrop).toBeInTheDocument();
     fireEvent.click(backdrop!);
     expect(handleClose).not.toHaveBeenCalled();

@@ -270,7 +270,13 @@ describe("ServerFilesPage", () => {
     await user.click(within(dialog).getByRole("button", { name: /create & edit/i }));
 
     await waitFor(() => {
-      expect(writeServerFileContentMock).toHaveBeenCalledWith("srv-1", "ops.json", "");
+      expect(writeServerFileContentMock).toHaveBeenCalledWith(
+        "srv-1",
+        "ops.json",
+        "",
+        undefined,
+        { createOnly: true },
+      );
     });
     expect(await screen.findByText("Editing: ops.json")).toBeInTheDocument();
   });
@@ -636,19 +642,24 @@ describe("ServerFilesPage", () => {
 
     expect(await screen.findByText("Editing: bukkit.yml")).toBeInTheDocument();
 
-    // Clicking X on a clean file closes the file AND automatically exits Split View
+    // Clicking X on a clean file closes the file while preserving Split View explorer
     await user.click(screen.getByTestId("editor-close-btn"));
     await waitFor(() => {
-      expect(screen.queryByTestId("files-split-workspace")).not.toBeInTheDocument();
+      expect(screen.getByTestId("files-split-placeholder")).toBeInTheDocument();
     });
-    expect(screen.queryByTestId("files-split-placeholder")).not.toBeInTheDocument();
-    expect(screen.getByTestId("files-split-view-toggle")).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByTestId("files-split-workspace")).toBeInTheDocument();
+    expect(screen.getByTestId("files-split-view-toggle")).toHaveAttribute("aria-pressed", "true");
 
-    // Re-open Split View, make file dirty, click X -> ConfirmDialog guard, Discard exits Split View
-    await user.click(screen.getByTestId("files-split-view-toggle"));
+    // Open file in Split View, make it dirty, clicking the SAME file preserves dirty edits
     await user.click(screen.getByText("server.properties"));
     const dirtyEditor = await screen.findByLabelText("Code Editor");
     await user.type(dirtyEditor, "\nunsaved=true");
+    await user.click(
+      within(screen.getByTestId("files-split-left-pane")).getByText("server.properties"),
+    );
+    expect((screen.getByLabelText("Code Editor") as HTMLTextAreaElement).value).toContain("unsaved=true");
+
+    // Click X -> ConfirmDialog guard, Keep Editing retains editor, Discard returns to split placeholder
     await user.click(screen.getByTestId("editor-close-btn"));
 
     const closeDialog = await screen.findByRole("dialog");
@@ -660,11 +671,11 @@ describe("ServerFilesPage", () => {
     const confirmCloseDialog = await screen.findByRole("dialog");
     await user.click(within(confirmCloseDialog).getByRole("button", { name: "Discard" }));
     await waitFor(() => {
-      expect(screen.queryByTestId("files-split-workspace")).not.toBeInTheDocument();
+      expect(screen.getByTestId("files-split-placeholder")).toBeInTheDocument();
     });
   });
 
-  it("closes open log and exits Split View when clicking X in LogFileViewer", async () => {
+  it("closes open log while preserving Split View explorer when clicking X in LogFileViewer", async () => {
     const user = userEvent.setup();
     listServerFilesMock.mockImplementation((_srv: string, _path?: string, _branch?: string, scope?: string) => {
       if (scope === "logs") {
@@ -704,10 +715,10 @@ describe("ServerFilesPage", () => {
 
     await user.click(screen.getByTestId("log-viewer-close-btn"));
     await waitFor(() => {
-      expect(screen.queryByTestId("files-split-workspace")).not.toBeInTheDocument();
+      expect(screen.getByTestId("files-split-placeholder")).toBeInTheDocument();
     });
-    expect(screen.queryByTestId("files-split-placeholder")).not.toBeInTheDocument();
-    expect(screen.getByTestId("files-split-view-toggle")).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByTestId("files-split-workspace")).toBeInTheDocument();
+    expect(screen.getByTestId("files-split-view-toggle")).toHaveAttribute("aria-pressed", "true");
   });
 
   it("blocks drag-and-drop on main branch and Logs & Crashes while allowing working branch upload", async () => {
@@ -935,5 +946,69 @@ describe("ServerFilesPage", () => {
     const liveTextarea = await screen.findByRole("textbox");
     expect(liveTextarea).toHaveAttribute("readonly");
     expect(screen.queryByRole("button", { name: "Save Live State" })).not.toBeInTheDocument();
+  });
+
+  it("allows Logs-only users to render and query Logs without being blocked by !canAccessFiles", async () => {
+    vi.spyOn(serversUtils, "useFleetPermissions").mockReturnValue({
+      canFiles: () => false,
+      canViewLogs: () => true,
+    } as unknown as ReturnType<typeof serversUtils.useFleetPermissions>);
+
+    listServerFilesMock.mockImplementation((_srv: string, _path?: string, _branch?: string, scope?: string) => {
+      if (scope === "logs") {
+        return Promise.resolve([
+          {
+            name: "latest.log",
+            path: "logs/latest.log",
+            is_dir: false,
+            size: 256,
+            modified_at: new Date().toISOString(),
+            editable: false,
+            log_category: "server_log",
+          },
+        ]);
+      }
+      return Promise.resolve([]);
+    });
+
+    renderPage("srv-1", ["/servers/srv-1/files"]);
+    expect(await screen.findByText("latest.log")).toBeInTheDocument();
+    expect(screen.queryByText("Access Denied")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("files-view-switcher")).not.toBeInTheDocument();
+  });
+
+  it("blocks New File collision in modal and reports partial bulk delete results honestly", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    // New File collision guard blocks overwriting existing server.properties
+    await user.click(await screen.findByRole("button", { name: /new file/i }));
+    const newDialog = await screen.findByRole("dialog");
+    await user.type(within(newDialog).getByLabelText("File name"), "server.properties");
+    await user.click(within(newDialog).getByRole("button", { name: /create & edit/i }));
+    expect(within(newDialog).getByText(/already exists/i)).toBeInTheDocument();
+    expect(writeServerFileContentMock).not.toHaveBeenCalled();
+    await user.click(within(newDialog).getByRole("button", { name: "Cancel" }));
+
+    // Partial bulk delete: server.properties succeeds, world fails -> world stays selected
+    deleteServerFileMock.mockImplementation((_srv: string, path: string) => {
+      if (path === "world") return Promise.reject(new Error("Directory locked"));
+      return Promise.resolve();
+    });
+
+    await user.click(screen.getByRole("checkbox", { name: "Select all" }));
+    await user.click(screen.getByRole("button", { name: /delete selected \(2\)/i }));
+    const confirmDialog = await screen.findByRole("dialog");
+    await user.click(within(confirmDialog).getByRole("button", { name: /^delete$/i }));
+
+    await waitFor(() => {
+      expect(toast).toHaveBeenCalledWith(
+        "error",
+        "Partial delete completed",
+        expect.stringContaining("world"),
+      );
+    });
+    expect(screen.getByRole("checkbox", { name: "Select server.properties" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select world" })).toBeChecked();
   });
 });

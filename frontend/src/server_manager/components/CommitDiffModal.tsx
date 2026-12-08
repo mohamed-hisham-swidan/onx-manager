@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Modal } from "@/components/ui/Modal";
 import { createAuthenticatedApi } from "@/services/api";
 import { Icon } from "@/components/ui/Icon";
@@ -35,6 +35,7 @@ export function CommitDiffModal({
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"summary" | "configs" | "mods" | "env">("summary");
+  const requestSeqRef = useRef(0);
   const resetKey = `${isOpen}:${fromCommitId}:${toCommitId}`;
   const [prevResetKey, setPrevResetKey] = useState(resetKey);
   if (isOpen && resetKey !== prevResetKey) {
@@ -45,17 +46,22 @@ export function CommitDiffModal({
   }
 
   const loadDiff = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     setIsLoading(true);
     setError(null);
     try {
       const data = await api.diffCommits(serverId, activeFrom, activeTo);
+      if (seq !== requestSeqRef.current) return;
       setDiff(data);
     } catch (err: unknown) {
+      if (seq !== requestSeqRef.current) return;
       const msg = err instanceof Error ? err.message : "Failed to load commit diff.";
       setError(msg);
       setDiff(null);
     } finally {
-      setIsLoading(false);
+      if (seq === requestSeqRef.current) {
+        setIsLoading(false);
+      }
     }
   }, [serverId, activeFrom, activeTo, api]);
 
@@ -64,12 +70,13 @@ export function CommitDiffModal({
     if (isOpen && activeFrom && activeTo) {
       void Promise.resolve().then(() => {
         if (alive) {
-          loadDiff();
+          void loadDiff();
         }
       });
     }
     return () => {
       alive = false;
+      requestSeqRef.current += 1;
     };
   }, [isOpen, activeFrom, activeTo, loadDiff]);
 

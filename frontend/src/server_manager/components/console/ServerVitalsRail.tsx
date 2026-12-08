@@ -26,16 +26,8 @@ export interface ServerVitalsRailProps {
   metrics?: MetricsSnapshot[];
   exposure?: ServerExposureResponse | null;
   healthStatus?: ServerHealthStatusResponse | null;
-  supportsModpacks: boolean;
   canConsole: boolean;
-  canWrite: boolean;
-  isModpackDisabled?: boolean;
-  modpackDisabledTitle?: string;
-  isUpgradeDisabled?: boolean;
-  upgradeDisabledTitle?: string;
   onOpenDiagnostics: () => void;
-  onOpenModpackWizard: () => void;
-  onOpenSafeUpgradeWizard: () => void;
 }
 
 function formatDetailedUptime(seconds: number): string {
@@ -168,16 +160,8 @@ export function ServerVitalsRail({
   metrics,
   exposure,
   healthStatus,
-  supportsModpacks,
   canConsole,
-  canWrite,
-  isModpackDisabled = false,
-  modpackDisabledTitle,
-  isUpgradeDisabled = false,
-  upgradeDisabledTitle,
   onOpenDiagnostics,
-  onOpenModpackWizard,
-  onOpenSafeUpgradeWizard,
 }: ServerVitalsRailProps) {
   const { copy } = useClipboard();
 
@@ -273,7 +257,10 @@ export function ServerVitalsRail({
   const conflictCount = runtime?.owner_conflicts?.length ?? 0;
 
   return (
-    <div className="flex flex-col gap-3.5">
+    <div
+      data-testid="server-vitals-grid"
+      className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 items-start"
+    >
       {/* Card 1: Connection & Health */}
       <div
         data-testid="connection-health-card"
@@ -514,55 +501,6 @@ export function ServerVitalsRail({
           canConsole={canConsole}
         />
       )}
-
-      {/* Card 4: Maintenance & Diagnostics */}
-      <div
-        data-testid="modpack-upgrade-quick-actions"
-        className="rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs space-y-2"
-      >
-        <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5">
-          <Icon name="sliders" size={14} className="text-accent-primary" />
-          <span>Maintenance &amp; Diagnostics</span>
-        </h3>
-
-        <button
-          type="button"
-          data-testid="open-diagnostics-drawer-btn"
-          onClick={onOpenDiagnostics}
-          className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-border-subtle bg-surface-muted px-3 py-2 text-xs font-medium text-text-primary transition-colors hover:border-border-hover hover:bg-surface-hover cursor-pointer"
-        >
-          <Icon name="info" size={14} />
-          <span>Runtime &amp; Server Info</span>
-        </button>
-
-        {canWrite && supportsModpacks && (
-          <button
-            type="button"
-            data-testid="detail-open-modpack-wizard-btn"
-            disabled={isModpackDisabled}
-            title={modpackDisabledTitle}
-            onClick={onOpenModpackWizard}
-            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-3 py-2 text-xs font-medium text-text-primary shadow-2xs transition-colors hover:border-border-hover hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-          >
-            <Icon name="download" size={14} />
-            <span>Install Modpack</span>
-          </button>
-        )}
-
-        {canWrite && (
-          <button
-            type="button"
-            data-testid="detail-open-safe-upgrade-wizard-btn"
-            disabled={isUpgradeDisabled}
-            title={upgradeDisabledTitle}
-            onClick={onOpenSafeUpgradeWizard}
-            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-3 py-2 text-xs font-medium text-text-primary shadow-2xs transition-colors hover:border-border-hover hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-          >
-            <Icon name="restart" size={14} />
-            <span>Change Version</span>
-          </button>
-        )}
-      </div>
     </div>
   );
 }

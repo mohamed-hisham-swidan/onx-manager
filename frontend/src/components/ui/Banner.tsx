@@ -78,7 +78,7 @@ export const Banner: React.FC<BannerProps> = ({
           type="button"
           onClick={onDismiss}
           aria-label="Dismiss banner"
-          className="shrink-0 rounded-lg p-1 text-text-muted hover:bg-black/10 dark:hover:bg-white/10 hover:text-text-primary transition-colors focus:outline-hidden"
+          className="shrink-0 rounded-lg p-1 text-text-muted hover:bg-surface-hover hover:text-text-primary transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus"
         >
           <Icon name="x" size={16} />
         </button>

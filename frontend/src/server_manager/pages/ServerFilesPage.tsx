@@ -70,7 +70,7 @@ export function ServerFilesPage() {
     };
   }, [isResizingSplit, updateSplitRatio]);
 
-  if (!c.canAccessFiles) {
+  if (!c.canAccessFiles && !c.canViewLogsOnly) {
     return (
       <ForbiddenState
         title="Access Denied"
@@ -85,24 +85,6 @@ export function ServerFilesPage() {
     : c.isLiveState
       ? c.liveStateQuery
       : c.filesQuery;
-  if (activeListQuery.isLoading && !activeListQuery.data) return <PageSkeleton />;
-  if (activeListQuery.error) {
-    if (activeListQuery.error instanceof ApiError && activeListQuery.error.status === 403) {
-      return (
-        <ForbiddenState
-          title="Access Denied"
-          message={extractApiErrorMessage(activeListQuery.error, "Permission denied")}
-          onBack={() => navigate(`/servers/${c.serverId}/console`)}
-        />
-      );
-    }
-    return (
-      <ErrorState
-        message={extractApiErrorMessage(activeListQuery.error, "Failed to load files")}
-        onRetry={() => void activeListQuery.refetch()}
-      />
-    );
-  }
 
   const renderEditorOrLogViewer = (compact: boolean) => {
     if (!c.editingFile) return null;
@@ -177,7 +159,48 @@ export function ServerFilesPage() {
     );
   }
 
+  if (!c.splitView) {
+    if (activeListQuery.isLoading && !activeListQuery.data) return <PageSkeleton />;
+    if (activeListQuery.error) {
+      if (activeListQuery.error instanceof ApiError && activeListQuery.error.status === 403) {
+        return (
+          <ForbiddenState
+            title="Access Denied"
+            message={extractApiErrorMessage(activeListQuery.error, "Permission denied")}
+            onBack={() => navigate(`/servers/${c.serverId}/console`)}
+          />
+        );
+      }
+      return (
+        <ErrorState
+          message={extractApiErrorMessage(activeListQuery.error, "Failed to load files")}
+          onRetry={() => void activeListQuery.refetch()}
+        />
+      );
+    }
+  }
+
   const renderLeftPaneContent = (embedded: boolean) => {
+    if (embedded && activeListQuery.isLoading && !activeListQuery.data) {
+      return <PageSkeleton />;
+    }
+    if (embedded && activeListQuery.error) {
+      if (activeListQuery.error instanceof ApiError && activeListQuery.error.status === 403) {
+        return (
+          <ForbiddenState
+            title="Access Denied"
+            message={extractApiErrorMessage(activeListQuery.error, "Permission denied")}
+            onBack={() => navigate(`/servers/${c.serverId}/console`)}
+          />
+        );
+      }
+      return (
+        <ErrorState
+          message={extractApiErrorMessage(activeListQuery.error, "Failed to load files")}
+          onRetry={() => void activeListQuery.refetch()}
+        />
+      );
+    }
     if (c.isLogsView) {
       return (
         <LogsTabView
@@ -494,6 +517,7 @@ export function ServerFilesPage() {
         key={c.showNewFile ? "new-file-open" : "new-file-closed"}
         open={c.showNewFile}
         currentPath={c.currentPath}
+        existingNames={(c.filesQuery.data ?? []).map((f) => f.name)}
         isPending={c.newFileMutation.isPending}
         onClose={() => c.setShowNewFile(false)}
         onCreate={(fileName, initialContent) => c.newFileMutation.mutate({ fileName, initialContent })}
@@ -518,26 +542,63 @@ export function ServerFilesPage() {
       <ConfirmDialog
         open={c.pendingOverwrite !== null}
         title="Overwrite Existing Files?"
-        description={c.pendingOverwrite ? `${c.pendingOverwrite.collisions.join(", ")} already exist(s) in this folder. Overwrite?` : undefined}
+        description={
+          c.pendingOverwrite
+            ? `${c.pendingOverwrite.collisions.join(", ")} already exist(s) in ${c.pendingOverwrite.currentPath || "root"}${c.pendingOverwrite.branch ? ` (branch ${c.pendingOverwrite.branch})` : ""}. Overwrite?`
+            : undefined
+        }
         confirmLabel="Overwrite"
         variant="warning"
-        isPending={c.uploadBatchMutation.isPending}
+        isPending={c.uploadBatchMutation.isPending || isServerLocked}
         onConfirm={() => {
-          if (!c.pendingOverwrite) return;
-          const toUpload = c.pendingOverwrite.files;
+          const target = c.pendingOverwrite;
+          if (!target || isServerLocked) return;
+          if (
+            target.serverId !== c.serverId ||
+            target.branch !== c.activeBranch ||
+            target.currentPath !== c.currentPath
+          ) {
+            c.setPendingOverwrite(null);
+            return;
+          }
           c.setPendingOverwrite(null);
-          c.uploadBatchMutation.mutate(toUpload);
+          c.uploadBatchMutation.mutate({
+            files: target.files,
+            serverId: target.serverId,
+            branch: target.branch,
+            path: target.currentPath,
+          });
         }}
         onCancel={() => c.setPendingOverwrite(null)}
       />
       <ConfirmDialog
-        open={c.showBulkDelete}
+        open={c.showBulkDelete && c.bulkDeleteTarget !== null}
         title="Delete Selected Items"
-        description={`Are you sure you want to delete ${c.selectedPaths.size} selected item(s)? This action cannot be undone.`}
+        description={
+          c.bulkDeleteTarget
+            ? `Are you sure you want to delete ${c.bulkDeleteTarget.paths.length} selected item(s) from ${c.bulkDeleteTarget.currentPath || "root"}${c.bulkDeleteTarget.branch ? ` (branch ${c.bulkDeleteTarget.branch})` : ""}? This action cannot be undone.`
+            : undefined
+        }
         confirmLabel={c.bulkDeleteMutation.isPending ? "Deleting..." : "Delete"}
         variant="danger"
-        isPending={c.bulkDeleteMutation.isPending}
-        onConfirm={() => c.bulkDeleteMutation.mutate(Array.from(c.selectedPaths))}
+        isPending={c.bulkDeleteMutation.isPending || isServerLocked}
+        onConfirm={() => {
+          const target = c.bulkDeleteTarget;
+          if (!target || isServerLocked) return;
+          if (
+            target.serverId !== c.serverId ||
+            target.branch !== c.activeBranch ||
+            target.currentPath !== c.currentPath
+          ) {
+            c.setShowBulkDelete(false);
+            return;
+          }
+          c.bulkDeleteMutation.mutate({
+            paths: target.paths,
+            serverId: target.serverId,
+            branch: target.branch,
+          });
+        }}
         onCancel={() => { if (!c.bulkDeleteMutation.isPending) c.setShowBulkDelete(false); }}
       />
       <ConfirmDialog
@@ -564,12 +625,33 @@ export function ServerFilesPage() {
       />
       <ConfirmDialog
         open={c.fileToDelete !== null}
-        title={c.fileToDelete?.is_dir ? "Delete Folder" : "Delete File"}
-        description={`Are you sure you want to delete ${c.fileToDelete?.name}? ${c.fileToDelete?.is_dir ? "All contents will be permanently deleted. " : ""}This action cannot be undone.`}
+        title={c.fileToDelete?.row.is_dir ? "Delete Folder" : "Delete File"}
+        description={
+          c.fileToDelete
+            ? `Are you sure you want to delete ${c.fileToDelete.row.name}${c.fileToDelete.branch ? ` on branch ${c.fileToDelete.branch}` : ""}? ${c.fileToDelete.row.is_dir ? "All contents will be permanently deleted. " : ""}This action cannot be undone.`
+            : undefined
+        }
         confirmLabel={c.deleteMutation.isPending ? "Deleting..." : "Delete"}
         variant="danger"
-        isPending={c.deleteMutation.isPending}
-        onConfirm={() => c.fileToDelete && c.deleteMutation.mutate(c.fileToDelete.path)}
+        isPending={c.deleteMutation.isPending || isServerLocked}
+        onConfirm={() => {
+          const target = c.fileToDelete;
+          if (!target || isServerLocked) return;
+          if (
+            target.serverId !== c.serverId ||
+            target.branch !== c.activeBranch ||
+            target.currentPath !== c.currentPath ||
+            target.viewMode !== c.viewMode
+          ) {
+            c.setFileToDelete(null);
+            return;
+          }
+          c.deleteMutation.mutate({
+            path: target.row.path,
+            serverId: target.serverId,
+            branch: target.branch,
+          });
+        }}
         onCancel={() => { if (!c.deleteMutation.isPending) c.setFileToDelete(null); }}
       />
     </FullAreaDropOverlay>

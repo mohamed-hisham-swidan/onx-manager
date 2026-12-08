@@ -191,12 +191,17 @@ export function CreateServerPage() {
   }, [api, data.serverType, versionsRetryKey]);
 
   const portFetchedRef = useRef(false);
+  const portTouchedRef = useRef(false);
   useEffect(() => {
     if (step === "config" && !portFetchedRef.current) {
       portFetchedRef.current = true;
       api
         .getAvailablePort()
-        .then((r) => setData((d) => (d.port === 25565 ? { ...d, port: r.port } : d)))
+        .then((r) =>
+          setData((d) =>
+            !portTouchedRef.current && d.port === 25565 ? { ...d, port: r.port } : d,
+          ),
+        )
         .catch(() => {});
     }
   }, [api, step]);
@@ -204,6 +209,9 @@ export function CreateServerPage() {
   const update = (partial: Partial<WizardData>) => {
     if ("name" in partial) {
       nameTouchedRef.current = true;
+    }
+    if ("port" in partial) {
+      portTouchedRef.current = true;
     }
     if (!ramCustomized && ("minMemoryMb" in partial || "maxMemoryMb" in partial)) {
       setRamCustomized(true);

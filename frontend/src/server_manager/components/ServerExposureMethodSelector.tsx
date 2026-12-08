@@ -40,6 +40,7 @@ export interface ServerExposureMethodSelectorProps {
   isGeneratingClaim?: boolean;
   isResettingAgent?: boolean;
   isReadOnly?: boolean;
+  canManageHostAgent?: boolean;
 }
 
 export function ServerExposureMethodSelector({
@@ -55,6 +56,7 @@ export function ServerExposureMethodSelector({
   isGeneratingClaim = false,
   isResettingAgent = false,
   isReadOnly = false,
+  canManageHostAgent = true,
 }: ServerExposureMethodSelectorProps) {
   // Local form inputs
   const [cloudflareMode, setCloudflareMode] = useState<"tcp" | "quick" | "subdomain">(
@@ -68,6 +70,7 @@ export function ServerExposureMethodSelector({
   const [showToken, setShowToken] = useState(false);
   const [acknowledgedWarning, setAcknowledgedWarning] = useState(false);
   const [isRotatingToken, setIsRotatingToken] = useState(false);
+  const [hasDirtyFields, setHasDirtyFields] = useState(false);
 
   // Method switch confirmation state (F-75-17)
   const [pendingMethod, setPendingMethod] = useState<ExposureMethodType | null>(null);
@@ -76,9 +79,9 @@ export function ServerExposureMethodSelector({
   const firstInputRef = useRef<HTMLInputElement>(null);
   const switchInputRef = useRef<HTMLInputElement>(null);
 
-  // Sync draft state from server exposure during rendering (React 19 pattern)
+  // Sync draft state from server exposure only when user has not dirtied the form
   const [syncedExposure, setSyncedExposure] = useState<ServerExposureResponse | null | undefined>(null);
-  if (exposure && syncedExposure !== exposure) {
+  if (exposure && !hasDirtyFields && syncedExposure !== exposure) {
     setSyncedExposure(exposure);
     if (exposure.cloudflare_mode && exposure.cloudflare_mode !== "quick") {
       setCloudflareMode(exposure.cloudflare_mode);
@@ -340,26 +343,46 @@ export function ServerExposureMethodSelector({
           {/* playit.gg Form */}
           {draftMethod === "playit" && (
             <div className="space-y-4">
-              {/* If host agent is unclaimed, mount decoupled PlayitClaimCard */}
-              {!agent?.claimed && (
-                <PlayitClaimCard
-                  claimed={Boolean(agent?.claimed)}
-                  claimActive={Boolean(agent?.claim_active || claimData?.claim_code)}
-                  claimCode={claimData?.claim_code}
-                  claimUrl={claimData?.claim_url}
-                  claimExpiresAt={claimData?.expires_at || agent?.claim_expires_at}
-                  onGenerateClaim={async () => {
-                    await onGenerateClaim();
-                  }}
-                  isGenerating={isGeneratingClaim}
-                  onResetAgent={onResetAgent}
-                  isResetting={isResettingAgent}
-                  title="playit.gg Game Server Tunnel"
-                  description="A playit claim authorizes this host to publish Minecraft game servers through encrypted edge tunnels."
-                />
+              {/* Mount PlayitClaimCard when unclaimed OR when RECLAIM_REQUIRED */}
+              {(!agent?.claimed || isReclaimRequired) && (
+                canManageHostAgent ? (
+                  <PlayitClaimCard
+                    claimed={Boolean(agent?.claimed) && !isReclaimRequired}
+                    claimActive={Boolean(agent?.claim_active || claimData?.claim_code)}
+                    claimCode={claimData?.claim_code}
+                    claimUrl={claimData?.claim_url}
+                    claimExpiresAt={claimData?.expires_at || agent?.claim_expires_at}
+                    onGenerateClaim={async () => {
+                      await onGenerateClaim();
+                    }}
+                    isGenerating={isGeneratingClaim}
+                    onResetAgent={onResetAgent}
+                    isResetting={isResettingAgent}
+                    title={
+                      isReclaimRequired
+                        ? "playit.gg Re-Authorization Required"
+                        : "playit.gg Game Server Tunnel"
+                    }
+                    description={
+                      isReclaimRequired
+                        ? "The host playit.gg credentials must be re-authorized to restore public tunnels."
+                        : "A playit claim authorizes this host to publish Minecraft game servers through encrypted edge tunnels."
+                    }
+                  />
+                ) : (
+                  <div className="rounded-lg border border-status-warning-border bg-status-warning-bg/50 p-4 text-xs text-text-secondary space-y-1">
+                    <div className="flex items-center gap-2 font-semibold text-status-warning">
+                      <Icon name="lock" size={14} />
+                      <span>Host Owner Authorization Required</span>
+                    </div>
+                    <p>
+                      Only the panel Owner or Administrator can authorize or reset the host playit.gg agent.
+                    </p>
+                  </div>
+                )
               )}
 
-              {agent?.claimed && (
+              {agent?.claimed && !isReclaimRequired && (
                 <div className="space-y-3">
                   <div className="rounded-lg border border-status-success-border bg-status-success-bg p-4">
                     <div className="flex items-center gap-2 text-status-success font-semibold text-xs">
@@ -399,7 +422,10 @@ export function ServerExposureMethodSelector({
                     id="upnp-subdomain"
                     type="text"
                     value={subdomainPrefix}
-                    onChange={(e) => setSubdomainPrefix(e.target.value)}
+                    onChange={(e) => {
+                      setHasDirtyFields(true);
+                      setSubdomainPrefix(e.target.value);
+                    }}
                     placeholder="play"
                     className="w-full px-3 py-1.5 rounded-lg border border-border-default bg-surface-card text-text-primary text-xs font-mono"
                   />
@@ -691,7 +717,15 @@ export function ServerExposureMethodSelector({
         closeButtonAriaLabel="Close dialog"
         initialFocusRef={switchInputRef}
       >
-        <div className="space-y-4">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (switchConfirmInput.trim() === "SWITCH") {
+              handleConfirmSwitch();
+            }
+          }}
+          className="space-y-4"
+        >
           <div className="space-y-2 rounded-lg bg-status-warning-bg p-3.5 border border-status-warning-border">
             <label
               htmlFor="switch-typed-input"
@@ -722,15 +756,14 @@ export function ServerExposureMethodSelector({
               Cancel
             </button>
             <button
-              type="button"
-              onClick={handleConfirmSwitch}
+              type="submit"
               disabled={switchConfirmInput.trim() !== "SWITCH"}
               className="px-4 py-2 rounded-lg bg-status-warning hover:opacity-90 text-white text-xs font-medium transition-colors disabled:opacity-40 shadow-xs"
             >
               Switch Method
             </button>
           </div>
-        </div>
+        </form>
       </Modal>
     </div>
   );
