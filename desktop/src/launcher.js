@@ -286,6 +286,7 @@
 
   btnToggleLogs.addEventListener("click", async () => {
     const isOpen = backendLogs.classList.toggle("open");
+    btnToggleLogs.setAttribute("aria-expanded", String(isOpen));
     if (isOpen) {
       const lines = await api.getBackendLogs();
       backendLogs.textContent = lines.length > 0 ? lines.join("\n") : "(no Local Panel output captured yet)";

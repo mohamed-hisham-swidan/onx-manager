@@ -35,11 +35,13 @@
     .shell {
       width: 100%;
       max-width: 820px;
+      min-width: 0;
       display: grid;
       gap: 20px;
     }
     .header {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 16px;
@@ -54,7 +56,7 @@
     .brand p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
       gap: 16px;
     }
     .card {
@@ -62,6 +64,7 @@
       border: 1px solid var(--border);
       border-radius: 14px;
       padding: 20px;
+      min-width: 0;
       display: flex;
       flex-direction: column;
       gap: 14px;
@@ -149,6 +152,7 @@
     }
     .setup-cmd-header {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
@@ -207,6 +211,7 @@
     .saved-list { display: flex; flex-direction: column; gap: 8px; }
     .saved-item {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
@@ -252,7 +257,7 @@
         <p class="desc">
           Runs the ONX Manager Local Panel silently in the background with your isolated Python 3.12 runtime and loads the UI directly.
         </p>
-        <div class="status-pill">
+        <div class="status-pill" role="status" aria-live="polite">
           <span id="backend-dot" class="dot"></span>
           <span id="backend-status-text">Checking Local Panel...</span>
         </div>
@@ -266,13 +271,13 @@
             <pre id="local-setup-cmd" class="setup-cmd"></pre>
           </div>
         </div>
-        <div id="local-splash" class="alert ok" style="display:none;"></div>
-        <div id="local-error" class="alert error" style="display:none;"></div>
+        <div id="local-splash" class="alert ok" role="status" aria-live="polite" style="display:none;"></div>
+        <div id="local-error" class="alert error" role="alert" aria-live="polite" style="display:none;"></div>
         <div class="row">
           <button id="btn-connect-local" class="primary" type="button">Open Local Panel</button>
           <button id="btn-stop-local" class="danger" type="button" style="display:none;">Stop</button>
           <button id="btn-restart-local" type="button">Restart Local Panel</button>
-          <button id="btn-toggle-logs" type="button">Logs</button>
+          <button id="btn-toggle-logs" type="button" aria-expanded="false" aria-controls="backend-logs">Logs</button>
         </div>
         <label class="toggle-option" for="chk-auto-start-local">
           <input id="chk-auto-start-local" type="checkbox" checked />
@@ -295,7 +300,7 @@
             <label for="remote-url">Panel URL</label>
             <input id="remote-url" type="text" inputmode="url" placeholder="https://mc.example.com" required />
           </div>
-          <div id="remote-status" class="alert" style="display:none; margin-bottom: 12px;"></div>
+          <div id="remote-status" class="alert" role="status" aria-live="polite" style="display:none; margin-bottom: 12px;"></div>
           <div class="row">
             <button id="btn-test-remote" type="button">Test Connection</button>
             <button id="btn-connect-remote" class="primary" type="submit">Connect &amp; Save</button>
