@@ -1,20 +1,19 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import vm from "node:vm";
 
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..", "..");
 
-const {
-  APP_DISPLAY_NAME,
-  LINUX_DESKTOP_NAME,
-  configureDesktopIdentity,
-  resolveBrandIconPath,
-} = require("../windowIcon.js");
+const { LAUNCHER_PARTITION, getRemotePartitionName } = require("../connectionsStore.js");
+const { resolveBrandIconPath } = require("../windowIcon.js");
 
 test("resolveBrandIconPath prefers high-res Linux PNGs and falls back cleanly", () => {
   const assetsDir = path.join(desktopRoot, "assets");
@@ -50,26 +49,134 @@ test("desktop/assets/icons contains valid PNG icons across required sizes", () =
   }
 });
 
-test("configureDesktopIdentity sets app name and Linux desktop name safely", () => {
-  const calls = [];
-  const fakeApp = {
-    setName: (name) => calls.push(["setName", name]),
-    setDesktopName: (name) => calls.push(["setDesktopName", name]),
+async function launchRemotePanel(t, windowImageEmpty) {
+  const dataDir = fs.mkdtempSync(path.join(tmpdir(), "onx-window-icons-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const windows = [];
+  const identity = {};
+  const ipcHandlers = new Map();
+  const noop = () => {};
+  let startup;
+
+  class TestWindow extends EventEmitter {
+    constructor(options) {
+      super();
+      this.options = options;
+      this.identity = { ...identity };
+      this.webContents = Object.assign(new EventEmitter(), {
+        mainFrame: { url: "" },
+        getURL: () => this.webContents.mainFrame.url,
+        setWindowOpenHandler: noop,
+        send: noop,
+      });
+      windows.push(this);
+    }
+
+    async loadURL(url) {
+      this.webContents.mainFrame.url = url;
+      this.webContents.emit("did-finish-load");
+    }
+
+    loadFile(file) { return this.loadURL(pathToFileURL(file).href); }
+    setIcon(image) { this.appliedIcon = image; }
+    setMenuBarVisibility() {}
+    isDestroyed() { return false; }
+    isMinimized() { return false; }
+    show() { this.visible = true; }
+    hide() { this.visible = false; }
+    focus() {}
+  }
+
+  const iconPath = path.join(desktopRoot, "assets", "icons", "512x512.png");
+  const fakeElectron = {
+    app: Object.assign(new EventEmitter(), {
+      setName: (name) => { identity.name = name; },
+      setDesktopName: (name) => { identity.desktopName = name; },
+      getPath: () => dataDir,
+      commandLine: { appendSwitch: noop },
+      requestSingleInstanceLock: () => true,
+      whenReady: () => ({ then: (initialize) => { startup = initialize(); } }),
+    }),
+    BrowserWindow: TestWindow,
+    ipcMain: { handle: (channel, handler) => ipcHandlers.set(channel, handler) },
+    Menu: { setApplicationMenu: noop, buildFromTemplate: noop },
+    Tray: class extends EventEmitter {
+      setToolTip() {}
+      setContextMenu() {}
+    },
+    nativeImage: {
+      createFromPath: (file) => ({
+        file,
+        isEmpty: () => windowImageEmpty && file === iconPath,
+        resize: noop,
+      }),
+    },
+    session: {
+      fromPartition: () => ({ setPermissionRequestHandler: noop, setPermissionCheckHandler: noop }),
+    },
   };
+  const mainPath = path.join(desktopRoot, "src", "main.js");
+  const requireMainDependency = createRequire(mainPath);
+  vm.runInNewContext(fs.readFileSync(mainPath, "utf8"), {
+    __dirname: path.dirname(mainPath),
+    process: { platform: "linux", argv: ["--chooser"], on: noop },
+    setTimeout,
+    clearTimeout,
+    require: (id) => {
+      if (id === "electron") return fakeElectron;
+      if (id === "./backendManager") {
+        return {
+          LocalBackendManager: class {
+            hasLocalInstallation() { return false; }
+            getSnapshot() { return null; }
+            async stop() {}
+          },
+          probePanelEndpoint: async (url) => ({ ok: true, url }),
+        };
+      }
+      return requireMainDependency(id);
+    },
+  }, { filename: mainPath });
+  await startup;
 
-  configureDesktopIdentity(fakeApp, "linux");
-  assert.deepEqual(calls, [
-    ["setName", APP_DISPLAY_NAME],
-    ["setDesktopName", LINUX_DESKTOP_NAME],
-  ]);
+  const [launcher] = windows;
+  const { webContents } = launcher;
+  const profile = { id: "saved-remote", name: "Example", url: "https://panel.example/" };
+  const result = await ipcHandlers.get("desktop:connect-remote")(
+    { sender: webContents, senderFrame: webContents.mainFrame },
+    profile,
+  );
+  const [, panel] = windows;
+  assert.equal(result.committed, true);
+  assert.equal(launcher.visible, false);
+  assert.equal(panel.visible, true);
+  assert.equal(launcher.options.webPreferences.partition, LAUNCHER_PARTITION);
+  assert.equal(panel.options.webPreferences.partition, getRemotePartitionName(profile.id));
+  return { windows, iconPath };
+}
 
-  calls.length = 0;
-  configureDesktopIdentity(fakeApp, "win32");
-  assert.deepEqual(calls, [["setName", APP_DISPLAY_NAME]]);
+test("Launcher and remote Panel share the packaged Linux identity and window icon", async (t) => {
+  const { windows, iconPath } = await launchRemotePanel(t, false);
+  const { desktopName, build } = require("../../package.json");
+  const { entry } = build.linux.desktop;
+  assert.equal(desktopName, "onx-manager.desktop");
+  assert.equal(build.linux.syncDesktopName, true);
+  assert.equal(entry.Name, "ONX Manager");
+  assert.equal(entry.StartupWMClass, path.basename(desktopName, ".desktop"));
+  assert.equal(entry.Icon, entry.StartupWMClass);
+  for (const win of windows) {
+    assert.deepEqual(win.identity, { name: entry.Name, desktopName });
+    assert.equal(win.options.icon.file, iconPath);
+    assert.equal(win.appliedIcon?.file, iconPath);
+  }
+});
 
-  // Guarded when setDesktopName is absent
-  const minimalApp = { setName: (name) => calls.push(["setName", name]) };
-  assert.doesNotThrow(() => configureDesktopIdentity(minimalApp, "linux"));
+test("an empty native image leaves the resolved constructor icon path in place", async (t) => {
+  const { windows, iconPath } = await launchRemotePanel(t, true);
+  for (const win of windows) {
+    assert.equal(win.options.icon, iconPath);
+    assert.equal(win.appliedIcon, undefined);
+  }
 });
 
 test("launcher.html uses Obsidian Graphite tokens, inline X-and-ring SVG, and single-row local actions", () => {

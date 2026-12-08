@@ -1,5 +1,6 @@
 import { Link } from "react-router-dom";
 import { Icon } from "@/components/ui/Icon";
+import { PageHeader } from "@/components/ui/PageHeader";
 import { formatUptime } from "@/server_manager/components/servers/serversUtils";
 import {
   isAttentionStatus,
@@ -91,94 +92,15 @@ export function DashboardHeader({
 
   return (
     <header className="space-y-4">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-        <div className="min-w-0 space-y-2">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-border-subtle bg-surface-muted text-text-accent">
-              <Icon name="dashboard" size={18} />
-            </div>
-            <div className="min-w-0">
-              <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-text-primary">
-                Dashboard
-              </h1>
-              <p className="text-xs sm:text-sm text-text-muted">
-                {isLocal && !showFullControls
-                  ? "Local fleet health, resources, and quick sharing."
-                  : "Live fleet health, resources, and recent activity."}
-              </p>
-            </div>
-          </div>
-
-          {/* Real Daemon Status Strip */}
-          {(dockerKnown || dbKnown || versionLabel || panelUptime) && (
-            <div
-              role="status"
-              aria-label="Daemon status"
-              className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pl-0.5 text-xs text-text-secondary"
-            >
-              {dockerKnown && (
-                <span className="inline-flex items-center gap-1.5 font-medium whitespace-nowrap">
-                  <span
-                    className={`h-2 w-2 rounded-full ${
-                      dockerConnected ? "bg-status-success" : "bg-status-danger"
-                    }`}
-                    aria-hidden="true"
-                  />
-                  <span className={dockerConnected ? "text-status-success" : "text-status-danger"}>
-                    {dockerConnected ? "Docker Connected" : "Docker Offline"}
-                  </span>
-                </span>
-              )}
-
-              {dockerKnown && dbKnown && (
-                <span className="text-text-muted" aria-hidden="true">
-                  ·
-                </span>
-              )}
-
-              {dbKnown && (
-                <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      dbReady ? "bg-status-success" : "bg-status-warning"
-                    }`}
-                    aria-hidden="true"
-                  />
-                  <span className={dbReady ? "text-text-secondary" : "text-status-warning"}>
-                    {dbReady ? "Database Ready" : "Database Degraded"}
-                  </span>
-                </span>
-              )}
-
-              {versionLabel && (
-                <>
-                  {(dockerKnown || dbKnown) && (
-                    <span className="text-text-muted" aria-hidden="true">
-                      ·
-                    </span>
-                  )}
-                  <span className="font-mono text-text-muted whitespace-nowrap">
-                    {versionLabel}
-                  </span>
-                </>
-              )}
-
-              {panelUptime && (
-                <>
-                  <span className="text-text-muted" aria-hidden="true">
-                    ·
-                  </span>
-                  <span className="font-mono text-text-muted whitespace-nowrap tabular-nums">
-                    Panel {panelUptime.replace(/^Up\s+/i, "up ")}
-                  </span>
-                </>
-              )}
-            </div>
-          )}
-        </div>
-
-        {(permissions.canImport || permissions.canCreate) && (
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+      <PageHeader
+        title="Dashboard"
+        icon="dashboard"
+        className="mb-0!"
+        description={isLocal && !showFullControls
+          ? "Local fleet health, resources, and quick sharing."
+          : "Live fleet health, resources, and recent activity."}
+        actions={(permissions.canImport || permissions.canCreate) && (
+          <>
             {permissions.canImport && (
               <Link
                 to="/servers/import"
@@ -197,9 +119,59 @@ export function DashboardHeader({
                 <span>New Server</span>
               </Link>
             )}
-          </div>
+          </>
         )}
-      </div>
+      />
+
+      {(dockerKnown || dbKnown || versionLabel || panelUptime) && (
+        <div
+          role="status"
+          aria-label="Daemon status"
+          className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pl-0.5 text-xs text-text-secondary"
+        >
+          {dockerKnown && (
+            <span className="inline-flex items-center gap-1.5 font-medium whitespace-nowrap">
+              <span
+                className={`h-2 w-2 rounded-full ${dockerConnected ? "bg-status-success" : "bg-status-danger"}`}
+                aria-hidden="true"
+              />
+              <span className={dockerConnected ? "text-status-success" : "text-status-danger"}>
+                {dockerConnected ? "Docker Connected" : "Docker Offline"}
+              </span>
+            </span>
+          )}
+
+          {dockerKnown && dbKnown && <span className="text-text-muted" aria-hidden="true">·</span>}
+
+          {dbKnown && (
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${dbReady ? "bg-status-success" : "bg-status-warning"}`}
+                aria-hidden="true"
+              />
+              <span className={dbReady ? "text-text-secondary" : "text-status-warning"}>
+                {dbReady ? "Database Ready" : "Database Degraded"}
+              </span>
+            </span>
+          )}
+
+          {versionLabel && (
+            <>
+              {(dockerKnown || dbKnown) && <span className="text-text-muted" aria-hidden="true">·</span>}
+              <span className="font-mono text-text-muted whitespace-nowrap">{versionLabel}</span>
+            </>
+          )}
+
+          {panelUptime && (
+            <>
+              <span className="text-text-muted" aria-hidden="true">·</span>
+              <span className="font-mono text-text-muted whitespace-nowrap tabular-nums">
+                Panel {panelUptime.replace(/^Up\s+/i, "up ")}
+              </span>
+            </>
+          )}
+        </div>
+      )}
 
       {/* Actionable Attention Banner */}
       {showAttentionBanner && (

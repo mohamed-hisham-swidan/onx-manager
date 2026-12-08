@@ -38,11 +38,12 @@ const {
   validatePanelSender,
 } = require("./securityPolicy");
 const {
+  APP_DISPLAY_NAME,
   configureDesktopIdentity,
   resolveBrandIconPath,
 } = require("./windowIcon");
 
-// Configure desktop identity before app.whenReady() for Linux/Wayland taskbar icon matching.
+// Set the shared desktop identity before Electron creates any native windows.
 configureDesktopIdentity(app, process.platform);
 
 // Disable unused heavy background features to keep memory footprint lean.
@@ -84,10 +85,8 @@ function getWindowIcon() {
   return windowIcon.isEmpty() ? iconPath : windowIcon;
 }
 
-function applyWindowIcon(win) {
-  if (!win || win.isDestroyed() || typeof win.setIcon !== "function") return;
-  const icon = getWindowIcon();
-  if (icon && typeof icon !== "string" && !icon.isEmpty()) {
+function applyWindowIcon(win, icon) {
+  if (typeof icon !== "string" && typeof win.setIcon === "function") {
     win.setIcon(icon);
   }
 }
@@ -175,14 +174,15 @@ function createLauncherWindow() {
 
   const launcherSession = session.fromPartition(LAUNCHER_PARTITION);
   configureSessionSecurity(launcherSession);
+  const icon = getWindowIcon();
 
   launcherWindow = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 960,
     minHeight: 640,
-    title: "ONX Manager",
-    icon: getWindowIcon(),
+    title: APP_DISPLAY_NAME,
+    icon,
     autoHideMenuBar: true,
     backgroundColor: "#08090e",
     show: false,
@@ -201,7 +201,7 @@ function createLauncherWindow() {
   if (typeof launcherWindow.removeMenu === "function") {
     launcherWindow.removeMenu();
   }
-  applyWindowIcon(launcherWindow);
+  applyWindowIcon(launcherWindow, icon);
 
   attachSharedWindowShortcuts(launcherWindow);
 
@@ -253,13 +253,15 @@ function loadCandidatePanelWindow({ mode, url, label, partition, signal, gen }) 
       activeLocalOrigin = new URL(url).origin;
     }
 
+    const icon = getWindowIcon();
+
     const candidateWin = new BrowserWindow({
       width: 1280,
       height: 820,
       minWidth: 960,
       minHeight: 640,
-      title: label ? `ONX Manager — ${label}` : "ONX Manager",
-      icon: getWindowIcon(),
+      title: label ? `${APP_DISPLAY_NAME} — ${label}` : APP_DISPLAY_NAME,
+      icon,
       autoHideMenuBar: true,
       backgroundColor: "#08090e",
       show: false,
@@ -278,7 +280,7 @@ function loadCandidatePanelWindow({ mode, url, label, partition, signal, gen }) 
     if (typeof candidateWin.removeMenu === "function") {
       candidateWin.removeMenu();
     }
-    applyWindowIcon(candidateWin);
+    applyWindowIcon(candidateWin, icon);
 
     attachSharedWindowShortcuts(candidateWin);
 
@@ -735,7 +737,6 @@ if (!gotSingleInstanceLock) {
   });
 
   app.whenReady().then(async () => {
-    configureDesktopIdentity(app, process.platform);
     backendManager = new LocalBackendManager({
       onStatusChange: (snap) => {
         const current = coordinator.getActiveTarget();

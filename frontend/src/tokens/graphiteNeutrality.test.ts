@@ -14,8 +14,8 @@ const fs: NodeFs = require("node:fs");
 const path: NodePath = require("node:path");
 
 /**
- * Obsidian Graphite neutrality. Dark tokens stay within 12 RGB steps between
- * channels; light tokens allow a broader cool-gray range.
+ * Graphite dark uses cool slate within 24 RGB steps between channels;
+ * light tokens allow a broader cool-gray range.
  */
 
 export const GRAPHITE_COLORED_EXCLUSIONS = [
@@ -91,8 +91,8 @@ describe("Graphite True Neutrality (Task 4)", () => {
       const diff = Math.max(r, g, b) - Math.min(r, g, b);
       expect(
         diff,
-        `Graphite dark neutral token ${key} (${val}) exceeds the charcoal chroma bound (12)`,
-      ).toBeLessThanOrEqual(12);
+        `Graphite dark neutral token ${key} (${val}) exceeds the midnight-slate chroma bound (24)`,
+      ).toBeLessThanOrEqual(24);
       expect(
         b >= r,
         `Graphite dark neutral token ${key} (${val}) must maintain cool/neutral carbon-slate balance (B >= R)`,

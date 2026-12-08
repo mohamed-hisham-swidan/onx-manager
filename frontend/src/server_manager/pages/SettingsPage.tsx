@@ -158,7 +158,7 @@ export function SettingsPage() {
           isLocalZeroLogin={isLocalZeroLogin}
         />
       ) : (
-        <ApiKeysPage />
+        <ApiKeysPage embedded />
       )}
     </SettingsShell>
   );

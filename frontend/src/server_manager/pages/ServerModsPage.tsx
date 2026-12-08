@@ -28,19 +28,29 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { Icon } from "@/components/ui/Icon";
 import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState } from "@/components/ui/States";
-import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
-import { Pagination } from "@/components/ui/Pagination";
+import { ViewModeToggle, type ViewMode } from "@/components/ui/ViewModeToggle";
 import { TableSkeleton } from "@/components/Skeleton";
 import { toast } from "@/stores/toastStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { useLastUsedServerStore } from "@/stores/lastUsedServerStore";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { ModpackInstallWizardModal } from "@/server_manager/components/p55";
+import {
+  InstalledAddon,
+  InstalledAddonToggle,
+  InstalledAddonUninstall,
+  InstalledAddonsCollection,
+} from "@/server_manager/components/addons/InstalledAddonsCollection";
+import {
+  isInstalledAddonEnabled,
+  useInstalledAddonViewMode,
+} from "@/server_manager/components/addons/installedAddonState";
 import { FullAreaDropOverlay } from "@/components/ui/FullAreaDropOverlay";
 import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
 import type { PluginResponse } from "@/types";
 
 const PAGE_SIZE = 15;
+const VIEW_MODE_STORAGE_KEY = "onx_mods_view_mode";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Action failed";
@@ -174,55 +184,8 @@ function ClientOnlyBadge({ warning }: { warning?: string | null }) {
   );
 }
 
-function isModEnabled(mod: PluginResponse): boolean {
-  if (mod.is_disabled_on_disk) return false;
-  const st = (mod.status || "").toLowerCase();
-  return st === "enabled" || st === "installed";
-}
-
-const ModStatusToggle = memo(function ModStatusToggle({
-  mod,
-  onToggle,
-  isPending,
-}: {
-  mod: PluginResponse;
-  onToggle: () => void;
-  isPending: boolean;
-}) {
-  const isEnabled = isModEnabled(mod);
-  return (
-    <div className="flex items-center gap-2">
-      <button
-        type="button"
-        role="switch"
-        aria-checked={isEnabled}
-        aria-label={`${isEnabled ? "Disable" : "Enable"} ${mod.name}`}
-        onClick={onToggle}
-        disabled={isPending}
-        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-accent-primary focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 ${
-          isEnabled ? "bg-accent-primary" : "bg-border-default"
-        }`}
-      >
-        <span className="sr-only">{isEnabled ? "Enabled" : "Disabled"}</span>
-        <span
-          aria-hidden="true"
-          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-accent-contrast-text shadow-xs ring-0 transition duration-200 ease-in-out ${
-            isEnabled ? "translate-x-5" : "translate-x-0"
-          }`}
-        />
-      </button>
-      <span
-        className={`text-xs font-medium ${
-          isEnabled ? "text-status-success" : "text-text-muted"
-        }`}
-      >
-        {isEnabled ? "Enabled" : "Disabled"}
-      </span>
-    </div>
-  );
-});
-
-const ModTableRow = memo(function ModTableRow({
+const InstalledMod = memo(function InstalledMod({
+  mode,
   mod,
   customIconUrl,
   isActionDisabled,
@@ -233,6 +196,7 @@ const ModTableRow = memo(function ModTableRow({
   onSelectCustomIcon,
   onClearCustomIcon,
 }: {
+  mode: ViewMode;
   mod: PluginResponse;
   customIconUrl?: string;
   isActionDisabled: boolean;
@@ -251,76 +215,54 @@ const ModTableRow = memo(function ModTableRow({
     () => onClearCustomIcon(mod),
     [mod, onClearCustomIcon],
   );
-  const handleRowToggle = useCallback(() => onToggle(mod), [mod, onToggle]);
 
   return (
-    <tr className="hover:bg-surface-hover/50 transition-colors">
-      <td className="px-4 py-3">
-        <div className="flex items-start gap-3">
-          <ModIcon
-            iconUrl={mod.icon_url}
-            customIconUrl={customIconUrl}
-            name={mod.name}
-            onSelectCustomIcon={handleSelectIcon}
-            onClearCustomIcon={handleClearIcon}
-          />
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <p className="font-medium text-text-primary">{mod.name}</p>
-              {mod.mod_id && (
-                <span className="rounded bg-surface-page px-1.5 py-0.5 font-mono text-[11px] text-text-muted border border-border-subtle">
-                  {mod.mod_id}
-                </span>
-              )}
-              <ClientOnlyBadge warning={mod.warning} />
-            </div>
-            {mod.description && (
-              <p
-                className="mt-0.5 line-clamp-1 text-xs text-text-muted"
-                title={mod.description}
-              >
-                {mod.description}
-              </p>
-            )}
-            {mod.filename && (
-              <p
-                className="mt-0.5 truncate font-mono text-xs text-text-muted opacity-80"
-                title={mod.filename}
-              >
-                {mod.filename}
-              </p>
-            )}
-          </div>
-        </div>
-      </td>
-      <td className="hidden px-4 py-3 sm:table-cell">
-        <LoaderBadge loader={mod.loader} />
-      </td>
-      <td className="hidden px-4 py-3 text-text-muted md:table-cell">
-        {mod.version || "—"}
-      </td>
-      <td className="px-4 py-3">
-        <ModStatusToggle
-          mod={mod}
-          onToggle={handleRowToggle}
-          isPending={isActionDisabled || isTogglePending}
+    <InstalledAddon
+      mode={mode}
+      title={mod.name}
+      description={mod.description}
+      filename={mod.filename}
+      icon={
+        <ModIcon
+          iconUrl={mod.icon_url}
+          customIconUrl={customIconUrl}
+          name={mod.name}
+          onSelectCustomIcon={handleSelectIcon}
+          onClearCustomIcon={handleClearIcon}
         />
-      </td>
-      <td className="px-4 py-3 text-right">
-        <InlineConfirmButton
-          label="Uninstall"
-          confirmLabel="Sure?"
-          variant="ghost"
-          size="xs"
-          icon="trash"
-          iconOnly
+      }
+      badges={
+        <>
+          {mod.mod_id && (
+            <span className="rounded border border-border-subtle bg-surface-page px-1.5 py-0.5 font-mono text-[11px] text-text-muted">
+              {mod.mod_id}
+            </span>
+          )}
+          <ClientOnlyBadge warning={mod.warning} />
+        </>
+      }
+      metadata={[
+        <LoaderBadge loader={mod.loader} />,
+        <span className="font-mono text-xs">{mod.version || "—"}</span>,
+      ]}
+      status={
+        <InstalledAddonToggle
+          name={mod.name}
+          enabled={isInstalledAddonEnabled(mod)}
+          disabled={isActionDisabled || isTogglePending}
+          showLabel
+          onToggle={() => onToggle(mod)}
+        />
+      }
+      actions={
+        <InstalledAddonUninstall
+          name={mod.name}
           disabled={isActionDisabled || isUninstallPending}
-          ariaLabel={`Uninstall ${mod.name}`}
-          title="Uninstall"
-          onConfirm={() => onRequestUninstall(mod)}
+          iconOnly
+          onUninstall={() => onRequestUninstall(mod)}
         />
-      </td>
-    </tr>
+      }
+    />
   );
 });
 
@@ -434,6 +376,7 @@ export function ServerModsPage() {
   const [selectedServerId, setSelectedServerId] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [currentPage, setCurrentPage] = useState(1);
+  const [viewMode, setViewMode] = useInstalledAddonViewMode(VIEW_MODE_STORAGE_KEY);
   const [isModpackWizardOpen, setIsModpackWizardOpen] = useState(false);
   const [droppedPackFile, setDroppedPackFile] = useState<File | null>(null);
   const [customIcons, setCustomIcons] = useState<Record<string, string>>(() =>
@@ -580,7 +523,7 @@ export function ServerModsPage() {
   const { mutate: toggleModMutate } = toggleMod;
   const handleToggle = useCallback(
     (mod: PluginResponse) => {
-      const isCurrentlyEnabled = isModEnabled(mod);
+      const isCurrentlyEnabled = isInstalledAddonEnabled(mod);
       const targetState = !isCurrentlyEnabled;
 
       toggleModMutate(
@@ -708,7 +651,7 @@ export function ServerModsPage() {
             ? `Manage mods, loaders, and custom addons for branch "${activeBranch}"`
             : "Manage mods, loaders, and custom addons for this server"
         }
-        icon="plugin"
+        icon="mod"
         actions={
           effectiveServerId ? (
             <>
@@ -910,6 +853,14 @@ export function ServerModsPage() {
                 </span>
               )}
             </div>
+            {!isNonModdedServer && (
+              <ViewModeToggle
+                mode={viewMode}
+                onChange={setViewMode}
+                storageKey={VIEW_MODE_STORAGE_KEY}
+                className="self-start sm:self-auto"
+              />
+            )}
           </div>
 
           {/* Content */}
@@ -918,59 +869,31 @@ export function ServerModsPage() {
           ) : error ? (
             <ErrorState message={error instanceof Error ? error.message : "Failed to load mods"} />
           ) : filteredMods.length > 0 ? (
-            <div className="overflow-hidden rounded-xl border border-border-default bg-surface-card shadow-xs">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-border-subtle bg-surface-page/50">
-                    <th className="px-4 py-3 text-left font-medium text-text-muted">
-                      Mod
-                    </th>
-                    <th className="hidden px-4 py-3 text-left font-medium text-text-muted sm:table-cell">
-                      Loader
-                    </th>
-                    <th className="hidden px-4 py-3 text-left font-medium text-text-muted md:table-cell">
-                      Version
-                    </th>
-                    <th className="px-4 py-3 text-left font-medium text-text-muted">
-                      Status
-                    </th>
-                    <th className="px-4 py-3 text-right font-medium text-text-muted">
-                      Actions
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border-subtle">
-                  {paginatedMods.map((m) => {
-                    const customIconKey = buildCustomModIconKey(effectiveServerId, m);
-                    return (
-                      <ModTableRow
-                        key={m.plugin_id}
-                        mod={m}
-                        customIconUrl={customIcons[customIconKey]}
-                        isActionDisabled={isActionDisabled}
-                        isTogglePending={toggleMod.isPending}
-                        isUninstallPending={uninstallMod.isPending}
-                        onToggle={handleToggle}
-                        onRequestUninstall={handleUninstall}
-                        onSelectCustomIcon={handleSelectCustomIconVoid}
-                        onClearCustomIcon={handleClearCustomIcon}
-                      />
-                    );
-                  })}
-                </tbody>
-              </table>
-
-              {filteredMods.length > PAGE_SIZE && (
-                <div className="border-t border-border-subtle p-3">
-                  <Pagination
-                    totalItems={filteredMods.length}
-                    pageSize={PAGE_SIZE}
-                    page={currentPage}
-                    onPageChange={setCurrentPage}
-                  />
-                </div>
-              )}
-            </div>
+            <InstalledAddonsCollection
+              mode={viewMode}
+              label="Installed mods"
+              columns={["Mod", "Loader", "Version"]}
+              totalItems={filteredMods.length}
+              page={currentPage}
+              pageSize={PAGE_SIZE}
+              onPageChange={setCurrentPage}
+            >
+              {paginatedMods.map((mod) => (
+                <InstalledMod
+                  key={mod.plugin_id}
+                  mode={viewMode}
+                  mod={mod}
+                  customIconUrl={customIcons[buildCustomModIconKey(effectiveServerId, mod)]}
+                  isActionDisabled={isActionDisabled}
+                  isTogglePending={toggleMod.isPending}
+                  isUninstallPending={uninstallMod.isPending}
+                  onToggle={handleToggle}
+                  onRequestUninstall={handleUninstall}
+                  onSelectCustomIcon={handleSelectCustomIconVoid}
+                  onClearCustomIcon={handleClearCustomIcon}
+                />
+              ))}
+            </InstalledAddonsCollection>
           ) : (
             <EmptyState
               icon="plugin"

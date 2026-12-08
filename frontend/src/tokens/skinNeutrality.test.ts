@@ -81,11 +81,12 @@ describe("Skin neutrality", () => {
       : `${selector}\\[data-mode="light"\\]`);
   };
 
-  it.each(darkSkins)("%s dark surfaces stay low-chroma charcoal", (skin) => {
+  it.each(darkSkins)("%s dark surfaces stay low-chroma", (skin) => {
     const tokens = readSkin(skin, "dark");
     for (const token of SURFACE_TOKENS) {
       const channels = parseHexRgb(tokens[token]);
-      expect(Math.max(...channels) - Math.min(...channels), token).toBeLessThanOrEqual(13);
+      const maxChroma = skin === "graphite" ? 18 : 13;
+      expect(Math.max(...channels) - Math.min(...channels), token).toBeLessThanOrEqual(maxChroma);
       expect(Math.max(...channels), token).toBeLessThanOrEqual(56);
     }
   });

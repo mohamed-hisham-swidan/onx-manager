@@ -48,8 +48,9 @@ function resolveBrandIconPath({
 }
 
 /**
- * Apply OS-level app identity before app.whenReady() so Linux/Wayland taskbars
- * bind the window to onx-manager.desktop and display the ONX Manager icon.
+ * Electron uses the desktop name without ".desktop" for its Wayland app ID
+ * and X11 WM_CLASS. Keep it aligned with the packaged launcher entry so KDE
+ * can group both windows and find the installed icon independently of setIcon.
  */
 function configureDesktopIdentity(electronApp, platform = process.platform) {
   if (!electronApp) return;

@@ -131,6 +131,16 @@ describe("Dynamic Favicon Utility", () => {
     expect(decodeURIComponent(originalLink!.href)).toContain("#090d16");
   });
 
+  it("uses the Obsidian Graphite mark when skin styles are unavailable", () => {
+    vi.spyOn(window, "getComputedStyle").mockReturnValue({
+      getPropertyValue: () => "",
+    } as unknown as CSSStyleDeclaration);
+    updateDynamicFavicon();
+    const svg = decodeURIComponent(originalLink!.href);
+    expect(svg).toContain('stroke="rgb(203, 213, 225)"');
+    expect(svg).toContain('fill="rgb(8, 9, 14)"');
+  });
+
   it("leaves static favicon intact on failure", () => {
     originalLink!.href = "/favicon.svg";
     vi.spyOn(document, "querySelector").mockImplementationOnce(() => {

@@ -63,7 +63,7 @@ describe("ApiKeysPage", () => {
 
   it("renders title", () => {
     renderPage();
-    expect(screen.getByText("API Keys")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "API Keys", level: 1 })).toBeInTheDocument();
   });
 
   it("shows loading skeletons", () => {
@@ -75,7 +75,7 @@ describe("ApiKeysPage", () => {
   it("keeps the PageHeader visible during loading", () => {
     mockIsLoading = true;
     renderPage();
-    expect(screen.getByText("API Keys")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "API Keys", level: 1 })).toBeInTheDocument();
   });
 
   it("shows error on failure", () => {
