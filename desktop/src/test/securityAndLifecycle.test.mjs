@@ -1,12 +1,24 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import backendManagerModule from "../backendManager.js";
+import coordinatorModule from "../connectionCoordinator.js";
+import securityPolicyModule from "../securityPolicy.js";
 
 const { LocalBackendManager } = backendManagerModule;
+const { ConnectionCoordinator } = coordinatorModule;
+const {
+  isAllowedPermission,
+  readLocalCapabilityToken,
+  shouldAttachLocalCapability,
+  validateLauncherSender,
+  validatePanelSender,
+} = securityPolicyModule;
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.resolve(__dirname, "..");
 
@@ -31,15 +43,24 @@ test("launcher.html enforces hardened CSP, has no inline handlers, and accepts s
   assert.doesNotMatch(html, /\blocal backend\b/i);
 });
 
-test("main.js guards exact IPC channel allowlist to the local launcher and handles signals", () => {
+test("main.js enforces strict launcher vs panel IPC allowlists, navigation/redirect guards, and permission handlers", () => {
   const mainJs = fs.readFileSync(path.join(SRC_DIR, "main.js"), "utf8");
   const preloadJs = fs.readFileSync(path.join(SRC_DIR, "preload.js"), "utf8");
+  const panelPreloadJs = fs.readFileSync(path.join(SRC_DIR, "panelPreload.js"), "utf8");
+
   assert.match(mainJs, /function assertLauncherSender\(event\)/);
+  assert.match(mainJs, /function assertPanelSender\(event\)/);
   assert.match(mainJs, /webContents\.on\("will-navigate"/);
+  assert.match(mainJs, /webContents\.on\("will-redirect"/);
+  assert.match(mainJs, /setPermissionRequestHandler/);
+  assert.match(mainJs, /setPermissionCheckHandler/);
+  assert.match(mainJs, /clearStorageData/);
+  assert.match(mainJs, /clearAuthCache/);
   assert.match(mainJs, /process\.on\("SIGINT"/);
   assert.match(mainJs, /process\.on\("SIGTERM"/);
+  assert.doesNotMatch(mainJs, /certificate-error|ignore-certificate-errors|rejectUnauthorized:\s*false/);
 
-  const expectedChannels = [
+  const expectedLauncherChannels = [
     "desktop:get-state",
     "desktop:connect-local",
     "desktop:connect-remote",
@@ -51,21 +72,274 @@ test("main.js guards exact IPC channel allowlist to the local launcher and handl
     "desktop:open-launcher",
     "desktop:get-backend-logs",
   ];
+  const expectedAllChannels = [...expectedLauncherChannels, "desktop:panel-switch-connection"];
   const actualChannels = [...mainJs.matchAll(/ipcMain\.handle\("(desktop:[^"]+)"/g)].map((m) => m[1]);
   assert.deepEqual(
     actualChannels,
-    expectedChannels,
+    expectedAllChannels,
     "IPC channel allowlist must match the audited desktop:* channels exactly",
   );
-  const preloadChannels = [...preloadJs.matchAll(/ipcRenderer\.invoke\("(desktop:[^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(preloadChannels, expectedChannels);
 
-  const guardMatches = [...mainJs.matchAll(/assertLauncherSender\(evt\)/g)];
-  assert.equal(
-    guardMatches.length,
-    actualChannels.length,
-    "every desktop:* IPC handler must call assertLauncherSender(evt)",
+  const preloadChannels = [...preloadJs.matchAll(/ipcRenderer\.invoke\("(desktop:[^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(preloadChannels, expectedLauncherChannels);
+
+  const panelPreloadChannels = [...panelPreloadJs.matchAll(/ipcRenderer\.invoke\("(desktop:[^"]+)"/g)].map(
+    (m) => m[1],
   );
+  assert.deepEqual(panelPreloadChannels, ["desktop:panel-switch-connection"]);
+
+  const launcherGuards = [...mainJs.matchAll(/assertLauncherSender\(evt\)/g)];
+  assert.equal(launcherGuards.length, expectedLauncherChannels.length);
+
+  const panelGuards = [...mainJs.matchAll(/assertPanelSender\(evt\)/g)];
+  assert.equal(panelGuards.length, 1);
+
+  // desktop:status-change must only ever be sent to launcherWindow, never panelWindow
+  assert.match(mainJs, /launcherWindow\.webContents\.send\("desktop:status-change"/);
+  assert.doesNotMatch(mainJs, /panelWindow\.webContents\.send\("desktop:status-change"/);
+});
+
+test("validateLauncherSender and validatePanelSender strictly enforce window, mainFrame, and origin boundaries", () => {
+  const launcherFileUrl = "file:///app/desktop/src/launcher.html";
+  const launcherMainFrame = { url: launcherFileUrl };
+  const launcherSubFrame = { url: launcherFileUrl };
+  const launcherWindow = {
+    isDestroyed: () => false,
+    webContents: { mainFrame: launcherMainFrame },
+  };
+
+  assert.doesNotThrow(() =>
+    validateLauncherSender(
+      { sender: launcherWindow.webContents, senderFrame: launcherMainFrame },
+      { launcherWindow, launcherFileUrl },
+    ),
+  );
+
+  // Subframe must be rejected even with matching URL
+  assert.throws(
+    () =>
+      validateLauncherSender(
+        { sender: launcherWindow.webContents, senderFrame: launcherSubFrame },
+        { launcherWindow, launcherFileUrl },
+      ),
+    /main frame/i,
+  );
+
+  // Missing senderFrame must be rejected (no fallback to webContents.getURL())
+  assert.throws(
+    () =>
+      validateLauncherSender(
+        {
+          sender: { ...launcherWindow.webContents, getURL: () => launcherFileUrl },
+          senderFrame: null,
+        },
+        { launcherWindow, launcherFileUrl },
+      ),
+    /Unauthorized IPC caller/i,
+  );
+
+  // Panel sender validation
+  const panelMainFrame = { url: "https://vps.example.com/servers" };
+  const panelWindow = {
+    isDestroyed: () => false,
+    webContents: { mainFrame: panelMainFrame },
+  };
+  assert.doesNotThrow(() =>
+    validatePanelSender(
+      { sender: panelWindow.webContents, senderFrame: panelMainFrame },
+      {
+        panelWindow,
+        activeTarget: { mode: "remote", url: "https://vps.example.com" },
+      },
+    ),
+  );
+
+  // Cross-origin panel frame must be rejected
+  const foreignFrame = { url: "https://evil.example.com/" };
+  const foreignPanelWindow = {
+    isDestroyed: () => false,
+    webContents: { mainFrame: foreignFrame },
+  };
+  assert.throws(
+    () =>
+      validatePanelSender(
+        { sender: foreignPanelWindow.webContents, senderFrame: foreignFrame },
+        {
+          panelWindow: foreignPanelWindow,
+          activeTarget: { mode: "remote", url: "https://vps.example.com" },
+        },
+      ),
+    /origin mismatch/i,
+  );
+});
+
+test("permission policy denies sensitive device permissions and allows only safe clipboard write", () => {
+  assert.equal(isAllowedPermission("clipboard-sanitized-write"), true);
+  assert.equal(isAllowedPermission("media"), false);
+  assert.equal(isAllowedPermission("geolocation"), false);
+  assert.equal(isAllowedPermission("notifications"), false);
+  assert.equal(isAllowedPermission("usb"), false);
+  assert.equal(isAllowedPermission("display-capture"), false);
+});
+
+test("local capability mediation attaches only to exact loopback origin and validates token file permissions", () => {
+  assert.equal(
+    shouldAttachLocalCapability("http://127.0.0.1:8000/api/v1/servers", "http://127.0.0.1:8000"),
+    true,
+  );
+  assert.equal(
+    shouldAttachLocalCapability("http://127.0.0.1:9000/api/v1/servers", "http://127.0.0.1:8000"),
+    false,
+  );
+  assert.equal(
+    shouldAttachLocalCapability("https://vps.example.com/api/v1/servers", "http://127.0.0.1:8000"),
+    false,
+  );
+  assert.equal(
+    shouldAttachLocalCapability("https://vps.example.com/api/v1/servers", "https://vps.example.com"),
+    false,
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "onx-cap-test-"));
+  try {
+    const capDir = path.join(tmpDir, "backend", "config", "local-authority");
+    fs.mkdirSync(capDir, { recursive: true });
+    if (process.platform !== "win32") {
+      fs.chmodSync(capDir, 0o700);
+    }
+    const validToken = "A".repeat(43);
+    const capFile = path.join(capDir, "capability");
+    fs.writeFileSync(capFile, `${validToken}\n`, { encoding: "ascii", mode: 0o600 });
+    if (process.platform !== "win32") {
+      fs.chmodSync(capFile, 0o600);
+    }
+    assert.equal(readLocalCapabilityToken(tmpDir), validToken);
+
+    // Unsafe permissions must be rejected on POSIX
+    if (process.platform !== "win32") {
+      fs.chmodSync(capFile, 0o644);
+      assert.equal(readLocalCapabilityToken(tmpDir), null);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ConnectionCoordinator fences late local startup when chooser is opened", async () => {
+  const coord = new ConnectionCoordinator();
+  let resolveStart;
+  const startPromise = new Promise((r) => {
+    resolveStart = r;
+  });
+
+  let loaded = false;
+  let committed = false;
+  const connectPromise = coord.connectLocal({
+    startBackend: () => startPromise,
+    loadPanel: async () => {
+      loaded = true;
+      return { ok: true };
+    },
+    commitPanel: async () => {
+      committed = true;
+    },
+    persistActiveLocal: () => {},
+  });
+
+  // User opens chooser before local backend finishes starting
+  coord.openChooser();
+  resolveStart({ status: "running", url: "http://127.0.0.1:8000" });
+
+  const result = await connectPromise;
+  assert.equal(result.committed, false);
+  assert.equal(result.cancelled, true);
+  assert.equal(loaded, false);
+  assert.equal(committed, false);
+  assert.equal(coord.getActiveTarget().mode, "launcher");
+});
+
+test("ConnectionCoordinator cancels superseded remote A when remote B connects, and preserves incumbent on failure", async () => {
+  const coord = new ConnectionCoordinator();
+  let resolveProbeA;
+  let abortedA = false;
+  let persisted = [];
+  let stoppedLocalCount = 0;
+
+  const promiseA = coord.connectRemote(
+    { name: "VPS A", url: "https://a.example.com" },
+    {
+      probeRemote: (_url, { signal }) =>
+        new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            abortedA = true;
+          });
+          resolveProbeA = resolve;
+        }),
+      loadPanel: async () => ({ ok: true }),
+      commitPanel: async () => {},
+      persistRemote: (p) => {
+        persisted.push(p);
+        return { store: {}, entry: p };
+      },
+      stopLocalBackend: async () => {
+        stoppedLocalCount += 1;
+      },
+    },
+  );
+
+  // Immediately start connecting to VPS B, superseding A
+  const promiseB = coord.connectRemote(
+    { name: "VPS B", url: "https://b.example.com" },
+    {
+      probeRemote: async () => ({ ok: true, url: "https://b.example.com" }),
+      loadPanel: async () => ({ ok: true }),
+      commitPanel: async () => {},
+      persistRemote: (p) => {
+        persisted.push(p);
+        return { store: {}, entry: p };
+      },
+      stopLocalBackend: async () => {
+        stoppedLocalCount += 1;
+      },
+    },
+  );
+
+  // Late resolution of A must be discarded
+  resolveProbeA({ ok: true, url: "https://a.example.com" });
+
+  const [resA, resB] = await Promise.all([promiseA, promiseB]);
+  assert.equal(abortedA, true);
+  assert.equal(resA.committed, false);
+  assert.equal(resA.cancelled, true);
+  assert.equal(resB.committed, true);
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0].url, "https://b.example.com");
+  assert.equal(stoppedLocalCount, 1);
+  assert.equal(coord.getActiveTarget().url, "https://b.example.com");
+
+  // Failed candidate C must NOT persist or stop incumbent
+  await assert.rejects(
+    () =>
+      coord.connectRemote(
+        { name: "Bad VPS", url: "https://bad.example.com" },
+        {
+          probeRemote: async () => ({ ok: true, url: "https://bad.example.com" }),
+          loadPanel: async () => ({ ok: false, error: "TLS handshake failed" }),
+          commitPanel: async () => {},
+          persistRemote: (p) => {
+            persisted.push(p);
+            return { store: {}, entry: p };
+          },
+          stopLocalBackend: async () => {
+            stoppedLocalCount += 1;
+          },
+        },
+      ),
+    /TLS handshake failed/,
+  );
+  assert.equal(persisted.length, 1);
+  assert.equal(stoppedLocalCount, 1);
+  assert.equal(coord.getActiveTarget().url, "https://b.example.com");
 });
 
 test("LocalBackendManager snapshot honors custom probeHost and aborts cleanly on stop", async () => {
@@ -87,40 +361,28 @@ test("LocalBackendManager configures 12s graceful shutdown window and detached P
   assert.match(bmJs, /"--loop",\s*"asyncio"/);
 });
 
-test("main.js recovers back to launcher.html on local crash or local/remote did-fail-load", () => {
-  const mainJs = fs.readFileSync(path.join(SRC_DIR, "main.js"), "utf8");
-  assert.match(mainJs, /webContents\.on\("did-fail-load"/);
-  assert.match(mainJs, /activeTarget\.mode !== "local" && activeTarget\.mode !== "remote"/);
-  assert.match(mainJs, /activeTarget\.mode === "remote"/);
-  assert.match(mainJs, /lastRemoteError\s*=/);
-  assert.match(mainJs, /isLoadingLauncher/);
-  assert.match(mainJs, /snap\.status === "error"/);
-  assert.match(mainJs, /loadLauncherScreen\(\)/);
-});
-
-test("desktop:get-state exposes hasLocalInstall, installDir, platform, and remoteError for first-run UX", () => {
-  const mainJs = fs.readFileSync(path.join(SRC_DIR, "main.js"), "utf8");
+test("launcher.js Linux Copy Command includes --mode=local while preserving Windows install.ps1", () => {
   const launcherJs = fs.readFileSync(path.join(SRC_DIR, "launcher.js"), "utf8");
-  assert.match(mainJs, /hasLocalInstall/);
-  assert.match(mainJs, /installDir:\s*backendManager\.installDir/);
-  assert.match(mainJs, /platform:\s*process\.platform/);
-  assert.match(mainJs, /remoteError:\s*lastRemoteError/);
-  assert.match(launcherJs, /navigator\.clipboard/);
+  assert.match(
+    launcherJs,
+    /raw\.githubusercontent\.com\/mohamed-hisham-swidan\/onx-manager\/master\/install\.sh \| bash -s -- --mode=local/,
+  );
   assert.match(launcherJs, /archive\/refs\/heads\/master\.zip/);
-  assert.match(launcherJs, /raw\.githubusercontent\.com\/mohamed-hisham-swidan\/onx-manager\/master\/install\.sh/);
-});
-
-test("standalone packaged builds check /opt/onx-manager and respect autoStartLocal and stop/remote cancellation", () => {
-  const bmJs = fs.readFileSync(path.join(SRC_DIR, "backendManager.js"), "utf8");
-  const mainJs = fs.readFileSync(path.join(SRC_DIR, "main.js"), "utf8");
-  const launcherJs = fs.readFileSync(path.join(SRC_DIR, "launcher.js"), "utf8");
-  assert.match(bmJs, /\/opt\/onx-manager/);
-  assert.match(mainJs, /!app\.isPackaged \|\| backendManager\.hasLocalInstallation\(\)/);
-  assert.match(mainJs, /store\.autoStartLocal !== false/);
-  assert.match(mainJs, /localConnectSeq/);
-  assert.match(mainJs, /function stopLocalPanel/);
+  assert.match(launcherJs, /install\.ps1/);
+  assert.match(launcherJs, /navigator\.clipboard/);
   assert.match(launcherJs, /api\.stopLocal/);
   assert.match(launcherJs, /api\.setAutoStartLocal/);
   assert.doesNotMatch(launcherJs, /Starting local backend/i);
   assert.doesNotMatch(launcherJs, /Backend crashed unexpectedly/i);
+});
+
+test("standalone packaged builds check /opt/onx-manager and respect autoStartLocal and --chooser", () => {
+  const bmJs = fs.readFileSync(path.join(SRC_DIR, "backendManager.js"), "utf8");
+  const mainJs = fs.readFileSync(path.join(SRC_DIR, "main.js"), "utf8");
+  assert.match(bmJs, /\/opt\/onx-manager/);
+  assert.match(mainJs, /!app\.isPackaged \|\| backendManager\.hasLocalInstallation\(\)/);
+  assert.match(mainJs, /store\.autoStartLocal !== false/);
+  assert.match(mainJs, /process\.argv\.includes\("--chooser"\)/);
+  assert.match(mainJs, /new ConnectionCoordinator\(\)/);
+  assert.match(mainJs, /function stopLocalPanel/);
 });

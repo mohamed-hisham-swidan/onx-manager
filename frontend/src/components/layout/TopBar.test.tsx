@@ -30,6 +30,7 @@ const originalLogout = useAuthStore.getState().logout;
 
 describe("TopBar", () => {
   beforeEach(() => {
+    delete window.onxDesktop;
     vi.mocked(toast).mockClear();
     useAuthStore.setState({
       isAuthenticated: false,
@@ -141,5 +142,29 @@ describe("TopBar", () => {
     expect(opBtn).toHaveTextContent("Running (1)");
     fireEvent.click(opBtn);
     expect(useOperationStore.getState().activeDrawerId).toBe("op-1");
+  });
+
+  it("hides Switch Connection button in a standard web browser", () => {
+    setAuth();
+    renderTopBar();
+    expect(screen.queryByRole("button", { name: "Switch Connection" })).not.toBeInTheDocument();
+  });
+
+  it("renders a keyboard-accessible Switch Connection control in Electron Desktop and invokes the narrow bridge", async () => {
+    const switchConnection = vi.fn().mockResolvedValue(undefined);
+    window.onxDesktop = {
+      isDesktop: true,
+      platform: "linux",
+      switchConnection,
+    };
+    renderTopBar();
+
+    const switchBtn = screen.getByRole("button", { name: "Switch Connection" });
+    expect(switchBtn).toBeInTheDocument();
+    expect(switchBtn).toHaveAttribute("type", "button");
+    await act(async () => {
+      fireEvent.click(switchBtn);
+    });
+    expect(switchConnection).toHaveBeenCalledTimes(1);
   });
 });
