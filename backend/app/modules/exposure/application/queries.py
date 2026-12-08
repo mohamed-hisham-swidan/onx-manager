@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+from datetime import UTC, datetime
+
 from app.core.exceptions import NotFoundError
+from app.core.identity import IDENTITY
 from app.core.persistence.unit_of_work import UnitOfWork
 from app.core.query_bus import Query, QueryHandler
 from app.modules.auth.infrastructure.repository import SQLSystemStateRepository
@@ -27,6 +31,80 @@ from app.modules.server.infrastructure.repository import SQLServerRepository
 from app.modules.shared.value_objects import ServerId
 
 
+async def _observe_network(server, ctx: dict, routes: list[dict]) -> dict:
+    """Observe exact managed Docker publishes, not the container's listening sockets."""
+    from app.modules.server.infrastructure.providers.docker import DockerProvider
+
+    runtime = server.runtime
+    is_docker = ctx["is_branch"] or (runtime is not None and runtime.provider == "docker")
+    observed = {
+        "observed_at": datetime.now(UTC),
+        "service_bind": "unknown",
+        "docker_publish": "unknown" if is_docker else "not_applicable",
+        "bindings": [],
+    }
+    if not is_docker or not ctx.get("container_id"):
+        return observed
+    try:
+        record = await asyncio.wait_for(
+            DockerProvider()._inspect_container_json(ctx["container_id"]), timeout=2.0
+        )
+    except (OSError, TimeoutError):
+        return observed
+    if not record:
+        return observed
+    prefix = IDENTITY.docker_label_prefix_new
+    labels = (record.get("Config") or {}).get("Labels") or {}
+    if labels.get(f"{prefix}.managed") != "true" or (
+        labels.get(f"{prefix}.server_id") != str(server.id)
+    ):
+        return observed
+    if ctx["is_branch"]:
+        if (
+            labels.get(f"{prefix}.branch_name") != ctx["branch_name"]
+            or labels.get(f"{prefix}.runtime_id") != ctx["runtime_id"]
+        ):
+            return observed
+    elif labels.get(f"{prefix}.branch_name"):
+        return observed
+    running = (record.get("State") or {}).get("Running")
+    config, field = ("NetworkSettings", "Ports") if running else ("HostConfig", "PortBindings")
+    published = (record.get(config) or {}).get(field)
+    if not isinstance(published, dict):
+        return observed
+    expected = {(target["local_port"], target["protocol"]) for target in routes}
+    expected.add((ctx["game_port"], "tcp"))
+    for endpoint, entries in published.items():
+        port, _, protocol = endpoint.partition("/")
+        for entry in entries or ():
+            address, host_port = entry.get("HostIp"), entry.get("HostPort")
+            if port.isdecimal() and str(host_port).isdecimal() and (
+                int(host_port), protocol
+            ) in expected:
+                observed["bindings"].append(
+                    {
+                        "address": address or None,
+                        "host_port": int(host_port),
+                        "container_port": int(port),
+                        "protocol": protocol,
+                    }
+                )
+    observed["docker_publish"] = "observed" if running else "configured"
+    return observed
+
+
+def _game_security_warnings(server, ctx: dict) -> list[str]:
+    if ctx["is_branch"]:
+        return ["Branch authentication and whitelist state are unknown; verify server.properties."]
+    warnings = []
+    if not server.properties.online_mode:
+        warnings.append("online-mode=false: Minecraft does not verify player identities.")
+    if not server.properties.whitelist:
+        warnings.append("The Minecraft whitelist is not enabled.")
+    return warnings
+
+
+
 class GetServerExposureQuery(Query):
     server_id: str
     branch_name: str = "main"
@@ -48,7 +126,7 @@ class GetServerExposureHandler(QueryHandler[GetServerExposureQuery]):
             )
             exposure = await repo.get(query.server_id, branch_name=ctx["branch_name"])
             if exposure is None:
-                return {
+                payload = {
                     "server_id": query.server_id,
                     "branch_name": ctx["branch_name"],
                     "branch_runtime_status": ctx.get("branch_runtime_status"),
@@ -71,10 +149,12 @@ class GetServerExposureHandler(QueryHandler[GetServerExposureQuery]):
                     "detected_wan_ip": None,
                     "targets": [],
                 }
-            _fold_aggregate(exposure)
-            await repo.save(exposure)
-            await uow.commit()
-            return _exposure_payload(exposure, branch_context=ctx)
+            else:
+                _fold_aggregate(exposure)
+                payload = _exposure_payload(exposure, branch_context=ctx)
+        payload["game_security_warnings"] = _game_security_warnings(server, ctx)
+        payload["network_observation"] = await _observe_network(server, ctx, payload["targets"])
+        return payload
 
 
 class GetAgentStatusQuery(Query):
@@ -95,40 +175,12 @@ class GetPanelExposureQuery(Query):
 
 class GetPanelExposureHandler(QueryHandler[GetPanelExposureQuery]):
     async def handle(self, _query: GetPanelExposureQuery) -> dict:
-        from app.core.config import get_active_panel_bind
-        from app.core.event_bus import EventBus
-        from app.modules.exposure.application.commands import (
-            SetPanelExposureCommand,
-            SetPanelExposureHandler,
-            _is_loopback_bind_host,
-        )
-        from app.modules.exposure.domain.value_objects import DesiredState, PanelExposureMethod
-
         async with UnitOfWork() as uow:
             repo: PanelExposureRepository = SQLPanelExposureRepository(uow.session)
             state_repo = SQLSystemStateRepository(uow.session)
             panel = await repo.get()
             system_state = await state_repo.get()
             access_mode = system_state.access_mode
-
-            should_recheck_bind = (
-                panel.method == PanelExposureMethod.PORT_FORWARD
-                and panel.desired_state == DesiredState.ENABLED
-                and panel.error_code == "BIND_MISMATCH"
-            )
-
-        if should_recheck_bind:
-            active_host, _ = get_active_panel_bind()
-            if not _is_loopback_bind_host(active_host):
-                result = await SetPanelExposureHandler(EventBus()).handle(
-                    SetPanelExposureCommand(
-                        method="port_forward",
-                        desired_state="ENABLED",
-                        external_port=panel.external_port,
-                    )
-                )
-                if result.success and result.data:
-                    return result.data
 
         return _panel_payload(panel, access_mode=access_mode)
 

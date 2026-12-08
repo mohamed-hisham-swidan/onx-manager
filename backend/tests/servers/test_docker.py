@@ -491,37 +491,66 @@ class TestDockerProviderContract:
         provider = DockerProvider()
         handle = ServerHandle(provider="docker", server_id="s1", external_id="onx-s1")
 
+        running_obs = (
+            ServerRuntimeStatus.RUNNING,
+            "a" * 64,
+            "2026-01-01T00:00:00Z",
+        )
+        stopped_obs = (
+            ServerRuntimeStatus.STOPPED,
+            "a" * 64,
+            "2026-01-01T00:00:00Z",
+        )
+
         # Force stop -> kill; graceful RCON -> no docker stop; RCON fail -> docker stop -t 30
-        with patch.object(provider, "_docker_command", AsyncMock(return_value=(0, ""))) as mk:
+        with (
+            patch.object(
+                provider, "_observe_runtime", AsyncMock(side_effect=[running_obs, stopped_obs])
+            ),
+            patch.object(provider, "_docker_command", AsyncMock(return_value=(0, ""))) as mk,
+        ):
             await provider.stop(handle, force=True)
-            mk.assert_any_await("kill", "onx-s1")
+            mk.assert_any_await("kill", "a" * 64)
 
         with (
-            patch.object(provider, "execute_command", AsyncMock()) as m_exec,
-            patch.object(provider, "status", AsyncMock(return_value=ServerRuntimeStatus.STOPPED)),
+            patch.object(
+                provider,
+                "_observe_runtime",
+                AsyncMock(side_effect=[running_obs, running_obs, stopped_obs]),
+            ),
+            patch.object(
+                provider, "execute_command", AsyncMock(return_value="Saved the game")
+            ) as m_exec,
             patch.object(provider, "_docker_command", AsyncMock()) as mk,
         ):
             await provider.stop(handle, force=False)
-            m_exec.assert_awaited_once_with(handle, "stop")
+            assert [c.args[1] for c in m_exec.await_args_list] == ["save-all flush", "stop"]
             mk.assert_not_called()
 
         with (
+            patch.object(
+                provider, "_observe_runtime", AsyncMock(side_effect=[running_obs, stopped_obs])
+            ),
             patch.object(provider, "execute_command", AsyncMock(side_effect=RuntimeError("rcon"))),
             patch.object(provider, "_docker_command", AsyncMock(return_value=(0, ""))) as mk,
+            pytest.raises(RuntimeError, match="rcon"),
         ):
             await provider.stop(handle, force=False)
-            mk.assert_any_await("stop", "-t", "30", "onx-s1")
+            mk.assert_not_called()
 
         # Exit timeout failures raise ProviderError; missing container degrades gracefully
         with (
+            patch.object(provider, "_observe_runtime", AsyncMock(return_value=running_obs)),
             patch.object(provider, "_docker_command", AsyncMock(return_value=(0, "killed"))),
-            patch.object(provider, "_wait_for_container_exit", AsyncMock(return_value=False)),
-            pytest.raises(ProviderError, match="did not exit after docker kill"),
+            patch.object(provider, "_wait_for_container_exit", AsyncMock(side_effect=TimeoutError)),
+            pytest.raises(ProviderError, match="exit is unconfirmed"),
         ):
             await provider.stop(handle, force=True)
 
         with patch.object(
-            provider, "_docker_command", AsyncMock(return_value=(1, "Error: No such container"))
+            provider,
+            "_docker_command",
+            AsyncMock(return_value=(1, "Error: No such container: onx-s1")),
         ):
             await provider.stop(handle, force=True)
 
@@ -653,25 +682,71 @@ class TestDockerProviderContract:
                 diag = await provider.collect_diagnostics(handle)
                 assert diag.failure_code == exp_code
 
-        # Status matrix
+        # Status matrix (structured Docker inspect format)
+        import json as _json
+
+        cid = "a" * 64
+        labels = _json.dumps({"com.onx-manager.server_id": "s1"})
+        base_exited = {
+            "Status": "exited",
+            "Running": False,
+            "Paused": False,
+            "Restarting": False,
+            "StartedAt": "2026-01-01T00:00:00Z",
+        }
         with patch.object(provider, "_docker_command", AsyncMock()) as mk:
-            for out, exp in [
-                ("exited 0 false\n", ServerRuntimeStatus.STOPPED),
-                ("exited 137\n", ServerRuntimeStatus.STOPPED),
-                ("exited 143 false\n", ServerRuntimeStatus.STOPPED),
-                ("exited 0 true\n", ServerRuntimeStatus.ERROR),
-                ("exited 1 false\n", ServerRuntimeStatus.ERROR),
-                ("running 0 false\n", ServerRuntimeStatus.RUNNING),
+            for state_obj, exp in [
+                ({**base_exited, "ExitCode": 0, "OOMKilled": False}, ServerRuntimeStatus.STOPPED),
+                (
+                    {**base_exited, "ExitCode": 137, "OOMKilled": False},
+                    ServerRuntimeStatus.EXITED_ERROR,
+                ),
+                (
+                    {**base_exited, "ExitCode": 143, "OOMKilled": False},
+                    ServerRuntimeStatus.EXITED_ERROR,
+                ),
+                (
+                    {**base_exited, "ExitCode": 0, "OOMKilled": True},
+                    ServerRuntimeStatus.EXITED_ERROR,
+                ),
+                (
+                    {**base_exited, "ExitCode": 1, "OOMKilled": False},
+                    ServerRuntimeStatus.EXITED_ERROR,
+                ),
+                (
+                    {
+                        "Status": "running",
+                        "Running": True,
+                        "Paused": False,
+                        "Restarting": False,
+                        "ExitCode": 0,
+                        "OOMKilled": False,
+                        "StartedAt": "2026-01-01T00:00:00Z",
+                    },
+                    ServerRuntimeStatus.RUNNING,
+                ),
             ]:
-                mk.return_value = (0, out)
+                mk.return_value = (0, f"{cid}|{labels}|{_json.dumps(state_obj)}\n")
                 assert await provider.status(handle) == exp
 
         # wait_ready success vs crash
+        running_state = _json.dumps(
+            {
+                "Status": "running",
+                "Running": True,
+                "Paused": False,
+                "Restarting": False,
+                "ExitCode": 0,
+                "OOMKilled": False,
+                "StartedAt": "2026-01-01T00:00:00Z",
+            }
+        )
+
         async def _ready_cmd(*a: Any, **_kw: Any) -> tuple[int, str]:
             if "logs" in a:
                 return (0, "[00:00:10 INFO] Done (10.234s)! For help, type help\n")
             if "inspect" in a:
-                return (0, "running 0\n")
+                return (0, f"{cid}|{labels}|{running_state}\n")
             return (0, "")
 
         with patch.object(provider, "_docker_command", side_effect=_ready_cmd):
@@ -993,9 +1068,10 @@ class TestDockerAdoptionAndDooD:
             clear=True,
         ):
             assert _extract_container_ip_from_inspect(inspect_multi) == "172.24.0.12"
-            assert resolve_dood_rcon_endpoint(
-                None, 25575, 25580, inspect_info=inspect_multi
-            ) == ("172.24.0.12", 25575)
+            assert resolve_dood_rcon_endpoint(None, 25575, 25580, inspect_info=inspect_multi) == (
+                "172.24.0.12",
+                25575,
+            )
             with patch.object(
                 provider,
                 "_docker_command",
@@ -1022,9 +1098,7 @@ class TestDockerAdoptionAndDooD:
                 return_value=False,
             ),
         ):
-            assert resolve_dood_rcon_endpoint(
-                "172.17.0.2", 25575, 25580
-            ) == ("127.0.0.1", 25580)
+            assert resolve_dood_rcon_endpoint("172.17.0.2", 25575, 25580) == ("127.0.0.1", 25580)
 
         # 3. Host-state host_root matches ${ONX_HOST_DATA_DIR}/../host-state when unset
         host_data = "/opt/onx/data/servers"
@@ -1057,8 +1131,7 @@ class TestDockerAdoptionAndDooD:
             )
             caplog.clear()
             assert (
-                resolve_host_mount_path("/unrelated/outside/leaf")
-                == "/opt/onx/data/servers/leaf"
+                resolve_host_mount_path("/unrelated/outside/leaf") == "/opt/onx/data/servers/leaf"
             )
             assert "outside known servers directories" in caplog.text
 
@@ -1334,7 +1407,12 @@ class TestLocalToDockerAndProviderConformance:
         with pytest.raises(PydanticValidationError):
             ServerCreateRequest(name="blocked", provider=bad_prov)
         with pytest.raises(PydanticValidationError):
-            ImportServerRequest(import_id="0123456789abcdef", name="blocked", provider=bad_prov)
+            ImportServerRequest(
+                import_id="0123456789abcdef",
+                name="blocked",
+                minecraft_version="1.20.4",
+                provider=bad_prov,
+            )
 
         res = await CreateServerHandler(EventBus()).handle(
             CreateServerCommand(

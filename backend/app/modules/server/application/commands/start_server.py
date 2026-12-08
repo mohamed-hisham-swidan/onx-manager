@@ -7,7 +7,6 @@ import logging
 import os
 import subprocess
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from pydantic import Field
 
@@ -23,6 +22,13 @@ from app.modules.backup.application.restore_service import RestoreError, consume
 from app.modules.plugin.application.services.plugin_deletion_service import (
     consume_pending_plugin_deletions,
 )
+from app.modules.server.application.commands.stop_server import sql_get_server, sql_save_server
+from app.modules.server.application.lifecycle_lock import (
+    LeaseToken,
+    LifecycleRecoveryRequiredError,
+    ServerLifecycleLeaseManager,
+    get_lifecycle_lease_manager,
+)
 from app.modules.server.application.logging_utils import (
     add_timeline_milestone,
     extract_provider_crash_lines,
@@ -32,14 +38,13 @@ from app.modules.server.application.logging_utils import (
     startup_timeline,
 )
 from app.modules.server.application.runtime_ownership import (
-    RuntimeOwnershipManager,
     _port_is_listening,
     resolve_docker_host_rcon_port,
 )
 from app.modules.server.application.services.jar_service import ensure_rcon_enabled
 from app.modules.server.application.startup_guard import check_startup_readiness
 from app.modules.server.application.supervisor import RuntimeSupervisor
-from app.modules.server.domain.aggregate import Server, ServerStatus
+from app.modules.server.domain.aggregate import ServerStatus
 from app.modules.server.domain.repository import ServerRepository
 from app.modules.server.domain.value_objects import (
     build_server_handle,
@@ -56,9 +61,6 @@ from app.modules.shared.value_objects import ServerId
 from app.modules.versioning.infrastructure.refresh_journal import (
     assert_no_unresolved_refresh,
 )
-
-if TYPE_CHECKING:
-    from app.modules.server.application.lifecycle_lock import ServerLifecycleLeaseManager
 
 logger = logging.getLogger(f"{IDENTITY.logger_prefix_new}.commands.start_server")
 
@@ -134,21 +136,16 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
         self._lifecycle_lease = lifecycle_lease
 
     async def handle(self, command: StartServerCommand) -> CommandResult:
-        # Fail closed before stopping, claiming, or spawning anything when a
-        # refresh/rollback journal is still unresolved.
-        await assert_no_unresolved_refresh(
-            command.server_id, allow_journal_id=command.allow_journal_id
-        )
-        if self._lifecycle_lease is not None:
-            async with self._lifecycle_lease.acquire(
-                command.server_id,
-                holder=f"StartServerCommand:{os.getpid()}",
-                wait_timeout=60.0,
-            ):
-                return await self._handle_locked(command)
-        return await self._handle_locked(command)
+        manager = self._lifecycle_lease or get_lifecycle_lease_manager()
+        async with manager.acquire(command.server_id, holder=f"start:{os.getpid()}") as lease:
+            await assert_no_unresolved_refresh(
+                command.server_id, allow_journal_id=command.allow_journal_id
+            )
+            return await self._handle_locked(command, manager, lease)
 
-    async def _handle_locked(self, command: StartServerCommand) -> CommandResult:
+    async def _handle_locked(
+        self, command: StartServerCommand, manager: ServerLifecycleLeaseManager, lease: LeaseToken
+    ) -> CommandResult:
         server_id = ServerId(command.server_id)
         sid = str(server_id)
 
@@ -156,11 +153,7 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
             repo: ServerRepository = SQLServerRepository(uow.session)
             server = await repo.get(server_id)
 
-            server_dir = (
-                server.deployment.server_directory()
-                if server.deployment
-                else None
-            )
+            server_dir = server.deployment.server_directory() if server.deployment else None
 
             provider_type = (
                 server.runtime.provider
@@ -172,57 +165,46 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                 if self._provider is not None
                 else provider_factory.get(provider_type)
             )
-            provider_name = getattr(provider, "name", provider_type)
-
-            # Idempotent status re-check inside the lock
-            if server.status == ServerStatus.RUNNING:
-                handle = build_server_handle(server, provider_name, server_dir)
+            handle = build_server_handle(server, provider_type, server_dir)
+            active = server.status in (ServerStatus.RUNNING, ServerStatus.STARTING)
+            if active:
+                if not handle.external_id:
+                    return CommandResult(
+                        success=False,
+                        error="Active runtime has no recorded identity",
+                        error_code="RECOVERY_REQUIRED",
+                    )
                 runtime_status = await provider.status(handle)
                 if runtime_status == ServerRuntimeStatus.RUNNING:
-                    active_supervisor = RuntimeSupervisor.get_for(sid)
-                    if not active_supervisor or not active_supervisor.is_running:
-                        RuntimeSupervisor.start_for(
-                            server=server,
-                            provider=provider,
-                            handle=handle,
-                            repo_get=lambda s_id: sql_get_server(s_id),
-                            repo_save=lambda s: sql_save_server(s, self._event_bus),
-                            startup_timeout=float(
-                                server.startup_timeout_seconds
-                                or get_live_settings().server_startup_timeout_seconds
-                            ),
-                        )
+                    RuntimeSupervisor.start_for(
+                        server=server,
+                        provider=provider,
+                        handle=handle,
+                        repo_get=sql_get_server,
+                        repo_save=lambda s: sql_save_server(s, self._event_bus),
+                        startup_timeout=float(
+                            server.startup_timeout_seconds
+                            or get_live_settings().server_startup_timeout_seconds
+                        ),
+                    )
                     return CommandResult(
                         success=True,
-                        data={"server_id": sid, "status": "running", "idempotent": True},
+                        data={"server_id": sid, "status": server.status.value, "idempotent": True},
                     )
-                else:
-                    await RuntimeSupervisor.stop_for(sid)
-                    server.mark_stopped()
-                    await repo.save(server)
-                    for event in server.collect_events():
-                        uow.add_event(event)
-
-            elif server.status == ServerStatus.STARTING:
-                if server.runtime and server.runtime.external_id:
-                    handle = build_server_handle(server, provider_name, server_dir)
-                    runtime_status = await provider.status(handle)
-                    if runtime_status == ServerRuntimeStatus.RUNNING:
-                        return CommandResult(
-                            success=True,
-                            data={"server_id": sid, "status": "starting", "idempotent": True},
-                        )
-                handle = build_server_handle(server, provider_name, server_dir)
-                try:
-                    await provider.stop(handle, force=True)
-                except Exception as exc:
-                    logger.debug("Error stopping partial runtime for %s: %s", sid, exc)
+                if runtime_status not in (
+                    ServerRuntimeStatus.STOPPED,
+                    ServerRuntimeStatus.EXITED_ERROR,
+                ):
+                    return CommandResult(
+                        success=False,
+                        error=f"Existing runtime is {runtime_status.value}",
+                        error_code="SERVER_BUSY",
+                    )
                 await RuntimeSupervisor.stop_for(sid)
                 server.mark_stopped()
                 await repo.save(server)
                 for event in server.collect_events():
                     uow.add_event(event)
-
             elif server.status in (
                 ServerStatus.PROVISIONING,
                 ServerStatus.RESTORING,
@@ -254,13 +236,16 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                     error_code="NO_DEPLOYMENT",
                 )
 
-            if server.runtime and server.runtime.external_id:
-                logger.warning(
-                    'Server "%s" has stale runtime handle "%s" — cleaning up '
-                    "before start server_id=%s",
-                    server.name,
-                    server.runtime.external_id,
-                    sid,
+            if (
+                not active
+                and (provider_type == "docker" or handle.external_id)
+                and await provider.status(handle)
+                not in (ServerRuntimeStatus.STOPPED, ServerRuntimeStatus.EXITED_ERROR)
+            ):
+                return CommandResult(
+                    success=False,
+                    error="An existing runtime is live or cannot be verified",
+                    error_code="SERVER_BUSY",
                 )
 
             guard_result = await check_startup_readiness(
@@ -315,49 +300,7 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
             port,
             sid,
         )
-
-        logger.info(
-            'Claiming localhost ownership for server "%s" — server_id=%s',
-            server_name,
-            sid,
-        )
-        try:
-            async with database.session_factory() as claim_session:
-                claim_repo = SQLServerRepository(claim_session)
-                claim_mgr = RuntimeOwnershipManager(claim_repo)
-                claim_result = await claim_mgr.claim_localhost(sid)
-            if claim_result.actions:
-                logger.info(
-                    'Localhost claim for "%s" completed %d actions — server_id=%s',
-                    server_name,
-                    len(claim_result.actions),
-                    sid,
-                )
-                for action in claim_result.actions:
-                    logger.debug("Claim action: %s", action)
-            if claim_result.warnings:
-                logger.warning(
-                    'Localhost claim for "%s" had %d warnings — server_id=%s',
-                    server_name,
-                    len(claim_result.warnings),
-                    sid,
-                )
-                for w in claim_result.warnings:
-                    logger.warning("Claim warning: %s", w)
-        except Exception as exc:
-            logger.warning(
-                'Localhost claim for "%s" failed but proceeding — error=%s server_id=%s',
-                server_name,
-                exc,
-                sid,
-            )
-
-        logger.info(
-            'Verifying port %d is free for server "%s" — server_id=%s',
-            port,
-            server_name,
-            sid,
-        )
+        await manager.assert_current(lease)
         if _port_is_listening(port):
             occupant_pid = None
             try:
@@ -456,7 +399,7 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                     diverged = await _is_live_tree_diverged_from_main(sid, live_root)
                     if diverged:
                         logger.info(
-                            'Skipping main branch plugin sync during start (live tree diverged '
+                            "Skipping main branch plugin sync during start (live tree diverged "
                             'from refs/heads/main) — server="%s" server_id=%s',
                             server_name,
                             sid,
@@ -476,6 +419,8 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                         exc,
                     )
 
+        await manager.assert_current(lease)
+        spawn_entered = False
         with startup_timeline(server_name, sid):
             add_timeline_milestone(None, "Pre-flight started", server_name, sid)
             try:
@@ -487,12 +432,16 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
 
                     async with database.session_factory() as p_sess:
                         rows = (
-                            await p_sess.execute(
-                                select(ServerRegisteredPortModel).where(
-                                    ServerRegisteredPortModel.server_id == sid
+                            (
+                                await p_sess.execute(
+                                    select(ServerRegisteredPortModel).where(
+                                        ServerRegisteredPortModel.server_id == sid
+                                    )
                                 )
                             )
-                        ).scalars().all()
+                            .scalars()
+                            .all()
+                        )
                         companion_ports = [
                             {"port": r.port, "protocol": r.protocol}
                             for r in rows
@@ -528,72 +477,36 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                 )
                 add_timeline_milestone(None, "Calling provider.start()", server_name, sid)
                 with progress_phase("Provider start", 1, 1, server_name, sid):
-                    result = await asyncio.wait_for(
-                        provider.start(
+                    spawn_entered = True
+                    async with asyncio.timeout(30):
+                        result = await provider.start(
                             server_id=sid,
                             config=config,
                             deployment=server.deployment,
                             launch_config=server.launch_config,
-                        ),
-                        timeout=30,
-                    )
+                        )
                 add_timeline_milestone(None, "Provider.start() completed", server_name, sid)
-            except TimeoutError:
-                logger.error(
-                    'Server "%s" start timed out — provider=%s server_id=%s',
-                    server_name,
-                    provider_type,
-                    sid,
-                )
-                cleanup_handle = ServerHandle(
-                    provider=provider_type,
-                    server_id=sid,
-                    external_id=f"onx-{sid}",
-                    metadata={"server_dir": str(server_dir), "port": port},
-                )
-                try:
-                    await provider.stop(cleanup_handle, force=True)
-                except Exception as exc:
-                    logger.warning("Error stopping timed-out server %s: %s", sid, exc)
-                try:
-                    await provider.destroy(cleanup_handle)
-                except Exception as exc:
-                    logger.warning("Error destroying timed-out server %s: %s", sid, exc)
-
-                still_running = False
-                try:
-                    st = await provider.status(cleanup_handle)
-                    if st == ServerRuntimeStatus.RUNNING:
-                        still_running = True
-                except Exception:
-                    pass
-                if _port_is_listening(port):
-                    still_running = True
-
-                async with UnitOfWork(self._event_bus) as uow:
-                    repo = SQLServerRepository(uow.session)
-                    server = await repo.get(server_id)
-                    if still_running:
-                        reason_msg = "Start timed out and runtime cleanup failed"
-                        server.crash(reason=reason_msg)
-                        await persist_crash_evidence(uow.session, sid, [f"[ERROR] {reason_msg}"])
-                    else:
-                        server.mark_stopped()
-                    await repo.save(server)
-                    for event in server.collect_events():
-                        uow.add_event(event)
-                    await uow.commit()
+            except TimeoutError as exc:
+                if spawn_entered:
+                    raise LifecycleRecoveryRequiredError(sid) from exc
                 return CommandResult(
                     success=False,
-                    error="Provider start timed out after 30s",
+                    error="Provider pre-flight timed out",
                     error_code="STARTUP_TIMEOUT",
-                    details={
-                        "provider": provider_type,
-                        "server_id": sid,
-                        "timeout_seconds": 30,
-                    },
                 )
             except Exception as exc:
+                if spawn_entered:
+                    failure_handle = ServerHandle(
+                        provider_type, sid, "", {"server_dir": server_dir}
+                    )
+                    if getattr(exc, "details", {}).get(
+                        "delivery"
+                    ) == "unknown" or await provider.status(failure_handle) not in (
+                        ServerRuntimeStatus.STOPPED,
+                        ServerRuntimeStatus.EXITED_ERROR,
+                    ):
+                        raise LifecycleRecoveryRequiredError(sid) from exc
+                await manager.assert_current(lease)
                 logger.exception(
                     'Server "%s" start failed — provider=%s server_id=%s',
                     server_name,
@@ -627,20 +540,27 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                     },
                 )
 
-            external_id = result.metadata.get("session_name", "")
+            external_id = result.metadata.get("container_id") or result.metadata.get("session_name")
+            epoch = result.start_time or result.metadata.get("start_time")
+            if not external_id:
+                raise LifecycleRecoveryRequiredError(sid)
+            observed = await provider.status(
+                ServerHandle(provider_type, sid, external_id, {"start_time": epoch})
+            )
+            if observed != ServerRuntimeStatus.RUNNING:
+                raise LifecycleRecoveryRequiredError(sid)
+            await manager.assert_current(lease)
             async with UnitOfWork(self._event_bus) as uow:
                 repo = SQLServerRepository(uow.session)
                 server = await repo.get(server_id)
+                if server.status != ServerStatus.STARTING:
+                    raise LifecycleRecoveryRequiredError(sid)
                 server.record_runtime_starting(
                     pid=result.pid or 0,
                     port=result.port,
                     host=result.address,
                     external_id=external_id,
-                    start_time=(
-                        result.start_time
-                        if result.start_time is not None
-                        else result.metadata.get("start_time")
-                    ),
+                    start_time=epoch,
                 )
                 await repo.save(server)
                 for event in server.collect_events():
@@ -692,24 +612,3 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                 "address": result.address,
             },
         )
-
-
-async def sql_get_server(sid: ServerId) -> Server:
-    from app.core.persistence.db import database
-    from app.modules.server.infrastructure.repository import SQLServerRepository
-
-    async with database.session_factory() as session:
-        repo = SQLServerRepository(session)
-        return await repo.get(sid)
-
-
-async def sql_save_server(server: Server, event_bus: EventBus) -> None:
-    from app.core.persistence.unit_of_work import UnitOfWork
-    from app.modules.server.infrastructure.repository import SQLServerRepository
-
-    async with UnitOfWork(event_bus) as uow:
-        repo = SQLServerRepository(uow.session)
-        await repo.save(server)
-        for event in server.collect_events():
-            uow.add_event(event)
-        await uow.commit()

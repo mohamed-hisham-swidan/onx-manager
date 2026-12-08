@@ -27,8 +27,8 @@ from app.core.identity import IDENTITY
 logger = logging.getLogger(__name__)
 
 #: Single authoritative declaration of the DB schema floor for onx-manager.
-RELEASE_MINIMUM_DB_REVISION = "b1e2100000037"
-EXPECTED_ALEMBIC_HEAD = "b1e2100000037"
+RELEASE_MINIMUM_DB_REVISION = "b1e2100000038"
+EXPECTED_ALEMBIC_HEAD = RELEASE_MINIMUM_DB_REVISION
 
 
 @dataclass(frozen=True)

@@ -37,6 +37,7 @@ from app.core.identity import IDENTITY
 from app.core.persistence.db import database
 from app.core.query_bus import QueryBus
 from app.modules.health.infrastructure.crash_analyzer import PatternCrashAnalyzer
+from app.modules.monitoring.infrastructure.rcon_client import RCONDeliveryUnknownError
 from app.modules.operations.infrastructure.models import OperationModel
 from app.modules.server.application.commands.create_server import (
     CreateServerCommand,
@@ -2898,6 +2899,25 @@ class TestBranchRunsAndActivityAPI:
         )
         assert res.status_code == 503
         assert "super-secret" not in res.text
+
+        class _LostReply(_FakeRconClient):
+            async def send_command(self, command: str) -> str:
+                await super().send_command(command)
+                raise RCONDeliveryUnknownError("private transport detail")
+
+        api.service.rcon_client_factory = _LostReply
+        res = await api.client.post(
+            f"{_P43_VERSIONING}/branches/feat-a/console/command",
+            json={"command": "say hello"},
+            headers=api.header,
+        )
+        assert res.status_code == 503
+        assert res.json()["retryable"] is False
+        assert res.json()["details"]["delivery"] == "unknown"
+        assert "may have executed" in res.json()["message"]
+        assert "private transport detail" not in res.text
+        assert sum(entry[:2] == ("command", "say hello") for entry in _LostReply.sent) == 1
+        api.service.rcon_client_factory = _FakeRconClient
 
         await _p43_stop(api)
         # Stopped provisioned branch still serves historical console logs; RCON requires running

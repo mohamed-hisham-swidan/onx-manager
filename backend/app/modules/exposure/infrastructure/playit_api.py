@@ -232,8 +232,8 @@ class PlayitApiClient:
         # Fetch updated rundata to get full assigned domain and port details
         updated_rundata = await self.get_rundata(secret)
         for t in updated_rundata.tunnels:
-            if t.id == tunnel_data.get("id") or (
-                t.local_port == local_port and t.port_type == port_type
+            if t.name == name and t.id and (
+                not tunnel_data.get("id") or t.id == tunnel_data["id"]
             ):
                 return t
 

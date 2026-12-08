@@ -16,6 +16,8 @@ from app.modules.server.domain.value_objects import (
 class ServerRuntimeStatus(Enum):
     RUNNING = "running"
     STOPPED = "stopped"
+    PAUSED = "paused"
+    EXITED_ERROR = "exited_error"
     ERROR = "error"
     UNKNOWN = "unknown"
 
@@ -75,7 +77,9 @@ class ServerProvider(ABC):
     ) -> DeploymentResult: ...
 
     @abstractmethod
-    async def stop(self, handle: ServerHandle, force: bool = False) -> None: ...
+    async def stop(self, handle: ServerHandle, force: bool = False) -> bool | None:
+        """Stop the runtime; return True only when a graceful save was proved."""
+        ...
 
     @abstractmethod
     async def status(self, handle: ServerHandle) -> ServerRuntimeStatus: ...

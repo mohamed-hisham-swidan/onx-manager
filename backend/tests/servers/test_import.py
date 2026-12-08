@@ -17,6 +17,7 @@ import pytest
 
 from app.core.event_bus import EventBus
 from app.core.identity import IDENTITY
+from app.core.persistence.db import database
 from app.modules.server.application.commands.create_server import (
     CreateServerCommand,
     CreateServerHandler,
@@ -42,6 +43,7 @@ from app.modules.server.infrastructure.location import (
     LocationHandlerRegistry,
     handler_registry,
 )
+from app.modules.server.infrastructure.models import ServerModel
 from tests.helpers import open_test_client, seed_admin_header
 
 
@@ -236,28 +238,53 @@ class TestServerImportApi:
         monkeypatch.setenv("MCS_IMPORT_STAGING_DIR", str(staging_root))
 
         headers = await seed_admin_header()
-        zip_bytes = _build_zip_bytes(
-            {
-                "server.properties": (
-                    b"server-port=25577\nmotd=Upload Test Server\nserver-name=UploadedServer\n"
-                ),
-                "eula.txt": b"eula=true\n",
-                "purpur.jar": b"PK\x03\x04fakejarcontent",
-            }
+        properties = (
+            b"server-port=25577\nmotd=Upload Test Server\nserver-name=UploadedServer\n"
+            rb"level-name : Realm\u0020One" b"\nwhite-list=true\nonline-mode=false\n"
         )
+        runtime_jar = _build_zip_bytes({"version.json": b'{"id":"1.21.4"}'})
+        entries = {
+            "server.properties": properties,
+            "eula.txt": b"# eula=false\neula=true\n",
+            "paper.jar": runtime_jar,
+            "Realm One/level.dat": b"fixture world metadata",
+            "Realm One/dimensions/pack/example/region/r.0.0.mca": b"modded dimension",
+            "Realm One_nether/DIM-1/region/r.0.0.mca": b"nether region",
+            "Secondary/level.dat": b"plugin world metadata",
+            "plugins/example.jar": _build_zip_bytes({
+                "plugin.yml": b"name: Example\nversion: '2.5'\nmain: org.example.Plugin\n",
+            }),
+            "mods/example-addon.jar": _build_zip_bytes({
+                "fabric.mod.json": b'{"name":"Fixture mod","version":"1.0"}',
+            }),
+            ".git/config": b"previous installation metadata",
+        }
+        archive = tmp_path / "server.zip"
+        with zipfile.ZipFile(archive, "w") as package:
+            for name, data in entries.items():
+                package.writestr(f"عالم Example/{name}", data)
 
         async with open_test_client() as client:
-            up_resp = await client.post(
-                "/api/v1/servers/import/upload",
-                files={"file": ("server.zip", zip_bytes, "application/zip")},
-                headers=headers,
-            )
+            with archive.open("rb") as upload:
+                up_resp = await client.post(
+                    "/api/v1/servers/import/upload",
+                    files={"file": ("server.zip", upload, "application/zip")},
+                    headers=headers,
+                )
             assert up_resp.status_code == 200, up_resp.text
             scan_data = up_resp.json()
             assert scan_data["name"] == "UploadedServer"
             assert scan_data["properties"]["port"] == 25577
             assert scan_data["eula_accepted"] is True
-            assert scan_data["server_jar"] == "purpur.jar"
+            assert scan_data["server_type"] == "paper"
+            assert scan_data["minecraft_version"] == "1.21.4"
+            assert scan_data["server_jar"] == "paper.jar"
+            assert scan_data["plugins"][0]["name"] == "Example"
+            assert scan_data["plugins"][0]["version"] == "2.5"
+            assert scan_data["mods"][0]["filename"] == "example-addon.jar"
+            assert {world["path"] for world in scan_data["worlds"]} == {
+                "Realm One", "Realm One_nether", "Secondary",
+            }
             assert Path(scan_data["path"]).exists()
 
             # Re-scan via import_id
@@ -267,7 +294,7 @@ class TestServerImportApi:
                 headers=headers,
             )
             assert rescan.status_code == 200
-            assert rescan.json()["server_jar"] == "purpur.jar"
+            assert rescan.json() == scan_data
 
             # Raw source_path is rejected (422)
             bad_resp = await client.post(
@@ -283,23 +310,123 @@ class TestServerImportApi:
             )
             assert bad_resp.status_code == 422
 
-            # Complete import with valid import_id and verify staging cleanup
-            imp_resp = await client.post(
-                "/api/v1/servers/import",
-                json={
-                    "import_id": scan_data["import_id"],
-                    "name": "Imported From Upload",
-                    "server_type": "vanilla",
-                    "minecraft_version": "1.20.1",
-                    "min_memory_mb": 1024,
-                    "max_memory_mb": 2048,
-                    "port": 25577,
-                },
+            payload = {
+                "import_id": scan_data["import_id"],
+                "name": scan_data["name"],
+                "server_type": scan_data["server_type"],
+                "minecraft_version": scan_data["minecraft_version"],
+                **scan_data["properties"],
+            }
+            advanced = await client.post(
+                "/api/v1/servers/import", json={**payload, "mode": "advanced"}, headers=headers,
+            )
+            assert advanced.status_code == 409
+            imp_resp = await client.post("/api/v1/servers/import", json=payload, headers=headers)
+            assert imp_resp.status_code == 201, imp_resp.text
+            server_id = imp_resp.json()["server_id"]
+            reused = await client.post("/api/v1/servers/import", json=payload, headers=headers)
+            assert reused.status_code == 404
+
+        async with database.session_factory() as session:
+            server = await session.get(ServerModel, server_id)
+        assert server is not None
+        assert (server.mode, server.provider, server.status) == ("simple", "docker", "created")
+        assert (server.server_type, server.minecraft_version) == ("paper", "1.21.4")
+        assert (server.port, server.motd, server.startup_jar) == (
+            25577, "Upload Test Server", "paper.jar",
+        )
+        assert server.whitelist_enabled and not server.online_mode
+        assert server.primary_world == "Realm One"
+        target = Path(server.root_path)
+        for name, data in entries.items():
+            if not name.startswith(".git/"):
+                assert (target / name).read_bytes() == data
+        assert not (target / ".git").exists()
+        identity_file = target / IDENTITY.identity_dir_new / IDENTITY.identity_file
+        assert json.loads(identity_file.read_bytes())["server_id"] == server_id
+        assert list(staging_root.iterdir()) == []
+
+    async def test_neoforge_loader_build_needs_manual_minecraft_version(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("MCS_IMPORT_STAGING_DIR", str(tmp_path / "staging"))
+        headers = await seed_admin_header()
+        argfile = "libraries/net/neoforged/neoforge/21.4.109/unix_args.txt"
+        archive = tmp_path / "neoforge.zip"
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("server.properties", "motd=Imported NeoForge")
+            package.writestr(argfile, "net.neoforged.bootstraplauncher.BootstrapLauncher")
+            package.writestr("world/level.dat", b"world data")
+        async with open_test_client() as client:
+            with archive.open("rb") as upload:
+                response = await client.post(
+                    "/api/v1/servers/import/upload",
+                    files={"file": (archive.name, upload)}, headers=headers,
+                )
+            assert response.status_code == 200, response.text
+            scan = response.json()
+            assert (scan["server_type"], scan["minecraft_version"], scan["server_jar"]) == (
+                "neoforge", "", f"@{argfile}",
+            )
+            body = {"import_id": scan["import_id"], "name": "NeoForge", "server_type": "neoforge"}
+            missing = await client.post("/api/v1/servers/import", json=body, headers=headers)
+            assert missing.status_code == 422
+            unknown = await client.post(
+                "/api/v1/servers/import", json={**body, "minecraft_version": "unknown"},
                 headers=headers,
             )
-            assert imp_resp.status_code == 201, imp_resp.text
-            assert "server_id" in imp_resp.json()
-            assert list(staging_root.iterdir()) == []
+            assert unknown.status_code == 422
+            imported = await client.post(
+                "/api/v1/servers/import", json={**body, "minecraft_version": "1.21.4"},
+                headers=headers,
+            )
+            assert imported.status_code == 201, imported.text
+        async with database.session_factory() as session:
+            server = await session.get(ServerModel, imported.json()["server_id"])
+        assert server is not None
+        assert server.minecraft_version == "1.21.4"
+        assert server.startup_command == f"@{argfile}"
+        assert (Path(server.root_path) / argfile).is_file()
+
+    @pytest.mark.parametrize(
+        ("extra", "expected_status", "error"),
+        [
+            ({"../invalid.dat": b"invalid"}, 400, "Path traversal"),
+            ({"world/CON.txt": b"invalid"}, 400, "Reserved"),
+            ({"World/other.dat": b"invalid"}, 400, "Conflicting archive paths"),
+            ({"world/cafe\u0301.dat": b"invalid"}, 400, "noncanonical"),
+            ({"server.properties": b"level-name=missing"}, 400, "missing its level.dat"),
+            ({"velocity.toml": b"bind='127.0.0.1:25577'"}, 422, "UNSUPPORTED_PROXY_RUNTIME"),
+            ({"BungeeCord.jar": b""}, 422, "UNSUPPORTED_PROXY_RUNTIME"),
+            ({"Waterfall.jar": b""}, 422, "UNSUPPORTED_PROXY_RUNTIME"),
+        ],
+    )
+    async def test_archive_admission_rejects_invalid_layout_without_staging(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        extra: dict[str, bytes], expected_status: int, error: str,
+    ) -> None:
+        staging_root = tmp_path / "staging"
+        monkeypatch.setenv("MCS_IMPORT_STAGING_DIR", str(staging_root))
+        headers = await seed_admin_header()
+        files = {
+            "server.properties": b"motd=Test",
+            "world/level.dat": b"test world",
+            "paper-1.21.4.jar": _build_zip_bytes({"version.json": b'{"id":"1.21.4"}'}),
+            **extra,
+        }
+        archive = tmp_path / "test.zip"
+        with zipfile.ZipFile(archive, "w") as package:
+            for path, data in files.items():
+                package.writestr(path, data)
+        async with open_test_client() as client:
+            with archive.open("rb") as upload:
+                response = await client.post(
+                    "/api/v1/servers/import/upload",
+                    files={"file": (archive.name, upload)}, headers=headers,
+                )
+        assert response.status_code == expected_status, response.text
+        assert error in response.text
+        assert list(staging_root.iterdir()) == []
 
 
 # ---------------------------------------------------------------------------
@@ -400,24 +527,13 @@ class TestLocationAndIdentityWriter:
         # Import strips legacy .mcsmanager identity dir and stamps canonical .onx identity
         imported_dir = tmp_path / "srv-imported"
 
-        def fake_extract(_src: object, dst: object) -> None:
-            dst_path = Path(str(dst))
-            stale = dst_path / IDENTITY.identity_dir_legacy
-            stale.mkdir(parents=True, exist_ok=True)
-            (stale / IDENTITY.identity_file).write_text('{"uid": "foreign"}', encoding="utf-8")
-            (dst_path / "server.jar").write_bytes(b"PK fake jar")
-
         fake_zip = tmp_path / "server.zip"
-        fake_zip.write_bytes(b"PK fake zip")
-        with (
-            patch(
-                "app.modules.server.application.commands.import_server.resolve_server_dir",
-                return_value=str(imported_dir),
-            ),
-            patch(
-                "app.modules.server.application.commands.import_server._safe_extract_zip",
-                side_effect=fake_extract,
-            ),
+        with zipfile.ZipFile(fake_zip, "w") as package:
+            package.writestr(f"{IDENTITY.identity_dir_legacy}/{IDENTITY.identity_file}", "{}")
+            package.writestr("server.jar", _build_zip_bytes({"version.json": b'{"id":"1.20.4"}'}))
+        with patch(
+            "app.modules.server.application.commands.import_server.resolve_server_dir",
+            return_value=str(imported_dir),
         ):
             imp_res = await ImportServerHandler(event_bus).handle(
                 ImportServerCommand(
@@ -435,3 +551,126 @@ class TestLocationAndIdentityWriter:
         )
         assert imp_doc["server_id"] == imp_res.data["server_id"]
         assert imp_doc["provider"] == "docker"
+
+    async def test_import_e2e_zip_world_inventory_proxy_rejection_and_zip_slip(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.server.infrastructure.models import ServerModel
+        from app.modules.server.infrastructure.world_inventory import load_world_inventory
+
+        staging_root = tmp_path / "staging"
+        servers_root = tmp_path / "servers"
+        staging_root.mkdir()
+        servers_root.mkdir()
+        monkeypatch.setenv("ONX_IMPORT_STAGING_DIR", str(staging_root))
+        monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(servers_root))
+        monkeypatch.setenv("MCS_SERVERS_DATA_DIR", str(servers_root))
+
+        headers = await seed_admin_header()
+
+        # 1. End-to-end real ZIP with custom level-name + split dimensions + Paper jar
+        paper_jar = _build_zip_bytes({"version.json": b'{"id":"1.21.4"}'})
+        good_zip = _build_zip_bytes(
+            {
+                "my_pack/server.properties": (
+                    b"level-name=my_realm\nserver-port=25571\nmotd=Hermetic Realm\n"
+                ),
+                "my_pack/paper-1.21.4-123.jar": paper_jar,
+                "my_pack/my_realm/level.dat": b"\x1f\x8b\x08\x00fake-nbt",
+                "my_pack/my_realm/region/r.0.0.mca": b"\x00" * 16,
+                "my_pack/my_realm_nether/DIM-1/region/r.0.0.mca": b"\x00" * 16,
+                "my_pack/my_realm_the_end/DIM1/region/r.0.0.mca": b"\x00" * 16,
+            }
+        )
+
+        async with open_test_client() as client:
+            up = await client.post(
+                "/api/v1/servers/import/upload",
+                headers=headers,
+                files={"file": ("realm.zip", good_zip, "application/zip")},
+            )
+            assert up.status_code == 200, up.text
+            import_id = up.json()["import_id"]
+
+            scan = await client.post(
+                "/api/v1/servers/scan",
+                headers=headers,
+                json={"import_id": import_id},
+            )
+            assert scan.status_code == 200, scan.text
+            scan_data = scan.json()
+            assert scan_data["server_type"] == "paper"
+            assert scan_data["minecraft_version"] == "1.21.4"
+            assert {w["path"] for w in scan_data["worlds"]} == {
+                "my_realm",
+                "my_realm_nether",
+                "my_realm_the_end",
+            }
+
+            # Advanced mode import is explicitly rejected with 409 CONFLICT
+            adv = await client.post(
+                "/api/v1/servers/import",
+                headers=headers,
+                json={
+                    "import_id": import_id,
+                    "name": "Realm Adv",
+                    "server_type": "paper",
+                    "minecraft_version": "1.21.4",
+                    "mode": "advanced",
+                },
+            )
+            assert adv.status_code == 409
+
+            # Simple mode import succeeds and persists DB row + world inventory + identity
+            imp = await client.post(
+                "/api/v1/servers/import",
+                headers=headers,
+                json={
+                    "import_id": import_id,
+                    "name": "Realm Simple",
+                    "server_type": "paper",
+                    "minecraft_version": "1.21.4",
+                    "port": 25571,
+                    "mode": "simple",
+                },
+            )
+            assert imp.status_code == 201, imp.text
+            sid = imp.json()["server_id"]
+
+            async with database.session_factory() as session:
+                row = await session.get(ServerModel, sid)
+                assert row is not None
+                assert row.mode == "simple"
+                assert row.server_type == "paper"
+                assert row.minecraft_version == "1.21.4"
+                inv = await load_world_inventory(session, sid)
+                assert inv is not None
+                assert inv.primary_world == "my_realm"
+                assert set(inv.paths) == {"my_realm", "my_realm_nether", "my_realm_the_end"}
+                assert Path(row.root_path, "my_realm", "level.dat").is_file()
+            assert not (staging_root / import_id).exists()
+
+            # 2. Proxy runtime archive (Velocity) is rejected with 422 UNSUPPORTED_PROXY_RUNTIME
+            proxy_zip = _build_zip_bytes(
+                {
+                    "velocity.toml": b'bind = "0.0.0.0:25577"\n',
+                    "velocity-3.4.0.jar": b"PK\x03\x04",
+                }
+            )
+            proxy_up = await client.post(
+                "/api/v1/servers/import/upload",
+                headers=headers,
+                files={"file": ("proxy.zip", proxy_zip, "application/zip")},
+            )
+            assert proxy_up.status_code == 422
+            assert "UNSUPPORTED_PROXY_RUNTIME" in proxy_up.text
+
+            # 3. Zip-Slip archive is rejected on upload without escaping staging
+            slip_zip = _build_zip_bytes({"../../evil.txt": b"pwned"})
+            slip_up = await client.post(
+                "/api/v1/servers/import/upload",
+                headers=headers,
+                files={"file": ("slip.zip", slip_zip, "application/zip")},
+            )
+            assert slip_up.status_code in (400, 422)
+            assert not (tmp_path / "evil.txt").exists()

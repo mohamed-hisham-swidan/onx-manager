@@ -30,12 +30,14 @@ from app.core.container_hardening import (
     validate_docker_image,
     validate_network_mode,
 )
-from app.core.exceptions import ProviderError
+from app.core.exceptions import InfrastructureError, ProviderError
 from app.core.fs_utils import assert_inside_root
 from app.core.identity import IDENTITY
 from app.modules.monitoring.infrastructure.rcon_client import (
     AuthenticationError,
     PersistentRCONClient,
+    RCONCommandNotSentError,
+    RCONDeliveryUnknownError,
 )
 from app.modules.server.domain.diagnostics import FailureCode, RuntimeDiagnostics
 from app.modules.server.domain.value_objects import (
@@ -63,6 +65,10 @@ RCON_DISABLED_MESSAGE = (
     "RCON is disabled in server.properties. ONX enables RCON automatically on "
     "server start -- restart the server to restore console access."
 )
+
+_SAVE_FLUSH_ACK = re.compile(r"\bSaved the (?:game|world)\b", re.IGNORECASE)
+_CONTAINER_ABSENT = re.compile(r"\bNo such (?:container|object):", re.IGNORECASE)
+_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 
 _SECRET_VALUE_PATTERN = re.compile(
     r"(\b[A-Za-z0-9_]*(?:PASSWORD|SECRET|TOKEN|KEY)[A-Za-z0-9_]*=)([^\s\"';&]+)",
@@ -943,6 +949,12 @@ class DockerProvider(ServerProvider):
             create_args.extend(["-p", game_port_spec])
 
         # Companion UDP/TCP ports (e.g. Simple Voice Chat 24454/udp, Geyser 19132/udp, Dynmap 8123)
+        # One publish per host port and protocol. An opposite-protocol companion
+        # may share the game port; Docker still arbitrates the final bind.
+        primary_protocols = ("tcp", "udp") if protocol == "both" else (
+            "udp" if protocol == "udp" else "tcp",
+        )
+        publishes = {(port, proto) for proto in primary_protocols}
         companion_port_specs: list[str] = []
         companion_reserved_ports: set[int] = set()
         for cp in cfg.get("companion_ports") or ():
@@ -952,27 +964,22 @@ class DockerProvider(ServerProvider):
                 cp_port = int(cp.get("port") or 0)
             except (TypeError, ValueError):
                 continue
-            if cp_port <= 0 or cp_port > 65535:
+            if not 1 <= cp_port <= 65535:
                 continue
-            cp_proto = str(cp.get("protocol") or "tcp").strip().lower()
-            if cp_port == port and cp_proto == "tcp":
-                continue
-            companion_reserved_ports.add(cp_port)
-            cp_bind = f"{host_ip}:{cp_port}:{cp_port}" if host_ip else f"{cp_port}:{cp_port}"
-            if cp_proto == "both":
-                for p_suffix in ("tcp", "udp"):
-                    if cp_port == port and p_suffix == "tcp":
-                        continue
-                    spec = f"{cp_bind}/{p_suffix}"
-                    if spec not in companion_port_specs:
-                        companion_port_specs.append(spec)
-                        create_args.extend(["-p", spec])
-            else:
-                p_suffix = "udp" if cp_proto == "udp" else "tcp"
-                spec = f"{cp_bind}/{p_suffix}"
-                if spec not in companion_port_specs:
-                    companion_port_specs.append(spec)
-                    create_args.extend(["-p", spec])
+            value = str(cp.get("protocol") or "tcp").strip().lower()
+            protocols = ("tcp", "udp") if value == "both" else (
+                "udp" if value == "udp" else "tcp",
+            )
+            for proto in protocols:
+                if (cp_port, proto) in publishes:
+                    continue
+                publishes.add((cp_port, proto))
+                if proto == "tcp":
+                    companion_reserved_ports.add(cp_port)
+                binding = f"{host_ip}:{cp_port}:{cp_port}" if host_ip else f"{cp_port}:{cp_port}"
+                spec = f"{binding}/{proto}"
+                companion_port_specs.append(spec)
+                create_args.extend(["-p", spec])
 
         # RCON Port: published exclusively to loopback (127.0.0.1) for security.
         # Cross-check cached RCON ports, live Docker published ports, companion ports,
@@ -1342,6 +1349,7 @@ class DockerProvider(ServerProvider):
                         metadata={
                             "container_name": target_container,
                             "session_name": target_container,
+                            "container_id": existing_info.get("Id"),
                             "server_dir": server_dir,
                             "image": image,
                             "network": network,
@@ -1422,6 +1430,7 @@ class DockerProvider(ServerProvider):
         returncode, output = await self._docker_command(*create_args)
         if returncode != 0:
             raise ProviderError("docker", "start", f"Container creation failed: {output.strip()}")
+        created_container_id = output.strip()
 
         launch_fallback_utc = datetime.now(UTC)
         returncode, output = await self._docker_command("start", container_name)
@@ -1467,6 +1476,7 @@ class DockerProvider(ServerProvider):
                     raise ProviderError(
                         "docker", "start", f"Container creation failed: {out_c.strip()}"
                     )
+                created_container_id = out_c.strip()
                 launch_fallback_utc = datetime.now(UTC)
                 returncode, output = await self._docker_command("start", container_name)
 
@@ -1556,6 +1566,7 @@ class DockerProvider(ServerProvider):
             metadata={
                 "handle": str(handle),
                 "session_name": container_name,
+                "container_id": created_container_id,
                 "container_name": container_name,
                 "image": image,
                 "server_dir": server_dir,
@@ -1668,22 +1679,81 @@ class DockerProvider(ServerProvider):
         """Public accessor for resolved ``(host, host_rcon_port, password)``."""
         return await self._resolve_rcon_credentials(handle)
 
+    async def _observe_runtime(
+        self, handle: ServerHandle
+    ) -> tuple[ServerRuntimeStatus, str, str]:
+        """Read exact Docker object and boot epoch; daemon failures are not exit."""
+        target = self._resolve_container_name(handle)
+        if not target:
+            return ServerRuntimeStatus.UNKNOWN, "", ""
+        rc, out = await self._docker_command(
+            "inspect", "--type", "container", "--format",
+            "{{.Id}}|{{json .Config.Labels}}|{{json .State}}",
+            target, log_failure=False,
+        )
+        if rc != 0:
+            if _CONTAINER_ABSENT.search(out):
+                return ServerRuntimeStatus.STOPPED, "", ""
+            return ServerRuntimeStatus.UNKNOWN, "", ""
+        try:
+            identity, labels_json, state_json = out.strip().split("|", 2)
+            labels = json.loads(labels_json)
+            state = json.loads(state_json)
+        except ValueError:
+            return ServerRuntimeStatus.UNKNOWN, "", ""
+        if not _CONTAINER_ID.fullmatch(identity) or not isinstance(state, dict):
+            return ServerRuntimeStatus.UNKNOWN, "", ""
+        if handle.server_id:
+            owners = {
+                labels[key]
+                for key in (
+                    f"{IDENTITY.docker_label_prefix_new}.server_id",
+                    f"{IDENTITY.docker_label_prefix_legacy}.server_id",
+                    "com.onx-manager.server_id",
+                    "com.mcs-manager.server_id",
+                )
+                if isinstance(labels, dict) and key in labels
+            }
+            if owners != {handle.server_id}:
+                return ServerRuntimeStatus.UNKNOWN, "", ""
+        if _CONTAINER_ID.fullmatch(target) and target != identity:
+            return ServerRuntimeStatus.UNKNOWN, "", ""
+        epoch = state.get("StartedAt")
+        if not isinstance(epoch, str):
+            return ServerRuntimeStatus.UNKNOWN, "", ""
+        expected_epoch = handle.metadata.get("started_at_iso")
+        if expected_epoch and epoch != expected_epoch:
+            return ServerRuntimeStatus.UNKNOWN, "", ""
+        expected_start = handle.metadata.get("start_time")
+        if expected_start:
+            from app.modules.server.infrastructure.signal_detection import parse_rfc3339_timestamp
+
+            observed_start = parse_rfc3339_timestamp(epoch)
+            if observed_start is None or int(observed_start.timestamp()) != expected_start:
+                return ServerRuntimeStatus.UNKNOWN, "", ""
+        status = state.get("Status")
+        if status == "paused" and state.get("Paused") is True:
+            return ServerRuntimeStatus.PAUSED, identity, epoch
+        if status == "running" and state.get("Running") is True:
+            return ServerRuntimeStatus.RUNNING, identity, epoch
+        if status in ("exited", "created", "dead") and all(
+            state.get(key) is False for key in ("Running", "Paused", "Restarting")
+        ):
+            if status == "dead" or state.get("OOMKilled") or state.get("ExitCode") != 0:
+                return ServerRuntimeStatus.EXITED_ERROR, identity, epoch
+            return ServerRuntimeStatus.STOPPED, identity, epoch
+        return ServerRuntimeStatus.UNKNOWN, identity, epoch
+
     async def _wait_for_container_exit(
-        self, target: ServerHandle | str, timeout: float = 15.0
-    ) -> bool:
-        """Poll container status until it stops or timeout expires."""
-        if isinstance(target, str):
-            handle = ServerHandle(provider="docker", server_id="", external_id=target)
-        else:
-            handle = target
-        loop = asyncio.get_running_loop()
-        start_t = loop.time()
-        while loop.time() - start_t < timeout:
-            status = await self.status(handle)
-            if status in (ServerRuntimeStatus.STOPPED, ServerRuntimeStatus.ERROR):
-                return True
-            await asyncio.sleep(0.5)
-        return False
+        self, handle: ServerHandle, timeout: float,
+    ) -> tuple[ServerRuntimeStatus, bool]:
+        deadline = asyncio.get_running_loop().time() + timeout
+        async with asyncio.timeout_at(deadline):
+            while True:
+                status, identity, _ = await self._observe_runtime(handle)
+                if status in (ServerRuntimeStatus.STOPPED, ServerRuntimeStatus.EXITED_ERROR):
+                    return status, bool(identity)
+                await asyncio.sleep(0.5)
 
     def _resolve_container_name(self, handle: ServerHandle) -> str:
         if handle.external_id:
@@ -1718,90 +1788,53 @@ class DockerProvider(ServerProvider):
         if server_dir:
             _remove_persisted_rcon_port(server_dir)
 
-    async def stop(self, handle: ServerHandle, force: bool = False) -> None:
-        container_name = self._resolve_container_name(handle)
+    async def stop(self, handle: ServerHandle, force: bool = False) -> bool:
+        status, identity, epoch = await self._observe_runtime(handle)
+        if status in (ServerRuntimeStatus.STOPPED, ServerRuntimeStatus.EXITED_ERROR):
+            return False
+        if status != ServerRuntimeStatus.RUNNING and not (
+            force and status == ServerRuntimeStatus.PAUSED
+        ):
+            raise ProviderError("docker", "stop", f"Runtime is {status.value}; no stop was sent")
+        if not epoch:
+            raise ProviderError("docker", "stop", "Docker did not report a runtime boot epoch")
+        pinned = ServerHandle(
+            handle.provider, handle.server_id, identity,
+            {**handle.metadata, "started_at_iso": epoch},
+        )
         if force:
-            rc, out = await self._docker_command("kill", container_name)
-            if "No such container" in out or "is not running" in out:
-                await self._close_rcon_client(handle.server_id)
-                self._evict_rcon_state(handle)
-                return
-            exited = await self._wait_for_container_exit(container_name, timeout=10.0)
-            if not exited:
-                raise ProviderError(
-                    "docker",
-                    "stop",
-                    f"Container {container_name} did not exit after docker kill: {out.strip()}",
-                )
-            await self._close_rcon_client(handle.server_id)
-            self._evict_rcon_state(handle)
-            return
-
-        # Graceful stop: send /stop over RCON first, wait for container exit
-        rcon_stopped = False
+            await self._docker_command("kill", identity)
+        else:
+            reply = await self.execute_command(pinned, "save-all flush")
+            if not _SAVE_FLUSH_ACK.search(reply):
+                raise ProviderError("docker", "stop", "Minecraft did not acknowledge the save")
+            current, _, _ = await self._observe_runtime(pinned)
+            if current != ServerRuntimeStatus.RUNNING:
+                raise ProviderError("docker", "stop", "Saved runtime changed before stop")
+            try:
+                await self.execute_command(pinned, "stop")
+            except Exception:
+                # The JVM may close RCON while handling stop. Never resend or
+                # replace it with a Docker signal; wait for actual exit evidence.
+                logger.info("Minecraft stop reply unavailable for %s", identity)
         try:
-            await self.execute_command(handle, "stop")
-            rcon_stopped = await self._wait_for_container_exit(container_name, timeout=15.0)
-        except Exception as exc:
-            logger.warning(
-                "Graceful RCON stop failed for %s: %s; falling back to docker stop",
-                container_name,
-                exc,
+            status, observed = await self._wait_for_container_exit(
+                pinned, timeout=10.0 if force else 25.0
             )
-
-        if not rcon_stopped:
-            rc, out = await self._docker_command("stop", "-t", "30", container_name)
-            if "No such container" in out or "is not running" in out:
-                await self._close_rcon_client(handle.server_id)
-                self._evict_rcon_state(handle)
-                return
-            exited = await self._wait_for_container_exit(container_name, timeout=5.0)
-            if not exited:
-                raise ProviderError(
-                    "docker",
-                    "stop",
-                    f"Container {container_name} still running after docker stop -t 30",
-                )
+        except TimeoutError:
+            status, observed = ServerRuntimeStatus.UNKNOWN, False
+        if status not in (ServerRuntimeStatus.STOPPED, ServerRuntimeStatus.EXITED_ERROR):
+            raise ProviderError(
+                "docker", "stop", "The pinned runtime exit is unconfirmed",
+                details={"delivery": "unknown"},
+            )
         await self._close_rcon_client(handle.server_id)
         self._evict_rcon_state(handle)
+        return not force and observed and status == ServerRuntimeStatus.STOPPED
 
     async def status(self, handle: ServerHandle) -> ServerRuntimeStatus:
-        container_name = self._resolve_container_name(handle)
-        returncode, stdout = await self._docker_command(
-            "inspect",
-            container_name,
-            "--format",
-            "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
-        )
-        if returncode != 0 or not stdout.strip():
-            return ServerRuntimeStatus.STOPPED
-
-        parts = stdout.strip().strip("'\"").split()
-        state = parts[0].lower() if parts else ""
-        exit_code = 0
-        if len(parts) > 1:
-            try:
-                exit_code = int(parts[1])
-            except ValueError:
-                exit_code = 0
-
-        oom_killed = len(parts) > 2 and parts[2].lower() in ("true", "1")
-
-        if state == "running":
-            return ServerRuntimeStatus.RUNNING
-        if state == "exited":
-            if oom_killed:
-                return ServerRuntimeStatus.ERROR
-            return (
-                ServerRuntimeStatus.STOPPED
-                if exit_code in (0, 137, 143)
-                else ServerRuntimeStatus.ERROR
-            )
-        if state in ("dead", "error"):
-            return ServerRuntimeStatus.ERROR
-        if state in ("created", "paused"):
-            return ServerRuntimeStatus.STOPPED
-        return ServerRuntimeStatus.UNKNOWN
+        status, _, _ = await self._observe_runtime(handle)
+        return status
 
     async def get_container_started_at(self, container_name: str) -> datetime | None:
         """Inspect Docker's authoritative UTC ``.State.StartedAt`` for a container."""
@@ -1983,12 +2016,17 @@ class DockerProvider(ServerProvider):
                     with contextlib.suppress(Exception):
                         await client.close()
                 return output
+            except RCONDeliveryUnknownError as exc:
+                raise InfrastructureError(
+                    exc.operator_message,
+                    retryable=False,
+                    details={
+                        "provider": "docker",
+                        "operation": "execute_command",
+                        "delivery": "unknown",
+                    },
+                ) from exc
             except AuthenticationError as exc:
-                if cache_key:
-                    await self._close_rcon_client(cache_key)
-                else:
-                    with contextlib.suppress(Exception):
-                        await client.close()
                 logger.error(
                     "RCON authentication failed for server %s (port %d)",
                     handle.server_id,
@@ -1997,12 +2035,7 @@ class DockerProvider(ServerProvider):
                 raise ProviderError(
                     "docker", "execute_command", f"RCON authentication failed: {exc}"
                 ) from exc
-            except Exception as exc:
-                if cache_key:
-                    await self._close_rcon_client(cache_key)
-                else:
-                    with contextlib.suppress(Exception):
-                        await client.close()
+            except RCONCommandNotSentError as exc:
                 logger.warning(
                     "RCON command execution failed for %s on %s:%d: %s",
                     handle.server_id,
@@ -2159,7 +2192,7 @@ class DockerProvider(ServerProvider):
             failure_reason = "Container OOMKilled by Docker daemon"
         elif not failure_code and exit_code is not None and exit_code != 0:
             if exit_code in (137, 143):
-                failure_code = FailureCode.MEMORY_EXHAUSTED
+                failure_code = FailureCode.RUNTIME_PROCESS_LOST
                 failure_reason = (
                     f"Container terminated with exit code {exit_code} (SIGKILL/SIGTERM)"
                 )
@@ -2258,6 +2291,11 @@ class DockerProvider(ServerProvider):
                 stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
             else:
                 stdout, stderr = await proc.communicate()
+        except asyncio.CancelledError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+            raise
         except TimeoutError:
             with contextlib.suppress(Exception):
                 proc.kill()

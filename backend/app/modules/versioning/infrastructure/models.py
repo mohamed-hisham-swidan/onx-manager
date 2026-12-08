@@ -296,10 +296,10 @@ class ClassCSnapshotModel(Base):
     __tablename__ = "class_c_snapshots"
 
     snapshot_id = Column(String(36), primary_key=True)
-    server_id = Column(
-        String(36), ForeignKey("servers.id", ondelete="CASCADE"), nullable=False
-    )
+    # Historical recovery artifacts retain their source owner after explicit archive.
+    server_id = Column(String(36), nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    archived_at = Column(DateTime(timezone=True), nullable=True)
     manifest_sha256 = Column(String(64), nullable=False)
     kek_version = Column(Integer, nullable=False, server_default=text("1"))
     file_count = Column(Integer, nullable=False, server_default=text("0"))
@@ -366,9 +366,7 @@ class ServerDataTemplateModel(Base):
     __tablename__ = "server_data_templates"
 
     id = Column(String(36), primary_key=True)
-    server_id = Column(
-        String(36), ForeignKey("servers.id", ondelete="CASCADE"), nullable=False
-    )
+    server_id = Column(String(36), nullable=False)
     name = Column(String(100), nullable=False)
     description = Column(String(500), nullable=False, default="", server_default="")
     source_branch_name = Column(String(64), nullable=True)
@@ -379,6 +377,7 @@ class ServerDataTemplateModel(Base):
     status = Column(String(32), nullable=False, default="ready", server_default="ready")
     operation_id = Column(String(36), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    archived_at = Column(DateTime(timezone=True), nullable=True)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
     __table_args__ = (

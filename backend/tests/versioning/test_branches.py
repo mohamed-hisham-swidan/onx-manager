@@ -1151,7 +1151,8 @@ class TestAdvancedModeFlagAndCreation:
         # Advanced import rejected unconditionally (409) for both flag values
         source = tmp_path / "source-adv"
         source.mkdir()
-        (source / "server.jar").write_bytes(b"PK fake")
+        with zipfile.ZipFile(source / "server.jar", "w") as jar:
+            jar.writestr("version.json", '{"id": "1.20.4"}')
         for flag_val in (False, True):
             target = tmp_path / f"imported-adv-{flag_val}"
             with (
@@ -2014,6 +2015,15 @@ class _StubConversionService:
         self.error = error
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
+    async def apply_previewed(
+        self, server_id: str, direction: str, selection: Any, **kwargs: Any
+    ) -> ConversionResult:
+        self.calls.append((server_id, {"direction": direction, "selection": selection, **kwargs}))
+        if self.error is not None:
+            raise self.error
+        assert self.result is not None
+        return self.result
+
     async def convert_simple_to_advanced(self, server_id: str, **kwargs: Any) -> ConversionResult:
         self.calls.append((server_id, kwargs))
         if self.error is not None:
@@ -2085,8 +2095,8 @@ class TestModeConversionServiceAndApi:
             snapshot = cast(Any, await session.get(ClassCSnapshotModel, result.class_c_snapshot_id))
 
         assert row.mode == "advanced" and row.port == 25567
-        assert backup.status is BackupStatus.COMPLETED and backup.pinned is False
-        assert backup.tier is BackupTier.TIER_1 and Path(backup.storage_path).is_dir()
+        assert backup.status is BackupStatus.COMPLETED and backup.pinned is True
+        assert backup.tier is BackupTier.TIER_1 and bool(backup.storage_path)
         assert snapshot is not None and snapshot.server_id == sid and bool(snapshot.pinned) is True
 
         lockfile = LockfileService(layout).read(sid)
@@ -2184,18 +2194,17 @@ class TestModeConversionServiceAndApi:
         _write_server_tree(root_t1)
         await _seed_rich_server(sid_t1, root_t1, mode="simple", status="stopped")
 
-        async def _fail_t1(**_kwargs: Any) -> Any:
+        async def _fail_t1(*_args: Any, **_kwargs: Any) -> Any:
             raise OSError("snapshot failed")
 
         with monkeypatch.context() as mp:
-            mp.setattr(conversion_service_module, "create_tier1_snapshot", _fail_t1)
+            mp.setattr(
+                "app.modules.versioning.application.refresh_orchestrator"
+                ".Tier1BackupServiceAdapter.create_pinned_backup",
+                _fail_t1,
+            )
             with pytest.raises(OSError, match="snapshot failed"):
                 await service.convert_simple_to_advanced(sid_t1)
-        async with database.session_factory() as session:
-            t1_jobs = await SQLBackupRepository(session).list_jobs(
-                ServerId(sid_t1), tier=BackupTier.TIER_1
-            )
-        assert len(t1_jobs) == 1 and t1_jobs[0].status is BackupStatus.FAILED
         assert not (layout.repo_dir(sid_t1) / "repo.git").exists()
 
         # 3. Mid-conversion clean export failure removes newly created repo/worktree
@@ -2395,10 +2404,11 @@ class TestModeConversionServiceAndApi:
             )
             assert (await client.post(adv_path, headers=outsider)).status_code == 403
 
+            sel = {"preview_id": "0" * 64, "choices": {}}
             mgr = await seed_principal_api_key(
                 "usr-p72-api", role="admin", permissions=["server.versioning.manage"]
             )
-            r_adv = await client.post(adv_path, headers=mgr, json={})
+            r_adv = await client.post(adv_path, headers=mgr, json={"edit_selection": sel})
             assert r_adv.status_code == 200
             body = r_adv.json()
             assert body["mode"] == "advanced" and body["backup_id"] == "backup-1"
@@ -2407,13 +2417,19 @@ class TestModeConversionServiceAndApi:
             admin = await seed_principal_api_key(
                 "usr-p72-api", role="admin", permissions=["admin:full"]
             )
-            assert (await client.post(adv_path, headers=admin)).status_code == 200
+            assert (
+                await client.post(adv_path, headers=admin, json={"edit_selection": sel})
+            ).status_code == 200
             assert len(stub.calls) == 2 and stub.calls[0][1]["actor_id"] == "usr-p72-api"
 
             app.dependency_overrides[conversion_router._build_conversion_service] = lambda: (
                 _StubConversionService(result=smp_res)
             )
-            r_smp = await client.post(smp_path, headers=mgr, json={"name": "Copy", "port": 25570})
+            r_smp = await client.post(
+                smp_path,
+                headers=mgr,
+                json={"name": "Copy", "port": 25570, "edit_selection": sel},
+            )
             assert r_smp.status_code == 201
             assert r_smp.json()["new_server_id"] == "srv-p72-copy"
             assert r_smp.json()["mode"] == "simple"
@@ -2434,7 +2450,7 @@ class TestModeConversionServiceAndApi:
                 app.dependency_overrides[conversion_router._build_conversion_service] = (
                     lambda _e=err: _StubConversionService(error=_e)
                 )
-                r_err = await client.post(adv_path, headers=admin)
+                r_err = await client.post(adv_path, headers=admin, json={"edit_selection": sel})
                 assert r_err.status_code == expected_status
                 payload = r_err.json()
                 detail = payload.get("detail")

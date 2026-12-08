@@ -140,9 +140,7 @@ async def get_host_resources(
             status_code=403,
             detail="Permission denied: host resources require admin, owner, or server_admin role",
         )
-    budget = await ResourceBudgetService.get_budget(session)
-    if session.info.pop("reconciled_branch_runtimes", None):
-        await session.commit()
+    budget = await ResourceBudgetService.get_budget(session, reconcile=False)
     return budget.to_dict()
 
 

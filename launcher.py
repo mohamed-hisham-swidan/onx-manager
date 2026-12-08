@@ -247,6 +247,11 @@ def detect_project_root() -> Path:
 
 PROJECT_ROOT = detect_project_root()
 ONX_DIR = PROJECT_ROOT / ONX_DIR_NAME
+NATIVE_UPDATE_SCRIPT = PROJECT_ROOT / "backend/app/services/native_update.py"
+
+
+def _native_installation() -> bool:
+    return (PROJECT_ROOT / ".onx-update/native-v1").is_file()
 MCS_DIR = ONX_DIR  # alias for backward compat
 BACKEND_DIR = PROJECT_ROOT / "backend"
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
@@ -566,6 +571,7 @@ def print_usage() -> None:
     print(f"    python launcher.py --status         {c('dim', 'Show status')}")
     print(f"    python launcher.py --status --watch {c('dim', 'Live monitoring')}")
     print(f"    python launcher.py --logs           {c('dim', 'Show service logs')}")
+    print(f"    python launcher.py update --help    {c('dim', 'Preview, apply, inspect, or roll back a native release')}")
     print(f"    python launcher.py --self-test      {c('dim', 'Verify prerequisites')}")
     print(f"    python launcher.py --code           {c('dim', 'Also open VS Code')}")
     print(f"    python launcher.py --swagger        {c('dim', 'Also open Swagger API docs')}")
@@ -1480,16 +1486,22 @@ class TerminalOpener:
         if os.name == "nt":
             esc_backend = TerminalOpener.escape_cmd_path(BACKEND_DIR)
             esc_python = TerminalOpener.escape_cmd_path(python)
-            cmd_str = (
-                f'cd /d "{esc_backend}" && "{esc_python}" -m uvicorn app.main:app '
-                f"--host {bind_host} --port {port} --loop asyncio {reload_flags}"
-            )
+            if _native_installation():
+                esc_update = TerminalOpener.escape_cmd_path(NATIVE_UPDATE_SCRIPT)
+                command = f'"{esc_update}" serve --host {bind_host} --port {port}'
+            else:
+                command = f"-m uvicorn app.main:app --host {bind_host} --port {port} --loop asyncio {reload_flags}"
+            cmd_str = f'cd /d "{esc_backend}" && "{esc_python}" {command}'
         else:
+            command = (
+                f"{shlex.quote(str(NATIVE_UPDATE_SCRIPT))} serve --host {shlex.quote(bind_host)} --port {port}"
+                if _native_installation()
+                else f"-m uvicorn app.main:app --host {shlex.quote(bind_host)} --port {port} --loop asyncio {reload_flags}"
+            )
             cmd_str = (
                 f"cd {shlex.quote(str(BACKEND_DIR))} && "
                 f"PYTHONPATH={shlex.quote(str(BACKEND_DIR))} "
-                f"{shlex.quote(str(python))} -m uvicorn app.main:app "
-                f"--host {shlex.quote(bind_host)} --port {port} --loop asyncio {reload_flags}"
+                f"{shlex.quote(str(python))} {command}"
             )
         return TerminalOpener._open("Backend", cmd_str, BACKEND_LOG, env, WINDOW_BACKEND)
 
@@ -1810,23 +1822,23 @@ class Validator:
                 err_msg = (result.stderr or result.stdout or "").strip()
                 raise ValidationError(
                     f"Node.js check failed (exit code {result.returncode}): {err_msg}",
-                    "Install Node.js 18+ from https://nodejs.org",
+                    "Install Node.js 20.19+ or 22.13+ from https://nodejs.org",
                 )
             ver = result.stdout.strip()
             try:
-                v = int(ver.lstrip("v").split(".")[0])
-                if v < 18:
-                    raise ValidationError(
-                        f"Node.js {ver} is too old (need 18+)",
-                        "Install Node.js 18+ from https://nodejs.org",
-                    )
-            except (ValueError, IndexError):
-                pass
+                major, minor, _ = map(int, ver.removeprefix("v").split("."))
+            except ValueError:
+                major, minor = 0, 0
+            if not ((major == 20 and minor >= 19) or (major == 22 and minor >= 13)):
+                raise ValidationError(
+                    f"Node.js {ver} is unsupported (need 20.19+ or 22.13+)",
+                    "Install Node.js 20.19+ or 22.13+ from https://nodejs.org",
+                )
             return ver
         except FileNotFoundError:
             raise ValidationError(
                 "Node.js is not installed",
-                "Install Node.js 18+ from https://nodejs.org",
+                "Install Node.js 20.19+ or 22.13+ from https://nodejs.org",
             ) from None
         except subprocess.TimeoutExpired as exc:
             raise ValidationError(
@@ -1838,7 +1850,7 @@ class Validator:
                 raise
             raise ValidationError(
                 f"Failed to execute Node.js: {exc}",
-                "Install Node.js 18+ from https://nodejs.org",
+                "Install Node.js 20.19+ or 22.13+ from https://nodejs.org",
             ) from exc
 
     @staticmethod
@@ -3352,7 +3364,7 @@ def validate_startup_prerequisites(cfg: LauncherConfig) -> tuple[bool, Path | No
             log_ok("Frontend dependencies installed")
 
     # 6. Database schema readiness & reconciliation
-    if not reconcile_database(python):
+    if not _native_installation() and not reconcile_database(python):
         ErrorHandler.show(
             "Database readiness check failed.",
             "Review .onx/logs/reconciliation.log for detailed diagnostics.\n"
@@ -3562,7 +3574,7 @@ def _backend_supervisor_pid(pid: int | None) -> int | None:
             cmdline = " ".join(parent.cmdline()).lower()
             if not PortManager.belongs_to_project(parent.pid):
                 break
-            if not any(k in cmdline for k in ("uvicorn", "konsole", "bash -c", " tee ", "cmd.exe")):
+            if not any(k in cmdline for k in ("uvicorn", "native_update.py", "konsole", "bash -c", " tee ", "cmd.exe")):
                 break
             best = parent.pid
             current = parent.pid
@@ -4543,6 +4555,8 @@ def main() -> int:
 
     raw_args = sys.argv[1:]
     args = [a.lower() for a in raw_args]
+    if args[:1] == ["update"]:
+        return subprocess.call([sys.executable, str(NATIVE_UPDATE_SCRIPT), *raw_args[1:]])
 
     global _unicode_enabled
     if "--ascii" in args or "--no-unicode" in args:

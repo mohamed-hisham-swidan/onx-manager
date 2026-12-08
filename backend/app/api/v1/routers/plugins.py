@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import threading
 from collections import OrderedDict
@@ -55,16 +56,9 @@ from app.modules.plugin.application.branch_plugins import (
     toggle_branch_plugin,
     upload_branch_addon,
 )
-from app.modules.plugin.application.services.modrinth_enrichment import (
-    AddonEnrichmentInput,
-    batch_enrich_modrinth_metadata,
-)
 from app.modules.plugin.application.services.version_selector import select_best_version
 from app.modules.plugin.infrastructure.addon_fs import get_addon_dir_name
-from app.modules.plugin.infrastructure.icon_cache import (
-    cache_remote_icons_bounded,
-    get_cached_icon_data_url,
-)
+from app.modules.plugin.infrastructure.icon_cache import get_cached_icon_data_url
 from app.modules.plugin.infrastructure.jar_metadata_parser import parse_jar_metadata
 from app.modules.plugin.infrastructure.providers import build_plugin_catalog_provider
 from app.modules.plugin.infrastructure.providers.base import PluginVersionInfo
@@ -205,92 +199,28 @@ def _resolve_simple_jar_icon_data_url(
     return icon_data_url
 
 
-async def _enrich_branch_plugin_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    # Step B (Instant, Offline Disk Cache): check jar:<sha256> for items missing icon_url
+def _decorate_branch_plugin_items(items: list[dict[str, Any]]) -> None:
     for item in items:
         if not item.get("icon_url") and item.get("_sha256"):
-            cached = get_cached_icon_data_url(f"jar:{item['_sha256']}")
-            if cached:
-                item["icon_url"] = cached
-
-    # Step C (Online Fallback + Persist to Disk Cache)
-    enrich_inputs = [
-        AddonEnrichmentInput(
-            key=item["plugin_id"],
-            project_id=item.get("external_project_id"),
-            sha512=item.get("_sha512"),
-            sha1=item.get("_sha1"),
-        )
-        for item in items
-        if (not item.get("icon_url") or not item.get("description"))
-        and (
-            item.get("external_project_id")
-            or item.get("_sha512")
-            or item.get("_sha1")
-        )
-    ]
-    if enrich_inputs:
-        enriched = await batch_enrich_modrinth_metadata(enrich_inputs)
-        remote_icon_items: list[tuple[str, list[str]]] = []
-        for item in items:
-            meta_info = enriched.get(item["plugin_id"])
-            if meta_info is None:
-                continue
-            if not item.get("description") and meta_info.description:
-                item["description"] = meta_info.description
-            if not item.get("icon_url") and meta_info.icon_url:
-                item["icon_url"] = meta_info.icon_url
-                cache_keys = [f"url:{meta_info.icon_url}"]
-                if item.get("_sha256"):
-                    cache_keys.append(f"jar:{item['_sha256']}")
-                remote_icon_items.append((meta_info.icon_url, cache_keys))
-
-        if remote_icon_items:
-            cached_icons = await cache_remote_icons_bounded(remote_icon_items)
-            for item in items:
-                cur_icon = item.get("icon_url")
-                if cur_icon and cur_icon in cached_icons:
-                    item["icon_url"] = cached_icons[cur_icon]
-
-    for item in items:
+            item["icon_url"] = get_cached_icon_data_url(f"jar:{item['_sha256']}")
         _strip_internal_plugin_fields(item)
-    return items
 
 
-async def _to_simple_plugin_responses(
-    server: Any,
-    plugins: Sequence[Any],
-) -> list[PluginResponse]:
-    payloads: list[dict[str, Any]] = []
-    remote_icon_items: list[tuple[str, list[str]]] = []
-
-    for p in plugins:
-        data = dict(p.__dict__)
+def _to_simple_plugin_responses(server: Any, plugins: Sequence[Any]) -> list[PluginResponse]:
+    payloads: list[PluginResponse] = []
+    for plugin in plugins:
+        data = dict(plugin.__dict__)
         icon_url = data.get("icon_url")
         if isinstance(icon_url, str) and icon_url.startswith("https://"):
-            cached = get_cached_icon_data_url(f"url:{icon_url}")
-            if cached:
-                data["icon_url"] = cached
-            else:
-                remote_icon_items.append((icon_url, [f"url:{icon_url}"]))
+            data["icon_url"] = get_cached_icon_data_url(f"url:{icon_url}") or icon_url
         elif not icon_url:
-            extracted = _resolve_simple_jar_icon_data_url(
+            data["icon_url"] = _resolve_simple_jar_icon_data_url(
                 server,
                 data.get("filename"),
                 is_disabled_on_disk=bool(data.get("is_disabled_on_disk")),
             )
-            if extracted:
-                data["icon_url"] = extracted
-        payloads.append(data)
-
-    if remote_icon_items:
-        cached_icons = await cache_remote_icons_bounded(remote_icon_items)
-        for data in payloads:
-            cur_icon = data.get("icon_url")
-            if isinstance(cur_icon, str) and cur_icon in cached_icons:
-                data["icon_url"] = cached_icons[cur_icon]
-
-    return [PluginResponse(**data) for data in payloads]
+        payloads.append(PluginResponse(**data))
+    return payloads
 
 
 @router.get(
@@ -302,22 +232,39 @@ async def list_plugins(
     server_id: str,
     response: Response,
     branch: str | None = Query(default=None),
-    command_bus: CommandBus = Depends(get_command_bus),
     query_bus: QueryBus = Depends(get_query_bus),
 ) -> list[PluginResponse]:
     server = await _load_server_aggregate(server_id)
     if server is not None and server.mode == ServerMode.ADVANCED:
         effective_branch = (branch or "main").strip() or "main"
-        items, has_uncommitted = list_branch_plugins(server, effective_branch)
-        await _enrich_branch_plugin_items(items)
+        items, has_uncommitted = await asyncio.to_thread(
+            list_branch_plugins, server, effective_branch
+        )
+        await asyncio.to_thread(_decorate_branch_plugin_items, items)
         if has_uncommitted:
             response.headers["X-ONX-Has-Uncommitted"] = "true"
         return [PluginResponse(**item) for item in items]
 
-    await command_bus.send(ReconcilePluginsCommand(server_id=server_id))
     q = ListPluginsQuery(server_id=server_id)
     plugins = await query_bus.ask(q)
-    return await _to_simple_plugin_responses(server, plugins)
+    return await asyncio.to_thread(_to_simple_plugin_responses, server, plugins)
+
+
+@router.post(
+    "/reconcile",
+    response_model=dict,
+    dependencies=[Depends(require_server_permission("server.{id}.plugins"))],
+)
+async def reconcile_plugins(
+    server_id: str,
+    command_bus: CommandBus = Depends(get_command_bus),
+) -> dict:
+    server = await _load_server_aggregate(server_id)
+    if server is None:
+        raise NotFoundError(f"Server '{server_id}' not found")
+    if server.mode == ServerMode.ADVANCED:
+        raise ValidationError("Advanced add-on inventory is read from the selected branch.")
+    return check_command_result(await command_bus.send(ReconcilePluginsCommand(server_id=server_id)))
 
 
 _MOD_FAMILY_LOADERS = frozenset({"fabric", "forge", "neoforge", "quilt"})
@@ -545,17 +492,17 @@ async def get_plugin(
     server = await _load_server_aggregate(server_id)
     if server is not None and server.mode == ServerMode.ADVANCED:
         effective_branch = (branch or "main").strip() or "main"
-        items, _ = list_branch_plugins(server, effective_branch)
+        items, _ = await asyncio.to_thread(list_branch_plugins, server, effective_branch)
         for item in items:
             if item["plugin_id"] == plugin_id:
-                await _enrich_branch_plugin_items([item])
+                await asyncio.to_thread(_decorate_branch_plugin_items, [item])
                 return PluginResponse(**item)
         raise HTTPException(status_code=404, detail="Plugin not found on this branch")
 
     result = await query_bus.ask(GetPluginQuery(plugin_id=plugin_id))
     if result.server_id != server_id:
         raise HTTPException(status_code=404, detail="Plugin not found on this server")
-    enriched = await _to_simple_plugin_responses(server, [result])
+    enriched = await asyncio.to_thread(_to_simple_plugin_responses, server, [result])
     return enriched[0]
 
 

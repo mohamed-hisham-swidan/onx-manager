@@ -160,6 +160,7 @@ from app.modules.versioning.application import (
     UpdateTestDefinitionCommand,
     WriteMaterializedFileCommand,
 )
+from app.modules.versioning.application.edit_preview import EditPreview, preview_server_edit
 from app.modules.versioning.application.github_sync_service import (
     MAX_WEBHOOK_PAYLOAD_BYTES,
 )
@@ -1645,6 +1646,19 @@ def _manual_runtime_override(
     return override
 
 
+@router.get("/refresh/preview", response_model=EditPreview)
+async def get_refresh_preview(
+    server_id: str,
+    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:commit"))],
+    target_main_sha: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+) -> EditPreview:
+    from app.core.host_state import resolve_host_state_layout
+
+    return await preview_server_edit(
+        resolve_host_state_layout(), server_id, "deploy", target_main_sha
+    )
+
+
 @router.post("/refresh", response_model=RefreshServerResponse)
 async def post_refresh(
     server_id: str,
@@ -1871,6 +1885,7 @@ async def post_refresh(
         target_lockfile=target_lockfile,
         force_full_upgrade_path=cross_version,
         run_health_gate=body.run_health_gate,
+        edit_selection=body.edit_selection,
     )
     actor_id = str(_current_user.get("user_id") or _current_user.get("id") or "")
 

@@ -2,157 +2,166 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import re
 import stat
 import time
 import zipfile
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.core.allowlist import validate_canonical_relpath
+from app.core.exceptions import MCSError
+from app.modules.server.domain.value_objects import ServerType
 from app.modules.server.infrastructure.fs import FileSystem, local_fs
 
-PROPERTIES_PATTERN = re.compile(r"^\s*([^#= ]+)\s*=\s*(.*?)\s*$")
-PLUGIN_YML_PATTERN = re.compile(r"^\s*([\w-]+)\s*:\s*(.*?)\s*$")
+PROPERTIES_PATTERN = re.compile(
+    r"((?:\\.|[^ \t\f:=\\])+)(?:[ \t\f]*[=:][ \t\f]*|[ \t\f]+)?(.*)"
+)
+PROPERTIES_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|(.))")
+PROPERTY_ESCAPES = {"t": "\t", "n": "\n", "r": "\r", "f": "\f"}
+PLUGIN_YML_PATTERN = re.compile(r"^([\w-]+)\s*:\s*(.*?)\s*$")
+MINECRAFT_VERSION = re.compile(r"(?:1|[2-9]\d)\.\d+(?:\.\d+)?")
+PROXY_SOFTWARE = re.compile(r"(?:^|[-_.])(velocity|bungeecord|waterfall)(?:$|[-_.])", re.I)
+WINDOWS_DEVICE = re.compile(r"(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])", re.I)
+MAX_METADATA_BYTES = 1024 * 1024
+LOADER_ARGFILES = {
+    "neoforge": "libraries/net/neoforged/neoforge",
+    "forge": "libraries/net/minecraftforge/forge",
+    "quilt": "libraries/org/quiltmc/quilt-loader",
+}
+
+
+def _decode_property(value: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        code, escaped = match.groups()
+        if code:
+            return chr(int(code, 16))
+        if escaped == "u":
+            raise ValueError("Invalid Unicode escape in server.properties")
+        return PROPERTY_ESCAPES.get(escaped, escaped)
+
+    decoded = PROPERTIES_ESCAPE.sub(replace, value)
+    # Java properties encode supplementary characters as UTF-16 surrogate pairs.
+    return decoded.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+
+
+def _property_lines(text: str) -> Iterator[str]:
+    pending = ""
+    for raw in re.split(r"\r\n|\r|\n", text):
+        line = raw.lstrip(" \t\f")
+        if not pending and (not line or line.startswith(("#", "!"))):
+            continue
+        line = pending + line
+        if (len(line) - len(line.rstrip("\\"))) % 2:
+            pending = line[:-1]
+            continue
+        pending = ""
+        yield line
+    if pending:
+        yield pending
 
 
 def _read_properties(path: str, fs: FileSystem) -> dict[str, str]:
     if not fs.exists(path):
         return {}
     props: dict[str, str] = {}
-    for line in fs.read_text(path).splitlines():
-        m = PROPERTIES_PATTERN.match(line)
+    if not fs.is_file(path) or fs.size(path) > MAX_METADATA_BYTES:
+        raise ValueError("server.properties is not a regular file or exceeds the metadata limit")
+    for line in _property_lines(fs.read_text(path)):
+        m = PROPERTIES_PATTERN.fullmatch(line)
         if m:
-            props[m.group(1)] = m.group(2)
+            props[_decode_property(m[1])] = _decode_property(m[2])
     return props
 
 
 def _read_eula(path: str, fs: FileSystem) -> bool:
-    if not fs.exists(path):
-        return False
-    content = fs.read_text(path).strip().lower()
-    return "eula=true" in content
+    return _read_properties(path, fs).get("eula", "").strip().lower() == "true"
 
 
-def _detect_server_type(
-    jar_name: str | None,
-    props: dict[str, str],
-    server_dir: str | None = None,
-    fs: FileSystem | None = None,
-) -> str:
-    if jar_name:
-        name = jar_name.lower()
-        if "paper" in name:
-            return "paper"
-        if "purpur" in name:
-            return "purpur"
-        if "fabric" in name:
-            return "fabric"
-        if "neoforge" in name:
-            return "neoforge"
-        if "forge" in name:
-            return "forge"
-        if "spigot" in name:
-            return "spigot"
-        if name == "server.jar" or "vanilla" in name:
-            return "vanilla"
-
-    settings_type = props.get("settings-type", "")
-    if settings_type in ("paper", "purpur", "fabric", "forge", "neoforge", "spigot"):
+def _detect_server_type(jar_name: str | None, props: dict[str, str]) -> str:
+    name = (jar_name or "").lower()
+    for loader in ("paper", "purpur", "fabric", "neoforge", "forge", "quilt", "spigot"):
+        if loader in name:
+            return loader
+    if "bukkit" in name:
+        return "spigot"
+    settings_type = props.get("settings-type", "").lower()
+    if settings_type in ServerType.known_types():
         return settings_type
-
-    if props.get("paper-config") and props.get("paper-config") != "false":
+    if props.get("paper-config") and props["paper-config"] != "false":
         return "paper"
-
-    if server_dir and fs:
-        run_sh = str(Path(server_dir) / "run.sh")
-        if fs.exists(run_sh):
-            content = fs.read_text(run_sh).lower()
-            if "neoforged" in content or "neoforge" in content:
-                return "neoforge"
-            if "minecraftforge" in content or "forge" in content:
-                return "forge"
-        if fs.exists(str(Path(server_dir) / "libraries" / "net" / "neoforged")):
-            return "neoforge"
-        if fs.exists(str(Path(server_dir) / "libraries" / "net" / "minecraftforge")):
-            return "forge"
-
     return "vanilla"
 
 
 def _detect_version(
-    props: dict[str, str],
-    jar_name: str | None,
-    server_dir: str | None = None,
-    fs: FileSystem | None = None,
+    props: dict[str, str], server_dir: Path, jar_name: str | None, argfile: str | None
 ) -> str:
-    v = props.get("version", "").strip()
-    if re.match(r"^\d+\.\d+(\.\d+)?$", v):
-        return v
-
+    for key in ("minecraft_version", "mcversion", "version", "release"):
+        value = props.get(key, "").strip()
+        if MINECRAFT_VERSION.fullmatch(value):
+            return value
+    if argfile and argfile.startswith(f"{LOADER_ARGFILES['forge']}/"):
+        version = Path(argfile).parent.name.split("-", 1)[0]
+        if MINECRAFT_VERSION.fullmatch(version):
+            return version
     if jar_name:
-        m = re.search(r"-(\d+\.\d+(?:\.\d+)?)", jar_name)
-        if m:
-            return m.group(1)
-
-    for mc_key in ("minecraft_version", "mcversion", "release"):
-        v = props.get(mc_key, "")
-        if re.match(r"^\d+\.\d+(\.\d+)?$", v):
-            return v
-
-    if server_dir and fs:
-        run_sh = str(Path(server_dir) / "run.sh")
-        if fs.exists(run_sh):
-            content = fs.read_text(run_sh)
-            m = re.search(r"/(?:neoforge|forge)/(\d+\.\d+(?:\.\d+)?(?:\.\d+)?)/", content)
-            if m:
-                return m.group(1)
-        neoforge_dir = str(Path(server_dir) / "libraries" / "net" / "neoforged" / "neoforge")
-        if fs.is_dir(neoforge_dir):
-            entries = [e.name for e in fs.list_dir(neoforge_dir) if e.is_dir()]
-            if entries:
-                return entries[0]
-
+        try:
+            with zipfile.ZipFile(server_dir / jar_name) as jar:
+                info = jar.getinfo("version.json")
+                if info.file_size <= MAX_METADATA_BYTES:
+                    data = json.loads(jar.read(info))
+                    version = data.get("id", "") if isinstance(data, dict) else ""
+                    if isinstance(version, str) and MINECRAFT_VERSION.fullmatch(version):
+                        return version
+        except (zipfile.BadZipFile, KeyError, ValueError, RuntimeError, NotImplementedError):
+            pass
+        # Loader/build numbers are not Minecraft releases. In particular, do
+        # not infer a version from NeoForge or Fabric/Quilt loader filenames.
+        match = re.fullmatch(
+            rf"(?:minecraft_server[.-]|(?:paper|purpur|spigot|craftbukkit|vanilla|forge)-)"
+            rf"({MINECRAFT_VERSION.pattern})(?:-[\w.-]+)?\.jar",
+            jar_name,
+            re.I,
+        )
+        if match:
+            return match[1]
+        match = re.search(rf"fabric-server-mc\.({MINECRAFT_VERSION.pattern})-", jar_name, re.I)
+        if match:
+            return match[1]
     return ""
 
 
 def _find_server_jar(server_dir: str, fs: FileSystem) -> str | None:
-    for entry in fs.list_dir(server_dir):
-        name = entry.name
-        if entry.suffix == ".jar" and entry.is_file():
-            name_lower = name.lower()
-            if any(
-                kw in name_lower
-                for kw in (
-                    "server",
-                    "paper",
-                    "purpur",
-                    "fabric",
-                    "forge",
-                    "spigot",
-                    "bukkit",
-                    "craftbukkit",
-                )
-            ):
-                return name
-
-    jars = [e.name for e in fs.list_dir(server_dir) if e.suffix == ".jar" and e.is_file()]
-    if jars:
-        return jars[0]
-    return None
+    jars = [
+        entry.name for entry in fs.list_dir(server_dir)
+        if entry.suffix.lower() == ".jar" and entry.is_file()
+        and "installer" not in entry.stem.lower().split("-")
+    ]
+    for name in jars:
+        if any(
+            keyword in name.lower()
+            for keyword in (
+                "server", "paper", "purpur", "fabric", "forge", "quilt", "spigot", "bukkit"
+            )
+        ):
+            return name
+    return jars[0] if len(jars) == 1 else None
 
 
 def _parse_jar_metadata(jar_path: str) -> dict[str, str]:
     metadata: dict[str, str] = {}
     try:
         with zipfile.ZipFile(jar_path, "r") as zf:
-            if "plugin.yml" in zf.namelist():
-                content = zf.read("plugin.yml").decode("utf-8", errors="replace")
+            info = zf.getinfo("plugin.yml")
+            if info.file_size <= MAX_METADATA_BYTES:
+                content = zf.read(info).decode("utf-8", errors="replace")
                 for line in content.splitlines():
                     m = PLUGIN_YML_PATTERN.match(line)
                     if m:
-                        metadata[m.group(1)] = m.group(2).strip("\"'")
-    except (zipfile.BadZipFile, FileNotFoundError, KeyError):
+                        metadata[m[1]] = m[2].strip("\"'")
+    except (zipfile.BadZipFile, FileNotFoundError, KeyError, RuntimeError, NotImplementedError):
         pass
     return metadata
 
@@ -199,34 +208,95 @@ def _scan_mods(server_dir: str, fs: FileSystem) -> list[dict[str, Any]]:
     return mods
 
 
-def _detect_worlds(server_dir: str, props: dict[str, str], fs: FileSystem) -> list[dict[str, Any]]:
-    worlds: list[dict[str, Any]] = []
-    level_name = props.get("level-name", "world")
-    world_path = str(Path(server_dir) / level_name)
+def _portable_path(name: str) -> str:
+    try:
+        validate_canonical_relpath(name)
+    except ValueError as exc:
+        raise ValueError("Path traversal or noncanonical name in server import") from exc
+    if any(c in '<>"|?*' or ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF for c in name):
+        raise ValueError("Non-portable character in server import path")
+    for part in name.split("/"):
+        if len(part.encode("utf-8")) > 255 or WINDOWS_DEVICE.fullmatch(part.split(".")[0]):
+            raise ValueError("Reserved or oversized path component in server import")
+    return name
 
-    if fs.is_dir(world_path):
-        total_size = sum(fs.size(f) for f in fs.walk(world_path))
-        worlds.append(
-            {
-                "name": level_name,
-                "path": world_path,
-                "size_bytes": total_size,
-            }
-        )
 
+@dataclass(frozen=True)
+class ImportLayout:
+    primary_world: str
+    jar: str | None
+    argfile: str | None
+    server_type: str
+
+    def require_launch_target(self, root: Path) -> None:
+        if self.argfile:
+            return
+        if self.server_type in LOADER_ARGFILES:
+            raise ValueError("This loader requires a Linux unix_args.txt file")
+        if not self.jar or not zipfile.is_zipfile(root / self.jar):
+            raise ValueError("No valid server JAR or Linux loader argument file found")
+
+
+def inspect_import_layout(
+    root: Path, props: dict[str, str] | None = None, fs: FileSystem = local_fs
+) -> ImportLayout:
+    if props is None:
+        props = _read_properties(str(root / "server.properties"), fs)
+    for marker, software in (("velocity.toml", "velocity"), ("waterfall.yml", "waterfall")):
+        if fs.is_file(str(root / marker)):
+            _reject_proxy(software)
+    for entry in fs.list_dir(str(root)):
+        match = PROXY_SOFTWARE.search(entry.name)
+        if entry.suffix.lower() == ".jar" and entry.is_file() and match:
+            _reject_proxy(match[1].lower())
+    if PROXY_SOFTWARE.fullmatch(props.get("settings-type", "")):
+        _reject_proxy(props["settings-type"].lower())
+
+    primary_world = _portable_path(props.get("level-name", "world"))
+    world_path = root / primary_world
+    if "/" in primary_world or world_path.is_symlink() or world_path.is_junction():
+        raise ValueError("level-name must name one local server world directory")
+    world_exists = fs.exists(str(world_path))
+    if (world_exists or "level-name" in props) and not fs.is_file(str(world_path / "level.dat")):
+        raise ValueError("The level-name world is missing its level.dat")
+
+    argfiles = [
+        (loader, path.relative_to(root).as_posix())
+        for loader, library in LOADER_ARGFILES.items()
+        for path in (root / library).glob("*/unix_args.txt")
+        if path.is_file() and path.stat().st_size > 0
+    ]
+    if len(argfiles) > 1:
+        raise ValueError("Multiple Linux loader argument files; keep only the active loader")
+    jar = _find_server_jar(str(root), fs)
+    server_type, argfile = argfiles[0] if argfiles else (_detect_server_type(jar, props), None)
+    return ImportLayout(primary_world, jar, argfile, server_type)
+
+
+def _reject_proxy(software: str) -> None:
+    raise MCSError(
+        f"Importing {software} proxies is not supported",
+        code="UNSUPPORTED_PROXY_RUNTIME",
+        http_status=422,
+        details={"software": software},
+    )
+
+
+def _detect_worlds(server_dir: str, level_name: str, fs: FileSystem) -> list[dict[str, Any]]:
+    worlds = []
     for entry in fs.list_dir(server_dir):
-        if entry.is_dir() and entry.name != level_name:
-            level_dat = str(entry / "level.dat")
-            if fs.exists(level_dat):
-                total_size = sum(fs.size(f) for f in fs.walk(str(entry)))
-                worlds.append(
-                    {
-                        "name": entry.name,
-                        "path": str(entry),
-                        "size_bytes": total_size,
-                    }
-                )
-
+        if entry.is_symlink() or entry.is_junction() or not entry.is_dir():
+            continue
+        is_split = entry.name in {f"{level_name}_nether", f"{level_name}_the_end"}
+        if not fs.is_file(str(entry / "level.dat")) and not (
+            is_split and any(fs.is_dir(str(entry / dim)) for dim in ("DIM-1", "DIM1"))
+        ):
+            continue
+        worlds.append({
+            "name": entry.name,
+            "path": entry.name,
+            "size_bytes": sum(fs.size(f) for f in fs.walk(str(entry))),
+        })
     return worlds
 
 
@@ -264,7 +334,9 @@ def _safe_parse_bool(value: str, default: bool) -> bool:
     return default
 
 
-def scan_server_directory(path: str, fs: FileSystem | None = None) -> dict[str, Any]:
+def scan_server_directory(
+    path: str, fs: FileSystem | None = None, *, require_launch: bool = False
+) -> dict[str, Any]:
     fs = fs or local_fs
     server_dir = str(Path(path).expanduser().resolve())
 
@@ -277,39 +349,28 @@ def scan_server_directory(path: str, fs: FileSystem | None = None) -> dict[str, 
     eula_path = str(Path(server_dir) / "eula.txt")
     props = _read_properties(props_path, fs)
     eula = _read_eula(eula_path, fs)
-    jar_name = _find_server_jar(server_dir, fs)
-    run_script = None
-    for script_name in ("run.sh", "run.bat"):
-        if fs.exists(str(Path(server_dir) / script_name)):
-            run_script = script_name
-            break
-    argfile_rel: str | None = None
-    for pattern in (
-        "libraries/net/neoforged/neoforge/*/unix_args.txt",
-        "libraries/net/neoforged/neoforge/*/win_args.txt",
-        "libraries/net/minecraftforge/forge/*/unix_args.txt",
-        "libraries/net/minecraftforge/forge/*/win_args.txt",
-        "libraries/org/quiltmc/quilt-loader/*/unix_args.txt",
-    ):
-        matches = sorted(Path(server_dir).glob(pattern))
-        if matches and matches[0].is_file():
-            argfile_rel = matches[0].relative_to(Path(server_dir)).as_posix()
-            break
-    server_type = _detect_server_type(jar_name, props, server_dir=server_dir, fs=fs)
-    version = _detect_version(props, jar_name, server_dir=server_dir, fs=fs) or ""
+    layout = inspect_import_layout(Path(server_dir), props, fs)
+    if require_launch:
+        layout.require_launch_target(Path(server_dir))
+    jar_name = layout.jar
+    run_script = next(
+        (name for name in ("run.sh", "run.bat") if fs.is_file(str(Path(server_dir) / name))),
+        None,
+    )
+    version = _detect_version(props, Path(server_dir), jar_name, layout.argfile)
 
     raw_server_name = (props.get("server-name") or "").strip()
     is_placeholder_name = raw_server_name.lower() in {"unknown server"}
     server_name_declared = bool(raw_server_name) and not is_placeholder_name
     name = (raw_server_name if server_name_declared else "") or Path(server_dir).name
-    effective_jar = jar_name or run_script or (f"@{argfile_rel}" if argfile_rel else None)
+    effective_jar = f"@{layout.argfile}" if layout.argfile else jar_name
     jar_full_path = str(Path(server_dir) / jar_name) if jar_name else None
 
     return {
         "path": server_dir,
         "name": name,
         "server_name_declared": server_name_declared,
-        "server_type": server_type,
+        "server_type": layout.server_type,
         "minecraft_version": version,
         "eula_accepted": eula,
         "server_jar": effective_jar,
@@ -335,7 +396,7 @@ def scan_server_directory(path: str, fs: FileSystem | None = None) -> dict[str, 
         },
         "plugins": _scan_plugins(server_dir, fs),
         "mods": _scan_mods(server_dir, fs),
-        "worlds": _detect_worlds(server_dir, props, fs),
+        "worlds": _detect_worlds(server_dir, layout.primary_world, fs),
         "icon": _detect_icon(server_dir, fs),
         "ops": _read_json_list(str(Path(server_dir) / "ops.json"), fs),
         "banned_players": _read_json_list(str(Path(server_dir) / "banned-players.json"), fs),
@@ -459,29 +520,33 @@ def _safe_extract_zip(zip_path: str | Path, target_dir: str | Path) -> None:
 
         total_uncompressed = 0
         total_compressed = 0
+        entries: dict[str, tuple[str, bool]] = {}
+        explicit: set[str] = set()
 
         for member in members:
-            filename = member.filename
-            if (
-                filename.startswith(("/", "\\"))
-                or os.path.isabs(filename)
-                or Path(filename).is_absolute()
-            ):
-                raise ValueError(
-                    f"Path traversal detected in archive entry (absolute path): {filename}"
-                )
-
-            parts = Path(filename).parts
-            if ".." in parts or any(part == ".." for part in parts):
-                raise ValueError(f"Path traversal detected in archive entry: {filename}")
-
+            # ZipInfo.filename strips NULs and can normalize separators on
+            # Windows. Validate the original spelling before writing anything.
+            filename = _portable_path(member.orig_filename.removesuffix("/"))
+            is_dir = member.is_dir()
+            parts = filename.split("/")
+            path = ""
+            for index, part in enumerate(parts):
+                path = f"{path}/{part}" if path else part
+                entry = (path, is_dir or index < len(parts) - 1)
+                previous = entries.setdefault(path.casefold(), entry)
+                if previous != entry:
+                    raise ValueError("Conflicting archive paths on a case-insensitive filesystem")
+            if filename in explicit:
+                raise ValueError("Duplicate archive member")
+            explicit.add(filename)
+            if member.flag_bits & 1:
+                raise ValueError("Encrypted ZIP entries are not supported")
             if _is_symlink_or_device(member):
-                raise ValueError(f"Forbidden symlink or device entry in archive: {filename}")
+                raise ValueError("Forbidden symlink or device entry in archive")
 
             destination = (resolved_target / filename).resolve()
-            if not destination.is_relative_to(resolved_target) or destination == resolved_target:
-                if not member.is_dir():
-                    raise ValueError(f"Path traversal detected in archive entry: {filename}")
+            if not destination.is_relative_to(resolved_target):
+                raise ValueError("Path traversal detected in archive entry")
 
             total_uncompressed += member.file_size
             total_compressed += member.compress_size
@@ -512,6 +577,8 @@ def get_effective_server_dir(extracted_dir: Path) -> Path:
         if not e.name.startswith(".") and e.name != "__MACOSX"
     ]
     if len(entries) == 1 and entries[0].is_dir():
+        if entries[0].is_symlink() or entries[0].is_junction():
+            raise ValueError("Server archive root must be a real directory")
         return entries[0]
     return extracted_dir
 

@@ -643,6 +643,10 @@ fi
 
 # 2. Ensure repository files exist in INSTALL_DIR
 set_stage 2 22
+if [ -f "${INSTALL_DIR}/.onx-update/active.json" ]; then
+    log_error "This installation is managed by onx update; do not reinstall over it."
+    exit 1
+fi
 if [ ! -f "${INSTALL_DIR}/backend/pyproject.toml" ]; then
     if [ ! -w "$(dirname "$INSTALL_DIR")" ] && [ "$(id -u)" -ne 0 ]; then
         run_as_root_cmd mkdir -p "$INSTALL_DIR"
@@ -759,14 +763,14 @@ ensure_runtime_gitignored() {
 
 node_version_supported() {
     command -v node >/dev/null 2>&1 || return 1
-    local ver major
+    local ver
     ver="$(node -v 2>/dev/null || true)"
-    ver="${ver#v}"
-    major="${ver%%.*}"
-    case "$major" in
-        ''|*[!0-9]*) return 1 ;;
-    esac
-    [ "$major" -ge 20 ]
+    if [[ "$ver" =~ ^v(20|22)\.([0-9]+)\.[0-9]+$ ]]; then
+        [[ "${BASH_REMATCH[1]}" == 20 && "${BASH_REMATCH[2]}" -ge 19 ]] ||
+            [[ "${BASH_REMATCH[1]}" == 22 && "${BASH_REMATCH[2]}" -ge 13 ]]
+    else
+        return 1
+    fi
 }
 
 system_node_ready() {
@@ -1004,7 +1008,7 @@ if [ "$build_needed" -eq 1 ]; then
 
     if ! system_node_ready; then
         if command -v npm >/dev/null 2>&1; then
-            log_warn "System Node.js is missing or older than 20; provisioning portable Node.js 22 LTS."
+            log_warn "System Node.js does not meet the 20.19+/22.13+ floor; provisioning portable Node.js 22 LTS."
         else
             log_info "npm not found; provisioning portable Node.js 22 LTS."
         fi
@@ -1108,6 +1112,13 @@ run_step "Running Alembic database migrations" bash -c "
 
 # 6. Install 'onx' CLI wrapper
 set_stage 7 100
+if [ "$(uname -s)" = Linux ]; then
+    install -d -m 0700 "${INSTALL_DIR}/.onx-update"
+    (umask 077; touch "${INSTALL_DIR}/.onx-update/native-v1")
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+        chown "$SUDO_USER" "${INSTALL_DIR}/.onx-update" "${INSTALL_DIR}/.onx-update/native-v1"
+    fi
+fi
 write_onx_cli() {
     local target="$1"
     cat > "$target" <<EOF
@@ -1209,19 +1220,10 @@ case "\$cmd" in
         fi
         ;;
     update)
-        if [ -d "\$ONX_HOME/.git" ] && command -v git >/dev/null 2>&1; then
-            cd "\$ONX_HOME"
-            git pull --ff-only
-            exec "\${ONX_HOME}/install.sh" --mode="\${ONX_DEPLOYMENT_PROFILE:-\$MODE}" --dir="\$ONX_HOME" --port="\${ONX_PANEL_BIND_PORT:-\$PORT}" --yes
-        else
-            echo "ONX Manager at \${ONX_HOME} was installed from an archive (no .git checkout or git unavailable)."
-            echo "To update, download the latest archive or re-run the installer:"
-            echo "  curl -fsSL https://raw.githubusercontent.com/mohamed-hisham-swidan/onx-manager/master/install.sh | bash -s -- --mode=\${ONX_DEPLOYMENT_PROFILE:-\$MODE} --dir=\"\${ONX_HOME}\" --port=\${ONX_PANEL_BIND_PORT:-\$PORT} --yes"
-            exit 0
-        fi
+        exec "\$VENV_PY" "\${ONX_HOME}/launcher.py" update "\$@"
         ;;
     version)
-        echo "ONX Manager v0.1.0 (\${ONX_HOME})"
+        exec "\$VENV_PY" "\${ONX_HOME}/launcher.py" update status
         ;;
     help|--help|-h)
         echo "Usage: onx {start|stop|restart|status|logs|open|update|version}"
@@ -1272,7 +1274,7 @@ Type=simple
 User=${ONX_SERVICE_USER}
 WorkingDirectory=${BACKEND_DIR}
 EnvironmentFile=${ENV_FILE}
-ExecStart=\"${VENV_DIR}/bin/uvicorn\" app.main:app --host ${BIND_HOST} --port ${PORT} --workers 1 --loop asyncio
+ExecStart=\"${VENV_DIR}/bin/python\" \"${BACKEND_DIR}/app/services/native_update.py\" serve --host ${BIND_HOST} --port ${PORT}
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true

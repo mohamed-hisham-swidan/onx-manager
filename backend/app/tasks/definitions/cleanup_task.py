@@ -7,11 +7,17 @@ from typing import Any
 from sqlalchemy import delete, or_, select, text, update
 
 from app.core.persistence.db import database
+from app.modules.activity.infrastructure.models import ServerActivityLogModel
+from app.modules.operations.domain.enums import OperationStatus
+from app.modules.operations.infrastructure.models import OperationModel, OperationStepModel
+from app.modules.versioning.infrastructure.models import RefreshJournalModel, ServerUpgradeModel
+from app.tasks.queue import TERMINAL_TASK_STATUSES, TaskModel
 from app.tasks.scheduler import validate_cleanup_params
 
 logger = logging.getLogger(__name__)
 
 _REFRESH_CLEANUP_BATCH_SIZE = 5000
+_LEDGER_CLEANUP_BATCH_SIZE = 5000
 
 
 async def run_cleanup_task(params: dict[str, Any]) -> dict[str, Any]:
@@ -51,9 +57,7 @@ async def run_cleanup_task(params: dict[str, Any]) -> dict[str, Any]:
             counts["events_deleted"] = result.rowcount if result.rowcount != -1 else 0
 
         if validated.get("cleanup_metrics", True):
-            cutoff = datetime.now(UTC) - timedelta(
-                days=validated.get("metrics_retention_days", 7)
-            )
+            cutoff = datetime.now(UTC) - timedelta(days=validated.get("metrics_retention_days", 7))
             result = await session.execute(
                 text("DELETE FROM metric_points WHERE recorded_at < :cutoff"),
                 {"cutoff": cutoff},
@@ -80,7 +84,9 @@ async def run_cleanup_task(params: dict[str, Any]) -> dict[str, Any]:
                         .where(AuthSessionModel.absolute_expires_at <= now_utc)
                         .limit(_REFRESH_CLEANUP_BATCH_SIZE)
                     )
-                ).scalars().all()
+                )
+                .scalars()
+                .all()
             )
             if expired_session_ids:
                 await session.execute(
@@ -117,7 +123,9 @@ async def run_cleanup_task(params: dict[str, Any]) -> dict[str, Any]:
                         )
                         .limit(_REFRESH_CLEANUP_BATCH_SIZE)
                     )
-                ).scalars().all()
+                )
+                .scalars()
+                .all()
             )
             if legacy_token_ids:
                 await session.execute(
@@ -138,40 +146,83 @@ async def run_cleanup_task(params: dict[str, Any]) -> dict[str, Any]:
 
         if validated.get("cleanup_task_queue", True):
             cutoff = datetime.now(UTC) - timedelta(days=validated.get("task_retention_days", 7))
-            result = await session.execute(
-                text("DELETE FROM task_queue WHERE created_at < :cutoff"),
-                {"cutoff": cutoff},
+            tasks = (
+                select(TaskModel.task_id)
+                .where(
+                    TaskModel.status.in_(TERMINAL_TASK_STATUSES),
+                    TaskModel.completed_at < cutoff,
+                )
+                .order_by(TaskModel.completed_at, TaskModel.task_id)
+                .limit(_LEDGER_CLEANUP_BATCH_SIZE)
             )
-            counts["tasks_deleted"] = result.rowcount if result.rowcount != -1 else 0
+            result = await session.execute(delete(TaskModel).where(TaskModel.task_id.in_(tasks)))
+            counts["tasks_deleted"] = max(0, result.rowcount or 0)
+
+        if validated.get("cleanup_activity", True):
+            cutoff = datetime.now(UTC) - timedelta(
+                days=validated.get("activity_retention_days", 30)
+            )
+            activity = (
+                select(ServerActivityLogModel.id)
+                .where(ServerActivityLogModel.timestamp < cutoff.timestamp())
+                .order_by(ServerActivityLogModel.timestamp, ServerActivityLogModel.id)
+                .limit(_LEDGER_CLEANUP_BATCH_SIZE)
+            )
+            result = await session.execute(
+                delete(ServerActivityLogModel).where(ServerActivityLogModel.id.in_(activity))
+            )
+            counts["activity_deleted"] = max(0, result.rowcount or 0)
+
+        if validated.get("cleanup_operations", True):
+            cutoff = datetime.now(UTC) - timedelta(
+                days=validated.get("operation_retention_days", 30)
+            )
+            # Keep failed/timed-out receipts pending explicit recovery review,
+            # as well as any operation still owned by actionable recovery state.
+            op_ids = list(
+                (
+                    await session.execute(
+                        select(OperationModel.id)
+                        .where(
+                            OperationModel.status.in_(
+                                (OperationStatus.COMPLETED, OperationStatus.CANCELLED)
+                            ),
+                            OperationModel.finished_at < cutoff,
+                            ~select(RefreshJournalModel.journal_id)
+                            .where(
+                                RefreshJournalModel.server_id == OperationModel.target_id,
+                                or_(
+                                    RefreshJournalModel.terminal.is_(False),
+                                    RefreshJournalModel.previous_tree_retained.is_(True),
+                                ),
+                            )
+                            .exists(),
+                            ~select(ServerUpgradeModel.id)
+                            .where(
+                                ServerUpgradeModel.operation_id == OperationModel.id,
+                                ServerUpgradeModel.status.not_in(
+                                    ("confirmed", "rolled_back", "cancelled")
+                                ),
+                            )
+                            .exists(),
+                        )
+                        .order_by(OperationModel.finished_at, OperationModel.id)
+                        .limit(_LEDGER_CLEANUP_BATCH_SIZE)
+                    )
+                ).scalars()
+            )
+            if op_ids:
+                await session.execute(
+                    delete(OperationStepModel).where(OperationStepModel.operation_id.in_(op_ids))
+                )
+                result = await session.execute(
+                    delete(OperationModel).where(OperationModel.id.in_(op_ids))
+                )
+                counts["operations_deleted"] = max(0, result.rowcount or 0)
+            else:
+                counts["operations_deleted"] = 0
 
         await session.commit()
-
-        # MP-22 / CV-12: TTL-prune expired staging/modpacks/* & staging/upgrades/* dirs
-        # while preserving any IDs referenced by active/non-terminal operations or upgrades.
-        active_ids: set[str] = set()
-        try:
-            res_upg = await session.execute(
-                text(
-                    "SELECT id FROM server_upgrades "
-                    "WHERE status NOT IN ('confirmed', 'rolled_back', 'failed', 'cancelled')"
-                )
-            )
-            active_ids.update(str(row[0]) for row in res_upg.fetchall() if row and row[0])
-        except Exception:
-            pass
-        try:
-            import asyncio
-
-            from app.modules.server.application.services.import_service import (
-                cleanup_old_staging_directories,
-            )
-
-            counts["staging_dirs_deleted"] = await asyncio.to_thread(
-                cleanup_old_staging_directories,
-                active_ids=active_ids,
-            )
-        except Exception as exc:
-            logger.debug("Staging directory TTL sweep skipped: %s", exc)
 
     logger.info("Cleanup task completed: %s", counts)
     return counts

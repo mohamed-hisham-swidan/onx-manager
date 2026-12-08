@@ -173,7 +173,7 @@ async def test_scheduler_lifecycle_and_job_defaults() -> None:
     await scheduler.add_job(
         name="test_cron_job",
         cron_expression="0 * * * *",
-        task_name="run_backup_task",
+        task_name="run_cleanup_task",
     )
 
     jobs = scheduler._aps.get_jobs()
@@ -199,9 +199,29 @@ async def test_scheduler_invalid_cron_raises_and_persists_nothing() -> None:
         await scheduler.update_job_expression("any_job", "bad cron expression")
 
 
-async def test_scheduler_survives_restart_and_reconciles_from_db() -> None:
+async def test_scheduler_survives_restart_and_reconciles_from_db(tmp_path: Path) -> None:
     """Scheduled jobs persist in DB and are reconciled/re-registered on reboot."""
+    from app.modules.server.infrastructure.models import ServerModel
+
     assert database._session_factory is not None
+    async with database.session_factory() as session:
+        session.add(
+            ServerModel(
+                id="srv-123",
+                name="Backup Srv",
+                server_type="paper",
+                minecraft_version="1.21.4",
+                status="stopped",
+                mode="simple",
+                port=25565,
+                memory_min_mb=512,
+                memory_max_mb=1024,
+                root_path=str(tmp_path / "srv-123"),
+                created_at=datetime.now(UTC),
+                updated_at=datetime.now(UTC),
+            )
+        )
+        await session.commit()
 
     async def _session_factory():
         assert database._session_factory is not None
@@ -243,6 +263,15 @@ async def test_scheduler_last_run_at_update_failure_logs_warning(
     caplog.set_level(logging.WARNING)
 
     class _FailingSessionFactory(_FakeSessionFactory):
+        async def execute(self, _stmt: object) -> MagicMock:
+            result = MagicMock()
+            result.scalars.return_value.all.return_value = []
+            result.rowcount = 1
+            return result
+
+        async def scalar(self, _stmt: object) -> None:
+            return None
+
         async def commit(self) -> None:
             raise RuntimeError("DB disk full on commit")
 
@@ -255,23 +284,19 @@ async def test_scheduler_last_run_at_update_failure_logs_warning(
         id="job-fail-test",
         name="test_failing_job",
         cron_expression="* * * * *",
-        task_name="test_task",
+        task_name="run_cleanup_task",
         params_json="{}",
         enabled=1,
         created_at=datetime.now(UTC),
     )
     factory.add(model)
-    scheduler._schedule_job(model)
+    scheduler.schedule_job(model)
 
     assert scheduler._aps is not None
     job = scheduler._aps.get_job("job-fail-test")
     assert job is not None
-    await job.func()
-
-    assert any(
-        "Failed to update last_run_at for job job-fail-test" in record.message
-        for record in caplog.records
-    )
+    with pytest.raises(RuntimeError, match="DB disk full on commit"):
+        await job.func()
     await scheduler.stop()
 
 
@@ -285,14 +310,15 @@ async def test_scheduler_shutdown_cancellation_produces_no_error_or_traceback(
     job_started = asyncio.Event()
     job_finished = asyncio.Event()
 
-    async def in_flight_handler(_params: dict) -> None:
+    async def slow_dispatch(*_args: object, **_kwargs: object) -> None:
         job_started.set()
         try:
             await asyncio.sleep(10)
         finally:
             job_finished.set()
 
-    scheduler.set_task_queue(_FakeQueue({"run_metrics_collection": in_flight_handler}))
+    scheduler._dispatch_job = slow_dispatch  # type: ignore[method-assign]
+    scheduler.set_task_queue(_FakeQueue())
     await scheduler.start()
     assert scheduler._aps is not None
 
@@ -314,7 +340,7 @@ async def test_scheduler_shutdown_cancellation_produces_no_error_or_traceback(
         created_at=datetime.now(UTC),
     )
     factory.add(model)
-    scheduler._schedule_job(model)
+    scheduler.schedule_job(model)
 
     await asyncio.wait_for(job_started.wait(), timeout=2.0)
     await scheduler.stop()
@@ -325,22 +351,10 @@ async def test_scheduler_shutdown_cancellation_produces_no_error_or_traceback(
     assert error_events == []
 
 
-async def test_scheduler_preserves_ordinary_exception_and_unrelated_cancellation(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    caplog.set_level(logging.ERROR)
+async def test_scheduler_preserves_ordinary_exception_and_unrelated_cancellation() -> None:
     factory = _FakeSessionFactory()
     scheduler = Scheduler(factory)
-
-    async def broken_handler(_params: dict) -> None:
-        raise RuntimeError("database connection failed")
-
-    async def cancelling_handler(_params: dict) -> None:
-        raise asyncio.CancelledError()
-
-    scheduler.set_task_queue(
-        _FakeQueue({"broken_task": broken_handler, "cancel_task": cancelling_handler})
-    )
+    scheduler.set_task_queue(_FakeQueue())
     await scheduler.start()
     assert scheduler._aps is not None
 
@@ -348,7 +362,7 @@ async def test_scheduler_preserves_ordinary_exception_and_unrelated_cancellation
         id="job-broken-test",
         name="broken_job",
         cron_expression="interval:1.0s",
-        task_name="broken_task",
+        task_name="run_cleanup_task",
         params_json="{}",
         enabled=1,
         created_at=datetime.now(UTC),
@@ -357,23 +371,27 @@ async def test_scheduler_preserves_ordinary_exception_and_unrelated_cancellation
         id="job-cancel-test",
         name="cancel_job",
         cron_expression="interval:1.0s",
-        task_name="cancel_task",
+        task_name="run_metrics_collection",
         params_json="{}",
         enabled=1,
         created_at=datetime.now(UTC),
     )
     factory.add(broken_model)
     factory.add(cancel_model)
-    scheduler._schedule_job(broken_model)
-    scheduler._schedule_job(cancel_model)
+    scheduler.schedule_job(broken_model)
+    scheduler.schedule_job(cancel_model)
+
+    async def _dispatch_side_effect(job_id: str, *_args: object) -> None:
+        if job_id == "job-broken-test":
+            raise RuntimeError("database connection failed")
+        raise asyncio.CancelledError()
+
+    scheduler._dispatch_job = _dispatch_side_effect  # type: ignore[method-assign]
 
     broken_job = scheduler._aps.get_job("job-broken-test")
     assert broken_job is not None
-    await broken_job.func()
-    assert any(
-        'Sub-minute task "broken_task" failed (direct execution)' in r.message
-        for r in caplog.records
-    )
+    with pytest.raises(RuntimeError, match="database connection failed"):
+        await broken_job.func()
 
     cancel_job = scheduler._aps.get_job("job-cancel-test")
     assert cancel_job is not None
@@ -486,13 +504,15 @@ async def test_scheduler_lockdown_task_allowlist_interval_and_retention(tmp_path
 # ---------------------------------------------------------------------------
 
 
-async def test_task_queue_enqueue_cancel_and_missing_lookups() -> None:
-    session = _FakeTaskSession()
+async def test_task_queue_enqueue_cancel_and_missing_lookups(tmp_path: Path) -> None:
+    assert database._session_factory is not None
 
-    async def get_session() -> _FakeTaskSession:
-        return session
+    async def get_session():
+        assert database._session_factory is not None
+        return database._session_factory()
 
-    queue = InProcessQueue(get_session)
+    queue = InProcessQueue(get_session, lock_path=tmp_path / "q.lock")
+    queue.register("test_task", AsyncMock(return_value={"ok": True}))
     task_id = await queue.enqueue("test_task", {"x": 1})
     assert isinstance(task_id, str) and len(task_id) > 0
     assert await queue.cancel(task_id) is True
@@ -502,111 +522,124 @@ async def test_task_queue_enqueue_cancel_and_missing_lookups() -> None:
     assert await queue.get_result("nonexistent") is None
 
 
-async def test_task_queue_reclaim_pending_unregistered_and_claim_failure() -> None:
-    session = _FakeTaskSession()
-    session.seed(_make_task_model("t-registered", "registered_task", TaskStatus.PENDING))
-    session.seed(_make_task_model("t-unregistered", "unknown_task", TaskStatus.PENDING))
-    session.set_update_rowcount(0)
+async def test_task_queue_reclaim_pending_unregistered_and_claim_failure(tmp_path: Path) -> None:
+    assert database._session_factory is not None
 
-    async def factory() -> _FakeTaskSession:
-        return session
+    async def factory():
+        assert database._session_factory is not None
+        return database._session_factory()
 
-    queue = InProcessQueue(factory)
-    queue.register("registered_task", AsyncMock(return_value={"ok": True}))
+    async with await factory() as session:
+        session.add(_make_task_model("t-unregistered", "unknown_task", TaskStatus.RUNNING))
+        await session.commit()
 
-    result = await queue.reclaim_pending()
-    assert result == {"reclaimed": 0, "skipped_unregistered": 1, "errors": 0}
+    queue = InProcessQueue(factory, lock_path=tmp_path / "q.lock")
+    queue.register("registered_task", AsyncMock(return_value={"ok": True}), replay_safe=True)
+    await queue.start()
+    try:
+        assert await queue.get_status("t-unregistered") == TaskStatus.RECOVERY_REQUIRED
+    finally:
+        await queue.stop()
 
 
-async def test_task_queue_reclaim_pending_dispatches_and_respects_delay() -> None:
-    session = _FakeTaskSession()
-    session.seed(_make_task_model("t-immediate", "immediate_task", TaskStatus.PENDING))
-    session.set_update_rowcount(1)
+async def test_task_queue_reclaim_pending_dispatches_and_respects_delay(tmp_path: Path) -> None:
+    assert database._session_factory is not None
 
-    async def factory() -> _FakeTaskSession:
-        return session
+    async def factory():
+        assert database._session_factory is not None
+        return database._session_factory()
+
+    async with await factory() as session:
+        session.add(_make_task_model("t-immediate", "immediate_task", TaskStatus.PENDING))
+        session.add(
+            _make_task_model(
+                "t-delayed",
+                "delayed_task",
+                TaskStatus.PENDING,
+                delay_until=datetime.now(UTC) + timedelta(seconds=0.12),
+            )
+        )
+        await session.commit()
 
     done = asyncio.Event()
+    delayed_done = asyncio.Event()
 
     async def _immediate(_params: dict) -> dict:
         done.set()
         return {"ok": True}
 
-    queue = InProcessQueue(factory)
-    queue.register("immediate_task", _immediate)
-
-    result = await queue.reclaim_pending()
-    await asyncio.wait_for(done.wait(), timeout=1.0)
-    await asyncio.sleep(0)
-    assert result == {"reclaimed": 1, "skipped_unregistered": 0, "errors": 0}
-    assert session._store["t-immediate"].status == TaskStatus.SUCCESS
-
-    # Delayed task must not run before delay_until expires
-    session2 = _FakeTaskSession()
-    due_in_future = datetime.now(UTC) + timedelta(seconds=0.06)
-    session2.seed(
-        _make_task_model("t-delayed", "delayed_task", TaskStatus.PENDING, delay_until=due_in_future)
-    )
-    session2.set_update_rowcount(1)
-
-    async def factory2() -> _FakeTaskSession:
-        return session2
-
-    delayed_done = asyncio.Event()
-
     async def _delayed(_params: dict) -> dict:
         delayed_done.set()
         return {"ok": True}
 
-    queue2 = InProcessQueue(factory2)
-    queue2.register("delayed_task", _delayed)
+    queue = InProcessQueue(factory, lock_path=tmp_path / "q.lock")
+    queue.register("immediate_task", _immediate, replay_safe=True)
+    queue.register("delayed_task", _delayed, replay_safe=True)
+    await queue.start()
+    try:
+        await asyncio.wait_for(done.wait(), timeout=2.0)
+        assert not delayed_done.is_set()
+        await asyncio.wait_for(delayed_done.wait(), timeout=3.0)
+        for _ in range(20):
+            if (
+                await queue.get_status("t-immediate") == TaskStatus.SUCCESS
+                and await queue.get_status("t-delayed") == TaskStatus.SUCCESS
+            ):
+                break
+            await asyncio.sleep(0.02)
+        assert await queue.get_status("t-immediate") == TaskStatus.SUCCESS
+        assert await queue.get_status("t-delayed") == TaskStatus.SUCCESS
+    finally:
+        await queue.stop()
 
-    res2 = await queue2.reclaim_pending()
-    assert res2["reclaimed"] == 1
-    assert not delayed_done.is_set()
-    await asyncio.wait_for(delayed_done.wait(), timeout=1.0)
-    await asyncio.sleep(0)
-    assert session2._store["t-delayed"].status == TaskStatus.SUCCESS
 
+async def test_task_queue_mark_stale_running_failed_returns_rowcount(tmp_path: Path) -> None:
+    assert database._session_factory is not None
 
-async def test_task_queue_mark_stale_running_failed_returns_rowcount() -> None:
-    session = _FakeTaskSession()
-    session.set_update_rowcount(2)
+    async def factory():
+        assert database._session_factory is not None
+        return database._session_factory()
 
-    async def factory() -> _FakeTaskSession:
-        return session
+    async with await factory() as session:
+        session.add(_make_task_model("t-stale-1", "replay_task", TaskStatus.RUNNING))
+        session.add(_make_task_model("t-stale-2", "unsafe_task", TaskStatus.RUNNING))
+        await session.commit()
 
-    queue = InProcessQueue(factory)
-    assert await queue.mark_stale_running_failed(max_age_minutes=30) == 2
+    ran = asyncio.Event()
+
+    async def _replay(_params: dict) -> dict:
+        ran.set()
+        return {"ok": True}
+
+    queue = InProcessQueue(factory, lock_path=tmp_path / "q.lock")
+    queue.register("replay_task", _replay, replay_safe=True)
+    queue.register("unsafe_task", AsyncMock(return_value={"ok": True}), replay_safe=False)
+    await queue.start()
+    try:
+        await asyncio.wait_for(ran.wait(), timeout=2.0)
+        assert await queue.get_status("t-stale-2") == TaskStatus.RECOVERY_REQUIRED
+    finally:
+        await queue.stop()
 
 
 async def test_delayed_task_survives_gc_and_handler_exception_is_logged(
+    tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    assert database._session_factory is not None
     caplog.set_level(logging.ERROR)
-    session = _FakeTaskSession()
 
-    async def get_session() -> _FakeTaskSession:
-        return session
+    async def get_session():
+        assert database._session_factory is not None
+        return database._session_factory()
 
-    queue = InProcessQueue(get_session)
+    queue = InProcessQueue(get_session, lock_path=tmp_path / "q.lock")
     executed = asyncio.Event()
 
     async def delayed_handler(_params: dict) -> dict:
         executed.set()
         return {"result": "done"}
 
-    queue.register("delayed_op", delayed_handler)
-    delayed_id = await queue.enqueue("delayed_op", {"foo": "bar"}, delay=0.02)
-    gc.collect()
-    gc.collect()
-    await asyncio.wait_for(executed.wait(), timeout=1.0)
-    await asyncio.sleep(0.01)
-    model = await session.get(TaskModel, delayed_id)
-    assert model is not None
-    assert model.status == TaskStatus.SUCCESS
-
-    # Failing handler must mark FAILED and log the error
     fail_done = asyncio.Event()
 
     async def failing_handler(_params: dict) -> None:
@@ -615,15 +648,33 @@ async def test_delayed_task_survives_gc_and_handler_exception_is_logged(
         finally:
             fail_done.set()
 
-    queue.register("fail_op", failing_handler)
-    fail_id = await queue.enqueue("fail_op", {}, delay=0)
-    await asyncio.wait_for(fail_done.wait(), timeout=1.0)
-    await asyncio.sleep(0.01)
+    queue.register("delayed_op", delayed_handler, replay_safe=True)
+    queue.register("fail_op", failing_handler, replay_safe=False)
+    await queue.start()
+    try:
+        delayed_id = await queue.enqueue("delayed_op", {"foo": "bar"}, delay=0)
+        gc.collect()
+        gc.collect()
+        await asyncio.wait_for(executed.wait(), timeout=2.0)
+        for _ in range(20):
+            if await queue.get_status(delayed_id) == TaskStatus.SUCCESS:
+                break
+            await asyncio.sleep(0.02)
+        assert await queue.get_status(delayed_id) == TaskStatus.SUCCESS
 
-    fail_model = await session.get(TaskModel, fail_id)
-    assert fail_model is not None
-    assert fail_model.status == TaskStatus.FAILED
-    assert "ValueError: kaboom failure in handler" in (fail_model.error or "")
+        fail_id = await queue.enqueue("fail_op", {}, delay=0)
+        await asyncio.wait_for(fail_done.wait(), timeout=2.0)
+        for _ in range(20):
+            if await queue.get_status(fail_id) == TaskStatus.FAILED:
+                break
+            await asyncio.sleep(0.02)
+        assert await queue.get_status(fail_id) == TaskStatus.FAILED
+        async with await get_session() as s:
+            fail_model = await s.get(TaskModel, fail_id)
+            assert fail_model is not None
+            assert "ValueError: kaboom failure in handler" in (fail_model.error or "")
+    finally:
+        await queue.stop()
     assert any(
         "fail_op" in record.message or "kaboom failure" in str(record.exc_info)
         for record in caplog.records

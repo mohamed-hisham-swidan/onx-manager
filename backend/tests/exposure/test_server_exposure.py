@@ -152,8 +152,17 @@ class _FakeUPnPService:
             internal_port=internal_port,
         )
 
-    async def delete_mapping(self, port: int, protocol: str = "TCP") -> bool:
-        self.deletions.append({"port": port, "protocol": protocol})
+    async def delete_mapping(
+        self,
+        port: int,
+        protocol: str = "TCP",
+        *,
+        owner: str = "",
+        internal_port: int | None = None,
+    ) -> bool:
+        self.deletions.append(
+            {"port": port, "protocol": protocol, "owner": owner, "internal_port": internal_port}
+        )
         return True
 
 
@@ -247,7 +256,13 @@ class TestExposureApiAndGrants:
         owner = await seed_api_key("u-owner", ["admin:full", "global:*"])
         cred_mgr = await seed_api_key("u-admin", ["exposure.credentials.manage"])
 
-        with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()):
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=RuntimeError("offline")),
+            ),
+        ):
             async with open_test_client() as ac:
                 status_resp = await ac.get("/api/v1/exposure/agent", headers=cred_mgr)
                 assert status_resp.status_code == 200
@@ -307,7 +322,13 @@ class TestExposureApiAndGrants:
         )
         await _grant_exposure("srv-api-1", "u-grantee", can_manage=True, can_view=True)
 
-        with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()):
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=RuntimeError("offline")),
+            ),
+        ):
             async with open_test_client() as ac:
                 # Stranger without grant is denied.
                 assert (
@@ -548,7 +569,13 @@ class TestDerivedStateAndSecurityRegressions:
         await seed_server("srv-agent", "Agent Srv", tmp_path / "ag", port=25565)
         bus = EventBus()
 
-        with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()):
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=RuntimeError("offline")),
+            ),
+        ):
             async with UnitOfWork() as uow:
                 assert await compute_desired_agent_running(uow.session) is False
 
@@ -1033,7 +1060,13 @@ class TestMultiTargetCompanionPorts:
         )
 
         # Playit provisions Bedrock UDP setup instructions.
-        with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()):
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=RuntimeError("offline")),
+            ),
+        ):
             await EnableServerExposureHandler(bus).handle(
                 EnableServerExposureCommand(server_id="srv-fold-mp")
             )
@@ -1063,9 +1096,15 @@ class TestMultiTargetCompanionPorts:
         fake_upnp.attempt_mapping = _partial_attempt  # type: ignore[method-assign]
         monkeypatch.setattr(exposure_commands, "AsyncUPnPService", lambda: fake_upnp)
 
-        res = await SetServerExposureHandler(bus).handle(
-            SetServerExposureCommand(
-                server_id="srv-fold-mp", method="port_forward", desired_state="ENABLED"
+        from app.modules.exposure.infrastructure.playit_api import PlayitRundataDto
+
+        with patch(
+            "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+            AsyncMock(return_value=PlayitRundataDto("a", "s", "r", [])),
+        ):
+            res = await SetServerExposureHandler(bus).handle(
+                SetServerExposureCommand(
+                    server_id="srv-fold-mp", method="port_forward", desired_state="ENABLED"
+                )
             )
-        )
         assert res.data["aggregate_status"] == ExposureStatus.ERROR.value

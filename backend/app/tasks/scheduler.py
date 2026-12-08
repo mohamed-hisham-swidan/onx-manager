@@ -4,15 +4,24 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Callable, Coroutine
-from datetime import UTC, datetime
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Column, DateTime, Integer, String, Text, select
+from sqlalchemy import Column, DateTime, Integer, String, Text, delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.persistence.base import Base
-from app.tasks.base import TaskQueue
+from app.modules.backup.domain.aggregate import BackupTier, BackupType, parse_backup_tier
+from app.modules.server.infrastructure.models import ServerModel
+from app.tasks.base import TaskStatus
+from app.tasks.queue import (
+    ACTIVE_TASK_STATUSES,
+    SCHEDULE_MISFIRE_GRACE_SECONDS,
+    TERMINAL_TASK_STATUSES,
+    InProcessQueue,
+    TaskModel,
+)
 
 logger = logging.getLogger("onx.tasks.scheduler")
 
@@ -30,6 +39,8 @@ _CLEANUP_RETENTION_KEYS: tuple[str, ...] = (
     "metrics_retention_days",
     "task_retention_days",
     "idempotency_ttl_hours",
+    "activity_retention_days",
+    "operation_retention_days",
 )
 
 
@@ -48,6 +59,43 @@ def validate_cleanup_params(params: dict[str, Any] | None) -> dict[str, Any]:
     return params
 
 
+def schedule_scope(
+    task_name: str,
+    params: dict[str, Any],
+) -> tuple[str | None, str | None, dict[str, Any]]:
+    """Normalize the authorized payload before storing an immutable task target."""
+    if task_name != "run_backup_task":
+        if "server_id" in params or "tier" in params:
+            raise ValueError("This task is global and does not accept a server or backup tier")
+        return None, None, params
+
+    server_id = params.get("server_id")
+    if not isinstance(server_id, str) or not server_id.strip() or len(server_id) > 36:
+        raise ValueError("A backup schedule requires a valid server_id")
+    unsupported = params.keys() - {
+        "server_id",
+        "tier",
+        "backup_type",
+        "archive_format",
+        "include_cas_jars",
+        "encrypt",
+    }
+    if unsupported:
+        raise ValueError(
+            f"Unsupported scheduled backup parameters: {', '.join(sorted(unsupported))}"
+        )
+    tier = parse_backup_tier(params.get("tier", BackupTier.TIER_1))
+    backup_type = BackupType(params.get("backup_type", BackupType.FULL))
+    if tier == BackupTier.TIER_2 and backup_type != BackupType.FULL:
+        raise ValueError("Tier 2 schedules require a full backup")
+    if params.get("archive_format", "tar.zst") not in ("tar.zst", "tar.gz"):
+        raise ValueError("archive_format must be tar.zst or tar.gz")
+    for flag in ("include_cas_jars", "encrypt"):
+        if flag in params and params[flag] is not None and not isinstance(params[flag], bool):
+            raise ValueError(f"{flag} must be a boolean")
+    return server_id, tier.value, {**params, "tier": tier.value, "backup_type": backup_type.value}
+
+
 class CronJobModel(Base):
     __tablename__ = "cron_jobs"
 
@@ -57,19 +105,63 @@ class CronJobModel(Base):
     task_name = Column(String(128), nullable=False)
     params_json = Column(Text, nullable=False, default="{}")
     enabled = Column(Integer, nullable=False, default=1)
-    last_run_at = Column(DateTime(timezone=True), nullable=True)
+    last_run_at = Column(DateTime(timezone=True), nullable=True)  # dispatch, not success
+    last_success_at = Column(DateTime(timezone=True), nullable=True)
+    server_id = Column(String(36), nullable=True, index=True)
+    backup_tier = Column(String(16), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False)
 
 
+async def lock_schedule_server(session: AsyncSession, server_id: str) -> bool:
+    """Serialize task/schedule admission against server deletion (SQLite and PostgreSQL)."""
+    result = await session.execute(
+        update(ServerModel).where(ServerModel.id == server_id).values(status=ServerModel.status)
+    )
+    return result.rowcount == 1
+
+
+async def retire_schedules(
+    session: AsyncSession,
+    *,
+    schedule_id: str | None = None,
+    server_id: str | None = None,
+) -> list[str]:
+    """Delete schedules and cancel only unclaimed executions in the caller's transaction."""
+    predicate = (
+        CronJobModel.id == schedule_id
+        if schedule_id is not None
+        else CronJobModel.server_id == server_id
+    )
+    retired = list(
+        (
+            await session.execute(delete(CronJobModel).where(predicate).returning(CronJobModel.id))
+        ).scalars()
+    )
+    task_scope = TaskModel.schedule_id.in_(retired)
+    if server_id is not None:
+        task_scope = or_(task_scope, TaskModel.server_id == server_id)
+    await session.execute(
+        update(TaskModel)
+        .where(task_scope, TaskModel.status == TaskStatus.PENDING)
+        .values(
+            status=TaskStatus.CANCELLED,
+            completed_at=datetime.now(UTC),
+            error="Schedule or server retired before execution",
+        )
+    )
+    return retired
+
+
 class Scheduler:
-    def __init__(self, session_factory: Callable[[], Coroutine[Any, Any, AsyncSession]]) -> None:
+    def __init__(self, session_factory: Callable[[], Awaitable[AsyncSession]]) -> None:
         self._session_factory = session_factory
         self._aps: Any = None
-        self._task_queue: TaskQueue | None = None
+        self._task_queue: InProcessQueue | None = None
+        self._dispatch_lock = asyncio.Lock()
         self._running = False
         self._stopping = False
 
-    def set_task_queue(self, queue: TaskQueue) -> None:
+    def set_task_queue(self, queue: InProcessQueue) -> None:
         self._task_queue = queue
 
     def _is_shutdown_cancellation(self) -> bool:
@@ -91,7 +183,7 @@ class Scheduler:
         jobs = await self._load_jobs()
         for job in jobs:
             try:
-                self._schedule_job(job)
+                self.schedule_job(job)
             except Exception as exc:
                 logger.warning(
                     "Skipping invalid persisted schedule '%s' (%s): %s",
@@ -107,6 +199,9 @@ class Scheduler:
         self._running = False
         if self._aps:
             self._aps.shutdown(wait=False)
+        # A committing APS callback must settle before database shutdown.
+        async with self._dispatch_lock:
+            pass
 
     @classmethod
     def _validate_expression(
@@ -137,9 +232,7 @@ class Scheduler:
                 )
             if secs < min_interval_seconds:
                 min_s = int(min_interval_seconds)
-                raise ValueError(
-                    f"Interval duration must be at least {min_s}s: {expression!r}"
-                )
+                raise ValueError(f"Interval duration must be at least {min_s}s: {expression!r}")
         else:
             parsed = cls._parse_cron(expression)
             if min_interval_seconds >= 60.0 and "second" in parsed:
@@ -174,41 +267,45 @@ class Scheduler:
         self._validate_cron_expression(cron_expression, min_interval_seconds=min_interval)
         job_id = uuid.uuid4().hex
         now = datetime.now(UTC)
-
+        server_id, tier, payload = schedule_scope(task_name, params or {})
         async with await self._session_factory() as session:
+            if server_id and not await lock_schedule_server(session, server_id):
+                raise ValueError(f"Server {server_id!r} does not exist")
             model = CronJobModel(
                 id=job_id,
                 name=name,
                 cron_expression=cron_expression,
                 task_name=task_name,
-                params_json=json.dumps(params or {}),
+                params_json=json.dumps(payload),
+                server_id=server_id,
+                backup_tier=tier,
                 enabled=1,
                 created_at=now,
             )
             session.add(model)
             await session.commit()
 
-        if self._aps:
-            self._schedule_job(model)
+        self.schedule_job(model)
 
     async def remove_job(self, job_id: str) -> bool:
         async with await self._session_factory() as session:
-            model = await session.get(CronJobModel, job_id)
-            if model is None:
-                return False
-            await session.delete(model)
+            removed = await retire_schedules(session, schedule_id=job_id)
             await session.commit()
+        self.forget_jobs(removed)
+        return bool(removed)
 
-        if self._aps and self._aps.get_job(job_id):
-            self._aps.remove_job(job_id)
-        return True
+    def forget_jobs(self, job_ids: list[str]) -> None:
+        if self._aps:
+            for job_id in job_ids:
+                if self._aps.get_job(job_id):
+                    self._aps.remove_job(job_id)
+
+    def next_run(self, job_id: str) -> datetime | None:
+        job = self._aps.get_job(job_id) if self._aps else None
+        return job.next_run_time if job else None
 
     async def update_job_expression(self, job_name: str, new_expression: str) -> bool:
-        min_interval = (
-            0.0
-            if job_name == "metrics_collect"
-            else MIN_USER_SCHEDULE_INTERVAL_SECONDS
-        )
+        min_interval = 0.0 if job_name == "metrics_collect" else MIN_USER_SCHEDULE_INTERVAL_SECONDS
         self._validate_cron_expression(new_expression, min_interval_seconds=min_interval)
         async with await self._session_factory() as session:
             stmt = select(CronJobModel).where(CronJobModel.name == job_name)
@@ -219,8 +316,7 @@ class Scheduler:
             model.cron_expression = new_expression
             await session.commit()
 
-        if self._aps:
-            self._schedule_job(model)
+        self.schedule_job(model)
         return True
 
     async def _load_jobs(self) -> list[CronJobModel]:
@@ -241,26 +337,18 @@ class Scheduler:
             raise ValueError(f"Invalid cron expression: {expression!r} (expected 5 or 6 fields)")
         return dict(zip(fields, parts))
 
-    def _schedule_job(self, model: CronJobModel) -> None:
-        if self._aps is None:
+    def schedule_job(self, model: CronJobModel) -> None:
+        if self._aps is None or not model.enabled:
             return
-
-        params = json.loads(model.params_json) if model.params_json else {}
-        resolved_task_name = (
-            "run_backup_task" if model.task_name == "backup" else model.task_name
-        )
-        dispatch_params = (
-            {**params, "scheduled": True}
-            if resolved_task_name == "run_backup_task" and "backup_id" not in params
-            else params
-        )
-
-        is_subminute_interval = False
+        if model.task_name not in ALLOWED_GLOBAL_TASKS:
+            logger.warning("Ignoring unsupported schedule %s", model.id)
+            return
+        if model.task_name == "run_backup_task" and not model.server_id:
+            logger.warning("Ignoring unowned backup schedule %s", model.id)
+            return
         if model.cron_expression.startswith("interval:"):
             secs_str = model.cron_expression.split(":")[1].rstrip("s")
             secs = float(secs_str)
-            if secs < 10.0:
-                is_subminute_interval = True
             trigger_type = "interval"
             trigger_kwargs = {"seconds": secs}
         else:
@@ -269,55 +357,7 @@ class Scheduler:
 
         async def run_job() -> None:
             try:
-                if (
-                    is_subminute_interval
-                    and self._task_queue
-                    and hasattr(self._task_queue, "_handlers")
-                ):
-                    handler = self._task_queue._handlers.get(resolved_task_name)
-                    if handler:
-                        try:
-                            await handler(dispatch_params)
-                        except asyncio.CancelledError:
-                            if self._is_shutdown_cancellation():
-                                logger.debug(
-                                    'Sub-minute task "%s" cancelled during scheduler shutdown',
-                                    resolved_task_name,
-                                )
-                                return
-                            raise
-                        except Exception:
-                            logger.exception(
-                                'Sub-minute task "%s" failed (direct execution)',
-                                resolved_task_name,
-                            )
-                    else:
-                        await self._task_queue.enqueue(resolved_task_name, dispatch_params)
-                elif self._task_queue:
-                    await self._task_queue.enqueue(resolved_task_name, dispatch_params)
-
-                if not is_subminute_interval:
-                    try:
-                        async with await self._session_factory() as session:
-                            m = await session.get(CronJobModel, model.id)
-                            if m:
-                                m.last_run_at = datetime.now(UTC)
-                                await session.commit()
-                    except asyncio.CancelledError:
-                        if self._is_shutdown_cancellation():
-                            logger.debug(
-                                'Job "%s" timestamp update cancelled during scheduler shutdown',
-                                model.id,
-                            )
-                            return
-                        raise
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to update last_run_at for job %s: %s",
-                            model.id,
-                            exc,
-                            exc_info=True,
-                        )
+                await self._dispatch_job(model.id, model.cron_expression, model.server_id)
             except asyncio.CancelledError:
                 if self._is_shutdown_cancellation():
                     logger.debug(
@@ -328,8 +368,8 @@ class Scheduler:
                     return
                 raise
 
-        # misfire_grace_time=60: absorbs I/O bursts (DB queries, RCON polls, backup writes)
-        # without silently dropping scheduled jobs.
+        # Coalesce near-term APScheduler misfires. Older and overlapping fires
+        # are skipped, never backfilled at startup.
         self._aps.add_job(
             run_job,
             trigger=trigger_type,
@@ -337,9 +377,104 @@ class Scheduler:
             replace_existing=True,
             max_instances=1,
             coalesce=True,
-            misfire_grace_time=60,
+            misfire_grace_time=SCHEDULE_MISFIRE_GRACE_SECONDS,
             **trigger_kwargs,
         )
+
+    async def _dispatch_job(
+        self,
+        job_id: str,
+        expression: str,
+        server_id: str | None,
+    ) -> None:
+        queue = self._task_queue
+        if queue is None or not self._running:
+            return
+        async with self._dispatch_lock, await self._session_factory() as session:
+            if not self._running:
+                return
+            if server_id and not await lock_schedule_server(session, server_id):
+                return
+            # Lock before inspecting overlap. Schedule retirement takes the same
+            # row lock before cancelling pending tasks.
+            locked = await session.execute(
+                update(CronJobModel)
+                .where(
+                    CronJobModel.id == job_id,
+                    CronJobModel.enabled == 1,
+                    CronJobModel.cron_expression == expression,
+                    CronJobModel.server_id == server_id,
+                )
+                .values(last_run_at=CronJobModel.last_run_at)
+            )
+            if locked.rowcount != 1:
+                return
+            model = await session.get(CronJobModel, job_id)
+            now = datetime.now(UTC)
+            scope = or_(
+                TaskModel.schedule_id == job_id,
+                TaskModel.server_id == server_id
+                if server_id
+                else TaskModel.name == model.task_name,
+            )
+            await session.execute(
+                update(TaskModel)
+                .where(
+                    scope,
+                    TaskModel.schedule_id.is_not(None),
+                    TaskModel.status == TaskStatus.PENDING,
+                    TaskModel.created_at < now - timedelta(seconds=SCHEDULE_MISFIRE_GRACE_SECONDS),
+                )
+                .values(
+                    status=TaskStatus.CANCELLED, completed_at=now, error="Scheduled fire expired"
+                )
+            )
+            overlapping = await session.scalar(
+                select(TaskModel.task_id)
+                .where(
+                    scope,
+                    TaskModel.status.in_(ACTIVE_TASK_STATUSES),
+                )
+                .limit(1)
+            )
+            if overlapping is None:
+                task_id = uuid.uuid4().hex
+                payload = model.params_json
+                if model.task_name == "run_backup_task":
+                    params = json.loads(payload)
+                    _, _, params = schedule_scope(model.task_name, params)
+                    params.update(
+                        backup_id=task_id,
+                        scheduled=True,
+                        two_tier=model.backup_tier == BackupTier.TIER_2.value
+                        or params["backup_type"] == BackupType.FULL.value,
+                    )
+                    payload = json.dumps(params)
+                elif model.task_name == "run_metrics_collection":
+                    # High-frequency observations keep the current outcome, not
+                    # a new permanent task-history row every few seconds.
+                    await session.execute(
+                        delete(TaskModel).where(
+                            TaskModel.schedule_id == job_id,
+                            TaskModel.status.in_(TERMINAL_TASK_STATUSES),
+                        )
+                    )
+                session.add(
+                    TaskModel(
+                        task_id=task_id,
+                        name=model.task_name,
+                        server_id=server_id,
+                        backup_tier=model.backup_tier,
+                        schedule_id=job_id,
+                        params_json=payload,
+                        status=TaskStatus.PENDING,
+                        created_at=now,
+                    )
+                )
+                model.last_run_at = now
+            await session.commit()
+        if overlapping is None:
+            queue.wake()
 
 
 _global_scheduler: Scheduler | None = None

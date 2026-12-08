@@ -256,8 +256,11 @@ class AsyncUPnPService:
         self,
         external_port: int,
         protocol: str = "TCP",
+        *,
+        owner: str,
+        internal_port: int | None = None,
     ) -> bool:
-        """Delete UPnP port mapping upon disable or switch."""
+        """Delete only an exact ONX mapping; a different owner is already detached."""
         if not external_port:
             return True
         upnp = await self._discover_igd()
@@ -265,6 +268,23 @@ class AsyncUPnPService:
             return False
         try:
             rpc_timeout = self._rpc_timeout
+            try:
+                mapping = await asyncio.wait_for(
+                    upnp.get_specific_port_mapping(external_port, protocol),
+                    timeout=rpc_timeout,
+                )
+            except Exception as exc:
+                # IGD error 714 is the only positive absent-entry response.
+                if "NoSuchEntryInArray" in str(exc) or str(exc).strip() == "714":
+                    return True
+                raise
+            if mapping.description != owner or (
+                internal_port is not None and mapping.internal_port != internal_port
+            ):
+                return True
+            lan_address = getattr(upnp, "lan_address", "") or self._detect_lan_ip()
+            if mapping.lan_address != lan_address:
+                return True
             await asyncio.wait_for(
                 upnp.delete_port_mapping(external_port=external_port, protocol=protocol),
                 timeout=rpc_timeout,

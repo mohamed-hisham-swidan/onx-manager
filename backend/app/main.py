@@ -32,11 +32,13 @@ from app.api.v1.routers import (
     monitoring,
     operations,
     plugins,
+    runtime_drain,
     schedules,
     servers,
     settings,
     setup,
     software,
+    update,
     users,
     versioning,
 )
@@ -462,6 +464,7 @@ async def lifespan(_app: FastAPI):
 
     # ── Task Queue & Scheduler (wired up once, during startup) ──────────
     logger.info("Starting task queue and scheduler")
+    from app.core.host_state import ensure_host_state_layout
     from app.modules.monitoring.infrastructure.collector import MetricsCollector
     from app.tasks.definitions import (
         init_collector as init_metrics_collector,
@@ -470,6 +473,7 @@ async def lifespan(_app: FastAPI):
         run_backup_task,
         run_metrics_collection_task,
     )
+    from app.tasks.definitions.backup_task import reconcile_interrupted_backup
     from app.tasks.queue import InProcessQueue, init_task_queue
     from app.tasks.scheduler import Scheduler
 
@@ -478,24 +482,15 @@ async def lifespan(_app: FastAPI):
 
     from app.tasks.definitions.cleanup_task import run_cleanup_task
 
-    # InProcessQueue — runs handler functions in-process when a task fires
-    task_queue = InProcessQueue(_session_factory)
-    task_queue.register("run_metrics_collection", run_metrics_collection_task)
-    task_queue.register("run_backup_task", run_backup_task)
-    task_queue.register("run_cleanup_task", run_cleanup_task)
+    task_queue = InProcessQueue(
+        _session_factory, lock_path=ensure_host_state_layout(settings).locks / "task-queue.lock",
+    )
+    # Cleanup predicates are replay-safe; metrics refresh instead of replaying
+    # missed observations. A backup capture must be reconciled, never repeated.
+    task_queue.register("run_metrics_collection", run_metrics_collection_task, replay_safe=True)
+    task_queue.register("run_backup_task", run_backup_task, reconcile=reconcile_interrupted_backup)
+    task_queue.register("run_cleanup_task", run_cleanup_task, replay_safe=True)
     init_task_queue(task_queue)
-
-    # Reclaim PENDING tasks orphaned by a previous process restart, and fail
-    # RUNNING rows that are stale (started before this boot or without started_at).
-    try:
-        reclaim_result = await task_queue.reclaim_pending()
-        if reclaim_result["reclaimed"] or reclaim_result["skipped_unregistered"]:
-            logger.info("Task queue reclaim: %s", reclaim_result)
-        stale = await task_queue.mark_stale_running_failed()
-        if stale:
-            logger.warning("Task queue: marked %d stale RUNNING task(s) as FAILED", stale)
-    except Exception:
-        logger.exception("Task queue reclaim failed")
 
     # MetricsCollector — collects real-time data from running servers
     from app.modules.monitoring.infrastructure.metrics import (
@@ -504,6 +499,7 @@ async def lifespan(_app: FastAPI):
 
     metrics_collector = MetricsCollector(event_bus=event_bus)
     init_metrics_collector(metrics_collector, prometheus=get_prometheus_metrics_registry())
+    await task_queue.start()
 
     # Scheduler — loads cron_jobs from DB and fires them on schedule
     from app.tasks.scheduler import init_global_scheduler
@@ -552,7 +548,7 @@ async def lifespan(_app: FastAPI):
                     primary.name = "metrics_collect"
                     primary.cron_expression = cron_expr
                     await sess.commit()
-                    scheduler._schedule_job(primary)
+                    scheduler.schedule_job(primary)
                     logger.info("Scheduler: metrics_collect updated to %s", cron_expr)
                 for extra in existing_jobs[1:]:
                     await scheduler.remove_job(extra.id)
@@ -608,83 +604,9 @@ async def lifespan(_app: FastAPI):
     except Exception:
         logger.warning("Error stopping cloudflared supervisor on shutdown", exc_info=True)
 
-    try:
-        import asyncio
-
-        from sqlalchemy import select
-
-        from app.modules.exposure.application.commands import _extract_target_external_port
-        from app.modules.exposure.domain.value_objects import (
-            DesiredState,
-            ExposureMethod,
-            PanelExposureMethod,
-        )
-        from app.modules.exposure.infrastructure.models import (
-            ServerExposureModel,
-            ServerExposureTargetModel,
-        )
-        from app.modules.exposure.infrastructure.repository import SQLPanelExposureRepository
-        from app.modules.exposure.infrastructure.upnp import AsyncUPnPService
-
-        async with database.session_factory() as sess:
-            panel = await SQLPanelExposureRepository(sess).get()
-            server_upnp_rows = (
-                (
-                    await sess.execute(
-                        select(ServerExposureModel).where(
-                            ServerExposureModel.method == ExposureMethod.PORT_FORWARD.value,
-                            ServerExposureModel.desired_state == DesiredState.ENABLED.value,
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            upnp_exp_ids = [str(e.id) for e in server_upnp_rows if getattr(e, "id", None)]
-            server_upnp_targets: list[ServerExposureTargetModel] = []
-            if upnp_exp_ids:
-                server_upnp_targets = (
-                    (
-                        await sess.execute(
-                            select(ServerExposureTargetModel).where(
-                                ServerExposureTargetModel.exposure_id.in_(upnp_exp_ids)
-                            )
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-        upnp = AsyncUPnPService(timeout=1, rpc_timeout=2.0)
-        if (
-            panel.method == PanelExposureMethod.PORT_FORWARD
-            and panel.desired_state == DesiredState.ENABLED
-            and panel.external_port
-        ):
-            await asyncio.wait_for(
-                upnp.delete_mapping(panel.external_port),
-                timeout=3.0,
-            )
-        for target in server_upnp_targets:
-            ext_port = _extract_target_external_port(target)
-            proto = str(getattr(target, "protocol", "tcp") or "tcp").upper()
-            if ext_port:
-                try:
-                    await asyncio.wait_for(
-                        upnp.delete_mapping(int(ext_port), protocol=proto),
-                        timeout=3.0,
-                    )
-                except Exception:
-                    logger.debug(
-                        "Server UPnP cleanup (%s/%s) skipped/failed on shutdown",
-                        ext_port,
-                        proto,
-                        exc_info=True,
-                    )
-    except Exception:
-        logger.debug("UPnP cleanup on shutdown skipped/failed", exc_info=True)
-
     await stop_websocket_services()
     await scheduler.stop()
+    await task_queue.stop()
     await metrics_collector.close()
     await close_http_client()
     await database.close()
@@ -752,6 +674,8 @@ def create_app(static_dir: str | Path | None = None) -> FastAPI:
     app.include_router(modpacks_upgrades.lec_router)
     app.include_router(activity.router)
     app.include_router(operations.router)
+    app.include_router(runtime_drain.router)
+    app.include_router(update.router)
     app.include_router(ws_router)
 
     from app.modules.auth.infrastructure.jwt import get_jwks

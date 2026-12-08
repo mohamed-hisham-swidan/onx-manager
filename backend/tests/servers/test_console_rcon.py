@@ -8,6 +8,7 @@ import json
 import os
 import socket
 import struct
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, patch
@@ -17,17 +18,20 @@ from pydantic import ValidationError
 
 from app.api.v1.schemas.server import CommandRequest
 from app.core.event_bus import EventBus
-from app.core.exceptions import ProviderError
+from app.core.exceptions import InfrastructureError, ProviderError
 from app.core.persistence.db import database
 from app.modules.activity.infrastructure.models import ServerActivityLogModel
 from app.modules.exposure.infrastructure.models import ServerRegisteredPortModel
 from app.modules.monitoring.infrastructure.rcon_client import (
     PACKET_AUTH_RESPONSE,
+    PACKET_COMMAND,
+    PACKET_LOGIN,
     PACKET_RESPONSE,
     AsyncRCONClient,
     AuthenticationError,
     PersistentRCONClient,
-    RCONError,
+    RCONCommandNotSentError,
+    RCONDeliveryUnknownError,
 )
 from app.modules.server.application.commands.delete_server import (
     DeleteServerCommand,
@@ -130,6 +134,23 @@ def _rcon_packet(req_id: int, ptype: int, body: str = "") -> bytes:
     return struct.pack("<iii", 10 + len(payload), req_id, ptype) + payload + b"\x00\x00"
 
 
+def _memory_rcon_connection(
+    on_write: Callable[[asyncio.StreamReader, int, int, str], None],
+) -> tuple[asyncio.StreamReader, MagicMock]:
+    reader = asyncio.StreamReader()
+
+    def write(packet: bytes) -> None:
+        _, req_id, kind = struct.unpack("<iii", packet[:12])
+        on_write(reader, req_id, kind, packet[12:-2].decode())
+
+    return reader, MagicMock(
+        write=write,
+        drain=AsyncMock(),
+        is_closing=MagicMock(return_value=False),
+        wait_closed=AsyncMock(),
+    )
+
+
 class _MockRCONServer:
     """Minimal asyncio RCON server for exercising the real wire protocol."""
 
@@ -182,7 +203,7 @@ class _MockRCONServer:
             pass
         finally:
             writer.close()
-            with patch("app.modules.monitoring.infrastructure.rcon_client.logger"):
+            with contextlib.suppress(OSError):
                 await writer.wait_closed()
 
 
@@ -286,7 +307,9 @@ class TestClassDRconSelfHealing:
 
         mock_provider = MagicMock()
         mock_provider.name = "docker"
-        mock_provider.status = AsyncMock(return_value=ServerRuntimeStatus.STOPPED)
+        mock_provider.status = AsyncMock(
+            side_effect=[ServerRuntimeStatus.STOPPED, ServerRuntimeStatus.RUNNING]
+        )
         mock_provider.prepare_environment = AsyncMock()
         mock_provider.start = AsyncMock(
             return_value=DeploymentResult(
@@ -294,7 +317,7 @@ class TestClassDRconSelfHealing:
                 address="127.0.0.1",
                 port=25565,
                 pid=12345,
-                metadata={"external_id": f"onx-{sid}"},
+                metadata={"container_id": f"onx-{sid}"},
             )
         )
 
@@ -363,7 +386,13 @@ class TestClassDRconSelfHealing:
 
         mock_provider = MagicMock()
         mock_provider.name = "docker"
-        mock_provider.status = AsyncMock(return_value=ServerRuntimeStatus.STOPPED)
+        mock_provider.status = AsyncMock(
+            side_effect=[
+                ServerRuntimeStatus.STOPPED,
+                ServerRuntimeStatus.STOPPED,
+                ServerRuntimeStatus.RUNNING,
+            ]
+        )
         mock_provider.stop = AsyncMock(return_value=True)
         mock_provider.prepare_environment = AsyncMock()
         mock_provider.start = AsyncMock(
@@ -372,29 +401,33 @@ class TestClassDRconSelfHealing:
                 address="127.0.0.1",
                 port=25566,
                 pid=22345,
-                metadata={"external_id": f"onx-{sid}"},
+                metadata={"container_id": f"onx-{sid}"},
             )
         )
 
         with (
             patch(
-                "app.modules.server.application.commands.restart_server.provider_factory.get",
+                "app.modules.server.application.commands.stop_server.provider_factory.get",
                 return_value=mock_provider,
             ),
             patch(
-                "app.modules.server.application.commands.restart_server._port_is_listening",
+                "app.modules.server.application.commands.start_server.provider_factory.get",
+                return_value=mock_provider,
+            ),
+            patch(
+                "app.modules.server.application.commands.start_server._port_is_listening",
                 return_value=False,
             ),
             patch(
-                "app.modules.server.application.commands.restart_server._wait_for_port_free",
-                return_value=True,
+                "app.modules.server.application.commands.start_server.check_startup_readiness",
+                AsyncMock(return_value=MagicMock(ready=True, blockers=[], warnings=[])),
             ),
             patch(
-                "app.modules.server.application.commands.restart_server.RuntimeSupervisor.stop_for",
+                "app.modules.server.application.commands.stop_server.RuntimeSupervisor.stop_for",
                 AsyncMock(),
             ),
             patch(
-                "app.modules.server.application.commands.restart_server.RuntimeSupervisor.start_for",
+                "app.modules.server.application.commands.start_server.RuntimeSupervisor.start_for",
                 MagicMock(),
             ),
             patch(
@@ -428,8 +461,9 @@ class TestRconClientsAndCommandGuard:
     async def test_async_rcon_wire_success_auth_failure_timeout_and_mismatch(self) -> None:
         # Success
         client = AsyncRCONClient(host="127.0.0.1", port=25575, password="test_secret")
-        reader = AsyncMock()
-        writer = MagicMock(drain=AsyncMock(), close=MagicMock(), wait_closed=AsyncMock())
+        reader = MagicMock(readexactly=AsyncMock(), at_eof=MagicMock(return_value=False))
+        writer = MagicMock(drain=AsyncMock(), wait_closed=AsyncMock())
+        writer.is_closing.return_value = False
         auth_hdr, auth_body = _pack_packet(2, PACKET_AUTH_RESPONSE, "")
         cmd_hdr, cmd_body = _pack_packet(3, PACKET_RESPONSE, "There are 2 players online")
         reader.readexactly.side_effect = [auth_hdr, auth_body, cmd_hdr, cmd_body]
@@ -454,7 +488,7 @@ class TestRconClientsAndCommandGuard:
         timeout_client = AsyncRCONClient(host="127.0.0.1", port=25575, password="any", timeout=0.1)
         with (
             patch("asyncio.open_connection", AsyncMock(side_effect=TimeoutError("timed out"))),
-            pytest.raises(RCONError, match="Failed to connect to 127.0.0.1:25575"),
+            pytest.raises(RCONCommandNotSentError, match="Failed to connect to 127.0.0.1:25575"),
         ):
             await timeout_client.connect()
 
@@ -464,108 +498,212 @@ class TestRconClientsAndCommandGuard:
         c_mis = AsyncRCONClient("127.0.0.1", srv.port, "pw", timeout=2)
         try:
             await c_mis.connect()
-            with pytest.raises(RCONError, match="RCON response mismatch"):
+            with pytest.raises(RCONDeliveryUnknownError, match="RCON response mismatch"):
                 await c_mis.send_command("tps")
         finally:
             await c_mis.close()
             await srv.close()
 
-    async def test_persistent_rcon_reuse_reconnect_lock_and_cancellation(self) -> None:
-        # Reuse existing & serialize under lock
-        client = PersistentRCONClient("127.0.0.1", 25575, "pw")
-        inner = MagicMock(_writer=object(), close=AsyncMock())
+    async def test_persistent_rcon_retries_unsent_and_reuses_the_connection(self) -> None:
+        commands: list[str] = []
 
-        async def _send(cmd: str) -> str:
-            await asyncio.sleep(0)
-            return f"resp:{cmd}"
+        def respond(reader: asyncio.StreamReader, req_id: int, kind: int, body: str) -> None:
+            if kind == PACKET_LOGIN:
+                reader.feed_data(_rcon_packet(req_id, PACKET_AUTH_RESPONSE))
+            else:
+                commands.append(body)
+                reader.feed_data(_rcon_packet(req_id, PACKET_RESPONSE, f"ok:{body}"))
 
-        inner.send_command = AsyncMock(side_effect=_send)
-        client._client = inner
-        assert await asyncio.gather(client.send_command("tps"), client.send_command("list")) == [
-            "resp:tps",
-            "resp:list",
-        ]
-        assert client.is_connected
-
-        await client.close()
-        assert client._client is None
-        inner.close.assert_awaited_once()
-
-        # Reconnect after transient failure
-        c2 = PersistentRCONClient("127.0.0.1", 25575, "pw", max_retries=3, retry_delay=0)
-        flaky = MagicMock(
-            _writer=object(),
-            close=AsyncMock(),
-            send_command=AsyncMock(side_effect=[RCONError("boom"), "recovered"]),
+        connect = AsyncMock(
+            side_effect=[ConnectionRefusedError(), _memory_rcon_connection(respond)]
         )
+        client = PersistentRCONClient("127.0.0.1", 25575, "pw", max_retries=3, retry_delay=0)
+        with patch("asyncio.open_connection", connect):
+            try:
+                results = await asyncio.gather(
+                    client.send_command("list"), client.send_command("tps")
+                )
+                assert results == ["ok:list", "ok:tps"]
+            finally:
+                await client.close()
+        assert connect.await_count == 2
+        assert commands == ["list", "tps"]
 
-        async def _ensure_flaky() -> object:
-            c2._client = flaky
-            return flaky
+    async def test_persistent_rcon_auth_failure_does_not_retry(self) -> None:
+        kinds: list[int] = []
 
-        c2.ensure_connected = _ensure_flaky  # type: ignore[method-assign]
-        assert await c2.send_command("list") == "recovered"
-        assert flaky.send_command.await_count == 2
+        def reject(reader: asyncio.StreamReader, _req_id: int, kind: int, _body: str) -> None:
+            kinds.append(kind)
+            reader.feed_data(_rcon_packet(-1, PACKET_AUTH_RESPONSE))
 
-        # Failure exhausts retries without deadlocking lock
-        c3 = PersistentRCONClient("127.0.0.1", 25575, "pw", max_retries=1, retry_delay=0)
-        dead = MagicMock(
-            _writer=object(),
-            close=AsyncMock(),
-            send_command=AsyncMock(side_effect=RCONError("nope")),
-        )
+        connect = AsyncMock(return_value=_memory_rcon_connection(reject))
+        client = PersistentRCONClient("127.0.0.1", 25575, "bad", max_retries=3, retry_delay=0)
+        with patch("asyncio.open_connection", connect), pytest.raises(AuthenticationError):
+            await client.send_command("list")
+        connect.assert_awaited_once()
+        assert kinds == [PACKET_LOGIN]
 
-        async def _ensure_dead() -> object:
-            c3._client = dead
-            return dead
+    async def test_rcon_deadline_covers_reconnect_and_authentication(self) -> None:
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        elapsed = 0.0
+        writes: list[int] = []
 
-        c3.ensure_connected = _ensure_dead  # type: ignore[method-assign]
-        with pytest.raises(RCONError):
-            await c3.send_command("tps")
-        assert c3._client is None
+        def respond(reader: asyncio.StreamReader, req_id: int, kind: int, _body: str) -> None:
+            nonlocal elapsed
+            writes.append(kind)
+            if kind == PACKET_LOGIN:
+                elapsed += 3
+                reader.feed_data(_rcon_packet(req_id, PACKET_AUTH_RESPONSE))
+            else:
+                reader.feed_data(_rcon_packet(req_id, PACKET_RESPONSE, "unexpected"))
 
-        ok_inner = MagicMock(_writer=object(), send_command=AsyncMock(return_value="ok"))
-        c3.ensure_connected = AsyncMock(return_value=ok_inner)  # type: ignore[method-assign]
-        assert await asyncio.wait_for(c3.send_command("list"), timeout=1.0) == "ok"
+        attempts = 0
 
-        # Auth failure clears client
-        c4 = PersistentRCONClient("127.0.0.1", 25575, "bad")
-        failing = MagicMock(connect=AsyncMock(side_effect=AuthenticationError("auth failed")))
+        async def connect(_host: str, _port: int) -> tuple[asyncio.StreamReader, MagicMock]:
+            nonlocal attempts, elapsed
+            attempts += 1
+            if attempts == 1:
+                elapsed += 3
+                raise ConnectionRefusedError()
+            return _memory_rcon_connection(respond)
+
+        client = PersistentRCONClient("127.0.0.1", 25575, "pw", timeout=5, retry_delay=0)
         with (
-            patch(
-                "app.modules.monitoring.infrastructure.rcon_client.AsyncRCONClient",
-                return_value=failing,
-            ),
-            pytest.raises(AuthenticationError),
+            patch.object(loop, "time", new=lambda: clock() + elapsed),
+            patch("asyncio.open_connection", connect),
+            pytest.raises(RCONCommandNotSentError),
         ):
-            await c4.ensure_connected()
-        assert c4._client is None
+            await client.send_command("say hello")
+        assert attempts == 2
+        assert writes == [PACKET_LOGIN]
 
-        # CancelledError closes desynced connection
-        c5 = PersistentRCONClient("127.0.0.1", 25575, "pw", timeout=0.2)
-        cancel_inner = MagicMock(
-            _writer=object(),
-            close=AsyncMock(),
-            send_command=AsyncMock(side_effect=asyncio.CancelledError),
+    async def test_rcon_retry_backoff_cannot_outlive_deadline(self) -> None:
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        elapsed = 0.0
+
+        def expire() -> None:
+            nonlocal elapsed
+            elapsed += 6
+
+        async def refuse(_host: str, _port: int) -> None:
+            loop.call_soon(expire)
+            raise ConnectionRefusedError()
+
+        connect = AsyncMock(side_effect=refuse)
+        client = PersistentRCONClient(
+            "127.0.0.1", 25575, "pw", timeout=5, max_retries=3, retry_delay=60
         )
+        with (
+            patch.object(loop, "time", new=lambda: clock() + elapsed),
+            patch("asyncio.open_connection", connect),
+            pytest.raises(RCONCommandNotSentError, match="deadline expired"),
+        ):
+            await asyncio.wait_for(client.send_command("list"), timeout=7)
+        connect.assert_awaited_once()
 
-        async def _ensure_cancel() -> object:
-            c5._client = cancel_inner
-            return cancel_inner
+    @pytest.mark.parametrize(
+        "failure", ["lost-reply", "drain", "timeout", "fragment", "fragment-eof", "mismatch"]
+    )
+    async def test_rcon_ambiguous_delivery_is_not_replayed(self, failure: str) -> None:
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        elapsed = 0.0
+        commands: list[str] = []
 
-        c5.ensure_connected = _ensure_cancel  # type: ignore[method-assign]
-        with pytest.raises(asyncio.CancelledError):
-            await c5.send_command("tps")
-        assert c5._client is None
-        cancel_inner.close.assert_awaited_once()
+        def expire() -> None:
+            nonlocal elapsed
+            elapsed += 6
+
+        def fail(reader: asyncio.StreamReader, req_id: int, kind: int, body: str) -> None:
+            if kind == PACKET_LOGIN:
+                reader.feed_data(_rcon_packet(req_id, PACKET_AUTH_RESPONSE))
+                return
+            assert kind == PACKET_COMMAND
+            commands.append(body)
+            if failure == "lost-reply":
+                reader.feed_eof()
+            elif failure in {"fragment", "fragment-eof"}:
+                reader.feed_data(_rcon_packet(req_id, PACKET_RESPONSE, "x" * 4096) + b"\x10")
+                if failure == "fragment-eof":
+                    reader.feed_eof()
+                else:
+                    loop.call_soon(expire)
+            elif failure == "timeout":
+                loop.call_soon(expire)
+            elif failure == "mismatch":
+                reader.feed_data(_rcon_packet(req_id + 1, PACKET_RESPONSE, "stale"))
+
+        def recover(reader: asyncio.StreamReader, req_id: int, kind: int, body: str) -> None:
+            if kind == PACKET_LOGIN:
+                reader.feed_data(_rcon_packet(req_id, PACKET_AUTH_RESPONSE))
+            else:
+                commands.append(body)
+                reader.feed_data(_rcon_packet(req_id, PACKET_RESPONSE, "ok"))
+
+        bad_connection = _memory_rcon_connection(fail)
+        if failure == "drain":
+            bad_connection[1].drain.side_effect = [None, ConnectionResetError()]
+        connect = AsyncMock(side_effect=[bad_connection, _memory_rcon_connection(recover)])
+        client = PersistentRCONClient("127.0.0.1", 25575, "pw", timeout=5, retry_delay=0)
+        with (
+            patch.object(loop, "time", new=lambda: clock() + elapsed),
+            patch("asyncio.open_connection", connect),
+        ):
+            try:
+                with pytest.raises(RCONDeliveryUnknownError, match="may have executed"):
+                    await asyncio.wait_for(client.send_command("say hello"), timeout=7)
+                assert await client.send_command("list") == "ok"
+            finally:
+                await client.close()
+        assert commands == ["say hello", "list"]
+
+    async def test_rcon_cancellation_discards_only_an_inflight_connection(self) -> None:
+        started = asyncio.Event()
+        commands: list[str] = []
+
+        def respond(reader: asyncio.StreamReader, req_id: int, kind: int, body: str) -> None:
+            if kind == PACKET_LOGIN:
+                reader.feed_data(_rcon_packet(req_id, PACKET_AUTH_RESPONSE))
+            else:
+                commands.append(body)
+                if body == "list":
+                    reader.feed_data(_rcon_packet(req_id, PACKET_RESPONSE, "ok"))
+                else:
+                    started.set()
+
+        connect = AsyncMock(side_effect=[_memory_rcon_connection(respond) for _ in range(2)])
+        client = PersistentRCONClient("127.0.0.1", 25575, "pw", max_retries=3, retry_delay=0)
+        with patch("asyncio.open_connection", connect):
+            inflight = asyncio.create_task(client.send_command("say hello"))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=1)
+                queued = asyncio.create_task(client.send_command("tps"))
+                await asyncio.sleep(0)
+                queued.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await queued
+                assert client.is_connected
+
+                inflight.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await inflight
+                assert await client.send_command("list") == "ok"
+            finally:
+                inflight.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await inflight
+                await client.close()
+        assert commands == ["say hello", "list"]
+        assert connect.await_count == 2
 
     async def test_persistent_rcon_against_real_wire_server(self) -> None:
         server = _MockRCONServer(password="s3cret", fragment=True)
         await server.start()
         client = PersistentRCONClient("127.0.0.1", server.port, "s3cret", timeout=2, max_retries=1)
         try:
-            await client.ensure_connected()
-            assert client.is_connected
+            assert await client.send_command("say " + "x" * 5000) == "out:say " + "x" * 5000
             result = await client.send_command("list")
             assert result.rstrip("\x00") == "out:list"
         finally:
@@ -611,6 +749,36 @@ class TestDockerRconAndGracefulStop:
 
         assert sent == ["say hello world", "-h"]
         mock_docker.assert_not_called()
+
+    async def test_docker_rcon_ambiguous_delivery_never_invites_retry(self) -> None:
+        provider = DockerProvider()
+        handle = ServerHandle(provider="docker", server_id="srv-rcon", external_id="onx-srv-rcon")
+        mock_rcon = MagicMock(
+            send_command=AsyncMock(
+                side_effect=RCONDeliveryUnknownError("private transport detail")
+            ),
+        )
+        with (
+            patch.object(
+                provider,
+                "_resolve_rcon_credentials",
+                AsyncMock(return_value=("localhost", 1, "pw")),
+            ),
+            patch(
+                "app.modules.server.infrastructure.providers.docker.PersistentRCONClient",
+                return_value=mock_rcon,
+            ),
+            patch.object(provider, "status", AsyncMock()) as status,
+            patch.object(provider, "_docker_command", AsyncMock()) as docker,
+            pytest.raises(InfrastructureError, match="may have executed") as exc,
+        ):
+            await provider.execute_command(handle, "say hello")
+        assert exc.value.retryable is False
+        assert exc.value.details["delivery"] == "unknown"
+        assert "private transport detail" not in str(exc.value)
+        mock_rcon.send_command.assert_awaited_once_with("say hello")
+        status.assert_not_called()
+        docker.assert_not_called()
 
     async def test_execute_command_auth_failure_never_leaks_password(self) -> None:
         provider = DockerProvider()
@@ -676,7 +844,7 @@ class TestDockerRconAndGracefulStop:
 
         # Connection refused while running -> friendly starting-up message, zero docker exec
         refused_rcon = MagicMock(
-            send_command=AsyncMock(side_effect=RCONError("Connection refused")),
+            send_command=AsyncMock(side_effect=RCONCommandNotSentError("Connection refused")),
             close=AsyncMock(),
         )
         with (
@@ -730,7 +898,11 @@ class TestDockerRconAndGracefulStop:
             client.host = host
             client.port = port
             client.password = password
-            client.send_command = AsyncMock(side_effect=lambda cmd: f"{port}:{cmd}")
+            client.send_command = AsyncMock(
+                side_effect=lambda cmd: (
+                    "Saved the game" if cmd == "save-all flush" else f"{port}:{cmd}"
+                )
+            )
             client.close = AsyncMock()
             created.append(client)
             return client
@@ -740,13 +912,19 @@ class TestDockerRconAndGracefulStop:
         async def _resolve(_h: ServerHandle) -> tuple[str, int, str]:
             return creds
 
+        running_obs = (ServerRuntimeStatus.RUNNING, "a" * 64, "2026-01-01T00:00:00Z")
         with (
             patch.object(provider, "_resolve_rcon_credentials", side_effect=_resolve),
             patch(
                 "app.modules.server.infrastructure.providers.docker.PersistentRCONClient",
                 side_effect=_make_client,
             ),
-            patch.object(provider, "_wait_for_container_exit", AsyncMock(return_value=True)),
+            patch.object(provider, "_observe_runtime", AsyncMock(return_value=running_obs)),
+            patch.object(
+                provider,
+                "_wait_for_container_exit",
+                AsyncMock(return_value=(ServerRuntimeStatus.STOPPED, True)),
+            ),
             patch.object(provider, "_docker_command", AsyncMock(return_value=(0, ""))),
         ):
             # 1. Two sequential commands reuse the exact same PersistentRCONClient with zero close()
@@ -787,38 +965,48 @@ class TestDockerRconAndGracefulStop:
         provider = DockerProvider()
         handle = ServerHandle(provider="docker", server_id="srv-stop", external_id="onx-srv-stop")
 
-        # Clean RCON stop avoids docker stop
+        running_obs = (ServerRuntimeStatus.RUNNING, "a" * 64, "2026-01-01T00:00:00Z")
+        # Clean RCON save + stop avoids docker stop
         with (
-            patch.object(provider, "execute_command", AsyncMock(return_value="")) as mock_exec,
-            patch.object(provider, "_wait_for_container_exit", AsyncMock(return_value=True)),
+            patch.object(provider, "_observe_runtime", AsyncMock(return_value=running_obs)),
+            patch.object(
+                provider, "execute_command", AsyncMock(return_value="Saved the game")
+            ) as mock_exec,
+            patch.object(
+                provider,
+                "_wait_for_container_exit",
+                AsyncMock(return_value=(ServerRuntimeStatus.STOPPED, True)),
+            ),
             patch.object(provider, "_docker_command", AsyncMock()) as mock_docker,
         ):
             await provider.stop(handle, force=False)
-        mock_exec.assert_awaited_once_with(handle, "stop")
+        assert [c.args[1] for c in mock_exec.await_args_list] == ["save-all flush", "stop"]
         mock_docker.assert_not_called()
 
-        # RCON failure falls back to docker stop -t 30
+        # RCON save failure fails closed without unconfirmed docker stop
         with (
+            patch.object(provider, "_observe_runtime", AsyncMock(return_value=running_obs)),
             patch.object(
                 provider,
                 "execute_command",
                 AsyncMock(side_effect=ProviderError("docker", "execute_command", "failed")),
             ),
-            patch.object(provider, "_wait_for_container_exit", AsyncMock(return_value=True)),
             patch.object(provider, "_docker_command", AsyncMock(return_value=(0, ""))) as mock_d2,
+            pytest.raises(ProviderError, match="failed"),
         ):
             await provider.stop(handle, force=False)
-        mock_d2.assert_any_await("stop", "-t", "30", "onx-srv-stop")
+        mock_d2.assert_not_called()
 
-        # Wait timeout after docker stop raises ProviderError
+        # Wait timeout after stop raises ProviderError
         with (
-            patch.object(provider, "execute_command", AsyncMock(return_value="")),
-            patch.object(provider, "_wait_for_container_exit", AsyncMock(return_value=False)),
+            patch.object(provider, "_observe_runtime", AsyncMock(return_value=running_obs)),
+            patch.object(provider, "execute_command", AsyncMock(return_value="Saved the game")),
+            patch.object(provider, "_wait_for_container_exit", AsyncMock(side_effect=TimeoutError)),
             patch.object(provider, "_docker_command", AsyncMock(return_value=(0, ""))) as mock_d3,
-            pytest.raises(ProviderError, match="still running after docker stop"),
+            pytest.raises(ProviderError, match="exit is unconfirmed"),
         ):
             await provider.stop(handle, force=False)
-        mock_d3.assert_any_await("stop", "-t", "30", "onx-srv-stop")
+        mock_d3.assert_not_called()
 
     async def test_backup_save_all_uses_docker_rcon_and_console_uses_docker_logs(self) -> None:
         provider = DockerProvider()
@@ -922,7 +1110,7 @@ class TestDockerRconAndGracefulStop:
         # Route commands and graceful stop independently
         mock_rcon = MagicMock(
             connect=AsyncMock(),
-            send_command=AsyncMock(return_value="ok"),
+            send_command=AsyncMock(return_value="Saved the game"),
             close=AsyncMock(),
         )
         created_clients: list[tuple[str, int, str]] = []
@@ -931,12 +1119,18 @@ class TestDockerRconAndGracefulStop:
             created_clients.append((host, port, password))
             return mock_rcon
 
+        running_obs = (ServerRuntimeStatus.RUNNING, "b" * 64, "2026-01-01T00:00:00Z")
         with (
             patch(
                 "app.modules.server.infrastructure.providers.docker.PersistentRCONClient",
                 side_effect=make_client,
             ),
-            patch.object(provider, "_wait_for_container_exit", AsyncMock(return_value=True)),
+            patch.object(provider, "_observe_runtime", AsyncMock(return_value=running_obs)),
+            patch.object(
+                provider,
+                "_wait_for_container_exit",
+                AsyncMock(return_value=(ServerRuntimeStatus.STOPPED, True)),
+            ),
         ):
             await provider.execute_command(
                 ServerHandle(provider="docker", server_id="srv-1", external_id="onx-srv-1"), "list"
@@ -1473,7 +1667,11 @@ class TestPortAllocationAndRconIsolation:
         captured_creates: list[list[str]] = []
         busy_ports: set[int] = {25565, 25575}
 
+        created_srv2 = False
+        srv2_cid = "c" * 64
+
         async def fake_docker_cmd(*args: str, **_kwargs: object) -> tuple[int, str]:
+            nonlocal created_srv2
             if args[0] == "ps":
                 return (
                     0,
@@ -1482,6 +1680,19 @@ class TestPortAllocationAndRconIsolation:
             if args[0] == "inspect" and "--format" in args:
                 fmt = args[args.index("--format") + 1]
                 target = args[-1]
+                if "{{.Id}}|{{json .Config.Labels}}|{{json .State}}" in fmt:
+                    if not created_srv2:
+                        return (1, f"Error: No such container: {target}")
+                    labels = f'{{"com.onx-manager.server_id":"{srv2_id}"}}'
+                    from datetime import UTC, datetime
+
+                    started_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    state = (
+                        '{"Status":"running","Running":true,"Paused":false,'
+                        '"Restarting":false,"ExitCode":0,"OOMKilled":false,'
+                        f'"StartedAt":"{started_iso}"}}'
+                    )
+                    return (0, f"{srv2_cid}|{labels}|{state}\n")
                 if "{{json .}}" in fmt:
                     if target == f"onx-{srv1_id}":
                         return (
@@ -1493,7 +1704,8 @@ class TestPortAllocationAndRconIsolation:
                 return (0, "2002 172.17.0.6")
             if args[0] == "create":
                 captured_creates.append(list(args))
-                return (0, "cid-srv2")
+                created_srv2 = True
+                return (0, srv2_cid)
             return (0, "")
 
         with (
@@ -1726,6 +1938,7 @@ class TestPortAllocationAndRconIsolation:
         # 1. Fast provider start failure heals stale deployment_port and surfaces full error
         fail_provider = MagicMock(
             name="docker",
+            status=AsyncMock(return_value=ServerRuntimeStatus.STOPPED),
             prepare_environment=AsyncMock(),
             start=AsyncMock(
                 side_effect=ProviderError(
@@ -1762,6 +1975,9 @@ class TestPortAllocationAndRconIsolation:
 
             # 2. Successful restart clears stale crash logs while STARTING/RUNNING
             ok_provider = MagicMock(
+                status=AsyncMock(
+                    side_effect=[ServerRuntimeStatus.STOPPED, ServerRuntimeStatus.RUNNING]
+                ),
                 prepare_environment=AsyncMock(),
                 start=AsyncMock(
                     return_value=DeploymentResult(

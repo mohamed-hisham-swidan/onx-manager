@@ -88,7 +88,11 @@ class TargetResponse(BaseResponse):
 
 
 class ReachabilityProbeResult(BaseModel):
-    reachable: bool
+    reachable: bool | None
+    vantage: Literal["panel_host"] = "panel_host"
+    protocol: Literal["java_status_tcp"] = "java_status_tcp"
+    observed_at: datetime | None = None
+    resolved_ip: str | None = None
     target_address: str
     latency_ms: int | None = None
     version_name: str | None = None
@@ -122,6 +126,8 @@ class ServerExposureResponse(BaseResponse):
     detected_wan_ip: str | None = None
     targets: list[TargetResponse] = []
     reachability: ReachabilityProbeResult | None = None
+    network_observation: dict[str, Any] | None = None
+    game_security_warnings: list[str] = Field(default_factory=list)
 
 
 class ServerExposureUpdateRequest(BaseModel):

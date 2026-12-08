@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -197,7 +198,17 @@ class TestAsyncUPnPService:
             assert "alternate port 8001" in (retry_res.fix_hint or "")
             assert mock_upnp.add_port_mapping.await_count == 2
 
-            assert await service.delete_mapping(external_port=8000) is True
+            mock_upnp.get_specific_port_mapping = AsyncMock(
+                return_value=SimpleNamespace(
+                    description="ONX-Manager-Panel",
+                    internal_port=8000,
+                    lan_address="192.168.1.100",
+                )
+            )
+            assert (
+                await service.delete_mapping(external_port=8000, owner="ONX-Manager-Panel")
+                is True
+            )
             mock_upnp.delete_port_mapping.assert_awaited_once_with(
                 external_port=8000, protocol="TCP"
             )

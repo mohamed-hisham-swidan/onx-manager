@@ -223,6 +223,12 @@ _ERROR_STATUS_MAP: dict[str, int] = {
     "RESTART_STOP_FAILED": 409,
     "DELETE_STOP_NOT_CONFIRMED": 409,
     "DELETE_PROVISIONING_ACTIVE": 409,
+    "DELETE_ARTIFACT_DISPOSITION_REQUIRED": 409,
+    "DELETE_ARTIFACTS_BUSY": 409,
+    "DELETE_ARTIFACTS_PINNED": 409,
+    "DELETE_ARTIFACT_CLEANUP_PENDING": 409,
+    "EXPOSURE_TEARDOWN_PENDING": 409,
+    "UNSUPPORTED_PROXY_RUNTIME": 422,
     "RESTORE_SERVER_ACTIVE": 409,
     "OPERATION_ALREADY_TERMINAL": 409,
     "INVALID_STATE_TRANSITION": 409,
@@ -493,7 +499,7 @@ async def infrastructure_error_handler(request: Request, exc: InfrastructureErro
         code=exc.code,
         detail=jsonable_encoder(safe_details) if safe_details is not None else None,
         request=request,
-        retryable=True,
+        retryable=exc.retryable,
     )
 
 

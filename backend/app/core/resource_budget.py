@@ -229,6 +229,7 @@ class ResourceBudgetService:
         exclude_runtime_id: str | None = None,
         settings: AppSettings | None = None,
         docker_runner: Callable[[list[str]], Awaitable[tuple[int, str]]] | None = None,
+        reconcile: bool = True,
     ) -> HostResourceBudget:
         """Compute current host RAM/CPU budget across active servers, branch runtimes, & tests."""
         cfg = settings or ConfigFactory.global_settings()
@@ -286,7 +287,7 @@ class ResourceBudgetService:
                 )
 
         try:
-            if isinstance(db, AsyncSession):
+            if reconcile and isinstance(db, AsyncSession):
                 try:
                     from app.modules.versioning.infrastructure.branch_runtime_service import (
                         reconcile_stale_branch_runtimes,

@@ -863,7 +863,7 @@ class TestPanelPlayitHttpCommands:
             tunnels=[
                 PlayitTunnelDto(
                     id="tun-panel-existing",
-                    name="onx-panel-existing",
+                    name="onx-panel-default",
                     display_address="existing-panel.at.ply.gg:8000",
                     port_type="tcp",
                     local_ip="127.0.0.1",
@@ -901,7 +901,7 @@ class TestPanelPlayitHttpCommands:
         proc = _mock_playit_subprocess()
         created = PlayitTunnelDto(
             id="tun-del-123",
-            name="onx-panel-del",
+            name="onx-panel-default",
             display_address="del-panel.at.ply.gg:8000",
             port_type="tcp",
             local_ip="127.0.0.1",
@@ -913,7 +913,12 @@ class TestPanelPlayitHttpCommands:
             patch("asyncio.create_subprocess_exec", return_value=proc),
             patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
-                AsyncMock(return_value=PlayitRundataDto("a", "s", "ready", [])),
+                AsyncMock(
+                    side_effect=[
+                        PlayitRundataDto("a", "s", "ready", []),
+                        PlayitRundataDto("a", "s", "ready", [created]),
+                    ]
+                ),
             ),
             patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
@@ -1131,6 +1136,7 @@ class TestPanelPortForwardCommands:
                     status=ExposureStatus.ACTIVE,
                     public_address="http://203.0.113.42:8080",
                     external_port=8080,
+                    upnp_last_result="SUCCEEDED",
                 )
             )
             await uow.commit()
@@ -1145,5 +1151,5 @@ class TestPanelPortForwardCommands:
             assert res.data["method"] == "none"
             assert res.data["status"] == "DISABLED"
             assert res.data["public_address"] is None
-            mock_del.assert_awaited_once_with(8080)
+            mock_del.assert_awaited_once_with(8080, owner="ONX-Manager-Panel")
             assert get_live_settings().panel_bind_host == "127.0.0.1"

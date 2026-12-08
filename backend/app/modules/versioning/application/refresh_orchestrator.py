@@ -67,6 +67,7 @@ from app.core.host_state import HostStateLayout, validate_server_segment
 from app.modules.activity.infrastructure.models import ServerActivityLogModel
 from app.modules.backup.domain.aggregate import BackupAdmissionError, VerifiedBackupReceipt
 from app.modules.plugin.application.commands.reconcile_plugins import reconcile_server_plugins
+from app.modules.versioning.application.edit_preview import EditSelection, preview_server_edit
 from app.modules.versioning.application.refresh_recovery import (
     RefreshStartupReconciler,
 )
@@ -490,6 +491,9 @@ def discover_complement_entries(
     live = _existing_plain_directory(live_dir, "live_dir")
     staging = _existing_plain_directory(staging_dir, "staging_dir")
     superseded = frozenset(_validate_relative_entry(p) for p in superseded_paths if p)
+    blocked_parents = {
+        parent.as_posix() for path in superseded for parent in Path(path).parents
+    }
 
     carried: list[str] = []
     for dirpath, dirnames, filenames in os.walk(live, topdown=True, followlinks=False):
@@ -508,7 +512,7 @@ def discover_complement_entries(
             if relpath in superseded:
                 dirnames.remove(name)
                 continue
-            if not os.path.lexists(staging / relpath):
+            if relpath not in blocked_parents and not os.path.lexists(staging / relpath):
                 carried.append(relpath)
                 dirnames.remove(name)
         for name in filenames:
@@ -1940,6 +1944,7 @@ class LiveRefreshRequest:
     target_lockfile: LockfileV21 | None = None
     force_full_upgrade_path: bool = False
     run_health_gate: bool = True
+    edit_selection: EditSelection | None = None
 
     @property
     def is_full_upgrade(self) -> bool:
@@ -2422,7 +2427,7 @@ class LiveRefreshService:
         segment = validate_server_segment(request.server_id)
         effective_retention = (
             RETENTION_UNTIL_CONFIRM
-            if request.is_full_upgrade
+            if request.is_full_upgrade or request.edit_selection is not None
             else request.retention_policy
         )
         policy, delta = parse_retention_policy(effective_retention)
@@ -2455,6 +2460,15 @@ class LiveRefreshService:
                 )
             runtime = self._require_runtime()
             observed = await asyncio.to_thread(runtime.runtime_liveness)
+            if request.edit_selection is not None:
+                if observed.state == RuntimeState.RUNNING:
+                    raise ConflictError(
+                        "Stop the server and review a fresh edit preview before deploying"
+                    )
+                preview = await preview_server_edit(
+                    self._layout, segment, "deploy", request.target_main_sha
+                )
+                preview.resolve(request.edit_selection)
             if runtime_override is None:
                 await _admit_unknown_runtime(
                     observed,
@@ -2851,6 +2865,20 @@ class LiveRefreshService:
         superseded_paths = await asyncio.to_thread(
             _compute_upgrade_superseded_paths, live, staging, request
         )
+        if request.edit_selection is not None:
+            preview = await preview_server_edit(
+                self._layout, segment, "deploy", effective_target_main_sha
+            )
+            explicit = await run_thread_shielded(
+                partial(preview.overlay, live, staging, request.edit_selection)
+            )
+            superseded_paths.update(explicit)
+            await _recheck_offline(runtime, offline, operation="refresh")
+            _assert_no_session_lock(live)
+            latest = await preview_server_edit(
+                self._layout, segment, "deploy", effective_target_main_sha
+            )
+            latest.resolve(request.edit_selection)
         if on_stage is not None:
             await on_stage("SWAP_LIVE_TREE")
         carried = await _finish_before_cancelling(

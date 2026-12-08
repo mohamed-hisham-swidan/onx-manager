@@ -36,7 +36,10 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.host_state import HostStateLayout, check_not_symlink_or_reparse
-from app.modules.monitoring.infrastructure.rcon_client import AsyncRCONClient
+from app.modules.monitoring.infrastructure.rcon_client import (
+    AsyncRCONClient,
+    RCONDeliveryUnknownError,
+)
 from app.modules.server.application.services.jar_service import generate_rcon_password
 from app.modules.server.infrastructure.models import ServerModel
 from app.modules.server.infrastructure.providers.docker import (
@@ -3183,10 +3186,13 @@ class BranchRuntimeService:
 
         client_factory = self.rcon_client_factory or AsyncRCONClient
         client = client_factory("127.0.0.1", rcon_port, rcon_password)
-        output = ""
         try:
             await client.connect()
             output = await client.send_command(cmd)
+        except RCONDeliveryUnknownError as exc:
+            raise InfrastructureError(
+                exc.operator_message, retryable=False, details={"delivery": "unknown"}
+            ) from exc
         except Exception as exc:
             raise InfrastructureError(
                 "Failed to dispatch RCON command to branch runtime"

@@ -600,7 +600,21 @@ class TestServerPlayitCommands:
         dis = DisableServerExposureHandler(bus)
         panel = SetPanelExposureHandler(bus)
 
-        with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()) as mock_exec:
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()) as mock_exec,
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(return_value=PlayitRundataDto("a", "s", "r", [])),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
+                AsyncMock(side_effect=RuntimeError("offline")),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(return_value=True),
+            ),
+        ):
             r1 = await en.handle(EnableServerExposureCommand(server_id="srv-1"))
             r2 = await en.handle(EnableServerExposureCommand(server_id="srv-2"))
             p_res = await panel.handle(
@@ -692,23 +706,40 @@ class TestServerPlayitCommands:
         en = EnableServerExposureHandler(bus)
         dis = DisableServerExposureHandler(bus)
 
-        created = PlayitTunnelDto(
-            id="tun-srv-mc",
-            name="onx-srv-mc-java",
-            display_address="mc-play.at.ply.gg:25565",
-            port_type="tcp",
-            local_ip="127.0.0.1",
-            local_port=25565,
-        )
+        created_tunnels: list[PlayitTunnelDto] = []
+
+        async def _fake_create(
+            *,
+            secret: str,
+            name: str,
+            local_ip: str,
+            local_port: int,
+            port_type: str,
+            **_extra: object,
+        ) -> PlayitTunnelDto:
+            _ = secret
+            dto = PlayitTunnelDto(
+                id="tun-srv-mc",
+                name=name,
+                display_address="mc-play.at.ply.gg:25565",
+                port_type=port_type,
+                local_ip=local_ip,
+                local_port=local_port,
+            )
+            created_tunnels.append(dto)
+            return dto
+
         with (
             patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
             patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
-                AsyncMock(return_value=PlayitRundataDto("a", "s", "r", [])),
+                AsyncMock(
+                    side_effect=lambda _s: PlayitRundataDto("a", "s", "r", list(created_tunnels))
+                ),
             ),
             patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
-                AsyncMock(return_value=created),
+                AsyncMock(side_effect=_fake_create),
             ),
             patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
@@ -723,7 +754,7 @@ class TestServerPlayitCommands:
             assert r_dis.data["aggregate_status"] == "DISABLED"
             mock_del.assert_awaited_once_with("valid-agent-secret", "tun-srv-mc")
 
-        # Auto-adoption: creation failure -> STARTING/PENDING; reconcile adopts manual tunnel.
+        # Auto-adoption: creation failure -> STARTING/PENDING; reconcile adopts owned tunnel.
         with (
             patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
             patch(
@@ -738,6 +769,7 @@ class TestServerPlayitCommands:
             pending = await en.handle(EnableServerExposureCommand(server_id="srv-adopt"))
             assert pending.data["targets"][0]["status"] == "STARTING"
             assert pending.data["targets"][0]["error_code"] == "PLAYIT_TUNNEL_CREATION_PENDING"
+            adopt_target_id = pending.data["targets"][0]["id"]
 
         discovered = PlayitRundataDto(
             agent_id="a",
@@ -746,7 +778,7 @@ class TestServerPlayitCommands:
             tunnels=[
                 PlayitTunnelDto(
                     id="tun-discovered-99",
-                    name="custom-dash-tunnel",
+                    name=f"onx-route-{adopt_target_id}",
                     display_address="dash-play.at.ply.gg:25566",
                     port_type="tcp",
                     local_ip="127.0.0.1",
@@ -796,14 +828,29 @@ class TestServerPlayitCommands:
             await agent_repo.save(agent)
             await uow.commit()
 
-        tunnel = PlayitTunnelDto(
-            id="tun-stale-123",
-            name="onx-srv-java",
-            display_address="clear-tid.tun.ply.gg",
-            port_type="tcp",
-            local_ip="127.0.0.1",
-            local_port=25565,
-        )
+        created_list: list[PlayitTunnelDto] = []
+
+        async def _create_owned(
+            *,
+            secret: str,
+            name: str,
+            local_ip: str,
+            local_port: int,
+            port_type: str,
+            **_extra: object,
+        ) -> PlayitTunnelDto:
+            _ = secret
+            dto = PlayitTunnelDto(
+                id="tun-stale-123",
+                name=name,
+                display_address="clear-tid.tun.ply.gg",
+                port_type=port_type,
+                local_ip=local_ip,
+                local_port=local_port,
+            )
+            created_list.append(dto)
+            return dto
+
         sup = get_playit_supervisor()
         sup.start = AsyncMock()  # type: ignore[method-assign]
         sup.stop = AsyncMock()  # type: ignore[method-assign]
@@ -811,7 +858,13 @@ class TestServerPlayitCommands:
         with (
             patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
-                AsyncMock(return_value=PlayitRundataDto("a", "s", "r", [tunnel])),
+                AsyncMock(
+                    side_effect=lambda _s: PlayitRundataDto("a", "s", "r", list(created_list))
+                ),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
+                AsyncMock(side_effect=_create_owned),
             ),
             patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",

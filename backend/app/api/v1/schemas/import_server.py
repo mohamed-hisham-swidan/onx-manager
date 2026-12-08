@@ -4,8 +4,8 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.api.v1.schemas.common import BaseResponse
 
-VERSION_PATTERN = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
-IMPORT_ID_PATTERN = re.compile(r"^[0-9a-f]{16}$")
+VERSION_PATTERN = re.compile(r"(?:1|[2-9]\d)\.\d+(?:\.\d+)?")
+IMPORT_ID_PATTERN = re.compile(r"[0-9a-f]{16}")
 
 
 class ScanDirectoryRequest(BaseModel):
@@ -14,7 +14,7 @@ class ScanDirectoryRequest(BaseModel):
     @field_validator("import_id")
     @classmethod
     def validate_import_id(cls, v: str) -> str:
-        if not IMPORT_ID_PATTERN.match(v):
+        if not IMPORT_ID_PATTERN.fullmatch(v):
             raise ValueError(f"Invalid import_id format: {v!r}")
         return v
 
@@ -82,18 +82,18 @@ class ImportServerRequest(BaseModel):
     @field_validator("import_id")
     @classmethod
     def validate_import_id(cls, v: str) -> str:
-        if not IMPORT_ID_PATTERN.match(v):
+        if not IMPORT_ID_PATTERN.fullmatch(v):
             raise ValueError(f"Invalid import_id format: {v!r}")
         return v
 
     name: str = Field(..., min_length=1, max_length=128)
     server_type: str = Field(default="vanilla")
-    minecraft_version: str = Field(default="1.20.4")
+    minecraft_version: str = Field(..., max_length=16)
 
     @field_validator("minecraft_version")
     @classmethod
     def validate_version(cls, v: str) -> str:
-        if not VERSION_PATTERN.match(v):
+        if not VERSION_PATTERN.fullmatch(v):
             raise ValueError(f"Invalid Minecraft version format: {v!r}")
         return v
 
@@ -104,7 +104,7 @@ class ImportServerRequest(BaseModel):
     max_players: int = Field(default=20, ge=1, le=500)
     gamemode: str = Field(default="survival")
     difficulty: str = Field(default="easy")
-    spawn_protection: int = Field(default=16, ge=0)
+    spawn_protection: int = Field(default=16, ge=0, le=1000)
     pvp: bool = True
     enable_command_block: bool = False
     online_mode: bool = True

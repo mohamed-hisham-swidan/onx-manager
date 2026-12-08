@@ -2,9 +2,10 @@ import secrets
 import shutil
 import zipfile
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile
+from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import (
     get_command_bus,
@@ -41,6 +42,7 @@ from app.core.authorization import accessible_server_ids_for_user
 from app.core.command_bus import CommandBus, CommandResult
 from app.core.config import AppSettings
 from app.core.event_bus import EventBus
+from app.core.exceptions import MCSError
 from app.core.persistence.db import database
 from app.core.query_bus import QueryBus
 from app.modules.health.application import GetServerCrashReportsQuery
@@ -172,7 +174,7 @@ def _process_and_scan_zip(
 
     try:
         _safe_extract_zip(zip_path, extracted_dir)
-    except zipfile.BadZipFile as e:
+    except (zipfile.BadZipFile, NotImplementedError) as e:
         raise HTTPException(
             status_code=400, detail=f"Corrupted or invalid zip file: {e}"
         ) from e
@@ -182,13 +184,35 @@ def _process_and_scan_zip(
     effective_dir = get_effective_server_dir(extracted_dir)
 
     try:
-        result = scan_server_directory(str(effective_dir))
-        result["import_id"] = import_id or staging_dir.name
-        return ScanResult(**result)
+        result = _scan_staged_directory(effective_dir, import_id or staging_dir.name)
+        zip_path.unlink()
+        return result
     except (NotADirectoryError, ValueError) as e:
         raise HTTPException(
             status_code=400, detail=f"Failed to scan extracted server: {e}"
         ) from e
+
+
+def _scan_staged_directory(target_dir: Path, import_id: str) -> ScanResult:
+    result = scan_server_directory(str(target_dir), require_launch=True)
+    return ScanResult(**result, import_id=import_id)
+
+
+def _import_staging_directory(import_id: str) -> Path:
+    staging_root = Path(AppSettings().import_staging_dir).resolve()
+    staging_dir = staging_root / import_id
+    if staging_dir.resolve() != staging_dir:
+        raise HTTPException(status_code=400, detail="Invalid import staging directory")
+    if not staging_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Import staging directory not found or expired")
+    return staging_dir
+
+
+def _import_source(staging_dir: Path) -> Path:
+    extracted = staging_dir / "extracted"
+    if extracted.is_symlink() or extracted.is_junction():
+        raise HTTPException(status_code=400, detail="Invalid extracted directory")
+    return get_effective_server_dir(extracted) if extracted.is_dir() else staging_dir
 
 
 @router.post("/scan", response_model=ScanResult)
@@ -196,26 +220,11 @@ async def scan_directory(
     body: ScanDirectoryRequest,
     _current_user: dict = Depends(require_admin_or_owner("server:write")),
 ) -> ScanResult:
-    settings = AppSettings()
-    staging_root = Path(settings.import_staging_dir).resolve()
-    staging_dir = (staging_root / body.import_id).resolve()
-    if not staging_dir.is_relative_to(staging_root) or staging_dir == staging_root:
-        raise HTTPException(status_code=400, detail="Invalid import_id")
-    if not staging_dir.is_dir():
-        raise HTTPException(
-            status_code=404, detail="Import staging directory not found or expired"
-        )
-
-    extracted_dir = staging_dir / "extracted"
-    target_dir = (
-        get_effective_server_dir(extracted_dir)
-        if extracted_dir.is_dir()
-        else staging_dir
-    )
+    staging_dir = _import_staging_directory(body.import_id)
     try:
-        result = scan_server_directory(str(target_dir))
-        result["import_id"] = body.import_id
-        return ScanResult(**result)
+        return await run_in_threadpool(
+            _scan_staged_directory, _import_source(staging_dir), body.import_id
+        )
     except (NotADirectoryError, ValueError) as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -237,7 +246,7 @@ async def upload_and_scan_server_archive(
 
     import_id = secrets.token_hex(8)
     staging_dir = Path(settings.import_staging_dir).resolve() / import_id
-    staging_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir.mkdir(parents=True, mode=0o700)
     zip_path = staging_dir / "upload.zip"
 
     try:
@@ -255,14 +264,14 @@ async def upload_and_scan_server_archive(
                     )
                 f_out.write(chunk)
 
-        return _process_and_scan_zip(zip_path, staging_dir, import_id=import_id)
+        return await run_in_threadpool(_process_and_scan_zip, zip_path, staging_dir, import_id)
 
-    except HTTPException:
+    except (HTTPException, MCSError):
         shutil.rmtree(str(staging_dir), ignore_errors=True)
         raise
     except Exception as exc:
         shutil.rmtree(str(staging_dir), ignore_errors=True)
-        raise HTTPException(status_code=500, detail=f"Failed to process archive: {exc}") from exc
+        raise HTTPException(status_code=500, detail="Failed to process archive") from exc
 
 
 @router.post("/import", response_model=dict, status_code=201)
@@ -271,23 +280,13 @@ async def import_server(
     command_bus: CommandBus = Depends(get_command_bus),
     current_user: dict = Depends(require_admin_or_owner("server:write")),
 ) -> dict:
-    settings = AppSettings()
-    staging_root = Path(settings.import_staging_dir).resolve()
-    staging_dir = (staging_root / body.import_id).resolve()
-    if not staging_dir.is_relative_to(staging_root) or staging_dir == staging_root:
-        raise HTTPException(status_code=400, detail="Invalid import_id")
-    if not staging_dir.is_dir():
-        raise HTTPException(
-            status_code=404, detail="Import staging directory not found or expired"
-        )
-
-    extracted_dir = staging_dir / "extracted"
-    if extracted_dir.is_dir():
-        source_dir = get_effective_server_dir(extracted_dir)
-    elif (staging_dir / "upload.zip").is_file():
+    staging_dir = _import_staging_directory(body.import_id)
+    try:
+        source_dir = _import_source(staging_dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if source_dir == staging_dir and (staging_dir / "upload.zip").is_file():
         source_dir = staging_dir / "upload.zip"
-    else:
-        source_dir = staging_dir
 
     cmd = ImportServerCommand(
         creator_id=current_user.get("user_id"),
@@ -310,6 +309,7 @@ async def import_server(
         view_distance=body.view_distance,
         simulation_distance=body.simulation_distance,
         mode=body.mode,
+        provider=body.provider,
     )
     result = await command_bus.send(cmd)
     return check_command_result(result)
@@ -377,8 +377,16 @@ async def delete_server(
     server_id: str,
     command_bus: CommandBus = Depends(get_command_bus),
     _current_user: dict = Depends(require_admin_or_owner("server:delete")),
+    backup_disposition: Literal["archive", "delete"] | None = Query(default=None),
+    template_disposition: Literal["archive", "delete"] | None = Query(default=None),
 ) -> None:
-    result = await command_bus.send(DeleteServerCommand(server_id=server_id))
+    result = await command_bus.send(
+        DeleteServerCommand(
+            server_id=server_id,
+            backup_disposition=backup_disposition,
+            template_disposition=template_disposition,
+        )
+    )
     check_command_result(result)
 
 

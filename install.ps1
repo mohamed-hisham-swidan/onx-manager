@@ -405,8 +405,9 @@ function Ensure-RuntimeGitignored([string]$RepoRoot) {
 function Test-NodeVersion {
     if (-not (Get-Command node -ErrorAction SilentlyContinue)) { return $false }
     $nodeVer = (& node -v) 2>$null
-    if ($nodeVer -match '^v(\d+)') {
-        return ([int]$Matches[1] -ge 20)
+    if ($nodeVer -match '^v(20|22)\.(\d+)\.\d+$') {
+        return (($Matches[1] -eq '20' -and [int]$Matches[2] -ge 19) -or
+                ($Matches[1] -eq '22' -and [int]$Matches[2] -ge 13))
     }
     return $false
 }
@@ -647,6 +648,9 @@ if ($DryRun) {
     Write-Host "    SHORTCUTS=$DesktopShortcut | $StartMenuShortcut"
     exit 0
 }
+if (Test-Path -LiteralPath (Join-Path $InstallDir '.onx-update\active.json')) {
+    throw 'This installation is managed by onx update; do not reinstall over it.'
+}
 
 Write-Host ""
 Write-Host "  ONX Manager Windows Installer (v0.1.0)" -ForegroundColor White
@@ -659,7 +663,9 @@ $BackendDir = Join-Path $InstallDir 'backend'
 $FrontendDir = Join-Path $InstallDir 'frontend'
 if (-not (Test-Path (Join-Path $BackendDir 'pyproject.toml'))) {
     if (Get-Command git -ErrorAction SilentlyContinue) {
-        $rc = Invoke-ExternalStep -Label "Cloning ONX Manager into $InstallDir" -Command 'git' -Arguments @('clone', '--depth', '1', $RepoUrl, $InstallDir)
+        $cloneArgs = @('clone', '--depth', '1')
+        if ($env:ONX_REPO_BRANCH) { $cloneArgs += @('--branch', $env:ONX_REPO_BRANCH) }
+        $rc = Invoke-ExternalStep -Label "Cloning ONX Manager into $InstallDir" -Command 'git' -Arguments ($cloneArgs + @($RepoUrl, $InstallDir))
         if ($rc -ne 0) { throw "git clone failed." }
     } else {
         $zipUrl = if ($env:ONX_REPO_ZIP_URL) {
@@ -769,7 +775,7 @@ if ($BuildNeeded) {
 
     if (-not (Test-NodeReady)) {
         if (Get-Command npm -ErrorAction SilentlyContinue) {
-            Write-WarnLine "System Node.js is missing or older than 20; provisioning portable Node.js 22 LTS."
+            Write-WarnLine "System Node.js does not meet the 20.19+/22.13+ floor; provisioning portable Node.js 22 LTS."
         } else {
             Write-Step "npm not found; provisioning portable Node.js 22 LTS..."
         }
@@ -919,6 +925,16 @@ if ($rc -ne 0) { throw "alembic upgrade head failed." }
 
 # 5. Create 'onx.cmd' CLI shim and Desktop / Start Menu shortcuts
 Set-InstallStage 7 100
+$UpdateDir = Join-Path $InstallDir '.onx-update'
+New-Item -ItemType Directory -Force -Path $UpdateDir | Out-Null
+$updateInfo = Get-Item -LiteralPath $UpdateDir -Force
+if ($updateInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    throw 'Update state must not be a reparse point.'
+}
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+& icacls.exe $UpdateDir /inheritance:r /grant:r "*${sid}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Could not protect private update state.' }
+New-Item -ItemType File -Force -Path (Join-Path $UpdateDir 'native-v1') | Out-Null
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 $OnxCmdContent = @"
 @echo off

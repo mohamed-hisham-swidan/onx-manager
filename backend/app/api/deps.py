@@ -741,18 +741,11 @@ def require_schedule_permission(permission: str = "settings:write"):
         schedule_id = request.path_params.get("schedule_id")
         target_server_id: str | None = None
         if schedule_id:
-            import json as _json
-
             from app.tasks.scheduler import CronJobModel
 
             row = await db.get(CronJobModel, schedule_id)
-            if row is not None and row.params_json:
-                try:
-                    parsed = _json.loads(row.params_json)
-                    if isinstance(parsed, dict) and parsed.get("server_id"):
-                        target_server_id = str(parsed["server_id"])
-                except Exception:
-                    target_server_id = None
+            if row is not None and row.task_name == "run_backup_task":
+                target_server_id = row.server_id
         else:
             try:
                 body = await request.json()

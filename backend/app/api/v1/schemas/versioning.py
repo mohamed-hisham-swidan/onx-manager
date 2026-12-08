@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.api.v1.schemas.common import BaseResponse
+from app.modules.versioning.application.edit_preview import EditSelection
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
@@ -419,6 +420,7 @@ class RefreshStateResponse(BaseModel):
 class RefreshServerHttpRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    edit_selection: EditSelection
     target_main_sha: str | None = Field(default=None, min_length=1, max_length=64)
     retention_policy: str | int | None = None
     stop_timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
