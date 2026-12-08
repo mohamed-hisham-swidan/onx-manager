@@ -478,12 +478,13 @@ describe("WCAG 2.1 AA Contrast Computation (Real CSS Parser - Task 2)", () => {
       }
     });
 
-    it("enforces textMuted >= 4.5:1 on base surfaces in legacy fallback blocks", () => {
+    it("enforces textMuted >= 4.5:1 on base surfaces including muted in legacy fallback blocks", () => {
       for (const [key, pal] of Object.entries(fallbackPalettes)) {
         const baseSurfaces = [
           { name: "page", hex: pal.page },
           { name: "card", hex: pal.card },
           { name: "elevated", hex: pal.elevated },
+          { name: "muted", hex: pal.muted },
         ];
         for (const surface of baseSurfaces) {
           expect(
@@ -524,6 +525,75 @@ describe("WCAG 2.1 AA Contrast Computation (Real CSS Parser - Task 2)", () => {
       const rootTokens = parseCssBlock(cssContent, ":root");
       expect(rootTokens["--bg-canvas"]).toBe("var(--surface-page)");
       expect(rootTokens["--bg-surface"]).toBe("var(--surface-card)");
+    });
+  });
+
+  describe("Wave 2b Hardening: Hover/Active States, Accent Overrides, Danger Solid & Checkbox", () => {
+    it("enforces accent hover and active button states >= 4.5:1 across all 12 skin/mode palettes", () => {
+      for (const [key, pattern] of Object.entries(SELECTOR_PATTERNS)) {
+        const raw = parseCssBlock(cssContent, pattern);
+        const contrastText = raw["--accent-contrast-text"];
+        expect(
+          calculateContrastRatio(contrastText, raw["--accent-hover"]),
+          `${key} accent-hover`,
+        ).toBeGreaterThanOrEqual(4.5);
+        expect(
+          calculateContrastRatio(contrastText, raw["--accent-active"]),
+          `${key} accent-active`,
+        ).toBeGreaterThanOrEqual(4.5);
+        expect(
+          calculateContrastRatio(raw["--text-accent"], raw["--surface-card"]),
+          `${key} text-accent on card`,
+        ).toBeGreaterThanOrEqual(4.5);
+        expect(
+          calculateContrastRatio(raw["--status-info"], raw["--surface-card"]),
+          `${key} status-info on card`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    });
+
+    it("enforces all 6 accent overrides meet >= 4.5:1 button states and >= 3.0:1 focus rings in light & dark", () => {
+      for (const accent of ["blue", "emerald", "violet", "amber", "rose", "cyan"]) {
+        const basePattern = `\\[data-skin\\]\\.dark\\[data-accent="${accent}"\\]`;
+        const darkPattern = `:root\\[data-skin\\]\\[data-mode="dark"\\]\\[data-accent="${accent}"\\]`;
+        const base = parseCssBlock(cssContent, basePattern);
+        const dark = parseCssBlock(cssContent, darkPattern);
+
+        const ink = base["--accent-contrast-text"];
+        expect(calculateContrastRatio(ink, base["--accent-primary"]), `${accent} primary`).toBeGreaterThanOrEqual(4.5);
+        expect(calculateContrastRatio(ink, base["--accent-hover"]), `${accent} hover`).toBeGreaterThanOrEqual(4.5);
+        expect(calculateContrastRatio(ink, base["--accent-active"]), `${accent} active`).toBeGreaterThanOrEqual(4.5);
+        expect(calculateContrastRatio(base["--border-focus"], "#ffffff"), `${accent} light focus`).toBeGreaterThanOrEqual(3.0);
+        expect(calculateContrastRatio(base["--text-accent"], "#ffffff"), `${accent} light text-accent`).toBeGreaterThanOrEqual(4.5);
+        expect(calculateContrastRatio(dark["--border-focus"], "#241e2a"), `${accent} dark focus`).toBeGreaterThanOrEqual(3.0);
+        expect(calculateContrastRatio(dark["--text-accent"], "#241e2a"), `${accent} dark text-accent`).toBeGreaterThanOrEqual(4.5);
+      }
+    });
+
+    it("enforces danger solid button white ink >= 4.5:1 in both :root and .dark", () => {
+      for (const [key, pattern] of Object.entries(FALLBACK_SELECTOR_PATTERNS)) {
+        const raw = parseCssBlock(cssContent, pattern);
+        expect(
+          calculateContrastRatio("#ffffff", raw["--status-danger-solid"]),
+          `${key} danger-solid white ink`,
+        ).toBeGreaterThanOrEqual(4.5);
+        expect(
+          calculateContrastRatio("#ffffff", raw["--status-danger-solid-hover"]),
+          `${key} danger-solid-hover white ink`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    });
+
+    it("derives status-info tint/border via color-mix and uses accessible checkbox border & radius token", () => {
+      const rootTokens = parseCssBlock(cssContent, ":root");
+      expect(rootTokens["--status-info-bg"]).toContain("color-mix(");
+      expect(rootTokens["--status-info-border"]).toContain("color-mix(");
+
+      const checkboxBlock = parseCssBlock(cssContent, "\\.onx-checkbox");
+      expect(checkboxBlock["border-radius"]).toBe("var(--radius-sm)");
+
+      const lightCheckbox = parseCssBlock(cssContent, '\\[data-mode="light"\\]\\s*\\.onx-checkbox');
+      expect(lightCheckbox["border-color"]).toBe("var(--border-default)");
     });
   });
 });

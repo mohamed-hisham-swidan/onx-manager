@@ -83,6 +83,7 @@ export interface ThemeSkinDefinition {
   elevatedColor: string;
   borderColor: string;
   accentColor: string;
+  lightAccentColor: string;
   badgeColor: string;
 }
 
@@ -99,6 +100,7 @@ export const THEME_SKINS: ThemeSkinDefinition[] = [
     elevatedColor: "rgb(23, 27, 41)",
     borderColor: "rgb(100, 116, 139)",
     accentColor: "rgb(37, 99, 235)",
+    lightAccentColor: "rgb(37, 99, 235)",
     badgeColor: "rgb(59, 130, 246)",
   },
   {
@@ -113,6 +115,7 @@ export const THEME_SKINS: ThemeSkinDefinition[] = [
     elevatedColor: "rgb(24, 35, 56)",
     borderColor: "rgb(95, 121, 158)",
     accentColor: "rgb(56, 189, 248)",
+    lightAccentColor: "rgb(3, 105, 161)",
     badgeColor: "rgb(2, 132, 199)",
   },
   {
@@ -127,6 +130,7 @@ export const THEME_SKINS: ThemeSkinDefinition[] = [
     elevatedColor: "rgb(26, 30, 30)",
     borderColor: "rgb(102, 117, 111)",
     accentColor: "rgb(79, 168, 155)",
+    lightAccentColor: "rgb(47, 125, 115)",
     badgeColor: "rgb(67, 143, 132)",
   },
   {
@@ -141,6 +145,7 @@ export const THEME_SKINS: ThemeSkinDefinition[] = [
     elevatedColor: "rgb(29, 32, 51)",
     borderColor: "rgb(107, 117, 158)",
     accentColor: "rgb(129, 140, 248)",
+    lightAccentColor: "rgb(109, 40, 217)",
     badgeColor: "rgb(99, 102, 241)",
   },
   {
@@ -155,6 +160,7 @@ export const THEME_SKINS: ThemeSkinDefinition[] = [
     elevatedColor: "rgb(30, 30, 36)",
     borderColor: "rgb(100, 116, 139)",
     accentColor: "rgb(203, 213, 225)",
+    lightAccentColor: "rgb(51, 65, 85)",
     badgeColor: "rgb(148, 163, 184)",
   },
   {
@@ -169,6 +175,7 @@ export const THEME_SKINS: ThemeSkinDefinition[] = [
     elevatedColor: "rgb(30, 26, 34)",
     borderColor: "rgb(114, 102, 115)",
     accentColor: "rgb(199, 125, 137)",
+    lightAccentColor: "rgb(168, 62, 80)",
     badgeColor: "rgb(181, 107, 120)",
   },
 ];

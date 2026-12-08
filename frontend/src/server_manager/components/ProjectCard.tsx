@@ -41,7 +41,7 @@ export function ProjectCard({
       return (
         <span
           key={`loader-${loader}`}
-          className="inline-flex shrink-0 items-center gap-1 rounded-[4px] bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-text-secondary"
+          className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-text-secondary"
         >
           <Icon name={display.icon} size={11} className="shrink-0 text-text-muted" />
           <span>{display.label}</span>
@@ -51,7 +51,7 @@ export function ProjectCard({
     ...envs.map((env) => (
       <span
         key={`env-${env}`}
-        className="inline-flex shrink-0 items-center gap-1 rounded-[4px] bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-text-muted"
+        className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-text-muted"
       >
         <Icon name="globe" size={11} className="shrink-0 text-text-muted" />
         <span>{env}</span>
@@ -60,7 +60,7 @@ export function ProjectCard({
     ...categories.map((category) => (
       <span
         key={`cat-${category}`}
-        className="shrink-0 rounded-[4px] bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-text-muted"
+        className="shrink-0 rounded-sm bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-text-muted"
       >
         {category}
       </span>
@@ -151,7 +151,7 @@ export function ProjectCard({
                 to={detailPath}
                 onClick={(e) => e.stopPropagation()}
                 aria-label={`${hiddenPillCount} more tags`}
-                className="shrink-0 rounded-[4px] bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-text-muted hover:text-text-primary hover:bg-surface-hover transition-colors"
+                className="shrink-0 rounded-sm bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-text-muted hover:text-text-primary hover:bg-surface-hover transition-colors"
               >
                 +{hiddenPillCount}
               </Link>
@@ -252,7 +252,7 @@ export function ProjectCard({
               to={detailPath}
               onClick={(e) => e.stopPropagation()}
               aria-label={`${hiddenPillCount} more tags`}
-              className="shrink-0 rounded-[4px] bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-text-muted hover:text-text-primary hover:bg-surface-hover transition-colors"
+              className="shrink-0 rounded-sm bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-text-muted hover:text-text-primary hover:bg-surface-hover transition-colors"
             >
               +{hiddenPillCount}
             </Link>

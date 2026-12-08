@@ -759,7 +759,7 @@ export function ServerExposurePage() {
               type="button"
               onClick={handleConfirmDisable}
               disabled={isSettingExposureState}
-              className="px-4 py-2 rounded-lg bg-status-danger bg-red-600 hover:bg-red-700 text-text-inverse text-xs font-medium transition-colors disabled:opacity-50 shadow-sm"
+              className="px-4 py-2 rounded-lg bg-status-danger-solid hover:bg-status-danger-solid-hover text-white text-xs font-medium transition-colors disabled:opacity-50 shadow-sm"
             >
               {isSettingExposureState ? "Disabling..." : "Confirm Disable"}
             </button>

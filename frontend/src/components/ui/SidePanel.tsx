@@ -117,7 +117,7 @@ export function SidePanel({
         onClick={() => {
           if (closeOnBackdrop && !disableClose) onClose();
         }}
-        className="fixed inset-x-0 top-14 bottom-0 z-30 bg-black/50 backdrop-blur-xs lg:hidden"
+        className="fixed inset-x-0 top-14 bottom-0 z-30 bg-surface-overlay backdrop-blur-xs lg:hidden"
       />
       <aside
         role="complementary"

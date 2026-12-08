@@ -19,7 +19,7 @@ const variantStyles: Record<NonNullable<ButtonProps["variant"]>, string> = {
   ghost:
     "bg-transparent text-text-secondary hover:bg-surface-hover hover:text-text-primary border-transparent",
   danger:
-    "bg-status-danger text-white hover:opacity-90 active:opacity-100 border-transparent shadow-xs",
+    "bg-status-danger-solid text-white hover:bg-status-danger-solid-hover active:bg-status-danger-solid-hover border-transparent shadow-xs",
 };
 
 const sizeStyles: Record<NonNullable<ButtonProps["size"]>, string> = {

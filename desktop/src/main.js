@@ -37,6 +37,13 @@ const {
   validateLauncherSender,
   validatePanelSender,
 } = require("./securityPolicy");
+const {
+  configureDesktopIdentity,
+  resolveBrandIconPath,
+} = require("./windowIcon");
+
+// Configure desktop identity before app.whenReady() for Linux/Wayland taskbar icon matching.
+configureDesktopIdentity(app, process.platform);
 
 // Disable unused heavy background features to keep memory footprint lean.
 app.commandLine.appendSwitch("disable-features", "HardwareMediaKeyHandling");
@@ -61,26 +68,28 @@ function getStorePath() {
 }
 
 function getBrandIconPath(relativePath = null) {
-  const target = relativePath || (process.platform === "win32" ? "icon.ico" : "icon.png");
-  const candidateDirs = [];
-  if (app.isPackaged && process.resourcesPath) {
-    candidateDirs.push(path.join(process.resourcesPath, "app.asar.unpacked", "assets"));
-  }
-  candidateDirs.push(path.resolve(__dirname, "..", "assets"));
-
-  for (const assetsDir of candidateDirs) {
-    const preferred = path.join(assetsDir, target);
-    if (fs.existsSync(preferred)) {
-      return preferred;
-    }
-  }
-  return path.join(candidateDirs[candidateDirs.length - 1], "icon.png");
+  return resolveBrandIconPath({
+    relativePath,
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    assetsDir: path.resolve(__dirname, "..", "assets"),
+    existsSync: fs.existsSync,
+  });
 }
 
 function getWindowIcon() {
   const iconPath = getBrandIconPath();
   const windowIcon = nativeImage.createFromPath(iconPath);
   return windowIcon.isEmpty() ? iconPath : windowIcon;
+}
+
+function applyWindowIcon(win) {
+  if (!win || win.isDestroyed() || typeof win.setIcon !== "function") return;
+  const icon = getWindowIcon();
+  if (icon && typeof icon !== "string" && !icon.isEmpty()) {
+    win.setIcon(icon);
+  }
 }
 
 function configureSessionSecurity(ses) {
@@ -175,7 +184,7 @@ function createLauncherWindow() {
     title: "ONX Manager",
     icon: getWindowIcon(),
     autoHideMenuBar: true,
-    backgroundColor: "#0b0e14",
+    backgroundColor: "#08090e",
     show: false,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
@@ -192,6 +201,7 @@ function createLauncherWindow() {
   if (typeof launcherWindow.removeMenu === "function") {
     launcherWindow.removeMenu();
   }
+  applyWindowIcon(launcherWindow);
 
   attachSharedWindowShortcuts(launcherWindow);
 
@@ -251,7 +261,7 @@ function loadCandidatePanelWindow({ mode, url, label, partition, signal, gen }) 
       title: label ? `ONX Manager — ${label}` : "ONX Manager",
       icon: getWindowIcon(),
       autoHideMenuBar: true,
-      backgroundColor: "#0b0e14",
+      backgroundColor: "#08090e",
       show: false,
       webPreferences: {
         preload: path.join(__dirname, "panelPreload.js"),
@@ -268,6 +278,7 @@ function loadCandidatePanelWindow({ mode, url, label, partition, signal, gen }) 
     if (typeof candidateWin.removeMenu === "function") {
       candidateWin.removeMenu();
     }
+    applyWindowIcon(candidateWin);
 
     attachSharedWindowShortcuts(candidateWin);
 
@@ -724,9 +735,7 @@ if (!gotSingleInstanceLock) {
   });
 
   app.whenReady().then(async () => {
-    if (process.platform === "linux" && typeof app.setDesktopName === "function") {
-      app.setDesktopName("onx-manager.desktop");
-    }
+    configureDesktopIdentity(app, process.platform);
     backendManager = new LocalBackendManager({
       onStatusChange: (snap) => {
         const current = coordinator.getActiveTarget();

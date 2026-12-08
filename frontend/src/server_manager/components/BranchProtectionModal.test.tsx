@@ -360,7 +360,7 @@ describe("BranchProtectionModal Component", () => {
       expect(screen.getByRole("dialog", { name: "Branch Protection Policy" })).toBeInTheDocument();
     });
 
-    const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60");
+    const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay");
     expect(backdrop).toBeInTheDocument();
     fireEvent.click(backdrop!);
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -397,7 +397,7 @@ describe("BranchProtectionModal Component", () => {
 
     await user.click(screen.getByRole("button", { name: /Apply Protection/i }));
 
-    const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60");
+    const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay");
     expect(backdrop).toBeInTheDocument();
     fireEvent.click(backdrop!);
     expect(onClose).not.toHaveBeenCalled();

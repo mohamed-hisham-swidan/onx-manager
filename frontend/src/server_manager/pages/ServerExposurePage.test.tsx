@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor, act, cleanup } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act, cleanup, within } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerExposurePage } from "./ServerExposurePage";
@@ -1049,7 +1049,7 @@ describe("ServerExposurePage", () => {
       const dialog = screen.getByRole("dialog");
       expect(dialog).toBeInTheDocument();
 
-      const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60")!;
+      const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay")!;
       expect(backdrop).toBeInTheDocument();
       fireEvent.click(backdrop);
       expect(screen.getByRole("dialog")).toBeInTheDocument();
@@ -1067,7 +1067,7 @@ describe("ServerExposurePage", () => {
       await renderActiveAndOpenModal();
 
       const dialog = screen.getByRole("dialog");
-      const confirmBtn = dialog.querySelector("button.bg-red-600") as HTMLButtonElement;
+      const confirmBtn = within(dialog).getByRole("button", { name: /Confirm Disable/i });
       const cancelBtn = screen.getByRole("button", { name: "Cancel" });
 
       fireEvent.click(confirmBtn);

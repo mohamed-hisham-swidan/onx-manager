@@ -251,4 +251,20 @@ describe("SetupPage", () => {
     fireEvent.click(goToLoginBtn);
     expect(await screen.findByTestId("login-page")).toBeInTheDocument();
   });
+
+  it("10. Updates local access-mode summary cleanly when switching to GLOBAL and sets disclosure ARIA", () => {
+    renderSetupPage(LOCAL_STATUS);
+    const toggle = screen.getByRole("button", { name: /Network access options/i });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveAttribute("aria-controls", "setup-access-options");
+    expect(screen.getByText(/default for personal desktop/i)).toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("radiogroup", { name: /Access Mode/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByDisplayValue("GLOBAL"));
+    expect(screen.queryByText(/default for personal desktop/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/Not an official Minecraft product/i)).toBeInTheDocument();
+  });
 });

@@ -102,7 +102,7 @@ describe("EditPublicAddressModal Component", () => {
       />
     );
 
-    const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60");
+    const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay");
     expect(backdrop).toBeInTheDocument();
     fireEvent.click(backdrop!);
     expect(onClose).not.toHaveBeenCalled();
@@ -120,7 +120,7 @@ describe("EditPublicAddressModal Component", () => {
       />
     );
 
-    const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60");
+    const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay");
     expect(backdrop).toBeInTheDocument();
     fireEvent.click(backdrop!);
     expect(onClose).not.toHaveBeenCalled();

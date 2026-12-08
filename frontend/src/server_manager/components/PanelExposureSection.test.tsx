@@ -705,7 +705,7 @@ describe("PanelExposureSection Component", () => {
       const dialog = screen.getByRole("dialog");
       expect(dialog).toBeInTheDocument();
 
-      const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60")!;
+      const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay")!;
       expect(backdrop).toBeInTheDocument();
       fireEvent.click(backdrop);
       expect(screen.getByRole("dialog")).toBeInTheDocument();

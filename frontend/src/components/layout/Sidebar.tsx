@@ -112,7 +112,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ serverContext }) => {
       {/* Mobile backdrop */}
       {mobileSidebarOpen && (
         <div
-          className="fixed inset-0 z-30 bg-black/60 backdrop-blur-xs lg:hidden"
+          className="fixed inset-0 z-30 bg-surface-overlay backdrop-blur-xs lg:hidden"
           onClick={() => setMobileSidebarOpen(false)}
           aria-hidden="true"
         />

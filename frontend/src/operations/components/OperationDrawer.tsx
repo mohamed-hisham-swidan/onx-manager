@@ -230,7 +230,7 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
       <div
         aria-hidden="true"
         onClick={handleClose}
-        className="fixed inset-x-0 top-14 bottom-0 z-40 bg-black/50 backdrop-blur-xs lg:hidden"
+        className="fixed inset-x-0 top-14 bottom-0 z-40 bg-surface-overlay backdrop-blur-xs lg:hidden"
       />
       <aside
         ref={drawerRef}

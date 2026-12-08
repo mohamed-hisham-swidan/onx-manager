@@ -111,7 +111,7 @@ export function ConfirmDialog({
 
   const confirmColors =
     variant === "danger"
-      ? "bg-status-danger hover:opacity-90 text-text-inverse"
+      ? "bg-status-danger-solid hover:bg-status-danger-solid-hover text-white"
       : variant === "warning"
       ? "bg-status-warning hover:opacity-90 text-text-inverse"
       : "bg-accent-primary hover:bg-accent-hover text-accent-contrast-text";
@@ -123,7 +123,7 @@ export function ConfirmDialog({
       onMouseDown={(e) => e.stopPropagation()}
     >
       <div
-        className="absolute inset-0 bg-black/60 backdrop-blur-xs"
+        className="absolute inset-0 bg-surface-overlay backdrop-blur-xs"
         onClick={isPending ? undefined : onCancel}
         aria-hidden="true"
       />

@@ -54,7 +54,7 @@ describe("Modal Primitive", () => {
         <div>Content</div>
       </Modal>
     );
-    const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60");
+    const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay");
     expect(backdrop).toBeInTheDocument();
     fireEvent.click(backdrop!);
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -67,7 +67,7 @@ describe("Modal Primitive", () => {
         <div>Content</div>
       </Modal>
     );
-    const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60");
+    const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay");
     expect(backdrop).toBeInTheDocument();
     fireEvent.click(backdrop!);
     expect(onClose).not.toHaveBeenCalled();
@@ -468,7 +468,7 @@ describe("Modal Primitive", () => {
       expect(closeBtn).toBeDisabled();
       fireEvent.click(closeBtn);
       fireEvent.keyDown(window, { key: "Escape" });
-      const backdrop = document.querySelector(".fixed.inset-0.bg-black\\/60");
+      const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay");
       fireEvent.click(backdrop!);
       expect(onClose).not.toHaveBeenCalled();
     });

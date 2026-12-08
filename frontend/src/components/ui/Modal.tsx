@@ -142,7 +142,7 @@ export const Modal: React.FC<ModalProps> = ({
     >
       {/* Backdrop */}
       <div
-        className="fixed inset-0 bg-black/60 backdrop-blur-xs transition-opacity"
+        className="fixed inset-0 bg-surface-overlay backdrop-blur-xs transition-opacity"
         onClick={canDismissBackdrop ? onClose : undefined}
         aria-hidden="true"
       />

@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { useUIStore } from "@/stores/uiStore";
 import { Icon } from "@/components/ui/Icon";
 import { Button } from "@/components/ui/Button";
@@ -10,12 +11,12 @@ interface AccentDefinition {
 }
 
 const ACCENT_PRESET_OPTIONS: AccentDefinition[] = [
-  { id: "blue", name: "Blue", colorRgb: "rgb(59, 130, 246)" },
-  { id: "emerald", name: "Emerald", colorRgb: "rgb(16, 185, 129)" },
-  { id: "violet", name: "Violet", colorRgb: "rgb(139, 92, 246)" },
-  { id: "amber", name: "Amber", colorRgb: "rgb(245, 158, 11)" },
-  { id: "rose", name: "Rose", colorRgb: "rgb(244, 63, 94)" },
-  { id: "cyan", name: "Cyan", colorRgb: "rgb(6, 182, 212)" },
+  { id: "blue", name: "Blue", colorRgb: "rgb(37, 99, 235)" },
+  { id: "emerald", name: "Emerald", colorRgb: "rgb(4, 120, 87)" },
+  { id: "violet", name: "Violet", colorRgb: "rgb(109, 40, 217)" },
+  { id: "amber", name: "Amber", colorRgb: "rgb(180, 83, 9)" },
+  { id: "rose", name: "Rose", colorRgb: "rgb(190, 18, 60)" },
+  { id: "cyan", name: "Cyan", colorRgb: "rgb(14, 116, 144)" },
 ];
 
 const CRISP_SKIN_TAGS: Record<string, string> = {
@@ -37,13 +38,25 @@ export function AppearanceSettingsSection() {
   const setAccent = useUIStore((s) => s.setAccent);
   const setCornerStyle = useUIStore((s) => s.setCornerStyle);
 
+  const roundedRadioRef = useRef<HTMLButtonElement>(null);
+  const sharpRadioRef = useRef<HTMLButtonElement>(null);
+
   const activeSkinMeta = THEME_SKINS.find((s) => s.id === skin) ?? THEME_SKINS[0];
   const skinDefaultColor =
-    theme === "light" && skin === "amber" ? "rgb(51, 65, 85)" : activeSkinMeta.accentColor;
+    theme === "light" ? activeSkinMeta.lightAccentColor : activeSkinMeta.accentColor;
   const accentOptions: AccentDefinition[] = [
     { id: "theme", name: "Skin Default", colorRgb: skinDefaultColor },
     ...ACCENT_PRESET_OPTIONS,
   ];
+
+  const handleCornerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === "ArrowRight" || e.key === "ArrowDown" || e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const next = cornerStyle === "rounded" ? "sharp" : "rounded";
+      setCornerStyle(next);
+      (next === "sharp" ? sharpRadioRef : roundedRadioRef).current?.focus();
+    }
+  };
 
   const handleResetToDefaults = () => {
     setTheme("dark");
@@ -85,6 +98,7 @@ export function AppearanceSettingsSection() {
           <div className="grid grid-cols-2 gap-3">
             <button
               type="button"
+              aria-pressed={theme === "dark"}
               onClick={() => setTheme("dark")}
               className={`text-left rounded-xl border p-3 transition-all cursor-pointer ${
                 theme === "dark"
@@ -101,17 +115,23 @@ export function AppearanceSettingsSection() {
                   <Icon name="check" size={14} className="text-text-accent" />
                 )}
               </div>
-              <div className="rounded-lg p-2 space-y-1.5" style={{ backgroundColor: "rgb(15, 23, 42)" }}>
+              <div
+                data-skin={skin}
+                data-mode="dark"
+                data-accent={accent}
+                className="dark rounded-lg border border-border-subtle bg-surface-page p-2 space-y-1.5"
+              >
                 <div className="flex items-center justify-between">
-                  <div className="h-1.5 w-8 rounded-xs" style={{ backgroundColor: "rgb(71, 85, 105)" }} />
-                  <div className="h-1.5 w-4 rounded-xs" style={{ backgroundColor: "rgb(59, 130, 246)" }} />
+                  <div className="h-1.5 w-8 rounded-xs bg-text-muted/60" />
+                  <div className="h-1.5 w-4 rounded-xs bg-accent-primary" />
                 </div>
-                <div className="h-6 rounded-xs" style={{ backgroundColor: "rgb(30, 41, 59)" }} />
+                <div className="h-6 rounded-xs bg-surface-card border border-border-subtle" />
               </div>
             </button>
 
             <button
               type="button"
+              aria-pressed={theme === "light"}
               onClick={() => setTheme("light")}
               className={`text-left rounded-xl border p-3 transition-all cursor-pointer ${
                 theme === "light"
@@ -128,12 +148,17 @@ export function AppearanceSettingsSection() {
                   <Icon name="check" size={14} className="text-text-accent" />
                 )}
               </div>
-              <div className="rounded-lg p-2 space-y-1.5" style={{ backgroundColor: "rgb(226, 232, 240)" }}>
+              <div
+                data-skin={skin}
+                data-mode="light"
+                data-accent={accent}
+                className="rounded-lg border border-border-subtle bg-surface-page p-2 space-y-1.5"
+              >
                 <div className="flex items-center justify-between">
-                  <div className="h-1.5 w-8 rounded-xs" style={{ backgroundColor: "rgb(148, 163, 184)" }} />
-                  <div className="h-1.5 w-4 rounded-xs" style={{ backgroundColor: "rgb(37, 99, 235)" }} />
+                  <div className="h-1.5 w-8 rounded-xs bg-text-muted/60" />
+                  <div className="h-1.5 w-4 rounded-xs bg-accent-primary" />
                 </div>
-                <div className="h-6 rounded-xs" style={{ backgroundColor: "rgb(248, 250, 252)" }} />
+                <div className="h-6 rounded-xs bg-surface-card border border-border-subtle" />
               </div>
             </button>
           </div>
@@ -151,9 +176,12 @@ export function AppearanceSettingsSection() {
 
           <div className="grid grid-cols-2 gap-3" role="radiogroup" aria-label="Corner style">
             <button
+              ref={roundedRadioRef}
               type="button"
               role="radio"
               aria-checked={cornerStyle === "rounded"}
+              tabIndex={cornerStyle === "rounded" ? 0 : -1}
+              onKeyDown={handleCornerKeyDown}
               onClick={() => setCornerStyle("rounded")}
               className={`text-left rounded-xl border p-3 transition-all cursor-pointer ${
                 cornerStyle === "rounded"
@@ -177,9 +205,12 @@ export function AppearanceSettingsSection() {
             </button>
 
             <button
+              ref={sharpRadioRef}
               type="button"
               role="radio"
               aria-checked={cornerStyle === "sharp"}
+              tabIndex={cornerStyle === "sharp" ? 0 : -1}
+              onKeyDown={handleCornerKeyDown}
               onClick={() => setCornerStyle("sharp")}
               className={`text-left rounded-xl border p-3 transition-all cursor-pointer ${
                 cornerStyle === "sharp"
@@ -222,6 +253,7 @@ export function AppearanceSettingsSection() {
               <button
                 key={s.id}
                 type="button"
+                aria-pressed={isSelected}
                 onClick={() => setSkin(s.id)}
                 className={`text-left rounded-xl border p-3.5 transition-all cursor-pointer flex flex-col justify-between ${
                   isSelected
@@ -238,18 +270,20 @@ export function AppearanceSettingsSection() {
                 </div>
 
                 <div
-                  className="rounded-lg p-2 space-y-1.5 border"
-                  style={{ backgroundColor: s.canvasColor, borderColor: s.borderColor }}
+                  data-skin={s.id}
+                  data-mode={theme}
+                  data-accent="theme"
+                  className={`${theme === "dark" ? "dark " : ""}rounded-lg p-2 space-y-1.5 border border-border-subtle bg-surface-page`}
                 >
-                  <div className="flex items-center justify-between pb-1 border-b" style={{ borderColor: s.borderColor }}>
-                    <div className="w-2 h-2 rounded-full" style={{ backgroundColor: s.accentColor }} />
-                    <div className="h-1.5 w-6 rounded-xs" style={{ backgroundColor: s.accentColor }} />
+                  <div className="flex items-center justify-between pb-1 border-b border-border-subtle">
+                    <div className="w-2 h-2 rounded-full bg-accent-primary" />
+                    <div className="h-1.5 w-6 rounded-xs bg-accent-primary" />
                   </div>
                   <div className="flex gap-1.5">
-                    <div className="w-1/4 h-8 rounded-xs" style={{ backgroundColor: s.surfaceColor }} />
+                    <div className="w-1/4 h-8 rounded-xs bg-surface-card" />
                     <div className="w-3/4 space-y-1">
-                      <div className="h-3.5 rounded-xs" style={{ backgroundColor: s.surfaceColor }} />
-                      <div className="h-3.5 rounded-xs" style={{ backgroundColor: s.elevatedColor }} />
+                      <div className="h-3.5 rounded-xs bg-surface-card" />
+                      <div className="h-3.5 rounded-xs bg-surface-elevated" />
                     </div>
                   </div>
                 </div>
