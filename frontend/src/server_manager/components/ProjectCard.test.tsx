@@ -79,8 +79,15 @@ describe("ProjectCard", () => {
 
   it("links to the project detail page preserving search params", () => {
     renderCard(mockProject, new URLSearchParams("q=essentials&type=plugin"));
-    const link = screen.getByRole("link", { name: /EssentialsX/ });
-    expect(link).toHaveAttribute("href", "/marketplace/essentialsx?q=essentials&type=plugin");
+    const links = screen.getAllByRole("link", { name: /EssentialsX/ });
+    expect(links).toHaveLength(2);
+    for (const link of links) {
+      expect(link).toHaveAttribute("href", "/marketplace/essentialsx?q=essentials&type=plugin");
+    }
+    expect(screen.getByRole("link", { name: "View EssentialsX details" })).toHaveAttribute(
+      "href",
+      "/marketplace/essentialsx?q=essentials&type=plugin",
+    );
   });
 
   it("shows Installed badge and Reinstall button when isInstalled is true", () => {

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ProjectVersionsList } from "./ProjectVersionsList";
@@ -184,7 +184,7 @@ describe("ProjectVersionsList", () => {
     expect(screen.getByTestId("project-versions-loading")).toBeInTheDocument();
   });
 
-  it("passes the page offset to the versions hook via the URL page param", () => {
+  it("uses local pagination state and ignores the URL page param", () => {
     vi.mocked(useMarketplaceProjectVersions).mockReturnValue({
       data: {
         project_id: "proj-1",
@@ -200,6 +200,8 @@ describe("ProjectVersionsList", () => {
 
     renderList("proj-1", "/?page=2");
 
+    expect(vi.mocked(useMarketplaceProjectVersions)).toHaveBeenLastCalledWith("proj-1", { offset: 0 });
+    fireEvent.click(screen.getByRole("button", { name: "Page 2" }));
     expect(vi.mocked(useMarketplaceProjectVersions)).toHaveBeenLastCalledWith("proj-1", { offset: 20 });
   });
 
@@ -217,14 +219,20 @@ describe("ProjectVersionsList", () => {
       error: null,
     } as unknown as ReturnType<typeof useMarketplaceProjectVersions>);
 
-    renderList("proj-1", "/?page=2");
+    renderList("proj-1");
+
+    expect(screen.getByRole("button", { name: "Page 1", current: "page" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Previous page" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Next page" })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Page 2" }));
 
     expect(screen.getByRole("button", { name: "Page 2", current: "page" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Previous page" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
   });
 
-  it("normalizes an out-of-range page param to the last page", async () => {
+  it("resets local pagination to page 1 when projectId changes", () => {
     vi.mocked(useMarketplaceProjectVersions).mockReturnValue({
       data: {
         project_id: "proj-1",
@@ -238,11 +246,29 @@ describe("ProjectVersionsList", () => {
       error: null,
     } as unknown as ReturnType<typeof useMarketplaceProjectVersions>);
 
-    renderList("proj-1", "/?page=99");
+    const qc = new QueryClient();
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/?page=99"]}>
+          <ProjectVersionsList projectId="proj-1" />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
 
-    await waitFor(() => {
-      expect(vi.mocked(useMarketplaceProjectVersions)).toHaveBeenLastCalledWith("proj-1", { offset: 20 });
-    });
+    expect(vi.mocked(useMarketplaceProjectVersions)).toHaveBeenLastCalledWith("proj-1", { offset: 0 });
+    fireEvent.click(screen.getByRole("button", { name: "Page 2" }));
+    expect(vi.mocked(useMarketplaceProjectVersions)).toHaveBeenLastCalledWith("proj-1", { offset: 20 });
+
+    rerender(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/?page=99"]}>
+          <ProjectVersionsList projectId="proj-2" />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(vi.mocked(useMarketplaceProjectVersions)).toHaveBeenLastCalledWith("proj-2", { offset: 0 });
+    expect(screen.getByRole("button", { name: "Page 1", current: "page" })).toBeInTheDocument();
   });
 
   it("groups many raw game_versions into accurate contiguous release pills and collapses snapshots", () => {
