@@ -8,6 +8,7 @@ export type SettingsTabId =
   | "integrations"
   | "access"
   | "users"
+  | "sessions"
   | "api-keys";
 
 export interface SettingsNavItem {
@@ -35,6 +36,7 @@ export const SETTINGS_NAV_ITEMS: SettingsNavItem[] = [
     ownerOnlyHint: true,
   },
   { id: "users", label: "Users & Invitations", icon: "users", group: "team", vpsOnly: true, adminOnly: true },
+  { id: "sessions", label: "Sessions & Devices", icon: "shield", group: "team" },
   { id: "api-keys", label: "API Keys", icon: "key", group: "team", vpsOnly: true, adminOnly: true },
 ];
 

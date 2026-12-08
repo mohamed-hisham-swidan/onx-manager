@@ -134,4 +134,15 @@ describe("SystemStatusGuard", () => {
     renderWithRouter("/setup");
     expect(await screen.findAllByTestId("home-page")).not.toHaveLength(0);
   });
+
+  it("does not loop back to the protected panel when Local capability is required", async () => {
+    mockGetSetupStatus.mockResolvedValueOnce({
+      initialized: true,
+      auth_mode: "local_zero_login",
+      require_local_capability: true,
+    });
+    renderWithRouter("/login");
+    expect(await screen.findByRole("status")).toHaveTextContent(/requires a launcher capability/i);
+    expect(screen.queryByTestId("home-page")).not.toBeInTheDocument();
+  });
 });

@@ -42,12 +42,14 @@ export function TopBar() {
     setLoggingOut(true);
     try {
       await logout();
-      navigate("/login");
+      navigate("/login", { replace: true });
     } catch (err: unknown) {
       toast(
         "error",
         "Logout Failed",
-        err instanceof Error ? err.message : "Unable to sign out right now. Please try again.",
+        err instanceof TypeError
+          ? "Could not reach the server. Your session was not confirmed revoked. Try again."
+          : err instanceof Error ? err.message : "Unable to sign out right now. Please try again.",
       );
     } finally {
       setLoggingOut(false);

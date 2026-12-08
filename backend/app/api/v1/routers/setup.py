@@ -3,13 +3,14 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from app.api.deps import get_command_bus, get_query_bus, require_owner
-from app.api.errors import check_command_result
+from app.api.errors import check_command_result, record_redacted_auth_audit
 from app.api.v1.middleware.rate_limit import resolve_client_ip
 from app.api.v1.schemas.setup import (
     BootstrapRequest,
     BootstrapResponse,
     ConfigureCredentialsRequest,
     ConfigureCredentialsResponse,
+    LocalCapabilityPolicy,
     SystemStatusResponse,
     UpdateAccessModeRequest,
 )
@@ -21,7 +22,9 @@ from app.core.browser_authority import (
 )
 from app.core.command_bus import CommandBus
 from app.core.config import ConfigFactory
+from app.core.exceptions import ConflictError, PermissionDenied
 from app.core.local_auth import compute_auth_mode, default_bootstrap_access_mode
+from app.core.persistence.unit_of_work import UnitOfWork
 from app.core.query_bus import QueryBus
 from app.modules.auth.application import (
     BootstrapInstanceCommand,
@@ -29,6 +32,8 @@ from app.modules.auth.application import (
     GetSystemStatusQuery,
     UpdateAccessModeCommand,
 )
+from app.modules.auth.domain.aggregate import AccessMode
+from app.modules.auth.infrastructure.repository import SQLSystemStateRepository
 
 router = APIRouter(prefix="/api/v1/setup", tags=["setup"])
 
@@ -178,3 +183,40 @@ async def update_access_mode(
     )
     data = dict(check_command_result(result))
     return _enrich_system_status(data)
+
+
+@router.put("/local-capability", response_model=LocalCapabilityPolicy)
+async def set_local_capability_policy(
+    body: LocalCapabilityPolicy,
+    request: Request,
+    current_user: dict = Depends(require_owner()),  # noqa: B008
+) -> LocalCapabilityPolicy:
+    if current_user.get("auth_type") != "local_zero_login" or not current_user.get(
+        "local_capability_verified"
+    ):
+        raise PermissionDenied("Use a Local launcher or CLI with a verified capability")
+
+    async with UnitOfWork() as uow:
+        repo = SQLSystemStateRepository(uow.session)
+        state = await repo.get_with_lock()
+        if (
+            not state.initialized or state.password_configured
+            or state.access_mode != AccessMode.LOCAL
+            or state.local_authority_epoch != current_user.get("local_authority_epoch")
+        ):
+            raise ConflictError("Local authority changed; reconnect and retry")
+        if state.require_local_capability == body.require_local_capability:
+            return body
+        state.set_require_local_capability(body.require_local_capability)
+        await repo.save(state)
+        await record_redacted_auth_audit(
+            uow.session, action="setup.local_capability.changed", actor_type="user",
+            actor_id=current_user["user_id"], resource_type="system", resource_id=state.id,
+            outcome="success", ip_address=resolve_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            metadata={"require_local_capability": body.require_local_capability},
+        )
+    from app.websocket.endpoint import disconnect_ambient_local_sockets
+
+    await disconnect_ambient_local_sockets("Local authority changed")
+    return body

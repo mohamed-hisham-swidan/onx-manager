@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import { MemoryRouter, Routes, Route } from "react-router-dom";
+import { MemoryRouter, Routes, Route, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { SetupPage } from "./SetupPage";
 import type { SystemStatusResponse } from "@/types";
+import { SystemStatusGuard } from "@/components/guards/SystemStatusGuard";
 
 const mockBootstrapInstance = vi.fn();
 const mockGetSetupStatus = vi.fn<() => Promise<SystemStatusResponse>>();
@@ -20,7 +21,11 @@ vi.mock("@/services/api", () => {
   };
 });
 
-function renderSetupPage(prefillStatus?: SystemStatusResponse) {
+function LoginRoute() {
+  return <div data-testid="login-page">{`Login${useLocation().search}`}</div>;
+}
+
+function renderSetupPage(prefillStatus?: SystemStatusResponse, withGuard = false) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -28,13 +33,19 @@ function renderSetupPage(prefillStatus?: SystemStatusResponse) {
     queryClient.setQueryData(["systemStatus"], prefillStatus);
   }
 
+  const routes = (
+    <>
+      <Route path="/setup" element={<SetupPage />} />
+      <Route path="/login" element={<LoginRoute />} />
+      <Route path="/" element={<div data-testid="dashboard-page">Dashboard</div>} />
+    </>
+  );
+
   return render(
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={["/setup"]}>
         <Routes>
-          <Route path="/setup" element={<SetupPage />} />
-          <Route path="/login" element={<div data-testid="login-page">Login</div>} />
-          <Route path="/" element={<div data-testid="dashboard-page">Dashboard</div>} />
+          {withGuard ? <Route element={<SystemStatusGuard />}>{routes}</Route> : routes}
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -110,7 +121,7 @@ describe("SetupPage", () => {
       requires_login: true,
     });
 
-    renderSetupPage(VPS_STATUS);
+    renderSetupPage(VPS_STATUS, true);
 
     const tokenInput = screen.getByLabelText(/One-Time Setup Token/i);
     expect(tokenInput).toBeInTheDocument();
@@ -134,7 +145,8 @@ describe("SetupPage", () => {
         access_mode: "GLOBAL",
         bootstrap_token: "vps-one-time-token-42",
       });
-      expect(screen.getByTestId("login-page")).toBeInTheDocument();
+      expect(screen.getByTestId("login-page")).toHaveTextContent("Login?setup=1");
+      expect(screen.queryByTestId("dashboard-page")).not.toBeInTheDocument();
     });
   });
 

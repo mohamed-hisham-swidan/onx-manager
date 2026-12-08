@@ -108,11 +108,12 @@ export enum ConnectionState {
   DEGRADED = "degraded",
 }
 
-export type WSTicketProvider = () => Promise<string | null>;
+export type WSTicketProvider = (signal?: AbortSignal) => Promise<string | null>;
 
 export interface WSConnectionConfig {
   url: string;
   getTicket: WSTicketProvider;
+  refreshAuth?: () => Promise<boolean>;
   autoReconnect?: boolean;
   maxRetries?: number;
   baseDelay?: number;

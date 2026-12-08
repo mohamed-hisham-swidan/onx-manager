@@ -73,6 +73,39 @@ docker compose -f docker-compose.yml -f docker-compose.dood.yml logs backend
 
 The override mounts the host servers directory at `/app/data/servers` and `${ONX_HOST_DATA_DIR}/../host-state` at `/app/data/host-state` (override the latter with `ONX_HOST_STATE_HOST_DIR`).
 
+## Local capability
+
+The passwordless Local panel keeps direct same-origin browser access by default.
+To require a host-private launcher or CLI capability, run these commands from the
+installed backend directory using its Python environment and the same OS account
+that runs the backend:
+
+```sh
+python -m app.core.local_capability issue
+python -m app.core.local_capability verify
+python -m app.core.local_capability enable
+```
+
+Use `verify --port PORT` and `enable --port PORT` if the running Local panel chose a
+different port. You can also enable the requirement from **Settings → Sessions &
+Devices** when connected through a launcher that presents the capability. A
+plain browser cannot enable the switch or retain passwordless access after it is on.
+
+The credential lives at `config/local-authority/capability`, never in a URL,
+terminal output, environment variable, or browser storage. POSIX requires a
+service-account-owned `0700` directory and `0600` regular file. Windows requires
+NTFS with a protected ACL for the running account (and optionally SYSTEM); do
+not move the file to a shared directory, junction, or network drive.
+
+To rotate or recover a lost credential, stop the Local backend, run `rotate`
+in place of `issue` as the backend account, then restart and run `verify`.
+Rotation preserves the persisted requirement. To restore ordinary direct
+browser access, run `disable` after verification. Do not remove the protection
+or print the credential to work around a permission error.
+
+Keep the backend on one worker: WebSocket tickets and active socket revocation
+are process-local. Do not enable a multi-worker deployment.
+
 ## Remote Panel Ingress
 
 Use one canonical HTTPS origin at the domain root, e.g. `https://panel.example.com/`. The SPA, `/api/v1`, `/health`, and `/ws` must be on the same origin; mounting under a subpath is not supported. Set this up before submitting `/setup` credentials. The preferred reference topology is Nginx:

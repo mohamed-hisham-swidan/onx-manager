@@ -3,6 +3,7 @@ import type {
   ApiKeyCreateRequest,
   ApiKeyResponse,
   BackupResponse,
+  BrowserSession,
   CreateAlertRuleRequest,
   CreateBackupRequest,
   CreateScheduleRequest,
@@ -58,7 +59,7 @@ import type {
   RegisteredPortCreateRequest,
   StopAllResponse,
 } from "@/types";
-import { useAuthStore } from "@/stores/authStore";
+import { getAuthSessionSnapshot, useAuthStore } from "@/stores/authStore";
 import type {
   ActivityLogListResponse,
   AllocatePortSetRequest,
@@ -182,6 +183,10 @@ export class ApiError extends Error {
 export interface SessionSnapshot {
   generation: number;
   userId: string | null;
+  authType?: string | null;
+  sessionId?: string | null;
+  syncRevision?: string | null;
+  syncSignalType?: "logout" | "session-updated" | "refresh" | null;
 }
 
 export interface ApiClientOptions {
@@ -215,13 +220,7 @@ export function createAuthenticatedApi() {
     const origin = getCurrentOrigin();
     sharedAuthenticatedApi = createApiClient(origin, {
       onUnauthorized: () => useAuthStore.getState().refreshAuth(),
-      getSessionSnapshot: () => {
-        const state = useAuthStore.getState();
-        return {
-          generation: state.authGeneration,
-          userId: state.user?.user_id ?? null,
-        };
-      },
+      getSessionSnapshot: () => getAuthSessionSnapshot(),
     });
   }
   return sharedAuthenticatedApi;
@@ -239,6 +238,7 @@ interface RequestConfig {
   headers?: Record<string, string>;
   onResponse?: (response: Response) => void;
   requestKind?: RequestKind;
+  signal?: AbortSignal;
 }
 
 const SAFE_RETRY_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
@@ -247,7 +247,12 @@ const NO_REFRESH_PATHS = new Set([
   "/api/v1/auth/login",
   "/api/v1/auth/logout",
   "/api/v1/auth/me",
+  "/api/v1/ws/ticket",
 ]);
+
+function isAuthRequestPath(path: string): boolean {
+  return path.startsWith("/api/v1/auth/") || path === "/api/v1/ws/ticket";
+}
 
 function buildUrl(base: string, path: string, params?: Record<string, string | undefined>): string {
   const url = new URL(path, base);
@@ -278,6 +283,59 @@ export function createApiClient(
       }
     })();
     return refreshing;
+  }
+
+  function hasSessionAuthorityChanged(
+    before: SessionSnapshot | undefined,
+    after: SessionSnapshot | undefined,
+  ): boolean {
+    if (!before || !after) {
+      return false;
+    }
+    if (before.generation !== after.generation) {
+      return true;
+    }
+    if (
+      before.syncRevision !== undefined &&
+      after.syncRevision !== undefined &&
+      before.syncRevision !== after.syncRevision &&
+      after.syncSignalType !== "refresh"
+    ) {
+      return true;
+    }
+    // Safe initial hydration may update identity from null to a live authority
+    // as long as generation and non-refresh sync revision did not change.
+    if (before.userId === null) {
+      return false;
+    }
+    if (after.userId === null || before.userId !== after.userId) {
+      return true;
+    }
+    if (
+      before.authType != null &&
+      after.authType != null &&
+      before.authType !== after.authType
+    ) {
+      return true;
+    }
+    if (
+      before.sessionId !== undefined &&
+      after.sessionId !== undefined &&
+      before.sessionId !== after.sessionId
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function assertSessionUnchanged(before: SessionSnapshot | undefined): void {
+    if (!before || !options?.getSessionSnapshot) {
+      return;
+    }
+    const current = options.getSessionSnapshot();
+    if (hasSessionAuthorityChanged(before, current)) {
+      throw new ApiError(401, "SESSION_CHANGED", "Session changed while request was in flight.");
+    }
   }
 
   async function request<T>(path: string, config: RequestConfig = {}): Promise<T> {
@@ -311,18 +369,28 @@ export function createApiClient(
             ? JSON.stringify(config.body)
             : undefined;
 
+    const fetchInit: RequestInit = {
+      method,
+      headers,
+      body: requestBody,
+      credentials: sameOrigin ? "same-origin" : "omit",
+      cache: config.cache ?? "no-store",
+      ...(isAuthRequestPath(path) ? { redirect: "error" as const } : {}),
+      ...(config.signal ? { signal: config.signal } : {}),
+    };
+
     let response: Response;
     try {
-      response = await fetch(url, {
-        method,
-        headers,
-        body: requestBody,
-        credentials: sameOrigin ? "same-origin" : "omit",
-        cache: config.cache ?? "no-store",
-      });
-    } catch {
+      response = await fetch(url, fetchInit);
+    } catch (err) {
+      assertSessionUnchanged(beforeSnapshot);
+      if (config.signal?.aborted) {
+        throw err;
+      }
       throw new ApiError(0, "NETWORK_ERROR", "Unable to reach server. Check your connection.");
     }
+
+    assertSessionUnchanged(beforeSnapshot);
 
     if (
       response.status === 401 &&
@@ -333,29 +401,28 @@ export function createApiClient(
       !path.startsWith("/api/v1/invites/verify")
     ) {
       const refreshed = await refreshAuth();
-      const afterSnapshot = options.getSessionSnapshot?.();
-      const sameUser =
-        !beforeSnapshot?.userId ||
-        !afterSnapshot?.userId ||
-        beforeSnapshot.userId === afterSnapshot.userId;
+      assertSessionUnchanged(beforeSnapshot);
 
-      if (refreshed && sameUser) {
+      if (refreshed) {
         try {
           response = await fetch(url, {
-            method,
-            headers,
-            body: requestBody,
+            ...fetchInit,
             credentials: "same-origin",
-            cache: config.cache ?? "no-store",
           });
-        } catch {
+        } catch (err) {
+          assertSessionUnchanged(beforeSnapshot);
+          if (config.signal?.aborted) {
+            throw err;
+          }
           throw new ApiError(0, "NETWORK_ERROR", "Unable to reach server. Check your connection.");
         }
+        assertSessionUnchanged(beforeSnapshot);
       }
     }
 
     console.debug(`%c${config.method ?? "GET"} %c${path} %c${response.status}`, "color:#64b5f6", "color:#e0e0e0", `color:${response.status < 400 ? "#81c784" : "#e57373"}`);
 
+    assertSessionUnchanged(beforeSnapshot);
     if (response.status === 204) return undefined as T;
 
     let data: unknown;
@@ -368,11 +435,14 @@ export function createApiClient(
         data = await response.json();
       }
     } catch {
+      assertSessionUnchanged(beforeSnapshot);
       if (!response.ok) {
         throw new ApiError(response.status, "UNKNOWN", `Request failed with status ${response.status}`);
       }
       throw new ApiError(0, "PARSE_ERROR", "Invalid response from server");
     }
+
+    assertSessionUnchanged(beforeSnapshot);
 
     if (!response.ok) {
       const body = data as Record<string, unknown>;
@@ -436,8 +506,14 @@ export function createApiClient(
       request<LogoutResponse>("/api/v1/auth/logout", { method: "POST" }),
     getMe: () =>
       request<CurrentUserResponse>("/api/v1/auth/me"),
-    getWsTicket: () =>
-      request<WSTicketResponse>("/api/v1/ws/ticket", { method: "POST" }),
+    getWsTicket: (signal?: AbortSignal) =>
+      request<WSTicketResponse>("/api/v1/ws/ticket", { method: "POST", requestKind: "poll", signal }),
+    listBrowserSessions: () =>
+      request<BrowserSession[]>("/api/v1/auth/sessions"),
+    revokeBrowserSession: (sessionId: string) =>
+      request<void>(`/api/v1/auth/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" }),
+    revokeOtherBrowserSessions: () =>
+      request<{ revoked_count: number }>("/api/v1/auth/sessions/revoke-others", { method: "POST" }),
     listApiKeys: () =>
       request<ApiKeyResponse[]>("/api/v1/auth/api-keys"),
     createApiKey: (body: ApiKeyCreateRequest) =>
@@ -1308,6 +1384,11 @@ export function createApiClient(
       request<ConfigureCredentialsResponse>("/api/v1/setup/credentials", { method: "POST", body }),
     updateAccessMode: (body: { access_mode: string }) =>
       request<SystemStatusResponse>("/api/v1/setup/access-mode", { method: "PUT", body }),
+    setLocalCapabilityRequired: (required: boolean) =>
+      request<{ require_local_capability: boolean }>("/api/v1/setup/local-capability", {
+        method: "PUT",
+        body: { require_local_capability: required },
+      }),
     listInvites: () =>
       request<InvitationItem[]>("/api/v1/invites"),
     createInvite: (body: CreateInviteRequest) =>
@@ -1685,9 +1766,12 @@ export function createApiClient(
         body,
         headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
       }),
-    getOperation: (operationId: string) =>
-      request<OperationDetail>(`/api/v1/operations/${operationId}`),
-    listOperations: (params?: { target_type?: string; target_id?: string; status?: string; limit?: number }) =>
+    getOperation: (operationId: string, signal?: AbortSignal) =>
+      request<OperationDetail>(`/api/v1/operations/${operationId}`, { signal }),
+    listOperations: (
+      params?: { target_type?: string; target_id?: string; status?: string; limit?: number },
+      signal?: AbortSignal,
+    ) =>
       request<OperationSummary[]>("/api/v1/operations", {
         params: params
           ? {
@@ -1697,6 +1781,7 @@ export function createApiClient(
               limit: params.limit !== undefined ? String(params.limit) : undefined,
             }
           : undefined,
+        signal,
       }),
     cancelOperation: (operationId: string, idempotencyKey?: string) =>
       request<OperationDetail>(`/api/v1/operations/${operationId}/cancel`, {

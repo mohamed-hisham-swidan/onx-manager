@@ -9,6 +9,7 @@ import { AppearanceSettingsSection } from "@/server_manager/components/Appearanc
 import { ModpacksCacheTab } from "@/server_manager/components/settings/ModpacksCacheTab";
 import { AccessSection } from "@/server_manager/components/AccessSection";
 import { UsersPermissionsSection } from "@/server_manager/components/UsersPermissionsSection";
+import { SessionSettingsTab } from "@/server_manager/components/settings/SessionSettingsTab";
 import { ApiKeysPage } from "@/server_manager/pages/ApiKeysPage";
 import {
   useSettingsPermissions,
@@ -21,6 +22,7 @@ const VALID_TABS = new Set<SettingsTabId>([
   "integrations",
   "access",
   "users",
+  "sessions",
   "api-keys",
 ]);
 
@@ -66,11 +68,18 @@ export function SettingsPage() {
   };
 
   const { data: settings, isLoading, error, refetch } = useSettings();
-  const { isLocal, showFullControls, showFullVpsControls, toggleShowFullVpsControls } =
-    useDeploymentProfile();
+  const {
+    isLocal,
+    isLocalZeroLogin,
+    showFullControls,
+    showFullVpsControls,
+    toggleShowFullVpsControls,
+  } = useDeploymentProfile();
   const { isOwner, isAdminOrOwner, hasResolvedUser } = useSettingsPermissions();
 
-  if (isLoading) {
+  const isSessionsTab = activeTab === "sessions";
+
+  if (isLoading && !isSessionsTab) {
     return (
       <div className="space-y-6">
         <Skeleton className="h-9 w-48" />
@@ -84,9 +93,10 @@ export function SettingsPage() {
 
   const isSettingsForbidden = Boolean(error && isForbiddenError(error));
   const canBypassSettings403 =
-    isSettingsForbidden && (activeTab === "appearance" || activeTab === "api-keys");
+    isSettingsForbidden &&
+    (activeTab === "appearance" || activeTab === "api-keys" || activeTab === "sessions");
 
-  if (error && !isSettingsForbidden) {
+  if (error && !isSettingsForbidden && !isSessionsTab) {
     return (
       <ErrorState
         message={error instanceof Error ? error.message : "Failed to load settings"}
@@ -95,7 +105,7 @@ export function SettingsPage() {
     );
   }
 
-  if (!settings && !isSettingsForbidden) {
+  if (!settings && !isSettingsForbidden && !isSessionsTab) {
     return <ErrorState message="Settings not available" />;
   }
 
@@ -142,6 +152,11 @@ export function SettingsPage() {
         <AccessSection />
       ) : activeTab === "users" ? (
         <UsersPermissionsSection initialSubTab={initialSubTab} />
+      ) : activeTab === "sessions" ? (
+        <SessionSettingsTab
+          isLocalOwner={isLocal && isOwner}
+          isLocalZeroLogin={isLocalZeroLogin}
+        />
       ) : (
         <ApiKeysPage />
       )}

@@ -239,6 +239,17 @@ export interface LogoutResponse {
   logged_out: boolean;
 }
 
+export interface BrowserSession {
+  session_id: string;
+  current: boolean;
+  remember_me: boolean;
+  device_label: string | null;
+  created_at: string;
+  last_activity_at: string;
+  idle_expires_at: string;
+  absolute_expires_at: string;
+}
+
 export interface WSTicketResponse {
   ticket: string;
 }
@@ -476,6 +487,7 @@ export interface SystemStatusResponse {
   password_configured?: boolean;
   auth_mode?: AuthMode;
   bootstrap_token_required?: boolean;
+  require_local_capability?: boolean;
 }
 
 export interface BootstrapRequest {
@@ -520,6 +532,8 @@ export interface ConfigureCredentialsResponse {
 
 export interface CurrentUserResponse {
   user_id: string;
+  auth_type?: "cookie" | "local_zero_login" | "api_key";
+  session_id?: string;
   username?: string;
   email: string | null;
   display_name: string;

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from collections.abc import Iterable
@@ -184,20 +185,43 @@ async def broadcast_channel_lines(channel: str, lines: list[str]) -> int:
     return await _registry.broadcast(channel, msg.to_json())
 
 
+def _acl_snapshot(ctx: dict[str, Any] | None) -> tuple[Any, ...] | None:
+    if ctx is None:
+        return None
+    return (
+        bool(ctx.get("is_active", True)),
+        str(ctx.get("global_role") or ""),
+        tuple(sorted(str(r) for r in (ctx.get("roles") or ()))),
+        frozenset(str(p) for p in (ctx.get("permissions") or ())),
+        frozenset(str(p) for p in (ctx.get("denied_permissions") or ())),
+        bool(ctx.get("all_servers_access", False)),
+        tuple(sorted((str(k), str(v)) for k, v in (ctx.get("server_memberships") or {}).items())),
+        frozenset(str(s) for s in (ctx.get("owned_server_ids") or ())),
+        bool(ctx.get("is_owner_db", False)),
+    )
+
+
 async def disconnect_user_sessions(user_id: str, reason: str = "Session invalidated") -> None:
     """Force-close all active WebSocket connections for a user and clear bindings."""
+    if _registry is not None:
+        _registry.bump_revocation_generation()
+        marked = _registry.mark_user_inactive_sync(user_id)
+        if _authenticator is not None:
+            for cid in marked:
+                _authenticator.remove_connection(cid)
     _ticket_store.revoke_user(user_id)
     if _authorizer is not None:
         _authorizer.clear_user(user_id)
     if _registry is None:
         return
-    await _registry.clear_user_bindings(user_id)
-    entries = await _registry.get_user_connection_entries(user_id)
-    for cid, ws in entries:
-        with contextlib.suppress(Exception):
-            await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason=reason)
-        await _registry.deregister(cid)
-        if _authenticator is not None:
+    cids = await _registry.invalidate_user(
+        user_id,
+        code=status.WS_1008_POLICY_VIOLATION,
+        reason=reason,
+        clear_bindings=True,
+    )
+    if _authenticator is not None:
+        for cid in cids:
             _authenticator.remove_connection(cid)
 
 
@@ -209,45 +233,52 @@ async def disconnect_session_ids(
     target_sids = {str(s).strip() for s in session_ids if s and str(s).strip()}
     if not target_sids:
         return 0
+    if _registry is not None:
+        _registry.bump_revocation_generation()
     _ticket_store.revoke_session_ids(target_sids)
     if _registry is None or _authenticator is None:
         return 0
 
     conn_ids = _authenticator.get_connection_ids_by_session_ids(target_sids)
-    closed = 0
+    if not conn_ids:
+        return 0
+    _registry.mark_inactive_sync(conn_ids)
     for cid in conn_ids:
-        ws = await _registry.get(cid)
-        if ws is not None:
-            with contextlib.suppress(Exception):
-                await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason=reason)
-        await _registry.deregister(cid)
         _authenticator.remove_connection(cid)
-        closed += 1
-    return closed
+    return await _registry.invalidate_connections(
+        conn_ids,
+        code=status.WS_1008_POLICY_VIOLATION,
+        reason=reason,
+    )
 
 
 async def disconnect_ambient_local_sockets(
     reason: str = "Local authority disabled",
 ) -> int:
     """Force-close all active ambient Local Owner WebSocket connections on authority transition."""
+    if _registry is not None:
+        _registry.bump_revocation_generation()
     _ticket_store.revoke_local()
     if _registry is None or _authenticator is None:
         return 0
 
     conn_ids = _authenticator.get_ambient_local_connection_ids()
+    if not conn_ids:
+        return 0
     affected_users: set[str] = set()
-    closed = 0
     for cid in conn_ids:
         info = _authenticator.get_connection(cid)
         if info is not None and info.user_id:
             affected_users.add(info.user_id)
-        ws = await _registry.get(cid)
-        if ws is not None:
-            with contextlib.suppress(Exception):
-                await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason=reason)
-        await _registry.deregister(cid)
+    _registry.mark_inactive_sync(conn_ids)
+    for cid in conn_ids:
         _authenticator.remove_connection(cid)
-        closed += 1
+
+    closed = await _registry.invalidate_connections(
+        conn_ids,
+        code=status.WS_1008_POLICY_VIOLATION,
+        reason=reason,
+    )
 
     for uid in affected_users:
         remaining = await _registry.get_user_connection_entries(uid)
@@ -260,7 +291,7 @@ async def disconnect_ambient_local_sockets(
 
 
 async def revalidate_user_sessions(user_id: str) -> None:
-    """Recompute live DB context for connected WebSockets and prune revoked channels."""
+    """Recompute live DB context for connected WebSockets and enforce ACL/scope changes."""
     if _authorizer is None or _registry is None:
         return
     from app.core.persistence.db import database
@@ -281,12 +312,32 @@ async def revalidate_user_sessions(user_id: str) -> None:
     except Exception:
         return
 
+    prev_ctx = _authorizer.get_user_context(user_id)
+    if prev_ctx is not None:
+        if (
+            prev_ctx.get("auth_type") == "local_zero_login"
+            and "admin:full" in live_ctx.get("permissions", [])
+            and "plugin:manage" not in live_ctx["permissions"]
+        ):
+            live_ctx["permissions"] = sorted({*live_ctx["permissions"], "plugin:manage"})
+            live_ctx["scope"] = ",".join(live_ctx["permissions"])
+        for meta_key in ("auth_type", "auth_mode", "session_id"):
+            if meta_key in prev_ctx and meta_key not in live_ctx:
+                live_ctx[meta_key] = prev_ctx[meta_key]
+
+        if _acl_snapshot(prev_ctx) != _acl_snapshot(live_ctx):
+            await disconnect_user_sessions(user_id, reason="Permissions changed")
+            return
+
     _authorizer.set_user_context(user_id, live_ctx)
     entries = await _registry.get_user_connection_entries(user_id)
     for cid, _ws in entries:
         subs = await _registry.get_subscriptions(cid)
         for ch in subs:
-            if not _authorizer.can_subscribe(user_id, ch):
+            allowed = _authorizer.can_subscribe(user_id, ch)
+            if allowed and _handler is not None:
+                allowed = await _handler._can_subscribe_resource_from_db(user_id, ch, live_ctx)
+            if not allowed:
                 await _registry.unsubscribe(cid, ch)
                 await _registry.unbind_user_channel(user_id, ch)
 
@@ -390,6 +441,8 @@ async def issue_ws_ticket(
     settings = ConfigFactory.global_settings()
     sid: str | None = None
     access_expires_at: float | None = None
+    local_authority_epoch: int | None = None
+    local_capability_verified = False
 
     if auth_type == "local_zero_login":
         if not is_owner_context(current_user):
@@ -397,24 +450,33 @@ async def issue_ws_ticket(
         authority = validate_local_ambient_request(connection=request, settings=settings)
         if authority is None:
             raise PermissionDenied("Untrusted local browser authority")
+        local_authority_epoch = current_user.get("local_authority_epoch")
+        local_capability_verified = current_user.get("local_capability_verified", False)
+        from app.core.persistence.db import database
+
+        async with database.session_factory() as db:
+            state = await SQLSystemStateRepository(db).get()
+        if (
+            state.local_authority_epoch != local_authority_epoch
+            or (state.require_local_capability and not local_capability_verified)
+        ):
+            raise PermissionDenied("Local authority changed; reconnect and retry")
     else:
         authority = validate_browser_mutation_csrf(request, settings)
         sid = str(current_user.get("session_id") or "").strip()
         if not sid:
             raise AuthenticationError("Missing browser session")
         raw_access_cookie = request.cookies.get(ACCESS_COOKIE_NAME, "")
-        if raw_access_cookie:
-            try:
-                claims = verify_access_token(raw_access_cookie)
-            except Exception:
-                raise AuthenticationError("Invalid session cookie") from None
-            if (
-                str(claims.get("sub") or "").strip() != user_id
-                or str(claims.get("sid") or "").strip() != sid
-            ):
-                raise AuthenticationError("Session cookie claim mismatch")
-            if "exp" in claims:
-                access_expires_at = float(claims["exp"])
+        try:
+            claims = verify_access_token(raw_access_cookie)
+        except Exception:
+            raise AuthenticationError("Invalid session cookie") from None
+        if (
+            str(claims.get("sub") or "").strip() != user_id
+            or str(claims.get("sid") or "").strip() != sid
+        ):
+            raise AuthenticationError("Session cookie claim mismatch")
+        access_expires_at = float(claims["exp"])
 
     try:
         ticket = _ticket_store.issue(
@@ -424,6 +486,8 @@ async def issue_ws_ticket(
             authority=authority.canonical_origin,
             auth_type=auth_type,  # type: ignore[arg-type]
             access_expires_at=access_expires_at,
+            local_authority_epoch=local_authority_epoch,
+            local_capability_verified=local_capability_verified,
         )
     except TicketStoreOverloadError:
         overload_resp = JSONResponse(
@@ -503,6 +567,7 @@ async def websocket_endpoint(
         return
 
     now_utc = datetime.now(UTC)
+    admission_gen = _registry.revocation_generation if _registry is not None else None
     live_ctx: dict[str, Any] | None = None
     permissions: set[str] = set()
     auth_expires_at: float | None = None
@@ -521,6 +586,8 @@ async def websocket_endpoint(
                     not sys_state.initialized
                     or sys_state.password_configured
                     or access_mode_val != AccessMode.LOCAL.value
+                    or record.local_authority_epoch != sys_state.local_authority_epoch
+                    or (sys_state.require_local_capability and not record.local_capability_verified)
                 ):
                     await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
                     return
@@ -601,13 +668,31 @@ async def websocket_endpoint(
         await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
         return
 
+    if (
+        _registry is not None
+        and admission_gen is not None
+        and _registry.revocation_generation != admission_gen
+    ):
+        await ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
+        return
+
     # Accept strictly with "onx.v1" so the offered ticket subprotocol is never echoed.
     await ws.accept(subprotocol=WS_SUBPROTOCOL)
 
+    if (
+        _registry is not None
+        and admission_gen is not None
+        and _registry.revocation_generation != admission_gen
+    ):
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(
+                ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized"),
+                timeout=1.0,
+            )
+        return
+
     handler = _handler
     if handler is not None:
-        if _authorizer is not None and live_ctx is not None:
-            _authorizer.set_user_context(record.user_id, live_ctx)
         await handler.handle(
             ws,
             record.user_id,
@@ -615,4 +700,6 @@ async def websocket_endpoint(
             sid=sid,
             auth_expires_at=auth_expires_at,
             is_local=record.is_local,
+            user_context=live_ctx,
+            expected_revocation_gen=admission_gen,
         )

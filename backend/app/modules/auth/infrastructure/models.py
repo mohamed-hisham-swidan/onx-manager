@@ -139,6 +139,8 @@ class SystemStateModel(Base, TimestampMixin):
     initialized = Column(Boolean, nullable=False, default=False)
     access_mode = Column(String(32), nullable=False, default="LOCAL")
     password_configured = Column(Boolean, nullable=False, default=True)
+    require_local_capability = Column(Boolean, nullable=False, default=False)
+    local_authority_epoch = Column(Integer, nullable=False, default=0)
 
 
 class InvitationModel(Base, TimestampMixin):

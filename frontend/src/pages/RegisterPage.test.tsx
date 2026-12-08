@@ -30,6 +30,7 @@ function renderRegisterPage(initialRoute = "/register") {
           <Route path="/register" element={<RegisterPage />} />
           <Route path="/login" element={<div data-testid="login-page">Login Page</div>} />
           <Route path="/" element={<div data-testid="home-page">Home Page</div>} />
+          <Route path="/setup" element={<p>Owner setup</p>} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>
@@ -54,6 +55,17 @@ describe("RegisterPage", () => {
     expect(await screen.findByLabelText(/Username/i)).toBeInTheDocument();
     expect(screen.queryByLabelText(/Email/i)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Create account/i })).toBeInTheDocument();
+  });
+
+  it("sends a fresh Local instance to Owner setup rather than offering registration", async () => {
+    mockGetSetupStatus.mockResolvedValueOnce({
+      initialized: false,
+      access_mode: "LOCAL",
+      deployment_profile: "local",
+    });
+    renderRegisterPage();
+    expect(await screen.findByText("Owner setup")).toBeInTheDocument();
+    expect(mockCreateUser).not.toHaveBeenCalled();
   });
 
   it("registers new user in LOCAL mode", async () => {

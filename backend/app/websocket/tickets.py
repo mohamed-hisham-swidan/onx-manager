@@ -51,6 +51,8 @@ class WSTicketRecord:
     is_local: bool
     expires_at_monotonic: float
     access_expires_at: float | None = None
+    local_authority_epoch: int | None = None
+    local_capability_verified: bool = False
 
 
 def digest_ticket(raw_ticket: str) -> str:
@@ -164,6 +166,8 @@ class WSTicketStore:
         authority: str,
         auth_type: Literal["cookie", "local_zero_login"],
         access_expires_at: float | None = None,
+        local_authority_epoch: int | None = None,
+        local_capability_verified: bool = False,
     ) -> str:
         """Mint a new single-use opaque ticket and index only its SHA-256 digest."""
         now = self._clock()
@@ -188,6 +192,8 @@ class WSTicketStore:
             is_local=(auth_type == "local_zero_login"),
             expires_at_monotonic=now + self._ttl_seconds,
             access_expires_at=access_expires_at,
+            local_authority_epoch=local_authority_epoch,
+            local_capability_verified=local_capability_verified,
         )
         self._by_digest[digest] = record
         self._principal_digests.setdefault(user_id, set()).add(digest)

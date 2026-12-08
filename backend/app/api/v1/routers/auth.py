@@ -313,12 +313,14 @@ async def get_current_user_info(
     user_data = await query_bus.ask(GetCurrentUserQuery(user_id=current_user["user_id"]))
     if user_data is None:
         raise HTTPException(status_code=404, detail="User not found")
+    user_data["auth_type"] = current_user["auth_type"]
     if current_user.get("auth_type") == "api_key":
         for field in (
             "roles", "global_role", "permissions", "denied_permissions", "all_servers_access"
         ):
             user_data[field] = current_user[field]
-        user_data["auth_type"] = "api_key"
+    if current_user.get("session_id"):
+        user_data["session_id"] = current_user["session_id"]
     return user_data
 
 

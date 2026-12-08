@@ -62,6 +62,7 @@ describe("OperationDrawer", () => {
         [mockOp.id]: [{ level: "info", line: "Unpacking archive...", timestamp: 1727438400 }],
       },
       gapDetectedOperations: {},
+      loadErrors: {},
     });
   });
 
@@ -78,6 +79,25 @@ describe("OperationDrawer", () => {
     expect(screen.getByText("server:srv-alpha")).toBeInTheDocument();
     expect(screen.getByText("Admission Check")).toBeInTheDocument();
     expect(screen.getByText("Unpacking archive...")).toBeInTheDocument();
+  });
+
+  it.each([false, true])("reports a failed load and retries by GET with cached state=%s", async (known) => {
+    if (!known) useOperationStore.getState().reset();
+    mockApi.getOperation.mockRejectedValue(new Error("Offline"));
+    render(<OperationDrawer operationId={mockOp.id} />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      known ? /showing last known operation state/i : /could not load operation state/i,
+    );
+    expect(screen.getByTestId("operation-status-badge")).toHaveTextContent(
+      known ? "RUNNING" : "UNAVAILABLE",
+    );
+    mockApi.getOperation.mockResolvedValueOnce({ ...mockOp, last_event_seq: 2, status: "COMPLETED" });
+    fireEvent.click(screen.getByRole("button", { name: "Retry loading status" }));
+    await waitFor(() => expect(screen.getByTestId("operation-status-badge")).toHaveTextContent("COMPLETED"));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(mockApi.getOperation).toHaveBeenLastCalledWith(mockOp.id);
+    expect(mockApi.cancelOperation).not.toHaveBeenCalled();
   });
 
   it("invokes onCancel when Cancel Operation button is clicked", async () => {

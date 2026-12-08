@@ -18,6 +18,11 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.core import config as config_mod
 from app.core.event_bus import DomainEvent, EventBus, EventHandler
+from app.core.local_capability import (
+    LOCAL_CAPABILITY_HEADER,
+    issue_local_capability,
+    read_local_capability,
+)
 from app.core.persistence.base import Base
 from app.core.persistence.db import database
 from app.core.security import hash_password
@@ -90,6 +95,24 @@ class _FakeWS:
 
     def frames(self) -> list[dict[str, Any]]:
         return [json.loads(b.decode("utf-8")) for b in self.sent_bytes]
+
+
+class _QuietWS(_FakeWS):
+    def __init__(self) -> None:
+        super().__init__()
+        self.receiving = asyncio.Event()
+        self.disconnected = asyncio.Event()
+        self.close_details: dict[str, Any] = {}
+
+    async def receive_text(self) -> str:
+        self.receiving.set()
+        await self.disconnected.wait()
+        raise WebSocketDisconnect
+
+    async def close(self, **kwargs: Any) -> None:
+        await super().close(**kwargs)
+        self.close_details = kwargs
+        self.disconnected.set()
 
 
 class _ServerStartedEvent(DomainEvent):
@@ -345,6 +368,48 @@ def test_ws_local_zero_login_and_proxy_header_rejection(
                     ),
                 ):
                     pass
+
+            # The policy change invalidates both quiet sockets and unconsumed local tickets.
+            monkeypatch.chdir(tmp_path)
+            issue_local_capability()
+            capability = read_local_capability()
+            assert capability is not None
+            proof = {LOCAL_CAPABILITY_HEADER: capability}
+            policy = "/api/v1/setup/local-capability"
+            assert tc.put(policy, json={"require_local_capability": True}).status_code == 403
+            upgrade_headers = {"Host": "127.0.0.1:8000", "Origin": TEST_LOCAL_ORIGIN}
+            unused = tc.post("/api/v1/ws/ticket").json()["ticket"]
+            live = tc.post("/api/v1/ws/ticket").json()["ticket"]
+            with tc.websocket_connect(
+                "/ws",
+                subprotocols=[WS_SUBPROTOCOL, f"ticket.{live}"],
+                headers=dict(upgrade_headers),
+            ) as ws:
+                assert tc.put(
+                    policy, json={"require_local_capability": True}, headers=proof,
+                ).json() == {"require_local_capability": True}
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    ws.receive_bytes()
+                assert closed.value.code == 1008
+                assert closed.value.reason == "Local authority changed"
+
+            with (
+                pytest.raises(WebSocketDisconnect),
+                tc.websocket_connect(
+                    "/ws", subprotocols=[WS_SUBPROTOCOL, f"ticket.{unused}"],
+                    headers=dict(upgrade_headers),
+                ),
+            ):
+                pytest.fail("A ticket minted before the policy transition was admitted")
+            assert tc.post("/api/v1/ws/ticket").status_code == 401
+            fresh = tc.post("/api/v1/ws/ticket", headers=proof).json()["ticket"]
+            with tc.websocket_connect(
+                "/ws",
+                subprotocols=[WS_SUBPROTOCOL, f"ticket.{fresh}"],
+                headers=dict(upgrade_headers),
+            ) as ws:
+                ws.send_text('{"type":"ping"}')
+                assert json.loads(ws.receive_bytes())["type"] == "pong"
         finally:
             tc.portal.call(unbind, engine)
 
@@ -719,10 +784,9 @@ async def test_ws_handler_subscribe_and_exec_fail_closed_on_db_error() -> None:
         side_effect=OperationalError("stmt", {}, Exception("database is locked")),
     ):
         await handler._handle_message(
-            ws, "c1", "u-1", {"type": "subscribe", "channels": ["server:srv-1"]}
+            "c1", "u-1", {"type": "subscribe", "channels": ["server:srv-1"]}
         )
         await handler._handle_message(
-            ws,
             "c1",
             "u-1",
             {"type": "exec_input", "target_type": "server", "target_id": "srv-1", "input": "stop"},
@@ -875,6 +939,82 @@ async def test_connection_registry_broadcast_unsubscribe_and_failed_cleanup() ->
     assert await reg.broadcast("server:s01", b"again") == 0
 
 
+@pytest.mark.asyncio
+async def test_ws_quiet_session_expires_without_an_inbound_or_outbound_frame() -> None:
+    registry = ConnectionRegistry()
+    handler = WSConnectionHandler(
+        registry, WSAuthenticator(), ChannelAuthorizer(), OfflineMessageBuffer(), WSRateLimiter()
+    )
+    ws = _QuietWS()
+    await asyncio.wait_for(
+        handler.handle(ws, "u", {"server:read"}, sid="s", auth_expires_at=time.time() + 0.05),
+        timeout=1,
+    )
+    assert ws.receiving.is_set()
+    assert ws.close_details == {"code": 1008, "reason": "Authentication expired"}
+    assert ws.sent_bytes == []
+    assert registry.active_connections == 0
+
+
+@pytest.mark.asyncio
+async def test_ws_fanout_isolates_blocked_and_unauthorized_recipients() -> None:
+    registry = ConnectionRegistry(send_timeout=0.25)
+    slow_started = asyncio.Event()
+    good_received = asyncio.Event()
+
+    class Slow(_FakeWS):
+        async def send_bytes(self, data: bytes) -> None:
+            slow_started.set()
+            await asyncio.Future()
+            await super().send_bytes(data)
+
+    class Good(_FakeWS):
+        async def send_bytes(self, data: bytes) -> None:
+            await super().send_bytes(data)
+            good_received.set()
+
+    good, slow, denied = Good(), Slow(), _FakeWS()
+    await registry.register("good", good)
+    await registry.register("slow", slow)
+    await registry.register("denied", denied, channel_authorizer=lambda _channel: False)
+    for connection_id in ("good", "slow", "denied"):
+        await registry.subscribe(connection_id, "server:s01")
+    await registry.subscribe("good", "server:*")
+
+    fanout = asyncio.create_task(registry.broadcast_channels({"server:s01", "server:*"}, b"frame"))
+    await asyncio.wait_for(slow_started.wait(), 1)
+    await asyncio.wait_for(good_received.wait(), 1)
+    assert not fanout.done()
+    assert await fanout == 1
+    assert good.sent_bytes == [b"frame"]
+    assert denied.sent_bytes == []
+    assert slow.closed
+
+
+@pytest.mark.asyncio
+async def test_ws_revoke_cancels_a_blocked_send_before_deregistering() -> None:
+    registry = ConnectionRegistry()
+    sending, cancelled = asyncio.Event(), asyncio.Event()
+
+    class Blocked(_FakeWS):
+        async def send_bytes(self, data: bytes) -> None:
+            sending.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            await super().send_bytes(data)
+
+    ws = Blocked()
+    await registry.register("connection", ws)
+    sending_task = asyncio.create_task(registry.send("connection", b"private"))
+    await asyncio.wait_for(sending.wait(), 1)
+    await registry.invalidate_connections(["connection"], reason="Session revoked")
+    assert not await sending_task
+    assert cancelled.is_set() and ws.closed and ws.sent_bytes == []
+
+
 # ---------------------------------------------------------------------------
 # Offline buffer, reconnect state_sync drain, and refresh_token validation
 # ---------------------------------------------------------------------------
@@ -930,6 +1070,7 @@ async def test_offline_buffer_preserves_bindings_fills_on_disconnect_and_drains_
         ws2 = _FakeWS()
         await reg.register("c2", ws2)
         await reg.link_user("alice", "c2")
+        auth.register_connection("c2", "alice")
         await handler._send_pending_events("c2", "alice")
 
         sync_frames = [f for f in ws2.frames() if f.get("type") == "state_sync"]
@@ -945,7 +1086,8 @@ async def test_offline_buffer_drain_filters_events_after_permission_downgrade() 
     reg = ConnectionRegistry()
     authz = ChannelAuthorizer()
     buf = OfflineMessageBuffer()
-    handler = WSConnectionHandler(reg, WSAuthenticator(), authz, buf, WSRateLimiter())
+    auth = WSAuthenticator()
+    handler = WSConnectionHandler(reg, auth, authz, buf, WSRateLimiter())
 
     buf.add(
         "bob",
@@ -959,6 +1101,7 @@ async def test_offline_buffer_drain_filters_events_after_permission_downgrade() 
     ws = _FakeWS()
     await reg.register("c-new", ws)
     await reg.link_user("bob", "c-new")
+    auth.register_connection("c-new", "bob")
     authz.set_permissions("bob", set())  # downgraded: no server:read
 
     await handler._send_pending_events("c-new", "bob")
@@ -979,7 +1122,7 @@ async def test_ws_handler_rejects_deprecated_refresh_token_message() -> None:
     authz.set_permissions("user-1", set())
 
     await handler._handle_message(
-        ws, "c1", "user-1", {"type": "refresh_token", "token": "legacy.jwt.token"}
+        "c1", "user-1", {"type": "refresh_token", "token": "legacy.jwt.token"}
     )
     assert ws.frames()[-1]["type"] == "error"
     assert authz.can_subscribe("user-1", "server:s01") is False
@@ -1269,6 +1412,7 @@ async def test_ws_exec_input_live_server_auth_dispatch_and_no_runtime() -> None:
     # 1. Authorized console user -> exec_result
     handler._authorizer.set_permissions("u_admin", {"server.s01.console"})
     ws_ok = _FakeWS()
+    await handler._registry.register("c_1", ws_ok)
     with (
         patch(
             "app.modules.server.infrastructure.repository.SQLServerRepository",
@@ -1280,7 +1424,6 @@ async def test_ws_exec_input_live_server_auth_dispatch_and_no_runtime() -> None:
         ),
     ):
         await handler._handle_message(
-            ws_ok,
             "c_1",
             "u_admin",
             {"type": "exec_input", "target_type": "server", "target_id": "s01", "input": "say Hi"},
@@ -1293,12 +1436,12 @@ async def test_ws_exec_input_live_server_auth_dispatch_and_no_runtime() -> None:
     # 2. Viewer with server:read -> PERMISSION_DENIED
     handler._authorizer.set_permissions("u_viewer", {"server:read"})
     ws_denied = _FakeWS()
+    await handler._registry.register("c_2", ws_denied)
     with patch(
         "app.modules.server.infrastructure.repository.SQLServerRepository",
         return_value=mock_repo,
     ):
         await handler._handle_message(
-            ws_denied,
             "c_2",
             "u_viewer",
             {"type": "exec_input", "target_type": "server", "target_id": "s01", "input": "stop"},
@@ -1308,12 +1451,12 @@ async def test_ws_exec_input_live_server_auth_dispatch_and_no_runtime() -> None:
     # 3. Server without active runtime -> EXEC_FAILED
     fake_server.runtime = None
     ws_no_rt = _FakeWS()
+    await handler._registry.register("c_3", ws_no_rt)
     with patch(
         "app.modules.server.infrastructure.repository.SQLServerRepository",
         return_value=mock_repo,
     ):
         await handler._handle_message(
-            ws_no_rt,
             "c_3",
             "u_admin",
             {"type": "exec_input", "target_type": "server", "target_id": "s01", "input": "say Hi"},
@@ -1351,6 +1494,7 @@ async def test_ws_exec_input_test_container_and_exec_resize() -> None:
     # 1. Authorized test executor -> dispatches to onx-test-tr-100
     handler._authorizer.set_permissions("u_tester", {"server:test:execute"})
     ws_ok = _FakeWS()
+    await handler._registry.register("c_1", ws_ok)
     with (
         patch.object(database, "_session_factory", mock_factory),
         patch(
@@ -1359,7 +1503,6 @@ async def test_ws_exec_input_test_container_and_exec_resize() -> None:
         ),
     ):
         await handler._handle_message(
-            ws_ok,
             "c_1",
             "u_tester",
             {
@@ -1378,9 +1521,9 @@ async def test_ws_exec_input_test_container_and_exec_resize() -> None:
     # 2. User with console perm on unrelated server -> PERMISSION_DENIED
     handler._authorizer.set_permissions("u_other", {"server.other_server.console"})
     ws_denied = _FakeWS()
+    await handler._registry.register("c_2", ws_denied)
     with patch.object(database, "_session_factory", mock_factory):
         await handler._handle_message(
-            ws_denied,
             "c_2",
             "u_other",
             {
@@ -1394,7 +1537,8 @@ async def test_ws_exec_input_test_container_and_exec_resize() -> None:
 
     # 3. exec_resize ack
     ws_resize = _FakeWS()
+    await handler._registry.register("c_3", ws_resize)
     await handler._handle_message(
-        ws_resize, "c_3", "u_tester", {"type": "exec_resize", "cols": 120, "rows": 40}
+        "c_3", "u_tester", {"type": "exec_resize", "cols": 120, "rows": 40}
     )
     assert ws_resize.frames()[0] == {"type": "exec_resize_ack", "cols": 120, "rows": 40}

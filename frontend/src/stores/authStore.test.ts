@@ -4,12 +4,20 @@ const user = { user_id: "owner-1", username: "owner" };
 const ok = (body: unknown) => Response.json(body);
 const unauthorized = () => Response.json({ error: "Not signed in" }, { status: 401 });
 
+// Dynamic imports exercise the fresh store and listener setup after each vi.resetModules().
 beforeEach(() => {
   vi.resetModules();
   localStorage.clear();
   vi.stubGlobal("fetch", vi.fn());
 });
 afterEach(() => vi.unstubAllGlobals());
+
+function remoteSignal(type: "logout" | "session-updated", rev: string) {
+  const key = "onx:auth:sync";
+  const newValue = JSON.stringify({ type, rev });
+  localStorage.setItem(key, newValue);
+  window.dispatchEvent(new StorageEvent("storage", { key, newValue }));
+}
 
 describe("browser auth store", () => {
   it("discards old stored bearer credentials and hydrates from the live cookie session", async () => {
@@ -50,5 +58,31 @@ describe("browser auth store", () => {
     expect(useAuthStore.getState().isAuthenticated).toBe(false);
     expect(queryClient.getQueryData(["servers", "list"])).toBeUndefined();
     expect(useActivityStore.getState().events).toEqual([]);
+  });
+
+  it("does not restore a session from a probe that completes after cross-tab logout", async () => {
+    let settle!: (response: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise((resolve) => { settle = resolve; }));
+    const { useAuthStore } = await import("./authStore");
+    const hydrate = useAuthStore.getState().hydrateAuth();
+    remoteSignal("logout", "next-session-revision");
+    settle(ok(user));
+    expect(await hydrate).toBe(false);
+    expect(useAuthStore.getState()).toMatchObject({ authStatus: "anonymous", user: null });
+  });
+
+  it("rejects a late sign-in after a newer cross-tab logout", async () => {
+    let settle!: (response: Response) => void;
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(ok({ authenticated: true }))
+      .mockImplementationOnce(() => new Promise((resolve) => { settle = resolve; }));
+    const { useAuthStore } = await import("./authStore");
+    const login = useAuthStore.getState().login({ username: "owner", password: "local-test" });
+    const outcome = expect(login).rejects.toThrow("Session changed");
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    remoteSignal("logout", "logout-after-probe");
+    settle(ok(user));
+    await outcome;
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
   });
 });

@@ -24,6 +24,10 @@ from app.core.browser_authority import (
 )
 from app.core.config import AppSettings, ConfigFactory, get_panel_bind
 from app.core.exceptions import NotFoundError, PasswordRequiredForExposureError
+from app.core.local_capability import (
+    parse_local_capability_header,
+    verify_local_capability,
+)
 from app.modules.auth.domain.aggregate import AccessMode, Role, User
 from app.modules.auth.infrastructure.repository import (
     SQLSystemStateRepository,
@@ -245,6 +249,22 @@ async def resolve_local_auto_auth(
     sole Host/port, HTTP intent, Origin/Fetch-Metadata, exposure, and passwordless-state
     conditions hold.
     """
+    if not is_local_profile_and_loopback_bound(settings):
+        return None
+
+    header_source: HTTPConnection | Mapping[str, str] = (
+        connection if connection is not None else headers
+    )
+    cap_status, cap_token = parse_local_capability_header(header_source)
+    if cap_status == "invalid":
+        return None
+
+    local_capability_verified = False
+    if cap_status == "present":
+        if cap_token is None or not verify_local_capability(cap_token):
+            return None
+        local_capability_verified = True
+
     authority = validate_local_ambient_request(
         connection=connection,
         settings=settings,
@@ -252,6 +272,7 @@ async def resolve_local_auto_auth(
         headers=headers,
         method=method,
         scheme=scheme,
+        native_capability=local_capability_verified,
     )
     if authority is None:
         return None
@@ -266,6 +287,8 @@ async def resolve_local_auto_auth(
         else str(state.access_mode)
     )
     if state.initialized and access_mode_val != AccessMode.LOCAL.value:
+        return None
+    if state.require_local_capability and not local_capability_verified:
         return None
 
     try:
@@ -301,6 +324,8 @@ async def resolve_local_auto_auth(
         )
         if access_mode_after != AccessMode.LOCAL.value:
             return None
+        if state.require_local_capability and not local_capability_verified:
+            return None
 
     user_repo = SQLUserRepository(session)
     user: User | None = None
@@ -322,6 +347,8 @@ async def resolve_local_auto_auth(
         ctx["scope"] = ",".join(ctx["permissions"])
     ctx["auth_mode"] = "local_zero_login"
     ctx["auth_type"] = "local_zero_login"
+    ctx["local_capability_verified"] = local_capability_verified
+    ctx["local_authority_epoch"] = int(state.local_authority_epoch)
     return ctx
 
 

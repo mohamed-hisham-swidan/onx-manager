@@ -6,8 +6,8 @@ from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.exceptions import ConflictError
 from app.modules.auth.domain.aggregate import (
-    AccessMode,
     ApiKey,
     Invitation,
     InviteStatus,
@@ -266,20 +266,31 @@ class SQLSystemStateRepository:
             )
         return self._model_to_domain(model)
 
-    async def save(self, system_state: SystemState) -> None:
+    async def save(self, system_state: SystemState, *, advance_authority: bool = False) -> None:
         model = await self._session.get(SystemStateModel, system_state.id)
+        values = {
+            "initialized": system_state.initialized,
+            "access_mode": system_state.access_mode.value,
+            "password_configured": system_state.password_configured,
+            "require_local_capability": system_state.require_local_capability,
+        }
         if model is None:
-            model = SystemStateModel(id=system_state.id)
-            self._session.add(model)
-
-        model.initialized = system_state.initialized
-        model.access_mode = str(
-            system_state.access_mode.value
-            if isinstance(system_state.access_mode, AccessMode)
-            else system_state.access_mode
+            self._session.add(SystemStateModel(id=system_state.id, **values))
+            await self._session.flush()
+            return
+        if not advance_authority and all(getattr(model, k) == v for k, v in values.items()):
+            return
+        result = await self._session.execute(
+            update(SystemStateModel)
+            .where(
+                SystemStateModel.id == system_state.id,
+                SystemStateModel.local_authority_epoch == system_state.local_authority_epoch,
+            )
+            .values(**values, local_authority_epoch=SystemStateModel.local_authority_epoch + 1)
+            .returning(SystemStateModel.id)
         )
-        model.password_configured = bool(system_state.password_configured)
-        await self._session.flush()
+        if result.scalar_one_or_none() is None:
+            raise ConflictError("Local authority changed; reload and retry")
 
     def _model_to_domain(self, model: SystemStateModel) -> SystemState:
         return SystemState(
@@ -289,6 +300,8 @@ class SQLSystemStateRepository:
             password_configured=bool(model.password_configured),
             created_at=model.created_at,
             updated_at=model.updated_at,
+            require_local_capability=bool(model.require_local_capability),
+            local_authority_epoch=int(model.local_authority_epoch),
         )
 
 

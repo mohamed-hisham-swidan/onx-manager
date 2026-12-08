@@ -55,6 +55,7 @@ class UpdateAccessModeHandler(CommandHandler[UpdateAccessModeCommand]):
                     uow.session, action="access_mode_global"
                 )
 
+            changed = state.access_mode != target_mode
             state.set_access_mode(target_mode)
             await sys_repo.save(state)
 
@@ -64,7 +65,7 @@ class UpdateAccessModeHandler(CommandHandler[UpdateAccessModeCommand]):
 
             await uow.commit()
 
-        if target_mode == AccessMode.GLOBAL:
+        if changed:
             from app.websocket.endpoint import disconnect_ambient_local_sockets
 
             await disconnect_ambient_local_sockets()
@@ -79,5 +80,6 @@ class UpdateAccessModeHandler(CommandHandler[UpdateAccessModeCommand]):
                 "user_count": user_count,
                 "version": get_app_version(),
                 "password_configured": state.password_configured,
+                "require_local_capability": state.require_local_capability,
             },
         )

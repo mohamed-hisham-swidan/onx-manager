@@ -3,7 +3,8 @@ import { WSClient } from "@/websocket/client";
 import { WSHandler } from "@/websocket/handler";
 import type { CacheUpdater } from "@/websocket/handler";
 import { ConnectionState, type WSTicketProvider } from "@/websocket/types";
-import { createAuthenticatedApi } from "@/services/api";
+import { ApiError, createAuthenticatedApi } from "@/services/api";
+import { useAuthStore } from "@/stores/authStore";
 import { useWSStore } from "@/stores/wsStore";
 
 interface UseWebSocketOptions {
@@ -14,6 +15,8 @@ interface UseWebSocketOptions {
   onStateSync?: (events: Array<Record<string, unknown>>) => void;
   onConsole?: (serverId: string, lines: string[]) => void;
   autoConnect?: boolean;
+  transportKey?: string | number;
+  onConnected?: () => void;
 }
 
 /**
@@ -81,9 +84,18 @@ export function useConsoleStream(
   }, [serverId, onLines]);
 }
 
-async function defaultTicketProvider(): Promise<string | null> {
-  const res = await createAuthenticatedApi().getWsTicket();
-  return res.ticket ?? null;
+async function defaultTicketProvider(signal?: AbortSignal): Promise<string | null> {
+  const api = createAuthenticatedApi();
+  try {
+    return (await api.getWsTicket(signal)).ticket;
+  } catch (error) {
+    const auth = useAuthStore.getState();
+    if (!(error instanceof ApiError) || error.status !== 401 || auth.user?.auth_type !== "cookie") {
+      throw error;
+    }
+    if (signal?.aborted || !await auth.refreshAuth() || signal?.aborted) return null;
+    return (await api.getWsTicket(signal)).ticket;
+  }
 }
 
 export function useWebSocket({
@@ -94,6 +106,8 @@ export function useWebSocket({
   onStateSync,
   onConsole,
   autoConnect = true,
+  transportKey,
+  onConnected,
 }: UseWebSocketOptions) {
   const setConnectionState = useWSStore((s) => s.setConnectionState);
   const setChannelState = useWSStore((s) => s.setChannelState);
@@ -110,10 +124,11 @@ export function useWebSocket({
     onEvent,
     onStateSync,
     onConsole,
+    onConnected,
   });
   useEffect(() => {
-    callbacksRef.current = { getTicket, onCacheUpdate, onEvent, onStateSync, onConsole };
-  }, [getTicket, onCacheUpdate, onEvent, onStateSync, onConsole]);
+    callbacksRef.current = { getTicket, onCacheUpdate, onEvent, onStateSync, onConsole, onConnected };
+  }, [getTicket, onCacheUpdate, onEvent, onStateSync, onConsole, onConnected]);
 
   useEffect(() => {
     if (!autoConnect) return;
@@ -132,10 +147,8 @@ export function useWebSocket({
     const client = new WSClient(
       {
         url,
-        getTicket: () =>
-          callbacksRef.current.getTicket
-            ? callbacksRef.current.getTicket()
-            : defaultTicketProvider(),
+        getTicket: (signal) => (callbacksRef.current.getTicket ?? defaultTicketProvider)(signal),
+        refreshAuth: () => useAuthStore.getState().refreshAuth(),
         autoReconnect: true,
       },
       {
@@ -143,6 +156,7 @@ export function useWebSocket({
           setConnectionState(state);
           if (state === ConnectionState.CONNECTED) {
             setUnattributedRejection(false);
+            callbacksRef.current.onConnected?.();
           }
         },
         onChannelStateChange: (channel, channelState) => {
@@ -170,8 +184,16 @@ export function useWebSocket({
     }
 
     client.connect();
+    const wake = () => client.wake();
+    const onVisibility = () => { if (document.visibilityState === "visible") wake(); };
+    window.addEventListener("focus", wake);
+    window.addEventListener("online", wake);
+    document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
+      window.removeEventListener("focus", wake);
+      window.removeEventListener("online", wake);
+      document.removeEventListener("visibilitychange", onVisibility);
       activeSubscribe = null;
       activeUnsubscribe = null;
       client.disconnect();
@@ -179,7 +201,7 @@ export function useWebSocket({
       handlerRef.current = null;
       useWSStore.setState({ channelStates: {}, unattributedRejection: false });
     };
-  }, [url, autoConnect, setConnectionState, setChannelState, removeChannelState, setUnattributedRejection]);
+  }, [url, autoConnect, transportKey, setConnectionState, setChannelState, removeChannelState, setUnattributedRejection]);
 
   const subscribe = useCallback((channels: string[]) => {
     for (const ch of channels) {

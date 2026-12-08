@@ -1,15 +1,21 @@
-import { describe, it, expect, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { act, render, screen, fireEvent } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { TopBar } from "./TopBar";
 import { useAuthStore } from "@/stores/authStore";
 import { useUIStore } from "@/stores/uiStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
+import { toast } from "@/stores/toastStore";
+
+vi.mock("@/stores/toastStore", () => ({ toast: vi.fn() }));
 
 function renderTopBar() {
   return render(
     <MemoryRouter>
-      <TopBar />
+      <Routes>
+        <Route path="/" element={<TopBar />} />
+        <Route path="/login" element={<p>Sign in route</p>} />
+      </Routes>
     </MemoryRouter>,
   );
 }
@@ -20,10 +26,14 @@ function setAuth() {
   });
 }
 
+const originalLogout = useAuthStore.getState().logout;
+
 describe("TopBar", () => {
   beforeEach(() => {
+    vi.mocked(toast).mockClear();
     useAuthStore.setState({
       isAuthenticated: false,
+      logout: originalLogout,
     });
     useUIStore.setState({
       sidebarOpen: true,
@@ -64,11 +74,26 @@ describe("TopBar", () => {
     expect(screen.queryByText("Logout")).not.toBeInTheDocument();
   });
 
-  it("logout button has click handler", () => {
+  it("waits for the server to revoke the session before leaving the panel", async () => {
     setAuth();
+    let resolveLogout!: () => void;
+    useAuthStore.setState({ logout: () => new Promise((resolve) => { resolveLogout = resolve; }) });
     renderTopBar();
-    const btn = screen.getByText("Logout");
-    expect(btn.tagName).toBe("BUTTON");
+    fireEvent.click(screen.getByRole("button", { name: "Logout" }));
+    expect(screen.getByRole("button", { name: "Logging out..." })).toBeDisabled();
+    expect(screen.queryByText("Sign in route")).not.toBeInTheDocument();
+    await act(async () => resolveLogout());
+    expect(screen.getByText("Sign in route")).toBeInTheDocument();
+  });
+
+  it("leaves the panel reachable and reports an unconfirmed revocation when offline", async () => {
+    setAuth();
+    useAuthStore.setState({ logout: async () => { throw new TypeError("Failed to fetch"); } });
+    renderTopBar();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Logout" })));
+    expect(screen.queryByText("Sign in route")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Logout" })).toBeEnabled();
+    expect(toast).toHaveBeenCalledWith("error", "Logout Failed", expect.stringContaining("not confirmed revoked"));
   });
 
   it("toggles between light and dark theme", () => {

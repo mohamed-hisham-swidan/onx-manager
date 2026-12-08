@@ -1,5 +1,5 @@
 import { useState, useMemo, type FormEvent } from "react";
-import { useNavigate, useSearchParams, Link } from "react-router-dom";
+import { Navigate, useNavigate, useSearchParams, Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { createApiClient } from "@/services/api";
 import { BrandLogo } from "@/components/brand/BrandLogo";
@@ -133,7 +133,7 @@ export function RegisterPage() {
           display_name: trimmedUsername,
           password,
         });
-        navigate("/login?registered=1");
+        navigate("/login?registered=1", { replace: true });
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Registration failed";
@@ -149,6 +149,9 @@ export function RegisterPage() {
         <p className="text-sm text-text-muted">Loading registration status...</p>
       </div>
     );
+  }
+  if (systemStatus?.deployment_profile === "local" && !systemStatus.initialized) {
+    return <Navigate to="/setup" replace />;
   }
 
   return (
@@ -170,7 +173,7 @@ export function RegisterPage() {
           </h2>
 
           {displayError && (
-            <div className="px-3 py-2 text-sm text-status-danger bg-status-danger/10 border border-status-danger/20 rounded-lg">
+            <div role="alert" className="px-3 py-2 text-sm text-status-danger bg-status-danger/10 border border-status-danger/20 rounded-lg">
               {displayError}
             </div>
           )}

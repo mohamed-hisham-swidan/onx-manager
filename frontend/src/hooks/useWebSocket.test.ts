@@ -35,6 +35,7 @@ describe("useWebSocket store wiring", () => {
 
     WSClientMock.mockImplementation(() => ({
       connect: vi.fn(),
+      wake: vi.fn(),
       disconnect: vi.fn(),
       subscribe: vi.fn(),
       unsubscribe: vi.fn(),
@@ -123,6 +124,24 @@ describe("useWebSocket store wiring", () => {
     rerender({ ticket: "next-ticket" });
     expect(await config.getTicket()).toBe("next-ticket");
     expect(WSClientMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("moves subscriptions once to the new authority while remaining enabled", () => {
+    const { result, rerender, unmount } = renderHook(
+      ({ authority }) => useWebSocket({ url: "ws://test", transportKey: authority }),
+      { initialProps: { authority: "local" } },
+    );
+    act(() => result.current.subscribe(["server:*"]));
+    const local = WSClientMock.mock.results[0].value;
+    rerender({ authority: "cookie" });
+    const credential = WSClientMock.mock.results[1].value;
+    expect(local.disconnect).toHaveBeenCalledOnce();
+    expect(credential.subscribe.mock.calls).toEqual([[["server:*"]]]);
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(credential.wake).toHaveBeenCalledOnce();
+    unmount();
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(credential.wake).toHaveBeenCalledOnce();
   });
 });
 

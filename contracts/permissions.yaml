@@ -318,6 +318,7 @@ route_permissions:
   "POST /api/v1/setup/bootstrap": {permission: null, status: not-applicable-public, note: "single-use first-run wizard; exact Origin + X-ONX-Intent CSRF check; returns 201 nonsecret status without session/cookie; rejects with 409 once instance initialized"}
   "POST /api/v1/setup/credentials": {permission: "owner", status: enforced, note: "Owner-only via require_owner(); upgrades passwordless local-admin to explicit username + password credentials, revokes sessions and local WS, requires explicit login"}
   "PUT /api/v1/setup/access-mode": {permission: "owner", status: enforced, note: "Owner-only via require_owner() — admin:full alone is NOT sufficient; requires owner role or global.* claim"}
+  "PUT /api/v1/setup/local-capability": {permission: "owner", status: enforced, note: "Local Owner only on direct loopback with verified launcher or CLI capability"}
 
   # invites
   "POST /api/v1/invites": {permission: "user:write", status: enforced, note: "invitation issuance gated; enforces presented-credential and live-user delegation ceiling plus target server permissions; returns canonical invite_url with Cache-Control: no-store"}
@@ -464,9 +465,9 @@ route_permissions:
   # ── WebSocket ───────────────────────────────────────────────────────────────
   # Status verified by code trace (2026-08-09). Evidence:
   #   - Ticket-only handshake check BEFORE accept: app/websocket/endpoint.py
-  #   - Per-channel gate at subscribe time: app/websocket/authorization.py
+  #   - Current channel authorization is checked at subscription and before outbound sends.
   #   - RESOLVED (Phase 3, commit b98da77/d096f75): plural/singular permission mismatch fixed
   #     (CHANNEL_PATTERNS uses singular permissions server:read, backup:read, plugin:read, user:read),
   #     admin:full bypass added, 3-part channel validation supported.
   "POST /api/v1/ws/ticket": {permission: null, status: missing, note: "self-service single-use WebSocket ticket mint; auth-only (same-origin browser session or approved Local Owner; exact Origin + X-ONX-Intent: 1; rejects API keys)"}
-  "WS /ws": {permission: null, status: enforced-external, note: "ticket-only subprotocol handshake (onx.v1 + ticket.<opaque>) + subscription-time channel gate; ADR-0022"}
+  "WS /ws": {permission: null, status: enforced-external, note: "ticket-only subprotocol handshake (onx.v1 + ticket.<opaque>), then expiry/revocation and current channel ACL checks; ADR-0022"}

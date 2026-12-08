@@ -88,6 +88,19 @@ describe("createApiClient", () => {
     expect(headers.has("Authorization")).toBe(false);
   });
 
+  it("does not expose a stale successful body after another session signs in", async () => {
+    let generation = 1;
+    const client = createApiClient(window.location.origin, {
+      getSessionSnapshot: () => ({ userId: "same-account", generation }),
+    });
+    vi.mocked(fetch).mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => { generation++; return [{ server_id: "previous-session-server" }]; },
+    } as Response);
+    await expect(client.listServers()).rejects.toMatchObject({ code: "SESSION_CHANGED" });
+  });
+
   it("listServers sends GET with no body", async () => {
     vi.mocked(fetch).mockImplementationOnce(mockFetch([{ server_id: "s1", name: "Test" }]));
     const result = await api.listServers();

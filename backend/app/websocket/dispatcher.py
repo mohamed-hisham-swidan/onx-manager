@@ -97,19 +97,9 @@ class EventDispatcher(EventHandler):
         message = MessageSerializer.event_to_message(event)
         serialized = message.to_json()
 
-        sent = set()
-        for channel in channels:
-            conn_ids = await self._get_connection_ids_for_channel(channel)
-            for cid in conn_ids:
-                if cid in sent:
-                    continue
-                sent.add(cid)
-                ws = await self._registry.get(cid)
-                if ws is not None:
-                    with contextlib.suppress(Exception):
-                        await ws.send_bytes(serialized)
+        await self._registry.broadcast_channels(channels, serialized)
 
-        user_ids_from_disconnected = await self._find_disconnected_user_ids(channels, sent)
+        user_ids_from_disconnected = await self._find_disconnected_user_ids(channels)
         for user_id in user_ids_from_disconnected:
             self._buffer.add(
                 user_id,
@@ -120,19 +110,10 @@ class EventDispatcher(EventHandler):
                 ),
             )
 
-    async def _get_connection_ids_for_channel(self, channel: str) -> list[str]:
-        async with self._registry._lock:
-            conn_ids = list(self._registry._channel_connections.get(channel, set()))
-        return conn_ids
-
-    async def _find_disconnected_user_ids(
-        self, channels: set[str], sent_connections: set[str]
-    ) -> set[str]:
+    async def _find_disconnected_user_ids(self, channels: set[str]) -> set[str]:
         """Return user IDs that have a channel binding overlapping *channels*
-        but hold no live connection (and were therefore not reached by the
-        send loop).  After the scan, prune stale bindings for offline users
-        whose buffer bucket is empty (no pending data) to prevent unbounded
-        growth.
+        but hold no live connection. After the scan, prune stale bindings for
+        offline users whose buffer bucket is empty (no pending data).
         """
         user_ids: set[str] = set()
         offline_with_no_match: list[str] = []

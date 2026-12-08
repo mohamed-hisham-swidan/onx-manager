@@ -424,6 +424,7 @@ def validate_local_ambient_request(
     headers: Mapping[str, str] | None = None,
     method: str | None = None,
     scheme: str | None = None,
+    native_capability: bool = False,
 ) -> RequestAuthority | None:
     """Strict fail-closed validation for ambient local zero-login browser requests.
 
@@ -436,6 +437,12 @@ def validate_local_ambient_request(
       - ``X-ONX-Intent: 1`` header
       - safe reads: ``Sec-Fetch-Site: same-origin`` (and no mismatched Origin)
       - mutations: exact ``Origin`` matching canonical loopback origin (including port)
+
+    When ``native_capability=True`` (caller already verified a host-private local
+    capability), absent ``Origin`` / ``Sec-Fetch-Site`` headers are permitted for
+    native local clients, while any present or duplicate ``Origin`` /
+    ``Sec-Fetch-Site`` header and all host/port/scheme/proxy/intent checks remain
+    strictly enforced.
     """
     from app.core.config import ConfigFactory
     from app.core.local_auth import is_local_profile_and_loopback_bound, is_loopback_client_ip
@@ -490,21 +497,19 @@ def validate_local_ambient_request(
         return None
     sfs = sfs_values[0].strip().lower() if len(sfs_values) == 1 else ""
 
-    if eff_method in SAFE_HTTP_METHODS:
-        if sfs != "same-origin":
-            return None
-        if len(origin_values) == 1:
-            parsed_origin = parse_origin_header(origin_values[0])
-            if parsed_origin is None or parsed_origin != canonical_origin:
-                return None
-    else:
-        if len(origin_values) != 1:
-            return None
+    if len(origin_values) == 1:
         parsed_origin = parse_origin_header(origin_values[0])
         if parsed_origin is None or parsed_origin != canonical_origin:
             return None
-        if sfs and sfs != "same-origin":
+
+    if len(sfs_values) == 1 and sfs != "same-origin":
+        return None
+
+    if eff_method in SAFE_HTTP_METHODS:
+        if not sfs_values and not native_capability:
             return None
+    elif not origin_values and (sfs_values or not native_capability):
+        return None
 
     return RequestAuthority(
         effective_scheme="http",

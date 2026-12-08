@@ -50,6 +50,19 @@ describe("InvitePage", () => {
     expect(screen.getByRole("link", { name: /Go to Sign In/i })).toBeInTheDocument();
   });
 
+  it("retries a failed verification without treating the invitation as invalid", async () => {
+    mockVerifyInvite
+      .mockRejectedValueOnce(new TypeError("Offline"))
+      .mockResolvedValueOnce({ valid: true, email: null, expires_at: null });
+    renderInvitePage();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/could not verify/i);
+    expect(screen.queryByText(/Invalid or Expired Invitation/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/Invitation Verified!/i)).toBeInTheDocument();
+    expect(mockVerifyInvite).toHaveBeenCalledTimes(2);
+  });
+
   it("2. Renders redemption form when token is valid", async () => {
     mockVerifyInvite.mockResolvedValueOnce({
       valid: true,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { queryClient, queryKeys } from "@/services/queryClient";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { useAuthStore } from "@/stores/authStore";
@@ -7,6 +7,7 @@ import { useActivityStore, toActivityEvent } from "@/stores/activityStore";
 import { useProvisionProgressStore, toProvisionProgressEvent } from "@/stores/provisionProgressStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import type { OperationEvent } from "@/operations/types";
+import { ACTIVE_OPERATION_STATUSES } from "@/operations/hooks/useServerActiveOperation";
 import { createAuthenticatedApi, type MetricsSnapshot } from "@/services/api";
 import { MAX_POINTS } from "@/server_manager/hooks/useServerMetrics";
 
@@ -63,6 +64,8 @@ function toQueryKey(key: string): string[] {
 export function WebSocketManager() {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   const { isLocalZeroLogin } = useDeploymentProfile();
+  const authGeneration = useAuthStore((s) => s.authGeneration);
+  const transportKey = `${isLocalZeroLogin ? "local" : "session"}:${authGeneration}`;
   const canConnect = isAuthenticated || isLocalZeroLogin;
   const addEvent = useActivityStore((s) => s.addEvent);
   const setEvents = useActivityStore((s) => s.setEvents);
@@ -162,14 +165,62 @@ export function WebSocketManager() {
     [setEvents],
   );
 
-  const getTicket = useCallback(async (): Promise<string | null> => {
-    const res = await createAuthenticatedApi().getWsTicket();
-    return res.ticket ?? null;
-  }, []);
+  const reconciliation = useRef<AbortController | null>(null);
+  const reconcileOperations = useCallback(() => {
+    if (!canConnect || reconciliation.current) return;
+    const controller = new AbortController();
+    reconciliation.current = controller;
+    const { signal } = controller;
+    const api = createAuthenticatedApi();
+    void (async () => {
+      const ids = new Set(Object.keys(useOperationStore.getState().operations));
+      const drawer = useOperationStore.getState().activeDrawerId;
+      if (drawer) ids.add(drawer);
+      const lists = await Promise.allSettled(
+        Array.from(ACTIVE_OPERATION_STATUSES, (status) => api.listOperations({ status }, signal)),
+      );
+      for (const result of lists) {
+        if (result.status === "fulfilled") for (const operation of result.value) ids.add(operation.id);
+      }
+      const tracked = [...ids];
+      for (let index = 0; index < tracked.length && !signal.aborted; index += 6) {
+        await Promise.allSettled(tracked.slice(index, index + 6).map(async (id) => {
+          try {
+            const detail = await api.getOperation(id, signal);
+            if (signal.aborted) return;
+            const store = useOperationStore.getState();
+            if (detail.last_event_seq >= (store.operations[id]?.last_event_seq ?? 0)) {
+              store.setOperation(detail);
+            }
+          } catch {
+            if (!signal.aborted) useOperationStore.getState().setLoadError(id, true);
+          }
+        }));
+      }
+    })().finally(() => {
+      if (reconciliation.current === controller) reconciliation.current = null;
+    });
+  }, [canConnect]);
+
+  useEffect(() => {
+    if (!canConnect) return;
+    const onVisible = () => { if (document.visibilityState === "visible") reconcileOperations(); };
+    window.addEventListener("focus", reconcileOperations);
+    window.addEventListener("online", reconcileOperations);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("focus", reconcileOperations);
+      window.removeEventListener("online", reconcileOperations);
+      document.removeEventListener("visibilitychange", onVisible);
+      reconciliation.current?.abort();
+      reconciliation.current = null;
+    };
+  }, [canConnect, transportKey, reconcileOperations]);
 
   const { subscribe } = useWebSocket({
     url: `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/ws`,
-    getTicket,
+    transportKey,
+    onConnected: reconcileOperations,
     onCacheUpdate,
     onEvent,
     onStateSync,

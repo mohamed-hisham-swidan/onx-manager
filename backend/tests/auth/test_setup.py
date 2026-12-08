@@ -21,6 +21,11 @@ from app.core.local_auth import (
     ensure_local_admin_provisioned,
     resolve_local_auto_auth,
 )
+from app.core.local_capability import (
+    LOCAL_CAPABILITY_HEADER,
+    issue_local_capability,
+    read_local_capability,
+)
 from app.core.persistence.db import database
 from app.core.settings_store import get_live_settings
 from app.modules.auth.infrastructure.models import RoleModel, SystemStateModel
@@ -40,6 +45,55 @@ from tests.helpers import (
     seed_system_state,
     seed_user,
 )
+
+
+@pytest.mark.asyncio
+async def test_local_capability_native_proof_policy_and_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ONX_DEPLOYMENT_PROFILE", "local")
+    monkeypatch.setenv("ONX_PANEL_BIND_HOST", "127.0.0.1")
+    monkeypatch.setattr(config_mod, "_ACTIVE_PANEL_BIND_HOST", "127.0.0.1")
+    monkeypatch.setattr(config_mod, "_ACTIVE_PANEL_BIND_PORT", 8000)
+    path = issue_local_capability()
+    secret = read_local_capability()
+    assert secret is not None
+    assert issue_local_capability() == path and read_local_capability() == secret
+    if os.name == "posix":
+        path.chmod(0o644)
+        assert read_local_capability() is None
+        path.chmod(0o600)
+    policy = "/api/v1/setup/local-capability"
+    async with open_local_test_client(include_origin=False, fetch_site=None) as native:
+        me = "/api/v1/auth/me"
+        assert (await native.get(me)).status_code == 401
+        proof = {LOCAL_CAPABILITY_HEADER: secret}
+        for invalid in (
+            {"Host": "127.0.0.1:8001"},
+            {"Origin": "http://localhost:8000"},
+            {"Forwarded": "for=127.0.0.1"},
+            {"Sec-Fetch-Site": "cross-site"},
+        ):
+            assert (await native.get(me, headers={**proof, **invalid})).status_code == 401
+        assert (await native.get(me, headers=proof)).json()["user_id"] == LOCAL_ADMIN_USER_ID
+        assert (await native.put(
+            policy, json={"require_local_capability": True},
+            headers={**proof, "Sec-Fetch-Site": "same-origin"},
+        )).status_code == 401
+        assert (await native.put(
+            policy, json={"require_local_capability": True}, headers=proof,
+        )).json() == {"require_local_capability": True}
+        assert (await native.get("/api/v1/setup/status")).json()["require_local_capability"]
+
+        issue_local_capability(rotate=True)
+        assert (await native.get(me, headers=proof)).status_code == 401
+        replacement = read_local_capability()
+        assert replacement and replacement != secret
+        assert (await native.put(
+            policy, json={"require_local_capability": False},
+            headers={LOCAL_CAPABILITY_HEADER: replacement},
+        )).json() == {"require_local_capability": False}
 
 
 class TestBootstrapAndAccessMode:

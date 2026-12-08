@@ -39,7 +39,7 @@ function createMockWebSocket() {
             data: (args[0] as { data?: unknown } | undefined)?.data ?? args[0],
           });
         } else {
-          handler();
+          handler(...args);
         }
       }
     },
@@ -164,16 +164,18 @@ describe("WSClient", () => {
     expect(mockWs.send).toHaveBeenCalledWith(JSON.stringify({ type: "ping" }));
   });
 
-  it("queues messages when disconnected", async () => {
+  it("does not replay console inputs or duplicate pending subscriptions on reconnect", async () => {
     const client = createClient({
       url: "ws://test",
       getTicket: async () => "test-token",
     });
-    client.send({ type: "ping" });
-    expect(mockWs.send).not.toHaveBeenCalled();
+    client.sendExecInput("server-demo", "say do not replay");
+    client.subscribe(["server:s01"]);
     await connect(client);
     mockWs.trigger("open");
-    expect(mockWs.send).toHaveBeenCalledWith(JSON.stringify({ type: "ping" }));
+    expect(mockWs.send.mock.calls).toEqual([
+      [JSON.stringify({ type: "subscribe", channels: ["server:s01"] })],
+    ]);
   });
 
   it("subscribes to channels", async () => {
@@ -220,29 +222,37 @@ describe("WSClient", () => {
     expect(msgSpy).toHaveBeenCalledWith({ type: "pong" });
   });
 
-  it("disconnects on auth_expired", async () => {
-    const client = createClient({
-      url: "ws://test",
-      getTicket: async () => "test-token",
-    });
-    const stateSpy = vi.fn();
-    client.setHandlers({ onStateChange: stateSpy });
+  it.each(["close", "message"])("renews an expired session after %s and uses a new ticket", async (via) => {
+    vi.useFakeTimers();
+    const refreshAuth = vi.fn(async () => true);
+    const getTicket = vi.fn().mockResolvedValueOnce("first").mockResolvedValueOnce("fresh");
+    const client = createClient({ url: "ws://test", getTicket, refreshAuth, baseDelay: 50 });
     await connect(client);
     mockWs.trigger("open");
-
-    const message = JSON.stringify({ type: "auth_expired" });
-    mockWs.trigger("message", { data: message });
-    expect(client.state).toBe(ConnectionState.DISCONNECTED);
+    if (via === "close") {
+      mockWs.trigger("close", { code: 1008, reason: "Authentication expired" });
+    } else {
+      mockWs.trigger("message", JSON.stringify({ type: "auth_expired" }));
+    }
+    expect(client.state).toBe(ConnectionState.RECONNECTING);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(refreshAuth).toHaveBeenCalledOnce();
+    expect(WebSocket).toHaveBeenLastCalledWith("ws://test", ["onx.v1", "ticket.fresh"]);
   });
 
   it("does not open a socket when a ticket resolves after disconnect", async () => {
+    let controllerSignal: AbortSignal | undefined;
     let resolveTicket!: (ticket: string) => void;
     const ticket = new Promise<string>((resolve) => {
       resolveTicket = resolve;
     });
-    const client = createClient({ url: "ws://test", getTicket: () => ticket });
+    const client = createClient({ url: "ws://test", getTicket: (signal) => {
+      controllerSignal = signal;
+      return ticket;
+    } });
     client.connect();
     client.disconnect();
+    expect(controllerSignal?.aborted).toBe(true);
     resolveTicket("stale-ticket");
     await ticket;
     expect(WebSocket).not.toHaveBeenCalled();

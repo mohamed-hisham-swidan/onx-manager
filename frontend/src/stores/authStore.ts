@@ -8,9 +8,32 @@ import { useProvisionProgressStore } from "./provisionProgressStore";
 import type { CurrentUserResponse, LoginRequest, LoginResponse } from "../types";
 
 const LEGACY_STORAGE_KEY = "onx_auth";
+const AUTH_SYNC_STORAGE_KEY = "onx:auth:sync";
 const AUTH_LOCK_PREFIX = "onx-auth-session";
+const LIFECYCLE_CLEANUP_SYMBOL = Symbol.for("onx.authStore.lifecycleCleanup");
 
 export type AuthHydrationState = "unknown" | "authenticated" | "anonymous";
+export type AuthSyncSignalType = "logout" | "session-updated" | "refresh";
+
+interface AuthSyncMarker {
+  rev: string;
+  type: AuthSyncSignalType;
+}
+
+export interface AuthSessionIdentity {
+  userId: string;
+  authType: string;
+  sessionId: string | null;
+}
+
+export interface AuthSessionSnapshot {
+  generation: number;
+  userId: string | null;
+  authType: string | null;
+  sessionId: string | null;
+  syncRevision: string | null;
+  syncSignalType: AuthSyncSignalType | null;
+}
 
 function cleanupLegacyAuthStorage(): void {
   try {
@@ -23,6 +46,81 @@ function cleanupLegacyAuthStorage(): void {
 }
 
 cleanupLegacyAuthStorage();
+
+function generateRevisionToken(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const randA = Math.random().toString(36).slice(2, 10);
+  const randB = Math.random().toString(36).slice(2, 10);
+  return `${Date.now().toString(36)}-${randA}${randB}`;
+}
+
+function isValidSyncSignalType(value: unknown): value is AuthSyncSignalType {
+  return value === "logout" || value === "session-updated" || value === "refresh";
+}
+
+function readSyncMarker(): AuthSyncMarker | null {
+  try {
+    if (typeof localStorage === "undefined") {
+      return null;
+    }
+    const raw = localStorage.getItem(AUTH_SYNC_STORAGE_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (
+      parsed &&
+      typeof parsed.rev === "string" &&
+      parsed.rev.length > 0 &&
+      isValidSyncSignalType(parsed.type)
+    ) {
+      return { rev: parsed.rev, type: parsed.type };
+    }
+  } catch {
+    // Ignore malformed or restricted storage reads
+  }
+  return null;
+}
+
+let lastObservedSyncRev: string | null = readSyncMarker()?.rev ?? null;
+let lastObservedSyncType: AuthSyncSignalType | null = readSyncMarker()?.type ?? null;
+
+function publishSyncSignal(type: AuthSyncSignalType): string {
+  const rev = generateRevisionToken();
+  lastObservedSyncRev = rev;
+  lastObservedSyncType = type;
+  try {
+    if (typeof localStorage !== "undefined") {
+      const payload: AuthSyncMarker = { rev, type };
+      localStorage.setItem(AUTH_SYNC_STORAGE_KEY, JSON.stringify(payload));
+    }
+  } catch {
+    // Ignore storage write failures in restricted environments
+  }
+  return rev;
+}
+
+function getSessionIdentity(user: CurrentUserResponse | null): AuthSessionIdentity | null {
+  if (!user || !user.user_id) {
+    return null;
+  }
+  return {
+    userId: user.user_id,
+    authType: user.auth_type ?? "unknown",
+    sessionId: user.session_id ?? null,
+  };
+}
+
+function isSameSessionIdentity(
+  a: AuthSessionIdentity | null,
+  b: AuthSessionIdentity | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.userId === b.userId && a.authType === b.authType && a.sessionId === b.sessionId;
+}
 
 function getSameOrigin(): string {
   if (typeof window !== "undefined" && window.location && window.location.origin) {
@@ -40,18 +138,26 @@ function buildSameOriginUrl(path: string): string {
   return url.toString();
 }
 
-function sameOriginFetch(path: string, init: RequestInit = {}): Promise<Response> {
+function sameOriginFetch(
+  path: string,
+  init: RequestInit & { requestKind?: "user" | "poll" } = {},
+): Promise<Response> {
+  const { requestKind, ...fetchInit } = init;
   const url = buildSameOriginUrl(path);
-  const headers = new Headers(init.headers);
+  const headers = new Headers(fetchInit.headers);
   headers.set("X-ONX-Intent", "1");
-  if (init.body !== undefined && !headers.has("Content-Type")) {
+  if (requestKind === "poll") {
+    headers.set("X-ONX-Request-Kind", "poll");
+  }
+  if (fetchInit.body !== undefined && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
   return fetch(url, {
-    ...init,
+    ...fetchInit,
     headers,
     credentials: "same-origin",
     cache: "no-store",
+    redirect: "error",
   });
 }
 
@@ -117,13 +223,25 @@ interface ProbeMeResult {
   user: CurrentUserResponse | null;
 }
 
-async function probeMe(): Promise<ProbeMeResult> {
-  const res = await sameOriginFetch("/api/v1/auth/me", { method: "GET" });
+async function probeMe(options?: { requestKind?: "user" | "poll" }): Promise<ProbeMeResult> {
+  const res = await sameOriginFetch("/api/v1/auth/me", {
+    method: "GET",
+    requestKind: options?.requestKind,
+  });
   if (!res.ok) {
     return { status: res.status, user: null };
   }
   const user = (await res.json()) as CurrentUserResponse;
   return { status: res.status, user };
+}
+
+function clearSensitiveCaches(): void {
+  resetAuthenticatedApi();
+  queryClient.clear();
+  useActivityStore.getState().clear();
+  useProvisionProgressStore.getState().clear();
+  useOperationStore.getState().reset();
+  useLastUsedServerStore.getState().clear();
 }
 
 function syncUserQueryCache(user: CurrentUserResponse | null): void {
@@ -138,6 +256,7 @@ function syncUserQueryCache(user: CurrentUserResponse | null): void {
 
 let inFlightHydrate: Promise<boolean> | null = null;
 let inFlightRefresh: Promise<boolean> | null = null;
+let inFlightReconcile: Promise<boolean> | null = null;
 
 export interface AuthState {
   isAuthenticated: boolean;
@@ -151,69 +270,167 @@ export interface AuthState {
   logout: () => Promise<void>;
   refreshAuth: () => Promise<boolean>;
   clearLocalSession: () => void;
+  revokeCurrentSession: (sessionId: string) => Promise<void>;
+}
+
+let triggerReconcileFromSignal: (() => void) | null = null;
+let triggerWakeReconcile: (() => void) | null = null;
+
+function clearLocalSessionInternal(): void {
+  cleanupLegacyAuthStorage();
+  clearSensitiveCaches();
+  useAuthStore.setState((state) => ({
+    isAuthenticated: false,
+    authStatus: "anonymous",
+    user: null,
+    refreshed: false,
+    lastRefreshedAt: null,
+    authGeneration: state.authGeneration + 1,
+  }));
+}
+
+function reconcileSyncMarkerFromStorage(options?: { scheduleRemoteReprobe?: boolean }): AuthSyncMarker | null {
+  const latest = readSyncMarker();
+  if (!latest) {
+    return null;
+  }
+  if (latest.rev === lastObservedSyncRev) {
+    return latest;
+  }
+  lastObservedSyncRev = latest.rev;
+  lastObservedSyncType = latest.type;
+
+  if (latest.type === "logout") {
+    clearLocalSessionInternal();
+  } else if (options?.scheduleRemoteReprobe !== false) {
+    triggerReconcileFromSignal?.();
+  }
+  return latest;
+}
+
+export function getAuthSessionSnapshot(): AuthSessionSnapshot {
+  reconcileSyncMarkerFromStorage({ scheduleRemoteReprobe: true });
+  const state = useAuthStore.getState();
+  return {
+    generation: state.authGeneration,
+    userId: state.user?.user_id ?? null,
+    authType: state.user?.auth_type ?? null,
+    sessionId: state.user?.session_id ?? null,
+    syncRevision: lastObservedSyncRev,
+    syncSignalType: lastObservedSyncType,
+  };
 }
 
 export const useAuthStore = create<AuthState>((set, get) => {
   const clearLocalSession = () => {
-    cleanupLegacyAuthStorage();
-    resetAuthenticatedApi();
-    queryClient.clear();
-    useActivityStore.getState().clear();
-    useProvisionProgressStore.getState().clear();
-    useOperationStore.getState().reset();
-    useLastUsedServerStore.getState().clear();
-    set((state) => ({
-      isAuthenticated: false,
-      authStatus: "anonymous",
-      user: null,
-      refreshed: false,
-      lastRefreshedAt: null,
-      authGeneration: state.authGeneration + 1,
-    }));
+    clearLocalSessionInternal();
+  };
+
+  const revokeCurrentSession = (sessionId: string) => withOriginAuthLock(async () => {
+    reconcileSyncMarkerFromStorage({ scheduleRemoteReprobe: false });
+    if (get().user?.session_id !== sessionId) {
+      throw new Error("The current browser session has changed.");
+    }
+    const res = await sameOriginFetch(`/api/v1/auth/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, "Session revocation failed."));
+    publishSyncSignal("logout");
+    clearLocalSessionInternal();
+  });
+
+  const isFenced = (expectedGeneration: number, expectedSyncRev: string | null): boolean => {
+    reconcileSyncMarkerFromStorage({ scheduleRemoteReprobe: true });
+    if (get().authGeneration !== expectedGeneration) {
+      return true;
+    }
+    if (lastObservedSyncRev !== expectedSyncRev) {
+      return true;
+    }
+    return false;
   };
 
   const applyAuthenticatedUser = (
     user: CurrentUserResponse,
-    generation: number,
-    options?: { markRefreshed?: boolean },
+    expectedGeneration: number,
+    expectedSyncRev: string | null,
+    options?: { markRefreshed?: boolean; forceGenerationBump?: boolean },
   ): boolean => {
-    if (get().authGeneration !== generation) {
+    if (isFenced(expectedGeneration, expectedSyncRev)) {
       return false;
     }
-    const prevUserId = get().user?.user_id ?? null;
-    if (prevUserId && user.user_id && prevUserId !== user.user_id) {
-      queryClient.clear();
+
+    const current = get();
+    const prevIdentity = getSessionIdentity(current.user);
+    const nextIdentity = getSessionIdentity(user);
+
+    const switchedKnownAuthority =
+      prevIdentity !== null && !isSameSessionIdentity(prevIdentity, nextIdentity);
+    const transitionedFromAnonymous =
+      current.authStatus === "anonymous" && nextIdentity !== null;
+    const shouldBumpGeneration = Boolean(
+      options?.forceGenerationBump || switchedKnownAuthority || transitionedFromAnonymous,
+    );
+
+    if (switchedKnownAuthority || options?.forceGenerationBump) {
+      clearSensitiveCaches();
     }
+
     syncUserQueryCache(user);
+
+    let applied = false;
     set((state) => {
-      if (state.authGeneration !== generation) {
+      if (state.authGeneration !== expectedGeneration || lastObservedSyncRev !== expectedSyncRev) {
         return state;
       }
+      applied = true;
       return {
         isAuthenticated: true,
         authStatus: "authenticated",
         user,
-        refreshed: options?.markRefreshed ? true : state.refreshed,
-        lastRefreshedAt: options?.markRefreshed ? Date.now() : state.lastRefreshedAt,
+        refreshed: options?.markRefreshed
+          ? true
+          : shouldBumpGeneration
+            ? false
+            : state.refreshed,
+        lastRefreshedAt: options?.markRefreshed
+          ? Date.now()
+          : shouldBumpGeneration
+            ? null
+            : state.lastRefreshedAt,
+        authGeneration: shouldBumpGeneration
+          ? state.authGeneration + 1
+          : state.authGeneration,
       };
     });
-    return get().authGeneration === generation;
+
+    return applied;
   };
 
-  const refreshUnderLock = async (expectedGeneration: number): Promise<boolean> => {
+  const refreshUnderLock = async (
+    expectedGeneration: number,
+    expectedSyncRev: string | null,
+    options?: { requestKind?: "user" | "poll" },
+  ): Promise<boolean> => {
     return withOriginAuthLock(async () => {
-      if (get().authGeneration !== expectedGeneration) {
+      if (isFenced(expectedGeneration, expectedSyncRev)) {
         return false;
       }
 
       // Re-probe /me first under the lock in case another tab already rotated cookies.
       try {
-        const recheck = await probeMe();
-        if (get().authGeneration !== expectedGeneration) {
+        const recheck = await probeMe({ requestKind: options?.requestKind });
+        if (isFenced(expectedGeneration, expectedSyncRev)) {
           return false;
         }
         if (recheck.status === 200 && recheck.user) {
-          return applyAuthenticatedUser(recheck.user, expectedGeneration, { markRefreshed: true });
+          return applyAuthenticatedUser(recheck.user, expectedGeneration, expectedSyncRev, {
+            markRefreshed: true,
+          });
+        }
+        if (recheck.status === 403) {
+          clearLocalSession();
+          return false;
         }
         if (recheck.status !== 401) {
           return false;
@@ -232,8 +449,9 @@ export const useAuthStore = create<AuthState>((set, get) => {
       try {
         const refreshRes = await sameOriginFetch("/api/v1/auth/refresh", {
           method: "POST",
+          requestKind: options?.requestKind,
         });
-        if (get().authGeneration !== expectedGeneration) {
+        if (isFenced(expectedGeneration, expectedSyncRev)) {
           return false;
         }
         if (!refreshRes.ok) {
@@ -246,18 +464,21 @@ export const useAuthStore = create<AuthState>((set, get) => {
         return false;
       }
 
-      if (get().authGeneration !== expectedGeneration) {
+      if (isFenced(expectedGeneration, expectedSyncRev)) {
         return false;
       }
 
       // Validate refreshed session against live /me authority.
       try {
-        const verified = await probeMe();
-        if (get().authGeneration !== expectedGeneration) {
+        const verified = await probeMe({ requestKind: options?.requestKind });
+        if (isFenced(expectedGeneration, expectedSyncRev)) {
           return false;
         }
         if (verified.status === 200 && verified.user) {
-          return applyAuthenticatedUser(verified.user, expectedGeneration, { markRefreshed: true });
+          const publishedRev = publishSyncSignal("refresh");
+          return applyAuthenticatedUser(verified.user, expectedGeneration, publishedRev, {
+            markRefreshed: true,
+          });
         }
         if (verified.status === 401 || verified.status === 403) {
           clearLocalSession();
@@ -266,6 +487,85 @@ export const useAuthStore = create<AuthState>((set, get) => {
       } catch {
         return false;
       }
+    });
+  };
+
+  const reconcileSessionFromServer = async (options?: {
+    requestKind?: "user" | "poll";
+    allowRefreshWhenAuthenticated?: boolean;
+  }): Promise<boolean> => {
+    reconcileSyncMarkerFromStorage({ scheduleRemoteReprobe: false });
+    if (inFlightReconcile) {
+      return inFlightReconcile;
+    }
+
+    const startGen = get().authGeneration;
+    const startRev = lastObservedSyncRev;
+    const wasAuthenticated = get().isAuthenticated;
+
+    const task = (async (): Promise<boolean> => {
+      try {
+        const result = await probeMe({ requestKind: options?.requestKind ?? "poll" });
+        if (isFenced(startGen, startRev)) {
+          return false;
+        }
+        if (result.status === 200 && result.user) {
+          return applyAuthenticatedUser(result.user, startGen, startRev);
+        }
+        if (result.status === 401) {
+          if (wasAuthenticated && options?.allowRefreshWhenAuthenticated !== false) {
+            return await refreshUnderLock(startGen, startRev, {
+              requestKind: options?.requestKind ?? "poll",
+            });
+          }
+          if (wasAuthenticated) {
+            clearLocalSession();
+            return false;
+          }
+          if (get().authStatus === "unknown" && !isFenced(startGen, startRev)) {
+            set({
+              isAuthenticated: false,
+              authStatus: "anonymous",
+              user: null,
+            });
+          }
+          return false;
+        }
+        if (result.status === 403) {
+          clearLocalSession();
+          return false;
+        }
+        // 5xx or unexpected non-auth status: preserve current session (transport/server recovery).
+        return get().isAuthenticated;
+      } catch {
+        // Transport failure does not imply confirmed logout.
+        return get().isAuthenticated;
+      } finally {
+        inFlightReconcile = null;
+      }
+    })();
+
+    inFlightReconcile = task;
+    return task;
+  };
+
+  triggerReconcileFromSignal = () => {
+    const revision = lastObservedSyncRev;
+    const reconcile = () => {
+      if (lastObservedSyncRev !== revision || lastObservedSyncType === "logout") return;
+      void reconcileSessionFromServer({
+        requestKind: "poll",
+        allowRefreshWhenAuthenticated: false,
+      });
+    };
+    if (inFlightReconcile) void inFlightReconcile.then(reconcile);
+    else reconcile();
+  };
+
+  triggerWakeReconcile = () => {
+    void reconcileSessionFromServer({
+      requestKind: "poll",
+      allowRefreshWhenAuthenticated: true,
     });
   };
 
@@ -278,8 +578,10 @@ export const useAuthStore = create<AuthState>((set, get) => {
     authGeneration: 0,
 
     clearLocalSession,
+    revokeCurrentSession,
 
     hydrateAuth: async (options?: { force?: boolean }) => {
+      reconcileSyncMarkerFromStorage({ scheduleRemoteReprobe: false });
       const current = get();
       if (!options?.force && current.authStatus !== "unknown") {
         return current.isAuthenticated;
@@ -289,18 +591,19 @@ export const useAuthStore = create<AuthState>((set, get) => {
       }
 
       const startGen = get().authGeneration;
+      const startRev = lastObservedSyncRev;
       const task = (async (): Promise<boolean> => {
         try {
           const initial = await probeMe();
-          if (get().authGeneration !== startGen) {
+          if (isFenced(startGen, startRev)) {
             return false;
           }
           if (initial.status === 200 && initial.user) {
-            return applyAuthenticatedUser(initial.user, startGen);
+            return applyAuthenticatedUser(initial.user, startGen, startRev);
           }
           if (initial.status === 401) {
-            const refreshed = await refreshUnderLock(startGen);
-            if (!refreshed && get().authGeneration === startGen && get().authStatus === "unknown") {
+            const refreshed = await refreshUnderLock(startGen, startRev);
+            if (!refreshed && !isFenced(startGen, startRev) && get().authStatus === "unknown") {
               set({
                 isAuthenticated: false,
                 authStatus: "anonymous",
@@ -309,7 +612,11 @@ export const useAuthStore = create<AuthState>((set, get) => {
             }
             return refreshed;
           }
-          if (get().authGeneration === startGen) {
+          if (initial.status === 403) {
+            clearLocalSession();
+            return false;
+          }
+          if (!isFenced(startGen, startRev) && get().authStatus === "unknown") {
             set({
               isAuthenticated: false,
               authStatus: "anonymous",
@@ -318,7 +625,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
           }
           return false;
         } catch {
-          if (get().authGeneration === startGen) {
+          if (!isFenced(startGen, startRev) && get().authStatus === "unknown") {
             set({
               isAuthenticated: false,
               authStatus: "anonymous",
@@ -337,6 +644,10 @@ export const useAuthStore = create<AuthState>((set, get) => {
 
     login: async (credentials: LoginRequest) => {
       return withOriginAuthLock(async () => {
+        reconcileSyncMarkerFromStorage({ scheduleRemoteReprobe: false });
+        const startRev = lastObservedSyncRev;
+        const startGen = get().authGeneration;
+
         const res = await sameOriginFetch("/api/v1/auth/login", {
           method: "POST",
           body: JSON.stringify(credentials),
@@ -349,33 +660,34 @@ export const useAuthStore = create<AuthState>((set, get) => {
 
         const loginData = (await res.json()) as LoginResponse;
 
-        // Advance generation so any stale in-flight hydrate/refresh cannot overwrite this login.
-        let nextGen = 0;
-        set((state) => {
-          nextGen = state.authGeneration + 1;
-          return { authGeneration: nextGen };
-        });
-
         // Validate live cookie session via /api/v1/auth/me before declaring authenticated.
         const me = await probeMe();
+        if (isFenced(startGen, startRev)) {
+          throw new Error("Session changed during sign-in. Try again.");
+        }
         if (me.status !== 200 || !me.user) {
           clearLocalSession();
           throw new Error("Session cookie verification failed after sign-in.");
         }
 
-        applyAuthenticatedUser(me.user, nextGen);
+        const publishedRev = publishSyncSignal("session-updated");
+        applyAuthenticatedUser(me.user, startGen, publishedRev, {
+          forceGenerationBump: true,
+        });
         return loginData;
       });
     },
 
     refreshAuth: async () => {
+      reconcileSyncMarkerFromStorage({ scheduleRemoteReprobe: false });
       if (inFlightRefresh) {
         return inFlightRefresh;
       }
       const startGen = get().authGeneration;
+      const startRev = lastObservedSyncRev;
       const task = (async (): Promise<boolean> => {
         try {
-          return await refreshUnderLock(startGen);
+          return await refreshUnderLock(startGen, startRev);
         } finally {
           inFlightRefresh = null;
         }
@@ -398,8 +710,85 @@ export const useAuthStore = create<AuthState>((set, get) => {
           throw new Error(msg);
         }
 
+        publishSyncSignal("logout");
         clearLocalSession();
       });
     },
   };
 });
+
+function handleStorageEvent(event: StorageEvent): void {
+  if (event.key !== null && event.key !== AUTH_SYNC_STORAGE_KEY) {
+    return;
+  }
+  const latest = readSyncMarker();
+  if (!latest) {
+    lastObservedSyncRev = null;
+    lastObservedSyncType = null;
+    return;
+  }
+  reconcileSyncMarkerFromStorage({ scheduleRemoteReprobe: true });
+}
+
+function handleWakeEvent(): void {
+  const prevRev = lastObservedSyncRev;
+  const latest = reconcileSyncMarkerFromStorage({ scheduleRemoteReprobe: false });
+  if (latest && latest.rev !== prevRev) {
+    if (latest.type === "logout") {
+      return;
+    }
+    triggerReconcileFromSignal?.();
+    return;
+  }
+  if (useAuthStore.getState().authStatus !== "unknown") {
+    void (async () => {
+      if (inFlightHydrate || inFlightRefresh || inFlightReconcile) {
+        return;
+      }
+      // Coalesced non-touch live /me check (and non-touch refresh if needed) on wake.
+      triggerWakeReconcile?.();
+    })();
+  }
+}
+
+function handleVisibilityChange(): void {
+  if (typeof document !== "undefined" && document.visibilityState === "visible") {
+    handleWakeEvent();
+  }
+}
+
+export function disposeAuthSyncListeners(): void {
+  const globalStore = globalThis as Record<PropertyKey, unknown>;
+  const cleanup = globalStore[LIFECYCLE_CLEANUP_SYMBOL];
+  if (typeof cleanup === "function") {
+    (cleanup as () => void)();
+    delete globalStore[LIFECYCLE_CLEANUP_SYMBOL];
+  }
+}
+
+function installAuthSyncListeners(): void {
+  disposeAuthSyncListeners();
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") {
+    return;
+  }
+
+  window.addEventListener("storage", handleStorageEvent);
+  window.addEventListener("focus", handleWakeEvent);
+  window.addEventListener("online", handleWakeEvent);
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+  }
+
+  const cleanup = () => {
+    window.removeEventListener("storage", handleStorageEvent);
+    window.removeEventListener("focus", handleWakeEvent);
+    window.removeEventListener("online", handleWakeEvent);
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    }
+  };
+
+  (globalThis as Record<PropertyKey, unknown>)[LIFECYCLE_CLEANUP_SYMBOL] = cleanup;
+}
+
+installAuthSyncListeners();

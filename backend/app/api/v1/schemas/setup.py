@@ -17,6 +17,11 @@ class SystemStatusResponse(BaseModel):
     password_configured: bool = False
     auth_mode: Literal["local_zero_login", "jwt"] = "jwt"
     bootstrap_token_required: bool = False
+    require_local_capability: bool = False
+
+
+class LocalCapabilityPolicy(BaseModel):
+    require_local_capability: bool
 
 
 class BootstrapRequest(BaseModel):
