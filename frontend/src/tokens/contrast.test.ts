@@ -529,7 +529,7 @@ describe("WCAG 2.1 AA Contrast Computation (Real CSS Parser - Task 2)", () => {
   });
 
   describe("Wave 2b Hardening: Hover/Active States, Accent Overrides, Danger Solid & Checkbox", () => {
-    it("enforces accent hover and active button states >= 4.5:1 across all 12 skin/mode palettes", () => {
+    it("enforces default accent text and button states >= 4.5:1 across all 12 skin/mode palettes", () => {
       for (const [key, pattern] of Object.entries(SELECTOR_PATTERNS)) {
         const raw = parseCssBlock(cssContent, pattern);
         const contrastText = raw["--accent-contrast-text"];
@@ -541,32 +541,46 @@ describe("WCAG 2.1 AA Contrast Computation (Real CSS Parser - Task 2)", () => {
           calculateContrastRatio(contrastText, raw["--accent-active"]),
           `${key} accent-active`,
         ).toBeGreaterThanOrEqual(4.5);
-        expect(
-          calculateContrastRatio(raw["--text-accent"], raw["--surface-card"]),
-          `${key} text-accent on card`,
-        ).toBeGreaterThanOrEqual(4.5);
-        expect(
-          calculateContrastRatio(raw["--status-info"], raw["--surface-card"]),
-          `${key} status-info on card`,
-        ).toBeGreaterThanOrEqual(4.5);
+        for (const surface of ["page", "card", "elevated", "muted"]) {
+          for (const token of ["--text-accent", "--status-info"]) {
+            expect(
+              calculateContrastRatio(raw[token], raw[`--surface-${surface}`]),
+              `${key} ${token} on ${surface}`,
+            ).toBeGreaterThanOrEqual(4.5);
+          }
+        }
       }
     });
 
-    it("enforces all 6 accent overrides meet >= 4.5:1 button states and >= 3.0:1 focus rings in light & dark", () => {
+    it("checks accent overrides against every skin and mode, including descendant scopes", () => {
       for (const accent of ["blue", "emerald", "violet", "amber", "rose", "cyan"]) {
         const basePattern = `\\[data-skin\\]\\.dark\\[data-accent="${accent}"\\]`;
-        const darkPattern = `:root\\[data-skin\\]\\[data-mode="dark"\\]\\[data-accent="${accent}"\\]`;
+        const darkPattern = `\\[data-skin\\]\\[data-mode="dark"\\]\\[data-accent="${accent}"\\]`;
         const base = parseCssBlock(cssContent, basePattern);
-        const dark = parseCssBlock(cssContent, darkPattern);
+        const dark = { ...base, ...parseCssBlock(cssContent, darkPattern) };
 
-        const ink = base["--accent-contrast-text"];
-        expect(calculateContrastRatio(ink, base["--accent-primary"]), `${accent} primary`).toBeGreaterThanOrEqual(4.5);
-        expect(calculateContrastRatio(ink, base["--accent-hover"]), `${accent} hover`).toBeGreaterThanOrEqual(4.5);
-        expect(calculateContrastRatio(ink, base["--accent-active"]), `${accent} active`).toBeGreaterThanOrEqual(4.5);
-        expect(calculateContrastRatio(base["--border-focus"], "#ffffff"), `${accent} light focus`).toBeGreaterThanOrEqual(3.0);
-        expect(calculateContrastRatio(base["--text-accent"], "#ffffff"), `${accent} light text-accent`).toBeGreaterThanOrEqual(4.5);
-        expect(calculateContrastRatio(dark["--border-focus"], "#241e2a"), `${accent} dark focus`).toBeGreaterThanOrEqual(3.0);
-        expect(calculateContrastRatio(dark["--text-accent"], "#241e2a"), `${accent} dark text-accent`).toBeGreaterThanOrEqual(4.5);
+        for (const [key, palette] of Object.entries(palettes)) {
+          const tokens = key.endsWith(":dark") ? dark : base;
+          const label = `${key} / ${accent}`;
+          for (const state of ["primary", "hover", "active"]) {
+            expect(
+              calculateContrastRatio(tokens["--accent-contrast-text"], tokens[`--accent-${state}`]),
+              `${label} button ${state}`,
+            ).toBeGreaterThanOrEqual(4.5);
+          }
+          for (const surface of ["page", "card", "elevated", "muted"] as const) {
+            expect(
+              calculateContrastRatio(tokens["--border-focus"], palette[surface]),
+              `${label} focus on ${surface}`,
+            ).toBeGreaterThanOrEqual(3);
+            for (const token of ["--text-accent", "--status-info"]) {
+              expect(
+                calculateContrastRatio(tokens[token], palette[surface]),
+                `${label} ${token} on ${surface}`,
+              ).toBeGreaterThanOrEqual(4.5);
+            }
+          }
+        }
       }
     });
 

@@ -19,15 +19,6 @@ const ACCENT_PRESET_OPTIONS: AccentDefinition[] = [
   { id: "cyan", name: "Cyan", colorRgb: "rgb(14, 116, 144)" },
 ];
 
-const CRISP_SKIN_TAGS: Record<string, string> = {
-  graphite: "Carbon dark & cobalt",
-  azure: "Arctic slate & cyan",
-  emerald: "Deep pine & emerald",
-  amethyst: "Midnight indigo & violet",
-  amber: "Neutral zinc & amber",
-  crimson: "Warm charcoal & crimson",
-};
-
 export function AppearanceSettingsSection() {
   const theme = useUIStore((s) => s.theme);
   const skin = useUIStore((s) => s.skin);
@@ -119,7 +110,7 @@ export function AppearanceSettingsSection() {
                 data-skin={skin}
                 data-mode="dark"
                 data-accent={accent}
-                className="dark rounded-lg border border-border-subtle bg-surface-page p-2 space-y-1.5"
+                className="rounded-lg border border-border-subtle bg-surface-page p-2 space-y-1.5"
               >
                 <div className="flex items-center justify-between">
                   <div className="h-1.5 w-8 rounded-xs bg-text-muted/60" />
@@ -248,7 +239,6 @@ export function AppearanceSettingsSection() {
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           {THEME_SKINS.map((s) => {
             const isSelected = skin === s.id;
-            const crispTag = CRISP_SKIN_TAGS[s.id] ?? s.tagline;
             return (
               <button
                 key={s.id}
@@ -264,7 +254,7 @@ export function AppearanceSettingsSection() {
                 <div className="flex items-start justify-between gap-2 mb-2.5">
                   <div>
                     <span className="text-xs font-semibold text-text-primary">{s.name}</span>
-                    <p className="text-[11px] text-text-muted mt-0.5">{crispTag}</p>
+                    <p className="text-[11px] text-text-muted mt-0.5">{s.tagline}</p>
                   </div>
                   {isSelected && <Icon name="check" size={14} className="text-text-accent shrink-0 mt-0.5" />}
                 </div>
@@ -273,7 +263,7 @@ export function AppearanceSettingsSection() {
                   data-skin={s.id}
                   data-mode={theme}
                   data-accent="theme"
-                  className={`${theme === "dark" ? "dark " : ""}rounded-lg p-2 space-y-1.5 border border-border-subtle bg-surface-page`}
+                  className="rounded-lg p-2 space-y-1.5 border border-border-subtle bg-surface-page"
                 >
                   <div className="flex items-center justify-between pb-1 border-b border-border-subtle">
                     <div className="w-2 h-2 rounded-full bg-accent-primary" />

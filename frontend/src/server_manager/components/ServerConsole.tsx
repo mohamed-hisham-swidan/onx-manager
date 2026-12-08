@@ -131,7 +131,7 @@ export function ServerConsole({
   updatedAt,
 }: ServerConsoleProps) {
   const isBranchMode = Boolean(branch && branch !== "main");
-  const displayAddress = host ? (port ? `${host}:${port}` : host) : null;
+  const displayAddress = !compactHeader && host ? (port ? `${host}:${port}` : host) : null;
   const api = useApi();
   const queryClient = useQueryClient();
   const { copy } = useClipboard();
@@ -335,9 +335,9 @@ export function ServerConsole({
 
   useConsoleStream(isBranchMode ? null : serverId, handleIncomingLines);
 
-  const { data: metrics } = useServerMetrics(isBranchMode ? "" : serverId);
+  const { data: metrics } = useServerMetrics(compactHeader || isBranchMode ? "" : serverId);
   const latestMetric =
-    !isBranchMode && metrics?.length
+    !compactHeader && !isBranchMode && metrics?.length
       ? metrics.reduce((latest, m) => (m.timestamp > latest.timestamp ? m : latest))
       : undefined;
 
@@ -442,6 +442,17 @@ export function ServerConsole({
     container.scrollTop = container.scrollHeight;
   }, [filteredLines, followLog]);
 
+  // A width change (e.g. toggling Vitals) can rewrap the same lines.
+  useEffect(() => {
+    const viewport = containerRef.current;
+    if (!followLog || !viewport || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      viewport.scrollTop = viewport.scrollHeight;
+    });
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [followLog]);
+
   const handleScroll = () => {
     const el = containerRef.current;
     if (!el) return;
@@ -516,7 +527,7 @@ export function ServerConsole({
   return (
     <div
       data-testid="server-console-container"
-      className="flex flex-col min-h-0 h-[460px] lg:h-[clamp(400px,calc(100dvh-14.5rem),640px)]"
+      className="flex flex-col min-w-0 min-h-0 h-[460px] lg:h-[clamp(400px,calc(100dvh-14.5rem),640px)]"
     >
       {/* Smart Crash Detected Alert Banner (loud only when crashed or recent crash) */}
       {showLoudCrashBanner && latestCrash && (

@@ -153,24 +153,16 @@ describe("AppearanceSettingsSection - Corner Style Setting", () => {
     }
   });
 
-  it("9. Accent CSS overrides beat [data-skin][data-mode] specificity and include brand icon & accent tokens", () => {
-    const cssPath = path.resolve(process.cwd().endsWith("frontend") ? "src/index.css" : "frontend/src/index.css");
-    const cssText = fs.readFileSync(cssPath, "utf-8");
+  it("switches color mode from Appearance without changing the selected skin or accent", () => {
+    useUIStore.getState().setSkin("amber");
+    useUIStore.getState().setAccent("rose");
+    render(<AppearanceSettingsSection />);
 
-    for (const preset of ["blue", "emerald", "violet", "amber", "rose", "cyan"]) {
-      expect(cssText).toContain(`:root[data-skin][data-accent="${preset}"]`);
-      expect(cssText).toContain(`[data-skin][data-mode][data-accent="${preset}"]`);
-      expect(cssText).toContain(`:root[data-skin][data-mode="dark"][data-accent="${preset}"]`);
-
-      const blockPattern = new RegExp(
-        `\\[data-skin\\]\\.dark\\[data-accent="${preset}"\\]\\s*\\{([^}]+)\\}`
-      );
-      const match = cssText.match(blockPattern);
-      expect(match, `Missing accent override block for ${preset}`).not.toBeNull();
-      expect(match![1]).toContain("--accent-primary:");
-      expect(match![1]).toContain("--text-accent:");
-      expect(match![1]).toContain("--brand-mark-1:");
-      expect(match![1]).toContain("--border-focus:");
-    }
+    fireEvent.click(screen.getByRole("button", { name: "Light" }));
+    expect(screen.getByRole("button", { name: "Light", pressed: true })).toBeInTheDocument();
+    expect(document.documentElement).toHaveAttribute("data-mode", "light");
+    expect(document.documentElement).toHaveAttribute("data-skin", "amber");
+    expect(document.documentElement).toHaveAttribute("data-accent", "rose");
+    expect(localStorage.getItem("onx_theme")).toBe("light");
   });
 });

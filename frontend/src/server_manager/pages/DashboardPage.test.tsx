@@ -387,7 +387,7 @@ describe("DashboardPage", () => {
       "/servers?status=attention",
     );
 
-    const computeRegion = screen.getByRole("region", { name: "Compute and Tickrate" });
+    const computeRegion = screen.getByRole("region", { name: "CPU & TPS" });
     expect(await within(computeRegion).findByText("34.5%")).toBeInTheDocument();
     expect(within(computeRegion).getByText("19.8 TPS")).toBeInTheDocument();
     expect(within(computeRegion).getByText("Server CPU (1 active)")).toBeInTheDocument();

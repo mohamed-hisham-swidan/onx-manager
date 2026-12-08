@@ -6,8 +6,22 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerFilesPage } from "./ServerFilesPage";
 import { ServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import * as serversUtils from "@/server_manager/components/servers/serversUtils";
+import { useAuthStore } from "@/stores/authStore";
 import { toast } from "@/stores/toastStore";
 import type { FileItem, FileContentResponse } from "@/server_manager/types";
+import type { CurrentUserResponse } from "@/types";
+
+const filesUser = {
+  user_id: "u1",
+  username: "admin",
+  email: null,
+  display_name: "Admin",
+  is_active: true,
+  roles: ["owner"],
+  permissions: ["admin:full"],
+  created_at: "",
+  last_login_at: null,
+} satisfies CurrentUserResponse;
 
 const mockFilesList: FileItem[] = [
   {
@@ -47,26 +61,25 @@ let listLiveStateFilesMock: ReturnType<typeof vi.fn>;
 let readLiveStateFileContentMock: ReturnType<typeof vi.fn>;
 let writeLiveStateFileContentMock: ReturnType<typeof vi.fn>;
 
-vi.mock("@/services/api", () => ({
-  createAuthenticatedApi: () => ({
-    listServerFiles: listServerFilesMock,
-    readServerFileContent: readServerFileContentMock,
-    writeServerFileContent: writeServerFileContentMock,
-    listLiveStateFiles: listLiveStateFilesMock,
-    readLiveStateFileContent: readLiveStateFileContentMock,
-    writeLiveStateFileContent: writeLiveStateFileContentMock,
-    mkdirServerDirectory: mkdirServerDirectoryMock,
-    deleteServerFile: (...args: unknown[]) => deleteServerFileMock(...args),
-    uploadServerFile: (...args: unknown[]) => uploadServerFileMock(...args),
-    downloadServerFile: (...args: unknown[]) => downloadServerFileMock(...args),
-    createServerCommit: createServerCommitMock,
-  }),
-  ApiError: class ApiError extends Error {
-    constructor(public status: number, public code: string, message: string) {
-      super(message);
-    }
-  },
-}));
+vi.mock("@/services/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/services/api")>();
+  return {
+    ...actual,
+    createAuthenticatedApi: () => ({
+      listServerFiles: listServerFilesMock,
+      readServerFileContent: readServerFileContentMock,
+      writeServerFileContent: writeServerFileContentMock,
+      listLiveStateFiles: listLiveStateFilesMock,
+      readLiveStateFileContent: readLiveStateFileContentMock,
+      writeLiveStateFileContent: writeLiveStateFileContentMock,
+      mkdirServerDirectory: mkdirServerDirectoryMock,
+      deleteServerFile: (...args: unknown[]) => deleteServerFileMock(...args),
+      uploadServerFile: (...args: unknown[]) => uploadServerFileMock(...args),
+      downloadServerFile: (...args: unknown[]) => downloadServerFileMock(...args),
+      createServerCommit: createServerCommitMock,
+    }),
+  };
+});
 
 vi.mock("@/stores/toastStore", () => ({
   toast: vi.fn(),
@@ -89,17 +102,7 @@ function renderPage(
       mutations: { retry: false },
     },
   });
-  qc.setQueryData(["auth", "me"], {
-    user_id: "u1",
-    username: "admin",
-    email: null,
-    display_name: "Admin",
-    is_active: true,
-    roles: ["owner"],
-    permissions: ["admin:full"],
-    created_at: "",
-    last_login_at: null,
-  });
+  qc.setQueryData(["auth", "me"], filesUser);
   const content = (
     <Routes>
       <Route path="/servers/:serverId/files" element={<ServerFilesPage />} />
@@ -165,7 +168,66 @@ describe("ServerFilesPage", () => {
   });
 
   afterEach(() => {
+    act(() => useAuthStore.setState({ user: null }));
     vi.restoreAllMocks();
+  });
+
+  it("drags a file as an encoded same-origin download for its branch, but not directories", async () => {
+    useAuthStore.setState({ user: { ...filesUser, auth_type: "cookie" } });
+    const name = "notes : ü+.txt";
+    currentFileList.push({ name, path: `config/${name}`, is_dir: false, size: 12 });
+    renderPage("srv-1", ["/servers/srv-1/files?branch=dev%2Fconfig"]);
+
+    const row = await screen.findByRole("row", { name: /notes : ü\+\.txt/ });
+    const dataTransfer = { setData: vi.fn(), effectAllowed: "uninitialized" };
+    expect(row).toHaveAttribute("draggable", "true");
+    fireEvent.dragStart(row, { dataTransfer });
+    expect(dataTransfer.setData).toHaveBeenCalledWith(
+      "DownloadURL",
+      `application/octet-stream:notes%20%3A%20%C3%BC%2B.txt:${window.location.origin}/api/v1/servers/srv-1/files/download?path=config%2Fnotes+%3A+%C3%BC%2B.txt&branch=dev%2Fconfig`,
+    );
+    expect(dataTransfer.effectAllowed).toBe("copy");
+    expect(downloadServerFileMock).not.toHaveBeenCalled();
+
+    const dropzone = screen.getByTestId("files-dropzone");
+    const internal = { dataTransfer: {
+      types: ["Files", ...dataTransfer.setData.mock.calls.map(([type]) => String(type).toLowerCase())],
+      files: [new File(["file"], name)],
+    } };
+    fireEvent.dragEnter(dropzone, internal);
+    expect(screen.queryByTestId("files-drop-indicator")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("files-full-area-drop-overlay")).not.toBeInTheDocument();
+    fireEvent.drop(dropzone, internal);
+    expect(uploadServerFileMock).not.toHaveBeenCalled();
+
+    const directory = screen.getByRole("row", { name: /world/ });
+    expect(directory).toHaveAttribute("draggable", "false");
+    dataTransfer.setData.mockClear();
+    fireEvent.dragStart(directory, { dataTransfer });
+    expect(dataTransfer.setData).not.toHaveBeenCalled();
+  });
+
+  it("keeps the selected runtime branch and logs scope when dragging a log", async () => {
+    useAuthStore.setState({ user: { ...filesUser, auth_type: "cookie" } });
+    listServerFilesMock.mockResolvedValue([{ name: "latest.log", path: "logs/latest.log", is_dir: false, size: 20 }]);
+    renderPage("srv-1", ["/servers/srv-1/files?tab=logs&branch=dev"]);
+
+    const row = await screen.findByTestId("log-row-logs/latest.log");
+    const dataTransfer = { setData: vi.fn() };
+    expect(row).toHaveAttribute("draggable", "true");
+    fireEvent.dragStart(row, { dataTransfer });
+    expect(dataTransfer.setData).toHaveBeenCalledWith(
+      "DownloadURL",
+      `application/octet-stream:latest.log:${window.location.origin}/api/v1/servers/srv-1/files/download?path=logs%2Flatest.log&branch=dev&scope=logs`,
+    );
+  });
+
+  it("does not offer native drag downloads in local zero-login mode", async () => {
+    useAuthStore.setState({ user: { ...filesUser, auth_type: "local_zero_login" } });
+    renderPage();
+
+    const row = await screen.findByRole("row", { name: /server\.properties/ });
+    expect(row).toHaveAttribute("draggable", "false");
   });
 
   it("ISS-044: opening a file shows actual file content, not a JSON wrapper", async () => {
@@ -454,9 +516,11 @@ describe("ServerFilesPage", () => {
 
   it("Live State view supports search filtering, formatBytes, parent '..' row, and skips standard readServerFileContent", async () => {
     const user = userEvent.setup();
+    useAuthStore.setState({ user: { ...filesUser, auth_type: "cookie" } });
     renderPage("srv-1", ["/servers/srv-1/files?view=live-state&path=%2Fplugins"]);
 
     expect(await screen.findByText("whitelist.json")).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: /whitelist\.json/ })).toHaveAttribute("draggable", "false");
     expect(screen.getAllByText("2.0 KB").length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/Read-Only Binary/i)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Navigate to parent directory" })).toBeInTheDocument();

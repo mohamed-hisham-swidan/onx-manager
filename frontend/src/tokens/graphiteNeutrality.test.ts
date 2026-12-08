@@ -14,10 +14,8 @@ const fs: NodeFs = require("node:fs");
 const path: NodePath = require("node:path");
 
 /**
- * Task 4: Graphite True Neutrality Verification
- *
- * Enforces that all neutral tokens (surfaces, text, borders, hover, active, muted, terminal)
- * in BOTH graphite:dark and graphite:light have R=G=B (0% blue chroma, max(R,G,B) - min(R,G,B) == 0).
+ * Obsidian Graphite neutrality. Dark tokens stay within 12 RGB steps between
+ * channels; light tokens allow a broader cool-gray range.
  */
 
 export const GRAPHITE_COLORED_EXCLUSIONS = [
@@ -93,8 +91,8 @@ describe("Graphite True Neutrality (Task 4)", () => {
       const diff = Math.max(r, g, b) - Math.min(r, g, b);
       expect(
         diff,
-        `Graphite dark neutral token ${key} (${val}) exceeds low-chroma carbon-slate bound: R=${r}, G=${g}, B=${b} (diff=${diff})`,
-      ).toBeLessThanOrEqual(45);
+        `Graphite dark neutral token ${key} (${val}) exceeds the charcoal chroma bound (12)`,
+      ).toBeLessThanOrEqual(12);
       expect(
         b >= r,
         `Graphite dark neutral token ${key} (${val}) must maintain cool/neutral carbon-slate balance (B >= R)`,

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   THEME_KEY,
   SKIN_KEY,
@@ -12,6 +12,8 @@ describe("Pre-paint theme and skin persistence", () => {
     document.documentElement.removeAttribute("data-skin");
     document.documentElement.classList.remove("dark");
   });
+
+  afterEach(() => vi.unstubAllGlobals());
 
   it("synchronously sets data-skin/data-mode matching stored onx_* keys", () => {
     localStorage.setItem(SKIN_KEY, "azure");
@@ -46,13 +48,20 @@ describe("Pre-paint theme and skin persistence", () => {
 
     const result = initPrePaintAttributes();
 
+    expect(result.mode).toBe("dark");
     expect(result.skin).toBe("graphite");
     expect(document.documentElement.getAttribute("data-skin")).toBe("graphite");
   });
 
-  it("handles missing localStorage values gracefully", () => {
+  it("defaults to Dark and Obsidian Graphite even on a light OS", () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(prefers-color-scheme: light)",
+    }));
     const result = initPrePaintAttributes();
 
+    expect(result.mode).toBe("dark");
+    expect(document.documentElement).toHaveAttribute("data-mode", "dark");
+    expect(document.documentElement).toHaveClass("dark");
     expect(result.skin).toBe("graphite");
     expect(document.documentElement.getAttribute("data-skin")).toBe("graphite");
   });

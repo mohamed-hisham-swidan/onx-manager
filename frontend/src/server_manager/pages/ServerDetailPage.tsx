@@ -384,7 +384,7 @@ export function ServerDetailPage() {
     : server.status === "running";
 
   const currentMetric =
-    !isBranchView && isRunning && metrics?.length
+    !showVitalsDeck && !isBranchView && isRunning && metrics?.length
       ? metrics.reduce((latest, m) => (m.timestamp > latest.timestamp ? m : latest))
       : undefined;
 
@@ -588,40 +588,32 @@ export function ServerDetailPage() {
           data-testid="console-live-facts-strip"
           className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border-subtle bg-surface-card px-3.5 py-2 shadow-2xs text-xs"
         >
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 min-w-0 font-mono tabular-nums text-text-secondary">
-            <span className="inline-flex items-center gap-1.5">
-              <Icon name="users" size={13} className="text-text-muted shrink-0" />
-              <span>
-                {!isBranchView && isRunning && currentMetric?.players != null
-                  ? `${currentMetric.players} / ${server.max_players}`
-                  : `0 / ${server.max_players}`}
+          {!showVitalsDeck && (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 min-w-0 font-mono tabular-nums text-text-secondary">
+              <span className="inline-flex items-center gap-1.5" title="Players">
+                <Icon name="users" size={13} className="text-text-muted shrink-0" />
+                <span>{currentMetric?.players ?? 0} / {server.max_players}</span>
               </span>
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <Icon name="activity" size={13} className="text-text-muted shrink-0" />
-              <span>
-                {!isBranchView && isRunning && currentMetric?.tps != null
-                  ? `${currentMetric.tps.toFixed(1)} TPS`
-                  : "— TPS"}
+              <span className="inline-flex items-center gap-1.5">
+                <Icon name="activity" size={13} className="text-text-muted shrink-0" />
+                <span>{currentMetric?.tps != null ? `${currentMetric.tps.toFixed(1)} TPS` : "— TPS"}</span>
               </span>
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <Icon name="cpu" size={13} className="text-text-muted shrink-0" />
-              <span>
-                {currentMetric ? `${currentMetric.cpu_percent.toFixed(1)}% CPU` : "— CPU"}
+              <span className="inline-flex items-center gap-1.5">
+                <Icon name="cpu" size={13} className="text-text-muted shrink-0" />
+                <span>{currentMetric ? `${currentMetric.cpu_percent.toFixed(1)}% CPU` : "— CPU"}</span>
               </span>
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <Icon name="hard-drive" size={13} className="text-text-muted shrink-0" />
-              <span>
-                {currentMetric && currentMetric.ram_used_mb > 0
-                  ? `${(currentMetric.ram_used_mb / 1024).toFixed(1)} / ${(server.max_memory_mb / 1024).toFixed(1)} GB`
-                  : `— / ${(server.max_memory_mb / 1024).toFixed(1)} GB`}
+              <span className="inline-flex items-center gap-1.5" title="RAM usage">
+                <Icon name="hard-drive" size={13} className="text-text-muted shrink-0" />
+                <span>
+                  {currentMetric && currentMetric.ram_used_mb > 0
+                    ? `${(currentMetric.ram_used_mb / 1024).toFixed(1)} / ${(server.max_memory_mb / 1024).toFixed(1)} GB`
+                    : `— / ${(server.max_memory_mb / 1024).toFixed(1)} GB`}
+                </span>
               </span>
-            </span>
-          </div>
+            </div>
+          )}
 
-          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               data-testid="open-diagnostics-drawer-btn"
@@ -700,8 +692,11 @@ export function ServerDetailPage() {
           </div>
         </div>
 
-        {/* Full-Width Console Terminal (Zero redundant outer card border) */}
-        <div className="min-w-0 min-h-0 flex flex-col">
+        <div
+          className={`grid min-w-0 grid-cols-1 items-start gap-3.5 ${
+            showVitalsDeck ? "min-[1480px]:grid-cols-[minmax(0,1fr)_288px]" : ""
+          }`}
+        >
           {isBranchView && !isBranchProvisioned && !hasActiveBranchUpgradeBoot && !isTestRunView ? (
             <div
               data-testid="branch-container-unprovisioned-state"
@@ -760,22 +755,6 @@ export function ServerDetailPage() {
               serverName={server.name}
               branch={activeBranch}
               serverStatus={isBranchView ? branchStatus : server.status}
-              tps={isBranchView ? null : currentMetric?.tps}
-              players={isBranchView ? undefined : currentMetric?.players}
-              maxPlayers={server.max_players}
-              provider={isBranchView ? "docker" : server.provider}
-              host={
-                isBranchView
-                  ? branchGamePort
-                    ? "localhost"
-                    : undefined
-                  : server.deployment_host
-              }
-              port={
-                isBranchView
-                  ? branchGamePort ?? undefined
-                  : server.deployment_port ?? server.port
-              }
               compactHeader
               canConsole={canConsole}
               readOnly={isTestRunView}
@@ -784,31 +763,30 @@ export function ServerDetailPage() {
               updatedAt={server.updated_at}
             />
           )}
-        </div>
 
-        {/* Collapsible Vitals & Players Deck Below Terminal */}
-        {showVitalsDeck && (
-          <section id="server-vitals-panel" aria-label="Server vitals and players" className="min-w-0">
-            <ServerVitalsRail
-              server={server}
-              serverId={serverId}
-              branch={activeBranch}
-              isBranchView={isBranchView}
-              branchGamePort={branchGamePort}
-              isRunning={isRunning}
-              runtime={runtime}
-              metrics={metrics}
-              exposure={exposure}
-              healthStatus={healthStatusQuery.data}
-              canConsole={canConsole}
-              onOpenDiagnostics={() => {
-                setIsModpackWizardOpen(false);
-                useOperationStore.getState().closeDrawer();
-                setIsDiagnosticsOpen(true);
-              }}
-            />
-          </section>
-        )}
+          {showVitalsDeck && (
+            <section id="server-vitals-panel" aria-label="Server vitals and players" className="min-w-0">
+              <ServerVitalsRail
+                server={server}
+                serverId={serverId}
+                branch={activeBranch}
+                isBranchView={isBranchView}
+                branchGamePort={branchGamePort}
+                isRunning={isRunning}
+                runtime={runtime}
+                metrics={metrics}
+                exposure={exposure}
+                healthStatus={healthStatusQuery.data}
+                canConsole={canConsole}
+                onOpenDiagnostics={() => {
+                  setIsModpackWizardOpen(false);
+                  useOperationStore.getState().closeDrawer();
+                  setIsDiagnosticsOpen(true);
+                }}
+              />
+            </section>
+          )}
+        </div>
       </div>
 
       <ServerDiagnosticsDrawer

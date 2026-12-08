@@ -56,11 +56,11 @@ describe("TopBar", () => {
     expect(screen.getByText("onx-manager")).toBeInTheDocument();
   });
 
-  it("shows only hamburger, theme toggle, and logout when authenticated with no active operations", () => {
+  it("shows hamburger and logout without appearance controls when authenticated with no active operations", () => {
     setAuth();
     renderTopBar();
     expect(screen.getByLabelText("Close sidebar")).toBeInTheDocument();
-    expect(screen.getByLabelText("Toggle theme")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Toggle theme")).not.toBeInTheDocument();
     expect(screen.getByText("Logout")).toBeInTheDocument();
 
     expect(screen.queryByLabelText("Toggle skin")).not.toBeInTheDocument();
@@ -95,18 +95,6 @@ describe("TopBar", () => {
     expect(screen.queryByText("Sign in route")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Logout" })).toBeEnabled();
     expect(toast).toHaveBeenCalledWith("error", "Logout Failed", expect.stringContaining("not confirmed revoked"));
-  });
-
-  it("toggles between light and dark theme", () => {
-    setAuth();
-    renderTopBar();
-
-    const themeBtn = screen.getByLabelText("Toggle theme");
-    expect(themeBtn).toBeInTheDocument();
-    fireEvent.click(themeBtn);
-    expect(useUIStore.getState().theme).toBe("dark");
-    fireEvent.click(themeBtn);
-    expect(useUIStore.getState().theme).toBe("light");
   });
 
   it("opens Operation Inbox popover with readable task names and opens OperationDrawer on selection", () => {

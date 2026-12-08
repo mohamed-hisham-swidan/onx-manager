@@ -48,6 +48,33 @@ describe("FullAreaDropOverlay", () => {
     expect(onDropFiles).toHaveBeenCalledWith([file]);
   });
 
+  it("ignores a panel drag-out without blocking external files with download metadata", () => {
+    const onDropFiles = vi.fn();
+    render(
+      <FullAreaDropOverlay containerTestId="drop-container" onDropFiles={onDropFiles}>
+        <div>Content</div>
+      </FullAreaDropOverlay>,
+    );
+    const container = screen.getByTestId("drop-container");
+    const file = new File(["jar"], "sodium.jar");
+    const internal = createFileDragEvent([file]);
+    internal.dataTransfer.types.push("downloadurl", "application/x-onx-file-download");
+
+    expect(fireEvent.dragEnter(container, internal)).toBe(true);
+    expect(fireEvent.dragOver(container, internal)).toBe(true);
+    expect(screen.queryByTestId("full-area-drop-overlay")).not.toBeInTheDocument();
+    expect(fireEvent.drop(container, internal)).toBe(true);
+    expect(onDropFiles).not.toHaveBeenCalled();
+
+    const external = createFileDragEvent([file]);
+    external.dataTransfer.types.push("downloadurl");
+    fireEvent.dragEnter(container, external);
+    expect(screen.getByTestId("full-area-drop-overlay")).toBeInTheDocument();
+    fireEvent.drop(container, external);
+    expect(onDropFiles).toHaveBeenCalledTimes(1);
+    expect(onDropFiles).toHaveBeenCalledWith([file]);
+  });
+
   it("blocks overlay and drop handler when disabled", () => {
     const onDropFiles = vi.fn();
     render(

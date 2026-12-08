@@ -66,8 +66,6 @@ export function TopBar() {
   const logout = useAuthStore((s) => s.logout);
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
 
-  const theme = useUIStore((s) => s.theme);
-  const toggleTheme = useUIStore((s) => s.toggleTheme);
   const sidebarOpen = useUIStore((s) => s.sidebarOpen);
   const mobileSidebarOpen = useUIStore((s) => s.mobileSidebarOpen);
   const toggleSidebar = useUIStore((s) => s.toggleSidebar);
@@ -382,17 +380,6 @@ export function TopBar() {
 
           {hasSessionAccess && (
             <>
-              {/* Theme Toggle (Dark / Light) */}
-              <button
-                type="button"
-                onClick={toggleTheme}
-                className="rounded-lg p-2 text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary cursor-pointer"
-                aria-label="Toggle theme"
-                title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-              >
-                <Icon name={theme === "dark" ? "sun" : "moon"} size={18} />
-              </button>
-
               {/* Logout / Set Password */}
               {isLocalZeroLogin ? (
                 <button

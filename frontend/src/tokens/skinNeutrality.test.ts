@@ -13,14 +13,6 @@ declare const process: { cwd: () => string };
 const fs: NodeFs = require("node:fs");
 const path: NodePath = require("node:path");
 
-/**
- * Skin Neutrality Verification for Crimson and Emerald
- *
- * Enforces that surfaces in Crimson and Emerald skins remain near-neutral
- * (chroma <= 16) in both dark and light modes, and accent-primary has a moderate
- * saturation (HSL saturation < 0.55).
- */
-
 export const SURFACE_TOKENS = [
   "--surface-page",
   "--surface-card",
@@ -75,57 +67,47 @@ export function calculateHslSaturation(hex: string): number {
   return l > 0.5 ? delta / (2 - 2 * l) : delta / (2 * l);
 }
 
-describe("Skin Neutrality (Crimson and Emerald)", () => {
+describe("Skin neutrality", () => {
   const cssPath = path.resolve(
     process.cwd().endsWith("frontend") ? "src/index.css" : "frontend/src/index.css",
   );
   const css = fs.readFileSync(cssPath, "utf8");
 
-  const palettes = {
-    "crimson:dark": parseBlockTokens(
-      css,
-      '\\[data-skin=["\']crimson["\']\\]\\s*,\\s*\\[data-skin=["\']crimson["\']\\]\\[data-mode=["\']dark["\']\\]\\s*,\\s*\\[data-skin=["\']crimson["\']\\]\\.dark',
-    ),
-    "crimson:light": parseBlockTokens(
-      css,
-      '\\[data-skin=["\']crimson["\']\\]\\[data-mode=["\']light["\']\\]',
-    ),
-    "emerald:dark": parseBlockTokens(
-      css,
-      '\\[data-skin=["\']emerald["\']\\]\\s*,\\s*\\[data-skin=["\']emerald["\']\\]\\[data-mode=["\']dark["\']\\]\\s*,\\s*\\[data-skin=["\']emerald["\']\\]\\.dark',
-    ),
-    "emerald:light": parseBlockTokens(
-      css,
-      '\\[data-skin=["\']emerald["\']\\]\\[data-mode=["\']light["\']\\]',
-    ),
+  const darkSkins = ["graphite", "azure", "emerald", "amethyst", "amber", "crimson"] as const;
+  const readSkin = (skin: string, mode: "dark" | "light") => {
+    const selector = `\\[data-skin="${skin}"\\]`;
+    return parseBlockTokens(css, mode === "dark"
+      ? `${selector}\\s*,\\s*${selector}\\[data-mode="dark"\\]\\s*,\\s*${selector}\\.dark`
+      : `${selector}\\[data-mode="light"\\]`);
   };
 
-  const skinEntries = Object.entries(palettes) as [keyof typeof palettes, Record<string, string>][];
+  it.each(darkSkins)("%s dark surfaces stay low-chroma charcoal", (skin) => {
+    const tokens = readSkin(skin, "dark");
+    for (const token of SURFACE_TOKENS) {
+      const channels = parseHexRgb(tokens[token]);
+      expect(Math.max(...channels) - Math.min(...channels), token).toBeLessThanOrEqual(13);
+      expect(Math.max(...channels), token).toBeLessThanOrEqual(56);
+    }
+  });
 
-  for (const [skinMode, tokens] of skinEntries) {
-    describe(`${skinMode} neutrality and saturation constraints`, () => {
-      it(`enforces surface chroma <= 16 for all 6 surfaces in ${skinMode}`, () => {
-        for (const token of SURFACE_TOKENS) {
-          const val = tokens[token];
-          expect(val, `Missing token ${token} in ${skinMode}`).toBeDefined();
-          const [r, g, b] = parseHexRgb(val);
-          const chroma = Math.max(r, g, b) - Math.min(r, g, b);
-          expect(
-            chroma,
-            `Surface token ${token} (${val}) in ${skinMode} exceeds max neutral chroma (16): R=${r}, G=${g}, B=${b} (chroma=${chroma})`,
-          ).toBeLessThanOrEqual(16);
-        }
-      });
+  it.each(["emerald", "crimson"])("%s light surfaces stay low-chroma", (skin) => {
+    const tokens = readSkin(skin, "light");
+    for (const token of SURFACE_TOKENS) {
+      const channels = parseHexRgb(tokens[token]);
+      expect(Math.max(...channels) - Math.min(...channels), token).toBeLessThanOrEqual(16);
+    }
+  });
 
-      it(`enforces accent-primary HSL saturation < 0.55 in ${skinMode}`, () => {
-        const accent = tokens["--accent-primary"];
-        expect(accent, `Missing --accent-primary in ${skinMode}`).toBeDefined();
-        const sat = calculateHslSaturation(accent);
-        expect(
-          sat,
-          `--accent-primary (${accent}) in ${skinMode} exceeds saturation limit (0.55): saturation=${sat.toFixed(4)}`,
-        ).toBeLessThan(0.55);
-      });
-    });
-  }
+  it.each(["emerald", "crimson"])("%s accents stay muted in both modes", (skin) => {
+    for (const mode of ["dark", "light"] as const) {
+      const accent = readSkin(skin, mode)["--accent-primary"];
+      expect(calculateHslSaturation(accent), mode).toBeLessThan(0.55);
+    }
+  });
+
+  it.each(["dark", "light"] as const)("Titanium Monolith uses a warm amber accent in %s mode", (mode) => {
+    const [r, g, b] = parseHexRgb(readSkin("amber", mode)["--accent-primary"]);
+    expect(r).toBeGreaterThan(g);
+    expect(g).toBeGreaterThan(b);
+  });
 });

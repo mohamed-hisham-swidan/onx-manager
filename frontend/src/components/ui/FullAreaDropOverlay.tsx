@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { hasUploadFilePayload } from "@/utils/fileDrag";
 import { Icon } from "./Icon";
 
 export interface FullAreaDropOverlayProps {
@@ -10,15 +11,6 @@ export interface FullAreaDropOverlayProps {
   className?: string;
   containerTestId?: string;
   overlayTestId?: string;
-}
-
-function hasFilePayload(dataTransfer: DataTransfer | null | undefined): boolean {
-  if (!dataTransfer) return false;
-  if (dataTransfer.files && dataTransfer.files.length > 0) return true;
-  if (dataTransfer.types) {
-    return Array.from(dataTransfer.types).includes("Files");
-  }
-  return false;
 }
 
 /**
@@ -49,7 +41,7 @@ export function FullAreaDropOverlay({
   }, [disabled, isDragging]);
 
   const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
-    if (disabled || !hasFilePayload(e.dataTransfer)) return;
+    if (disabled || !hasUploadFilePayload(e.dataTransfer)) return;
     e.preventDefault();
     dragDepthRef.current += 1;
     if (!isDragging) {
@@ -58,13 +50,13 @@ export function FullAreaDropOverlay({
   };
 
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-    if (disabled || !hasFilePayload(e.dataTransfer)) return;
+    if (disabled || !hasUploadFilePayload(e.dataTransfer)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
   };
 
   const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
-    if (disabled) return;
+    if (disabled || dragDepthRef.current === 0) return;
     e.preventDefault();
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
     if (dragDepthRef.current === 0) {
@@ -73,6 +65,7 @@ export function FullAreaDropOverlay({
   };
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasUploadFilePayload(e.dataTransfer)) return;
     e.preventDefault();
     dragDepthRef.current = 0;
     setIsDragging(false);

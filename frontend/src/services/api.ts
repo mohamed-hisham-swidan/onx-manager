@@ -264,6 +264,14 @@ function buildUrl(base: string, path: string, params?: Record<string, string | u
   return url.toString();
 }
 
+function serverFileDownloadPath(serverId: string): string {
+  return `/api/v1/servers/${encodeURIComponent(serverId)}/files/download`;
+}
+
+export function getServerFileDownloadUrl(serverId: string, path: string, branch?: string, scope?: string): string {
+  return buildUrl(getCurrentOrigin(), serverFileDownloadPath(serverId), { path, branch, scope });
+}
+
 export function createApiClient(
   baseUrl: string,
   options?: ApiClientOptions,
@@ -1354,7 +1362,7 @@ export function createApiClient(
       return request<Record<string, unknown>>(`/api/v1/servers/${serverId}/files/upload`, { method: "POST", params: { path, branch }, body: formData });
     },
     downloadServerFile: (serverId: string, path: string, branch?: string, scope?: string) =>
-      request<Blob>(`/api/v1/servers/${serverId}/files/download`, { params: { path, branch, scope }, responseType: "blob" }),
+      request<Blob>(serverFileDownloadPath(serverId), { params: { path, branch, scope }, responseType: "blob" }),
     mkdirServerDirectory: (serverId: string, path: string, folderName?: string, branch?: string) => {
       const fullPath = folderName
         ? (path ? `${path.replace(/\/+$/, "")}/${folderName.replace(/^\/+/, "")}` : folderName)
