@@ -11,6 +11,7 @@ import {
   useUpdateServer,
 } from "@/server_manager/hooks/useServers";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
+import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
 import { useFleetPermissions } from "@/server_manager/components/servers/serversUtils";
 import { ServerSettingsShell } from "@/server_manager/components/server-settings/ServerSettingsShell";
 import { GeneralServerTab } from "@/server_manager/components/server-settings/GeneralServerTab";
@@ -56,6 +57,7 @@ export function ServerSettingsPage() {
   const updateServer = useUpdateServer();
   const deleteServer = useDeleteServer();
   const permissions = useFleetPermissions();
+  const { isServerLocked } = useServerActiveOperation(serverId);
 
   const api = useMemo(() => createAuthenticatedApi(), []);
   const queryClient = useQueryClient();
@@ -409,7 +411,17 @@ export function ServerSettingsPage() {
         branch: gitBacked ? activeBranch : undefined,
       });
       setBaseline(finalForm);
-      if (isMainBranch) {
+      const serverWideOnlyKeys = new Set(["name", "startup_timeout_seconds", "port"]);
+      const payloadKeys = Object.keys(payload);
+      const isServerWideOnly =
+        payloadKeys.length > 0 && payloadKeys.every((k) => serverWideOnlyKeys.has(k));
+      if (isServerWideOnly) {
+        toast(
+          "success",
+          "Server settings saved",
+          "Server-wide settings updated.",
+        );
+      } else if (isMainBranch) {
         toast(
           "success",
           "Settings queued",
@@ -495,7 +507,16 @@ export function ServerSettingsPage() {
             <button
               type="button"
               data-testid="pending-settings-restart-btn"
-              disabled={restartAndApplyMutation.isPending || !permissions.canPower(effectiveServerId)}
+              disabled={
+                restartAndApplyMutation.isPending ||
+                isServerLocked ||
+                !permissions.canPower(effectiveServerId)
+              }
+              title={
+                isServerLocked
+                  ? "Restart is locked while another server operation is running."
+                  : undefined
+              }
               onClick={() => restartAndApplyMutation.mutate()}
               className="inline-flex items-center rounded-lg bg-accent-primary px-2.5 py-1 font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
             >

@@ -652,12 +652,9 @@ export function PluginListPage() {
 
       {effectiveServerId && !isNonPluginServer && (
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-3">
-          {/* Segmented Tabs */}
+          {/* Section Heading Badge */}
           <div className="flex items-center gap-1 rounded-lg border border-border-subtle bg-surface-page p-1">
-            <button
-              type="button"
-              className="inline-flex items-center gap-1.5 rounded-md bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary shadow-2xs border border-border-subtle"
-            >
+            <div className="inline-flex items-center gap-1.5 rounded-md bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary shadow-2xs border border-border-subtle">
               <Icon name="plugin" size={14} className="text-accent-primary" />
               <span>Installed Plugins</span>
               {plugins && (
@@ -665,7 +662,7 @@ export function PluginListPage() {
                   {plugins.length}
                 </span>
               )}
-            </button>
+            </div>
           </div>
 
           {/* Controls: Search & ViewMode */}

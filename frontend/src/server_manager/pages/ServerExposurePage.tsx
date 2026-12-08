@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef } from "react";
+import { useState, useMemo, useRef, useEffect } from "react";
 import { useParams } from "react-router-dom";
 import { useServerDetail } from "@/server_manager/hooks/useServers";
 import { useServerExposure } from "@/server_manager/hooks/useServerExposure";
@@ -10,16 +10,16 @@ import { GlobalExposureActionsCard } from "@/server_manager/components/GlobalExp
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { Modal } from "@/components/ui/Modal";
 import { ConfigureCredentialsModal } from "@/components/auth/ConfigureCredentialsModal";
+import { ErrorState, ForbiddenState } from "@/components/ui/States";
 import { Skeleton } from "@/components/Skeleton";
 import { Icon } from "@/components/ui/Icon";
-import { createAuthenticatedApi } from "@/services/api";
+import { ApiError, createAuthenticatedApi } from "@/services/api";
 import { useAuthPermissions } from "@/hooks/useAuthPermissions";
 import { toast } from "@/stores/toastStore";
 import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import type {
   ExposureMethodType,
   ReachabilityProbeResult,
-  ServerExposureResponse,
   ClaimResponse,
 } from "@/types";
 
@@ -45,6 +45,7 @@ export function ServerExposurePage() {
 
   // Form Draft State
   const [draftMethod, setDraftMethod] = useState<ExposureMethodType>("none");
+  const [isMethodDirty, setIsMethodDirty] = useState(false);
   const [isConfirmDisableOpen, setIsConfirmDisableOpen] = useState(false);
   const [isGeneratingClaim, setIsGeneratingClaim] = useState(false);
   const [isResettingAgent, setIsResettingAgent] = useState(false);
@@ -53,15 +54,21 @@ export function ServerExposurePage() {
   const [pendingAction, setPendingAction] = useState<(() => Promise<void> | void) | null>(null);
   const [isProbingReachability, setIsProbingReachability] = useState(false);
   const [reachabilityResult, setReachabilityResult] = useState<ReachabilityProbeResult | null>(null);
+  const probeSeqRef = useRef(0);
 
   const scopeKey = `${serverId ?? ""}::${activeBranch ?? ""}`;
+  useEffect(() => {
+    probeSeqRef.current += 1;
+  }, [scopeKey]);
   const [prevScopeKey, setPrevScopeKey] = useState(scopeKey);
   if (scopeKey !== prevScopeKey) {
     setPrevScopeKey(scopeKey);
+    setIsProbingReachability(false);
     setReachabilityResult(null);
     setClaimData(null);
     setPendingAction(null);
     setIsConfirmDisableOpen(false);
+    setIsMethodDirty(false);
   }
 
   const { data: server, isLoading: isServerLoading } = useServerDetail(
@@ -71,6 +78,8 @@ export function ServerExposurePage() {
   const {
     exposure,
     isLoading: isExposureLoading,
+    isError: isExposureError,
+    error: exposureError,
     refetch,
     agent,
     refetchAgent,
@@ -91,10 +100,13 @@ export function ServerExposurePage() {
   const disableButtonRef = useRef<HTMLButtonElement>(null);
   const modalCancelButtonRef = useRef<HTMLButtonElement>(null);
 
-  // Render-phase state synchronization pattern avoiding setState-in-useEffect (F-75-15)
-  const [syncedExposure, setSyncedExposure] = useState<ServerExposureResponse | null | undefined>(null);
-  if (exposure && syncedExposure !== exposure) {
-    setSyncedExposure(exposure);
+  // Render-phase state synchronization: preserve dirty user draft across background polls
+  const [syncedExposureKey, setSyncedExposureKey] = useState<string | null>(null);
+  const incomingExposureKey = exposure
+    ? `${scopeKey}::${exposure.method}::${exposure.desired_state}`
+    : null;
+  if (exposure && !isMethodDirty && syncedExposureKey !== incomingExposureKey) {
+    setSyncedExposureKey(incomingExposureKey);
     const effectiveMethod: ExposureMethodType =
       exposure.desired_state === "DISABLED" &&
       (exposure.method === "none" || exposure.method === "port_forward")
@@ -108,9 +120,11 @@ export function ServerExposurePage() {
 
   const handleTestReachability = async () => {
     if (!serverId || isProbingReachability) return;
+    const seq = ++probeSeqRef.current;
     try {
       setIsProbingReachability(true);
       const probed = await api.getServerExposure(serverId, activeBranch, true);
+      if (seq !== probeSeqRef.current) return;
       if (probed?.reachability) {
         setReachabilityResult(probed.reachability);
       } else {
@@ -121,6 +135,7 @@ export function ServerExposurePage() {
         });
       }
     } catch (err: unknown) {
+      if (seq !== probeSeqRef.current) return;
       const msg = err instanceof Error ? err.message : "Reachability probe failed";
       setReachabilityResult({
         reachable: false,
@@ -128,7 +143,9 @@ export function ServerExposurePage() {
         error: msg,
       });
     } finally {
-      setIsProbingReachability(false);
+      if (seq === probeSeqRef.current) {
+        setIsProbingReachability(false);
+      }
     }
   };
 
@@ -189,6 +206,9 @@ export function ServerExposurePage() {
     acknowledged_warning?: boolean;
   }) => {
     setExposure(params, {
+      onSuccess: () => {
+        setIsMethodDirty(false);
+      },
       onError: (err) => {
         if (isPasswordRequiredError(err)) {
           setPendingAction(() => () => executeSaveExposure(params));
@@ -225,6 +245,7 @@ export function ServerExposurePage() {
       {
         onSuccess: () => {
           setIsConfirmDisableOpen(false);
+          setIsMethodDirty(false);
           setDraftMethod("none");
           disableButtonRef.current?.focus();
         },
@@ -247,9 +268,43 @@ export function ServerExposurePage() {
     );
   }
 
+  if (isExposureError && !exposure) {
+    if (exposureError instanceof ApiError && exposureError.status === 403) {
+      return (
+        <ForbiddenState
+          title="Exposure Access Denied"
+          message={exposureError.message || "You do not have permission to view network exposure for this server."}
+        />
+      );
+    }
+    return (
+      <div className="space-y-4" data-testid="exposure-status-unavailable">
+        <div className="flex flex-wrap items-center gap-3 border-b border-border-subtle pb-4">
+          <h2 className="text-xl font-bold text-text-primary">Network & Public Exposure</h2>
+          <span className="inline-flex items-center rounded-full border border-status-warning-border bg-status-warning-bg px-2.5 py-0.5 text-xs font-semibold text-status-warning">
+            Status Unavailable
+          </span>
+        </div>
+        <ErrorState
+          title="Exposure Status Unavailable"
+          message={
+            exposureError instanceof Error
+              ? exposureError.message
+              : "Could not load server network exposure status."
+          }
+          onRetry={() => {
+            void refetch();
+            void refetchAgent?.();
+          }}
+        />
+      </div>
+    );
+  }
+
   const isEnabled = exposure?.desired_state === "ENABLED";
   const aggregateStatus = exposure?.aggregate_status || "DISABLED";
   const isReclaimRequired = aggregateStatus === "RECLAIM_REQUIRED";
+  const canManageHostAgent = !auth.user || auth.isOwner || auth.isAdmin;
 
   return (
     <div className="space-y-6">
@@ -626,10 +681,14 @@ export function ServerExposurePage() {
 
       {/* 1. Method Selector Card Grid & Form Panel */}
       <ServerExposureMethodSelector
+        key={scopeKey}
         exposure={exposure}
         agent={agent}
         draftMethod={draftMethod}
-        onSelectMethod={(m) => setDraftMethod(m)}
+        onSelectMethod={(m) => {
+          setIsMethodDirty(true);
+          setDraftMethod(m);
+        }}
         onSaveExposure={handleSaveExposure}
         onGenerateClaim={handleGenerateClaim}
         onResetAgent={handleResetAgent}
@@ -638,6 +697,7 @@ export function ServerExposurePage() {
         isGeneratingClaim={isGeneratingClaim}
         isResettingAgent={isResettingAgent}
         isReadOnly={isReadOnly}
+        canManageHostAgent={canManageHostAgent}
       />
 
       {/* 2. Multi-Target List Section */}
@@ -674,7 +734,9 @@ export function ServerExposurePage() {
         size="md"
         closeOnBackdrop={false}
         closeOnEscape={!isSettingExposureState}
+        disableClose={isSettingExposureState}
         closeButtonAriaLabel="Close dialog"
+        initialFocusRef={modalCancelButtonRef}
       >
         <div className="space-y-4">
           <p className="text-xs text-text-secondary leading-relaxed">

@@ -39,13 +39,14 @@ export function UpgradesModeTab({
   const activeBranch = branchCtx?.gitBacked ? branchCtx.branch : "main";
   const isNonMainBranch = Boolean(branchCtx?.gitBacked && activeBranch !== "main");
   const { isServerLocked } = useServerActiveOperation(serverId);
+  const canLaunchChangeVersion = canWrite && !isWorktreeLocked && !isServerLocked;
   const [isDrawerOpen, setIsDrawerOpen] = useState(
-    Boolean(initialChangeVersionOpen && canWrite),
+    Boolean(initialChangeVersionOpen && canLaunchChangeVersion),
   );
   const [prevTrigger, setPrevTrigger] = useState(
-    Boolean(initialChangeVersionOpen && canWrite),
+    Boolean(initialChangeVersionOpen && canLaunchChangeVersion),
   );
-  if (initialChangeVersionOpen && canWrite && !prevTrigger) {
+  if (initialChangeVersionOpen && canLaunchChangeVersion && !prevTrigger) {
     setPrevTrigger(true);
     setIsDrawerOpen(true);
   } else if (!initialChangeVersionOpen && prevTrigger) {
@@ -53,9 +54,9 @@ export function UpgradesModeTab({
   }
 
   useEffect(() => {
-    if (!initialChangeVersionOpen || !canWrite) return;
+    if (!initialChangeVersionOpen || !canLaunchChangeVersion) return;
     onChangeVersionConsumed?.();
-  }, [initialChangeVersionOpen, canWrite, onChangeVersionConsumed]);
+  }, [initialChangeVersionOpen, canLaunchChangeVersion, onChangeVersionConsumed]);
 
   const upgradesQuery = useQuery({
     queryKey: queryKeys.p55.upgrades(serverId),

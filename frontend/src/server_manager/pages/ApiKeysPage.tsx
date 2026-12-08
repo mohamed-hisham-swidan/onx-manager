@@ -11,7 +11,7 @@ import { parseServerDate } from "@/server_manager/utils/format";
 import { useSettingsPermissions } from "@/server_manager/components/settings/settingsModel";
 
 export function ApiKeysPage() {
-  const { data: apiKeys, isLoading, error } = useApiKeys();
+  const { data: apiKeys, isLoading, error, refetch } = useApiKeys();
   const createApiKey = useCreateApiKey();
   const revokeApiKey = useRevokeApiKey();
   const { copy } = useClipboard();
@@ -100,7 +100,10 @@ export function ApiKeysPage() {
       ) : (
         <div className="space-y-4">
           {error && (
-            <ErrorState message={error instanceof Error ? error.message : "Failed to load API keys"} />
+            <ErrorState
+              message={error instanceof Error ? error.message : "Failed to load API keys"}
+              onRetry={() => void refetch()}
+            />
           )}
 
           {showCreate && (

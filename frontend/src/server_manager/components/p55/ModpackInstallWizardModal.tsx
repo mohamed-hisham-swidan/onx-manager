@@ -989,7 +989,7 @@ function ModpackInstallWizardModalInner({
         workflow="modpack"
         onSwitchBranch={() => {
           onClose();
-          navigate(`/servers/${serverId}/settings?tab=versioning`);
+          navigate(`/servers/${serverId}/versioning`);
         }}
       />
     ) : null;
@@ -1173,7 +1173,7 @@ function ModpackInstallWizardModalInner({
               onClick={() => {
                 onClose();
                 navigate(
-                  `/servers/${serverId}/settings?tab=versioning&branch=${encodeURIComponent(effectiveBranch)}`,
+                  `/servers/${serverId}/versioning?branch=${encodeURIComponent(effectiveBranch)}`,
                 );
               }}
             >

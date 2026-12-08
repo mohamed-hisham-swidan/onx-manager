@@ -29,6 +29,7 @@ export function TargetListSection({
   onDeleteTarget,
   isCreatingTarget = false,
   isUpdatingTargetAddress = false,
+  isDeletingTarget = false,
   isReadOnly = false,
 }: TargetListSectionProps) {
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
@@ -88,6 +89,7 @@ export function TargetListSection({
               target={target}
               onEditAddress={(t) => setEditingTarget(t)}
               onRemoveTarget={(targetId) => onDeleteTarget(targetId)}
+              isDeleting={isDeletingTarget}
               isReadOnly={isReadOnly}
             />
           ))}

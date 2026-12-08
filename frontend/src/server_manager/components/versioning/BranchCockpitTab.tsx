@@ -197,15 +197,17 @@ export function BranchCockpitTab({
               <p className="text-xs text-text-muted">
                 {mainHasUndeployed ? (
                   <span className="text-status-warning font-medium">
-                    New merged commits on main are ready to deploy to the live server (currently live: {liveSha?.slice(0, 8)}).
+                    New merged commits on main are ready to deploy to the live server (Deployed Live SHA:{" "}
+                    <code className="font-mono">{liveSha ? liveSha.slice(0, 8) : "Unknown"}</code>).
                   </span>
                 ) : liveSha ? (
                   <span>
-                    Live server is up to date with main ({liveSha.slice(0, 8)}).
+                    Deployed Live SHA: <code className="font-mono text-text-primary">{liveSha.slice(0, 8)}</code>{" "}
+                    (in sync with main HEAD).
                   </span>
                 ) : (
                   <span>
-                    Protected production baseline. Create a working branch to test changes safely, then merge to main.
+                    Deployed Live SHA: <code className="font-mono text-text-secondary">Unknown</code>. Protected production baseline — create a working branch to test changes safely, then merge to main.
                   </span>
                 )}
               </p>

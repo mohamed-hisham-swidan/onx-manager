@@ -287,6 +287,7 @@ export function ServerActivityPage() {
                   onClick={() => {
                     setCategoryFilter(cat.id);
                     setOffset(0);
+                    setSearchPage(1);
                   }}
                   className={`px-3 py-1 text-xs font-semibold rounded-full transition-colors cursor-pointer ${
                     active
@@ -312,6 +313,7 @@ export function ServerActivityPage() {
                       prev === "all" ? activeContextBranch : "all",
                     );
                     setOffset(0);
+                    setSearchPage(1);
                   }}
                   className="rounded-lg border border-border-default bg-surface-elevated px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary cursor-pointer"
                 >
@@ -327,6 +329,7 @@ export function ServerActivityPage() {
                 onChange={(e) => {
                   setBranchFilter(e.target.value);
                   setOffset(0);
+                  setSearchPage(1);
                 }}
                 className="rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs text-text-primary focus:outline-none focus:border-accent-primary"
               >
@@ -347,8 +350,10 @@ export function ServerActivityPage() {
                 data-testid="activity-search-count"
                 className="text-xs font-medium text-text-muted tabular-nums"
               >
-                Showing {filteredLogs.length} of {logs.length}
-                {totalCount > logs.length ? ` (${totalCount} total)` : ""}
+                Showing {filteredLogs.length} of {logs.length} loaded
+                {totalCount > logs.length
+                  ? ` (search covers most recent ${logs.length} of ${totalCount} total)`
+                  : ""}
               </span>
             )}
             <SearchInput

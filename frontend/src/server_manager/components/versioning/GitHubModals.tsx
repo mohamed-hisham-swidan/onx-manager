@@ -1181,6 +1181,7 @@ export interface GitHubWebhookDeliveriesModalProps {
   serverId: string;
   webhookEnabled: boolean;
   webhookPath: string | null;
+  canEdit?: boolean;
   onRedelivered?: (result: GitHubWebhookIngestResponse) => void;
   onClose: () => void;
 }
@@ -1190,6 +1191,7 @@ export function GitHubWebhookDeliveriesModal({
   serverId,
   webhookEnabled,
   webhookPath,
+  canEdit = true,
   onRedelivered,
   onClose,
 }: GitHubWebhookDeliveriesModalProps) {
@@ -1216,6 +1218,7 @@ export function GitHubWebhookDeliveriesModal({
           serverId={serverId}
           webhookEnabled={webhookEnabled}
           webhookPath={webhookPath}
+          canEdit={canEdit}
           onRedelivered={onRedelivered}
           onRedeliveringChange={setRedeliveringId}
           onClose={onClose}
@@ -1229,6 +1232,7 @@ interface GitHubWebhookDeliveriesBodyProps {
   serverId: string;
   webhookEnabled: boolean;
   webhookPath: string | null;
+  canEdit: boolean;
   onRedelivered?: (result: GitHubWebhookIngestResponse) => void;
   onRedeliveringChange: (deliveryId: string | null) => void;
   onClose: () => void;
@@ -1257,6 +1261,7 @@ function GitHubWebhookDeliveriesBody({
   serverId,
   webhookEnabled,
   webhookPath,
+  canEdit,
   onRedelivered,
   onRedeliveringChange,
   onClose: _onClose,
@@ -1466,18 +1471,20 @@ function GitHubWebhookDeliveriesBody({
                     Operation: {delivery.operation_id}
                   </span>
                 )}
-                <button
-                  type="button"
-                  aria-label={`Redeliver ${delivery.delivery_id}`}
-                  onClick={() => handleRedeliver(delivery)}
-                  disabled={redeliveringId !== null}
-                  className={`${secondaryButtonClass} ml-auto`}
-                >
-                  <Icon name="restart" size={12} />
-                  {redeliveringId === delivery.delivery_id
-                    ? "Redelivering..."
-                    : "Redeliver"}
-                </button>
+                {canEdit && (
+                  <button
+                    type="button"
+                    aria-label={`Redeliver ${delivery.delivery_id}`}
+                    onClick={() => handleRedeliver(delivery)}
+                    disabled={redeliveringId !== null}
+                    className={`${secondaryButtonClass} ml-auto`}
+                  >
+                    <Icon name="restart" size={12} />
+                    {redeliveringId === delivery.delivery_id
+                      ? "Redelivering..."
+                      : "Redeliver"}
+                  </button>
+                )}
               </div>
 
               {delivery.error_message && (
