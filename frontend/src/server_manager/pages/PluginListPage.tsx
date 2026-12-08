@@ -20,6 +20,7 @@ import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState } from "@/components/ui/States";
 import { TableSkeleton } from "@/components/Skeleton";
 import { ViewModeToggle } from "@/components/ui/ViewModeToggle";
+import { RescanInstalledAddonsButton } from "@/server_manager/components/addons/RescanInstalledAddonsButton";
 import {
   InstalledAddon,
   InstalledAddonToggle,
@@ -678,6 +679,9 @@ export function PluginListPage() {
 
           {/* Controls: Search & ViewMode */}
           <div className="flex flex-wrap items-center gap-2">
+            {canManagePlugins && activeServer?.mode === "simple" && !gitBacked && (
+              <RescanInstalledAddonsButton key={effectiveServerId} serverId={effectiveServerId} />
+            )}
             {searchQuery.trim() && plugins && (
               <span
                 data-testid="plugins-search-count"

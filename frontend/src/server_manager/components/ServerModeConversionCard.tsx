@@ -4,7 +4,8 @@ import { useConvertToAdvanced, useConvertToSimple } from "@/server_manager/hooks
 import { resolveServerMode, serverModeLabel } from "@/server_manager/utils/serverMode";
 import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
-import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { Modal } from "@/components/ui/Modal";
+import { EditPreviewReview, useEditPreview } from "./versioning/EditPreviewReview";
 import { toast } from "@/stores/toastStore";
 import { ApiError } from "@/services/api";
 import type { ServerDetailResponse } from "@/server_manager/types";
@@ -27,15 +28,10 @@ function convertStatus(server: ServerDetailResponse): "stopped-or-created" | "ot
   return ["stopped", "created"].includes(server.status.toLowerCase()) ? "stopped-or-created" : "other";
 }
 
-function translateConvertError(err: unknown, operation: "advanced" | "simple"): string {
+function translateConvertError(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.status === 401 || err.status === 403 || err.code === "PERMISSION_DENIED") {
       return "Permission denied: Requires 'server.versioning.manage' permission.";
-    }
-    if (err.status === 409 && err.code === "CONFLICT") {
-      return operation === "advanced"
-        ? "Server must be stopped before converting to Advanced mode."
-        : "Target name/port already exists";
     }
     if (err.status === 422 && err.code === "SECRET_FILE_IN_GIT_FORBIDDEN") {
       return "Secret file detected in config folder. Move secrets to the Secret Vault or environment variables first.";
@@ -74,6 +70,15 @@ export function ServerModeConversionCard({
 
   const isConvertible = convertStatus(server) === "stopped-or-created";
   const simpleConfirmTitle = `Create Simple Server from "${server.name}"?`;
+  const review = useEditPreview(
+    serverId, mode === "simple" ? "to-advanced" : "to-simple", advancedConfirm || simpleConfirm,
+  );
+  const converting = convertToAdvanced.isPending || convertToSimple.isPending;
+  const closeReview = () => {
+    review.reset();
+    setAdvancedConfirm(false);
+    setSimpleConfirm(false);
+  };
 
   function handleConvertToAdvanced() {
     if (readOnly) return;
@@ -82,14 +87,15 @@ export function ServerModeConversionCard({
   }
 
   async function handleConfirmConvertToAdvanced() {
+    if (!review.selection) return;
     setError(null);
     try {
-      const data = await convertToAdvanced.mutateAsync(serverId);
+      const data = await convertToAdvanced.mutateAsync({ serverId, selection: review.selection });
       setConversionSummary(data);
       toast("success", "Conversion Complete", "Server successfully converted to Advanced mode.");
-      setAdvancedConfirm(false);
+      closeReview();
     } catch (err) {
-      setError(translateConvertError(err, "advanced"));
+      setError(translateConvertError(err));
     }
   }
 
@@ -118,12 +124,12 @@ export function ServerModeConversionCard({
 
   async function handleConfirmConvertToSimple() {
     setError(null);
-    if (!validateSimpleForm()) return;
+    if (!review.selection || !validateSimpleForm()) return;
     const port = simplePort.trim() ? Number(simplePort) : undefined;
     try {
       const res = await convertToSimple.mutateAsync({
         serverId,
-        body: { name: simpleName, port },
+        body: { name: simpleName, port, edit_selection: review.selection },
       });
       toast(
         "success",
@@ -131,9 +137,9 @@ export function ServerModeConversionCard({
         `New server '${res.name}' created successfully.`,
       );
       setCreatedSimpleServerId(res.new_server_id);
-      setSimpleConfirm(false);
+      closeReview();
     } catch (err) {
-      setError(translateConvertError(err, "simple"));
+      setError(translateConvertError(err));
     }
   }
 
@@ -210,21 +216,6 @@ export function ServerModeConversionCard({
               </Button>
             </div>
 
-            <ConfirmDialog
-              open={advancedConfirm}
-              title="Convert Server to Advanced Mode?"
-              description={
-                "This converts " +
-                server.name +
-                " to Advanced mode in place: a safety backup and encrypted live-data snapshot are created, a Git repository is initialized, and server and plugin JARs are indexed into shared storage. If anything fails, changes are rolled back with zero changes to server data."
-              }
-              confirmLabel="Convert"
-              cancelLabel="Cancel"
-              variant="warning"
-              isPending={convertToAdvanced.isPending}
-              onConfirm={handleConfirmConvertToAdvanced}
-              onCancel={() => setAdvancedConfirm(false)}
-            />
           </>
         ) : (
           <>
@@ -295,7 +286,7 @@ export function ServerModeConversionCard({
                 type="button"
                 size="sm"
                 onClick={handleConvertToSimple}
-                disabled={readOnly || convertToSimple.isPending}
+                disabled={readOnly || !isConvertible || convertToSimple.isPending}
                 icon="copy"
               >
                 {convertToSimple.isPending ? "Creating..." : "Create Simple Server"}
@@ -312,23 +303,31 @@ export function ServerModeConversionCard({
               )}
             </div>
 
-            <ConfirmDialog
-              open={simpleConfirm}
-              title={simpleConfirmTitle}
-              description={
-                "A brand-new Simple server will be created from a clean export of " +
-                server.name +
-                "'s files. The existing Advanced server is left untouched."
-              }
-              confirmLabel="Create Simple Server"
-              cancelLabel="Cancel"
-              variant="info"
-              isPending={convertToSimple.isPending}
-              onConfirm={handleConfirmConvertToSimple}
-              onCancel={() => setSimpleConfirm(false)}
-            />
           </>
         )}
+        <Modal
+          open={advancedConfirm || simpleConfirm}
+          onClose={converting ? () => undefined : closeReview}
+          closeOnEscape={!converting}
+          closeOnBackdrop={!converting}
+          size="lg"
+          title={simpleConfirm ? simpleConfirmTitle : "Convert Server to Advanced Mode?"}
+          description={simpleConfirm
+            ? "Creates a new server from the reviewed stopped source. The source stays unchanged."
+            : "Converts this server in place after creating a verified safety backup."}
+          footer={
+            <div className="flex justify-end gap-2">
+              <Button onClick={closeReview} disabled={converting} variant="outline">Cancel</Button>
+              <Button disabled={converting || !review.selection}
+                onClick={simpleConfirm ? handleConfirmConvertToSimple : handleConfirmConvertToAdvanced}>
+                {simpleConfirm ? "Create Simple Server" : "Convert"}
+              </Button>
+            </div>
+          }
+        >
+          {error && <p role="alert" className="mb-2 text-status-danger">{error}</p>}
+          <EditPreviewReview review={review} disabled={converting} />
+        </Modal>
       </div>
     </section>
   );

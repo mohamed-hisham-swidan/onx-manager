@@ -15,6 +15,7 @@ import { useOperationStore } from "@/operations/stores/operationStore";
 import type { OperationDetail } from "@/operations/types";
 import { useAuthPermissions } from "@/hooks/useAuthPermissions";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
+import type { EditSelection } from "@/server_manager/types/editPreview";
 import {
   invalidateVersioningScope,
   useBranchRuntimeQuery,
@@ -585,18 +586,18 @@ function ServerVersioningPageInner() {
   };
 
   const handleDeployOrRestore = async (
-    retentionPolicy: string,
-    targetCommitSha?: string | null,
-    runHealthGate = false,
+    selection: EditSelection,
+    targetCommitSha: string,
+    runHealthGate: boolean,
   ) => {
     if (!serverId || !canEdit) return;
     setError(null);
     setActionSuccess(null);
     const res = await mutations.refreshServer.mutateAsync({
-      retention_policy: retentionPolicy,
+      edit_selection: selection,
       background: true,
       run_health_gate: runHealthGate,
-      ...(targetCommitSha ? { target_main_sha: targetCommitSha } : {}),
+      target_main_sha: targetCommitSha,
     });
     const shortSha = targetCommitSha ? targetCommitSha.slice(0, 8) : "main";
     if (res?.operation_id) {
@@ -1465,10 +1466,10 @@ function ServerVersioningPageInner() {
       />
 
       <DeployLiveModal
+        serverId={serverId}
         isOpen={deployModalTarget.open}
         targetCommit={deployModalTarget.commit}
         mainHeadSha={mainBranchObj?.head_commit_id}
-        defaultRetention={settings?.previous_tree_retention}
         isPending={mutations.refreshServer.isPending}
         onConfirm={handleDeployOrRestore}
         onClose={() => setDeployModalTarget({ open: false, commit: null })}

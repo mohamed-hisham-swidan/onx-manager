@@ -43,6 +43,16 @@ const mockApi = {
   rollbackRefresh: vi.fn(),
   confirmUpgrade: vi.fn(),
   releaseRefreshPins: vi.fn(),
+  previewVersioningRefresh: vi.fn((serverId: string, target?: string) =>
+    Promise.resolve({
+      server_id: serverId,
+      operation: "deploy",
+      preview_id: "0".repeat(64),
+      saved_sha: target ?? "c-111222333",
+      deployed_sha: "c-111222333",
+      entries: [],
+    }),
+  ),
   listClassCSnapshots: vi.fn().mockResolvedValue([]),
   createClassCSnapshot: vi.fn(),
   restoreClassCSnapshot: vi.fn(),
@@ -475,9 +485,10 @@ describe("ServerVersioningPage", () => {
 
     await waitFor(() => {
       expect(mockApi.refreshServer).toHaveBeenCalledWith("srv-vers-1", {
-        retention_policy: "until_confirm",
+        edit_selection: { preview_id: "0".repeat(64), choices: {} },
         background: true,
         run_health_gate: false,
+        target_main_sha: "c-111222333",
       });
     });
 
@@ -546,11 +557,13 @@ describe("ServerVersioningPage", () => {
     expect(
       within(restoreDialog).getByLabelText(/Run Health Gate boot verification/i),
     ).not.toBeChecked();
-    await user.click(within(restoreDialog).getByRole("button", { name: "Restore to Live" }));
+    const restoreBtn = within(restoreDialog).getByRole("button", { name: "Restore to Live" });
+    await waitFor(() => expect(restoreBtn).not.toBeDisabled());
+    await user.click(restoreBtn);
 
     await waitFor(() => {
       expect(mockApi.refreshServer).toHaveBeenCalledWith("srv-vers-1", {
-        retention_policy: "until_confirm",
+        edit_selection: { preview_id: "0".repeat(64), choices: {} },
         background: true,
         run_health_gate: false,
         target_main_sha: "c-000111222",
@@ -900,7 +913,9 @@ describe("ServerVersioningPage", () => {
     const restoreDialog = await screen.findByRole("dialog", {
       name: "Restore Snapshot to Live Server",
     });
-    await user.click(within(restoreDialog).getByRole("button", { name: "Restore to Live" }));
+    const restoreBtn = within(restoreDialog).getByRole("button", { name: "Restore to Live" });
+    await waitFor(() => expect(restoreBtn).not.toBeDisabled());
+    await user.click(restoreBtn);
 
     expect(
       await screen.findByText(/server did not report ready within 300s/i),
@@ -932,11 +947,13 @@ describe("ServerVersioningPage", () => {
     await user.click(
       within(restoreDialog).getByLabelText(/Run Health Gate boot verification/i),
     );
-    await user.click(within(restoreDialog).getByRole("button", { name: "Restore to Live" }));
+    const restoreBtn = within(restoreDialog).getByRole("button", { name: "Restore to Live" });
+    await waitFor(() => expect(restoreBtn).not.toBeDisabled());
+    await user.click(restoreBtn);
 
     await waitFor(() => {
       expect(mockApi.refreshServer).toHaveBeenCalledWith("srv-vers-1", {
-        retention_policy: "until_confirm",
+        edit_selection: { preview_id: "0".repeat(64), choices: {} },
         background: true,
         run_health_gate: true,
         target_main_sha: "c-000111222",

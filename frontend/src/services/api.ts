@@ -60,6 +60,7 @@ import type {
   StopAllResponse,
 } from "@/types";
 import { getAuthSessionSnapshot, useAuthStore } from "@/stores/authStore";
+import type { EditPreview, EditSelection } from "@/server_manager/types/editPreview";
 import type {
   ActivityLogListResponse,
   AllocatePortSetRequest,
@@ -75,6 +76,9 @@ import type {
   BranchRuntimeStatus,
   ClassCSnapshot,
   CreateDataTemplateRequest,
+  DeleteServerArtifacts,
+  RuntimeDrainResult,
+  RuntimeDrainTarget,
   DataTemplate,
   DeleteDataTemplateResponse,
   ConfirmUpgradeRequest,
@@ -564,8 +568,27 @@ export function createApiClient(
       request<{ server_id: string; discarded: boolean }>(`/api/v1/servers/${serverId}/settings/pending`, {
         method: "DELETE",
       }),
-    deleteServer: (serverId: string) =>
-      request<void>(`/api/v1/servers/${serverId}`, { method: "DELETE" }),
+    deleteServer: (serverId: string, artifacts?: DeleteServerArtifacts) =>
+      request<void>(`/api/v1/servers/${serverId}`, {
+        method: "DELETE",
+        params: artifacts && {
+          backup_disposition: artifacts.backup_disposition,
+          template_disposition: artifacts.template_disposition,
+        },
+      }),
+    previewRuntimeDrain: () =>
+      request<{ targets: RuntimeDrainTarget[]; confirmation: string }>("/api/v1/runtime/drain"),
+    executeRuntimeDrain: (confirmation: string) =>
+      request<{ results: RuntimeDrainResult[] }>("/api/v1/runtime/drain", {
+        method: "POST",
+        body: { confirmation },
+      }),
+    getUpdate: () =>
+      request<{ current: string; native: boolean; receipt: { tag: string; revision: string } | null }>("/api/v1/update"),
+    previewUpdate: (body: { tag: string; sha256: string }) =>
+      request<{ authorization: string; current: string; tag: string; revision: string; minimum_bytes: number }>(
+        "/api/v1/update/preview", { method: "POST", body },
+      ),
     getServerRuntime: (serverId: string) =>
       request<import("@/server_manager/types").RuntimeDiagnosticsResponse>(`/api/v1/servers/${serverId}/runtime`),
     startServer: (serverId: string) =>
@@ -667,10 +690,14 @@ export function createApiClient(
       }),
     getRefreshState: (serverId: string) =>
       request<RefreshStateResponse>(`/api/v1/servers/${serverId}/versioning/refresh`),
-    refreshServer: (serverId: string, body?: RefreshServerRequest) =>
+    previewVersioningRefresh: (serverId: string, targetMainSha?: string) =>
+      request<EditPreview>(`/api/v1/servers/${serverId}/versioning/refresh/preview`, {
+        params: { target_main_sha: targetMainSha },
+      }),
+    refreshServer: (serverId: string, body: RefreshServerRequest) =>
       request<RefreshActionResponse>(`/api/v1/servers/${serverId}/versioning/refresh`, {
         method: "POST",
-        body: body ?? {},
+        body,
       }),
     rollbackRefresh: (serverId: string, body?: RollbackRefreshRequest) =>
       request<RefreshActionResponse>(`/api/v1/servers/${serverId}/versioning/rollback`, {
@@ -1091,9 +1118,12 @@ export function createApiClient(
       request<Record<string, unknown>>(`/api/v1/backups/${backupId}/restore`, { method: "POST" }),
     verifyBackup: (backupId: string) =>
       request<VerifyBackupResponse>(`/api/v1/backups/${backupId}/verify`, { method: "POST" }),
-    convertToAdvanced: (serverId: string) =>
+    previewConversion: (serverId: string, direction: "to-advanced" | "to-simple") =>
+      request<EditPreview>(`/api/v1/servers/${serverId}/convert/preview`, { params: { direction } }),
+    convertToAdvanced: (serverId: string, body: { edit_selection: EditSelection }) =>
       request<ConvertToAdvancedResponse>(`/api/v1/servers/${serverId}/convert/to-advanced`, {
         method: "POST",
+        body,
       }),
     convertToSimple: (serverId: string, body: ConvertToSimpleRequest) =>
       request<ConvertToSimpleResponse>(`/api/v1/servers/${serverId}/convert/to-simple`, {
@@ -1102,6 +1132,10 @@ export function createApiClient(
       }),
 
     // Plugins
+    reconcilePlugins: (serverId: string) =>
+      request<{ server_id: string; added: string[]; removed: string[] }>(
+        `/api/v1/servers/${serverId}/plugins/reconcile`, { method: "POST" },
+      ),
     listPlugins: async (serverId: string, branch?: string) => {
       let hasUncommitted = false;
       const items = await request<PluginResponse[]>(`/api/v1/servers/${serverId}/plugins`, {
@@ -1292,13 +1326,26 @@ export function createApiClient(
             };
           }
 
+          const snapshot = getAuthSessionSnapshot();
+          function assertSessionUnchangedForUpload() {
+            try {
+              assertSessionUnchanged(snapshot);
+            } catch (error) {
+              reject(error);
+            }
+          }
+
           xhr.onload = () => {
+            assertSessionUnchangedForUpload();
             let json: Record<string, unknown>;
             try {
               json = JSON.parse(xhr.responseText);
             } catch {
               if (xhr.status >= 200 && xhr.status < 300) {
                 return reject(new ApiError(0, "PARSE_ERROR", "Invalid response from server"));
+              }
+              if (xhr.status === 413) {
+                return reject(new ApiError(413, "UPLOAD_TOO_LARGE", "The upload is larger than the limit configured by the panel proxy."));
               }
               return reject(new ApiError(xhr.status, "UNKNOWN", `Request failed with status ${xhr.status}`));
             }
@@ -1311,7 +1358,8 @@ export function createApiClient(
                   ? json.detail
                   : ((json?.error as string) || `Upload failed with status ${xhr.status}`);
               const errDetail = (json?.detail as Record<string, unknown> | unknown[] | string | null) ?? null;
-              reject(new ApiError(xhr.status, "UPLOAD_FAILED", errMsg, errDetail));
+              const errCode = typeof json?.error_code === "string" ? json.error_code : "UPLOAD_FAILED";
+              reject(new ApiError(xhr.status, errCode, errMsg, errDetail));
             }
           };
 

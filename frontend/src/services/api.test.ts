@@ -451,6 +451,18 @@ describe("createApiClient", () => {
     await expect(uploadPromise).rejects.toThrow("Archive too large");
   });
 
+  it("distinguishes a proxy HTML 413 from an application upload error", async () => {
+    const xhr = {
+      open: vi.fn(), setRequestHeader: vi.fn(), send: vi.fn(),
+      upload: {}, onload: null as (() => void) | null,
+      status: 413, responseText: "<html>Request Entity Too Large</html>",
+    };
+    vi.stubGlobal("XMLHttpRequest", vi.fn(function () { return xhr; }));
+    const uploading = api.uploadImportZip(new File(["fixture"], "server.zip"));
+    xhr.onload?.();
+    await expect(uploading).rejects.toMatchObject({ status: 413, code: "UPLOAD_TOO_LARGE" });
+  });
+
   it("deleteServerBranch sends DELETE to /versioning/branches/:name", async () => {
     vi.mocked(fetch).mockImplementationOnce(mockFetch({ status: "deleted" }));
     const res = await api.deleteServerBranch("s1", "setup/init");
@@ -483,10 +495,11 @@ describe("createApiClient", () => {
 
   it("refreshServer sends POST to /versioning/refresh", async () => {
     vi.mocked(fetch).mockImplementationOnce(mockFetch({ server_id: "s1", journal_id: "j1", phase: "done", status: "ok" }));
-    await api.refreshServer("s1", { retention_policy: "until_health_gate" });
+    const body = { retention_policy: "until_health_gate", edit_selection: { preview_id: "preview", choices: {} } };
+    await api.refreshServer("s1", body);
     expect(fetch).toHaveBeenCalledWith(
       "http://localhost:8000/api/v1/servers/s1/versioning/refresh",
-      expect.objectContaining({ method: "POST", body: JSON.stringify({ retention_policy: "until_health_gate" }) }),
+      expect.objectContaining({ method: "POST", body: JSON.stringify(body) }),
     );
   });
 
@@ -837,10 +850,11 @@ describe("createApiClient", () => {
   it("convertToAdvanced calls POST /api/v1/servers/:id/convert/to-advanced", async () => {
     const res = { server_id: "s1", mode: "advanced", main_commit_sha: "sha-1", backup_id: "bkp-1", cas_ingested: 3 };
     vi.mocked(fetch).mockImplementationOnce(mockFetch(res));
-    const result = await api.convertToAdvanced("s1");
+    const selection = { preview_id: "preview", choices: {} };
+    const result = await api.convertToAdvanced("s1", { edit_selection: selection });
     expect(fetch).toHaveBeenCalledWith(
       "http://localhost:8000/api/v1/servers/s1/convert/to-advanced",
-      expect.objectContaining({ method: "POST" }),
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ edit_selection: selection }) }),
     );
     expect(result).toEqual(res);
   });
@@ -848,12 +862,13 @@ describe("createApiClient", () => {
   it("convertToSimple calls POST /api/v1/servers/:id/convert/to-simple", async () => {
     const res = { new_server_id: "s2", name: "Production SMP (Simple)" };
     vi.mocked(fetch).mockImplementationOnce(mockFetch(res));
-    const result = await api.convertToSimple("s1", { name: "Production SMP (Simple)", port: 25565 });
+    const body = { name: "Production SMP (Simple)", port: 25565, edit_selection: { preview_id: "preview", choices: {} } };
+    const result = await api.convertToSimple("s1", body);
     expect(fetch).toHaveBeenCalledWith(
       "http://localhost:8000/api/v1/servers/s1/convert/to-simple",
       expect.objectContaining({
         method: "POST",
-        body: JSON.stringify({ name: "Production SMP (Simple)", port: 25565 }),
+        body: JSON.stringify(body),
       }),
     );
     expect(result).toEqual(res);

@@ -163,9 +163,16 @@ describe("ServerSettingsPage", () => {
     await user.click(document.getElementById("server-settings-tab-danger")!);
     await user.click(screen.getByRole("button", { name: "Delete Server" }));
     const dialogConfirmBtn = screen.getAllByRole("button", { name: "Delete Server" })[1];
+    expect(dialogConfirmBtn).toBeDisabled();
+    await user.selectOptions(screen.getByRole("combobox", { name: "Backups" }), "archive");
+    expect(dialogConfirmBtn).toBeDisabled();
+    await user.selectOptions(screen.getByRole("combobox", { name: "Data templates" }), "delete");
     await user.click(dialogConfirmBtn);
 
-    expect(mockDeleteMutate).toHaveBeenCalledWith("srv-settings-1", expect.any(Object));
+    expect(mockDeleteMutate).toHaveBeenCalledWith(
+      { serverId: "srv-settings-1", artifacts: { backup_disposition: "archive", template_disposition: "delete" } },
+      expect.any(Object),
+    );
     expect(screen.getByTestId("servers-fleet")).toBeInTheDocument();
   });
 

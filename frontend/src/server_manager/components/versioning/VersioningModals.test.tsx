@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import {
   CreateBranchModal,
@@ -14,12 +15,23 @@ import type { ServerBranch, ServerCommit } from "@/server_manager/types";
 const mockMergeServerCommits = vi.fn();
 const mockDiffCommits = vi.fn();
 const mockGetLiveChanges = vi.fn();
+const mockPreviewVersioningRefresh = vi.fn((serverId: string, target?: string) =>
+  Promise.resolve({
+    server_id: serverId,
+    operation: "deploy",
+    preview_id: "0".repeat(64),
+    saved_sha: target ?? "abcdef1234567890",
+    deployed_sha: "abcdef1234567890",
+    entries: [],
+  }),
+);
 
 vi.mock("@/services/api", () => ({
   createAuthenticatedApi: () => ({
     mergeServerCommits: mockMergeServerCommits,
     diffCommits: mockDiffCommits,
     getLiveChanges: mockGetLiveChanges,
+    previewVersioningRefresh: mockPreviewVersioningRefresh,
   }),
 }));
 
@@ -175,13 +187,17 @@ describe("VersioningModals accessibility and migration contracts", () => {
       const user = userEvent.setup();
       const onConfirm = vi.fn().mockResolvedValue(undefined);
       const onClose = vi.fn();
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       const { rerender } = render(
-        <DeployLiveModal
-          isOpen
-          targetCommit={mockCommit}
-          onConfirm={onConfirm}
-          onClose={onClose}
-        />
+        <QueryClientProvider client={qc}>
+          <DeployLiveModal
+            serverId="srv-1"
+            isOpen
+            targetCommit={mockCommit}
+            onConfirm={onConfirm}
+            onClose={onClose}
+          />
+        </QueryClientProvider>
       );
 
       const dialog = screen.getByRole("dialog", {
@@ -198,20 +214,26 @@ describe("VersioningModals accessibility and migration contracts", () => {
 
       // Closing and reopening resets the opt-in checkbox.
       rerender(
-        <DeployLiveModal
-          isOpen={false}
-          targetCommit={mockCommit}
-          onConfirm={onConfirm}
-          onClose={onClose}
-        />
+        <QueryClientProvider client={qc}>
+          <DeployLiveModal
+            serverId="srv-1"
+            isOpen={false}
+            targetCommit={mockCommit}
+            onConfirm={onConfirm}
+            onClose={onClose}
+          />
+        </QueryClientProvider>
       );
       rerender(
-        <DeployLiveModal
-          isOpen
-          targetCommit={mockCommit}
-          onConfirm={onConfirm}
-          onClose={onClose}
-        />
+        <QueryClientProvider client={qc}>
+          <DeployLiveModal
+            serverId="srv-1"
+            isOpen
+            targetCommit={mockCommit}
+            onConfirm={onConfirm}
+            onClose={onClose}
+          />
+        </QueryClientProvider>
       );
       const reopened = screen.getByRole("dialog", {
         name: "Restore Snapshot to Live Server",
@@ -223,22 +245,25 @@ describe("VersioningModals accessibility and migration contracts", () => {
       // Switching the restore target while open also resets it.
       const otherCommit = { ...mockCommit, id: "fedcba9876543210" };
       rerender(
-        <DeployLiveModal
-          isOpen
-          targetCommit={otherCommit}
-          onConfirm={onConfirm}
-          onClose={onClose}
-        />
+        <QueryClientProvider client={qc}>
+          <DeployLiveModal
+            serverId="srv-1"
+            isOpen
+            targetCommit={otherCommit}
+            onConfirm={onConfirm}
+            onClose={onClose}
+          />
+        </QueryClientProvider>
       );
       expect(
         within(reopened).getByLabelText(/Run Health Gate boot verification/i)
       ).not.toBeChecked();
 
-      await user.click(
-        within(reopened).getByRole("button", { name: "Restore to Live" })
-      );
+      const restoreBtn = within(reopened).getByRole("button", { name: "Restore to Live" });
+      await waitFor(() => expect(restoreBtn).not.toBeDisabled());
+      await user.click(restoreBtn);
       expect(onConfirm).toHaveBeenCalledWith(
-        "until_confirm",
+        { preview_id: "0".repeat(64), choices: {} },
         otherCommit.id,
         false
       );
@@ -247,13 +272,17 @@ describe("VersioningModals accessibility and migration contracts", () => {
     it("forwards runHealthGate=true when the operator opts in", async () => {
       const user = userEvent.setup();
       const onConfirm = vi.fn().mockResolvedValue(undefined);
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       render(
-        <DeployLiveModal
-          isOpen
-          targetCommit={mockCommit}
-          onConfirm={onConfirm}
-          onClose={vi.fn()}
-        />
+        <QueryClientProvider client={qc}>
+          <DeployLiveModal
+            serverId="srv-1"
+            isOpen
+            targetCommit={mockCommit}
+            onConfirm={onConfirm}
+            onClose={vi.fn()}
+          />
+        </QueryClientProvider>
       );
 
       const dialog = screen.getByRole("dialog", {
@@ -262,12 +291,12 @@ describe("VersioningModals accessibility and migration contracts", () => {
       await user.click(
         within(dialog).getByLabelText(/Run Health Gate boot verification/i)
       );
-      await user.click(
-        within(dialog).getByRole("button", { name: "Restore to Live" })
-      );
+      const restoreBtn = within(dialog).getByRole("button", { name: "Restore to Live" });
+      await waitFor(() => expect(restoreBtn).not.toBeDisabled());
+      await user.click(restoreBtn);
 
       expect(onConfirm).toHaveBeenCalledWith(
-        "until_confirm",
+        { preview_id: "0".repeat(64), choices: {} },
         mockCommit.id,
         true
       );

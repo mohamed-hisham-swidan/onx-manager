@@ -200,7 +200,7 @@ export function useVersioningMutations(serverId: string) {
   });
 
   const refreshServer = useMutation({
-    mutationFn: (body?: RefreshServerRequest) =>
+    mutationFn: (body: RefreshServerRequest) =>
       api.refreshServer(serverId, body),
     onSuccess: async () => {
       await invalidateVersioningScope(qc, serverId);

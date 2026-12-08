@@ -1,8 +1,7 @@
 import { useState, useRef, type DragEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { createAuthenticatedApi } from "@/services/api";
-import type { ScanResult, ServerMode } from "@/server_manager/types";
-import { ServerModeChooser } from "@/server_manager/components/wizard/ServerModeChooser";
+import type { ScanResult } from "@/server_manager/types";
 import { Icon } from "@/components/ui/Icon";
 
 function formatBytes(bytes: number): string {
@@ -24,7 +23,6 @@ export function ImportServerPage() {
   const [isDragging, setIsDragging] = useState(false);
 
   const [scanResult, setScanResult] = useState<ScanResult | null>(null);
-  const [mode, setMode] = useState<ServerMode>("simple");
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState("");
   const [createdId, setCreatedId] = useState("");
@@ -78,6 +76,7 @@ export function ImportServerPage() {
       const result = await api.uploadImportZip(selectedFile, (percent) => {
         setUploadProgress(percent);
       });
+      setManualMcVersion("");
       setScanResult(result);
       setStep("review");
     } catch (e) {
@@ -124,7 +123,7 @@ export function ImportServerPage() {
         whitelist: scanResult.properties.whitelist,
         view_distance: scanResult.properties.view_distance,
         simulation_distance: scanResult.properties.simulation_distance,
-        mode,
+        mode: "simple",
       });
       setCreatedId(result.server_id as string);
       setStep("done");
@@ -339,7 +338,9 @@ export function ImportServerPage() {
             </div>
           </div>
 
-          <ServerModeChooser value={mode} onChange={setMode} />
+          <p className="text-sm text-text-muted">
+            Imports create Simple servers. Git versioning can be enabled after import on supported hosts.
+          </p>
 
           {scanResult.plugins.length > 0 && (
             <div>
@@ -403,7 +404,7 @@ export function ImportServerPage() {
           <Icon name="check" size={36} className="mx-auto mb-4 text-status-success" />
           <h3 className="text-lg font-semibold text-text-primary mb-2">Server Imported</h3>
           <p className="text-sm text-text-muted mb-6">
-            {scanResult?.name} has been imported. The original files were not modified.
+            {scanResult?.name} has been imported, but has not been started. The original files were not modified.
           </p>
           <div className="flex justify-center space-x-3">
             <button

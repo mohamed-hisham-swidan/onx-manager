@@ -2,6 +2,8 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 import { Modal } from "@/components/ui/Modal";
 import { Icon } from "@/components/ui/Icon";
 import { createAuthenticatedApi } from "@/services/api";
+import { EditPreviewReview, useEditPreview } from "./EditPreviewReview";
+import type { EditSelection } from "@/server_manager/types/editPreview";
 import { formatBytes, formatDateTime } from "@/server_manager/utils/format";
 import {
   formatServerTypeLabel,
@@ -403,45 +405,38 @@ export function InspectCommitModal({ commit, onClose }: InspectCommitModalProps)
 // 4. Deploy / Restore to Live Confirmation Modal
 // ==========================================
 export interface DeployLiveModalProps {
+  serverId: string;
   isOpen: boolean;
   targetCommit?: ServerCommit | null;
   mainHeadSha?: string | null;
-  defaultRetention?: string;
   isPending?: boolean;
   onConfirm: (
-    retentionPolicy: string,
-    targetCommitSha?: string | null,
-    runHealthGate?: boolean,
+    selection: EditSelection,
+    targetCommitSha: string,
+    runHealthGate: boolean,
   ) => Promise<void> | void;
   onClose: () => void;
 }
 
 export function DeployLiveModal({
+  serverId,
   isOpen,
   targetCommit,
   mainHeadSha,
-  defaultRetention,
   isPending = false,
   onConfirm,
   onClose,
 }: DeployLiveModalProps) {
-  const preferredDefault =
-    defaultRetention && defaultRetention !== "until_health_gate"
-      ? defaultRetention
-      : "until_confirm";
-  const [retention, setRetention] = useState(preferredDefault);
+  const review = useEditPreview(serverId, "deploy", isOpen, targetCommit?.id);
   const [runHealthGate, setRunHealthGate] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // Reset every time the modal opens or the restore target changes. Without
-  // the target SHA in the key, re-opening on another commit while the modal is
-  // already mounted could keep a previously checked Health Gate value.
-  const openKey = `${isOpen ? "open" : "closed"}:${targetCommit?.id ?? "main"}`;
+  const openKey = `${serverId}:${isOpen ? "open" : "closed"}:${targetCommit?.id ?? "main"}`;
   const [prevOpenKey, setPrevOpenKey] = useState(openKey);
   if (openKey !== prevOpenKey) {
     setPrevOpenKey(openKey);
     if (isOpen) {
+      review.reset();
       setError(null);
-      setRetention(preferredDefault);
       setRunHealthGate(false);
     }
   }
@@ -450,9 +445,10 @@ export function DeployLiveModal({
   const displaySha = targetCommit?.id ?? mainHeadSha ?? null;
 
   const handleConfirm = async () => {
+    if (!review.selection || !review.preview?.saved_sha) return;
     setError(null);
     try {
-      await onConfirm(retention, targetCommit?.id ?? null, runHealthGate);
+      await onConfirm(review.selection, review.preview.saved_sha, runHealthGate);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Deployment failed.");
     }
@@ -484,7 +480,7 @@ export function DeployLiveModal({
           <button
             type="button"
             onClick={handleConfirm}
-            disabled={isPending}
+            disabled={isPending || !review.selection}
             className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer disabled:opacity-50 shadow-xs"
           >
             <Icon name={isRestore ? "restart" : "upload"} size={13} />
@@ -515,7 +511,7 @@ export function DeployLiveModal({
             <span>Safe Live Update Guarantees</span>
           </div>
           <ul className="list-disc pl-5 space-y-1 text-text-secondary">
-            <li>Stops the live server cleanly before swapping files.</li>
+            <li>The source server must already be stopped before files are swapped.</li>
             <li>Creates a pinned full backup and live world/plugin data snapshot.</li>
             <li>Preserves your worlds, player data, and runtime exclusions intact.</li>
             <li>
@@ -555,38 +551,13 @@ export function DeployLiveModal({
           </span>
         </label>
 
-        <div className="space-y-2">
-          <label
-            htmlFor="deploy-retention-select"
-            className="block text-xs font-semibold text-text-secondary"
-          >
-            Undo Backup Retention
-          </label>
-          <select
-            id="deploy-retention-select"
-            value={retention}
-            onChange={(e) => setRetention(e.target.value)}
-            disabled={isPending}
-            className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-xs text-text-primary focus:outline-none focus:border-accent-primary"
-          >
-            {RETENTION_POLICY_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-          <p className="text-[11px] text-text-muted">
-            {RETENTION_POLICY_OPTIONS.find((o) => o.value === retention)?.description}
-          </p>
-        </div>
+        <EditPreviewReview review={review} disabled={isPending} />
+        <p className="text-xs text-text-muted">The undo backup is retained until you confirm the deployment.</p>
       </div>
     </Modal>
   );
 }
 
-// ==========================================
-// 5. Merge Branch Modal (Redesigned)
-// ==========================================
 interface MergeConflictItem {
   path?: string;
   key_path?: string;

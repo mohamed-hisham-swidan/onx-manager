@@ -560,7 +560,7 @@ export function PanelExposureSection() {
         <div className="p-4 rounded-xl bg-status-success-bg border border-status-success-border space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold text-status-success uppercase tracking-wider">
-              Live Public Panel Address
+              Provider-reported Panel Address
             </span>
             <div className="flex items-center gap-2">
               {panel?.ephemeral && (
@@ -1163,7 +1163,7 @@ export function PanelExposureSection() {
       >
         <div className="space-y-4">
           <p className="text-xs text-text-secondary leading-relaxed">
-            Disabling panel exposure will tear down the active tunnel and close public network access to this panel. You will still be able to connect locally.
+            This turns off the managed Panel Exposure route. Direct or manually configured ingress is separate.
           </p>
 
           <div className="flex justify-end gap-3 pt-2">

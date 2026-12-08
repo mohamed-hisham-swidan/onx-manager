@@ -38,10 +38,13 @@ describe("useConversion", () => {
       backup_id: "bkp-1",
       cas_ingested: 3,
     } as ConvertToAdvancedResponse);
+    const sel = { preview_id: "0".repeat(64), choices: {} };
     const qc = new QueryClient();
     const { result } = renderWithQc(qc, () => useConvertToAdvanced());
-    await expect(result.current.mutateAsync("srv-1")).resolves.toBeDefined();
-    expect(mockConvertToAdvanced).toHaveBeenCalledWith("srv-1");
+    await expect(
+      result.current.mutateAsync({ serverId: "srv-1", selection: sel }),
+    ).resolves.toBeDefined();
+    expect(mockConvertToAdvanced).toHaveBeenCalledWith("srv-1", { edit_selection: sel });
   });
 
   it("useConvertToAdvanced invalidates servers and backups", async () => {
@@ -52,10 +55,11 @@ describe("useConversion", () => {
       backup_id: "bkp-1",
       cas_ingested: 3,
     } as ConvertToAdvancedResponse);
+    const sel = { preview_id: "0".repeat(64), choices: {} };
     const qc = new QueryClient();
     const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
     const { result } = renderWithQc(qc, () => useConvertToAdvanced());
-    await result.current.mutateAsync("srv-1");
+    await result.current.mutateAsync({ serverId: "srv-1", selection: sel });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.servers.detail("srv-1") });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.servers.all });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.backups.all });
@@ -63,18 +67,30 @@ describe("useConversion", () => {
 
   it("useConvertToSimple calls api.convertToSimple with server id and body", async () => {
     mockConvertToSimple.mockResolvedValue({ new_server_id: "srv-2", name: "Copy (Simple)" });
+    const sel = { preview_id: "0".repeat(64), choices: {} };
     const qc = new QueryClient();
     const { result } = renderWithQc(qc, () => useConvertToSimple());
-    await result.current.mutateAsync({ serverId: "srv-1", body: { name: "Copy (Simple)", port: 25565 } });
-    expect(mockConvertToSimple).toHaveBeenCalledWith("srv-1", { name: "Copy (Simple)", port: 25565 });
+    await result.current.mutateAsync({
+      serverId: "srv-1",
+      body: { name: "Copy (Simple)", port: 25565, edit_selection: sel },
+    });
+    expect(mockConvertToSimple).toHaveBeenCalledWith("srv-1", {
+      name: "Copy (Simple)",
+      port: 25565,
+      edit_selection: sel,
+    });
   });
 
   it("useConvertToSimple invalidates servers", async () => {
     mockConvertToSimple.mockResolvedValue({ new_server_id: "srv-2", name: "Copy (Simple)" });
+    const sel = { preview_id: "0".repeat(64), choices: {} };
     const qc = new QueryClient();
     const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
     const { result } = renderWithQc(qc, () => useConvertToSimple());
-    await result.current.mutateAsync({ serverId: "srv-1", body: { name: "Copy (Simple)" } });
+    await result.current.mutateAsync({
+      serverId: "srv-1",
+      body: { name: "Copy (Simple)", edit_selection: sel },
+    });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.servers.all });
     expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: queryKeys.servers.detail("srv-1") });
   });

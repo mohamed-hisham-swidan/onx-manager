@@ -9,7 +9,6 @@ import { TargetListSection } from "@/server_manager/components/TargetListSection
 import { GlobalExposureActionsCard } from "@/server_manager/components/GlobalExposureActionsCard";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { Modal } from "@/components/ui/Modal";
-import { ConfigureCredentialsModal } from "@/components/auth/ConfigureCredentialsModal";
 import { ErrorState, ForbiddenState } from "@/components/ui/States";
 import { Skeleton } from "@/components/Skeleton";
 import { Icon } from "@/components/ui/Icon";
@@ -23,15 +22,10 @@ import type {
   ClaimResponse,
 } from "@/types";
 
-function isPasswordRequiredError(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  return (err as { code?: unknown }).code === "PASSWORD_REQUIRED_FOR_EXPOSURE";
-}
-
 export function ServerExposurePage() {
   const { serverId } = useParams<{ serverId: string }>();
   const api = useMemo(() => createAuthenticatedApi(), []);
-  const { isLocal, isLocalZeroLogin, showFullControls, toggleShowFullVpsControls } = useDeploymentProfile();
+  const { isLocal, showFullControls, toggleShowFullVpsControls } = useDeploymentProfile();
   const auth = useAuthPermissions();
 
   const hasManagerPerm = auth.canManageExposure(serverId);
@@ -50,10 +44,11 @@ export function ServerExposurePage() {
   const [isGeneratingClaim, setIsGeneratingClaim] = useState(false);
   const [isResettingAgent, setIsResettingAgent] = useState(false);
   const [claimData, setClaimData] = useState<ClaimResponse | null>(null);
-  const [isCredentialsModalOpen, setIsCredentialsModalOpen] = useState(false);
-  const [pendingAction, setPendingAction] = useState<(() => Promise<void> | void) | null>(null);
   const [isProbingReachability, setIsProbingReachability] = useState(false);
-  const [reachabilityResult, setReachabilityResult] = useState<ReachabilityProbeResult | null>(null);
+  const [probeSnapshot, setProbeSnapshot] = useState<{
+    routeKey: string;
+    result: ReachabilityProbeResult;
+  } | null>(null);
   const probeSeqRef = useRef(0);
 
   const scopeKey = `${serverId ?? ""}::${activeBranch ?? ""}`;
@@ -64,9 +59,8 @@ export function ServerExposurePage() {
   if (scopeKey !== prevScopeKey) {
     setPrevScopeKey(scopeKey);
     setIsProbingReachability(false);
-    setReachabilityResult(null);
+    setProbeSnapshot(null);
     setClaimData(null);
-    setPendingAction(null);
     setIsConfirmDisableOpen(false);
     setIsMethodDirty(false);
   }
@@ -108,15 +102,19 @@ export function ServerExposurePage() {
   if (exposure && !isMethodDirty && syncedExposureKey !== incomingExposureKey) {
     setSyncedExposureKey(incomingExposureKey);
     const effectiveMethod: ExposureMethodType =
-      exposure.desired_state === "DISABLED" &&
-      (exposure.method === "none" || exposure.method === "port_forward")
-        ? "none"
-        : exposure.method;
+      exposure.desired_state === "DISABLED" ? "none" : exposure.method;
     setDraftMethod(effectiveMethod);
   }
   if (agent?.claimed && claimData) {
     setClaimData(null);
   }
+  const javaRoute = exposure?.targets.find(
+    (target) => target.service_type === "java" && target.protocol === "tcp",
+  );
+  const routeKey = JSON.stringify([
+    scopeKey, exposure?.method, exposure?.desired_state, javaRoute?.status, javaRoute?.public_address,
+  ]);
+  const reachabilityResult = probeSnapshot?.routeKey === routeKey ? probeSnapshot.result : null;
 
   const handleTestReachability = async () => {
     if (!serverId || isProbingReachability) return;
@@ -125,22 +123,20 @@ export function ServerExposurePage() {
       setIsProbingReachability(true);
       const probed = await api.getServerExposure(serverId, activeBranch, true);
       if (seq !== probeSeqRef.current) return;
-      if (probed?.reachability) {
-        setReachabilityResult(probed.reachability);
-      } else {
-        setReachabilityResult({
-          reachable: false,
-          target_address: `127.0.0.1:${exposure?.allocated_game_port || server?.port || 25565}`,
-          error: "Reachability probe returned no result.",
-        });
-      }
+      setProbeSnapshot({
+        routeKey,
+        result: probed?.reachability ?? {
+          reachable: null,
+          target_address: "",
+          error: "No Java TCP status observation was returned.",
+        },
+      });
     } catch (err: unknown) {
       if (seq !== probeSeqRef.current) return;
       const msg = err instanceof Error ? err.message : "Reachability probe failed";
-      setReachabilityResult({
-        reachable: false,
-        target_address: exposure?.targets?.[0]?.public_address || `127.0.0.1:${exposure?.allocated_game_port || server?.port || 25565}`,
-        error: msg,
+      setProbeSnapshot({
+        routeKey,
+        result: { reachable: null, target_address: "", error: msg },
       });
     } finally {
       if (seq === probeSeqRef.current) {
@@ -149,7 +145,7 @@ export function ServerExposurePage() {
     }
   };
 
-  const executeGenerateClaim = async (): Promise<ClaimResponse | void> => {
+  const handleGenerateClaim = async (): Promise<ClaimResponse | void> => {
     try {
       setIsGeneratingClaim(true);
       const res = await api.generateClaim();
@@ -158,25 +154,11 @@ export function ServerExposurePage() {
       toast("success", "Claim Link Generated", "Authorize with playit.gg to complete setup.");
       return res;
     } catch (err: unknown) {
-      if (isPasswordRequiredError(err)) {
-        setPendingAction(() => async () => { await executeGenerateClaim(); });
-        setIsCredentialsModalOpen(true);
-        return;
-      }
       const msg = err instanceof Error ? err.message : "Failed to generate claim link";
       toast("error", "Claim Generation Failed", msg);
     } finally {
       setIsGeneratingClaim(false);
     }
-  };
-
-  const handleGenerateClaim = async (): Promise<ClaimResponse | void> => {
-    if (isLocalZeroLogin) {
-      setPendingAction(() => async () => { await executeGenerateClaim(); });
-      setIsCredentialsModalOpen(true);
-      return;
-    }
-    return executeGenerateClaim();
   };
 
   const handleResetAgent = async () => {
@@ -193,7 +175,7 @@ export function ServerExposurePage() {
     }
   };
 
-  const executeSaveExposure = (params: {
+  const handleSaveExposure = (params: {
     method: ExposureMethodType;
     desired_state: "ENABLED" | "DISABLED";
     cloudflare_mode?: "quick" | "subdomain" | "tcp" | null;
@@ -209,34 +191,7 @@ export function ServerExposurePage() {
       onSuccess: () => {
         setIsMethodDirty(false);
       },
-      onError: (err) => {
-        if (isPasswordRequiredError(err)) {
-          setPendingAction(() => () => executeSaveExposure(params));
-          setIsCredentialsModalOpen(true);
-        }
-      },
     });
-  };
-
-  const handleSaveExposure = (params: {
-    method: ExposureMethodType;
-    desired_state: "ENABLED" | "DISABLED";
-    cloudflare_mode?: "quick" | "subdomain" | "tcp" | null;
-    cloudflare_token?: string;
-    hostname?: string;
-    subdomain_prefix?: string | null;
-    base_domain?: string | null;
-    srv_record_enabled?: boolean;
-    external_port?: number | null;
-    acknowledged_warning?: boolean;
-  }) => {
-    const requiresCredentials = params.desired_state === "ENABLED" && params.method !== "none";
-    if (requiresCredentials && isLocalZeroLogin) {
-      setPendingAction(() => () => executeSaveExposure(params));
-      setIsCredentialsModalOpen(true);
-      return;
-    }
-    executeSaveExposure(params);
   };
 
   const handleConfirmDisable = () => {
@@ -304,6 +259,8 @@ export function ServerExposurePage() {
   const isEnabled = exposure?.desired_state === "ENABLED";
   const aggregateStatus = exposure?.aggregate_status || "DISABLED";
   const isReclaimRequired = aggregateStatus === "RECLAIM_REQUIRED";
+  const teardownPending = exposure?.error_code === "EXPOSURE_TEARDOWN_PENDING";
+  const network = exposure?.network_observation;
   const canManageHostAgent = !auth.user || auth.isOwner || auth.isAdmin;
 
   return (
@@ -330,7 +287,7 @@ export function ServerExposurePage() {
             <p className="text-xs text-text-muted">
               {isEnabled
                 ? "Manage how players connect to this server over the internet."
-                : "Public exposure is off. Players can connect over LAN or a private VPN."}
+                : "Managed provider route is off. Direct, LAN, VPN, or router ingress may still exist."}
             </p>
           </div>
         </div>
@@ -357,14 +314,14 @@ export function ServerExposurePage() {
             <Icon name="restart" size={16} />
           </button>
 
-          {!isReadOnly && isEnabled && (
+          {!isReadOnly && (isEnabled || teardownPending) && (
             <button
               ref={disableButtonRef}
               type="button"
               onClick={() => setIsConfirmDisableOpen(true)}
               className="px-3.5 py-2 rounded-lg border border-status-danger/40 bg-status-danger-bg text-xs font-semibold text-status-danger hover:bg-status-danger-bg/80 transition-colors shadow-xs cursor-pointer"
             >
-              Disable Exposure
+              {teardownPending ? "Retry Route Removal" : "Disable Exposure"}
             </button>
           )}
         </div>
@@ -438,34 +395,31 @@ export function ServerExposurePage() {
         </div>
       )}
 
-      {/* Passwordless Local Mode Gate Notice */}
-      {isLocalZeroLogin && (
-        <div
-          data-testid="passwordless-exposure-banner"
-          role="alert"
-          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-status-warning-border bg-status-warning-bg p-4"
-        >
-          <div className="space-y-1">
-            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-status-warning">
-              <Icon name="lock" size={14} />
-              <span>Security Setup Required for Public Exposure</span>
-            </div>
-            <p className="text-xs text-text-secondary">
-              You are running in passwordless local mode. Set an administrator username and password before enabling external tunnels or remote access.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setPendingAction(null);
-              setIsCredentialsModalOpen(true);
-            }}
-            className="shrink-0 rounded-lg bg-accent-primary px-3.5 py-2 text-xs font-medium text-accent-contrast-text hover:bg-accent-hover transition-colors cursor-pointer"
-          >
-            Set Username &amp; Password
-          </button>
-        </div>
+      {!!exposure?.game_security_warnings?.length && (
+        <aside className="rounded-xl border border-status-warning-border bg-status-warning-bg p-4 text-xs">
+          <p className="font-semibold text-status-warning">Minecraft access warnings</p>
+          <ul className="mt-1 list-inside list-disc text-text-secondary">
+            {exposure.game_security_warnings.map((warning) => <li key={warning}>{warning}</li>)}
+          </ul>
+        </aside>
       )}
+
+      <section aria-label="Network observations" className="space-y-1 rounded-xl border border-border-subtle bg-surface-card p-4 text-xs">
+        <p>Service bind: Unknown (a configured port is not proof that Minecraft is listening).</p>
+        <p>Docker publish: {network?.docker_publish === "not_applicable" ? "Not applicable"
+          : network?.docker_publish === "observed" ? "Observed"
+          : network?.docker_publish === "configured" ? "Configured, runtime not running" : "Unknown"}.</p>
+        {network?.bindings.map(({ address, host_port, container_port, protocol }) => (
+          <p key={`${address}:${host_port}/${protocol}:${container_port}`} className="font-mono">
+            {address?.includes(":") ? `[${address}]` : address ?? "Unknown address"}:{host_port} → :{container_port}/{protocol}
+          </p>
+        ))}
+        <p>Provider route: {teardownPending ? "Removal unconfirmed" : isEnabled ? aggregateStatus : "Off"} (desired: {isEnabled ? "On" : "Off"}).</p>
+        <p>Public protocol verification: Unknown without a test from a separate network.</p>
+        <p>Java uses TCP; this panel-host status probe only tests one address. Bedrock and voice require separate UDP tests; maps require a separate HTTP(S) test.</p>
+        <p>UPnP reports router state only. IPv4 and IPv6 reachability differ; private/CGNAT WAN addresses do not establish a public IPv4 route.</p>
+        {network?.observed_at && <p>Checked: {new Date(network.observed_at).toLocaleString()}</p>}
+      </section>
 
       {reachabilityResult && (
         <div
@@ -481,7 +435,7 @@ export function ServerExposurePage() {
             <Icon name={reachabilityResult.reachable ? "check" : "alert"} size={15} />
             {reachabilityResult.reachable ? (
               <span>
-                Reachable
+                Java TCP Reachable from this panel host
                 {reachabilityResult.latency_ms != null ? ` · ${reachabilityResult.latency_ms}ms` : ""}
                 {reachabilityResult.version_name ? ` · ${reachabilityResult.version_name}` : ""}
                 {reachabilityResult.players_online != null && reachabilityResult.players_max != null
@@ -490,13 +444,15 @@ export function ServerExposurePage() {
               </span>
             ) : (
               <span>
-                Unreachable ({reachabilityResult.target_address})
+                {reachabilityResult.reachable === null ? "Java TCP Unknown" : "Java TCP did not respond from this panel host"}
                 {reachabilityResult.error ? ` — ${reachabilityResult.error}` : ""}
               </span>
             )}
           </div>
           <span className="font-mono text-[11px] opacity-80">
             {reachabilityResult.target_address}
+            {reachabilityResult.resolved_ip && ` (${reachabilityResult.resolved_ip})`}
+            {reachabilityResult.observed_at && ` · ${new Date(reachabilityResult.observed_at).toLocaleString()}`}
           </span>
         </div>
       )}
@@ -601,7 +557,9 @@ export function ServerExposurePage() {
                         ? "Starting..."
                         : isEnabled && aggregateStatus === "DEGRADED"
                           ? "Degraded"
-                          : "No public route"}
+                          : teardownPending
+                            ? "Removal unconfirmed"
+                            : "No managed route"}
               </p>
             </div>
           </div>
@@ -639,15 +597,17 @@ export function ServerExposurePage() {
               )}
             </div>
             <div className="min-w-0">
-              <p className="text-xs font-bold text-text-primary">Public Endpoint</p>
+              <p className="text-xs font-bold text-text-primary">Provider Address</p>
               <p className="truncate font-mono text-[11px] text-text-muted" data-testid="topology-node-endpoint-status">
                 {isEnabled && aggregateStatus === "ACTIVE" && exposure?.targets?.[0]?.public_address
-                  ? `Active: ${exposure.targets[0].public_address}`
+                  ? `Reported: ${exposure.targets[0].public_address}`
                   : isEnabled && aggregateStatus === "ERROR"
                     ? "Unavailable"
                     : isEnabled
                       ? "Resolving..."
-                      : "Offline"}
+                      : teardownPending
+                        ? "Removal unconfirmed"
+                        : "No managed address"}
               </p>
             </div>
           </div>
@@ -656,7 +616,7 @@ export function ServerExposurePage() {
       )}
 
       {/* Aggregate Error Banner */}
-      {aggregateStatus === "ERROR" && (
+      {(aggregateStatus === "ERROR" || teardownPending) && (
         <div
           role="alert"
           className="p-4 rounded-xl bg-status-danger-bg border border-status-danger/30 space-y-2"
@@ -752,7 +712,8 @@ export function ServerExposurePage() {
       >
         <div className="space-y-4">
           <p className="text-xs text-text-secondary leading-relaxed">
-            Disabling network exposure will disconnect all public tunnels and port mappings for this Minecraft server. Players on the internet will no longer be able to connect.
+            Turning Server Exposure off removes only the ONX-managed provider route.
+            Existing Docker port bindings stay in place. Direct, LAN, VPN, or manually forwarded router ingress may still work.
           </p>
           <div className="flex justify-end gap-3 pt-2">
             <button
@@ -779,20 +740,6 @@ export function ServerExposurePage() {
         </div>
       </Modal>
 
-      <ConfigureCredentialsModal
-        open={isCredentialsModalOpen}
-        onClose={() => {
-          setIsCredentialsModalOpen(false);
-          setPendingAction(null);
-        }}
-        onSuccess={async () => {
-          const action = pendingAction;
-          setPendingAction(null);
-          if (action) {
-            await action();
-          }
-        }}
-      />
     </div>
   );
 }

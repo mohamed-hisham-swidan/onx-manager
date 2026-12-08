@@ -1,3 +1,5 @@
+import type { EditSelection } from "./types/editPreview";
+
 export interface SoftwareInfo {
   type: string;
   name: string;
@@ -230,7 +232,7 @@ export interface ServerImportRequest {
   import_id: string;
   name: string;
   server_type?: string;
-  minecraft_version?: string;
+  minecraft_version: string;
   min_memory_mb?: number;
   max_memory_mb?: number;
   port?: number;
@@ -246,6 +248,24 @@ export interface ServerImportRequest {
   view_distance?: number;
   simulation_distance?: number;
   mode?: ServerMode;
+}
+
+export interface DeleteServerArtifacts {
+  backup_disposition: "archive" | "delete";
+  template_disposition: "archive" | "delete";
+}
+
+export interface RuntimeDrainTarget {
+  server_id: string;
+  server_name: string;
+  status: string;
+}
+
+export interface RuntimeDrainResult {
+  server_id: string;
+  server_name: string;
+  outcome: "saved_and_exited" | "already_exited" | "unknown" | "changed" | "busy";
+  detail: string | null;
 }
 
 export interface ServerUpdateRequest {
@@ -857,6 +877,7 @@ export interface RefreshStateResponse {
 }
 
 export interface RefreshServerRequest {
+  edit_selection: EditSelection;
   target_main_sha?: string | null;
   retention_policy?: string | number | null;
   stop_timeout_seconds?: number;

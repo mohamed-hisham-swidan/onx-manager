@@ -217,7 +217,7 @@ describe("PanelExposureSection Component", () => {
 
     renderPanelExposureSection();
 
-    expect(await screen.findByText("Live Public Panel Address")).toBeInTheDocument();
+    expect(await screen.findByText("Provider-reported Panel Address")).toBeInTheDocument();
     expect(screen.getByText("HTTPS (Encrypted)")).toBeInTheDocument();
     const link = screen.getByRole("link", { name: /https:\/\/panel\.example\.com/i });
     expect(link).toHaveAttribute("href", "https://panel.example.com");
@@ -447,7 +447,7 @@ describe("PanelExposureSection Component", () => {
     });
 
     expect(await screen.findByText("Active")).toBeInTheDocument();
-    expect(screen.getByText("Live Public Panel Address")).toBeInTheDocument();
+    expect(screen.getByText("Provider-reported Panel Address")).toBeInTheDocument();
   });
 
   it("T-74-21: reclaim required on cloudflare highlights token field and blocks resave until new token entered", async () => {

@@ -14,7 +14,8 @@ import { Icon } from "@/components/ui/Icon";
 import { Button } from "@/components/ui/Button";
 import { EmptyState, ErrorState } from "@/components/ui/States";
 import { Skeleton, TableSkeleton } from "@/components/Skeleton";
-import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { DeleteServerDialog } from "@/server_manager/components/servers/DeleteServerDialog";
+import { RuntimeDrainCard } from "@/server_manager/components/RuntimeDrainCard";
 import { Pagination } from "@/components/ui/Pagination";
 import { type ViewMode } from "@/components/ui/ViewModeToggle";
 import { toast } from "@/stores/toastStore";
@@ -30,7 +31,7 @@ import {
   useFleetPermissions,
   type SortKey,
 } from "@/server_manager/components/servers/serversUtils";
-import type { ServerResponse } from "@/server_manager/types";
+import type { DeleteServerArtifacts, ServerResponse } from "@/server_manager/types";
 
 const VALID_SORT_KEYS: readonly SortKey[] = [
   "name",
@@ -311,13 +312,13 @@ export function ServersPage() {
     setDeleteTarget(server);
   }
 
-  function handleConfirmDelete() {
+  function handleConfirmDelete(artifacts: DeleteServerArtifacts) {
     if (!deleteTarget) return;
     const s = deleteTarget;
     if (deleteServer.isPending || deletingRef.current.has(s.server_id)) return;
     deletingRef.current.add(s.server_id);
     setDeletingIds((prev) => ({ ...prev, [s.server_id]: true }));
-    deleteServer.mutate(s.server_id, {
+    deleteServer.mutate({ serverId: s.server_id, artifacts }, {
       onSuccess: () => {
         deletingRef.current.delete(s.server_id);
         setDeletingIds((prev) => {
@@ -411,6 +412,7 @@ export function ServersPage() {
           ) : undefined
         }
       />
+      <RuntimeDrainCard />
 
       {isLoading ? (
         viewMode === "grid" ? (
@@ -627,25 +629,17 @@ export function ServersPage() {
         </>
       )}
 
-      {/* Shared Delete Confirmation Dialog */}
-      <ConfirmDialog
-        open={deleteTarget !== null}
-        title="Delete server?"
-        description={
-          deleteTarget
-            ? `This permanently deletes "${deleteTarget.name}" and all of its files and world data. This action cannot be undone.`
-            : undefined
-        }
-        confirmLabel={deleteServer.isPending ? "Deleting..." : "Delete"}
-        cancelLabel="Cancel"
-        variant="danger"
-        isPending={deleteServer.isPending}
-        onConfirm={handleConfirmDelete}
-        onCancel={() => {
-          if (deleteServer.isPending) return;
-          setDeleteTarget(null);
-        }}
-      />
+      {deleteTarget && (
+        <DeleteServerDialog
+          key={deleteTarget.server_id}
+          title="Delete server?"
+          serverName={deleteTarget.name}
+          confirmLabel="Delete"
+          isPending={deleteServer.isPending}
+          onConfirm={handleConfirmDelete}
+          onCancel={() => setDeleteTarget(null)}
+        />
+      )}
 
     </div>
   );

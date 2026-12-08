@@ -30,6 +30,7 @@ import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState } from "@/components/ui/States";
 import { ViewModeToggle, type ViewMode } from "@/components/ui/ViewModeToggle";
 import { TableSkeleton } from "@/components/Skeleton";
+import { RescanInstalledAddonsButton } from "@/server_manager/components/addons/RescanInstalledAddonsButton";
 import { toast } from "@/stores/toastStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { useLastUsedServerStore } from "@/stores/lastUsedServerStore";
@@ -832,6 +833,9 @@ export function ServerModsPage() {
           {/* Search and Filters */}
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex flex-wrap items-center gap-3 flex-1">
+              {canManagePlugins && activeServer?.mode === "simple" && !gitBacked && !isServerLocked && (
+                <RescanInstalledAddonsButton key={effectiveServerId} serverId={effectiveServerId} />
+              )}
               <SearchInput
                 value={searchQuery}
                 onChange={(val) => {

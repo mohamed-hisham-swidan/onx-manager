@@ -20,7 +20,7 @@ const EXPOSURE_METHODS: ReadonlyArray<{
     id: "none",
     icon: "lock",
     title: "Not Exposed",
-    description: "Reachable only on the local network or through a private VPN.",
+    description: "Managed provider route off. Direct, LAN, or manually forwarded ingress may still work.",
   },
   {
     id: "playit",

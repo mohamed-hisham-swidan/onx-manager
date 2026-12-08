@@ -1,3 +1,5 @@
+import type { EditSelection } from "@/server_manager/types/editPreview";
+
 export interface BackupResponse {
   backup_id: string;
   server_id: string;
@@ -33,6 +35,7 @@ export interface ConvertToAdvancedResponse {
 }
 
 export interface ConvertToSimpleRequest {
+  edit_selection: EditSelection;
   name: string;
   port?: number;
 }
@@ -710,7 +713,11 @@ export interface TargetResponse {
 }
 
 export interface ReachabilityProbeResult {
-  reachable: boolean;
+  reachable: boolean | null;
+  observed_at?: string | null;
+  vantage?: "panel_host";
+  protocol?: "java_status_tcp";
+  resolved_ip?: string | null;
   target_address: string;
   latency_ms?: number | null;
   version_name?: string | null;
@@ -749,6 +756,13 @@ export interface ServerExposureResponse {
   detected_wan_ip?: string | null;
   targets: TargetResponse[];
   reachability?: ReachabilityProbeResult | null;
+  game_security_warnings?: string[];
+  network_observation?: {
+    observed_at: string;
+    service_bind: "unknown";
+    docker_publish: "unknown" | "not_applicable" | "configured" | "observed";
+    bindings: { address: string | null; host_port: number; container_port: number; protocol: string }[];
+  } | null;
 }
 
 export interface ServerExposureUpdateRequest {

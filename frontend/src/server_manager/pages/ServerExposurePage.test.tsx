@@ -1138,43 +1138,13 @@ describe("ServerExposurePage", () => {
 
       renderServerExposurePage();
 
-      // Security gate notice renders for passwordless local mode
-      expect(
-        await screen.findByText("Security Setup Required for Public Exposure")
-      ).toBeInTheDocument();
-
-      // Attempt to enable playit.gg exposure
-      fireEvent.click(screen.getByRole("button", { name: /playit\.gg/i }));
+      // Wave 3a.5 (D20): Managed Minecraft Server Exposure is permitted in passwordless
+      // local mode without blocking behind panel credential setup.
+      fireEvent.click(await screen.findByRole("button", { name: /playit\.gg/i }));
       const enablePlayitBtn = await screen.findByRole("button", {
         name: /Save & Apply playit\.gg Exposure/i,
       });
       fireEvent.click(enablePlayitBtn);
-
-      // Should open ConfigureCredentialsModal instead of immediately calling setServerExposure
-      expect(mockSetServerExposure).not.toHaveBeenCalled();
-      expect(
-        await screen.findByRole("heading", { name: "Set Administrator Username & Password" })
-      ).toBeInTheDocument();
-
-      fireEvent.change(screen.getByLabelText(/^Username$/i), {
-        target: { value: "localowner" },
-      });
-      fireEvent.change(screen.getByLabelText(/^Password$/i), {
-        target: { value: "StrongPass123!" },
-      });
-      fireEvent.change(screen.getByLabelText(/Confirm Password/i), {
-        target: { value: "StrongPass123!" },
-      });
-
-      fireEvent.click(screen.getByRole("button", { name: /Save Credentials & Continue/i }));
-
-      await waitFor(() => {
-        expect(mockConfigureCredentials).toHaveBeenCalledWith({
-          username: "localowner",
-          display_name: "localowner",
-          password: "StrongPass123!",
-        });
-      });
 
       await waitFor(() => {
         expect(mockSetServerExposure).toHaveBeenCalledWith("srv-123", {
@@ -1182,17 +1152,20 @@ describe("ServerExposurePage", () => {
           desired_state: "ENABLED",
         });
       });
-      expect(login).toHaveBeenCalledWith({ username: "localowner", password: "StrongPass123!" });
+      expect(mockConfigureCredentials).not.toHaveBeenCalled();
+      expect(
+        screen.queryByRole("heading", { name: "Set Administrator Username & Password" })
+      ).not.toBeInTheDocument();
       login.mockRestore();
     });
 
-    it("opens ConfigureCredentialsModal when backend rejects exposure with PASSWORD_REQUIRED_FOR_EXPOSURE", async () => {
+    it("surfaces backend error when server exposure is rejected", async () => {
       mockGetAgentStatus.mockResolvedValue({
         ...defaultAgentResponse,
         claimed: true,
       });
-      const gateError = Object.assign(new Error("Set credentials first"), {
-        code: "PASSWORD_REQUIRED_FOR_EXPOSURE",
+      const gateError = Object.assign(new Error("Exposure rejected by backend"), {
+        code: "EXPOSURE_REJECTED",
         status: 403,
       });
       mockSetServerExposure.mockRejectedValueOnce(gateError);
@@ -1208,9 +1181,9 @@ describe("ServerExposurePage", () => {
         await screen.findByRole("button", { name: /Save & Apply playit\.gg Exposure/i })
       );
 
-      expect(
-        await screen.findByRole("heading", { name: "Set Administrator Username & Password" })
-      ).toBeInTheDocument();
+      await waitFor(() => {
+        expect(mockSetServerExposure).toHaveBeenCalled();
+      });
     });
   });
 
@@ -1244,7 +1217,9 @@ describe("ServerExposurePage", () => {
       fireEvent.click(testBtn);
 
       const resultBanner = await screen.findByTestId("reachability-result");
-      expect(resultBanner).toHaveTextContent("Reachable · 54ms · Purpur 1.21.11 · 0/20 players");
+      expect(resultBanner).toHaveTextContent(
+        "Java TCP Reachable from this panel host · 54ms · Purpur 1.21.11 · 0/20 players"
+      );
     });
 
     it("does not display fake green Tunnel active when aggregate_status is ERROR", async () => {

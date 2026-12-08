@@ -1,7 +1,7 @@
 import React, { useCallback, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { DeleteServerDialog } from "@/server_manager/components/servers/DeleteServerDialog";
 import { Icon } from "@/components/ui/Icon";
 import { Skeleton } from "@/components/ui/States";
 import { useHostResources } from "@/server_manager/hooks/useHostResources";
@@ -710,18 +710,17 @@ export function ServerSettingsPage() {
         </ServerSettingsShell>
       </form>
 
-      <ConfirmDialog
-        open={showDeleteModal}
-        title={`Delete "${server.name}"?`}
-        description="Are you sure you want to permanently delete this server? All player data, worlds, configurations, and installed files will be permanently erased. This action cannot be undone."
-        confirmLabel={deleteServer.isPending ? "Deleting..." : "Delete Server"}
-        cancelLabel="Cancel"
-        variant="danger"
-        isPending={deleteServer.isPending}
-        onConfirm={() => {
+      {showDeleteModal && (
+        <DeleteServerDialog
+          key={effectiveServerId}
+          title={`Delete "${server.name}"?`}
+          serverName={server.name}
+          confirmLabel="Delete Server"
+          isPending={deleteServer.isPending}
+          onConfirm={(artifacts) => {
           if (deleteServer.isPending || deletingRef.current) return;
           deletingRef.current = true;
-          deleteServer.mutate(effectiveServerId, {
+          deleteServer.mutate({ serverId: effectiveServerId, artifacts }, {
             onSuccess: () => {
               deletingRef.current = false;
               setShowDeleteModal(false);
@@ -748,6 +747,7 @@ export function ServerSettingsPage() {
           setShowDeleteModal(false);
         }}
       />
+      )}
     </>
   );
 }

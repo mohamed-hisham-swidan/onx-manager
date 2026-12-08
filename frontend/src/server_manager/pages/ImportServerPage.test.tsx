@@ -98,8 +98,6 @@ describe("ImportServerPage", () => {
     // Review step
     expect(await screen.findByRole("heading", { name: "Scan Results" })).toBeInTheDocument();
     expect(screen.getByText("survival-world")).toBeInTheDocument();
-    expect(screen.getByTestId("server-mode-simple")).toBeInTheDocument();
-    expect(screen.queryByTestId("server-mode-advanced")).not.toBeInTheDocument();
 
     const importBtn = screen.getByRole("button", { name: "Import Server" });
     await user.click(importBtn);
@@ -179,7 +177,7 @@ describe("ImportServerPage", () => {
     expect(fileInput).toHaveAttribute("type", "file");
   });
 
-  it("renders Simple mode chooser and hides Advanced mode in scan review step", async () => {
+  it("shows that imports create Simple servers without offering a mode choice", async () => {
     mockUploadImportZip.mockResolvedValueOnce(sampleScanResult);
     const user = userEvent.setup();
     renderPage();
@@ -192,9 +190,29 @@ describe("ImportServerPage", () => {
     await user.click(uploadBtn);
 
     expect(await screen.findByRole("heading", { name: "Scan Results" })).toBeInTheDocument();
-    expect(screen.getByText("Server Mode")).toBeInTheDocument();
-    expect(screen.getByTestId("server-mode-simple")).toBeInTheDocument();
-    expect(screen.queryByTestId("server-mode-advanced")).not.toBeInTheDocument();
+    expect(screen.getByText(/imports create simple servers/i)).toBeInTheDocument();
+    expect(screen.queryByRole("radio")).not.toBeInTheDocument();
+  });
+
+  it("requires the Minecraft version when inspection cannot determine it", async () => {
+    mockUploadImportZip.mockResolvedValueOnce({ ...sampleScanResult, minecraft_version: "" });
+    mockImportServer.mockResolvedValueOnce({ server_id: "srv-imported" });
+    const user = userEvent.setup();
+    renderPage();
+    await user.upload(
+      screen.getByTestId("zip-file-input"),
+      new File(["fixture"], "server.zip", { type: "application/zip" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Upload & Scan Server" }));
+    const version = await screen.findByRole("textbox", { name: "Minecraft Version" });
+    await user.click(screen.getByRole("button", { name: "Import Server" }));
+    expect(screen.getByText(/please enter the server's minecraft version/i)).toBeVisible();
+    expect(mockImportServer).not.toHaveBeenCalled();
+    await user.type(version, "1.21.4");
+    await user.click(screen.getByRole("button", { name: "Import Server" }));
+    expect(mockImportServer).toHaveBeenCalledWith(
+      expect.objectContaining({ minecraft_version: "1.21.4" }),
+    );
   });
 
   it("shows error when scan result is missing import_id", async () => {

@@ -2,6 +2,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import type {
+  DeleteServerArtifacts,
   ServerCreateRequest,
   ServerDetailResponse,
   ServerResponse,
@@ -36,18 +37,18 @@ export function useDeleteServer() {
   const api = useApi();
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (serverId: string) => {
+    mutationFn: ({ serverId, artifacts }: { serverId: string; artifacts: DeleteServerArtifacts }) => {
       const existing = inFlightServerDeletes.get(serverId);
       if (existing) {
         return existing;
       }
-      const req = api.deleteServer(serverId).finally(() => {
+      const req = api.deleteServer(serverId, artifacts).finally(() => {
         inFlightServerDeletes.delete(serverId);
       });
       inFlightServerDeletes.set(serverId, req);
       return req;
     },
-    onSuccess: (_data, serverId) => {
+    onSuccess: (_data, { serverId }) => {
       qc.setQueryData<Array<{ server_id: string }> | undefined>(
         queryKeys.servers.list(),
         (old) => (Array.isArray(old) ? old.filter((s) => s.server_id !== serverId) : old),

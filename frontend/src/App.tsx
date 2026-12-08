@@ -17,6 +17,7 @@ const RegisterPage = lazyWithReload(() => import("@/pages/RegisterPage").then((m
 const SetupPage = lazyWithReload(() => import("@/pages/SetupPage").then((m) => ({ default: m.SetupPage })));
 const InvitePage = lazyWithReload(() => import("@/pages/InvitePage").then((m) => ({ default: m.InvitePage })));
 const NotFoundPage = lazyWithReload(() => import("@/pages/NotFoundPage").then((m) => ({ default: m.NotFoundPage })));
+const UpdatePage = lazyWithReload(() => import("@/pages/UpdatePage").then((m) => ({ default: m.UpdatePage })));
 
 const DashboardPage = lazyWithReload(() => import("@/server_manager/pages/DashboardPage").then((m) => ({ default: m.DashboardPage })));
 const ServersPage = lazyWithReload(() => import("@/server_manager/pages/ServersPage").then((m) => ({ default: m.ServersPage })));
@@ -152,6 +153,7 @@ export default function App() {
                   />
                   <Route path="settings" element={<SettingsPage />} />
                   <Route path="settings/api-keys" element={<ApiKeysPage />} />
+                  <Route path="update" element={<RequirePermission check={(p) => p.isAdmin}><UpdatePage /></RequirePermission>} />
                 </Route>
                 <Route path="servers/:serverId" element={<ServerShell />}>
                   <Route index element={<ServerDetailPage />} />
