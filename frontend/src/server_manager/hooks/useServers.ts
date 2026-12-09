@@ -164,19 +164,6 @@ export function useUpdateServer() {
   });
 }
 
-export function useDiscardPendingSettings() {
-  const api = useApi();
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (serverId: string) => api.discardPendingSettings(serverId),
-    onSuccess: (_data, serverId) => {
-      qc.invalidateQueries({ queryKey: queryKeys.servers.all });
-      qc.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId, "main") });
-      qc.invalidateQueries({ queryKey: queryKeys.versioning.branches(serverId) });
-    },
-  });
-}
-
 export function useRetryProvisioningServer() {
   const api = useApi();
   const qc = useQueryClient();

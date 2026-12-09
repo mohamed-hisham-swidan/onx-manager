@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { ChannelState, ChannelStatus, ConnectionState } from "@/websocket/types";
+import type { ChannelState, ConnectionState } from "@/websocket/types";
 import { ChannelStatus as CH, ConnectionState as CS } from "@/websocket/types";
 
 interface WSState {
@@ -84,11 +84,6 @@ function channelMatchesQuery(query: string, channel: string): boolean {
   if (query.endsWith(":*")) return channel.startsWith(query.slice(0, -1));
   if (query.endsWith(":")) return channel.startsWith(query);
   return false;
-}
-
-/** Status of a single channel as mirrored in the store, or undefined if unknown. */
-export function useChannelStatus(channel: string): ChannelStatus | undefined {
-  return useWSStore((s) => s.channelStates[channel]?.status);
 }
 
 /** True if any channel matching the query (exact/prefix/wildcard) is unhealthy. */

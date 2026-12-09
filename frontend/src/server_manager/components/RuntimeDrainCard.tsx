@@ -106,7 +106,7 @@ export function RuntimeDrainCard() {
             <label className="block text-sm">
               Type STOP ALL to confirm
               <input
-                className="mt-1 block w-full rounded-md border border-border-subtle bg-surface-base px-3 py-2"
+                className="mt-1 block w-full rounded-md border border-border-subtle bg-surface-muted px-3 py-2"
                 value={confirmationInput}
                 disabled={drain.isPending || !!error}
                 onChange={(event) => setConfirmationInput(event.target.value)}

@@ -51,7 +51,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["app*", "plugins*"]
+include = ["app*"]
 
 [tool.ruff]
 line-length = 100

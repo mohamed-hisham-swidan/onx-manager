@@ -5,6 +5,9 @@ import io
 import os
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -86,6 +89,7 @@ from app.modules.shared.value_objects import (
     PluginVersion,
     ServerId,
 )
+from app.modules.versioning.domain.lockfile import LoaderRef, LockfileV21
 
 
 def _create_jar_bytes(files: dict[str, str | bytes]) -> bytes:
@@ -902,3 +906,56 @@ class TestModIconBatchEnrichment:
             assert len(plugins) == 1
             assert plugins[0].icon_url is None
             assert plugins[0].name == "Offline Mod"
+
+
+@pytest.mark.asyncio
+async def test_cv24_marketplace_search_uses_branch_lockfile_mc_and_loader(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from app.api.v1.routers import plugins as plugins_router
+    from app.modules.plugin.application import branch_plugins
+
+    captured: dict[str, Any] = {}
+
+    class _FakeProvider:
+        async def search(self, _query: str, **kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return SimpleNamespace(items=[], total_hits=0)
+
+    fake_server = SimpleNamespace(
+        id="srv1",
+        server_type="paper",
+        minecraft_version="1.20.4",
+        deployment=SimpleNamespace(server_dir=str(tmp_path)),
+    )
+    branch_lf = LockfileV21(
+        format=2,
+        mc="1.21.4",
+        loader=LoaderRef(id="fabric", version="0.16.10"),
+        base_overrides={},
+        files=(),
+    )
+
+    monkeypatch.setattr(plugins_router, "build_plugin_catalog_provider", lambda: _FakeProvider())
+    monkeypatch.setattr(
+        plugins_router, "_load_server_aggregate", AsyncMock(return_value=fake_server)
+    )
+    monkeypatch.setattr(
+        branch_plugins, "resolve_branch_lockfile", lambda *_a, **_kw: branch_lf
+    )
+
+    await plugins_router.search_marketplace(
+        server_id="srv1",
+        query="lithium",
+        limit=20,
+        offset=0,
+        project_type=None,
+        loader="",
+        sort="relevance",
+        game_version=None,
+        compatible_only=True,
+        branch="feature-fabric-1214",
+    )
+    assert captured["project_type"] == "mod"
+    assert captured["loader"] == "fabric"
+    assert captured["game_version"] == "1.21.4"

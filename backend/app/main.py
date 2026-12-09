@@ -87,7 +87,6 @@ DEFAULT_CLEANUP_CRON_EXPRESSION = "interval:86400s"
 DEFAULT_CLEANUP_PARAMS: dict[str, object] = {
     "metrics_retention_days": 7,
     "log_retention_days": 30,
-    "event_retention_days": 30,
     "task_retention_days": 7,
     "cleanup_refresh_tokens": True,
     "cleanup_idempotency": True,

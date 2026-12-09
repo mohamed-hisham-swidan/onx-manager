@@ -6,7 +6,6 @@ import {
   CreateBranchModal,
   CreateCommitModal,
   DeployLiveModal,
-  InspectCommitModal,
   MergeBranchModal,
 } from "./VersioningModals";
 import { CommitTimeline } from "./CommitTimeline";
@@ -300,31 +299,6 @@ describe("VersioningModals accessibility and migration contracts", () => {
         mockCommit.id,
         true
       );
-    });
-  });
-
-  describe("InspectCommitModal", () => {
-    it("renders role='dialog' with accessible name, locks scroll, and responds to Escape and close button", () => {
-      const onClose = vi.fn();
-      const { unmount } = render(<InspectCommitModal commit={mockCommit} onClose={onClose} />);
-
-      const dialog = screen.getByRole("dialog", { name: "Manifest Snapshot Inspector" });
-      expect(dialog).toBeInTheDocument();
-      expect(document.body.style.overflow).toBe("hidden");
-
-      const closeButtons = screen.getAllByRole("button", { name: "Close" });
-      expect(closeButtons.length).toBeGreaterThanOrEqual(1);
-
-      // Top icon close button
-      fireEvent.click(closeButtons[0]);
-      expect(onClose).toHaveBeenCalledTimes(1);
-
-      // Escape key closes modal
-      fireEvent.keyDown(window, { key: "Escape" });
-      expect(onClose).toHaveBeenCalledTimes(2);
-
-      unmount();
-      expect(document.body.style.overflow).toBe("");
     });
   });
 

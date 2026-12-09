@@ -25,6 +25,8 @@ from app.modules.plugin.application.commands.upload_mod import (
 )
 from app.modules.plugin.infrastructure.jar_metadata_parser import (
     check_jar_java_compatibility,
+    detect_jar_required_java_version,
+    parse_jar_metadata,
     validate_addon_jar,
 )
 from app.modules.plugin.infrastructure.providers.base import (
@@ -42,6 +44,7 @@ from app.modules.server.domain.value_objects import (
     ServerType,
 )
 from app.modules.shared.value_objects import MinecraftVersion, ServerId
+from tests.helpers import make_jar_bytes
 
 
 def _classfile_bytes(major_version: int) -> bytes:
@@ -365,3 +368,57 @@ async def test_manual_upload_rejects_java_25_and_accepts_mr_jar_on_java_21(
         )
         assert res_ok.success is True
         assert (tmp_path / "srv" / "mods" / "goodmrmod-1.0.jar").is_file()
+
+
+def _make_classfile_bytes(java_major: int) -> bytes:
+    """Build a minimal valid JVM .class header (magic + minor=0 + major=44+java_major)."""
+    return b"\xca\xfe\xba\xbe" + struct.pack(">HH", 0, 44 + java_major) + b"\x00\x01"
+
+
+def test_mp08_forge_display_test_none_not_client_only() -> None:
+    toml_bytes = (
+        b'modLoader="javafml"\n'
+        b'loaderVersion="[47,)"\n'
+        b'license="MIT"\n'
+        b"[[mods]]\n"
+        b'modId="serverlib"\n'
+        b'version="1.0.0"\n'
+        b'displayName="ServerLib"\n'
+        b'displayTest="NONE"\n'
+    )
+    jar_bytes = make_jar_bytes({"META-INF/mods.toml": toml_bytes})
+    meta = parse_jar_metadata(jar_bytes, preferred_server_type="forge")
+    assert meta.mod_id == "serverlib"
+    assert meta.is_client_only is False
+    assert meta.environment == "both"
+
+    # Explicit clientSideOnly=true MUST still be flagged client-only
+    client_toml = b"clientSideOnly=true\n" + toml_bytes
+    client_jar = make_jar_bytes({"META-INF/mods.toml": client_toml})
+    client_meta = parse_jar_metadata(client_jar, preferred_server_type="neoforge")
+    assert client_meta.is_client_only is True
+
+
+def test_mp23_mrjar_bytecode_scanner_detects_java25_and_ignores_mrjar_versions() -> None:
+    # Base class is Java 25 (major 69) -> MUST report 25
+    j25_jar = make_jar_bytes(
+        {
+            "META-INF/MANIFEST.MF": b"Manifest-Version: 1.0\n",
+            "com/example/Main.class": _make_classfile_bytes(25),
+        }
+    )
+    assert detect_jar_required_java_version(j25_jar) == 25
+    meta25 = parse_jar_metadata(j25_jar)
+    assert meta25.required_java_version == 25
+
+    # Valid MR-JAR: base class is Java 17, META-INF/versions/25/ has Java 25,
+    # and module-info.class is Java 21 -> MUST report 17 (no false positive!)
+    mr_jar = make_jar_bytes(
+        {
+            "META-INF/MANIFEST.MF": b"Manifest-Version: 1.0\nMulti-Release: true\n",
+            "com/example/Base.class": _make_classfile_bytes(17),
+            "module-info.class": _make_classfile_bytes(21),
+            "META-INF/versions/25/com/example/Base.class": _make_classfile_bytes(25),
+        }
+    )
+    assert detect_jar_required_java_version(mr_jar) == 17

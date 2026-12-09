@@ -76,7 +76,6 @@ from app.modules.monitoring.infrastructure.health import (
     HealthResult,
     check_database,
     check_disk,
-    check_dlq_depth,
 )
 from app.modules.server.domain.diagnostics import FailureCode
 from app.modules.server.domain.events import (
@@ -634,22 +633,11 @@ class TestIntegrityRecoveryAndMonitoringHealth:
         assert _parse_tick_query("Target tick rate: 20.0 per second.") is None
         assert _parse_tick_query("Average time per tick: 80.0ms") == 12.5
 
-        # F025/F026/F027: DB, Disk, DLQ checks
+        # Database and disk checks
         assert (await check_database()).status == "up"
         assert (await check_disk()).status in ("up", "degraded")
         with patch("shutil.disk_usage", side_effect=OSError("Drive unavailable")):
             assert (await check_disk()).status == "degraded"
-
-        with patch(
-            "app.modules.event_store.repository.SQLEventRepository.get_dead_letter_count",
-            new=AsyncMock(return_value=5),
-        ):
-            assert (await check_dlq_depth()).status == "degraded"
-        with patch(
-            "app.modules.event_store.repository.SQLEventRepository.get_dead_letter_count",
-            new=AsyncMock(return_value=0),
-        ):
-            assert (await check_dlq_depth()).status == "up"
 
         # HealthCheckRegistry
         reg = HealthCheckRegistry()

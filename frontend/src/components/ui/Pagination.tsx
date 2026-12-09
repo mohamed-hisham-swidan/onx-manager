@@ -1,9 +1,7 @@
 import { useSearchParams } from "react-router-dom";
 import { MARKETPLACE_PAGE_SIZE } from "@/server_manager/hooks/usePlugins";
 import { Icon } from "@/components/ui/Icon";
-import { getPageItems, type PaginationPageItem } from "./paginationUtils";
-
-export type { PaginationPageItem };
+import { getPageItems } from "./paginationUtils";
 
 export interface PaginationProps {
   totalItems: number;

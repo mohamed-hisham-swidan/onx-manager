@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,15 +14,18 @@ from unittest.mock import AsyncMock
 
 import pytest
 import yaml
+from fastapi import Response
 from sqlalchemy.exc import IntegrityError
 
-from app.core.event_bus import DomainEvent, EventBus
+from app.api.v1.routers import modpacks_upgrades as router
+from app.core.event_bus import DomainEvent, EventBus, EventHandler
 from app.core.idempotency import reset_idempotency_store
 from app.core.persistence.db import database
 from app.modules.activity.application.subscriber import ActivityEventSubscriber
 from app.modules.activity.domain.entities import ServerActivityLog
 from app.modules.activity.infrastructure.repository import SQLActivityRepository
 from app.modules.backup.domain.events import BackupCompletedEvent, BackupRestoredEvent
+from app.modules.operations.application.services import executor as executor_module
 from app.modules.operations.application.services import operation_service as op_svc_mod
 from app.modules.operations.application.services.executor import OperationRecoveryReconciler
 from app.modules.operations.application.services.operation_service import (
@@ -71,6 +75,7 @@ from app.modules.versioning.domain.events import (
 )
 from app.modules.versioning.domain.paths import resolve_test_dir
 from app.modules.versioning.domain.value_objects import TestRunStatus
+from app.modules.versioning.infrastructure.models import ServerUpgradeModel
 from app.modules.versioning.infrastructure.test_runner import (
     DockerTestExecutionRunner,
     TestHandle,
@@ -1223,3 +1228,165 @@ async def test_activity_api_auth_pagination_filters_and_not_found() -> None:
         ).json()
         assert filtered["total"] == 7
         assert all(item["event_type"] == "plugin.installed" for item in filtered["items"])
+
+
+class _Events(EventHandler):
+    def __init__(self, bus: EventBus, *types: type[DomainEvent]) -> None:
+        self.events: list[DomainEvent] = []
+        for event_type in types:
+            bus.subscribe(event_type.__name__, self)
+
+    async def handle(self, event: DomainEvent) -> None:
+        self.events.append(event)
+
+
+async def _upgrade_row(upgrade_id: str) -> ServerUpgradeModel:
+    async with database.session_factory() as session:
+        row = await session.get(ServerUpgradeModel, upgrade_id)
+        assert row is not None
+        return row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout, warning", [(900, 600), (1200, 600), (300, 201), (60, 40)])
+async def test_timeout_warning_and_failure_report_the_active_step(
+    monkeypatch: pytest.MonkeyPatch, timeout: int, warning: int
+) -> None:
+    bus = EventBus()
+    events = _Events(bus, OperationStepEvent, OperationLogEvent, OperationFailedEvent)
+    svc = OperationService(event_bus=bus)
+    calls: asyncio.Queue[tuple[float, Callable[[], None]]] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+    virtual_now = 0.0
+    warning_published = asyncio.Event()
+
+    class _WarningSignal(EventHandler):
+        async def handle(self, _event: DomainEvent) -> None:
+            warning_published.set()
+
+    bus.subscribe("OperationLogEvent", _WarningSignal())
+
+    async def controlled_sleep(seconds: float) -> None:
+        released = asyncio.Event()
+
+        def release() -> None:
+            nonlocal virtual_now
+            virtual_now += seconds
+            released.set()
+
+        calls.put_nowait((seconds, release))
+        await released.wait()
+
+    clock_loop = SimpleNamespace(time=lambda: virtual_now, create_task=loop.create_task)
+    monkeypatch.setattr(
+        executor_module,
+        "asyncio",
+        SimpleNamespace(
+            sleep=controlled_sleep,
+            CancelledError=asyncio.CancelledError,
+            get_running_loop=lambda: clock_loop,
+            current_task=asyncio.current_task,
+            create_task=asyncio.create_task,
+            wait=asyncio.wait,
+        ),
+    )
+    op = await svc.create_operation(
+        type="MODPACK_INSTALL", target_type="server", target_id="timeout-regression",
+        timeout_seconds=timeout,
+        initial_steps=[{"step_id": "DOWNLOAD_MODS", "sequence": 1}],
+    )
+    await svc.start_step(op.id, "DOWNLOAD_MODS")
+
+    async def run() -> None:
+        await asyncio.Event().wait()
+
+    response = Response()
+    await router._run_upgrade_worker(svc, op, run, None, async_mode=True, response=response)
+    worker = svc.executor.get_task(op.id)
+    assert worker is not None
+    watcher = svc.executor._timeout_watchers[op.id]
+    assert watcher is not None
+    try:
+        async with asyncio.timeout(5):
+            delay, release = await calls.get()
+            assert delay == warning
+            release()
+            await warning_published.wait()
+            delay, release = await calls.get()
+            assert delay == timeout - warning
+            slow = await svc.get_operation(op.id)
+            assert slow.status == OperationStatus.RUNNING
+            assert not worker.done()
+            logs = [e for e in events.events if isinstance(e, OperationLogEvent)]
+            slow_step = slow.get_step("DOWNLOAD_MODS")
+            assert slow_step is not None
+            assert slow_step.context["slow_warning"] is True
+            assert slow_step.context["active_step_id"] == "DOWNLOAD_MODS"
+            assert len(logs) == 1
+            assert logs[0].level == "warning" and logs[0].step_id == "DOWNLOAD_MODS"
+            assert any(
+                isinstance(e, OperationStepEvent) and e.context.get("slow_warning")
+                for e in events.events
+            )
+            release()
+            await watcher
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+    finally:
+        watcher.cancel()
+        worker.cancel()
+        await asyncio.gather(watcher, worker, return_exceptions=True)
+
+    failed = await svc.get_operation(op.id)
+    assert failed.status == OperationStatus.TIMED_OUT
+    assert failed.failure_code == "OPERATION_TIMEOUT"
+    failed_step = failed.get_step("DOWNLOAD_MODS")
+    assert failed_step is not None and failed_step.status == StepStatus.FAILED
+    assert failed_step.context["timeout_elapsed_ms"] >= 0
+    failures = [e for e in events.events if isinstance(e, OperationFailedEvent)]
+    assert len(failures) == 1
+    assert failures[0].failed_step_id == "DOWNLOAD_MODS"
+    assert str(timeout) in failures[0].error_message
+    assert "DOWNLOAD_MODS" in failures[0].error_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover", ["shutdown", "startup"])
+async def test_recovery_does_not_leave_modpack_or_upgrade_applying(recover: str) -> None:
+    await seed_server("recovery-regression", "Recovery regression", None)
+    svc = OperationService(event_bus=EventBus())
+    op = await svc.create_operation(
+        type="MODPACK_INSTALL", target_type="server", target_id="recovery-regression",
+        initial_steps=[{"step_id": "DOWNLOAD_MODS", "sequence": 1}],
+    )
+    await svc.start_step(op.id, "DOWNLOAD_MODS")
+    async with database.session_factory() as session:
+        session.add(ServerUpgradeModel(
+            id="recovery-install", server_id="recovery-regression", kind="modpack_install",
+            mode="simple", status="applying", operation_id=op.id, target_mc="1.21.1",
+            target_loader_id="fabric", target_loader_version="0.16.5",
+        ))
+        if recover == "startup":
+            session.add(ServerUpgradeModel(
+                id="orphan-upgrade", server_id="recovery-regression", kind="server_upgrade",
+                mode="simple", status="applying", target_mc="1.21.1", target_loader_id="fabric",
+                target_loader_version="0.16.5",
+            ))
+        await session.commit()
+
+    if recover == "shutdown":
+        worker = asyncio.create_task(asyncio.Event().wait())
+        svc.executor.register_task(op.id, worker)
+        await svc.executor.shutdown(grace_seconds=1)
+        expected = "SERVER_SHUTDOWN"
+        assert worker.cancelled()
+    else:
+        await OperationRecoveryReconciler().reconcile_on_startup()
+        expected = "PROCESS_TERMINATED"
+        orphan = await _upgrade_row("orphan-upgrade")
+        assert (orphan.status, orphan.error_code) == ("failed", expected)
+    failed = await svc.get_operation(op.id)
+    assert (failed.status, failed.failure_code) == (OperationStatus.FAILED, expected)
+    assert failed.get_step("DOWNLOAD_MODS").status == StepStatus.FAILED
+    install = await _upgrade_row("recovery-install")
+    assert (install.status, install.error_code) == ("failed", expected)

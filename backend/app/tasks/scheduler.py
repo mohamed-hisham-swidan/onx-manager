@@ -35,7 +35,6 @@ MIN_USER_SCHEDULE_INTERVAL_SECONDS: float = 60.0
 _CLEANUP_RETENTION_KEYS: tuple[str, ...] = (
     "retention_days",
     "log_retention_days",
-    "event_retention_days",
     "metrics_retention_days",
     "task_retention_days",
     "idempotency_ttl_hours",
@@ -335,7 +334,7 @@ class Scheduler:
             fields = ["second", "minute", "hour", "day", "month", "day_of_week"]
         else:
             raise ValueError(f"Invalid cron expression: {expression!r} (expected 5 or 6 fields)")
-        return dict(zip(fields, parts))
+        return dict(zip(fields, parts, strict=True))
 
     def schedule_job(self, model: CronJobModel) -> None:
         if self._aps is None or not model.enabled:

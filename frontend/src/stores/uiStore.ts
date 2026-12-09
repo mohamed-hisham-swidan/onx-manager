@@ -6,7 +6,6 @@ import {
   ACCENT_KEY,
   CORNER_STYLE_KEY,
   DEFAULT_THEME,
-  DEFAULT_SKIN,
   DEFAULT_ACCENT,
   DEFAULT_CORNER_STYLE,
   type Theme,
@@ -14,18 +13,6 @@ import {
   type AccentColor,
   type CornerStyle,
 } from "@/tokens/storageKeys";
-
-export {
-  THEME_KEY,
-  SKIN_KEY,
-  ACCENT_KEY,
-  CORNER_STYLE_KEY,
-  DEFAULT_THEME,
-  DEFAULT_SKIN,
-  DEFAULT_ACCENT,
-  DEFAULT_CORNER_STYLE,
-};
-export type { Theme, Skin, AccentColor, CornerStyle };
 
 function loadTheme(): Theme {
   try {

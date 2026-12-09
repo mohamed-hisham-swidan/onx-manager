@@ -541,6 +541,54 @@ def test_migration_b1e2100000027_refuses_open_v1_journal_until_settled(tmp_path:
         assert {"class_c_snapshots", "server_secrets"} <= tables
 
 
+@pytest.mark.no_isolated_db
+def test_dormant_ledger_retirement_refuses_rows_and_round_trips_schema(tmp_path: Path) -> None:
+    db_path = tmp_path / "retired-ledgers.db"
+    cfg = make_alembic_cfg(db_path)
+    previous = "b1e2100000038"
+    command.upgrade(cfg, previous)
+    retired = {
+        "feature_flag_overrides", "feature_flags", "circuit_breaker_states",
+        "saga_steps", "saga_instances", "dead_letter_events", "event_store",
+    }
+
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO event_store (event_id, event_type, correlation_id, data_json, "
+            "schema_version) VALUES ('legacy', 'old', '', '{}', 1)"
+        )
+        conn.execute(
+            "INSERT INTO system_state (id, initialized, access_mode) VALUES (?, ?, ?)",
+            ("preserved", 1, "LOCAL"),
+        )
+        conn.commit()
+
+        with pytest.raises(RuntimeError, match=r"event_store.*not empty"):
+            command.upgrade(cfg, "head")
+
+        def tables() -> set[str]:
+            return {name for (name,) in conn.execute("SELECT name FROM sqlite_master")}
+
+        assert retired <= tables()
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (previous,)
+        assert conn.execute("SELECT event_id FROM event_store").fetchone() == ("legacy",)
+
+        conn.execute("DELETE FROM event_store")
+        conn.commit()
+        command.upgrade(cfg, "head")
+        assert retired.isdisjoint(tables())
+        assert "backup_policies" in tables()
+        active_row = "SELECT initialized FROM system_state WHERE id = 'preserved'"
+        assert conn.execute(active_row).fetchone() == (1,)
+
+        command.downgrade(cfg, previous)
+        assert retired <= tables()
+        assert conn.execute(active_row).fetchone() == (1,)
+        assert conn.execute("SELECT event_id FROM event_store").fetchone() is None
+        command.upgrade(cfg, "head")
+        assert retired.isdisjoint(tables())
+
+
 # ── DB revision floor & ancestry checks ─────────────────────────────────────
 
 
@@ -903,7 +951,9 @@ class _FlakyLockingHandler(CommandHandler[_DummyLockCommand]):
 
 @pytest.mark.asyncio
 class TestSqliteLockingRemediation:
-    async def test_busy_retry_middleware_recovers_and_exhausts(self) -> None:
+    async def test_busy_retry_middleware_recovers_and_exhausts(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         bus = CommandBus()
         bus.add_middleware(DatabaseBusyRetryMiddleware(max_retries=3, initial_delay=0.0))
         handler = _FlakyLockingHandler(fail_count=2)
@@ -921,7 +971,10 @@ class TestSqliteLockingRemediation:
         fail_res = await bus2.send(_DummyLockCommand(name="exhaust"))
         assert fail_res.success is False
         assert fail_res.error_code == "UNEXPECTED_ERROR"
-        assert "database is locked" in (fail_res.error or "")
+        assert fail_res.error == "Command failed unexpectedly"
+        assert fail_res.details is None
+        assert "database is locked" not in caplog.text
+        assert "INSERT INTO foo" not in caplog.text
         assert exhausted.attempts == 2
 
     async def test_post_commit_branch_and_commit_with_activity_subscriber(

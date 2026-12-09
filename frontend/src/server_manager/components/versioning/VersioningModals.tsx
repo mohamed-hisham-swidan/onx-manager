@@ -7,7 +7,6 @@ import type { EditSelection } from "@/server_manager/types/editPreview";
 import { formatBytes, formatDateTime } from "@/server_manager/utils/format";
 import {
   formatServerTypeLabel,
-  RETENTION_POLICY_OPTIONS,
   validateBranchName,
 } from "@/server_manager/utils/versioningFormat";
 import type {
@@ -328,75 +327,6 @@ export function CreateCommitModal({
           />
         </div>
       </div>
-    </Modal>
-  );
-}
-
-// ==========================================
-// 3. Manifest Inspect Modal (retained for compatibility)
-// ==========================================
-interface InspectCommitModalProps {
-  commit: ServerCommit | null;
-  onClose: () => void;
-}
-
-export function InspectCommitModal({ commit, onClose }: InspectCommitModalProps) {
-  return (
-    <Modal
-      open={!!commit}
-      onClose={onClose}
-      title="Manifest Snapshot Inspector"
-      description={commit ? `Commit ${commit.id.slice(0, 8)} • ${commit.message}` : undefined}
-      size="xl"
-      showCloseButton={true}
-      closeButtonAriaLabel="Close"
-      closeOnBackdrop={false}
-      footer={
-        <div className="flex justify-end">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg bg-surface-page border border-border-default px-4 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
-          >
-            Close
-          </button>
-        </div>
-      }
-    >
-      {commit && (
-        <div className="space-y-4">
-          <div>
-            <span className="text-xs font-semibold uppercase tracking-wider text-text-muted block mb-1">
-              Captured Configurations ({Object.keys(commit.manifest?.configs || {}).length} files)
-            </span>
-            <div className="rounded-lg bg-surface-page p-2.5 border border-border-subtle text-xs font-mono max-h-40 overflow-y-auto">
-              {Object.keys(commit.manifest?.configs || {}).map((f) => (
-                <div key={f} className="flex items-center gap-1.5 text-text-primary py-0.5">
-                  <Icon name="file" size={13} className="shrink-0 text-text-muted" />
-                  <span>{f}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div>
-            <span className="text-xs font-semibold uppercase tracking-wider text-text-muted block mb-1">
-              Captured Mods / Plugins ({(commit.manifest?.mods || []).length} items)
-            </span>
-            <div className="rounded-lg bg-surface-page p-2.5 border border-border-subtle text-xs font-mono max-h-40 overflow-y-auto">
-              {(commit.manifest?.mods || []).map((m) => (
-                <div key={m.filename} className="flex items-center gap-1.5 text-text-primary py-0.5">
-                  <Icon name="mod" size={13} className="shrink-0 text-accent-primary" />
-                  <span>
-                    {m.filename}{" "}
-                    <span className="text-text-muted">({m.sha256.slice(0, 10)}...)</span>
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
     </Modal>
   );
 }

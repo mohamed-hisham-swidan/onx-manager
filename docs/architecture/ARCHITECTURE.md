@@ -385,4 +385,3 @@ See the [public roadmap](../roadmap/v0.1.1.md) for sequencing and exit evidence.
 - **Removed queue stack:** the unused Arq/Redis queue and `aredis` dependency are gone; `InProcessQueue` is the only task queue ([ADR-0004](../decisions/0004-in-process-task-queue.md)).
 - **Removed Promote flow:** `PromoteCommitHandler` was replaced by Clean Export + Live Refresh; atomic write primitives remain ([ADR-0011](../decisions/0011-host-state-isolation-and-journaled-swap.md)).
 - **Residual safety code:** `reconcile_orphans` retains legacy `tmux`/`/proc` ownership checks as fail-safe cleanup paths.
-- **Dormant standalone plugin SDK:** `backend/plugins/sdk` is a plugin-side stdio JSON-RPC SDK with no host-side runtime bridge. It is distinct from Minecraft plugins.

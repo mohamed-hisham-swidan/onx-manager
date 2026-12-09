@@ -142,8 +142,7 @@ backend/data/backups/
 backend/data/artifacts/
 # Runtime backup output directory (backend CWD-relative "backups/")
 backend/backups/
-# Locally dropped plugin jars; only the tracked SDK is source
+# Locally dropped plugin jars
 backend/plugins/*
-!backend/plugins/sdk/
 
 

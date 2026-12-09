@@ -22,6 +22,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -45,6 +46,7 @@ from app.api.v1.routers.versioning import _effective_commit_permissions, get_ref
 from app.core.allowlist import SymlinkEscapeError
 from app.core.command_bus import CommandBus, CommandResult
 from app.core.config import AppSettings, ConfigFactory
+from app.core.container_hardening import NON_ROOT_TMP_ENV, apply_non_root_tmp_env
 from app.core.event_bus import EventBus
 from app.core.exceptions import (
     BotRunInsufficientResourcesError,
@@ -80,6 +82,7 @@ from app.modules.backup.application.services.conversion_service import (
 )
 from app.modules.backup.domain.aggregate import BackupStatus, BackupTier
 from app.modules.backup.infrastructure.repository import SQLBackupRepository
+from app.modules.plugin.application.branch_plugins import resolve_branch_lockfile
 from app.modules.server.application.branch_settings import auto_merge_pending_settings_on_restart
 from app.modules.server.application.commands.create_server import (
     CreateServerCommand,
@@ -132,6 +135,7 @@ from app.modules.versioning.application.commands.create_commit import CreateComm
 from app.modules.versioning.application.commands.delete_branch import DeleteBranchHandler
 from app.modules.versioning.application.lockfile_service import LockfileService
 from app.modules.versioning.application.mode_guard import ensure_versioning_allowed
+from app.modules.versioning.application.modpack_upgrade_service import ModpackUpgradeService
 from app.modules.versioning.application.queries.get_server_test_runs import (
     GetServerTestRunsHandler,
     GetServerTestRunsQuery,
@@ -174,7 +178,7 @@ from app.modules.versioning.domain.entities import (
     ServerTestRun,
     Tag,
 )
-from app.modules.versioning.domain.lockfile import LoaderRef, LockfileV21, dump_lockfile
+from app.modules.versioning.domain.lockfile import LecRef, LoaderRef, LockfileV21, dump_lockfile
 from app.modules.versioning.domain.port_sets import HostPortSet
 from app.modules.versioning.domain.value_objects import (
     BranchStatus,
@@ -232,6 +236,7 @@ from app.modules.versioning.infrastructure.port_allocator import (
 from app.modules.versioning.infrastructure.repository import SQLVersioningRepository
 from app.modules.versioning.infrastructure.resource_probe import ResourcePreflightProbe
 from app.modules.versioning.infrastructure.server_secret_vault import ServerSecretVault
+from app.modules.versioning.infrastructure.test_env import build_test_container_env
 from app.modules.versioning.infrastructure.test_runner import (
     DockerTestExecutionRunner,
     TestHandle,
@@ -6156,3 +6161,152 @@ class TestGeneralVersioningApi:
                             headers=await self._headers(["server:test:execute"]),
                         )
                     ).status_code == 200
+
+
+_POSIX_ONLY = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX-only versioning/git/worktree test",
+)
+
+
+def _make_layout(tmp_path: Path) -> HostStateLayout:
+    return ensure_host_state_layout(AppSettings(host_state_dir=str(tmp_path / "host_state")))
+
+
+def test_mp14_non_root_tmp_env_applied_across_containers(tmp_path: Path) -> None:
+    env: dict[str, str] = {}
+    apply_non_root_tmp_env(env)
+    for key, val in NON_ROOT_TMP_ENV.items():
+        assert env[key] == val
+
+    # Existing custom HOME is preserved via setdefault
+    custom_env = {"HOME": "/custom"}
+    apply_non_root_tmp_env(custom_env)
+    assert custom_env["HOME"] == "/custom"
+    assert custom_env["XDG_CACHE_HOME"] == "/tmp/.cache"
+
+    # test_env.build_test_container_env includes HOME/XDG_*
+    strat = SimpleNamespace(driver="none")
+    test_env = build_test_container_env(
+        server_type="paper", minecraft_version="1.21.4", strategy=strat  # type: ignore[arg-type]
+    )
+    assert test_env["HOME"] == "/tmp"
+    assert test_env["XDG_CACHE_HOME"] == "/tmp/.cache"
+    assert test_env["XDG_CONFIG_HOME"] == "/tmp/.config"
+
+    # branch container create args include HOME/XDG_*
+    args = build_branch_docker_create_args(
+        container_name="onx-br-test",
+        image="eclipse-temurin:21-jre-jammy",
+        network="onx-internal",
+        port_set=None,
+        memory_min_mb=1024,
+        memory_max_mb=2048,
+        cpu_cores=2,
+        export_root=tmp_path,
+        host_mount=str(tmp_path),
+        uid=1000,
+        gid=1000,
+        server_id="srv1",
+        branch_name="dev",
+        runtime_id="rt1",
+        commit_sha="a" * 40,
+        cmd=["java", "-jar", "server.jar"],
+    )
+    assert "HOME=/tmp" in args
+    assert "XDG_CACHE_HOME=/tmp/.cache" in args
+    assert "XDG_CONFIG_HOME=/tmp/.config" in args
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
+async def test_mp15_get_branch_runtime_status_no_stale_fallback_when_runtime_none(
+    tmp_path: Path,
+) -> None:
+    """When runtime is None, status MUST be None even if branch_row.runtime_status was 'running'."""
+    layout = _make_layout(tmp_path)
+    fake_branch_row = SimpleNamespace(
+        name="dev",
+        runtime_status="running",
+        active_runtime_id=None,
+        active_commit_sha="a" * 40,
+        active_data_template_id=None,
+        port_set_json=None,
+    )
+
+    class _FakeExecResult:
+        def __init__(self, item: Any) -> None:
+            self._item = item
+
+        def scalars(self) -> Any:
+            return self
+
+        def first(self) -> Any:
+            return self._item
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        async def __aenter__(self) -> _FakeSession:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        async def execute(self, *_a: Any, **_kw: Any) -> _FakeExecResult:
+            self._calls += 1
+            # 1st query: Runtime -> None; 2nd: Branch -> stale row; 3rd: TestRun -> None
+            if self._calls == 2:
+                return _FakeExecResult(fake_branch_row)
+            return _FakeExecResult(None)
+
+        async def get(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    svc = BranchRuntimeService(
+        layout=layout,
+        session_factory=lambda: _FakeSession(),
+        docker_runner=AsyncMock(return_value=(0, "")),
+    )
+    status = await svc.get_branch_runtime_status("srv1", "dev")
+    assert status["runtime_status"] is None
+    assert status["container_provisioned"] is False
+
+
+def test_cv24_vanilla_clears_lec_and_resolve_branch_lockfile_fails_closed(
+    tmp_path: Path,
+) -> None:
+    current_lf = LockfileV21(
+        format=2,
+        mc="1.21.1",
+        loader=LoaderRef(id="fabric", version="0.16.10"),
+        base_overrides={},
+        lec=LecRef(key="fabric/1.21.1/0.16.10/1.0.1"),
+        files=(),
+    )
+    upgrade_stub = SimpleNamespace(
+        target_mc="1.21.1",
+        target_loader_id="vanilla",
+        target_loader_version="1.21.1",
+        target_lec_key=None,
+    )
+    built = ModpackUpgradeService._build_target_lockfile(
+        upgrade_stub,
+        current_lockfile=current_lf,
+        target_files=[],
+        new_base_overrides={},
+        plan=None,
+    )
+    assert built.lec is None
+    assert built.loader.id == "vanilla"
+
+    # resolve_branch_lockfile returns None for missing non-main branch instead of main
+    layout = _make_layout(tmp_path)
+    srv_root = tmp_path / "srv"
+    srv_root.mkdir()
+    from app.modules.versioning.application.lockfile_service import LockfileService
+
+    LockfileService(layout).write("srv1", current_lf)
+    assert resolve_branch_lockfile("srv1", srv_root, "feature-missing", layout=layout) is None
+    assert resolve_branch_lockfile("srv1", srv_root, "main", layout=layout) is not None

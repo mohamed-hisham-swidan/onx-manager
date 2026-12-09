@@ -58,13 +58,7 @@ jobs:
       - name: Repo contract & lint gates
         if: matrix.shard.name == 'domains-core'
         working-directory: backend
-        run: |
-          python ../scripts/check-db-revision
-          python ../scripts/check-ruff-baseline
-          python ../scripts/check-version-propagation
-          python ../scripts/check-route-contract
-          python ../scripts/check-ps1-bom
-          python ../scripts/check-stray-db
+        run: python ../scripts/repo-checks.py invariants
 
   frontend-windows:
     name: Frontend Checks (Windows)

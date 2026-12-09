@@ -37,8 +37,8 @@ class S3Storage(StorageBackend):
 
         try:
             import aioboto3
-        except ImportError:
-            raise ImportError("aioboto3 is required for S3 storage")
+        except ImportError as exc:
+            raise ImportError("aioboto3 is required for S3 storage") from exc
 
         self._session_instance = aioboto3.Session(
             aws_access_key_id=self._access_key_id,

@@ -14,7 +14,7 @@ logger = logging.getLogger(f"{IDENTITY.logger_prefix_new}.core.platform_lock")
 
 
 def set_cloexec_on_all_fds() -> None:
-    """Set FD_CLOEXEC on all file descriptors >= 3 on POSIX to prevent socket leakage into children."""
+    """Set FD_CLOEXEC on POSIX descriptors >= 3 so children don't inherit sockets."""
     if os.name != "posix":
         return
     try:
@@ -71,7 +71,7 @@ def unlock_file(fd: int) -> None:
 
 
 class FileLock:
-    """Cross-process mutual exclusion file lock supporting POSIX (fcntl.flock) and Windows (msvcrt.locking)."""
+    """Cross-process file lock using fcntl.flock on POSIX or msvcrt.locking on Windows."""
 
     def __init__(self, lock_path: Path | str) -> None:
         self.lock_path = Path(lock_path)

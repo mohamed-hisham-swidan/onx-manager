@@ -15,22 +15,32 @@ import subprocess
 import time
 import uuid
 import zipfile
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import partial
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.api.v1.schemas.modpacks_upgrades import LecPrewarmRequest, PlanUpgradeRequest
+from app.api.v1.routers import modpacks_upgrades as router
+from app.api.v1.routers.modpacks_upgrades import _merge_modpack_server_properties, install_modpack
+from app.api.v1.schemas.modpacks_upgrades import (
+    LecPrewarmRequest,
+    ModpackInstallRequest,
+    PlanUpgradeRequest,
+)
 from app.api.v1.schemas.operation import OperationDetailResponse, OperationStepResponse
 from app.core.allowlist import SymlinkEscapeError
 from app.core.config import AppSettings
-from app.core.event_bus import EventBus
+from app.core.event_bus import DomainEvent, EventBus, EventHandler
 from app.core.exceptions import (
     CaseCollisionError,
     ConflictError,
@@ -63,8 +73,11 @@ from app.modules.operations.application.services.operation_service import (
 )
 from app.modules.operations.domain.aggregate import Operation
 from app.modules.operations.domain.enums import OperationStatus, StepStatus
+from app.modules.operations.domain.events import OperationStepEvent
 from app.modules.operations.infrastructure.models import OperationModel, OperationStepModel
+from app.modules.plugin.application.commands import reconcile_plugins
 from app.modules.plugin.application.services.version_selector import select_best_version
+from app.modules.plugin.infrastructure.models import PluginModel
 from app.modules.plugin.infrastructure.providers.base import (
     PluginFile,
     PluginVersionInfo,
@@ -79,6 +92,7 @@ from app.modules.server.application.commands.create_server import (
     CreateServerCommand,
     CreateServerHandler,
 )
+from app.modules.server.application.services.import_service import cleanup_old_staging_directories
 from app.modules.server.application.services.jar_service import (
     SERVER_TYPES_REQUIRING_MANUAL_INSTALL,
     SOFTWARE_METADATA,
@@ -112,6 +126,7 @@ from app.modules.versioning.application.modpack_lockfile_builder import (
 from app.modules.versioning.application.modpack_upgrade_service import (
     ModpackUpgradeService,
     SQLServerUpgradeRepository,
+    _normalize_target_lec_key,
 )
 from app.modules.versioning.application.refresh_orchestrator import (
     RETENTION_UNTIL_CONFIRM,
@@ -155,7 +170,12 @@ from app.modules.versioning.domain.lockfile import (
 )
 from app.modules.versioning.domain.port_sets import HostPortSet
 from app.modules.versioning.domain.runtime_liveness import RuntimeLiveness, RuntimeState
-from app.modules.versioning.infrastructure import curseforge_adapter, modpack_parser
+from app.modules.versioning.infrastructure import (
+    curseforge_adapter,
+    lec_builder,
+    modpack_parser,
+    transfer_telemetry,
+)
 from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
 from app.modules.versioning.infrastructure.branch_runtime_service import (
     BranchStartRequest,
@@ -213,6 +233,7 @@ from app.modules.versioning.infrastructure.modpack_parser import (
     FORBIDDEN_PREFIXES,
     InstallPlan,
     InstallPlanFile,
+    InstallPlanOverride,
     ManualDownloadBlocker,
     classify_and_validate_target_path,
     extract_overrides_safely,
@@ -263,6 +284,7 @@ from app.modules.versioning.infrastructure.upgrade_matrix import (
 )
 from tests.helpers import (
     build_test_app,
+    make_jar_bytes,
     open_test_client,
     seed_admin_header,
     seed_api_key,
@@ -755,6 +777,7 @@ class _FakeRuntime:
         return RuntimeLiveness(RuntimeState.RUNNING if self.running else RuntimeState.STOPPED)
 
     def stop(self, *, expected_identity: str | None = None) -> bool:
+        del expected_identity  # This test runtime has no external generation identity.
         self.events.append("runtime_stop")
         self.running = False
         return True
@@ -961,15 +984,16 @@ async def _seed_ready_lec(env: _UpgradeEnv, lec_key: str) -> None:
 
 
 async def _wait_for_operation(operation_id: str, timeout: float = 15.0) -> OperationModel:
-    deadline = asyncio.get_running_loop().time() + timeout
-    row: OperationModel | None = None
-    while asyncio.get_running_loop().time() < deadline:
-        async with database.session_factory() as session:
-            row = await session.get(OperationModel, operation_id)
-        if row is not None and row.status in ("COMPLETED", "FAILED"):
-            return row
-        await asyncio.sleep(0.01)
-    raise AssertionError(f"Operation {operation_id} did not finish: {row!r}")
+    executor = get_operation_service().executor
+    assert await executor.wait_for_task(operation_id, timeout_seconds=timeout), (
+        f"Operation {operation_id} did not finish"
+    )
+    async with database.session_factory() as session:
+        row = await session.get(OperationModel, operation_id)
+    assert row is not None and row.status in ("COMPLETED", "FAILED"), (
+        f"Operation {operation_id} did not reach a terminal state: {row!r}"
+    )
+    return row
 
 
 def _write_basic_server_tree(root: Path, *, level_bytes: bytes = b"world-v1") -> None:
@@ -8822,6 +8846,1256 @@ async def test_unexpected_outbound_http_fails_fast_in_hermetic_suite() -> None:
     assert time.monotonic() - start < 1.0
 
 
+@pytest.mark.asyncio
+async def test_cv04_normalize_target_lec_key_resolves_latest_for_all_loaders() -> None:
+    paper_res = PaperBuildResolution(
+        mc_version="1.21.1",
+        build_id=113,
+        download_url="https://api.papermc.io/paper-1.21.1-113.jar",
+        sha256="a" * 64,
+        size=1024,
+        java_min_major=21,
+        channel="default",
+    )
+
+    with (
+        patch(
+            "app.modules.versioning.application.modpack_upgrade_service.resolve_paper_build",
+            new=AsyncMock(return_value=paper_res),
+        ) as mock_paper,
+        patch(
+            "app.modules.versioning.application.modpack_upgrade_service._resolve_purpur_latest_build",
+            new=AsyncMock(return_value="2345"),
+        ),
+        patch(
+            "app.modules.versioning.application.modpack_upgrade_service.resolve_forge_build",
+            new=AsyncMock(return_value="1.20.1-47.4.23"),
+        ),
+        patch(
+            "app.modules.versioning.application.modpack_upgrade_service.resolve_neoforge_build",
+            new=AsyncMock(return_value="21.1.72"),
+        ),
+        patch(
+            "app.modules.versioning.application.modpack_upgrade_service.resolve_quilt_loader_version",
+            new=AsyncMock(return_value="0.26.4"),
+        ),
+        patch(
+            "app.modules.versioning.application.modpack_upgrade_service._resolve_fabric_latest_loader_version",
+            new=AsyncMock(return_value="0.16.9"),
+        ),
+        patch(
+            "app.modules.versioning.application.modpack_upgrade_service.resolve_fabric_installer_version",
+            new=AsyncMock(return_value="1.0.1"),
+        ),
+    ):
+        paper_key = await _normalize_target_lec_key(
+            None, target_mc="1.21.1", target_loader=LoaderRef(id="paper", version="latest")
+        )
+        assert paper_key == "paper/1.21.1/113"
+        assert parse_lec_key(paper_key).version == "113"
+
+        purpur_key = await _normalize_target_lec_key(
+            None, target_mc="1.21.1", target_loader=LoaderRef(id="purpur", version="latest")
+        )
+        assert purpur_key == "purpur/1.21.1/2345"
+        assert parse_lec_key(purpur_key).version == "2345"
+
+        forge_key = await _normalize_target_lec_key(
+            None, target_mc="1.20.1", target_loader=LoaderRef(id="forge", version="latest")
+        )
+        assert forge_key == "forge/1.20.1/47.4.23"
+        assert parse_lec_key(forge_key).version == "47.4.23"
+
+        neoforge_key = await _normalize_target_lec_key(
+            None, target_mc="1.21.1", target_loader=LoaderRef(id="neoforge", version="latest")
+        )
+        assert neoforge_key == "neoforge/1.21.1/21.1.72"
+        assert parse_lec_key(neoforge_key).version == "21.1.72"
+
+        quilt_key = await _normalize_target_lec_key(
+            None, target_mc="1.21.1", target_loader=LoaderRef(id="quilt", version="latest")
+        )
+        assert quilt_key == "quilt/1.21.1/0.26.4"
+        assert parse_lec_key(quilt_key).version == "0.26.4"
+
+        fabric_key = await _normalize_target_lec_key(
+            None, target_mc="1.21.1", target_loader=LoaderRef(id="fabric", version="latest")
+        )
+        assert fabric_key == "fabric/1.21.1/0.16.9/1.0.1"
+        assert parse_lec_key(fabric_key).version == "0.16.9"
+
+        # Explicit "latest" inside pre-built target_lec_key is also resolved
+        paper_from_str = await _normalize_target_lec_key("paper/1.21.1/latest")
+        assert paper_from_str == "paper/1.21.1/113"
+
+        # Concrete explicit build is preserved without extra network calls
+        mock_paper.reset_mock()
+        concrete_paper = await _normalize_target_lec_key(
+            None, target_mc="1.21.1", target_loader=LoaderRef(id="paper", version="99")
+        )
+        assert concrete_paper == "paper/1.21.1/99"
+        mock_paper.assert_not_awaited()
 
 
+@_POSIX_ONLY
+@pytest.mark.asyncio
+async def test_cv05_forge_to_fabric_materializes_server_jar_without_existing_root_jar(
+    tmp_path: Path,
+) -> None:
+    settings = AppSettings(host_state_dir=str(tmp_path / "host-state"))
+    layout = ensure_host_state_layout(settings)
+    cas = ArtifactCas(layout.cas)
+    lec_store = LecStore(layout)
 
+    service = ModpackUpgradeService(
+        layout,
+        session_factory=database.session_factory,
+        cas=cas,
+        lec_store=lec_store,
+    )
+
+    # Forge source lockfile has NO root *.jar (uses argfile unix_args.txt)
+    current_lockfile = LockfileV21(
+        format=2,
+        mc="1.20.1",
+        loader=LoaderRef(id="forge", version="47.3.0"),
+        base_overrides={},
+        files=(),
+    )
+    matrix = CompatibilityMatrix(
+        source_mc="1.20.1",
+        target_mc="1.21.1",
+        source_loader=LoaderRef(id="forge", version="47.3.0"),
+        target_loader=LoaderRef(id="fabric", version="0.16.9"),
+        entries=(),
+    )
+    fake_jar_entry = LockfileFile(
+        path="server.jar",
+        sha256="b" * 64,
+        size=2048,
+        optional=False,
+        env_server=EnvServer.REQUIRED,
+        origin=Origin.USER,
+    )
+
+    with patch.object(
+        service,
+        "_ensure_target_server_jar",
+        new=AsyncMock(return_value=fake_jar_entry),
+    ) as mock_ensure_jar:
+        target_files, _ = await service._ensure_cas_and_lec(
+            matrix=matrix,
+            current_lockfile=current_lockfile,
+            target_lec_key=None,
+            extra_allowed_hosts=(),
+            target_mc="1.21.1",
+            target_loader=LoaderRef(id="fabric", version="0.16.9"),
+        )
+        mock_ensure_jar.assert_awaited_once()
+        assert any(f.path == "server.jar" for f in target_files)
+
+
+@pytest.mark.parametrize("restore_class_d", [True, False], ids=["live", "branch"])
+def test_mp03_merge_modpack_server_properties_preserves_operator_values(
+    tmp_path: Path, restore_class_d: bool
+) -> None:
+    server_root = tmp_path / "simple-srv"
+    server_root.mkdir(parents=True, exist_ok=True)
+    (server_root / "server.properties").write_text(
+        "\n".join(
+            [
+                "server-port=25577",
+                "rcon.port=25588",
+                "rcon.password=panel-secret",
+                "enable-rcon=true",
+                "query.port=25577",
+                "server-ip=0.0.0.0",
+                "management-server-port=25599",
+                "motd=Edited modpack MOTD",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    incoming = (
+        "\n".join(
+            [
+                "server-port=25565",
+                "rcon.port=25575",
+                "rcon.password=modpack-clobber",
+                "enable-rcon=false",
+                "query.port=25565",
+                "server-ip=127.0.0.1",
+                "management-server-port=12345",
+                "motd=Overridden by the archive",
+                "level-type=minecraft:flat",
+                "enable-command-block=true",
+                "max-tick-time=120000",
+            ]
+        )
+        + "\n"
+    ).encode("utf-8")
+
+    merged = _merge_modpack_server_properties(
+        server_root, incoming, restore_class_d=restore_class_d
+    )
+    merged_text = merged.decode("utf-8")
+    merged_map = dict(
+        line.split("=", 1)
+        for line in merged_text.splitlines()
+        if line and not line.startswith("#") and "=" in line
+    )
+
+    assert merged_map["motd"] == "Edited modpack MOTD"
+    class_d = {
+        "server-port": "25577",
+        "rcon.port": "25588",
+        "rcon.password": "panel-secret",
+        "enable-rcon": "true",
+        "query.port": "25577",
+        "server-ip": "0.0.0.0",
+        "management-server-port": "25599",
+    }
+    assert {key: merged_map[key] for key in class_d if key in merged_map} == (
+        class_d if restore_class_d else {}
+    )
+
+    # Non-Class-D modpack properties MUST still apply
+    assert merged_map["level-type"] == "minecraft:flat"
+    assert merged_map["enable-command-block"] == "true"
+    assert merged_map["max-tick-time"] == "120000"
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
+async def test_mp04_advanced_install_modpack_branch_none_enforces_main_protection(
+    tmp_path: Path,
+) -> None:
+    server_id = f"srv-{uuid.uuid4().hex[:8]}"
+    server_root = tmp_path / "adv-srv"
+    server_root.mkdir(parents=True, exist_ok=True)
+
+    async with database.session_factory() as session:
+        srv = ServerModel(
+            id=server_id,
+            name=f"mp04-{server_id}",
+            server_type="fabric",
+            minecraft_version="1.21.1",
+            status="stopped",
+            mode="advanced",
+            root_path=str(server_root),
+        )
+        session.add(srv)
+        await session.commit()
+
+    guard_mock = AsyncMock(side_effect=ConflictError("main branch is protected"))
+    with (
+        patch(
+            "app.api.v1.routers.modpacks_upgrades._enforce_main_branch_protection",
+            guard_mock,
+        ),
+        pytest.raises(ConflictError, match="main branch is protected"),
+    ):
+        await install_modpack(
+            server_id=server_id,
+            body=ModpackInstallRequest(staged_pack_id="staged-1", branch=None),
+            response=MagicMock(),
+            event_bus=EventBus(),
+            upgrade_service=MagicMock(),
+            lec_store=MagicMock(),
+            lec_builder=MagicMock(),
+            current_user={"user_id": "tester"},
+        )
+    guard_mock.assert_awaited_once_with(server_id)
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
+async def test_mp06_simple_install_modpack_rejects_running_server_without_mutation(
+    tmp_path: Path,
+) -> None:
+    server_id = f"srv-{uuid.uuid4().hex[:8]}"
+    server_root = tmp_path / "simple-running"
+    (server_root / "mods").mkdir(parents=True, exist_ok=True)
+    sentinel_mod = server_root / "mods" / "existing.jar"
+    sentinel_mod.write_bytes(b"existing-mod-bytes")
+    sentinel_props = server_root / "server.properties"
+    sentinel_props.write_text("server-port=25565\n", encoding="utf-8")
+
+    async with database.session_factory() as session:
+        srv = ServerModel(
+            id=server_id,
+            name=f"mp06-{server_id}",
+            server_type="fabric",
+            minecraft_version="1.21.1",
+            status="running",
+            mode="simple",
+            root_path=str(server_root),
+        )
+        session.add(srv)
+        await session.commit()
+
+    with pytest.raises(ConflictError, match="running"):
+        await install_modpack(
+            server_id=server_id,
+            body=ModpackInstallRequest(staged_pack_id="staged-1", branch=None),
+            response=MagicMock(),
+            event_bus=EventBus(),
+            upgrade_service=MagicMock(),
+            lec_store=MagicMock(),
+            lec_builder=MagicMock(),
+            current_user={"user_id": "tester"},
+        )
+
+    assert sentinel_mod.read_bytes() == b"existing-mod-bytes"
+    assert sentinel_props.read_text(encoding="utf-8") == "server-port=25565\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("src_loader", "src_mc", "src_ver", "tgt_loader", "tgt_mc", "passed_ver", "expected_ver"),
+    [
+        # Live bug: Purpur 1.21.1 build 2329 carried over to 1.21.11 -> HTTP 404
+        ("purpur", "1.21.1", "2329", "purpur", "1.21.11", "2329", "2568"),
+        ("purpur", "1.21.1", "2329", "purpur", "1.21.11", "latest", "2568"),
+        # Paper cross-MC non-inheritance
+        ("paper", "1.21.1", "130", "paper", "1.21.4", "130", "220"),
+        ("paper", "1.21.1", "130", "paper", "1.21.4", "latest", "220"),
+        # Forge -> NeoForge cross-loader & cross-MC non-inheritance
+        ("forge", "1.20.1", "47.3.0", "neoforge", "1.21.1", "47.3.0", "21.1.72"),
+        ("forge", "1.20.1", "47.3.0", "neoforge", "1.21.1", "latest", "21.1.72"),
+    ],
+)
+async def test_plan_upgrade_never_carries_over_source_loader_build_across_mc_or_loader(
+    tmp_path: Path,
+    src_loader: str,
+    src_mc: str,
+    src_ver: str,
+    tgt_loader: str,
+    tgt_mc: str,
+    passed_ver: str,
+    expected_ver: str,
+) -> None:
+    from app.modules.versioning.application import modpack_upgrade_service as svc_mod
+    from app.modules.versioning.application.modpack_upgrade_service import ModpackUpgradeService
+
+    created_payload: dict[str, Any] = {}
+
+    class _FakeRepo:
+        async def list_for_server(self, _server_id: str) -> list[Any]:
+            return []
+
+        async def create(self, **kwargs: Any) -> Any:
+            created_payload.update(kwargs)
+            return MagicMock(**kwargs)
+
+    class _FakeModrinth:
+        async def identify_hashes(self, _hashes: list[str]) -> dict[str, Any]:
+            return {}
+
+    service = ModpackUpgradeService(
+        layout=MagicMock(),
+        session_factory=MagicMock(),
+        upgrade_repo=_FakeRepo(),  # type: ignore[arg-type]
+        cas=MagicMock(),
+        lockfile_service=MagicMock(),
+        lec_store=MagicMock(),
+        lec_builder=MagicMock(),
+        modrinth_client=_FakeModrinth(),  # type: ignore[arg-type]
+    )
+
+    source_lockfile = LockfileV21(
+        format=2,
+        mc=src_mc,
+        loader=LoaderRef(id=src_loader, version=src_ver),
+        base_overrides={},
+        files=(),
+    )
+
+    resolve_mock = AsyncMock(return_value=expected_ver)
+    with patch.object(svc_mod, "_resolve_latest_loader_version", resolve_mock):
+        _row, matrix = await service.plan_upgrade(
+            "srv-cross-mc",
+            target_mc=tgt_mc,
+            target_loader=LoaderRef(id=tgt_loader, version=passed_ver),
+            current_lockfile=source_lockfile,
+            mode="simple",
+            server_root=tmp_path,
+        )
+
+    resolve_mock.assert_awaited_once_with(tgt_loader, tgt_mc)
+    assert created_payload["target_loader_version"] == expected_ver
+    assert created_payload["target_lec_key"] == f"{tgt_loader}/{tgt_mc}/{expected_ver}"
+    assert matrix.target_loader.version == expected_ver
+    assert matrix.target_loader.version != src_ver
+
+
+_SIMPLE = f"/api/v1/servers/{SIMPLE_SERVER_ID}"
+
+
+_ADVANCED = f"/api/v1/servers/{ADV_SERVER_ID}"
+
+
+_INSTALL_STEPS = [
+    "PREPARE_PLAN",
+    "DOWNLOAD_MODS",
+    "FILTER_AND_RESCUE",
+    "PREPARE_LOADER",
+    "APPLY_AND_COMMIT",
+    "FINALIZE",
+]
+
+
+_KEEP = "mods/keep.jar"
+
+
+_EXCLUDE = "mods/exclude.jar"
+
+
+_PAYLOAD = b"test-mod-bytes"
+
+
+_OVERRIDE = "config/pack.toml"
+
+
+class _Events(EventHandler):
+    def __init__(self, bus: EventBus, *types: type[DomainEvent]) -> None:
+        self.events: list[DomainEvent] = []
+        for event_type in types:
+            bus.subscribe(event_type.__name__, self)
+
+    async def handle(self, event: DomainEvent) -> None:
+        self.events.append(event)
+
+
+async def _stage_pack(api: Any, name: str, archive: bytes) -> str:
+    response = await api.client.post(
+        f"{_SIMPLE}/modpacks/inspect",
+        files={"file": (name, archive, "application/zip")},
+        headers=api.headers,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["staged_pack_id"]
+
+
+async def _upgrade_row(upgrade_id: str) -> ServerUpgradeModel:
+    async with database.session_factory() as session:
+        row = await session.get(ServerUpgradeModel, upgrade_id)
+        assert row is not None
+        return row
+
+
+def _use_offline_core_jar(api: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = b"offline-server-core"
+    entry = LockfileFile(
+        path="server.jar",
+        sha256=api.cas.put_bytes(payload),
+        size=len(payload),
+        optional=False,
+        env_server=EnvServer.REQUIRED,
+        origin=Origin.USER,
+    )
+
+    async def resolve_core_jar(**_kwargs: Any) -> LockfileFile:
+        return entry
+
+    monkeypatch.setattr(api.upgrade_service, "_ensure_target_server_jar", resolve_core_jar)
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["modrinth", "curseforge"])
+async def test_install_reports_ordered_normalized_steps_and_byte_transfers(
+    p55_api: Any, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    api = p55_api
+    _use_offline_core_jar(api, monkeypatch)
+    events = _Events(api.event_bus, OperationStepEvent)
+    overrides = {_OVERRIDE: b"pack_enabled = true\n"}
+    excluded_payload = b"different-file-that-must-not-be-fetched"
+    excluded_url = "https://edge.forgecdn.net/files/1/3/exclude.jar"
+    if source == "curseforge":
+        monkeypatch.setenv("ONX_CURSEFORGE_API_KEY", "offline-fixture")
+        metadata = [
+            _cf_meta(100, "keep.jar", _PAYLOAD),
+            _cf_meta(101, "exclude.jar", excluded_payload, download_url=excluded_url),
+        ]
+        cf_session = _CfSession([_CfResponse(200, {"data": metadata})])
+        monkeypatch.setattr(
+            router,
+            "parse_curseforge_zip",
+            partial(
+                curseforge_adapter.parse_curseforge_zip,
+                cf_http_client=cf_session,
+                modrinth_client=api.fake_modrinth,
+            ),
+        )
+        archive = _make_cf_zip_bytes(
+            files=[
+                {"projectID": 500, "fileID": file_id, "required": True}
+                for file_id in (100, 101)
+            ],
+            overrides=overrides,
+        )
+        name, url = "pack.zip", CF_CDN
+    else:
+        archive = _make_mrpack_bytes(
+            files=[
+                _mrpack_entry(_KEEP, _PAYLOAD),
+                _mrpack_entry(_EXCLUDE, excluded_payload),
+            ],
+            overrides=overrides,
+        )
+        name, url = "pack.mrpack", MODRINTH_CDN
+
+    api.download_map[url] = _PAYLOAD
+    original_download = api.upgrade_service._download_to_cas
+    partial_bytes = len(_PAYLOAD) // 2
+    ticks = count(start=1)
+    monkeypatch.setattr(transfer_telemetry, "monotonic", lambda: next(ticks) * 0.5)
+
+    async def stream(
+        requested_url: str, cas: Any, *, on_progress: Any, **kwargs: Any
+    ) -> VerifiedDownloadResult:
+        assert requested_url == url
+        await on_progress(partial_bytes, len(_PAYLOAD))
+        await on_progress(len(_PAYLOAD), len(_PAYLOAD))
+        return await original_download(requested_url, cas, **kwargs)
+
+    async def no_loader_build(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("This install does not request or require a loader build")
+
+    async def no_catalog_matches(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(reconcile_plugins, "batch_enrich_modrinth_metadata", no_catalog_matches)
+
+    if source == "curseforge":
+        monkeypatch.setattr(curseforge_adapter, "download_verified_to_cas", stream)
+    else:
+        monkeypatch.setattr(api.upgrade_service, "_download_to_cas", stream)
+    await api.lec_builder.ensure_lec("fabric/1.20.4/0.16.0/1.0.1")
+    monkeypatch.setattr(api.lec_builder, "ensure_lec", no_loader_build)
+    pack_id = await _stage_pack(api, name, archive)
+    response = await api.client.post(
+        f"{_SIMPLE}/modpacks/install",
+        json={"staged_pack_id": pack_id, "async_mode": True, "excluded_paths": [_EXCLUDE]},
+        headers=api.headers,
+    )
+    assert response.status_code == 202, response.text
+    op_id = response.json()["operation_id"]
+    row = await _wait_for_operation(op_id)
+    assert row.status == OperationStatus.COMPLETED, row.error_message
+    op = await get_operation_service(api.event_bus).get_operation(op_id)
+    assert [step.step_id for step in op.steps] == _INSTALL_STEPS
+    assert op.get_step("PREPARE_LOADER").status == StepStatus.SKIPPED
+
+    steps = [
+        e for e in events.events if isinstance(e, OperationStepEvent) and e.operation_id == op_id
+    ]
+    assert list(dict.fromkeys(e.step_id for e in steps)) == _INSTALL_STEPS
+    assert [e.step_id for e in steps if e.status in ("COMPLETED", "SKIPPED")] == _INSTALL_STEPS
+    for step_id in _INSTALL_STEPS:
+        readings = [e.progress for e in steps if e.step_id == step_id and e.progress is not None]
+        assert all(0 <= value <= 1 for value in readings)
+        if step_id != "PREPARE_LOADER":
+            assert readings and readings[-1] == 1
+        assert readings == sorted(readings)
+    samples = [
+        e for e in steps if e.step_id == "DOWNLOAD_MODS" and "bytes_done" in e.context
+    ]
+    assert any(
+        sample.progress == pytest.approx(partial_bytes / len(_PAYLOAD))
+        and sample.context["bytes_done"] == partial_bytes
+        and sample.context["completed_files"] == 0
+        and sample.context["current_file"] == _KEEP
+        and sample.context["speed_bps"] > 0
+        for sample in samples
+    )
+    assert {
+        key: samples[-1].context[key]
+        for key in ("completed_files", "total_files", "cached_files", "bytes_done", "bytes_total")
+    } == {
+        "completed_files": 1,
+        "total_files": 1,
+        "cached_files": 0,
+        "bytes_done": len(_PAYLOAD),
+        "bytes_total": len(_PAYLOAD),
+    }
+    assert (api.simple_root / _KEEP).read_bytes() == _PAYLOAD
+    assert not (api.simple_root / _EXCLUDE).exists()
+    assert (api.simple_root / _OVERRIDE).read_bytes() == overrides[_OVERRIDE]
+    lockfile = LockfileService(api.layout).read(SIMPLE_SERVER_ID)
+    assert lockfile is not None
+    assert {entry.path for entry in lockfile.files} == {_KEEP, "server.jar"}
+
+    replay = await api.client.post(
+        f"{_SIMPLE}/modpacks/install", json={"staged_pack_id": pack_id}, headers=api.headers
+    )
+    assert replay.status_code == 409, replay.text
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
+async def test_exhausted_modpack_download_fails_operation_and_cancels_sibling(
+    p55_api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sibling_started = asyncio.Event()
+    sibling_cancelled = asyncio.Event()
+    stalled_url = f"{MODRINTH_CDN}?stalled"
+    mirror_url = f"{MODRINTH_CDN}?mirror"
+
+    async def download(
+        url: str, _cas: Any, *, fallback_urls: tuple[str, ...] = (), **_kwargs: Any
+    ) -> VerifiedDownloadResult:
+        if url == stalled_url:
+            assert fallback_urls == (mirror_url,)
+            await sibling_started.wait()
+            raise DownloadError(url, 0, "Connection or response read timed out")
+        sibling_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            sibling_cancelled.set()
+        raise AssertionError("sibling stream should be cancelled")
+
+    monkeypatch.setattr(p55_api.upgrade_service, "_download_to_cas", download)
+    pack_id = await _stage_pack(
+        p55_api,
+        "pack.mrpack",
+        _make_mrpack_bytes(files=[
+            {**_mrpack_entry(_KEEP, _PAYLOAD), "downloads": [stalled_url, mirror_url]},
+            _mrpack_entry("mods/sibling.jar", b"a different file"),
+        ]),
+    )
+    response = await p55_api.client.post(
+        f"{_SIMPLE}/modpacks/install",
+        json={"staged_pack_id": pack_id, "async_mode": True},
+        headers=p55_api.headers,
+    )
+    assert response.status_code == 202, response.text
+    op_id = response.json()["operation_id"]
+    row = await _wait_for_operation(op_id, timeout=2)
+    assert row.status == OperationStatus.FAILED
+    assert "response read timed out" in (row.error_message or "")
+    assert sibling_cancelled.is_set()
+    operation = await get_operation_service(p55_api.event_bus).get_operation(op_id)
+    assert operation.get_step("DOWNLOAD_MODS").status == StepStatus.FAILED
+    assert operation.get_step("APPLY_AND_COMMIT").status == StepStatus.PENDING
+    assert (await _upgrade_row(pack_id)).status == "failed"
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [True, False], ids=["disconnect", "explicit-cancel"])
+async def test_install_interruption_releases_the_server_before_live_writes(
+    p55_api: Any, monkeypatch: pytest.MonkeyPatch, disconnect: bool
+) -> None:
+    api = p55_api
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def paused_download(*_args: Any, **_kwargs: Any) -> VerifiedDownloadResult:
+        started.set()
+        await never.wait()
+        raise AssertionError("The downloader should be cancelled before it can return")
+
+    monkeypatch.setattr(api.upgrade_service, "_download_to_cas", paused_download)
+    pack_id = await _stage_pack(
+        api,
+        "pack.mrpack",
+        _make_mrpack_bytes(files=[_mrpack_entry(_KEEP, _PAYLOAD)], overrides={_OVERRIDE: b"x=1\n"}),
+    )
+    request = asyncio.create_task(api.client.post(
+        f"{_SIMPLE}/modpacks/install",
+        json={"staged_pack_id": pack_id, "async_mode": not disconnect},
+        headers=api.headers,
+    ))
+    try:
+        async with asyncio.timeout(5):
+            await started.wait()
+            applying = await _upgrade_row(pack_id)
+            assert applying.status == "applying"
+            op_id = applying.operation_id
+            assert op_id
+            svc = get_operation_service(api.event_bus)
+            worker = svc.executor.get_task(str(op_id))
+            assert worker is not None
+            if disconnect:
+                request.cancel()
+                with suppress(asyncio.CancelledError):
+                    await request
+            else:
+                accepted = await request
+                assert accepted.status_code == 202, accepted.text
+                assert accepted.json()["operation_id"] == op_id
+                response = await api.client.post(
+                    f"/api/v1/operations/{op_id}/cancel", headers=api.headers
+                )
+                assert response.status_code == 202, response.text
+            with suppress(asyncio.CancelledError):
+                await worker
+    finally:
+        if not request.done():
+            request.cancel()
+            with suppress(asyncio.CancelledError):
+                await request
+
+    op = await svc.get_operation(str(op_id))
+    assert op.status == (OperationStatus.FAILED if disconnect else OperationStatus.CANCELLED)
+    if disconnect:
+        assert op.failure_code == "CLIENT_DISCONNECTED"
+    assert not svc.executor.has_live_task(str(op_id))
+    assert (await _upgrade_row(pack_id)).status != "applying"
+    assert not (api.simple_root / _KEEP).exists()
+    assert not (api.simple_root / _OVERRIDE).exists()
+
+
+async def _seed_stale_plugin(plugin_id: str) -> None:
+    async with database.session_factory() as session:
+        session.add(PluginModel(
+            id=plugin_id, server_id=ADV_SERVER_ID, name="Stale mod", version="0.1",
+            filename="missing.jar", project_type="mod", loader="fabric",
+        ))
+        await session.commit()
+
+
+async def _assert_plugin_removed(plugin_id: str) -> None:
+    async with database.session_factory() as session:
+        assert await session.get(PluginModel, plugin_id) is None
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["legacy-sync", "async"])
+async def test_prepare_and_rollback_track_operations_around_advanced_live_apply(
+    p55_api: Any, monkeypatch: pytest.MonkeyPatch, asynchronous: bool
+) -> None:
+    api = p55_api
+    _use_offline_core_jar(api, monkeypatch)
+    svc = get_operation_service(api.event_bus)
+    lec_key = "fabric/1.21.1/0.16.5/1.0.1"
+    await api.lec_builder.ensure_lec(lec_key)
+    baseline = LockfileV21(
+        format=2, mc="1.20.4", loader=LoaderRef(id="fabric", version="0.16.0"),
+        files=(), base_overrides={},
+    )
+    GitRepositoryService(api.layout).initialize(ADV_SERVER_ID, api.adv_root, baseline)
+    LockfileService(api.layout).write(ADV_SERVER_ID, baseline)
+    plan = await api.client.post(
+        f"{_ADVANCED}/upgrades/plan",
+        json={
+            "target_mc": "1.21.1",
+            "target_loader_id": "fabric",
+            "target_loader_version": "0.16.5",
+            "target_lec_key": lec_key,
+        },
+        headers=api.headers,
+    )
+    assert plan.status_code == 201, plan.text
+    upg_id = plan.json()["id"]
+    path = f"{_ADVANCED}/upgrades/{upg_id}"
+    options = {"async_mode": True, "timeout_seconds": 1200} if asynchronous else {}
+    prepare = await api.client.post(
+        f"{path}/prepare-test", json={"target_slug": "wave2", "start_test": True, **options},
+        headers=api.headers,
+    )
+    assert prepare.status_code == (202 if asynchronous else 200), prepare.text
+    if asynchronous:
+        prepare_id = prepare.json()["operation_id"]
+        assert (await _wait_for_operation(prepare_id)).status == OperationStatus.COMPLETED
+    else:
+        assert prepare.json()["upgrade"]["status"] == "testing"
+        assert prepare.json()["runtime"]["branch_name"] == "upgrade-wave2"
+        operations = await svc.list_operations(target_type="server", target_id=ADV_SERVER_ID)
+        (prepare_id,) = [op.id for op in operations if op.type == "PREPARE_UPGRADE_TEST"]
+    prepared = await svc.get_operation(prepare_id)
+    assert prepared.type == "PREPARE_UPGRADE_TEST"
+    assert prepared.status == OperationStatus.COMPLETED
+    assert prepared.timeout_seconds == (1200 if asynchronous else 900)
+    assert await svc.executor.wait_for_task(prepare_id, timeout_seconds=5)
+    assert (await _upgrade_row(upg_id)).status == "testing"
+
+    original_backup = api.backup.create_pinned_backup
+    observed_backup_step: list[str | None] = []
+    entered_backup = asyncio.Event()
+    release_backup = asyncio.Event()
+
+    async def observe_backup(*args: Any, **kwargs: Any) -> str:
+        applying = await _upgrade_row(upg_id)
+        assert applying.status == "applying"
+        op = await svc.get_operation(str(applying.operation_id))
+        observed_backup_step.append(op.current_step_id)
+        entered_backup.set()
+        await release_backup.wait()
+        return await original_backup(*args, **kwargs)
+
+    monkeypatch.setattr(api.backup, "create_pinned_backup", observe_backup)
+    await _seed_stale_plugin("stale-before-apply")
+    apply = await api.client.post(f"{path}/apply", json={"async_mode": True}, headers=api.headers)
+    assert apply.status_code == 202, apply.text
+    try:
+        await asyncio.wait_for(entered_backup.wait(), timeout=5)
+        concurrent_apply = await api.client.post(f"{path}/apply", json={}, headers=api.headers)
+        assert concurrent_apply.status_code == 409, concurrent_apply.text
+        concurrent_rollback = await api.client.post(
+            f"{path}/rollback", json={}, headers=api.headers,
+        )
+        assert concurrent_rollback.status_code == 409, concurrent_rollback.text
+    finally:
+        release_backup.set()
+    applied = await _wait_for_operation(apply.json()["operation_id"])
+    assert applied.status == OperationStatus.COMPLETED, applied.error_message
+    assert await svc.executor.wait_for_task(applied.id, timeout_seconds=5)
+    assert observed_backup_step == ["BACKUP_AND_MERGE"]
+    assert (await _upgrade_row(upg_id)).status == "active_pinned"
+    await _assert_plugin_removed("stale-before-apply")
+
+    repeated_apply = await api.client.post(f"{path}/apply", json={}, headers=api.headers)
+    assert repeated_apply.status_code == 409, repeated_apply.text
+
+    original_ready = api.runtime.ready
+    readiness_probes: list[bool] = []
+
+    def observe_readiness() -> bool:
+        ready = bool(original_ready())
+        readiness_probes.append(ready)
+        return ready
+
+    monkeypatch.setattr(api.runtime, "ready", observe_readiness)
+    await _seed_stale_plugin("stale-before-rollback")
+    rollback = await api.client.post(
+        f"{path}/rollback",
+        json={"run_health_gate": True, **options} if asynchronous else {},
+        headers=api.headers,
+    )
+    assert rollback.status_code == (202 if asynchronous else 200), rollback.text
+    if not asynchronous:
+        assert rollback.json()["status"] == "rolled_back"
+    rollback_id = rollback.json()["operation_id"]
+    assert rollback_id and rollback_id != apply.json()["operation_id"]
+    rolled_back = await _wait_for_operation(rollback_id)
+    assert rolled_back.status == OperationStatus.COMPLETED, rolled_back.error_message
+    op = await svc.get_operation(rollback_id)
+    assert op.type == "ROLLBACK_UPGRADE"
+    assert op.timeout_seconds == (1200 if asynchronous else 900)
+    health = op.get_step("HEALTH_GATE")
+    assert health is not None
+    assert health.status == (
+        StepStatus.COMPLETED if asynchronous else StepStatus.SKIPPED
+    )
+    assert readiness_probes == ([True] if asynchronous else [])
+    assert (await _upgrade_row(upg_id)).status == "rolled_back"
+    restored_lockfile = LockfileService(api.layout).read(ADV_SERVER_ID)
+    assert restored_lockfile is not None and restored_lockfile.mc == baseline.mc
+    await _assert_plugin_removed("stale-before-rollback")
+    assert await svc.executor.wait_for_task(rollback_id, timeout_seconds=5)
+    after_rollback = await api.client.post(f"{path}/apply", json={}, headers=api.headers)
+    assert after_rollback.status_code == 409, after_rollback.text
+
+
+@pytest.mark.parametrize("path", ["../mods/keep.jar", "/mods/keep.jar", "mods/../keep.jar"])
+def test_install_rejects_unsafe_exclusions(path: str) -> None:
+    with pytest.raises(PydanticValidationError, match="excluded_paths"):
+        ModpackInstallRequest(staged_pack_id="test", excluded_paths=[path])
+
+
+@pytest.mark.asyncio
+async def test_loader_subprocess_emits_log_before_exiting(monkeypatch: pytest.MonkeyPatch) -> None:
+    stream = asyncio.StreamReader()
+    finish = asyncio.Event()
+    logs: list[str] = []
+
+    async def wait() -> int:
+        stream.feed_data(b"Preparing runtime libraries\n")
+        await finish.wait()
+        stream.feed_data(b"Runtime libraries ready")
+        stream.feed_eof()
+        return 0
+
+    async def launch(*_args: Any, **_kwargs: Any) -> Any:
+        return SimpleNamespace(stdout=stream, wait=wait)
+
+    async def log(line: str) -> None:
+        logs.append(line)
+        finish.set()
+
+    monkeypatch.setattr(lec_builder.asyncio, "create_subprocess_exec", launch)
+    await lec_builder._default_runner(["offline-installer"], ".", timeout=2, on_log=log)
+    assert logs == ["Preparing runtime libraries", "Runtime libraries ready"]
+
+
+def _make_runtime_layout(tmp_path: Path) -> HostStateLayout:
+    return ensure_host_state_layout(AppSettings(host_state_dir=str(tmp_path / "host_state")))
+
+
+@pytest.mark.asyncio
+async def test_mp21_curseforge_modrinth_outage_resilience_and_override_filter(
+    tmp_path: Path,
+) -> None:
+    from app.api.v1.routers.modpacks_upgrades import _filter_downloaded_client_only_jars
+
+    # 1. Modrinth lookup raising RuntimeError during CurseForge inspect/download must not crash
+    failing_modrinth = MagicMock()
+    failing_modrinth.classify_client_only_jars_by_sha512 = AsyncMock(
+        side_effect=RuntimeError("Modrinth 503 Service Unavailable")
+    )
+
+    cf_zip_path = tmp_path / "cf_pack.zip"
+    manifest = {
+        "minecraft": {
+            "version": "1.21.1",
+            "modLoaders": [{"id": "fabric-0.16.10", "primary": True}],
+        },
+        "manifestType": "minecraftModpack",
+        "manifestVersion": 1,
+        "name": "CF Pack",
+        "version": "1.0.0",
+        "overrides": "overrides",
+        "files": [],
+    }
+    cf_zip_path.write_bytes(
+        make_jar_bytes(
+            {
+                "manifest.json": json.dumps(manifest).encode("utf-8"),
+                "overrides/mods/client-hud.jar": make_jar_bytes(
+                    {"fabric.mod.json": b'{"schemaVersion":1,"id":"hud","environment":"both"}'}
+                ),
+            }
+        )
+    )
+    plan, _ = await parse_curseforge_zip(
+        cf_zip_path,
+        api_key="dummy-key",
+        modrinth_client=failing_modrinth,
+    )
+    assert "modrinth_client_filter_unavailable" in plan.warnings
+
+    # 2. Download path populates skipped_client_entries when Modrinth marks client-only
+    cas = ArtifactCas(tmp_path / "cas")
+    jar_data = make_jar_bytes(
+        {
+            "fabric.mod.json": json.dumps(
+                {"schemaVersion": 1, "id": "iris", "environment": "client"}
+            ).encode()
+        }
+    )
+    sha256 = cas.put_bytes(jar_data)
+    sha512 = hashlib.sha512(jar_data).hexdigest()
+    sha1 = hashlib.sha1(jar_data).hexdigest()
+
+    cf_plan = InstallPlan(
+        source="curseforge",
+        project_id="1",
+        version_id="1",
+        version_label="CF Test",
+        index_sha256="d" * 64,
+        mc_version="1.21.1",
+        loader_id="fabric",
+        loader_version="0.16.10",
+        files=(
+            InstallPlanFile(
+                path="mods/iris.jar",
+                sha1=sha1,
+                sha512=sha512,
+                sha256=sha256,
+                size=len(jar_data),
+                downloads=("https://edge.forgecdn.net/files/1/iris.jar",),
+                env_server="required",
+                optional=False,
+            ),
+        ),
+        overrides=(),
+    )
+    cf_modrinth = MagicMock()
+    cf_modrinth.classify_client_only_jars_by_sha512 = AsyncMock(
+        return_value=({sha512}, {}, {})
+    )
+    updated_plan, _ = await download_curseforge_plan_files(
+        cf_plan, cas, modrinth_client=cf_modrinth
+    )
+    assert len(updated_plan.files) == 0
+    assert any(e.path == "mods/iris.jar" for e in updated_plan.skipped_client_entries)
+    assert any(w.startswith("client_heavy_modpack_detected:") for w in updated_plan.warnings)
+
+    # 3. _filter_downloaded_client_only_jars filters client-only JAR in overrides/mods/
+    override_jar = make_jar_bytes(
+        {
+            "fabric.mod.json": json.dumps(
+                {"schemaVersion": 1, "id": "sodium", "environment": "client"}
+            ).encode()
+        }
+    )
+    ov_plan = InstallPlan(
+        source="curseforge",
+        project_id="1",
+        version_id="1",
+        version_label="Override Filter",
+        index_sha256="e" * 64,
+        mc_version="1.21.1",
+        loader_id="fabric",
+        loader_version="0.16.10",
+        files=(),
+        overrides=(
+            InstallPlanOverride(
+                path="mods/sodium-override.jar",
+                archive_path="overrides/mods/sodium-override.jar",
+                source_layer="overrides",
+                classification="A-JAR",
+                sha256=hashlib.sha256(override_jar).hexdigest(),
+                sha512=hashlib.sha512(override_jar).hexdigest(),
+                sha1=hashlib.sha1(override_jar).hexdigest(),
+                size=len(override_jar),
+            ),
+        ),
+    )
+    ov_blobs = {"mods/sodium-override.jar": override_jar}
+    filtered_plan, dropped = _filter_downloaded_client_only_jars(
+        ov_plan, cas, {}, ov_blobs
+    )
+    assert "mods/sodium-override.jar" in dropped
+    assert "mods/sodium-override.jar" not in ov_blobs
+    assert len(filtered_plan.overrides) == 0
+    assert any(e.path == "mods/sodium-override.jar" for e in filtered_plan.skipped_client_entries)
+
+
+def test_cv12_mp22_staging_ttl_gc_and_bounded_zip_default(tmp_path: Path) -> None:
+    assert AppSettings().import_max_zip_size_mb == 1024
+
+    hs_root = tmp_path / "host_state"
+    old_pack = hs_root / "staging" / "modpacks" / "srv1" / "pack-old"
+    active_pack = hs_root / "staging" / "modpacks" / "srv1" / "pack-active"
+    old_upg = hs_root / "staging" / "upgrades" / "srv1" / "upg-old"
+    fresh_upg = hs_root / "staging" / "upgrades" / "srv1" / "upg-fresh"
+    for d in (old_pack, active_pack, old_upg, fresh_upg):
+        d.mkdir(parents=True)
+        (d / "marker.txt").write_text("ok", encoding="utf-8")
+
+    old_ts = datetime.now(UTC).timestamp() - (48 * 3600)
+    os.utime(old_pack, (old_ts, old_ts))
+    os.utime(active_pack, (old_ts, old_ts))
+    os.utime(old_upg, (old_ts, old_ts))
+
+    deleted = cleanup_old_staging_directories(
+        staging_root=tmp_path / "imports",
+        max_age_seconds=24 * 3600,
+        host_state_root=hs_root,
+        active_ids={"pack-active"},
+    )
+    assert deleted == 2
+    assert not old_pack.exists()
+    assert not old_upg.exists()
+    assert active_pack.exists()
+    assert fresh_upg.exists()
+
+
+@pytest.mark.asyncio
+async def test_cv12_cleanup_ephemeral_upgrade_branch_respects_in_place_guard(
+    tmp_path: Path,
+) -> None:
+    layout = _make_runtime_layout(tmp_path)
+    git_branch_svc = MagicMock()
+    git_branch_svc.delete_branch = MagicMock()
+    branch_rt_svc = MagicMock()
+    branch_rt_svc.stop_branch_runtime = AsyncMock()
+
+    svc = ModpackUpgradeService(
+        layout=layout,
+        session_factory=MagicMock(),
+        upgrade_repo=MagicMock(),
+        git_branch_service=git_branch_svc,
+        branch_runtime_service=branch_rt_svc,
+    )
+
+    # 1. in_place=True user branch MUST NEVER be deleted even if named upgrade-*
+    in_place_upg = SimpleNamespace(
+        upgrade_branch="upgrade-custom",
+        matrix_json={"branch_policy": {"in_place": True}},
+    )
+    await svc._cleanup_ephemeral_upgrade_branch("srv1", tmp_path, in_place_upg)
+    git_branch_svc.delete_branch.assert_not_called()
+
+    # 2. Non-upgrade-* branch MUST NEVER be deleted
+    user_branch_upg = SimpleNamespace(
+        upgrade_branch="dev",
+        matrix_json={"branch_policy": {"in_place": False}},
+    )
+    await svc._cleanup_ephemeral_upgrade_branch("srv1", tmp_path, user_branch_upg)
+    git_branch_svc.delete_branch.assert_not_called()
+
+    # 3. Ephemeral upgrade-* branch with in_place=False IS stopped and deleted
+    ephemeral_upg = SimpleNamespace(
+        upgrade_branch="upgrade-1.21.4-abcd",
+        matrix_json={"branch_policy": {"in_place": False}},
+    )
+    await svc._cleanup_ephemeral_upgrade_branch("srv1", tmp_path, ephemeral_upg)
+    branch_rt_svc.stop_branch_runtime.assert_awaited_once_with(
+        "srv1", Path(os.path.abspath(str(tmp_path))), "upgrade-1.21.4-abcd"
+    )
+    git_branch_svc.delete_branch.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_cv20_apply_advanced_preflight_blocks_dirty_worktree_before_backup(
+    tmp_path: Path,
+) -> None:
+    layout = _make_runtime_layout(tmp_path)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    upgrade_row = SimpleNamespace(
+        id="upg1",
+        server_id="srv1",
+        status="staging",
+        upgrade_branch="upgrade-1.21.4",
+        target_mc="1.21.4",
+        data_template_id="upg-tpl-1",
+        matrix_json={"branch_policy": {"targets_main": True, "in_place": False}},
+    )
+    repo = MagicMock()
+    repo.get = AsyncMock(return_value=upgrade_row)
+
+    git_branch_svc = MagicMock()
+    git_branch_svc.get_branch = MagicMock(
+        return_value=SimpleNamespace(name="upgrade-1.21.4", sha="a" * 40, worktree_path=wt)
+    )
+    git_branch_svc.has_uncommitted_changes = MagicMock(return_value=True)
+
+    refresh_svc = MagicMock()
+    refresh_svc.refresh = AsyncMock()
+
+    svc = ModpackUpgradeService(
+        layout=layout,
+        session_factory=MagicMock(),
+        upgrade_repo=repo,
+        git_branch_service=git_branch_svc,
+    )
+    with pytest.raises(ConflictError, match="uncommitted changes"):
+        await svc.apply_advanced_upgrade_to_live(
+            "upg1", server_root=tmp_path, refresh_service=refresh_svc
+        )
+    refresh_svc.refresh.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cv22_plan_upgrade_emits_downgrade_warning(tmp_path: Path) -> None:
+    layout = _make_runtime_layout(tmp_path)
+    current_lf = LockfileV21(
+        format=2,
+        mc="1.21.4",
+        loader=LoaderRef(id="paper", version="130"),
+        base_overrides={},
+        files=(),
+    )
+    created_payload: dict[str, Any] = {}
+
+    async def _fake_create(**kwargs: Any) -> Any:
+        created_payload.update(kwargs)
+        return SimpleNamespace(id="upg-down", **kwargs)
+
+    repo = MagicMock()
+    repo.create = AsyncMock(side_effect=_fake_create)
+    repo.list_for_server = AsyncMock(return_value=[])
+
+    svc = ModpackUpgradeService(
+        layout=layout,
+        session_factory=MagicMock(),
+        upgrade_repo=repo,
+    )
+    await svc.plan_upgrade(
+        "srv1",
+        target_mc="1.20.4",
+        target_loader=LoaderRef(id="paper", version="496"),
+        mode="simple",
+        current_lockfile=current_lf,
+    )
+    matrix_json = created_payload["matrix_json"]
+    assert "downgrade_world_and_config_warning" in matrix_json
+    assert "1.21.4" in matrix_json["downgrade_world_and_config_warning"]
+    assert "1.20.4" in matrix_json["downgrade_world_and_config_warning"]
+
+
+@pytest.mark.asyncio
+async def test_cv13_execute_simple_upgrade_honors_run_health_gate_false(
+    tmp_path: Path,
+) -> None:
+    from app.modules.versioning.application.lockfile_service import LockfileService
+
+    layout = _make_runtime_layout(tmp_path)
+    srv_root = tmp_path / "srv"
+    srv_root.mkdir()
+    prev_lf = LockfileV21(
+        format=2,
+        mc="1.20.4",
+        loader=LoaderRef(id="vanilla", version="1.20.4"),
+        base_overrides={},
+        files=(),
+    )
+    LockfileService(layout).write("srv1", prev_lf)
+
+    upgrade_row = SimpleNamespace(
+        id="upg-hg-off",
+        server_id="srv1",
+        mode="simple",
+        status="planned",
+        source_mc="1.20.4",
+        target_mc="1.21.4",
+        source_loader_id="vanilla",
+        source_loader_version="1.20.4",
+        target_loader_id="vanilla",
+        target_loader_version="1.21.4",
+        target_lec_key=None,
+        plan_json=None,
+        matrix_json={
+            "source_mc": "1.20.4",
+            "target_mc": "1.21.4",
+            "source_loader": {"id": "vanilla", "version": "1.20.4"},
+            "target_loader": {"id": "vanilla", "version": "1.21.4"},
+            "entries": [],
+            "branch_policy": {"source_branch": "main", "in_place": False, "targets_main": True},
+        },
+        pre_upgrade_backup_id=None,
+        class_c_snapshot_id=None,
+    )
+    status_updates: list[tuple[str, dict[str, Any]]] = []
+
+    async def _fake_update(_upg_id: str, status: str, **kw: Any) -> Any:
+        status_updates.append((status, kw))
+        return upgrade_row
+
+    repo = MagicMock()
+    repo.get = AsyncMock(return_value=upgrade_row)
+    repo.update_status = AsyncMock(side_effect=_fake_update)
+    repo.list_for_server = AsyncMock(return_value=[])
+
+    captured_req: list[LiveRefreshRequest] = []
+
+    async def _fake_refresh(req: LiveRefreshRequest, **_kw: Any) -> Any:
+        captured_req.append(req)
+        return SimpleNamespace(
+            rolled_back=False,
+            journal=SimpleNamespace(journal_id="j1", target_main_sha=None),
+            pre_upgrade_backup_id="bk1",
+            class_c_snapshot_id="c1",
+        )
+
+    refresh_svc = MagicMock()
+    refresh_svc.refresh = AsyncMock(side_effect=_fake_refresh)
+    refresh_svc._repository.list_retained_previous_trees = AsyncMock(return_value=[])
+    refresh_svc._repository.get_active_for_server = AsyncMock(return_value=None)
+
+    svc = ModpackUpgradeService(layout=layout, session_factory=MagicMock(), upgrade_repo=repo)
+    svc._ensure_cas_and_lec = AsyncMock(return_value=([], None))  # type: ignore[method-assign]
+
+    await svc.execute_simple_upgrade(
+        "upg-hg-off",
+        server_root=srv_root,
+        refresh_service=refresh_svc,
+        health_gate=None,
+        run_health_gate=False,
+    )
+    assert len(captured_req) == 1
+    assert captured_req[0].run_health_gate is False
+    assert status_updates[-1][0] == "active_pinned"
+    assert status_updates[-1][1]["health_gate_passed"] is False
+    assert status_updates[-1][1]["matrix_json"]["health_gate_skipped"] is True

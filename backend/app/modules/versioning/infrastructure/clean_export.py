@@ -960,7 +960,11 @@ class CleanExportService:
             jvm_parts.append(f"-Xms{int(request.memory_min_mb)}M")
         if request.memory_max_mb and "-Xmx" not in raw_jvm:
             jvm_parts.append(f"-Xmx{int(request.memory_max_mb)}M")
-        if request.cpu_cores and int(request.cpu_cores) > 0 and "-XX:ActiveProcessorCount" not in raw_jvm:
+        if (
+            request.cpu_cores
+            and int(request.cpu_cores) > 0
+            and "-XX:ActiveProcessorCount" not in raw_jvm
+        ):
             jvm_parts.append(f"-XX:ActiveProcessorCount={int(request.cpu_cores)}")
         if raw_jvm:
             jvm_parts.append(raw_jvm)

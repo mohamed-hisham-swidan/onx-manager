@@ -7,16 +7,18 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from collections import namedtuple
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.api.v1.routers.modpacks_upgrades import prepare_upgrade_test
+from app.api.v1.routers.modpacks_upgrades import build_p55_upgrade_health_gate, prepare_upgrade_test
 from app.api.v1.schemas.modpacks_upgrades import PrepareUpgradeTestRequest
 from app.core.config import AppSettings
 from app.core.exceptions import InfrastructureError, ValidationError
@@ -31,7 +33,10 @@ from app.modules.versioning.application.modpack_upgrade_service import (
     is_forward_mc_upgrade,
 )
 from app.modules.versioning.application.upgrade_health_gate import (
+    CHECK_LOCAL_SLP,
+    CHECK_STARTUP_LOG,
     STEP_1_STDOUT_DONE,
+    STEP_2_TCP_RCON_FLUSH,
     UpgradeHealthGateEvaluator,
     _initial_checks,
 )
@@ -43,6 +48,7 @@ from app.modules.versioning.infrastructure.branch_runtime_service import (
     check_force_upgrade_disk_space,
     measure_world_bytes,
 )
+from app.modules.versioning.infrastructure.mc_slp import SlpProbeResult
 
 _POSIX_ONLY = pytest.mark.skipif(
     sys.platform == "win32",
@@ -632,3 +638,196 @@ async def test_branch_readiness_ignores_pre_started_at_done_line(tmp_path: Path)
     status_after = await svc.get_branch_runtime_status("srv-1", "upgrade-1.21.4")
     assert status_after["runtime_status"] == "running"
     assert fake_rt.status == "running"
+
+
+@pytest.mark.asyncio
+async def test_cv02_health_gate_resolves_dood_and_local_endpoints(tmp_path: Path) -> None:
+    server_root = tmp_path / "srv"
+    server_root.mkdir(parents=True, exist_ok=True)
+    (server_root / "server.properties").write_text(
+        "server-port=25565\nenable-rcon=true\nrcon.port=25575\nrcon.password=s3cr3t\n",
+        encoding="utf-8",
+    )
+    (server_root / ".onx-manager").mkdir(parents=True, exist_ok=True)
+    (server_root / ".onx-manager" / "rcon-runtime.json").write_text(
+        json.dumps({"rcon_port": 25588, "container_rcon_port": 25575}),
+        encoding="utf-8",
+    )
+
+    server = SimpleNamespace(
+        id="srv-dood-test",
+        root_path=str(server_root),
+        primary_world="world",
+        deployment_port=25599,
+        port=25599,
+        health_gate_boot_timeout_seconds=300,
+        runtime=SimpleNamespace(external_id="onx-srv-dood-test"),
+    )
+    upgrade = SimpleNamespace(server_id="srv-dood-test", target_mc="1.21.1")
+
+    inspect_payload = json.dumps(
+        [
+            {
+                "State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"},
+                "NetworkSettings": {
+                    "IPAddress": "172.20.0.15",
+                    "Networks": {"onx-net": {"IPAddress": "172.20.0.15"}},
+                    "Ports": {"25575/tcp": [{"HostIp": "127.0.0.1", "HostPort": "25588"}]},
+                },
+            }
+        ]
+    )
+
+    async def _fake_create_subprocess_exec(*args: Any, **_kwargs: Any) -> Any:
+        proc = MagicMock()
+        out = (
+            b"true|2026-01-01T00:00:00Z\n"
+            if "-f" in args
+            else inspect_payload.encode("utf-8")
+        )
+        proc.communicate = AsyncMock(return_value=(out, b""))
+        proc.returncode = 0
+        return proc
+
+    connected_rcon: list[tuple[str, int, str]] = []
+
+    class _FakeRcon:
+        def __init__(self, host: str, port: int, password: str) -> None:
+            connected_rcon.append((host, port, password))
+
+        async def connect(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    # 1. DooD environment -> uses container IP + internal container ports
+    with (
+        patch("asyncio.create_subprocess_exec", side_effect=_fake_create_subprocess_exec),
+        patch(
+            "app.modules.server.infrastructure.providers.docker._is_dood_environment",
+            return_value=True,
+        ),
+        patch(
+            "app.modules.monitoring.infrastructure.rcon_client.AsyncRCONClient",
+            _FakeRcon,
+        ),
+    ):
+        gate = build_p55_upgrade_health_gate(upgrade, server, verify_public_network=False)  # type: ignore[arg-type]
+        assert gate is not None
+        assert gate._refresh_state is not None
+        refreshed = await gate._refresh_state()
+        assert refreshed["host"] == "172.20.0.15"
+        assert refreshed["game_port"] == 25565
+        await refreshed["rcon_client"].connect()
+        assert connected_rcon[-1] == ("172.20.0.15", 25575, "s3cr3t")
+
+    # 2. Local host environment -> uses 127.0.0.1 + published host ports
+    with (
+        patch("asyncio.create_subprocess_exec", side_effect=_fake_create_subprocess_exec),
+        patch(
+            "app.modules.server.infrastructure.providers.docker._is_dood_environment",
+            return_value=False,
+        ),
+        patch(
+            "app.modules.monitoring.infrastructure.rcon_client.AsyncRCONClient",
+            _FakeRcon,
+        ),
+    ):
+        gate_local = build_p55_upgrade_health_gate(upgrade, server, verify_public_network=False)  # type: ignore[arg-type]
+        assert gate_local is not None
+        assert gate_local._refresh_state is not None
+        refreshed_local = await gate_local._refresh_state()
+        assert refreshed_local["host"] == "127.0.0.1"
+        assert refreshed_local["game_port"] == 25599
+        await refreshed_local["rcon_client"].connect()
+        assert connected_rcon[-1] == ("127.0.0.1", 25588, "s3cr3t")
+
+
+@pytest.mark.asyncio
+async def test_cv11_health_gate_fails_check2_on_slp_version_mismatch_downgrade(
+    tmp_path: Path,
+) -> None:
+    """D6: Downgrade from 1.21.4 to 1.20.4 MUST fail Check 2 if 1.21.4 booted."""
+    (tmp_path / "world").mkdir()
+    evaluator = UpgradeHealthGateEvaluator(
+        container_started_at=datetime.now(UTC) - timedelta(seconds=1),
+        server_root=tmp_path,
+        target_mc="1.20.4",
+        get_stdout_since=AsyncMock(
+            return_value=['[12:00:01 INFO]: Done (2.1s)! For help, type "help"']
+        ),
+        liveness_check=AsyncMock(return_value=True),
+        slp_probe=AsyncMock(
+            return_value=SlpProbeResult(reachable=True, latency_ms=4, version_name="Paper 1.21.4")
+        ),
+        rcon_client=None,
+        boot_timeout_seconds=5,
+        poll_interval_seconds=0.01,
+        mtime_max_wait_seconds=0.05,
+        _allow_test_timeout=True,
+    )
+    res = await evaluator.evaluate()
+    assert res.passed is False
+    assert res.failed_step == STEP_2_TCP_RCON_FLUSH
+    assert "1.21.4" in (res.reason or "")
+    assert "1.20.4" in (res.reason or "")
+    check_map = {c["id"]: c for c in res.checks}
+    assert check_map[CHECK_LOCAL_SLP]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_cv11_health_gate_fails_check1_on_fatal_stdout_and_wrong_banner(
+    tmp_path: Path,
+) -> None:
+    """D6: Check 1 detects fatal JVM errors and mismatched startup version banner."""
+    # 1. Fatal UnsupportedClassVersionError in stdout fails Check 1 immediately
+    eval_fatal = UpgradeHealthGateEvaluator(
+        container_started_at=datetime.now(UTC) - timedelta(seconds=1),
+        server_root=tmp_path,
+        target_mc="1.21.4",
+        get_stdout_since=AsyncMock(
+            return_value=[
+                "java.lang.UnsupportedClassVersionError: com/example/Mod "
+                "(class file version 69.0)"
+            ]
+        ),
+        liveness_check=AsyncMock(return_value=True),
+        slp_probe=AsyncMock(
+            return_value=SlpProbeResult(reachable=True, latency_ms=2, version_name="1.21.4")
+        ),
+        rcon_client=None,
+        boot_timeout_seconds=5,
+        poll_interval_seconds=0.01,
+        _allow_test_timeout=True,
+    )
+    res_fatal = await eval_fatal.evaluate()
+    assert res_fatal.passed is False
+    assert res_fatal.failed_step == STEP_1_STDOUT_DONE
+    assert "UnsupportedClassVersionError" in (res_fatal.reason or "")
+
+    # 2. Wrong startup version banner fails Check 1
+    eval_banner = UpgradeHealthGateEvaluator(
+        container_started_at=datetime.now(UTC) - timedelta(seconds=1),
+        server_root=tmp_path,
+        target_mc="1.20.4",
+        get_stdout_since=AsyncMock(
+            return_value=[
+                "[12:00:00 INFO]: Starting minecraft server version 1.21.4",
+                '[12:00:01 INFO]: Done (1.0s)! For help, type "help"',
+            ]
+        ),
+        liveness_check=AsyncMock(return_value=True),
+        slp_probe=AsyncMock(
+            return_value=SlpProbeResult(reachable=True, latency_ms=2, version_name="1.21.4")
+        ),
+        rcon_client=None,
+        boot_timeout_seconds=5,
+        poll_interval_seconds=0.01,
+        _allow_test_timeout=True,
+    )
+    res_banner = await eval_banner.evaluate()
+    assert res_banner.passed is False
+    assert res_banner.failed_step == STEP_1_STDOUT_DONE
+    check_map = {c["id"]: c for c in res_banner.checks}
+    assert check_map[CHECK_STARTUP_LOG]["status"] == "failed"

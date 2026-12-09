@@ -297,7 +297,7 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
   });
 
   describe("ModpackInstallWizardModal (Wave 5)", () => {
-    it("opens in centered Modal, triggers XHR drop inspect with upload % and branch, and passes excluded_paths + timeout_seconds", async () => {
+    it("shows upload progress and submits exclusions and timeout for the inspected branch", async () => {
       const user = userEvent.setup();
       let resolveInspect!: (val: ModpackInspectResponse) => void;
       mockApi.inspectModpack.mockImplementation(
@@ -345,12 +345,7 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
       );
       const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
 
-      // Opens inside centered <Modal> (role="dialog"), NOT SidePanel
       expect(screen.getByRole("dialog")).toBeInTheDocument();
-      expect(screen.getByTestId("modpack-install-modal")).toBeInTheDocument();
-      expect(
-        screen.queryByTestId("modpack-install-side-panel"),
-      ).not.toBeInTheDocument();
 
       // Drop a .mrpack file on Step 1 -> starts XHR upload immediately with upload % & branch
       const dropzone = screen.getByTestId("modpack-step1-dropzone");
@@ -410,10 +405,15 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
       expect(invalidateSpy).toHaveBeenCalled();
     });
 
-    it("renders two-click red Stop & Install -> Sure? in Simple Mode when running, resets on Escape, and stops before installing", async () => {
+    it("requires confirmation and waits for the server stop before installing", async () => {
       const user = userEvent.setup();
       mockApi.inspectModpack.mockResolvedValue(SAMPLE_INSPECTION);
-      mockApi.stopServer.mockResolvedValue({ status: "stopped" });
+      let finishStop!: () => void;
+      mockApi.stopServer.mockImplementation(
+        () => new Promise((resolve) => {
+          finishStop = () => resolve({ status: "stopped" });
+        }),
+      );
       mockApi.installModpack.mockResolvedValue({
         server_id: "srv-w5",
         upgrade_id: "upg-mp-2",
@@ -457,14 +457,14 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
       expect(primaryBtn).toHaveTextContent("Sure?");
       await user.click(primaryBtn);
 
-      await waitFor(() => {
-        expect(mockApi.stopServer).toHaveBeenCalledWith("srv-w5");
-        expect(mockApi.installModpack).toHaveBeenCalledWith(
-          "srv-w5",
-          expect.objectContaining({ async_mode: true }),
-        );
-      });
+      expect(mockApi.stopServer).toHaveBeenCalledWith("srv-w5");
+      expect(mockApi.installModpack).not.toHaveBeenCalled();
+      finishStop();
       expect(await screen.findByText("Modpack installed")).toBeInTheDocument();
+      expect(mockApi.installModpack).toHaveBeenCalledWith(
+        "srv-w5",
+        expect.objectContaining({ async_mode: true }),
+      );
       expect(screen.getByTestId("modpack-done-start-btn")).toHaveTextContent(
         "Start Server",
       );

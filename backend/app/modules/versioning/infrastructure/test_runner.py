@@ -479,7 +479,10 @@ class DockerTestExecutionRunner(TestExecutionRunner):
                 spec.operation_id,
                 "MATERIALIZE_STAGING",
                 0.2,
-                context={"phase": "preflight_checks_passed", "reflink_supported": reflink_supported},
+                context={
+                    "phase": "preflight_checks_passed",
+                    "reflink_supported": reflink_supported,
+                },
             )
 
             # 3. Materialize test directory under .onx/tests/<test_id> (Class B)

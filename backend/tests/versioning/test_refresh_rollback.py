@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import threading
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -36,6 +37,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.api.v1.routers.modpacks_upgrades import _reset_main_ref_and_sync_state
 from app.api.v1.routers.versioning import post_rollback
 from app.api.v1.schemas.versioning import RollbackRefreshHttpRequest
 from app.core.command_bus import CommandBus, CommandResult
@@ -70,14 +72,19 @@ from app.modules.server.application.commands.restart_server import (
 from app.modules.server.application.commands.start_server import (
     StartServerCommand,
     StartServerHandler,
+    _is_live_tree_diverged_from_main,
 )
 from app.modules.server.application.commands.stop_server import StopServerCommand
 from app.modules.server.application.services.filesystem_reconciliation import (
     FilesystemReconciliationService,
 )
+from app.modules.server.domain.value_objects import ServerType
+from app.modules.server.infrastructure.models import ServerModel
 from app.modules.versioning.application import (
     refresh_orchestrator as refresh_orchestrator_module,
 )
+from app.modules.versioning.application.loader_ref import derive_loader_ref_from_parts
+from app.modules.versioning.application.lockfile_service import LockfileService
 from app.modules.versioning.application.refresh_orchestrator import (
     STEP_BOOT_LOG,
     STEP_PROCESS_ALIVE,
@@ -98,6 +105,9 @@ from app.modules.versioning.application.refresh_orchestrator import (
     RollbackRefreshCommand,
     RollbackRefreshCommandHandler,
     TriadRollbackService,
+    _compute_upgrade_superseded_paths,
+    _restore_server_metadata_snapshot,
+    _sync_server_metadata_from_lockfile,
     carry_complement_entries,
     check_refresh_free_space,
     check_swap_preconditions,
@@ -111,7 +121,17 @@ from app.modules.versioning.application.refresh_orchestrator import (
 )
 from app.modules.versioning.application.refresh_recovery import RefreshStartupReconciler
 from app.modules.versioning.application.repo_lease import RepoLeaseManager, RepoLeaseToken
-from app.modules.versioning.domain.lockfile import LecRef, LoaderRef, LockfileV21
+from app.modules.versioning.domain.lockfile import (
+    EnvServer,
+    LecRef,
+    LoaderRef,
+    LockfileFile,
+    LockfileV21,
+    Origin,
+    dump_lockfile,
+    parse_lec_key,
+    parse_lockfile,
+)
 from app.modules.versioning.domain.runtime_liveness import (
     RuntimeLiveness,
     RuntimeLivenessUnknownError,
@@ -125,6 +145,7 @@ from app.modules.versioning.infrastructure.clean_export import (
     CleanExportRequest,
     CleanExportResult,
     CleanExportService,
+    _unix_args_relpath,
 )
 from app.modules.versioning.infrastructure.directory_swap import (
     PHASE_PREPARED,
@@ -140,7 +161,11 @@ from app.modules.versioning.infrastructure.directory_swap import (
     swap_directories,
 )
 from app.modules.versioning.infrastructure.git_branches import GitBranchService
-from app.modules.versioning.infrastructure.git_repository import GitRepositoryService
+from app.modules.versioning.infrastructure.git_repository import (
+    LOCKFILE_RELPATH,
+    MAIN_BRANCH,
+    GitRepositoryService,
+)
 from app.modules.versioning.infrastructure.refresh_journal import (
     JOURNAL_FILENAME,
     RefreshJournalRecord,
@@ -152,6 +177,7 @@ from app.modules.versioning.infrastructure.runtime_adapters import (
     DockerServerRuntimeAdapter,
     require_docker_provider,
 )
+from app.modules.versioning.infrastructure.server_tree_scanner import scan_server_tree
 from app.registration import _build_live_refresh_service
 from tests.helpers import seed_server
 
@@ -3195,7 +3221,9 @@ class TestLiveRefreshAndRollback:
         docker = _FakeDockerCli({f"onx-{SERVER_ID}": False})
         docker.inspect_failure = RuntimeError("Docker daemon unavailable")
         runtime = (
-            _StuckStopRuntime(running=True) if decision == "running" else _adapter_with_docker(docker)
+            _StuckStopRuntime(running=True)
+            if decision == "running"
+            else _adapter_with_docker(docker)
         )
         service = _live_service(
             env, runtime=runtime,
@@ -4432,3 +4460,394 @@ class TestWave0bSwapAndRecoveryAuthority:
             repo.close()
 
 
+def _init_git_repo_with_two_commits(
+    tmp_path: Path,
+    *,
+    server_id: str,
+) -> tuple[Any, Path, str, str]:
+    """Create a host-state layout, bare repo, main worktree, and two lockfile commits."""
+    settings = AppSettings(host_state_dir=str(tmp_path / "host-state"))
+    layout = ensure_host_state_layout(settings)
+    server_root = tmp_path / "server-root"
+    server_root.mkdir(parents=True, exist_ok=True)
+
+    repo_base = layout.repo_dir(server_id)
+    repo_base.mkdir(parents=True, exist_ok=True)
+    repo_git = repo_base / "repo.git"
+    subprocess.run(
+        ["git", "init", "--bare", "--initial-branch=main", str(repo_git)],
+        check=True,
+        capture_output=True,
+    )
+
+    main_wt = server_root / ".onx" / "worktrees" / MAIN_BRANCH
+    main_wt.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "clone", str(repo_git), str(main_wt)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(main_wt), "config", "user.email", "test@onx.local"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(main_wt), "config", "user.name", "ONX Test"],
+        check=True,
+    )
+
+    lf_v1 = LockfileV21(
+        format=2,
+        mc="1.20.1",
+        loader=LoaderRef(id="paper", version="100"),
+        base_overrides={},
+        files=(),
+    )
+    (main_wt / LOCKFILE_RELPATH).write_bytes(dump_lockfile(lf_v1))
+    subprocess.run(["git", "-C", str(main_wt), "add", LOCKFILE_RELPATH], check=True)
+    subprocess.run(["git", "-C", str(main_wt), "commit", "-m", "v1"], check=True)
+    subprocess.run(["git", "-C", str(main_wt), "push", "origin", "main"], check=True)
+    sha_v1 = subprocess.run(
+        ["git", "-C", str(main_wt), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    lf_v2 = LockfileV21(
+        format=2,
+        mc="1.21.1",
+        loader=LoaderRef(id="paper", version="113"),
+        base_overrides={},
+        files=(),
+    )
+    (main_wt / LOCKFILE_RELPATH).write_bytes(dump_lockfile(lf_v2))
+    subprocess.run(["git", "-C", str(main_wt), "add", LOCKFILE_RELPATH], check=True)
+    subprocess.run(["git", "-C", str(main_wt), "commit", "-m", "v2"], check=True)
+    subprocess.run(["git", "-C", str(main_wt), "push", "origin", "main"], check=True)
+    sha_v2 = subprocess.run(
+        ["git", "-C", str(main_wt), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    # Seed live lockfile and host-state lockfile with v2 before rollback
+    LockfileService(layout).write(server_id, lf_v2)
+    (server_root / ".onx-manager").mkdir(parents=True, exist_ok=True)
+    (server_root / ".onx-manager" / LOCKFILE_RELPATH).write_bytes(dump_lockfile(lf_v2))
+
+    return layout, server_root, sha_v1, sha_v2
+
+
+@_POSIX_ONLY
+def test_cv01_reset_main_ref_and_sync_state_accepts_str_server_root(tmp_path: Path) -> None:
+    server_id = f"srv-{uuid.uuid4().hex[:8]}"
+    layout, server_root, sha_v1, _sha_v2 = _init_git_repo_with_two_commits(
+        tmp_path, server_id=server_id
+    )
+
+    # Pass str(server_root) — previously crashed with TypeError on `server_root / ".onx"`.
+    _reset_main_ref_and_sync_state(layout, str(server_root), server_id, sha_v1)
+
+    repo_git = layout.repo_dir(server_id) / "repo.git"
+    main_head = subprocess.run(
+        ["git", "--git-dir", str(repo_git), "rev-parse", "refs/heads/main"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert main_head == sha_v1
+
+    main_wt = server_root / ".onx" / "worktrees" / MAIN_BRANCH
+    wt_head = subprocess.run(
+        ["git", "-C", str(main_wt), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert wt_head == sha_v1
+
+    host_lf = LockfileService(layout).read(server_id)
+    assert host_lf is not None
+    assert host_lf.mc == "1.20.1"
+    live_lf = parse_lockfile((server_root / ".onx-manager" / LOCKFILE_RELPATH).read_bytes())
+    assert live_lf.mc == "1.20.1"
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
+async def test_cv05_sync_server_metadata_updates_custom_startup_jar_to_server_jar(
+    tmp_path: Path,
+) -> None:
+    settings = AppSettings(host_state_dir=str(tmp_path / "host-state"))
+    layout = ensure_host_state_layout(settings)
+    server_id = f"srv-{uuid.uuid4().hex[:8]}"
+    live_dir = tmp_path / "live"
+    live_dir.mkdir(parents=True, exist_ok=True)
+    (live_dir / "server.jar").write_bytes(b"PK\x03\x04fakejar")
+    (live_dir / ".onx-manager").mkdir(parents=True, exist_ok=True)
+    lf = LockfileV21(
+        format=2,
+        mc="1.21.1",
+        loader=LoaderRef(id="fabric", version="0.16.9"),
+        base_overrides={},
+        files=(),
+    )
+    (live_dir / ".onx-manager" / LOCKFILE_RELPATH).write_bytes(dump_lockfile(lf))
+
+    async with database.session_factory() as session:
+        srv = ServerModel(
+            id=server_id,
+            name=f"cv05-{server_id}",
+            server_type="forge",
+            minecraft_version="1.20.1",
+            status="stopped",
+            root_path=str(live_dir),
+            startup_jar="custom-imported.jar",
+            launch_config_json=json.dumps(
+                {
+                    "startup_jar": "custom-imported.jar",
+                    "startup_command": [
+                        "java",
+                        "@user_jvm_args.txt",
+                        "@libraries/net/minecraftforge/forge/1.20.1-47.3.0/unix_args.txt",
+                        "nogui",
+                    ],
+                }
+            ),
+        )
+        session.add(srv)
+        await session.commit()
+
+    prev = await _sync_server_metadata_from_lockfile(
+        layout,
+        server_id=server_id,
+        live_dir=live_dir,
+        target_main_sha=None,
+        session_factory=database.session_factory,
+    )
+    assert prev is not None
+    assert prev["startup_jar"] == "custom-imported.jar"
+
+    async with database.session_factory() as session:
+        updated = await session.get(ServerModel, server_id)
+        assert updated is not None
+        assert updated.startup_jar == "server.jar"
+        parsed_lc = json.loads(updated.launch_config_json or "{}")
+        assert parsed_lc["startup_jar"] == "server.jar"
+        assert "startup_command" not in parsed_lc
+
+    # Restoring snapshot restores the original custom startup_jar
+    await _restore_server_metadata_snapshot(database.session_factory, server_id, prev)
+    async with database.session_factory() as session:
+        restored = await session.get(ServerModel, server_id)
+        assert restored is not None
+        assert restored.startup_jar == "custom-imported.jar"
+
+
+@_POSIX_ONLY
+def test_cv06_clean_export_writes_target_main_sha_into_marker(tmp_path: Path) -> None:
+    dest = tmp_path / "export"
+    dest.mkdir(parents=True, exist_ok=True)
+    sha = "a" * 40
+    marker_path = CleanExportService._write_marker(
+        dest,
+        file_count=5,
+        total_bytes=1234,
+        export_id="exp-1",
+        target_main_sha=sha,
+    )
+    assert marker_path == dest / EXPORT_MARKER_NAME
+    payload = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert payload["target_main_sha"] == sha
+    assert payload["export_id"] == "exp-1"
+
+
+@_POSIX_ONLY
+def test_cv06_first_live_refresh_superseded_paths_after_merge(tmp_path: Path) -> None:
+    live = tmp_path / "live"
+    staging = tmp_path / "staging"
+    (live / "mods").mkdir(parents=True, exist_ok=True)
+    (staging / "mods").mkdir(parents=True, exist_ok=True)
+    (live / "mods" / "old-mod.jar").write_bytes(b"old")
+    (staging / "mods" / "new-mod.jar").write_bytes(b"new")
+
+    deployed_lf = LockfileV21(
+        format=2,
+        mc="1.20.1",
+        loader=LoaderRef(id="fabric", version="0.16.0"),
+        base_overrides={},
+        files=(
+            LockfileFile(
+                path="mods/old-mod.jar",
+                sha256="1" * 64,
+                size=3,
+                optional=False,
+                env_server=EnvServer.REQUIRED,
+                origin=Origin.USER,
+            ),
+        ),
+    )
+    target_lf = LockfileV21(
+        format=2,
+        mc="1.20.1",
+        loader=LoaderRef(id="fabric", version="0.16.0"),
+        base_overrides={},
+        files=(
+            LockfileFile(
+                path="mods/new-mod.jar",
+                sha256="2" * 64,
+                size=3,
+                optional=False,
+                env_server=EnvServer.REQUIRED,
+                origin=Origin.USER,
+            ),
+        ),
+    )
+    req = LiveRefreshRequest(
+        server_id="srv-merge-orphan",
+        live_dir=str(live),
+        staging_dir=str(staging),
+        export_bytes=3,
+        retention_policy="until_health_gate",
+        previous_main_sha="a" * 40,
+        target_main_sha="b" * 40,
+        export_id="exp-merge",
+        deployed_lockfile=deployed_lf,
+        target_lockfile=target_lf,
+    )
+    superseded = _compute_upgrade_superseded_paths(live, staging, req)
+    assert "mods/old-mod.jar" in superseded
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
+async def test_cv06_start_server_detects_diverged_live_tree(tmp_path: Path) -> None:
+    server_id = f"srv-{uuid.uuid4().hex[:8]}"
+    layout, server_root, sha_v1, sha_v2 = _init_git_repo_with_two_commits(
+        tmp_path, server_id=server_id
+    )
+
+    with patch(
+        "app.core.host_state.resolve_host_state_layout",
+        return_value=layout,
+    ):
+        # Live tree deployed at sha_v1 while refs/heads/main is at sha_v2 -> diverged!
+        (server_root / EXPORT_MARKER_NAME).write_text(
+            json.dumps({"target_main_sha": sha_v1}),
+            encoding="utf-8",
+        )
+        assert await _is_live_tree_diverged_from_main(server_id, server_root) is True
+
+        # Live tree deployed at sha_v2 matching refs/heads/main -> NOT diverged!
+        (server_root / EXPORT_MARKER_NAME).write_text(
+            json.dumps({"target_main_sha": sha_v2}),
+            encoding="utf-8",
+        )
+        assert await _is_live_tree_diverged_from_main(server_id, server_root) is False
+
+
+def test_cv07_neoforge_1_20_1_unix_args_unified_across_clean_export_and_loader_ref(
+    tmp_path: Path,
+) -> None:
+    parts_1201 = parse_lec_key("neoforge/1.20.1/1.20.1-47.1.106")
+    assert (
+        _unix_args_relpath(parts_1201)
+        == "libraries/net/minecraftforge/forge/1.20.1-47.1.106/unix_args.txt"
+    )
+
+    parts_1211 = parse_lec_key("neoforge/1.21.1/21.1.72")
+    assert (
+        _unix_args_relpath(parts_1211)
+        == "libraries/net/neoforged/neoforge/21.1.72/unix_args.txt"
+    )
+
+    # loader_ref discovers NeoForge 1.20.1-* under libraries/net/minecraftforge/forge/
+    srv_dir = tmp_path / "neo1201"
+    (srv_dir / "libraries" / "net" / "minecraftforge" / "forge" / "1.20.1-47.1.106").mkdir(
+        parents=True, exist_ok=True
+    )
+    derived = derive_loader_ref_from_parts(ServerType.NEOFORGE, "1.20.1", server_root=srv_dir)
+    assert derived.id == "neoforge"
+    assert derived.version == "1.20.1-47.1.106"
+
+
+def _make_runtime_layout(tmp_path: Path) -> HostStateLayout:
+    return ensure_host_state_layout(AppSettings(host_state_dir=str(tmp_path / "host_state")))
+
+
+def test_mp15_clean_export_writes_xms_xmx_active_processor_count(tmp_path: Path) -> None:
+    layout = _make_runtime_layout(tmp_path)
+    svc = CleanExportService(layout)
+    dest = tmp_path / "export"
+    dest.mkdir()
+    lf = LockfileV21(
+        format=2,
+        mc="1.21.1",
+        loader=LoaderRef(id="neoforge", version="21.1.92"),
+        base_overrides={},
+        files=(),
+    )
+    req = CleanExportRequest(
+        server_id="srv1",
+        server_root=tmp_path,
+        commit_sha="a" * 40,
+        destination=dest,
+        lockfile=lf,
+        jvm_args="-XX:+UseG1GC",
+        memory_min_mb=1024,
+        memory_max_mb=4096,
+        cpu_cores=4,
+    )
+    svc._inject_class_d(dest, req)
+    jvm_text = (dest / "user_jvm_args.txt").read_text(encoding="utf-8")
+    assert "-Xms1024M" in jvm_text
+    assert "-Xmx4096M" in jvm_text
+    assert "-XX:ActiveProcessorCount=4" in jvm_text
+    assert "-XX:+UseG1GC" in jvm_text
+
+
+def test_cv23_scan_server_tree_prunes_world_dirs_and_supersedes_full_fabric(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "srv"
+    root.mkdir()
+    (root / "server.properties").write_text("server-port=25565\n", encoding="utf-8")
+    (root / "world").mkdir()
+    (root / "world" / "region.mca").write_bytes(b"x" * 1024)
+    (root / "world_nether").mkdir()
+    (root / "world_nether" / "big.mca").write_bytes(b"y" * 1024)
+
+    report = scan_server_tree(root, max_total_bytes=256, prune_worlds=True)
+    assert report.truncated is False
+    assert "world" in report.skipped_dirs
+    assert "world_nether" in report.skipped_dirs
+    assert all(not f.path.startswith("world") for f in report.files)
+
+    # Full .fabric directory (including .fabric/remappedJars) is superseded
+    deployed = LockfileV21(
+        format=2,
+        mc="1.20.4",
+        loader=LoaderRef(id="fabric", version="0.15.11"),
+        base_overrides={},
+        files=(),
+    )
+    target = LockfileV21(
+        format=2,
+        mc="1.21.1",
+        loader=LoaderRef(id="fabric", version="0.16.10"),
+        base_overrides={},
+        files=(),
+    )
+    req = LiveRefreshRequest(
+        server_id="srv1",
+        live_dir=root,
+        staging_dir=tmp_path / "staging",
+        export_bytes=1,
+        deployed_lockfile=deployed,
+        target_lockfile=target,
+        force_full_upgrade_path=True,
+    )
+    superseded = _compute_upgrade_superseded_paths(root, tmp_path / "staging", req)
+    assert ".fabric" in superseded

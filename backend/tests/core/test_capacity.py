@@ -8,6 +8,8 @@ from app.core import capacity
 from app.core.config import AppSettings
 from app.core.exceptions import ConflictError, InsufficientStorageError
 
+pytestmark = pytest.mark.no_isolated_db
+
 
 def _settings(tmp_path: Path) -> AppSettings:
     return AppSettings(database_url=f"sqlite+aiosqlite:///{tmp_path / 'panel.sqlite3'}")

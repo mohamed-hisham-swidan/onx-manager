@@ -43,23 +43,8 @@ jobs:
           pip install -r requirements-dev.txt
           pip install -e .
 
-      - name: Verify route/permission contract (219/219)
-        run: python ../scripts/check-route-contract
-
-      - name: Verify DB compatibility floor / migration head
-        run: python ../scripts/check-db-revision
-
-      - name: Verify version propagation
-        run: python ../scripts/check-version-propagation
-
-      - name: Lint gate — no new Ruff violations vs baseline
-        run: python ../scripts/check-ruff-baseline
-
-      - name: Verify PowerShell scripts UTF-8 BOM encoding
-        run: python ../scripts/check-ps1-bom
-
-      - name: Verify no stray SQLite DB files
-        run: python ../scripts/check-stray-db
+      - name: Verify repository invariants
+        run: python ../scripts/repo-checks.py invariants
 
   backend-linux:
     name: Backend Tests (${{ matrix.shard.name }}, Linux)

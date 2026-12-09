@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { Icon } from "@/components/ui/Icon";
 
-export const TIMEOUT_PRESETS_MINUTES = [
+const TIMEOUT_PRESETS_MINUTES = [
   { minutes: 10, label: "10m" },
   { minutes: 15, label: "15m (Default)" },
   { minutes: 30, label: "30m" },

@@ -342,51 +342,6 @@ export function mergeDeduplicatedLines(
 }
 
 /**
- * Given a watermark snapshot of lines that were visible when the user cleared
- * the console, return only newly arrived lines in `incoming` that occur after
- * the watermark so clearing is preserved across refetches and reconnects.
- */
-export function sliceLinesAfterWatermark(watermark: string[], incoming: string[]): string[] {
-  if (incoming.length === 0) return [];
-  if (watermark.length === 0) return incoming;
-
-  const maxOverlap = Math.min(watermark.length, incoming.length, 200);
-  for (let len = maxOverlap; len >= 1; len--) {
-    let matches = true;
-    const startIdx = watermark.length - len;
-    for (let i = 0; i < len; i++) {
-      if (watermark[startIdx + i] !== incoming[i]) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) {
-      return incoming.slice(len);
-    }
-  }
-
-  if (incoming.length <= watermark.length) {
-    const tailWindow = watermark.slice(-Math.min(watermark.length, incoming.length + 50));
-    const first = incoming[0];
-    for (let idx = tailWindow.length - incoming.length; idx >= 0; idx--) {
-      if (tailWindow[idx] !== first) continue;
-      let allMatch = true;
-      for (let j = 1; j < incoming.length; j++) {
-        if (tailWindow[idx + j] !== incoming[j]) {
-          allMatch = false;
-          break;
-        }
-      }
-      if (allMatch) {
-        return [];
-      }
-    }
-  }
-
-  return incoming;
-}
-
-/**
  * Parse Minecraft vanilla / Paper / Fabric / Forge RCON `list` command output.
  * Examples:
  *  - "There are 2 of a max of 20 players online: Steve, Alex"

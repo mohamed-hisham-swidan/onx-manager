@@ -1,9 +1,8 @@
-"""Cleanup task & cron, CQRS/event buses, idempotency, saga, UoW, event store, and settings."""
+"""Cleanup task & cron, CQRS/event buses, idempotency, saga, UoW, and settings."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 from dataclasses import dataclass
@@ -13,17 +12,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
-from sqlalchemy import event as sa_event
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-import app.modules.event_store.models  # noqa: F401
 from app.core.command_bus import Command, CommandBus, CommandHandler, CommandResult, Middleware
 from app.core.config import AppSettings
 from app.core.event_bus import DomainEvent, EventBus, EventHandler, Priority
 from app.core.idempotency import IdempotencyKey, IdempotencyMiddleware, InMemoryIdempotencyStore
 from app.core.logging import configure_logging
-from app.core.persistence.base import Base
 from app.core.persistence.db import database
 from app.core.persistence.unit_of_work import UnitOfWork
 from app.core.query_bus import Query, QueryBus, QueryHandler, QueryMiddleware
@@ -36,11 +31,6 @@ from app.core.settings_store import (
     update_settings,
 )
 from app.main import ensure_cleanup_cron_job
-from app.modules.event_store import repository as event_repo_mod
-from app.modules.event_store.chain import EventChain, compute_hash
-from app.modules.event_store.dead_letter import DeadLetterService
-from app.modules.event_store.models import DeadLetterEventModel, StoredEventModel
-from app.modules.event_store.repository import EventFilters, SQLEventRepository
 from app.modules.shared.value_objects import PluginVersion
 from app.tasks.base import TaskQueue, TaskStatus
 from app.tasks.definitions.cleanup_task import run_cleanup_task
@@ -70,7 +60,6 @@ class TestCleanupTaskAndCron:
         params = {
             "cleanup_logs": False,
             "cleanup_idempotency": True,
-            "cleanup_events": False,
             "cleanup_task_queue": False,
             "cleanup_metrics": False,
             "cleanup_refresh_tokens": False,
@@ -166,7 +155,6 @@ class TestCleanupTaskAndCron:
             {
                 "cleanup_logs": False,
                 "cleanup_idempotency": False,
-                "cleanup_events": False,
                 "cleanup_task_queue": False,
                 "cleanup_metrics": False,
                 "cleanup_refresh_tokens": True,
@@ -334,11 +322,10 @@ class TestBusesAndPipeline:
         assert event_bus._dead_letter_queue.maxlen == 1000
         assert failing.calls == event_bus.retry_attempts
 
+    @pytest.mark.no_isolated_db
     async def test_idempotency_pipeline_expiry_concurrency_and_failure_retry(self) -> None:
-        # Store expiry
         short_store = InMemoryIdempotencyStore(ttl_hours=0)
         await short_store.mark_completed("exp", CommandResult(success=True))
-        await asyncio.sleep(0.01)
         assert await short_store.is_duplicate("exp") is False
 
         # ISS-002: concurrent identical keys execute handler exactly once
@@ -347,20 +334,32 @@ class TestBusesAndPipeline:
             idempotency_key: IdempotencyKey
             name: str
 
-        store = InMemoryIdempotencyStore()
-        mw = IdempotencyMiddleware(store)
+        waiter_entered = asyncio.Event()
+        owner_entered = asyncio.Event()
+
+        class _ObservedStore(InMemoryIdempotencyStore):
+            async def wait_for_result(self, key: str, timeout: float = 30.0):
+                waiter_entered.set()
+                return await super().wait_for_result(key, timeout)
+
+        mw = IdempotencyMiddleware(_ObservedStore())
         call_count = 0
 
-        async def _slow_next(cmd: _IdemCmd) -> CommandResult:
+        async def _held_next(cmd: _IdemCmd) -> CommandResult:
             nonlocal call_count
             call_count += 1
-            await asyncio.sleep(0.02)
+            owner_entered.set()
+            await waiter_entered.wait()
             return CommandResult(success=True, data={"for": cmd.name, "count": call_count})
 
         key = IdempotencyKey("idem-concurrent")
-        r1, r2 = await asyncio.gather(
-            mw(_IdemCmd(key, "c1"), _slow_next),
-            mw(_IdemCmd(key, "c2"), _slow_next),
+
+        async def _duplicate() -> CommandResult:
+            await owner_entered.wait()
+            return await mw(_IdemCmd(key, "c2"), _held_next)
+
+        r1, r2 = await asyncio.wait_for(
+            asyncio.gather(mw(_IdemCmd(key, "c1"), _held_next), _duplicate()), timeout=2
         )
         assert call_count == 1
         assert r1.data == r2.data == {"for": "c1", "count": 1}
@@ -547,140 +546,6 @@ class TestUnitOfWork:
         uow.defer_cleanup(lambda: calls.append("should-not-run"))
         await uow.commit()
         assert calls == []
-
-
-# ── EventStore hash chain, concurrency, dead letter & repository ────────────
-
-
-@pytest.mark.asyncio
-class TestEventStoreChainAndDeadLetter:
-    async def test_hash_chain_verify_from_id_and_concurrent_append_linearity(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        h1 = compute_hash("a", "t", "c", "{}", 1, 100.0, "")
-        h2 = compute_hash("a", "t", "c", "{}", 1, 100.0, "")
-        h3 = compute_hash("b", "t", "c", "{}", 1, 100.0, "")
-        assert h1 == h2 and len(h1) == 64 and h1 != h3
-
-        engine = create_async_engine(
-            f"sqlite+aiosqlite:///{tmp_path.as_posix()}/chain_concurrency.db",
-            connect_args={"timeout": 30.0, "check_same_thread": False},
-        )
-
-        @sa_event.listens_for(engine.sync_engine, "connect")
-        def _pragma(dbapi_conn, _record):
-            cur = dbapi_conn.cursor()
-            try:
-                cur.execute("PRAGMA journal_mode=WAL")
-                cur.execute("PRAGMA busy_timeout=30000")
-                cur.execute("PRAGMA synchronous=NORMAL")
-            finally:
-                cur.close()
-
-        try:
-            async with engine.begin() as conn:
-                await conn.run_sync(Base.metadata.create_all)
-            factory = async_sessionmaker(engine, expire_on_commit=False)
-
-            async with factory() as sess:
-                chain = EventChain(sess)
-                assert await chain.verify_chain() is True
-                await chain.append_chain(DomainEvent(event_type="genesis", event_id="id-1"))
-                await sess.commit()
-
-            # Force TOCTOU overlap with asyncio.Barrier -> retry-on-conflict keeps chain linear
-            barrier = asyncio.Barrier(2)
-            orig_get_last = event_repo_mod.SQLEventRepository.get_last_event
-            barrier_passed = False
-
-            async def _hooked_get_last(self):
-                nonlocal barrier_passed
-                res = await orig_get_last(self)
-                if not barrier_passed:
-                    await barrier.wait()
-                    barrier_passed = True
-                return res
-
-            monkeypatch.setattr(
-                event_repo_mod.SQLEventRepository, "get_last_event", _hooked_get_last
-            )
-
-            async def _worker(eid: str, etype: str):
-                async with factory() as s:
-                    stored = await EventChain(s).append_chain(
-                        DomainEvent(event_type=etype, event_id=eid)
-                    )
-                    await s.commit()
-                    return stored
-
-            stored_a, stored_b = await asyncio.gather(
-                _worker("id-2", "race.a"),
-                _worker("id-3", "race.b"),
-            )
-
-            async with factory() as sess:
-                rows = list(
-                    (
-                        await sess.execute(
-                            select(StoredEventModel).order_by(StoredEventModel.id.asc())
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                assert len(rows) == 3
-                assert stored_a.previous_hash != stored_b.previous_hash
-                assert rows[2].previous_hash == rows[1].hash
-
-                chain = EventChain(sess)
-                assert await chain.verify_chain(from_id=1) is True
-                assert await chain.verify_chain(from_id=2) is True
-                assert await chain.verify_chain(from_id=3) is True
-                assert await chain.verify_chain_from_id("id-2") is True
-                assert await chain.verify_chain_from_id("id-3") is True
-        finally:
-            await engine.dispose()
-
-    async def test_dead_letter_service_and_repository_replay(self) -> None:
-        class _ConcreteDLQEvent(DomainEvent):
-            event_type: str = "_ConcreteDLQEvent"
-            extra_data: str = ""
-
-        async with database.session_factory() as sess:
-            repo = SQLEventRepository(sess)
-            await repo.append(DomainEvent(event_type="test.a"), hash_value="h1", previous_hash="")
-            await repo.append(DomainEvent(event_type="test.b"), hash_value="h2", previous_hash="h1")
-            await sess.commit()
-            assert await repo.count() == 2
-            assert len(await repo.query(EventFilters(event_type="test.a"))) == 1
-
-            # DeadLetterService missing operations return False
-            mock_bus = AsyncMock()
-            svc = DeadLetterService(sess, mock_bus)
-            assert await svc.replay("missing") is False
-            assert await svc.delete("missing") is False
-            assert await svc.resolve("missing") is False
-
-            # Replay reconstructs concrete DomainEvent subclass, marks resolved, increments count
-            dl_row = DeadLetterEventModel(
-                event_id="dl-concrete-1",
-                event_type="_ConcreteDLQEvent",
-                data_json=json.dumps(
-                    {"extra_data": "payload_val", "event_type": "_ConcreteDLQEvent"}
-                ),
-                error="failure",
-                created_at=datetime.now(UTC),
-                resolved=0,
-                replay_count=0,
-            )
-            sess.add(dl_row)
-            await sess.commit()
-
-            assert await svc.replay("dl-concrete-1") is True
-            dispatched = mock_bus.publish.call_args[0][0]
-            assert isinstance(dispatched, _ConcreteDLQEvent)
-            assert dispatched.extra_data == "payload_val"
-            assert dl_row.resolved == 1 and dl_row.replay_count == 1
 
 
 # ── Settings persistence, hot-reload, log lifecycle & SemVer ────────────────

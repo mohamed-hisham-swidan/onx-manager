@@ -19,7 +19,6 @@ from sqlalchemy.ext.asyncio import (
 import app.modules.activity.infrastructure.models  # noqa: F401
 import app.modules.auth.infrastructure.models  # noqa: F401
 import app.modules.backup.infrastructure.models  # noqa: F401
-import app.modules.event_store.models  # noqa: F401
 import app.modules.exposure.infrastructure.models  # noqa: F401
 import app.modules.health.infrastructure.models  # noqa: F401
 import app.modules.monitoring.infrastructure.models  # noqa: F401
@@ -52,7 +51,6 @@ def _template_db_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
 @pytest_asyncio.fixture(autouse=True)
 async def _isolate_db_autouse(
     request: pytest.FixtureRequest,
-    _template_db_path: Path,
 ) -> AsyncGenerator[None, None]:
     old_engine = database._engine
     old_factory = database._session_factory
@@ -65,6 +63,7 @@ async def _isolate_db_autouse(
             database._session_factory = old_factory
         return
 
+    _template_db_path = request.getfixturevalue("_template_db_path")
     test_db = _template_db_path.parent / f"test_{os.getpid()}_{uuid.uuid4().hex}.db"
     shutil.copyfile(_template_db_path, test_db)
     engine = create_async_engine(f"sqlite+aiosqlite:///{test_db.as_posix()}", echo=False)

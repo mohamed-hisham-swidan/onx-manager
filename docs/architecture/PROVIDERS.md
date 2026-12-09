@@ -11,7 +11,6 @@ The server manager abstracts Minecraft runtime management behind the `ServerProv
 | Provider Class | Status | Target Environment | Process Isolation Model |
 |---|---|---|---|
 | **`DockerProvider`** | **Active local runtime** | Docker daemon | Hardened containers (`--cap-drop=ALL`, non-root `--user`, `--pids-limit=2048`), bridge networking, native and DooD deployments. |
-| `SSHProvider` | *Inactive; not registered or available as a deployment option* | Remote Linux (implementation only) | AsyncSSH remote sessions with remote `tmux` session management. |
 
 > **Docker-Only Runtime:** Legacy host-process providers (`LocalLinuxProvider` / tmux and `LocalWindowsProvider`) were removed; existing local servers migrate via Docker migration tooling (`backend/app/modules/server/application/services/docker_migration.py`).
 

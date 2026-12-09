@@ -1,9 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
   getPlatformInfo,
-  getPlatformIcon,
-  getPlatformLabel,
-  isKnownPlatform,
   platformProjectType,
 } from "./platforms";
 
@@ -35,16 +32,16 @@ const MARKETPLACE_LOADERS = [
 describe("platforms (single source of truth)", () => {
   it("knows every backend server-software key", () => {
     for (const key of BACKEND_SOFTWARE_KEYS) {
-      expect(isKnownPlatform(key), key).toBe(true);
-      expect(getPlatformLabel(key)).not.toBe("");
-      expect(getPlatformInfo(key).icon).not.toBe("");
-      expect(getPlatformInfo(key).color).toMatch(/^#[0-9a-f]{6}$/i);
+      const info = getPlatformInfo(key);
+      expect(info.label, key).not.toBe("");
+      expect(info.icon, key).not.toBe("download");
+      expect(info.color).toMatch(/^#[0-9a-f]{6}$/i);
     }
   });
 
   it("maps every marketplace loader to a real icon", () => {
     for (const key of MARKETPLACE_LOADERS) {
-      expect(getPlatformIcon(key), key).not.toBe("download");
+      expect(getPlatformInfo(key).icon, key).not.toBe("download");
     }
   });
 
@@ -58,8 +55,7 @@ describe("platforms (single source of truth)", () => {
   });
 
   it("falls back gracefully for unknown keys", () => {
-    expect(isKnownPlatform("minecraft")).toBe(false);
-    expect(getPlatformLabel("minecraft")).toBe("minecraft");
+    expect(getPlatformInfo("minecraft")).toMatchObject({ label: "minecraft", icon: "download" });
     expect(platformProjectType("unknown", "plugin")).toBe("plugin");
   });
 });

@@ -8,7 +8,7 @@ import os
 import subprocess
 import uuid
 from collections.abc import AsyncIterator
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -1662,3 +1662,60 @@ async def test_secrets_extract_replace_metadata_and_delete_e2e(
             headers=header,
         )
     ).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_cv20_merge_conflicts_persisted_in_matrix_json_and_response() -> None:
+    from app.api.v1.routers.modpacks_upgrades import _upgrade_to_response
+
+    now = datetime.now(UTC)
+    conflict_item = {
+        "path": "config/server.yml",
+        "key_path": "difficulty",
+        "reason": "both_modified",
+        "base": "normal",
+        "ours": "hard",
+        "theirs": "peaceful",
+    }
+    row = SimpleNamespace(
+        id="upg-c1",
+        server_id="srv1",
+        kind="server_upgrade",
+        mode="advanced",
+        status="needs_resolution",
+        source_mc="1.20.4",
+        target_mc="1.21.4",
+        source_loader_id="fabric",
+        source_loader_version="0.15.11",
+        target_loader_id="fabric",
+        target_loader_version="0.16.10",
+        target_lec_key=None,
+        upgrade_branch="upgrade-1.21.4",
+        operation_id=None,
+        journal_id=None,
+        previous_main_sha=None,
+        target_main_sha=None,
+        pre_upgrade_backup_id=None,
+        class_c_snapshot_id=None,
+        data_template_id=None,
+        plan_json=None,
+        matrix_json={
+            "branch_policy": {"source_branch": "main", "in_place": False, "targets_main": True},
+            "merge_conflicts": [conflict_item],
+            "health_gate_skipped": True,
+        },
+        manual_blockers_json=None,
+        pinned_until_confirm=False,
+        health_gate_passed=False,
+        error_code=None,
+        error_message=None,
+        confirmed_at=None,
+        rolled_back_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    resp = _upgrade_to_response(row)
+    assert resp.merge_conflicts == [conflict_item]
+    assert resp.matrix is not None and resp.matrix["merge_conflicts"] == [conflict_item]
+    # CV-13: health_gate_skipped yields health_gate_passed=None
+    assert resp.health_gate_passed is None

@@ -1,6 +1,7 @@
 import os
 import sqlite3
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -19,7 +20,7 @@ class ReleaseSelection(BaseModel):
 
 
 @router.get("")
-def status(_: dict = Depends(require_update_admin)) -> dict:
+def status(_: Annotated[dict, Depends(require_update_admin)]) -> dict:
     native = os.environ.get("ONX_NATIVE_ROOT")
     return {
         "current": f"v{get_app_version()}",
@@ -29,7 +30,7 @@ def status(_: dict = Depends(require_update_admin)) -> dict:
 
 
 @router.post("/preview")
-def preview(selection: ReleaseSelection, _: dict = Depends(require_update_admin)) -> dict:
+def preview(selection: ReleaseSelection, _: Annotated[dict, Depends(require_update_admin)]) -> dict:
     native = os.environ.get("ONX_NATIVE_ROOT")
     if not native:
         raise HTTPException(409, "Use manual release instructions for this deployment")

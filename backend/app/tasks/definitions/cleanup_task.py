@@ -48,14 +48,6 @@ async def run_cleanup_task(params: dict[str, Any]) -> dict[str, Any]:
             )
             counts["idempotency_keys_deleted"] = result.rowcount if result.rowcount != -1 else 0
 
-        if validated.get("cleanup_events", True):
-            cutoff = datetime.now(UTC) - timedelta(days=validated.get("event_retention_days", 90))
-            result = await session.execute(
-                text("DELETE FROM event_store WHERE created_at < :cutoff"),
-                {"cutoff": cutoff},
-            )
-            counts["events_deleted"] = result.rowcount if result.rowcount != -1 else 0
-
         if validated.get("cleanup_metrics", True):
             cutoff = datetime.now(UTC) - timedelta(days=validated.get("metrics_retention_days", 7))
             result = await session.execute(

@@ -11,9 +11,7 @@ import inspect
 import json
 import os
 import posixpath
-import shlex
 import sys
-import types
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -100,7 +98,6 @@ from app.modules.server.infrastructure.providers.docker import (
     resolve_dood_rcon_endpoint,
     resolve_host_mount_path,
 )
-from app.modules.server.infrastructure.providers.remote import SSHProvider
 from app.modules.versioning.infrastructure.branch_runtime_service import (
     build_branch_docker_create_args,
 )
@@ -1523,9 +1520,7 @@ class TestLocalToDockerAndProviderConformance:
         )
         assert ok is False and "privileged" in reason
 
-    async def test_provider_factory_ssh_quoting_and_exception_contract(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_provider_factory_and_exception_contract(self) -> None:
         factory = ProviderFactory()
         with pytest.raises(ValueError, match="No provider"):
             factory.get("missing")
@@ -1534,34 +1529,6 @@ class TestLocalToDockerAndProviderConformance:
         assert "docker" in types_list and "local" not in types_list
         assert isinstance(provider_factory.get("docker"), ServerProvider)
         assert isinstance(get_dynamic_local_ip(), str)
-
-        # SSH quoting preserves spaces & special chars
-        ssh = SSHProvider(host="10.0.0.1")
-        mock_conn = MagicMock(
-            run=AsyncMock(return_value=MagicMock(returncode=0, stdout="9999\n", stderr=""))
-        )
-        with (
-            patch.object(ssh, "_get_connection", AsyncMock(return_value=mock_conn)),
-            _fast_sleep(),
-        ):
-            res = await ssh.start(
-                server_id="ssh-1",
-                config={"server_dir": "/opt/mc/my 'srv'", "jar_path": "server.jar"},
-                launch_config=LaunchConfiguration(
-                    java_executable="/usr/bin/java",
-                    jvm_flags=('-Dmsg="hi world"',),
-                    startup_jar="server.jar",
-                ),
-            )
-        assert res.pid == 9999
-        parsed = shlex.split(mock_conn.run.call_args_list[1][0][0])
-        assert parsed[:2] == ["tmux", "new-session"]
-
-        mock_connect = AsyncMock(return_value=mock_conn)
-        fake_asyncssh = types.ModuleType("asyncssh")
-        fake_asyncssh.connect = mock_connect  # type: ignore[attr-defined]
-        monkeypatch.setitem(sys.modules, "asyncssh", fake_asyncssh)
-        assert await ssh._get_connection() is mock_conn
 
         # Operational failure raises ProviderError (subclass of MCSError)
         docker = DockerProvider()

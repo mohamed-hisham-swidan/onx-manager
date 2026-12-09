@@ -62,11 +62,6 @@ export function formatRamGb(mb: number): string {
   return `${roundTo1(Math.max(0, mb) / 1024).toFixed(1)} GB`;
 }
 
-/** Shared GB formatter used by both Dashboard and Servers surfaces. */
-export function formatMemoryGb(mb: number): string {
-  return formatRamGb(mb);
-}
-
 export function computeServerCounts(servers: ServerResponse[]): ServerStatusCounts {
   let onlineCount = 0;
   let offlineCount = 0;

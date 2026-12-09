@@ -12,7 +12,7 @@ interface RamStepperFieldProps {
   onChange: (val: number | "") => void;
 }
 
-export function RamStepperField({
+function RamStepperField({
   label,
   value,
   placeholder,

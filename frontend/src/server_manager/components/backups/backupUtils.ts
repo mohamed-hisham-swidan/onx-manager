@@ -134,20 +134,6 @@ export function formatShortDateTime(dateStr: string | null | undefined): string 
   }).format(d);
 }
 
-export interface SchedulePreset {
-  id: string;
-  label: string;
-  cron: string;
-}
-
-export const SCHEDULE_PRESETS: SchedulePreset[] = [
-  { id: "6h", label: "Every 6 hours", cron: "0 */6 * * *" },
-  { id: "daily_3am", label: "Daily at 3:00 AM", cron: "0 3 * * *" },
-  { id: "daily_midnight", label: "Daily at Midnight", cron: "0 0 * * *" },
-  { id: "weekly_sun", label: "Weekly (Sunday 3:00 AM)", cron: "0 3 * * sun" },
-  { id: "custom", label: "Custom Cron...", cron: "" },
-];
-
 export type ScheduleFrequency = "hourly" | "daily" | "weekly" | "monthly";
 
 export interface VisualCronSchedule {

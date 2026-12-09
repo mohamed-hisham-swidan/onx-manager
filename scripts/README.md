@@ -8,7 +8,7 @@ For end-user installation, use [Getting Started](../docs/getting-started.md). Th
 
 See the [Testing Guide](../docs/testing.md#quality-gates) for the six repository gates, scope and workflow coverage. `check-route-contract` compares route and dependency shape, not runtime authorization; see [Repository Contracts](../contracts/README.md).
 
-`scripts/reverify` and `scripts/reverify.ps1` run the six gates, backend tests and frontend checks locally. They do not reproduce the desktop, Docker, or platform CI jobs. `scripts/pre-push-check.sh` is a separate pre-push hygiene check. Shared orchestration consolidation and an offline docs-only PR gate are planned, not implemented.
+`scripts/reverify` and `scripts/reverify.ps1` run the same repository gates and dependency parity check as Linux and Windows CI, followed by local backend tests and frontend checks. They do not reproduce the desktop, Docker, or platform CI jobs. `scripts/pre-push-check.sh` is a separate pre-push hygiene check.
 
 ## Developer & Preflight Utilities
 

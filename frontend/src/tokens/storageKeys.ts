@@ -67,22 +67,6 @@ export const THEME_SKINS: ThemeSkinDefinition[] = [
   },
 ];
 
-export interface AccentPreset {
-  id: AccentColor;
-  name: string;
-  swatch: string;
-}
-
-export const ACCENT_PRESETS: AccentPreset[] = [
-  { id: "theme", name: "Default Theme", swatch: "transparent" },
-  { id: "blue", name: "Sky Blue", swatch: "rgb(37, 99, 235)" },
-  { id: "emerald", name: "Emerald", swatch: "rgb(5, 150, 105)" },
-  { id: "violet", name: "Violet", swatch: "rgb(124, 58, 237)" },
-  { id: "amber", name: "Amber", swatch: "rgb(217, 119, 6)" },
-  { id: "rose", name: "Rose", swatch: "rgb(225, 29, 72)" },
-  { id: "cyan", name: "Cyan", swatch: "rgb(8, 145, 178)" },
-];
-
 export function initPrePaintAttributes(): {
   mode: Theme;
   skin: Skin;

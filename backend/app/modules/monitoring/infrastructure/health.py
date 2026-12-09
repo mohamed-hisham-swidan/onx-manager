@@ -4,7 +4,6 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
 
 import structlog
 from sqlalchemy import text
@@ -36,12 +35,11 @@ class HealthCheckRegistry:
 
     async def run_all(self) -> dict[str, HealthResult]:
         results: dict[str, HealthResult] = {}
-        tasks = []
-        for name, check in self._checks.items():
-            tasks.append(self._run_one(name, check))
-
-        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-        for name, outcome in zip(self._checks.keys(), outcomes):
+        checks = self._checks.copy()
+        outcomes = await asyncio.gather(
+            *(self._run_one(check) for check in checks.values()), return_exceptions=True
+        )
+        for name, outcome in zip(checks, outcomes, strict=True):
             if isinstance(outcome, Exception):
                 results[name] = HealthResult(status="down", detail=str(outcome))
             else:
@@ -55,7 +53,6 @@ class HealthCheckRegistry:
 
     async def _run_one(
         self,
-        name: str,
         check: Callable[[], Awaitable[HealthResult]],
     ) -> HealthResult:
         start = time.monotonic()
@@ -93,18 +90,3 @@ async def check_disk() -> HealthResult:
     except Exception as e:
         return HealthResult(status="degraded", detail=str(e))
 
-
-async def check_dlq_depth(event_store: Any = None) -> HealthResult:
-    from app.modules.event_store.repository import SQLEventRepository
-
-    try:
-        async with database.session_factory() as session:
-            repo = SQLEventRepository(session)
-            count = await repo.get_dead_letter_count()
-            if count > 0:
-                return HealthResult(
-                    status="degraded", detail=f"{count} messages in dead letter queue"
-                )
-            return HealthResult(status="up", detail="No dead letters")
-    except Exception as e:
-        return HealthResult(status="degraded", detail=str(e))
