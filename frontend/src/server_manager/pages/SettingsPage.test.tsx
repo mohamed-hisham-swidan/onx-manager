@@ -38,6 +38,9 @@ const mockToast = vi.fn();
 const listBrowserSessions = vi.fn();
 const revokeOtherBrowserSessions = vi.fn();
 const getUpdate = vi.fn();
+const listLecEntries = vi.fn().mockResolvedValue([]);
+const getCacheUsage = vi.fn().mockResolvedValue({ loader_bytes: 0, modpack_bytes: 0, modpack_file_count: 0 });
+const gcLecEntries = vi.fn();
 
 vi.mock("@/server_manager/hooks/useSettings", () => ({
   useSettings: vi.fn(() => ({
@@ -89,7 +92,9 @@ vi.mock("@/services/api", () => ({
       source: "none",
       hint: null,
     }),
-    listLecEntries: vi.fn().mockResolvedValue([]),
+    listLecEntries,
+    getCacheUsage,
+    gcLecEntries,
   }),
 }));
 
@@ -348,6 +353,31 @@ describe("SettingsPage", () => {
 
     fireEvent.click(screen.getAllByRole("tab", { name: /API Keys/i })[0]);
     expect(await screen.findByText("Test API Key")).toBeInTheDocument();
+  });
+
+  it("identifies cached loader users and confirms deletion if a loader is in use", async () => {
+    const entry = {
+      loader_id: "fabric", mc_version: "1.21.1", loader_version: "0.16.0",
+      size_bytes: 1024, ready_on_disk: true,
+    };
+    listLecEntries.mockResolvedValueOnce([
+      { ...entry, lec_key: "fabric/1.21.1/0.16.0", used_by: [{ server_id: "srv-live", name: "Survival" }] },
+      { ...entry, lec_key: "fabric/1.21.1/0.16.1", used_by: [] },
+    ]);
+    getCacheUsage.mockResolvedValueOnce({ loader_bytes: 2048, modpack_bytes: 4096, modpack_file_count: 3 });
+    gcLecEntries.mockResolvedValue({ pruned_lec_keys: [], pruned_cas_digests: [], freed_bytes: 0 });
+    renderPage("/settings?tab=integrations");
+
+    expect(await screen.findByRole("link", { name: "Survival" })).toHaveAttribute("href", "/servers/srv-live");
+    expect(screen.getByText("Unused")).toBeVisible();
+    expect(await screen.findByText(/3 cached files/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Delete cached loader fabric/1.21.1/0.16.0" }));
+    const dialog = screen.getByRole("dialog", { name: "Delete cached loader?" });
+    expect(gcLecEntries).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete cached loader" }));
+    await waitFor(() => expect(gcLecEntries).toHaveBeenCalledWith({
+      scope: "loaders", min_age_days: 0, lec_key: "fabric/1.21.1/0.16.0", confirm_in_use: true,
+    }));
   });
 
   it("applies wider 2xl max-width classes on SettingsShell without changing xl laptop widths", () => {

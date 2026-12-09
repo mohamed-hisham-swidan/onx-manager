@@ -8,7 +8,6 @@ import type {
   DataTemplate,
   GitHubConnectionStatusResponse,
   PortSet,
-  RefreshStateResponse,
   ServerBranch,
 } from "@/server_manager/types";
 
@@ -19,7 +18,8 @@ export interface BranchCockpitTabProps {
   onSelectBranch: (branchName: string) => void;
   branchRuntime: BranchRuntimeStatus | null;
   liveChangesCount: number;
-  refreshState: RefreshStateResponse | null;
+  liveSha: string | null;
+  deploymentKnown: boolean;
   githubStatus: GitHubConnectionStatusResponse | null;
   dataTemplates: DataTemplate[];
   hasPendingSettings: boolean;
@@ -67,7 +67,8 @@ export function BranchCockpitTab({
   onSelectBranch,
   branchRuntime,
   liveChangesCount,
-  refreshState,
+  liveSha,
+  deploymentKnown,
   githubStatus,
   dataTemplates,
   hasPendingSettings,
@@ -123,7 +124,6 @@ export function BranchCockpitTab({
     (b) => b.name !== "main" && b.status === "archived",
   );
 
-  const liveSha = refreshState?.latest_journal?.target_main_sha || null;
   const mainHeadSha = mainBranch?.head_commit_id || null;
   const mainHasUndeployed = Boolean(
     liveSha && mainHeadSha && liveSha !== mainHeadSha,
@@ -143,7 +143,7 @@ export function BranchCockpitTab({
         <section
           data-testid="production-branch-card"
           aria-label="Production branch main"
-          className={`rounded-xl border bg-surface-card p-4 shadow-2xs space-y-3 transition-colors ${
+          className={`rounded-xl border bg-surface-card p-4 sm:p-5 shadow-2xs space-y-3 transition-colors ${
             selectedBranch === "main"
               ? "border-accent-primary/50"
               : "border-border-default"
@@ -194,26 +194,19 @@ export function BranchCockpitTab({
                   </span>
                 )}
               </div>
-              <p className="text-xs text-text-muted">
-                {mainHasUndeployed ? (
-                  <span className="text-status-warning font-medium">
-                    New merged commits on main are ready to deploy to the live server (Deployed Live SHA:{" "}
-                    <code className="font-mono">{liveSha ? liveSha.slice(0, 8) : "Unknown"}</code>).
-                  </span>
-                ) : liveSha ? (
-                  <span>
-                    Deployed Live SHA: <code className="font-mono text-text-primary">{liveSha.slice(0, 8)}</code>{" "}
-                    (in sync with main HEAD).
-                  </span>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-muted">
+                {liveSha ? (
+                  <span>Live: <code className="font-mono text-text-primary">{liveSha.slice(0, 8)}</code></span>
                 ) : (
-                  <span>
-                    Deployed Live SHA: <code className="font-mono text-text-secondary">Unknown</code>. Protected production baseline — create a working branch to test changes safely, then merge to main.
-                  </span>
+                  <span>{deploymentKnown ? "No deployment recorded" : "Deployment status unavailable"}</span>
                 )}
-              </p>
+                {mainHasUndeployed && (
+                  <span className="font-medium text-status-warning">Saved changes are ready to deploy.</span>
+                )}
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2.5">
               {canEdit && (
                 <button
                   type="button"
@@ -328,7 +321,7 @@ export function BranchCockpitTab({
                 <div
                   key={branch.name}
                   data-testid={`branch-card-${branch.name}`}
-                  className={`rounded-xl border bg-surface-card p-4 shadow-2xs space-y-3 transition-colors ${
+                  className={`rounded-xl border bg-surface-card p-4 sm:p-5 shadow-2xs space-y-4 transition-colors ${
                     isSelected
                       ? "border-accent-primary/60 ring-1 ring-accent-primary/20"
                       : "border-border-default hover:border-border-hover"
@@ -352,7 +345,7 @@ export function BranchCockpitTab({
                         </button>
                         {isSelected && (
                           <span className="rounded bg-accent-primary/15 border border-accent-primary/30 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-accent-primary">
-                            Active Context
+                            Selected
                           </span>
                         )}
                         <span
@@ -480,15 +473,15 @@ export function BranchCockpitTab({
                             </button>
                           </span>
                         ) : (
-                          <span>Ports auto-assign on sandbox start</span>
+                          <span>Ports assigned when the sandbox starts</span>
                         )}
                       </div>
                     </div>
                   </div>
 
                   {/* Action Bar */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border-subtle">
-                    <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-border-subtle">
+                    <div className="flex flex-wrap items-center gap-2">
                       {canEdit &&
                         (!isActive ? (
                           <button

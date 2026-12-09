@@ -63,8 +63,11 @@ export function CleanCacheModal({ open, onClose, onSuccess }: CleanCacheModalPro
     setIsPending(true);
     setError(null);
     try {
-      const result = await api.gcLecEntries({ min_age_days: minAgeDays });
-      await queryClient.invalidateQueries({ queryKey: queryKeys.p55.lecEntries() });
+      const result = await api.gcLecEntries({ min_age_days: minAgeDays, scope: "loaders" });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.p55.lecEntries() }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.p55.cacheUsage() }),
+      ]);
       toast(
         "success",
         "Cache cleaned",

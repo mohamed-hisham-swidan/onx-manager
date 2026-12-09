@@ -1,7 +1,9 @@
 import { useMemo, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Banner } from "@/components/ui/Banner";
-import { Button } from "@/components/ui/Button";
+import { Button, IconButton } from "@/components/ui/Button";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Icon } from "@/components/ui/Icon";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { ErrorState, Skeleton } from "@/components/ui/States";
@@ -12,6 +14,7 @@ import { useOperationStore } from "@/operations/stores/operationStore";
 import type {
   CurseForgeIntegrationStatusResponse,
   LecGcResponse,
+  LecEntryResponse,
   LecPrewarmResponse,
 } from "@/server_manager/types";
 import { useSettingsPermissions } from "./settingsModel";
@@ -213,6 +216,7 @@ function CurseForgeCard({ canWrite }: { canWrite: boolean }) {
 }
 
 function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
+  const queryClient = useQueryClient();
   const api = useMemo(() => createAuthenticatedApi(), []);
   const hasLecApi = typeof api.listLecEntries === "function";
 
@@ -226,17 +230,37 @@ function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
   const [cleanOpen, setCleanOpen] = useState(false);
   const [lastPrewarmOpId, setLastPrewarmOpId] = useState<string | null>(null);
   const [lastGcSummary, setLastGcSummary] = useState<string | null>(null);
+  const [inUseEntry, setInUseEntry] = useState<LecEntryResponse | null>(null);
+  const removeEntry = useMutation({
+    mutationFn: ({ entry, confirmed }: { entry: LecEntryResponse; confirmed: boolean }) =>
+      api.gcLecEntries({
+        scope: "loaders", min_age_days: 0, lec_key: entry.lec_key, confirm_in_use: confirmed,
+      }),
+    onSuccess: async (result) => {
+      setInUseEntry(null);
+      handleGcSuccess(result);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.p55.lecEntries() }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.p55.cacheUsage() }),
+      ]);
+    },
+    onError: (error) => {
+      toast("error", "Could not delete cached loader", errorMessage(error));
+      void queryClient.invalidateQueries({ queryKey: queryKeys.p55.lecEntries() });
+    },
+  });
 
   const entries = entriesQuery.data ?? [];
   const totalBytes = entries.reduce((sum, entry) => sum + (entry.size_bytes || 0), 0);
 
   const handlePrewarmSuccess = (res: LecPrewarmResponse) => {
     setLastPrewarmOpId(res.operation_id ?? null);
+    void queryClient.invalidateQueries({ queryKey: queryKeys.p55.cacheUsage() });
   };
 
   const handleGcSuccess = (res: LecGcResponse) => {
     setLastGcSummary(
-      `${res.pruned_lec_keys.length} cached loaders removed · ${res.pruned_cas_digests.length} unused files freed · ${formatBytes(res.freed_bytes)} freed`,
+      `${res.pruned_lec_keys.length} cached loaders removed · ${formatBytes(res.freed_bytes)} freed`,
     );
   };
 
@@ -281,7 +305,7 @@ function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
             disabled={!canWrite}
             onClick={() => setCleanOpen(true)}
           >
-            Clean Cache...
+            Clean Loader Cache…
           </Button>
         </div>
       </div>
@@ -329,6 +353,8 @@ function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
                 <th className="px-3 py-2 font-medium">Java</th>
                 <th className="px-3 py-2 font-medium">Size</th>
                 <th className="px-3 py-2 font-medium">Status</th>
+                <th className="px-3 py-2 font-medium">Used By</th>
+                <th className="px-3 py-2 font-medium"><span className="sr-only">Actions</span></th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border-subtle">
@@ -361,6 +387,32 @@ function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
                       </span>
                     )}
                   </td>
+                  <td className="px-3 py-2.5 text-xs">
+                    {entry.used_by.length > 0 ? (
+                      <ul className="space-y-0.5">
+                        {entry.used_by.map((server) => (
+                          <li key={server.server_id}>
+                            <Link className="text-text-accent hover:underline" to={`/servers/${encodeURIComponent(server.server_id)}`}>
+                              {server.name}
+                            </Link>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : <span className="rounded-full bg-surface-muted px-2 py-0.5 text-text-muted">Unused</span>}
+                  </td>
+                  <td className="px-3 py-2.5">
+                    <IconButton
+                      icon="trash"
+                      size="sm"
+                      aria-label={`Delete cached loader ${entry.lec_key}`}
+                      title="Delete cached loader"
+                      disabled={!canWrite || removeEntry.isPending}
+                      onClick={() => {
+                        if (entry.used_by.length > 0) setInUseEntry(entry);
+                        else removeEntry.mutate({ entry, confirmed: false });
+                      }}
+                    />
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -378,6 +430,70 @@ function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
         onClose={() => setCleanOpen(false)}
         onSuccess={handleGcSuccess}
       />
+      <ConfirmDialog
+        open={inUseEntry !== null}
+        title="Delete cached loader?"
+        description="Servers using this loader keep their existing files. ONX may need to download or rebuild the loader the next time it is needed."
+        confirmLabel="Delete cached loader"
+        isPending={removeEntry.isPending}
+        onCancel={() => setInUseEntry(null)}
+        onConfirm={() => {
+          if (inUseEntry) removeEntry.mutate({ entry: inUseEntry, confirmed: true });
+        }}
+      />
+    </section>
+  );
+}
+
+function ModpackFileCacheCard({ canWrite }: { canWrite: boolean }) {
+  const client = useQueryClient();
+  const [confirm, setConfirm] = useState(false);
+  const api = createAuthenticatedApi();
+  const usage = useQuery({
+    queryKey: queryKeys.p55.cacheUsage(),
+    queryFn: () => api.getCacheUsage(),
+  });
+  const clean = useMutation({
+    mutationFn: () => api.gcLecEntries({ scope: "modpacks", min_age_days: 7 }),
+    onSuccess: (result) => {
+      setConfirm(false);
+      toast("success", "Modpack cache cleaned",
+        `${result.pruned_cas_digests.length} cached files removed · ${formatBytes(result.freed_bytes)} freed`);
+      return client.invalidateQueries({ queryKey: queryKeys.p55.cacheUsage() });
+    },
+    onError: (error) => toast("error", "Modpack cache cleanup failed", errorMessage(error)),
+  });
+
+  return (
+    <section className="rounded-xl border border-border-subtle bg-surface-card p-5 space-y-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="space-y-1">
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-text-primary">
+            <Icon name="database" size={16} className="text-text-accent" />
+            Modpack File Cache
+          </h3>
+          <p className="text-xs text-text-muted">Shared downloads and files used by saved server versions.</p>
+        </div>
+        <Button size="sm" variant="secondary" icon="trash" disabled={!canWrite || !usage.data || clean.isPending} onClick={() => setConfirm(true)}>
+          Clean Modpack Cache
+        </Button>
+      </div>
+      {usage.data ? (
+        <p className="text-sm font-medium text-text-secondary">
+          {formatBytes(usage.data.modpack_bytes)} · {usage.data.modpack_file_count} cached files
+        </p>
+      ) : usage.isError ? (
+        <ErrorState title="Could not load cache usage" message={errorMessage(usage.error)} onRetry={() => usage.refetch()} />
+      ) : <Skeleton className="h-5 w-36" />}
+      <ConfirmDialog
+        open={confirm}
+        title="Clean Modpack Cache?"
+        description="Removes unreferenced cache files at least 7 days old. Live servers, saved versions, and local snapshots keep the files they reference."
+        confirmLabel="Clean Modpack Cache"
+        isPending={clean.isPending}
+        onConfirm={() => clean.mutate()}
+        onCancel={() => setConfirm(false)}
+      />
     </section>
   );
 }
@@ -391,7 +507,7 @@ export function ModpacksCacheTab() {
         <div>
           <h2 className="text-lg font-semibold text-text-primary">Modpacks &amp; Cache</h2>
           <p className="text-sm text-text-muted mt-0.5">
-            CurseForge API access and shared loader cache.
+            CurseForge access, cached loaders, and shared modpack files.
           </p>
         </div>
         {!canWriteSettings && (
@@ -404,6 +520,7 @@ export function ModpacksCacheTab() {
 
       <CurseForgeCard canWrite={canWriteSettings} />
       <LoaderCacheCard canWrite={canWriteSettings} />
+      <ModpackFileCacheCard canWrite={canWriteSettings} />
     </div>
   );
 }

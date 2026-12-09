@@ -712,17 +712,17 @@ function ServerVersioningPageInner() {
             <h1 className="text-2xl font-bold text-text-primary">
               Git &amp; Versioning
             </h1>
-            {(liveCommitSha || mainBranchObj?.head_commit_id) && (
+            {refreshState && (
               <span
                 data-testid="live-deployment-pill"
                 className="inline-flex items-center gap-1.5 rounded-full border border-border-default bg-surface-card px-2.5 py-0.5 font-mono text-[11px] text-text-secondary"
               >
-                <span className="h-1.5 w-1.5 rounded-full bg-status-success" />
-                Live:{" "}
-                {(liveCommitSha || mainBranchObj?.head_commit_id || "").slice(
-                  0,
-                  8,
-                )}
+                {liveCommitSha ? (
+                  <>
+                    <span className="h-1.5 w-1.5 rounded-full bg-status-success" />
+                    Live: {liveCommitSha.slice(0, 8)}
+                  </>
+                ) : "No deployment recorded"}
               </span>
             )}
             {githubStatus?.connected && (
@@ -1032,7 +1032,8 @@ function ServerVersioningPageInner() {
           onSelectBranch={selectBranch}
           branchRuntime={branchRuntime}
           liveChangesCount={liveChanges?.changes?.length ?? 0}
-          refreshState={refreshState}
+          liveSha={liveCommitSha}
+          deploymentKnown={refreshState != null}
           githubStatus={githubStatus}
           dataTemplates={dataTemplates}
           hasPendingSettings={Boolean(serverDetail?.pending_settings_branch)}
@@ -1150,6 +1151,8 @@ function ServerVersioningPageInner() {
           </div>
 
           <CommitTimeline
+            key={selectedBranch}
+            serverId={serverId}
             commits={commits}
             tags={tags}
             selectedBranch={selectedBranch}
@@ -1161,9 +1164,6 @@ function ServerVersioningPageInner() {
             canEdit={canEdit}
             isLoading={commitsQuery.isLoading}
             onTagCommit={(commitId) => setTagModalCommitId(commitId)}
-            onDiff={(from, to, parentIds) =>
-              setDiffParams({ from, to, parentIds })
-            }
             onRestoreToLive={(commit) =>
               setDeployModalTarget({ open: true, commit })
             }

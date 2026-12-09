@@ -5845,12 +5845,16 @@ class TestVersioningRemediation:
         assert m_legacy.server_type == "purpur" and m_legacy.to_dict()["server_type"] == "purpur"
 
         db_admin = {
-            "user_id": "u-sa",
-            "roles": ["server_admin"],
+            "user_id": "u-admin",
+            "roles": ["admin"],
             "permissions": ["server:read", "server:version:read"],
             "db_resolved": True,
         }
         assert "server:version:branch:bypass_protection" in _effective_commit_permissions(db_admin)
+        member = {**db_admin, "roles": ["server_admin"]}
+        assert _effective_commit_permissions(member) == member["permissions"]
+        api_key = {**db_admin, "auth_type": "api_key"}
+        assert _effective_commit_permissions(api_key) == api_key["permissions"]
 
         synthetic = {
             "user_id": "u-test",

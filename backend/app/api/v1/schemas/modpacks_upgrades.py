@@ -46,6 +46,11 @@ class CurseForgeIntegrationStatusResponse(BaseResponse):
     hint: str | None = None
 
 
+class CachedLoaderServer(BaseModel):
+    server_id: str
+    name: str
+
+
 class LecEntryResponse(BaseResponse):
     lec_key: str
     loader_id: str
@@ -60,6 +65,13 @@ class LecEntryResponse(BaseResponse):
     ready_on_disk: bool = False
     last_used_at: datetime | None = None
     updated_at: datetime | None = None
+    used_by: list[CachedLoaderServer] = Field(default_factory=list)
+
+
+class CacheUsageResponse(BaseResponse):
+    loader_bytes: int
+    modpack_bytes: int
+    modpack_file_count: int
 
 
 class LecPrewarmRequest(BaseModel):
@@ -116,6 +128,9 @@ class LecGcRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     min_age_days: int = Field(default=7, ge=0, le=3650)
+    scope: Literal["all", "loaders", "modpacks"] = "all"
+    lec_key: str | None = Field(default=None, min_length=3, max_length=256)
+    confirm_in_use: bool = Field(default=False, strict=True)
 
 
 class LecGcResponse(BaseResponse):

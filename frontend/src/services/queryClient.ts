@@ -166,6 +166,7 @@ export const queryKeys = {
     curseforgeIntegration: () =>
       ["settings", "integrations", "curseforge"] as const,
     lecEntries: () => ["lec", "entries"] as const,
+    cacheUsage: () => ["lec", "usage"] as const,
     serverSettings: (serverId: string) =>
       ["servers", "p55-settings", serverId] as const,
     upgrades: (serverId: string) =>
@@ -201,6 +202,7 @@ export async function invalidateServerMutationQueries(
     client.invalidateQueries({ queryKey: ["operations", "list"] }),
     client.invalidateQueries({ queryKey: queryKeys.p55.upgrades(serverId) }),
     client.invalidateQueries({ queryKey: queryKeys.p55.lecEntries() }),
+    client.invalidateQueries({ queryKey: queryKeys.p55.cacheUsage() }),
     client.invalidateQueries({ queryKey: queryKeys.activity.server(serverId) }),
     client.invalidateQueries({ queryKey: queryKeys.backups.all }),
   ];

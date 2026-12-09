@@ -204,8 +204,7 @@ export function GitHubSyncPanel({
           )}
         </div>
         <p className="text-xs text-text-muted">
-          Connect a private GitHub repository using a fine-grained PAT or
-          per-server Ed25519 deploy key for fetch-first 1:1 branch sync.
+          Connect a private GitHub repository with an access token or deploy key to sync branches.
         </p>
       </section>
     );

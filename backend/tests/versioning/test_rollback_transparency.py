@@ -543,7 +543,9 @@ class TestRefreshRouter:
         resp = SimpleNamespace(status_code=200)
         out = await versioning_router.post_refresh(
             SERVER_ID,
-            RefreshServerHttpRequest(target_main_sha=old_sha),
+            RefreshServerHttpRequest(
+                target_main_sha=old_sha, edit_selection={"preview_id": "a" * 64, "choices": {}}
+            ),
             bus,  # type: ignore[arg-type]
             {"user_id": "u1"},
             resp,  # type: ignore[arg-type]
@@ -605,7 +607,9 @@ class TestRefreshRouter:
 
         out = await versioning_router.post_refresh(
             SERVER_ID,
-            RefreshServerHttpRequest(target_main_sha=sha),
+            RefreshServerHttpRequest(
+                target_main_sha=sha, edit_selection={"preview_id": "a" * 64, "choices": {}}
+            ),
             _RolledBackBus(),  # type: ignore[arg-type]
             {"user_id": "u1"},
             SimpleNamespace(status_code=200),  # type: ignore[arg-type]
@@ -681,7 +685,10 @@ class TestRefreshRouter:
         out = await versioning_router.post_refresh(
             SERVER_ID,
             RefreshServerHttpRequest(
-                target_main_sha=sha, background=True, run_health_gate=False
+                target_main_sha=sha,
+                background=True,
+                run_health_gate=False,
+                edit_selection={"preview_id": "a" * 64, "choices": {}},
             ),
             _CapturingBus(),  # type: ignore[arg-type]
             {"user_id": "u1"},
@@ -726,7 +733,8 @@ class TestRefreshRouter:
         assert bus.commands[0].run_health_gate is True
 
     def test_background_flag_defaults_false_for_backward_compat(self) -> None:
-        assert RefreshServerHttpRequest().background is False
+        selection = {"preview_id": "a" * 64, "choices": {}}
+        assert RefreshServerHttpRequest(edit_selection=selection).background is False
         assert RollbackRefreshHttpRequest().background is False
         assert RollbackRefreshHttpRequest().run_health_gate is True
 

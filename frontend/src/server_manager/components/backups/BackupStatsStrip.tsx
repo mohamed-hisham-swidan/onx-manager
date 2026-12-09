@@ -1,4 +1,9 @@
 import { useMemo } from "react";
+import { Link } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
+import { createAuthenticatedApi } from "@/services/api";
+import { queryKeys } from "@/services/queryClient";
+import { useAuthPermissions } from "@/hooks/useAuthPermissions";
 import { formatBytes, formatDateTime, formatRelativeTime } from "@/server_manager/utils/format";
 import { resolveBackupServer } from "./backupUtils";
 import type { BackupResponse } from "@/types";
@@ -16,6 +21,12 @@ export function BackupStatsStrip({
   serversResolved,
   onFilterFailed,
 }: BackupStatsStripProps) {
+  const { canAccessGlobalSettings } = useAuthPermissions();
+  const cache = useQuery({
+    queryKey: queryKeys.p55.cacheUsage(),
+    queryFn: () => createAuthenticatedApi().getCacheUsage(),
+    enabled: canAccessGlobalSettings,
+  });
   const stats = useMemo(() => {
     const total = backups.length;
     let tier1Count = 0;
@@ -88,6 +99,17 @@ export function BackupStatsStrip({
             {stats.uniqueServerCount === 1 ? "server" : "servers"}
           </p>
         </div>
+        {canAccessGlobalSettings && (
+          <div className="mt-3 border-t border-border-subtle pt-2 text-xs text-text-muted">
+            <Link to="/settings?tab=integrations" className="text-text-accent hover:underline">
+              ONX cache storage
+            </Link>
+            {" · "}
+            {cache.data
+              ? formatBytes(cache.data.loader_bytes + cache.data.modpack_bytes)
+              : cache.isError ? "Unavailable" : "Loading…"}
+          </div>
+        )}
       </div>
 
       <div className="rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs flex flex-col justify-between">

@@ -441,12 +441,12 @@ describe("VersioningModals accessibility and migration contracts", () => {
 
       render(
         <CommitTimeline
+          serverId="srv-1"
           commits={[commit]}
           tags={[]}
           selectedBranch="main"
           isLoading={false}
           onTagCommit={vi.fn()}
-          onDiff={vi.fn()}
           onCreateBranchFromCommit={onCreateBranchFromCommit}
         />,
       );
@@ -454,6 +454,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
       expect(
         screen.queryByRole("button", { name: "Test in Sandbox" }),
       ).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: commit.message }));
       const createBtn = screen.getByRole("button", { name: "Create Branch Here" });
       expect(createBtn).toHaveAttribute(
         "title",

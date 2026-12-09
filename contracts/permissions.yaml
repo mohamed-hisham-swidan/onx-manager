@@ -449,6 +449,7 @@ route_permissions:
   "PUT /api/v1/settings/integrations/curseforge": {permission: "settings:write", status: enforced}
   "DELETE /api/v1/settings/integrations/curseforge": {permission: "settings:write", status: enforced}
   "GET /api/v1/lec/entries": {permission: "settings:read", status: enforced}
+  "GET /api/v1/lec/usage": {permission: "settings:read", status: enforced}
   "POST /api/v1/lec/prewarm": {permission: "settings:write", status: enforced}
   "POST /api/v1/lec/gc": {permission: "settings:write", status: enforced}
   "GET /api/v1/servers/{server_id}/p55-settings": {permission: "server.{id}.view", status: enforced}

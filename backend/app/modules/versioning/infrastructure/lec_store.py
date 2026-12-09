@@ -19,11 +19,11 @@ import shutil
 import stat
 import subprocess
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 try:
     import fcntl
@@ -35,6 +35,7 @@ from sqlalchemy import select
 from app.core.allowlist import open_safe_path_fd, validate_canonical_relpath
 from app.core.config import AppSettings
 from app.core.exceptions import (
+    ConflictError,
     InsufficientStorageError,
     LecMissingError,
     ValidationError,
@@ -720,21 +721,11 @@ class LecStore:
         cas_digests: set[str] = set()
         for path in lockfiles:
             try:
-                raw = path.read_bytes()
-            except OSError:
-                continue
-            lockfile = self._parse_lockfile_bytes(raw)
-            if lockfile is None:
+                lockfile = parse_lockfile(path.read_bytes())
+            except FileNotFoundError:
                 continue
             self._accumulate_refs(lockfile, lec_keys, cas_digests)
         return lec_keys, cas_digests
-
-    @staticmethod
-    def _parse_lockfile_bytes(raw: bytes) -> LockfileV21 | None:
-        try:
-            return parse_lockfile(raw)
-        except Exception:
-            return None
 
     @staticmethod
     def _accumulate_refs(
@@ -751,48 +742,80 @@ class LecStore:
             if _SHA256_RE.match(digest):
                 cas_digests.add(digest)
 
-    def _git_lockfiles(self) -> list[bytes]:
-        blobs: list[bytes] = []
-        repos_root = self._layout.repos
-        if not repos_root.is_dir():
-            return blobs
-        for repo in sorted(repos_root.iterdir()):
-            if not repo.is_dir() or repo.is_symlink():
-                continue
-            try:
-                refs = subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(repo),
-                        "for-each-ref",
-                        "--format=%(refname)",
-                        "refs/heads",
-                    ],
-                    check=False,
-                    capture_output=True,
-                    timeout=30,
+    def _git_lockfiles(self, repo: Path, *, history: bool = False) -> Iterator[bytes]:
+        git_dir = repo / "repo.git"
+        if not git_dir.is_dir() and not (repo / ".git").is_dir():
+            return
+        git = ["git", "--git-dir", str(git_dir)] if git_dir.is_dir() else ["git", "-C", str(repo)]
+        lockfile = "onx-jars.lock.json"
+        command = (
+            ["log", "--all", "--full-history", "--format=%H", "--", lockfile]
+            if history
+            else ["for-each-ref", "--format=%(objectname)", "refs/heads"]
+        )
+        refs = subprocess.run([*git, *command], check=True, capture_output=True, timeout=30)
+        for ref in refs.stdout.decode("ascii").splitlines():
+            tree = subprocess.run(
+                [*git, "ls-tree", ref, "--", lockfile],
+                check=True, capture_output=True, timeout=15,
+            )
+            if tree.stdout:
+                blob = subprocess.run(
+                    [*git, "show", f"{ref}:{lockfile}"],
+                    check=True, capture_output=True, timeout=15,
                 )
-            except (OSError, subprocess.SubprocessError):
+                yield blob.stdout
+
+    def loader_users(
+        self, servers: Iterable[tuple[str, str, str | None]]
+    ) -> dict[str, list[dict[str, str]]]:
+        users: dict[str, list[dict[str, str]]] = {}
+        for server_id, name, root in servers:
+            lockfiles = [self._layout.server_meta_dir(server_id) / "onx-jars.lock.json"]
+            if root:
+                lockfiles.extend(
+                    Path(root) / path for path in (
+                        "onx-jars.lock.json", ".onx-manager/onx-jars.lock.json"
+                    )
+                )
+            keys, digests = self._collect_lockfile_references(lockfiles)
+            for raw in self._git_lockfiles(self._layout.repo_dir(server_id)):
+                self._accumulate_refs(parse_lockfile(raw), keys, digests)
+            for key in keys:
+                users.setdefault(key, []).append({"server_id": server_id, "name": name})
+        return users
+
+    def _cas_blobs(self) -> Iterator[tuple[Path, os.stat_result]]:
+        root = self._layout.cas / "sha256"
+        if not root.is_dir() or root.is_symlink():
+            return
+        for prefix in root.iterdir():
+            if prefix.is_symlink() or not prefix.is_dir():
                 continue
-            if refs.returncode != 0:
-                continue
-            for ref in refs.stdout.decode("utf-8", "replace").splitlines():
-                ref = ref.strip()
-                if not ref:
+            for blob in prefix.iterdir():
+                if not _SHA256_RE.fullmatch(blob.name) or blob.name[:2] != prefix.name:
                     continue
                 try:
-                    blob = subprocess.run(
-                        ["git", "-C", str(repo), "show", f"{ref}:onx-jars.lock.json"],
-                        check=False,
-                        capture_output=True,
-                        timeout=30,
-                    )
-                except (OSError, subprocess.SubprocessError):
+                    metadata = blob.lstat()
+                except FileNotFoundError:
                     continue
-                if blob.returncode == 0 and blob.stdout:
-                    blobs.append(blob.stdout)
-        return blobs
+                if stat.S_ISREG(metadata.st_mode):
+                    yield blob, metadata
+
+    def cache_usage(self) -> tuple[int, int, int]:
+        loader_bytes = 0
+        for _key, entry in self._iter_lec_entry_dirs():
+            for directory, _, files in os.walk(entry):
+                for name in files:
+                    with contextlib.suppress(FileNotFoundError):
+                        metadata = (Path(directory) / name).lstat()
+                        if stat.S_ISREG(metadata.st_mode):
+                            loader_bytes += metadata.st_size
+        cas_bytes = cas_files = 0
+        for _, metadata in self._cas_blobs():
+            cas_bytes += metadata.st_size
+            cas_files += 1
+        return loader_bytes, cas_bytes, cas_files
 
     def _iter_lec_entry_dirs(self) -> list[tuple[str, Path]]:
         entries: list[tuple[str, Path]] = []
@@ -827,8 +850,13 @@ class LecStore:
                 break
             parent = parent.parent
 
-    def _collect_all_references(self, settings: AppSettings) -> tuple[set[str], set[str]]:
+    def _collect_all_references(
+        self, settings: AppSettings, server_roots: Iterable[str], *, include_cas: bool
+    ) -> tuple[set[str], set[str]]:
         lockfiles: list[Path] = []
+        for root in server_roots:
+            for path in ("onx-jars.lock.json", ".onx-manager/onx-jars.lock.json"):
+                lockfiles.append(Path(root) / path)
         server_meta = self._layout.server_meta
         if server_meta.is_dir():
             lockfiles.extend(sorted(server_meta.glob("*/onx-jars.lock.json")))
@@ -837,10 +865,19 @@ class LecStore:
             lockfiles.extend(sorted(servers_dir.glob("*/.onx-manager/onx-jars.lock.json")))
             lockfiles.extend(sorted(servers_dir.glob("*/onx-jars.lock.json")))
         lec_keys, cas_digests = self._collect_lockfile_references(lockfiles)
-        for raw in self._git_lockfiles():
-            lockfile = self._parse_lockfile_bytes(raw)
-            if lockfile is not None:
-                self._accumulate_refs(lockfile, lec_keys, cas_digests)
+        if self._layout.repos.is_dir():
+            for repo in self._layout.repos.iterdir():
+                if repo.is_dir() and not repo.is_symlink():
+                    for raw in self._git_lockfiles(repo, history=include_cas):
+                        self._accumulate_refs(parse_lockfile(raw), lec_keys, cas_digests)
+        if include_cas:
+            from app.modules.backup.infrastructure.tier1_snapshot import collect_tier1_gc_roots
+
+            snapshots = Path(settings.backup_storage_path) / "tier1"
+            if snapshots.is_dir():
+                for server_dir in snapshots.iterdir():
+                    if server_dir.is_dir() and not server_dir.is_symlink():
+                        cas_digests.update(collect_tier1_gc_roots(server_dir))
         return lec_keys, cas_digests
 
     async def gc_unused_caches(
@@ -850,11 +887,23 @@ class LecStore:
         session: Any | None = None,
         now: datetime | None = None,
         settings: AppSettings | None = None,
+        scope: Literal["all", "loaders", "modpacks"] = "all",
+        lec_key: str | None = None,
+        confirm_in_use: bool = False,
+        server_roots: Iterable[str] = (),
     ) -> CacheGcReport:
         active_settings = settings or self._settings or AppSettings()
         current = now or _utc_now()
         cutoff = current - timedelta(days=min_age_days)
-        referenced_lec_keys, referenced_cas = self._collect_all_references(active_settings)
+        cas_cutoff = min(cutoff, current - timedelta(days=DEFAULT_GC_MIN_AGE_DAYS))
+        referenced_lec_keys, referenced_cas = await asyncio.to_thread(
+            self._collect_all_references, active_settings, server_roots,
+            include_cas=scope != "loaders",
+        )
+        if lec_key is not None:
+            parse_lec_key(lec_key)
+            if lec_key in referenced_lec_keys and not confirm_in_use:
+                raise ConflictError("This cached loader is still referenced by a server or branch.")
 
         rows: dict[str, LoaderEnvCacheEntryModel] = {}
         if session is not None:
@@ -866,8 +915,11 @@ class LecStore:
 
         pruned_lec: list[str] = []
         freed = 0
-        for norm, entry in self._iter_lec_entry_dirs():
-            if norm in referenced_lec_keys:
+        entries = self._iter_lec_entry_dirs() if scope != "modpacks" else []
+        for norm, entry in entries:
+            if lec_key is not None and norm != lec_key:
+                continue
+            if norm in referenced_lec_keys and not (lec_key == norm and confirm_in_use):
                 continue
             row = rows.get(norm)
             last_used: datetime | None = None
@@ -889,37 +941,33 @@ class LecStore:
                     except OSError:
                         stamp = current.timestamp()
                 last_used = datetime.fromtimestamp(stamp, tz=UTC)
-            if last_used > cutoff:
+            if lec_key is None and last_used > cutoff:
                 continue
-            freed += _remove_tree(entry)
-            self._prune_empty_lec_parents(entry)
+            with self._key_lock(norm):
+                freed += _remove_tree(entry)
+                if entry.exists():
+                    raise ConflictError("Could not remove all files for this cached loader.")
+                self._prune_empty_lec_parents(entry)
             pruned_lec.append(norm)
             if session is not None and row is not None:
                 await session.delete(row)
+        if session is not None and lec_key is not None and not pruned_lec:
+            row = rows.get(lec_key)
+            if row is not None and not self.entry_dir(lec_key).exists():
+                await session.delete(row)
+                pruned_lec.append(lec_key)
 
         pruned_cas: list[str] = []
-        sha_root = self._layout.cas / "sha256"
-        if sha_root.is_dir():
-            for prefix in sorted(sha_root.iterdir()):
-                if not prefix.is_dir() or prefix.is_symlink():
+        if scope != "loaders":
+            for blob, metadata in self._cas_blobs():
+                if blob.name in referenced_cas or metadata.st_nlink > 1:
                     continue
-                for blob in sorted(prefix.iterdir()):
-                    if blob.is_symlink() or not blob.is_file():
-                        continue
-                    digest = blob.name
-                    if not _SHA256_RE.match(digest) or digest in referenced_cas:
-                        continue
-                    try:
-                        mtime = blob.lstat().st_mtime
-                    except OSError:
-                        continue
-                    if datetime.fromtimestamp(mtime, tz=UTC) > cutoff:
-                        continue
-                    size = blob.lstat().st_size
-                    with contextlib.suppress(OSError):
-                        blob.unlink()
-                        freed += size
-                        pruned_cas.append(digest)
+                if datetime.fromtimestamp(metadata.st_mtime, tz=UTC) > cas_cutoff:
+                    continue
+                with contextlib.suppress(FileNotFoundError):
+                    blob.unlink()
+                    freed += metadata.st_size
+                    pruned_cas.append(blob.name)
 
         if session is not None:
             await session.flush()

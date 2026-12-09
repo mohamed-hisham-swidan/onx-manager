@@ -198,6 +198,8 @@ For token-based setup, see [where to retrieve the setup token](../DEPLOYMENT.md#
 - **Lifecycle wizards**: Change Version and Install Modpack share `LifecycleWizardModal` on top of `<Modal>`. `<ModpackSourcePicker>` is shared by Install Modpack and Create Server for Modrinth browsing and local archive drops.
 - **Add-on uploads**: Use **Upload .jar** or drop files anywhere in the window while the Mods or Plugins page is active. On supported servers, dropping a modpack archive opens the install wizard for review.
 - **Server deletion**: Deleting a server removes its live data. Existing backups and saved world snapshots are kept unless explicitly selected for deletion.
+- **Cache storage**: Backups shows the combined loader and modpack cache footprint for panel administrators. Open **Settings → Modpacks & Cache** for loader usage and cleanup.
+- **Git history**: Expand a snapshot in **Snapshots & Rollback** to compare changes and find its actions. The header and main branch card show the same deployed revision rather than the newest saved commit.
 - **Responsive**: Fleet and contextual server navigation replace one another. Desktop fleet navigation resizes, but the current `AppShell` custom property can leave the main inset stale; mobile has an off-canvas sidebar.
 - **Theme**: See the stored preferences and first-paint behavior above.
 

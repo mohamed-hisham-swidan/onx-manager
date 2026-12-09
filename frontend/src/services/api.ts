@@ -126,6 +126,7 @@ import type {
   RotateGitHubCredentialsRequest,
   RunIsolatedTestRequest,
   ApplyUpgradeRequest,
+  CacheUsageResponse,
   CurseForgeIntegrationKeySetRequest,
   CurseForgeIntegrationStatusResponse,
   LecEntryResponse,
@@ -1589,6 +1590,8 @@ export function createApiClient(
     // Host Loader Environment Cache
     listLecEntries: () =>
       request<LecEntryResponse[]>("/api/v1/lec/entries"),
+    getCacheUsage: () =>
+      request<CacheUsageResponse>("/api/v1/lec/usage"),
     prewarmLecEntry: (body: LecPrewarmRequest) =>
       request<LecPrewarmResponse>("/api/v1/lec/prewarm", {
         method: "POST",

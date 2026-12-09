@@ -452,6 +452,15 @@ export function BackupListPage() {
         </button>
       </div>
 
+      {activeTab !== "schedules" && !backupsQuery.isLoading && !backupsQuery.error && (
+        <BackupStatsStrip
+          backups={serverScopedBackups ?? []}
+          serverMap={serverMap}
+          serversResolved={serversResolved}
+          onFilterFailed={handleFilterFailed}
+        />
+      )}
+
       {activeTab === "schedules" ? (
         <BackupSchedulesTab
           servers={serverList}
@@ -493,13 +502,6 @@ export function BackupListPage() {
         />
       ) : (
         <>
-          <BackupStatsStrip
-            backups={serverScopedBackups ?? []}
-            serverMap={serverMap}
-            serversResolved={serversResolved}
-            onFilterFailed={handleFilterFailed}
-          />
-
           {/* Filter Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2.5 flex-1">

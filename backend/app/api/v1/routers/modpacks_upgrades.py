@@ -32,6 +32,8 @@ from app.api.deps import (
 from app.api.v1.routers.versioning import get_branch_runtime_service
 from app.api.v1.schemas.modpacks_upgrades import (
     ApplyUpgradeRequest,
+    CachedLoaderServer,
+    CacheUsageResponse,
     LecEntryResponse,
     LecGcRequest,
     LecGcResponse,
@@ -87,6 +89,7 @@ from app.modules.operations.application.services.operation_service import (
 from app.modules.operations.domain.aggregate import Operation
 from app.modules.operations.domain.enums import OperationStatus, OperationType
 from app.modules.operations.domain.exceptions import OperationTerminalConflictError
+from app.modules.operations.infrastructure.models import OperationModel
 from app.modules.plugin.application.commands.reconcile_plugins import reconcile_server_plugins
 from app.modules.plugin.infrastructure.jar_metadata_parser import parse_jar_metadata
 from app.modules.server.infrastructure.models import ServerModel
@@ -2481,6 +2484,26 @@ async def list_lec_entries(
             select(LoaderEnvCacheEntryModel).order_by(LoaderEnvCacheEntryModel.lec_key)
         )
         rows = list(result.scalars().all())
+        servers = await session.execute(
+            select(
+                ServerModel.id,
+                ServerModel.name,
+                ServerModel.root_path,
+                ServerModel.working_directory,
+            ).order_by(
+                ServerModel.name, ServerModel.id
+            )
+        )
+        server_rows = [
+            (
+                row.id,
+                row.name,
+                str(Path(row.root_path) / (row.working_directory or "."))
+                if row.root_path else None,
+            )
+            for row in servers
+        ]
+    users_by_key = await asyncio.to_thread(lec_store.loader_users, server_rows)
 
     entries: dict[str, LecEntryResponse] = {}
     for row in rows:
@@ -2526,7 +2549,25 @@ async def list_lec_entries(
             updated_at=None,
         )
 
+    for key, servers_for_key in users_by_key.items():
+        if key in entries:
+            entries[key].used_by = [CachedLoaderServer(**server) for server in servers_for_key]
     return [entries[k] for k in sorted(entries)]
+
+
+@lec_router.get("/usage", response_model=CacheUsageResponse)
+async def get_cache_usage(
+    lec_store: Annotated[LecStore, Depends(get_lec_store)],
+    _current_user: Annotated[dict, Depends(require_admin_or_owner("settings:read"))],
+) -> CacheUsageResponse:
+    loader_bytes, modpack_bytes, modpack_file_count = await asyncio.to_thread(
+        lec_store.cache_usage
+    )
+    return CacheUsageResponse(
+        loader_bytes=loader_bytes,
+        modpack_bytes=modpack_bytes,
+        modpack_file_count=modpack_file_count,
+    )
 
 
 @lec_router.post("/prewarm", response_model=LecPrewarmResponse, status_code=201)
@@ -2638,11 +2679,35 @@ async def gc_lec_cache(
     body: LecGcRequest | None = None,
 ) -> LecGcResponse:
     req = body or LecGcRequest()
+    if req.lec_key is not None and req.scope != "loaders":
+        raise ValidationError("Select the loader cache when removing one loader.", field="scope")
+    if req.confirm_in_use and req.lec_key is None:
+        raise ValidationError("Confirmation applies to one cached loader only.", field="lec_key")
     async with database.session_factory() as session:
+        active_operation = await session.scalar(
+            select(OperationModel.id).where(
+                OperationModel.status.in_((
+                    OperationStatus.QUEUED,
+                    OperationStatus.PREPARING,
+                    OperationStatus.RUNNING,
+                    OperationStatus.CANCEL_REQUESTED,
+                ))
+            ).limit(1)
+        )
+        if active_operation is not None:
+            raise ConflictError("Wait for active operations to finish before cleaning caches.")
+        roots = await session.execute(
+            select(ServerModel.root_path, ServerModel.working_directory)
+            .where(ServerModel.root_path.is_not(None))
+        )
         report = await lec_store.gc_unused_caches(
-            min_age_days=req.min_age_days,
+            min_age_days=0 if req.lec_key else req.min_age_days,
             session=session,
             settings=AppSettings(),
+            scope=req.scope,
+            lec_key=req.lec_key,
+            confirm_in_use=req.confirm_in_use,
+            server_roots=[str(Path(root) / (workdir or ".")) for root, workdir in roots if root],
         )
         await session.commit()
     return LecGcResponse(

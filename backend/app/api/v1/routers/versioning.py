@@ -1590,22 +1590,24 @@ async def get_refresh_state(
         if deployed is not None and deployed.target_main_sha:
             live_commit_sha = deployed.target_main_sha
     if live_commit_sha is None and latest is None:
-        # No journal at all: the only truth available is main's head.
+        # Before the first deployment, only the initial snapshot represents the live tree.
         with contextlib.suppress(Exception):
             import subprocess as _sp
 
             repo_git = _rhl().repo_dir(server_id) / "repo.git"
             if repo_git.is_dir():
-                head = await asyncio.to_thread(
+                baseline = await asyncio.to_thread(
                     _sp.run,
-                    ["git", "--git-dir", str(repo_git), "rev-parse", "--verify", "--quiet",
-                     "refs/heads/main^{commit}"],
+                    [
+                        "git", "--git-dir", str(repo_git), "rev-list", "--first-parent",
+                        "--max-parents=0", "refs/heads/main",
+                    ],
                     capture_output=True,
                     text=True,
                     timeout=15,
                 )
-                if head.returncode == 0 and head.stdout.strip():
-                    live_commit_sha = head.stdout.strip()
+                if baseline.returncode == 0 and baseline.stdout.strip():
+                    live_commit_sha = baseline.stdout.strip()
     return RefreshStateResponse(
         server_id=server_id,
         active_journal=active_s,

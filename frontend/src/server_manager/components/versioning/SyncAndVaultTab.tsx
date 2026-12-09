@@ -185,17 +185,17 @@ export function SyncAndVaultTab({
             <div className="flex items-center gap-2">
               <Icon name="restart" size={16} className="text-accent-primary" />
               <h2 className="text-sm font-bold text-text-primary">
-                Undo &amp; Backup Retention Policy
+                Keep Previous Server Files
               </h2>
             </div>
             {settings?.previous_tree_retention && (
-              <span className="rounded-full border border-border-default bg-surface-elevated px-2 py-0.5 font-mono text-[11px] text-text-secondary">
-                {settings.previous_tree_retention}
+              <span className="rounded-full border border-border-default bg-surface-elevated px-2 py-0.5 text-[11px] text-text-secondary">
+                {RETENTION_POLICY_OPTIONS.find((option) => option.value === settings.previous_tree_retention)?.label ?? "Custom retention"}
               </span>
             )}
           </div>
           <p className="text-xs text-text-muted">
-            Controls how long previous live server files are retained after deploying or restoring a snapshot so you can undo if needed.
+            Choose how long to keep the previous server files for rollback after a deployment or restore.
           </p>
 
           <div className="space-y-2">
@@ -343,12 +343,12 @@ export function SyncAndVaultTab({
             </h2>
           </div>
 
-          <div className="flex items-center gap-1 rounded-lg border border-border-subtle bg-surface-page p-1">
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-border-subtle bg-surface-page p-1">
             {(
               [
                 ["snapshots", `Live Data Snapshots (${snapshots.length})`],
-                ["dynamic", `Live Runtime Files (${dynamicEntries.length})`],
-                ["secrets", `Secret Vault (${secrets.length})`],
+                ["dynamic", `Live-only Files (${dynamicEntries.length})`],
+                ["secrets", `Saved Secrets (${secrets.length})`],
               ] as const
             ).map(([key, label]) => (
               <button
@@ -512,7 +512,7 @@ export function SyncAndVaultTab({
           <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
             {dynamicEntries.length === 0 ? (
               <div className="rounded-lg border border-dashed border-border-default bg-surface-page p-4 text-xs text-text-muted">
-                No runtime-excluded config files detected.
+                No files are excluded from Git tracking.
               </div>
             ) : (
               dynamicEntries.map((entry) => (
@@ -525,7 +525,7 @@ export function SyncAndVaultTab({
                       {entry.relpath}
                     </div>
                     <div className="text-[11px] text-text-muted">
-                      Promoted {formatDateTime(entry.promoted_at)}
+                      Excluded from Git {formatDateTime(entry.promoted_at)}
                       {entry.main_commit_sha
                         ? ` · Baseline ${entry.main_commit_sha.slice(0, 8)}`
                         : ""}
@@ -538,7 +538,7 @@ export function SyncAndVaultTab({
                       onClick={() => {
                         setPendingVaultAction({
                           title: "Reset File to Git Tracking?",
-                          description: `Reset "${entry.relpath}" back to Git tracking from main? Local runtime-only overrides on this file will be overwritten.`,
+                          description: `Replace the live copy of "${entry.relpath}" with the version saved on main and resume tracking it in Git?`,
                           confirmLabel: "Reset to Git",
                           variant: "warning",
                           run: async () => {
@@ -550,7 +550,7 @@ export function SyncAndVaultTab({
                       }}
                       className="rounded border border-border-default bg-surface-card px-2.5 py-1 text-xs text-text-primary hover:bg-surface-hover cursor-pointer shrink-0"
                     >
-                      Track in Git (from main)
+                      Restore Tracking
                     </button>
                   )}
                 </div>

@@ -17,6 +17,7 @@ interface CommitDiffModalProps {
   toCommitId: string;
   parentCommitIds?: string[];
   headCommitId?: string | null;
+  inline?: boolean;
 }
 
 export function CommitDiffModal({
@@ -27,6 +28,7 @@ export function CommitDiffModal({
   toCommitId,
   parentCommitIds,
   headCommitId,
+  inline = false,
 }: CommitDiffModalProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
   const [activeFrom, setActiveFrom] = useState(fromCommitId);
@@ -108,35 +110,14 @@ export function CommitDiffModal({
   const isComparingToHead = Boolean(headCommitId && activeTo === headCommitId && activeFrom === toCommitId);
   const hasMultipleParents = Boolean(parentCommitIds && parentCommitIds.length > 1);
 
-  return (
-    <Modal
-      open={isOpen}
-      onClose={onClose}
-      title="Commit Diff Inspector"
-      description={
-        <span className="font-mono">
-          <span className="text-accent-primary font-bold">{activeFrom.slice(0, 8)}</span>
-          {" → "}
-          <span className="text-status-success font-bold">{activeTo.slice(0, 8)}</span>
-        </span>
-      }
-      size="2xl"
-      bodyClassName="flex flex-col overflow-hidden"
-      closeOnBackdrop={true}
-      closeOnEscape={true}
-      closeButtonAriaLabel="Close modal"
-      footer={
-        <div className="flex items-center justify-end">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary bg-surface-muted hover:bg-surface-hover border border-border-default rounded-lg transition-colors cursor-pointer"
-          >
-            Close
-          </button>
-        </div>
-      }
-    >
+  const comparison = (
+    <span className="font-mono">
+      <span className="text-accent-primary font-bold">{activeFrom.slice(0, 8)}</span>
+      {" → "}
+      <span className="text-status-success font-bold">{activeTo.slice(0, 8)}</span>
+    </span>
+  );
+  const content = (
       <div className="space-y-4 flex flex-1 flex-col min-h-0">
         {(hasMultipleParents || (headCommitId && headCommitId !== toCommitId)) && (
           <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border-subtle bg-surface-page p-2 text-xs">
@@ -520,6 +501,35 @@ export function CommitDiffModal({
         </div>
 
       </div>
+  );
+
+  return inline ? (
+    <div className="min-w-0 space-y-3 rounded-lg border border-border-subtle bg-surface-page p-3">
+      <p className="text-xs text-text-muted">Changes: {comparison}</p>
+      {content}
+    </div>
+  ) : (
+    <Modal
+      open={isOpen}
+      onClose={onClose}
+      title="Commit Diff Inspector"
+      description={comparison}
+      size="2xl"
+      bodyClassName="flex flex-col overflow-hidden"
+      closeButtonAriaLabel="Close modal"
+      footer={
+        <div className="flex justify-end">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border border-border-default bg-surface-muted px-4 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary cursor-pointer"
+          >
+            Close
+          </button>
+        </div>
+      }
+    >
+      {content}
     </Modal>
   );
 }

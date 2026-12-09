@@ -98,6 +98,9 @@ def _sanitize_value(value: Any, *, depth: int = 0) -> Any:
         for k, v in value.items():
             k_str = str(k)
             k_low = k_str.lower()
+            if k_str == "needs_reauth" and type(v) is bool:
+                sanitized[k_str] = v
+                continue
             if k_low in _FORBIDDEN_VALIDATION_DETAIL_KEYS or _is_sensitive_name(k_str):
                 continue
             sanitized[k_str] = _sanitize_value(v, depth=depth + 1)

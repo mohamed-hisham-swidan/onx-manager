@@ -1374,6 +1374,13 @@ export interface LecEntryResponse {
   ready_on_disk: boolean;
   last_used_at: string | null;
   updated_at: string | null;
+  used_by: { server_id: string; name: string }[];
+}
+
+export interface CacheUsageResponse {
+  loader_bytes: number;
+  modpack_bytes: number;
+  modpack_file_count: number;
 }
 
 export interface LecPrewarmRequest {
@@ -1397,6 +1404,9 @@ export interface LecPrewarmResponse {
 
 export interface LecGcRequest {
   min_age_days: number;
+  scope?: "all" | "loaders" | "modpacks";
+  lec_key?: string;
+  confirm_in_use?: boolean;
 }
 
 export interface LecGcResponse {

@@ -5121,11 +5121,21 @@ class TestUpgradeOrchestration:
             server_id, server_root, "upgrade-1.21.4", start_point="main"
         )
 
+        async def download_fabric(
+            url: str, cas: ArtifactCas, **_kwargs: Any
+        ) -> VerifiedDownloadResult:
+            assert url == "https://meta.fabricmc.net/v2/versions/loader/1.21.4/0.16.0/1.0.1/server/jar"
+            payload = b"fabric server launcher"
+            sha256, sha512, sha1 = _hashes(payload)
+            cas.put_bytes(payload)
+            return VerifiedDownloadResult(sha256, sha512, sha1, len(payload), url, 0)
+
         svc = ModpackUpgradeService(
             upgrade_env.layout,
             upgrade_env.async_factory,
             modrinth_client=_FakeModrinth(),  # type: ignore[arg-type]
             upgrade_repo=SQLServerUpgradeRepository(upgrade_env.async_factory),
+            download_to_cas=download_fabric,
         )
         upgrade, matrix = await svc.plan_upgrade(
             server_id,
@@ -6143,6 +6153,7 @@ class TestModpackUpgradeApi:
             assert "mod-a.jar" not in filenames
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("offline_addon_catalog")
     async def test_advanced_mode_modpack_b_over_modpack_a_prunes_branch_and_live_refresh(
         self, p55_api: Any
     ) -> None:
@@ -6341,13 +6352,23 @@ class TestModpackUpgradeApi:
                 result = await refresh_svc.refresh(req, health_gate=_PassHealth())
                 return CommandResult(success=True, data=result)
 
+        from app.modules.versioning.application.edit_preview import (
+            EditSelection,
+            preview_server_edit,
+        )
+
         with patch(
             "app.core.host_state.resolve_host_state_layout",
             return_value=api.layout,
         ):
+            preview = await preview_server_edit(api.layout, ADV_SERVER_ID, "deploy", None)
+            selection = EditSelection(
+                preview_id=preview.preview_id,
+                choices={row.path: "saved" for row in preview.entries if row.action == "conflict"},
+            )
             refresh_resp = await versioning_router.post_refresh(
                 server_id=ADV_SERVER_ID,
-                body=RefreshServerHttpRequest(),
+                body=RefreshServerHttpRequest(edit_selection=selection),
                 command_bus=_CapturingBus(),  # type: ignore[arg-type]
                 _current_user={"id": "tester"},
             )
@@ -6505,8 +6526,7 @@ class TestModpackUpgradeApi:
             raise DownloadError("https://api.modrinth.com/v2/version_files", 503)
 
         monkeypatch.setattr(
-            "app.modules.plugin.infrastructure.providers.modrinth.ModrinthProvider.classify_client_only_jars_by_sha512",
-            lambda _self, h: _failing_classify(h),
+            api.fake_modrinth, "classify_client_only_jars_by_sha512", _failing_classify
         )
         mrpack = _make_mrpack_bytes(files=files_spec)
         inspect_res = await api.client.post(
@@ -7634,6 +7654,59 @@ class TestModpackUpgradeApi:
         assert gc_res.status_code == 200
         assert "paper/1.20.4/499" in gc_res.json()["pruned_lec_keys"]
 
+        loader = pre_sync.json()["lec_key"]
+        keep = api.cas.put_bytes(b"referenced mod")
+        discard = api.cas.put_bytes(b"unreferenced mod")
+        old = (datetime.now(UTC) - timedelta(days=8)).timestamp()
+        for digest in (keep, discard):
+            os.utime(api.cas.blob_path(digest), (old, old))
+        LockfileService(api.layout).write(
+            SIMPLE_SERVER_ID,
+            LockfileV21(
+                format=2,
+                mc="1.20.4",
+                loader=LoaderRef(id="fabric", version="0.16.0"),
+                lec=LecRef(key=loader),
+                base_overrides={},
+                files=(LockfileFile(
+                    path="mods/mod.jar",
+                    sha256=keep,
+                    size=len(b"referenced mod"),
+                    optional=False,
+                    env_server=EnvServer.REQUIRED,
+                    origin=Origin.MODRINTH,
+                ),),
+            ),
+        )
+
+        entries = await api.client.get("/api/v1/lec/entries", headers=api.headers)
+        entry = next(item for item in entries.json() if item["lec_key"] == loader)
+        assert entry["used_by"][0]["server_id"] == SIMPLE_SERVER_ID
+        assert entry["used_by"][0]["name"]
+        usage = await api.client.get("/api/v1/lec/usage", headers=api.headers)
+        assert usage.status_code == 200, usage.text
+        assert usage.json()["loader_bytes"] > 0
+        assert usage.json()["modpack_file_count"] == 2
+        assert usage.json()["modpack_bytes"] == len(b"referenced modunreferenced mod")
+
+        cleanup = await api.client.post(
+            "/api/v1/lec/gc", json={"scope": "modpacks"}, headers=api.headers
+        )
+        assert cleanup.status_code == 200, cleanup.text
+        assert cleanup.json()["pruned_cas_digests"] == [discard]
+        assert cleanup.json()["pruned_lec_keys"] == []
+        assert api.cas.has(keep)
+
+        deletion = {"scope": "loaders", "lec_key": loader}
+        blocked = await api.client.post("/api/v1/lec/gc", json=deletion, headers=api.headers)
+        assert blocked.status_code == 409, blocked.text
+        removed = await api.client.post(
+            "/api/v1/lec/gc", json={**deletion, "confirm_in_use": True}, headers=api.headers
+        )
+        assert removed.status_code == 200, removed.text
+        assert removed.json()["pruned_lec_keys"] == [loader]
+        assert api.cas.has(keep)
+
     @pytest.mark.asyncio
     async def test_p55_rbac_unauthenticated_and_activity_log_zero_secret_leakage(
         self, p55_api: Any
@@ -7740,7 +7813,9 @@ class TestModpackUpgradeApi:
         assert CF_SECRET_KEY not in act_res.text
 
     @pytest.mark.asyncio
-    async def test_health_gate_factory_and_plan_accepts_keep_paths(self, p55_api: Any) -> None:
+    async def test_health_gate_factory_and_plan_accepts_keep_paths(
+        self, p55_api: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         from app.api.v1.routers.modpacks_upgrades import get_upgrade_health_gate_factory
 
         api = p55_api
@@ -7787,6 +7862,20 @@ class TestModpackUpgradeApi:
         )
         (api.simple_root / "plugins").mkdir(parents=True, exist_ok=True)
         (api.simple_root / "plugins" / "LegacyShop.jar").write_bytes(kept_bytes)
+
+        paper = PaperBuildResolution(
+            mc_version="1.21.4",
+            build_id=113,
+            download_url="https://fill.papermc.io/paper-1.21.4-113.jar",
+            sha256="a" * 64,
+            size=1024,
+            java_min_major=21,
+            channel="default",
+        )
+        monkeypatch.setattr(
+            "app.modules.versioning.application.modpack_upgrade_service.resolve_paper_build",
+            AsyncMock(return_value=paper),
+        )
 
         plan_kept = await api.client.post(
             f"/api/v1/servers/{SIMPLE_SERVER_ID}/upgrades/plan",

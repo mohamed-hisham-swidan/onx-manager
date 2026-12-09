@@ -550,6 +550,7 @@ describe("ServerVersioningPage", () => {
     expect(screen.queryByRole("button", { name: "Inspect Manifest" })).not.toBeInTheDocument();
 
     // Restore to Live on non-live ancestor commit passes target_main_sha + until_confirm + run_health_gate: false
+    await user.click(screen.getByRole("button", { name: "Merged ancestor commit" }));
     await user.click(screen.getByRole("button", { name: "Restore to Live" }));
     const restoreDialog = await screen.findByRole("dialog", {
       name: "Restore Snapshot to Live Server",
@@ -579,6 +580,7 @@ describe("ServerVersioningPage", () => {
       initialBranch: "feat-trial",
     });
 
+    await user.click(await screen.findByRole("button", { name: "Initial baseline configuration" }));
     const createBranchBtns = await screen.findAllByRole("button", {
       name: "Create Branch Here",
     });
@@ -695,7 +697,7 @@ describe("ServerVersioningPage", () => {
       });
     });
 
-    await user.click(screen.getByRole("button", { name: /Secret Vault/i }));
+    await user.click(screen.getByRole("button", { name: /Saved Secrets/i }));
     expect(await screen.findByText("${ONX_SECRET_DB_PASSWORD}")).toBeInTheDocument();
   });
 
@@ -895,6 +897,27 @@ describe("ServerVersioningPage", () => {
     expect(screen.getByTestId("commit-live-badge-c-000111222")).toBeInTheDocument();
   });
 
+  it("expands changes inline and keeps the live revision consistent on main", async () => {
+    const user = userEvent.setup();
+    renderPage("/servers/srv-vers-1/versioning");
+    const pill = await screen.findByTestId("live-deployment-pill");
+    expect(pill).toHaveTextContent("Live: c-111222");
+    expect(screen.getByTestId("production-branch-card")).toHaveTextContent("Live: c-111222");
+    await user.click(screen.getByRole("tab", { name: /Snapshots & Rollback/i }));
+    const snapshot = await screen.findByRole("button", { name: "Merged ancestor commit" });
+    expect(mockApi.diffCommits).not.toHaveBeenCalled();
+    await user.click(snapshot);
+    expect(snapshot).toHaveAttribute("aria-expanded", "true");
+    await waitFor(() =>
+      expect(mockApi.diffCommits).toHaveBeenCalledWith("srv-vers-1", "c-000111222", "c-111222333")
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create Branch Here" })).toBeVisible();
+    await user.click(snapshot);
+    expect(snapshot).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: "Create Branch Here" })).not.toBeInTheDocument();
+  });
+
   it("renders an error banner (never green success) when a synchronous restore rolls back", async () => {
     const user = userEvent.setup();
     mockApi.refreshServer.mockResolvedValue({
@@ -909,6 +932,7 @@ describe("ServerVersioningPage", () => {
     renderPage("/servers/srv-vers-1/versioning?tab=snapshots");
     expect(await screen.findByText("Merged ancestor commit")).toBeInTheDocument();
 
+    await user.click(screen.getByRole("button", { name: "Merged ancestor commit" }));
     await user.click(screen.getByRole("button", { name: "Restore to Live" }));
     const restoreDialog = await screen.findByRole("dialog", {
       name: "Restore Snapshot to Live Server",
@@ -940,6 +964,7 @@ describe("ServerVersioningPage", () => {
     });
 
     expect(await screen.findByText("Merged ancestor commit")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Merged ancestor commit" }));
     await user.click(screen.getByRole("button", { name: "Restore to Live" }));
     const restoreDialog = await screen.findByRole("dialog", {
       name: "Restore Snapshot to Live Server",

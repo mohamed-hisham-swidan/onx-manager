@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import yaml
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import sessionmaker
@@ -1205,6 +1205,9 @@ async def test_refresh_rollback_confirm_and_release_pins_e2e(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, _root, _worktree, header = advanced_http_env
+    from app.modules.versioning.domain.runtime_liveness import RuntimeLiveness, RuntimeState
+    from app.modules.versioning.infrastructure import runtime_adapters
+
 
     class _FakeDockerRuntime:
         """Hermetic ServerRuntimePort stub exercising real export, swap, journal & pins."""
@@ -1220,10 +1223,13 @@ async def test_refresh_rollback_confirm_and_release_pins_e2e(
         def prepare_start(self, journal_id: str) -> None:
             self._allow_journal_id = journal_id
 
-        def is_running(self) -> bool:
-            return self._running
+        def runtime_liveness(self) -> RuntimeLiveness:
+            if self._running:
+                return RuntimeLiveness(RuntimeState.RUNNING, identity="test-container")
+            return RuntimeLiveness(RuntimeState.STOPPED)
 
-        def stop(self) -> bool:
+        def stop(self, *, expected_identity: str | None = None) -> bool:
+            assert expected_identity in (None, "test-container")
             self._running = False
             return True
 
@@ -1240,15 +1246,30 @@ async def test_refresh_rollback_confirm_and_release_pins_e2e(
         def ready(self) -> bool:
             return self._running
 
-    from app.modules.versioning.infrastructure import runtime_adapters
-
     monkeypatch.setattr(runtime_adapters, "DockerServerRuntimeAdapter", _FakeDockerRuntime)
 
-    res = await client.post(
-        f"/api/v1/servers/{SERVER_ID}/versioning/refresh",
-        json={"retention_policy": "until_confirm"},
-        headers=header,
-    )
+    async def deploy() -> Response:
+        endpoint = f"/api/v1/servers/{SERVER_ID}/versioning/refresh"
+        preview = await client.get(f"{endpoint}/preview", headers=header)
+        assert preview.status_code == 200, preview.text
+        review = preview.json()
+        return await client.post(
+            endpoint,
+            json={
+                "retention_policy": "until_confirm",
+                "edit_selection": {
+                    "preview_id": review["preview_id"],
+                    "choices": {
+                        item["path"]: "saved"
+                        for item in review["entries"]
+                        if item["action"] == "conflict"
+                    },
+                },
+            },
+            headers=header,
+        )
+
+    res = await deploy()
     assert res.status_code == 200, res.text
     journal_id = res.json()["journal_id"]
 
@@ -1270,11 +1291,7 @@ async def test_refresh_rollback_confirm_and_release_pins_e2e(
     assert res.status_code == 200, res.text
 
     # Second refresh then confirm upgrade
-    res = await client.post(
-        f"/api/v1/servers/{SERVER_ID}/versioning/refresh",
-        json={"retention_policy": "until_confirm"},
-        headers=header,
-    )
+    res = await deploy()
     assert res.status_code == 200, res.text
     journal_id2 = res.json()["journal_id"]
 
