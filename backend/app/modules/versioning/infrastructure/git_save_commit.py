@@ -1,4 +1,4 @@
-"""Native Git "Save & Commit" for Advanced branch worktrees (P2-4).
+"""Native Git "Save & Commit" for Advanced branch worktrees.
 
 Normative contract: ``SPEC-2026-11-09-SIMPLE-ADVANCED-MODES-02`` P2 / D-C, D-E,
 OD-v8.5-1, OD-v8.6-5, OD-v8.7-3/12/15.

@@ -94,7 +94,7 @@ class DataTemplateSavedEvent(DomainEvent):
     actor_id: str | None = None
 
 
-# DEPRECATED (P3-1): retained for historical event-log deserialization only; never emitted
+# DEPRECATED: retained for historical event-log deserialization only; never emitted
 class CommitPromotedEvent(DomainEvent):
     server_id: str
     commit_id: str
@@ -104,7 +104,7 @@ class CommitPromotedEvent(DomainEvent):
     actor_id: str | None = None
 
 
-# --- P5 GitHub sync events (never carry raw secrets or HMAC digests) ---
+# --- GitHub sync events (never carry raw secrets or HMAC digests) ---
 
 
 class GitHubConnectedEvent(DomainEvent):
@@ -169,7 +169,7 @@ class GitHubWebhookReceivedEvent(DomainEvent):
     actor_id: str | None = None
 
 
-# --- P5.5 Modpack & 1-Click Safe Upgrade events ---
+# --- Modpack & 1-Click Safe Upgrade events ---
 
 
 class ModpackInstalledEvent(DomainEvent):

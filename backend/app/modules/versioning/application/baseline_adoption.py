@@ -1,7 +1,4 @@
-"""Simple server baseline adoption service.
-
-P2-1 Core Substrate — B4d
-"""
+"""Simple server baseline adoption service."""
 
 from __future__ import annotations
 

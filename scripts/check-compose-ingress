@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Verify Compose ingress boundary (P1-01 / D11):
+# Verify Compose ingress boundary:
 # 1. Base docker-compose.yml publishes zero host ports on backend and >=1 on frontend.
 # 2. Merged base + docker-compose.dood.yml publishes zero host ports on backend.
 # 3. Merged base + docker-compose.dev-api.yml binds backend strictly to 127.0.0.1:8000.

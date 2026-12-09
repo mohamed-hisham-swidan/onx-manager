@@ -1,4 +1,4 @@
-"""Tier-2 portable disaster-recovery archive engine for P7-1 (OD-v8.6-2, OD-v8.7-7)."""
+"""Tier-2 portable disaster-recovery archive engine."""
 
 from __future__ import annotations
 

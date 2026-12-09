@@ -423,7 +423,7 @@ async def admit(
 
 
 # ---------------------------------------------------------------------------
-# P4-2 Branch Runtime admission
+# Branch Runtime admission
 # ---------------------------------------------------------------------------
 
 DEFAULT_MAX_CONCURRENT_BRANCH_RUNS = 1

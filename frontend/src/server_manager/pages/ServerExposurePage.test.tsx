@@ -1138,7 +1138,7 @@ describe("ServerExposurePage", () => {
 
       renderServerExposurePage();
 
-      // Wave 3a.5 (D20): Managed Minecraft Server Exposure is permitted in passwordless
+      // Managed Minecraft Server Exposure is permitted in passwordless
       // local mode without blocking behind panel credential setup.
       fireEvent.click(await screen.findByRole("button", { name: /playit\.gg/i }));
       const enablePlayitBtn = await screen.findByRole("button", {

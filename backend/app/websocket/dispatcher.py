@@ -58,7 +58,7 @@ WS_DISPATCH_ALLOWLIST: list[str] = [
     "RecoveryFailedEvent",
     "RecoverySucceededEvent",
     "HealthStatusChangedEvent",
-    # Operations (Phase 5.5 Stage A)
+    # Operations
     "OperationStartedEvent",
     "OperationStepEvent",
     "OperationLogEvent",

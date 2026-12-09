@@ -513,7 +513,7 @@ def build_branch_docker_create_args(*args: Any, **kwargs: Any) -> list[str]:
 
     out.extend(hardening_args(uid, gid))
 
-    # Safe env vars + non-root /tmp HOME/XDG defaults (MP-14).
+    # Safe env vars + non-root /tmp HOME/XDG defaults.
     branch_env: dict[str, str] = {}
     if secrets:
         for k, v in secrets.items():
@@ -1804,7 +1804,7 @@ class BranchRuntimeService:
             if rc != 0:
                 raise RuntimeError(f"docker start failed: {out}")
 
-            # transition DB (MP-15: start in "starting" until MC readiness confirms online)
+            # Record "starting" until Minecraft readiness confirms the branch is online.
             if self.session_factory is not None:
                 async with self.session_factory() as session:
                     rt = await session.get(ServerRuntimeModel, runtime_id)
@@ -2049,7 +2049,7 @@ class BranchRuntimeService:
                         )
 
             # Compute effective resume specs upfront so we can detect RAM/CPU/JVM/image/
-            # exposure changes that require recreating the stopped container (MP-17).
+            # exposure changes that require recreating the stopped container.
             effective_mc = getattr(lockfile, "mc", None) or request.minecraft_version
             target_image = validate_docker_image(
                 request.image or resolve_docker_image(minecraft_version=effective_mc)
@@ -2850,7 +2850,7 @@ class BranchRuntimeService:
             and getattr(runtime, "status", None) == "starting"
             and container_liveness is True
         ):
-            # MP-15: Promote "starting" -> "running" only after current-boot readiness.
+            # Promote "starting" -> "running" only after current-boot readiness.
             try:
                 from app.modules.server.infrastructure.signal_detection import (
                     filter_lines_since,
@@ -2917,7 +2917,7 @@ class BranchRuntimeService:
             except Exception:
                 pass
 
-        # CV-19: Surface active onx-test-* compatibility test containers cleanly.
+        # Surface active onx-test-* compatibility test containers cleanly.
         active_test_run: dict[str, Any] | None = None
         if self.session_factory is not None:
             with contextlib.suppress(Exception):
@@ -2945,7 +2945,7 @@ class BranchRuntimeService:
                 worktree_locked = None
                 worktree_lock_reason = None
 
-        # MP-15: Never fall back to stale branch_row.runtime_status when runtime is None.
+        # Never fall back to stale branch_row.runtime_status when runtime is None.
         status = getattr(runtime, "status", None) if runtime is not None else None
 
         active_commit_sha = None

@@ -1,4 +1,4 @@
-"""Structured & Pattern Secret Scanner for Class-B Git content (P2-2/P2-5).
+"""Structured & Pattern Secret Scanner for Class-B Git content.
 
 Normative contract: ``SPEC-2026-11-09-SIMPLE-ADVANCED-MODES-02`` OD-v8.5-1,
 OD-v8.7-3, and OD-v8.7-16. The scanner runs before every Git write (repo

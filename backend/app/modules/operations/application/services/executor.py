@@ -155,7 +155,7 @@ class OperationExecutor:
         *,
         soft_warn_seconds: float | None = None,
     ) -> asyncio.Task[Any] | None:
-        """Arm the designed per-operation timeout watcher (Stage A §5.4).
+        """Arm the per-operation timeout watcher.
 
         An explicit ``soft_warn_seconds`` schedules one non-blocking warning.
         Existing callers that omit it only get the hard deadline. A warning
@@ -347,7 +347,7 @@ class OperationExecutor:
     async def _handle_timeout(
         self, operation_id: str, *, timeout_seconds: float | None = None
     ) -> bool:
-        """Designed timeout path (Stage A §5.4): atomic TIMED_OUT wins or yields.
+        """Atomically mark the operation TIMED_OUT unless another transition wins.
 
         Returns True when this call committed the TIMED_OUT transition,
         False when cancellation/completion won the race (rowcount == 0) or
@@ -632,13 +632,11 @@ class OperationRecoveryReconciler:
                         )
                         await self._event_bus.publish(evt)
             else:
-                # RE_DISPATCH: per the approved design (§5.5), QUEUED rows are
-                # left untouched for re-dispatch in created_at order. Stage A
-                # ships no generic re-execution substrate (only RUN_TEST is
-                # operation-wired and its container died with the process), so
-                # the reconciler preserves the rows and logs them for an
-                # external dispatcher instead of claiming an enqueue it cannot
-                # perform. The documented safe default remains PURGE.
+                # RE_DISPATCH: Leave QUEUED rows untouched for re-dispatch in
+                # created_at order. Only RUN_TEST is wired for operation execution,
+                # and its container died with the process. Preserve and log the
+                # rows for an external dispatcher rather than claiming an enqueue.
+                # The default remains PURGE.
                 stmt_queued = (
                     select(OperationModel)
                     .where(OperationModel.status == OperationStatus.QUEUED.value)

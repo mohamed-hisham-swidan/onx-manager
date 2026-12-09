@@ -1,7 +1,4 @@
-"""Server tree scanner for deterministic, allow-list-driven filesystem inventories.
-
-P2-1 Core Substrate — B4c
-"""
+"""Server tree scanner for deterministic, allow-list-driven filesystem inventories."""
 
 from __future__ import annotations
 

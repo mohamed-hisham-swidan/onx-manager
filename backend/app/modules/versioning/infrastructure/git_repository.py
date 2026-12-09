@@ -1,6 +1,6 @@
 """Native Git repository initialization for Advanced servers.
 
-P2-2 Repo / branches — repository init, eager ``main``, and the initial commit.
+Initialization creates ``main`` and its initial commit immediately.
 
 The Git directory lives outside the Minecraft server tree. The initial commit
 contains only the authoritative ``onx-jars.lock.json``, allow-listed Class-B

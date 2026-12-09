@@ -23,7 +23,7 @@ const fs: NodeFs = require("node:fs");
 const path: NodePath = require("node:path");
 
 /**
- * Palette Ratchet Test (Phase 5)
+ * Palette Ratchet Test
  *
  * Enforces migration from hardcoded Tailwind color utilities (e.g. bg-blue-600,
  * text-gray-500) and raw hex color literals to semantic design tokens.

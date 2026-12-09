@@ -28,7 +28,7 @@ class InstallerRunner(Protocol):
 
     Kept deliberately minimal and scoped to provisioning work (e.g. the
     Forge ``--installServer`` step). Implementations own the subprocess
-    transport (local shell today, container exec once Phase 11 lands).
+    transport (such as a local shell or container exec).
     """
 
     async def run(

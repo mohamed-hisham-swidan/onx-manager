@@ -4,7 +4,7 @@ const crypto = require("node:crypto");
 const { LOCAL_PARTITION, getRemotePartitionName } = require("./connectionsStore");
 
 /**
- * Single monotonic connection intent coordinator (D14 / P1-06).
+ * Single monotonic connection intent coordinator.
  *
  * Governs all navigation/connection intents:
  * - Opening the chooser (tray, shortcut, in-panel Switch Connection)
@@ -242,7 +242,7 @@ class ConnectionCoordinator {
       await commitPanel(candidate, this.activeTarget);
     }
 
-    // Stop Local Panel process after successful remote handoff (Minecraft servers remain unaffected per D19).
+    // Stop Local Panel process after successful remote handoff; Minecraft servers remain unaffected.
     if (stopLocalBackend) {
       await stopLocalBackend();
     }

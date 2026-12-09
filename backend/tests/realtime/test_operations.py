@@ -591,7 +591,7 @@ async def test_operations_api_stale_orphan_reaped_and_live_conflict_returns_op_i
 
 
 # ---------------------------------------------------------------------------
-# Stage A gap fixes: cooperative cancel, cleanup, progress, timeout, startup policy
+# Cooperative cancellation, cleanup, progress, timeout, startup policy
 # ---------------------------------------------------------------------------
 
 

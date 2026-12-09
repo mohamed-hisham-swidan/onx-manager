@@ -1,4 +1,4 @@
-"""Pre-warm builders for the host Loader Environment Cache (P5.5).
+"""Pre-warm builders for the host Loader Environment Cache.
 
 Each builder runs the normative loader install/pre-warm flow in an isolated
 staging directory, validates the payload boundary, and publishes an immutable

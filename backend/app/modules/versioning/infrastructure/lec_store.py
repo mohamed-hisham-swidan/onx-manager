@@ -1,4 +1,4 @@
-"""Loader Environment Cache (LEC) store with atomic publish and safe attach (P5.5).
+"""Loader Environment Cache (LEC) store with atomic publish and safe attach.
 
 The LEC is a host-level cache of pre-warmed loader trees. Entries are immutable
 once published, contain only the loader payload subtrees, never hardlinks or

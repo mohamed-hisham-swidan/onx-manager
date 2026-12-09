@@ -1,7 +1,4 @@
-"""Authoritative loader identity derivation for Minecraft servers.
-
-P2-1 Core Substrate — B4d
-"""
+"""Authoritative loader identity derivation for Minecraft servers."""
 
 from __future__ import annotations
 

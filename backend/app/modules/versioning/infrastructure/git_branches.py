@@ -1,4 +1,4 @@
-"""Native Git branch and worktree lifecycle for Advanced servers (P2-2).
+"""Native Git branch and worktree lifecycle for Advanced servers.
 
 UI branches are real Git refs (``refs/heads/*``). Every active branch has one
 worktree under ``<server_root>/.onx/worktrees/<branch>``; the bare repository

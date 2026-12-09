@@ -914,7 +914,7 @@ class CasUnsupportedPlatformError(CasError):
         )
 
 
-# --- P2-2 Native Git repository engine exceptions ---
+# --- Native Git repository engine exceptions ---
 
 
 class GitError(MCSError):
@@ -1195,7 +1195,7 @@ class MergeConflictError(ConflictError):
         )
 
 
-# --- P5 GitHub sync exceptions ---
+# --- GitHub sync exceptions ---
 
 
 class NonFastForwardMainError(ConflictError):
@@ -1352,7 +1352,7 @@ class GitHubPushRejectedError(ConflictError):
         self.branch = branch
 
 
-# --- P5.5 Modpack, LEC & 1-Click Safe Upgrade exceptions ---
+# --- Modpack, LEC & 1-Click Safe Upgrade exceptions ---
 
 
 class UnsupportedForgeVersionError(ValidationError):

@@ -98,7 +98,7 @@ const DEFAULT_STATE = Object.freeze({
 /**
  * Validate and normalize an ONX Manager HTTP/HTTPS connection URL.
  *
- * Security invariants (D14 / P2-04):
+ * Security invariants:
  * - Rejects non-HTTP(S) schemes, empty strings, and malformed URLs.
  * - Rejects embedded credentials/userinfo (user:pass@host or @host).
  * - Rejects non-root subpaths (panel must be a canonical origin).

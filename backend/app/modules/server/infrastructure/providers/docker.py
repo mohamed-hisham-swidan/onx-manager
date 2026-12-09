@@ -412,7 +412,7 @@ def _compute_config_fingerprint(
         "mounts": sorted([str(m) for m in mounts]),
         "env": sorted([[str(k), str(v)] for k, v in env.items()]),
         "cmd": [str(c) for c in cmd],
-        # P2-6c2 / H-A1: the hardening contract is part of the identity so a
+        # The hardening contract is part of the identity so a
         # pre-hardening container is never silently adopted.
         "user": str(user),
         "cap_drop": sorted(str(c) for c in cap_drop),
@@ -429,7 +429,7 @@ def _inspect_hardening_compliance(
     expected_user: str,
     expected_network: str,
 ) -> tuple[bool, str]:
-    """Return whether a running container satisfies the P2-6b / OD-v8.5-6 contract."""
+    """Return whether a running container meets the runtime hardening requirements."""
     config = info.get("Config") or {}
     host = info.get("HostConfig") or {}
 
@@ -916,7 +916,7 @@ class DockerProvider(ServerProvider):
         container_uid, container_gid = resolve_non_root_user()
         create_args = ["create", "--name", container_name]
 
-        # Explicit Docker bridge network model (Decision 6). P2-6c2 / H-3:
+        # Explicit Docker bridge network model:
         # only bridge, none, and panel-owned onx-* networks are accepted so a
         # config can never share the host or another container's namespace.
         raw_network = cfg.get("network")
@@ -1066,7 +1066,7 @@ class DockerProvider(ServerProvider):
             host_mount = resolve_host_mount_path(server_dir)
             create_args.extend(data_mount_args(server_dir, mount_source=host_mount))
 
-        # Non-root container identity + hardening (P2-6b).
+        # Non-root container identity + hardening.
         create_args.extend(hardening_args(container_uid, container_gid))
 
         if cfg.get("auto_remove", False):
@@ -1076,7 +1076,7 @@ class DockerProvider(ServerProvider):
         env_vars: dict[str, str] = dict(cfg.get("env_vars") or {})
         if launch_config and launch_config.environment:
             env_vars.update(launch_config.environment)
-        # P2-6c2 / M-3: a user-supplied PUID/PGID must never win over the
+        # A user-supplied PUID/PGID must never win over the
         # panel-controlled non-root identity. Strip every case variant here and
         # append the authoritative values last (below).
         for key in [k for k in env_vars if str(k).upper() in ("PUID", "PGID")]:

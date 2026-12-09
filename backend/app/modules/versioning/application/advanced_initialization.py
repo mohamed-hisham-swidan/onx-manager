@@ -1,6 +1,6 @@
 """Advanced-server Git bootstrap: host lockfile, CAS ingest, eager ``main``.
 
-P2-2 Repo / branches. Used by the Advanced create path after the panel has
+Used by the Advanced create path after the panel has
 written the initial server files. The authoritative lockfile lives under host
 state; the server tree copy of ``onx-jars.lock.json`` is Class E and never
 enters the repository.

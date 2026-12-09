@@ -1,4 +1,4 @@
-"""Two-tier refresh journal: fsynced JSON mirror plus DB authority (P2-5c).
+"""Two-tier refresh journal: fsynced JSON mirror plus DB authority.
 
 The ``refresh_journals`` table is the authoritative record: it enforces one
 active row per server and its ``fencing_token`` column provides compare-and-swap

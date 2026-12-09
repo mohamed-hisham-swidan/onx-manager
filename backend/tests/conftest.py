@@ -305,7 +305,7 @@ def _is_loopback_url(raw_url: object) -> bool:
 def _block_unexpected_outbound_http(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Fail fast on unexpected external HTTP in normal suites (P1-39 / D24).
+    """Fail fast on unexpected external HTTP in normal suites.
 
     Loopback/ASGI/mocked transports remain allowed. Opt out only via
     ``@pytest.mark.allow_outbound_http`` or ``ONX_ALLOW_OUTBOUND_HTTP=1``.

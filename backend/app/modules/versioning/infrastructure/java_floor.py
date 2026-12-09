@@ -1,4 +1,4 @@
-"""Deterministic Java floor resolution for Minecraft server launches (P5.5).
+"""Deterministic Java floor resolution for Minecraft server launches.
 
 The Java major version is resolved from authoritative metadata (Mojang
 ``version_manifest_v2.json`` / Paper Fill v3) and always falls back to a

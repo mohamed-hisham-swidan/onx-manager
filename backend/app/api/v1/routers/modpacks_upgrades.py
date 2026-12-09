@@ -2231,7 +2231,7 @@ def _commit_advanced_modpack_to_branch(
         server_root=server_root,
         branch_name=branch_name,
     )
-    # CV-20 / MP-18: Preflight dirty worktree and secrets BEFORE mutating any override files.
+    # Preflight dirty worktree and secrets BEFORE mutating any override files.
     branch_service = GitBranchService(layout)
     if branch_service.has_uncommitted_changes(server_id, server_root, branch_name):
         raise ConflictError(
@@ -2650,7 +2650,7 @@ async def gc_lec_cache(
     )
 
 
-# ── Server P5.5 Settings ────────────────────────────────────────────────────
+# ── Server Modpack and Upgrade Settings ─────────────────────────────────────
 
 
 @server_p55_router.get("/p55-settings", response_model=ServerP55SettingsResponse)
@@ -3407,7 +3407,7 @@ async def install_modpack(
             verified_lec = None
             with contextlib.suppress(LecMissingError, ValidationError, OSError):
                 verified_lec = await asyncio.to_thread(lec_store.verify_entry, candidate_lec_key)
-            # MP-13: Include fabric in best-effort auto-LEC, and for working-branch
+            # Include fabric in best-effort auto-LEC, and for working-branch
             # installs (or fresh installs missing target unix_args.txt) check LEC cache
             # readiness directly instead of skipping because live server_root had unix_args.
             auto_lec_loaders = ("forge", "neoforge", "quilt", "fabric")

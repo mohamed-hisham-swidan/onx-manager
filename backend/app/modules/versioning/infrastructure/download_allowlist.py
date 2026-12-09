@@ -1,4 +1,4 @@
-"""Normative download host allow-list and hardened streaming downloader (P5.5).
+"""Normative download host allow-list and hardened streaming downloader.
 
 The initial URL and every manually followed redirect hop are validated against
 the 19-host normative allow-list. ``*.githubusercontent.com`` asset hosts are

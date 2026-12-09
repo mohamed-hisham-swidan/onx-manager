@@ -1,4 +1,4 @@
-"""Modpack install, 1-click upgrade orchestration, and Simple 5-step staging (P5.5).
+"""Modpack install, 1-click upgrade orchestration, and Simple 5-step staging.
 
 Covers:
 - ``SQLServerUpgradeRepository``: async CRUD over ``server_upgrades``.
@@ -732,7 +732,7 @@ def is_forward_mc_upgrade(source_mc: str | None, target_mc: str | None) -> bool:
 
 
 class ModpackUpgradeService:
-    """Orchestrates P5.5 upgrade planning, branch testing, Simple/Advanced swaps, and pins."""
+    """Orchestrates upgrade planning, branch testing, Simple/Advanced swaps, and pins."""
 
     def __init__(
         self,
@@ -1095,7 +1095,7 @@ class ModpackUpgradeService:
         plan_warnings: list[str] = list(matrix_dict.get("warnings") or [])
         bytecode_warnings: list[dict[str, Any]] = []
 
-        # CV-22: Backend downgrade warning when target_mc < source_mc.
+        # Backend downgrade warning when target_mc < source_mc.
         def _mc_version_tuple(raw: str) -> tuple[int, ...] | None:
             parts = [p for p in re.split(r"[^0-9]+", str(raw or "").strip()) if p]
             if not parts:
@@ -1113,7 +1113,7 @@ class ModpackUpgradeService:
             if downgrade_msg not in plan_warnings:
                 plan_warnings.append(downgrade_msg)
 
-        # MP-23 / CV-22: MR-JAR-safe bytecode version scan on kept/existing JARs.
+        # MR-JAR-safe bytecode version scan on kept/existing JARs.
         with contextlib.suppress(Exception):
             from app.modules.plugin.infrastructure.jar_metadata_parser import (
                 detect_jar_required_java_version,
@@ -2317,7 +2317,7 @@ class ModpackUpgradeService:
         if branch is None or branch.worktree_path is None:
             raise NotFoundError(f"Upgrade branch '{upgrade.upgrade_branch}' worktree not found")
 
-        # CV-20 / MP-18: Preflight dirty worktree, conflict markers, and unresolved
+        # Preflight dirty worktree, conflict markers, and unresolved
         # ${ONX_SECRET_*} placeholders BEFORE stopping the live server or running Tier-1 backup.
         is_dirty = await asyncio.to_thread(
             self._git_branch_service.has_uncommitted_changes,

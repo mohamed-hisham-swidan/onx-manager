@@ -1717,5 +1717,5 @@ async def test_cv20_merge_conflicts_persisted_in_matrix_json_and_response() -> N
     resp = _upgrade_to_response(row)
     assert resp.merge_conflicts == [conflict_item]
     assert resp.matrix is not None and resp.matrix["merge_conflicts"] == [conflict_item]
-    # CV-13: health_gate_skipped yields health_gate_passed=None
+    # health_gate_skipped yields health_gate_passed=None
     assert resp.health_gate_passed is None

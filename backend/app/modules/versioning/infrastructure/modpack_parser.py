@@ -1,4 +1,4 @@
-"""``.mrpack`` reader, strict archive quarantine, and ``InstallPlan`` engine (P5.5).
+"""``.mrpack`` reader, strict archive quarantine, and ``InstallPlan`` engine.
 
 The parser never writes into a server root. It opens the archive read-only,
 quarantines every member (entry count, total size, compression ratio, symlinks,

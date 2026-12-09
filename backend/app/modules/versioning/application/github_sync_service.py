@@ -1,7 +1,4 @@
-"""P5-2 GitHub sync service engine.
-
-Normative contract: ``SPEC-2026-11-09-SIMPLE-ADVANCED-MODES-02`` P5, D-A, D-J,
-D-K, OD-v8.4-7, OD-v8.6-6, OD-v8.6-7.
+"""GitHub sync service engine.
 
 The engine keeps GitHub credentials out of ``.git/config``, the isolated
 ``gitconfig``, command lines, logs, DTOs, domain events, and database error

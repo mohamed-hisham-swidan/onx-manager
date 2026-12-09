@@ -1,5 +1,5 @@
-"""Wave 1 regression tests: Track D (force-delete & ghost commits),
-Track C (merge dirty-worktree resolution), and Track A (per-branch version/loader isolation).
+"""Regression tests for force-delete, ghost commits, dirty-worktree merge
+resolution, and per-branch version and loader isolation.
 """
 
 from __future__ import annotations

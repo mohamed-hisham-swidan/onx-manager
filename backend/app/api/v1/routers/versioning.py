@@ -230,7 +230,7 @@ def get_branch_runtime_service() -> Any:
     return _branch_runtime_service
 
 
-# --- P5-3 GitHub sync DI & helpers ------------------------------------------
+# --- GitHub sync DI & helpers ------------------------------------------
 
 
 def create_github_sync_service(
@@ -422,7 +422,7 @@ async def _read_bounded_webhook_body(request: Request) -> bytes:
     return b"".join(chunks)
 
 
-# --- P4-3 helpers -----------------------------------------------------------
+# --- Branch runtime and activity helpers ------------------------------------
 
 
 def _as_iso(value: Any) -> str:
@@ -1509,7 +1509,7 @@ async def revert_import_review(
     return ImportReviewActionResponse(**data)
 
 
-# --- P3-4 Batch B: refresh / rollback / confirm / release-pins ---
+# --- refresh / rollback / confirm / release-pins ---
 
 
 @router.get("/refresh", response_model=RefreshStateResponse)
@@ -2117,7 +2117,7 @@ async def post_release_pins(
     )
 
 
-# --- P3-4 Batch B: class-c snapshots / dynamic / secrets ---
+# --- class-c snapshots / dynamic / secrets ---
 
 
 @router.get("/class-c/snapshots", response_model=list[ClassCSnapshotResponse])
@@ -2456,7 +2456,7 @@ async def delete_secret(
         return DeleteSecretResponse(server_id=server_id, key_name=key_name)
 
 
-# --- P4-3 Batch B: data templates, port sets, branch runtime, console ---
+# --- data templates, port sets, branch runtime, console ---
 
 
 @router.get("/data-templates", response_model=list[DataTemplateResponse])
@@ -3212,7 +3212,7 @@ async def send_branch_console_command(
     return BranchConsoleCommandResponse(**payload)
 
 
-# --- P5-3 GitHub sync authenticated routes -----------------------------------
+# --- GitHub sync authenticated routes -----------------------------------
 
 
 @router.get("/github", response_model=GitHubConnectionStatusResponse)
@@ -3397,7 +3397,7 @@ async def redeliver_github_webhook(
     return _github_ingest_response(result)
 
 
-# --- P5-3 public GitHub webhook receiver -------------------------------------
+# --- public GitHub webhook receiver -------------------------------------
 
 
 @github_webhook_router.post(

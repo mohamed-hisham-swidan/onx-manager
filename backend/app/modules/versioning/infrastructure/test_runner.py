@@ -753,7 +753,7 @@ class DockerTestExecutionRunner(TestExecutionRunner):
             "--memory",
             f"{memory_max_mb + 512}m",
         ])
-        # P2-6b hardening: non-root user, no caps, no privilege escalation, and
+        # Container hardening: non-root user, no caps, no privilege escalation, and
         # a bounded pid count. All flags precede IMAGE.
         docker_cmd.extend(hardening_args(container_uid, container_gid))
         from app.core.container_hardening import apply_non_root_tmp_env
@@ -1387,7 +1387,7 @@ class DockerTestExecutionRunner(TestExecutionRunner):
         progress: float | None,
         context: dict[str, Any] | None = None,
     ) -> None:
-        """Best-effort OperationStep progress ping (Stage A §6.3).
+        """Best-effort OperationStep progress ping.
 
         Progress reporting must never break verification: every failure
         (unknown operation, missing step, locked DB) is swallowed to debug.

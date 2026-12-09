@@ -1,4 +1,4 @@
-"""Five-check race-free upgrade health gate (P5.5).
+"""Five-check race-free upgrade health gate.
 
 Checks executed within a single bounded wall-clock timeout:
 1. ``startup_log`` — Container stdout readiness regex via ``strict_stdout_only=True``.

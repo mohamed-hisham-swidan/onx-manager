@@ -1,4 +1,4 @@
-"""Encrypted panel-level integration secrets (P5.5).
+"""Encrypted panel-level integration secrets.
 
 The CurseForge API key is never stored in ``config/settings.yaml``. It lives in
 ``panel_integration_secrets`` encrypted with a fresh 256-bit DEK per record.

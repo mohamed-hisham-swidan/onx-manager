@@ -215,7 +215,7 @@ def resolve_branch_lockfile(
             if res.returncode == 0 and res.stdout:
                 return parse_lockfile(res.stdout.encode("utf-8"))
 
-    # CV-24: Fail closed for non-main branches instead of silently leaking host
+    # Fail closed for non-main branches instead of silently leaking host
     # main lockfile when the target branch lockfile is explicitly missing.
     if branch_name == "main":
         return LockfileService(eff_layout).read(server_id)

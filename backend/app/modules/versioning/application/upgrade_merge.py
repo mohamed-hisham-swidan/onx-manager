@@ -1,4 +1,4 @@
-"""Three-way Class-B config merge and per-file ``base_overrides`` advancement (P5.5).
+"""Three-way Class-B config merge and per-file ``base_overrides`` advancement.
 
 Uses ``LockfileV21.base_overrides`` in CAS as the merge ancestor ``B``, live/branch
 Class-B files as ``O``, and the target pack's overrides as ``T``. Implements

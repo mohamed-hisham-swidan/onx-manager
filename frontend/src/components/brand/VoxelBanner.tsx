@@ -1,5 +1,5 @@
 /**
- * ONX Manager Abstract Voxel Banner (Phase 7)
+ * ONX Manager Abstract Voxel Banner
  *
  * Original abstract pixel/voxel visual art built strictly from geometric cubes
  * and crisp grid rects (shapeRendering="crispEdges").

@@ -1,9 +1,9 @@
-"""Resolve the Files API root for an Advanced branch worktree (P2-4).
+"""Resolve the Files API root for an Advanced branch worktree.
 
-The Files API is branch-aware only for servers with the native Git repository
-created by P2-2. Simple servers and legacy DB-only Advanced servers keep the
-live deployment root; repositories without a checked-out worktree are rejected
-instead of silently falling back to the live root.
+The Files API is branch-aware only for servers with a native Git repository.
+Simple servers and legacy DB-only Advanced servers keep the live deployment
+root; repositories without a checked-out worktree are rejected instead of
+silently falling back to the live root.
 """
 
 from __future__ import annotations

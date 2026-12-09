@@ -1,4 +1,4 @@
-"""Hash-only compatibility matrix and transitive dependency BFS (P5.5).
+"""Hash-only compatibility matrix and transitive dependency BFS.
 
 Implements ``build_compatibility_matrix`` strictly via Modrinth hash-only batch
 endpoints (``/v2/version_files``, ``/v2/version_files/update``, ``/v2/versions``,

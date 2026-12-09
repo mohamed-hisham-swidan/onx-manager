@@ -1,4 +1,4 @@
-"""Startup recovery for interrupted refresh/swap journals (P2-5c).
+"""Startup recovery for interrupted refresh/swap journals.
 
 The reconciler runs before DB and filesystem reconciliation so the rest of the
 boot sees consistent trees:

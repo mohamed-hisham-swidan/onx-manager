@@ -1,4 +1,4 @@
-"""Refresh staging, carry, swap, health gate, and triad rollback (P2-5d1/d2).
+"""Refresh staging, carry, swap, health gate, and triad rollback.
 
 This module is the foundation of the seven-step live refresh:
 
@@ -14,8 +14,7 @@ This module is the foundation of the seven-step live refresh:
   (``D-P25-11``);
 * the 4-step Health Gate, automatic triad rollback (Class A+B fast rename or
   re-export, Class C snapshot restore, Class E backup restore), the
-  ``LiveRefreshService`` seven-step refresh, and explicit confirm/unpin
-  (P2-5d2).
+  ``LiveRefreshService`` seven-step refresh, and explicit confirm/unpin.
 
 Lock order is fixed: ``ServerLifecycleLeaseManager`` first, then
 ``RepoLeaseManager``. The service layer enforces it; the rollback service
@@ -2195,7 +2194,7 @@ async def _sync_server_metadata_from_lockfile(
                     writable.launch_config_json = json.dumps(existing_lc)
                     changed = True
             elif "startup_command" in existing_lc:
-                # CV-23: Clear stale startup_command when target unix_args.txt is absent.
+                # Clear stale startup_command when target unix_args.txt is absent.
                 existing_lc.pop("startup_command", None)
                 writable.launch_config_json = json.dumps(existing_lc)
                 changed = True

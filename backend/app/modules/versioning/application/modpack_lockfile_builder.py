@@ -1,4 +1,4 @@
-"""``base_overrides`` CAS storage and Lockfile Format 2.1 assembly (P5.5).
+"""``base_overrides`` CAS storage and Lockfile Format 2.1 assembly.
 
 Class-B override blobs (``<= 1 MiB``) live in the CAS and are referenced by
 ``lockfile.base_overrides``. Class-A overrides and ``1..16 MiB`` Class-B

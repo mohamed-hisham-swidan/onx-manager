@@ -1,5 +1,3 @@
-# P7-2 Conversion API & contracts (OD-v8.6-3).
-
 from __future__ import annotations
 
 import asyncio

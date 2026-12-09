@@ -8832,7 +8832,7 @@ class TestModpackCasIndexAndConcurrentDownloads:
 
 @pytest.mark.asyncio
 async def test_unexpected_outbound_http_fails_fast_in_hermetic_suite() -> None:
-    """Hermetic suite guardrail must fail fast before any provider retry sleep (P1-39 / D24)."""
+    """Hermetic suite guardrail must fail fast before any provider retry sleep."""
     import time
 
     import aiohttp

@@ -1,4 +1,4 @@
-"""Shared Docker container hardening for every container spawn path (P2-6b).
+"""Shared Docker container hardening for every container spawn path.
 
 The helper centralises the security contract used by regular server containers,
 installer containers, isolated test containers, and pooled bot runners:

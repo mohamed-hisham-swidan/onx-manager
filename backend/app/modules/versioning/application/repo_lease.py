@@ -1,4 +1,4 @@
-"""Per-server repository lease with monotonic fencing (P2-5b).
+"""Per-server repository lease with monotonic fencing.
 
 A repo lease serializes refresh/rollback mutations for one server. The DB row is
 the authority: every acquire increments ``fencing_token`` by one and expiry is

@@ -1,4 +1,4 @@
-"""Clean Export service for Advanced servers (P2-3).
+"""Clean Export service for Advanced servers.
 
 The export is the only container root used by branch/test runs. It is built from
 a pinned Git commit with the normative five-step order:

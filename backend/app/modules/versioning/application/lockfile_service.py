@@ -1,7 +1,4 @@
-"""Host lockfile service for reading and writing authoritative host lockfiles.
-
-P2-1 Core Substrate — B4b
-"""
+"""Host lockfile service for reading and writing authoritative host lockfiles."""
 
 from __future__ import annotations
 

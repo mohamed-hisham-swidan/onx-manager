@@ -1033,7 +1033,7 @@ async def test_pre_restore_rollback_copy_off_loop_and_stopped_stale_external_id(
 
 
 # ---------------------------------------------------------------------------
-# Wave 0b — Restore Fault Matrix (P0-02, D05)
+# Restore fault matrix
 # ---------------------------------------------------------------------------
 
 
@@ -1121,7 +1121,7 @@ class TestTwoTierRestoreFaultMatrix:
     async def test_fault_at_swap_completed_real_exchange_enospc_preserves_old_live_and_recovers(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tier: str
     ) -> None:
-        """Exact Recon 5 P0-02 reproducer under real Linux RENAME_EXCHANGE."""
+        """Recover from ENOSPC after a real Linux RENAME_EXCHANGE swap."""
         from app.modules.versioning.application.refresh_recovery import (
             RefreshStartupReconciler,
         )

@@ -450,7 +450,7 @@ def cleanup_old_staging_directories(
             except OSError:
                 continue
 
-    # MP-22 / CV-12: TTL-prune <host_state>/staging/modpacks/*/* and staging/upgrades/*/*
+    # TTL-prune <host_state>/staging/modpacks/*/* and staging/upgrades/*/*
     hs_root: Path | None = None
     if host_state_root is not None:
         hs_root = Path(host_state_root).resolve()

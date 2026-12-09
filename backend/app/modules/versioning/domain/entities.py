@@ -29,7 +29,7 @@ def _utcnow() -> datetime:
 class Project:
     """Logical root environment.
 
-    Stage A scope: maps 1:1 with the existing Server identity.
+    Maps 1:1 with the existing Server identity.
     """
 
     id: str  # server_id

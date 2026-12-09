@@ -1,4 +1,4 @@
-"""Chunked 64 KiB AES-256-GCM envelope encryption for P7-1 Tier-2 backups (OD-v8.7-7)."""
+"""Chunked 64 KiB AES-256-GCM envelope encryption for Tier-2 backups."""
 
 from __future__ import annotations
 

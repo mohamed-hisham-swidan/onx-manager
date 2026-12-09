@@ -1,4 +1,4 @@
-"""CurseForge ``manifest.json`` adapter and manual-upload unblocker (P5.5).
+"""CurseForge ``manifest.json`` adapter and manual-upload unblocker.
 
 The adapter reuses the ``.mrpack`` quarantine/override rules. CurseForge file
 metadata is fetched exclusively from the official API; CDN ``401``/``403`` and

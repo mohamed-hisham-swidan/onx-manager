@@ -783,7 +783,7 @@ function SafeUpgradeWizardModalInner({
     trackedOperation && isOperationTerminalStatus(trackedOperation.status),
   );
 
-  // Single reference-counted poller (Wave 4)
+  // Single reference-counted poller
   useOperationPoller(
     trackedOpId,
     Boolean(trackedOpId) && !isTrackedOpTerminal,

@@ -1,4 +1,4 @@
-"""Tier-1 fast local operational snapshot engine for P7-1 (OD-v8.6-2, OD-v8.7-8)."""
+"""Tier-1 fast local operational snapshot engine."""
 
 from __future__ import annotations
 

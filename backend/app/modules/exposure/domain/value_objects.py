@@ -53,9 +53,8 @@ class ServiceType(StrEnum):
     BLUEMAP = "bluemap"
 
 
-# Deterministic aggregate precedence (highest → lowest). Per target-status
-# fold (§6a.2 of the Phase-7 roadmap). DISABLED is an override handled by the
-# fold logic, not part of the order.
+# Deterministic aggregate precedence (highest to lowest). The fold handles
+# DISABLED separately as an override.
 _PRECEDENCE: list[ExposureStatus] = [
     ExposureStatus.RECLAIM_REQUIRED,
     ExposureStatus.CLAIM_REQUIRED,

@@ -386,7 +386,7 @@ class BranchProtectionResponse(BaseResponse):
     policy: BranchProtectionPolicySchema | None = None
 
 
-# --- P3-4 Batch B schemas ---
+# --- Refresh, rollback, and Class-C schemas ---
 
 
 class RefreshJournalSummaryResponse(BaseModel):
@@ -559,7 +559,7 @@ class DeleteSecretResponse(BaseModel):
     status: str = "deleted"
 
 
-# --- P4-3 schemas ---
+# --- Data template, port set, branch runtime, and activity schemas ---
 
 class DataTemplateResponse(BaseResponse):
     id: str
@@ -742,7 +742,7 @@ class BranchConsoleCommandResponse(BaseResponse):
     output: str
 
 
-# --- P5-3 GitHub sync schemas ---
+# --- GitHub sync schemas ---
 
 
 class GenerateGitHubDeployKeyRequest(BaseModel):

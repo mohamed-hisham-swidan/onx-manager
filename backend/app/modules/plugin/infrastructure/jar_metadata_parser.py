@@ -731,7 +731,7 @@ def _parse_forge_toml_metadata(
     is_client_only = False
     warning = None
 
-    # MP-08: Do NOT classify displayTest == "NONE" as client-only; in Forge/NeoForge,
+    # Do NOT classify displayTest == "NONE" as client-only; in Forge/NeoForge,
     # displayTest="NONE" is standard for server-only mods and client-optional libraries.
     if client_side_only or (mod_id and mod_id.lower() in CLIENT_ONLY_MOD_IDS):
         is_client_only = True

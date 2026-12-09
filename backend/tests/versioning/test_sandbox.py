@@ -2,7 +2,7 @@
 
 Consolidates real behavioral, security, isolation, materialization, cleanup plan,
 Bug-3 sandbox reconciliation, atomic config_writer, isolated test runner core lifecycle,
-evidence bundle & diagnostics retention, and P4-3 branch runs / activity API coverage.
+evidence bundle & diagnostics retention, and branch runs / activity API coverage.
 """
 
 from __future__ import annotations
@@ -2392,7 +2392,7 @@ class TestBug3SandboxRepro:
 
 
 # ==============================================================================
-# 7. Branch Runs, Data Templates, Port Sets, Console & Activity API (P4-3)
+# 7. Branch Runs, Data Templates, Port Sets, Console & Activity API
 # ==============================================================================
 
 _P43_SERVER_ID = "srv-p43"

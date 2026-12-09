@@ -1,6 +1,6 @@
-"""Idempotent Local -> Docker server migration (P6-1 / OD-v8.6-1).
+"""Idempotent Local -> Docker server migration.
 
-Phase P6 consolidates every server onto ``DockerProvider``. Legacy rows created
+The migration moves every server onto ``DockerProvider``. Legacy rows created
 by the former local providers keep their data directory, world files, configs
 and lockfiles; only the runtime provider / location metadata and the
 ``.onx-manager/server.json`` identity document are rewritten to ``docker``.

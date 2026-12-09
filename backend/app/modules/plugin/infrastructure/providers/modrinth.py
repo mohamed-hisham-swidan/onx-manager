@@ -762,7 +762,7 @@ class ModrinthProvider(PluginCatalogProvider):
         )
 
     # ------------------------------------------------------------------
-    # P5.5 hash-only batch identification (additive; no slug guessing)
+    # Hash-only batch identification (additive; no slug guessing)
     # ------------------------------------------------------------------
 
     def __init__(self) -> None:

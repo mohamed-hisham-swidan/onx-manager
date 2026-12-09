@@ -3785,7 +3785,7 @@ class TestTrackBBranchIsolation:
             headers=api.header,
         )
         assert mg.status_code == 201, mg.text
-        # Merge defers live plugins/ pruning to Live Refresh (MP-05/CV-06), while
+        # Merge defers live plugins/ pruning to Live Refresh, while
         # main's Git lockfile immediately records the disabled plugin state.
         assert (api.root / "plugins" / "BranchSpark-1.2.3.jar").is_file()
         main_items = (

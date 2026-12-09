@@ -130,7 +130,7 @@ class ServerTestRunModel(Base):
     )
     evidence_bundle = Column(JSON, nullable=True)
     artifacts_purged = Column(Boolean, nullable=False, default=False)
-    # Stage B: Operation linkage
+    # Operation linkage
     operation_id = Column(String(36), nullable=True, index=True)
     # P4
     branch_name = Column(String(64), nullable=True)
@@ -239,7 +239,7 @@ class ServerImportReviewModel(Base):
 
 
 class ServerRepoLeaseModel(Base):
-    """Per-server lease guarding repo refresh/rollback mutations (P2-5)."""
+    """Per-server lease guarding repo refresh/rollback mutations."""
 
     __tablename__ = "server_repo_leases"
 
@@ -291,7 +291,7 @@ class RefreshJournalModel(Base):
 
 
 class ClassCSnapshotModel(Base):
-    """Encrypted Class-C snapshot ledger (P3-3, FORMAT_VERSION = 2)."""
+    """Encrypted Class-C snapshot ledger (FORMAT_VERSION = 2)."""
 
     __tablename__ = "class_c_snapshots"
 
@@ -318,7 +318,7 @@ class ClassCSnapshotModel(Base):
 
 
 class ServerSecretModel(Base):
-    """Per-record encrypted ``${ONX_SECRET_*}`` value (P3-3, H3)."""
+    """Per-record encrypted ``${ONX_SECRET_*}`` value."""
 
     __tablename__ = "server_secrets"
 
@@ -343,7 +343,7 @@ class ServerSecretModel(Base):
 
 
 class ServerDynamicClassCModel(Base):
-    """Per-server dynamic Class-C promotion registry (P3-2, D-D / OD-v8.4-4)."""
+    """Per-server dynamic Class-C promotion registry."""
 
     __tablename__ = "server_dynamic_class_c"
 
@@ -387,7 +387,7 @@ class ServerDataTemplateModel(Base):
 
 
 class ServerGitHubConnectionModel(Base):
-    """Per-server GitHub remote connection with encrypted credentials (P5)."""
+    """Per-server GitHub remote connection with encrypted credentials."""
 
     __tablename__ = "server_github_connections"
 
@@ -432,7 +432,7 @@ class ServerGitHubConnectionModel(Base):
 
 
 class GitHubWebhookDeliveryModel(Base):
-    """Durable ledger of received GitHub webhook deliveries (P5)."""
+    """Durable ledger of received GitHub webhook deliveries."""
 
     __tablename__ = "github_webhook_deliveries"
 
@@ -475,7 +475,7 @@ class GitHubWebhookDeliveryModel(Base):
 
 
 class ServerUpgradeModel(Base):
-    """Durable 1-Click Safe Upgrade journal row (P5.5)."""
+    """Durable 1-Click Safe Upgrade journal row."""
 
     __tablename__ = "server_upgrades"
 
@@ -527,7 +527,7 @@ class ServerUpgradeModel(Base):
 
 
 class LoaderEnvCacheEntryModel(Base):
-    """Host Loader Environment Cache ledger row (P5.5)."""
+    """Host Loader Environment Cache ledger row."""
 
     __tablename__ = "loader_env_cache_entries"
 
@@ -552,7 +552,7 @@ class LoaderEnvCacheEntryModel(Base):
 
 
 class PanelIntegrationSecretModel(Base):
-    """Encrypted panel-level integration secret (P5.5, e.g. CurseForge key)."""
+    """Encrypted panel-level integration secret (e.g. CurseForge key)."""
 
     __tablename__ = "panel_integration_secrets"
 

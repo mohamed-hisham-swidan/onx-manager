@@ -2867,7 +2867,7 @@ class TestCrashRecoveryAndJournal:
     async def test_assert_no_unresolved_refresh_allows_only_its_own_journal(
         self, refresh_env: RefreshTestEnv
     ) -> None:
-        """P2-6a2: only the active refresh/rollback journal is exempt."""
+        """Only the active refresh/rollback journal is exempt."""
         env = refresh_env
         live = env.servers_root / SERVER_ID
         created = env.repository.create_sync(
@@ -4243,7 +4243,7 @@ class TestUpgradeDefectRegressions:
 
 
 # ---------------------------------------------------------------------------
-# Wave 0b — Fallback Rollback Truthfulness, Parent Fsync & D05 Isolation
+# Fallback rollback, parent-directory fsync, and recovery isolation
 # ---------------------------------------------------------------------------
 
 

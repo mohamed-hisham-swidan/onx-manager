@@ -1,4 +1,4 @@
-"""Wave 2 regression tests: Track B — Branch-Aware Upgrade Target Policy.
+"""Regression tests for branch-aware upgrade targeting.
 
 Covers:
 1. Offline non-`main` branch upgrades in-place (no extra `upgrade-*` branch, `main` untouched).

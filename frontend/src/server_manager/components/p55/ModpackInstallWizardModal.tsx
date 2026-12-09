@@ -447,7 +447,7 @@ function ModpackInstallWizardModalInner({
     activeOperationId && !isActiveOpTerminal,
   );
 
-  // Single reference-counted poller (Wave 4) — zero duplicate polling loops
+  // Single reference-counted poller — zero duplicate polling loops
   useOperationPoller(activeOperationId, Boolean(activeOperationId) && !isActiveOpTerminal);
 
   const plan = inspection?.plan ?? null;

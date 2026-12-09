@@ -38,8 +38,7 @@ def _reject_shell_metachars(value: str, field: str) -> None:
 def default_provider_for_platform() -> str:
     """Return the default provider type for the current platform.
 
-    Per OD-v8.6-1 / Phase P6 Docker-only consolidation, Docker is the sole
-    supported runtime on POSIX and Windows hosts.
+    Docker is the sole supported runtime on POSIX and Windows hosts.
     """
     return "docker"
 

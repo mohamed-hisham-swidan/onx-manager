@@ -1,12 +1,11 @@
-"""Minimal Cloudflare API client for the Panel Named-Tunnel flow (Batch 7.2a).
+"""Minimal Cloudflare API client for the Panel Named-Tunnel flow.
 
-Scope is strictly limited to the operations the MCS-created tunnel requires
-(Phase-7.2 design §7):
+Scope is limited to the operations the MCS-created tunnel requires:
   - create a Named Tunnel (``POST /accounts/{account}/cfd_tunnel``),
   - configure its ingress (``PUT .../cfd_tunnel/{id}/configurations``),
   - create the single tunnel CNAME (``POST /zones/{zone}/dns_records``).
 
-No general DNS/zone/record management is implemented here (Phase 8).
+No general DNS/zone/record management is implemented here.
 """
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""Safe cross-tier restore with crash-safe triad swap for P7-1 (OD-v8.6-2, OD-v8.7-2)."""
+"""Cross-tier backup restore with a crash-safe triad swap."""
 
 from __future__ import annotations
 

@@ -373,7 +373,7 @@ class OperationService:
         operation_id: str,
         session: AsyncSession | None = None,
     ) -> Operation:
-        """Worker completion of the cooperative cancellation path (Stage A §5.4).
+        """Worker completion of the cooperative cancellation path.
 
         Called by the operation worker after it observes task cancellation and
         finishes cleanup. Transitions CANCEL_REQUESTED -> CANCELLED and emits

@@ -1,6 +1,6 @@
 """Per-request Docker runtime and clean-export adapters for live refresh.
 
-P2-6a2 keeps the refresh/rollback domain free of server-module imports while
+These adapters keep the refresh/rollback domain free of server-module imports while
 still driving lifecycle through the canonical command handlers:
 
 * :class:`DockerServerRuntimeAdapter` dispatches ``StartServerCommand`` and
