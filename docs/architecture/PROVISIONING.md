@@ -46,6 +46,8 @@ Downloaded JARs are checked for a ZIP header (`PK\x03\x04`) and a minimum size o
 - **Timeouts:** 15 seconds to connect and 30 seconds between socket reads, with no fixed total download timeout.
 - **Retries:** up to two retries on download or timeout errors, with 1- and 2-second backoff. Corrupt JARs are not retried.
 
+For Modrinth packs, **Select** starts streaming and inspection, not installation. The selected version shows its download state while the request is active. Archive fetch has a 600-second deadline and the bundled proxy gives the inspection route a 660-second read timeout. Outer proxies need compatible limits. Review inspection before confirming install.
+
 ## Error Handling
 
 Synchronous provisioning errors use compensating cleanup for the already committed record and workspace. Background errors are reported through provisioning state or operation progress; accepting creation does not mean the runtime is ready. Interrupted operations can be failed at startup without resuming work. See [Forge and NeoForge Auto-Install](#forge-and-neoforge-auto-install) and [Lifecycle](LIFECYCLE.md).

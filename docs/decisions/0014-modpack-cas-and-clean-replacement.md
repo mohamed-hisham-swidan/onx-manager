@@ -19,6 +19,8 @@ Related packs reuse many artifacts. Replacing a pack in place can also leave obs
 - Repeated installs reuse downloads, and replacement removes files managed by the previous pack.
 - Preserving worlds does not make them compatible with a different mod list; review the warning before switching packs.
 
-## Planned v0.1.1 Amendment (Wave 3)
+## Saved, Deployed and Live State
 
 Show saved `main` revision, deployed lockfile/runtime and live edits (including SFTP) separately. Preview the source, preserved and deleted files, and conflicts before apply, deploy or conversion; require an explicit resolution for divergent edits. A Git merge does not deploy, and a live edit does not silently become a saved revision. Keep runtime world state separate from branch materializations; recovery proof follows [ADR-0021](0021-transactional-recovery-and-fail-closed-liveness.md).
+
+Selecting a Modrinth version streams the bounded archive for inspection before installation. Preserve the selected project/version and scope while the inspection runs; a timeout is not an install result.

@@ -2,11 +2,11 @@
 
 **Scope:** Runtime topology, backend modules, frontend, desktop shell, deployment, and quality gates.
 
-The baseline describes the current `v0.1.0`-based checkout, including unreleased changes on `master`; it does not imply that post-tag changes are part of `v0.1.0`. Accepted target changes are listed separately below.
+This page describes the current development checkout, not the historical `v0.1.0` tag or completed release acceptance.
 
 Cross-references: [Database](DATABASE.md) · [Security](SECURITY.md) · [Frontend](FRONTEND.md) · [API](../API.md) · [Access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matrix) · [Development](../DEVELOPMENT.md) · [Server Lifecycle](LIFECYCLE.md) · [Providers](PROVIDERS.md)
 
-ONX Manager is a single-process FastAPI application for managing Docker-hosted Minecraft servers, with a React SPA and an Electron shell. The baseline route inventory covers **219 routes**: **218 HTTP** routes and one WebSocket route (`/ws`). [`scripts/check-route-contract`](../../scripts/check-route-contract) verifies inventory shape against [`contracts/permissions.yaml`](../../contracts/permissions.yaml), not runtime authorization. See [contract ownership](../../contracts/README.md).
+ONX Manager is a single-process FastAPI application for Docker-hosted Minecraft servers, with a React SPA and Electron shell. The [route inventory](../../contracts/README.md) covers **231 routes**: **230 HTTP** method/path pairs and one WebSocket (`/ws`). CI matches inventory and dependency shape, not runtime authorization.
 
 ---
 
@@ -38,7 +38,7 @@ flowchart TB
     BUS -.-> EXT
 ```
 
-Direct local access uses `http://` and `ws://`. An outer TLS-terminating proxy can serve `https://` and `wss://`; Compose itself does not provide TLS. The native backend binds `127.0.0.1:8000` by default. In Compose, Nginx serves the SPA on port 80 and proxies `/api/`, `/ws`, and `/health` to `backend:8000`; the baseline also publishes the backend's port `8000` directly, bypassing Nginx. See [Deployment](../DEPLOYMENT.md) for the exposure risk and ingress guidance.
+Local access can use loopback HTTP. Remote panels use a canonical HTTPS/WSS origin. Compose Nginx serves the SPA and proxies `/api/`, `/ws` and `/health` to `backend:8000`; neither base nor DooD publishes that port. See the [ingress guide](../DEPLOYMENT.md#remote-panel-ingress).
 
 SQLite is the deployment database (`sqlite+aiosqlite`); see [Database Architecture](DATABASE.md) for configuration and PostgreSQL limitations. Minecraft execution is Docker-only: `DockerProvider` launches hardened containers, and no host `tmux` or Win32 server provider is active. Background work runs through `InProcessQueue` and APScheduler in the same async worker.
 
@@ -55,7 +55,7 @@ backend/app/
 │   ├── errors.py               # Global exception mapping
 │   └── v1/
 │       ├── middleware/         # auth, audit, rate-limit, request-id, SPA static
-│       ├── routers/            # 20 router modules
+│       ├── routers/            # Versioned HTTP routes
 │       └── schemas/            # Pydantic request/response models
 ├── core/
 │   ├── authorization.py        # RBAC v2 live authorization and scope mapping
@@ -85,7 +85,7 @@ backend/app/
 │   ├── logging.py              # Structured logging
 │   ├── timeutil.py             # UTC ISO-8601 normalization
 │   └── version.py              # Single-source application version
-├── modules/                    # 13 modules: 10 layered + 3 flat support
+├── modules/                    # 10 layered contexts + 2 flat support packages
 │   ├── server/                 # Server domain, Docker provider, reconciliation
 │   ├── versioning/             # Git engine, CAS/LEC, refresh, branches, modpacks
 │   ├── operations/             # Tracked multi-step operations
@@ -96,7 +96,6 @@ backend/app/
 │   ├── plugin/                 # Minecraft plugin/mod marketplace domain
 │   ├── monitoring/             # Docker stats, psutil fallback, persistent RCON
 │   ├── exposure/               # playit.gg, Cloudflare, UPnP exposure
-│   ├── event_store/            # Residual support package; no active event-store write pipeline
 │   ├── shared/                 # Flat support: shared domain primitives
 │   └── storage/                # Flat support: local/S3 storage adapters
 ├── services/
@@ -105,11 +104,9 @@ backend/app/
 └── websocket/                  # Endpoint, manager, dispatcher, auth, serializers
 ```
 
-The count covers `backend/app/modules/`: 10 layered modules and three flat support modules. Other packages such as `api`, `core`, `services`, `tasks`, and `websocket` are separate namespaces, not additional domain modules.
+`backend/app/modules/` has 10 layered contexts and two flat support packages. `api`, `core`, `services`, `tasks`, and `websocket` are separate namespaces.
 
-The 20 router modules are `activity`, `auth`, `backups`, `conversion`, `exposure`, `files`, `health`, `invites`, `marketplace`, `modpacks_upgrades`, `monitoring`, `operations`, `plugins`, `schedules`, `servers`, `settings`, `setup`, `software`, `users`, and `versioning`.
-
-`main.py` registers **23 routers**: 22 from those 20 modules plus `/ws` from `websocket/endpoint.py`. Versioning has separate routers for its main API and GitHub webhooks; modpack installation and Change Version share a router, with a separate Loader Environment Cache router. The app also declares `/health`, `/metrics`, and `/.well-known/jwks.json` directly.
+`main.py` registers HTTP routers (including runtime drain and native update preview) and `/ws`. It also declares `/health`, `/metrics` and `/.well-known/jwks.json`.
 
 ### Layering and boundary rules
 
@@ -198,7 +195,7 @@ Traversal uses `open_safe_path_fd` with descriptor-relative, no-follow semantics
 - non-root container UID/GID
 - a single `/data` bind mount
 
-`ResourceBudgetService` checks profile-aware host RAM/CPU before container start; it does not provide shared per-device peak disk reservations or complete cgroup headroom accounting.
+Runtime admission checks host CPU/RAM and effective cgroup limits with headroom. Managed workflows reserve peak disk space per device; this does not replace a host capacity audit.
 
 `FilesystemReconciliationService` treats the filesystem as the source of truth and runs the pipeline methods `_scan_filesystem`, `_build_plan`, and `_execute_plan`. It supports dry-run planning, identity repair, write-ahead identity writes, and startup/refresh reconciliation.
 
@@ -336,7 +333,7 @@ See [Frontend Architecture](FRONTEND.md) for component-level detail.
 - `connectionsStore.js` — saved remote connections, last connection mode, and Local Panel auto-start preference.
 - `launcher.html` / `launcher.js` — Local Panel and Remote VPS chooser, startup/stop controls, and crash recovery.
 
-The desktop app can supervise a backend with `ONX_DEPLOYMENT_PROFILE=local`, or connect to a remote VPS without duplicating frontend code. Privileged IPC invokes have launcher URL checks; the baseline still shares the window, preload, and profile. See [ADR-0018](../decisions/0018-electron-desktop-shell-and-supervision.md).
+Electron **45.6.1** uses separate sandboxed launcher and panel windows, separate preloads and isolated panel storage per connection profile. Only the launcher gets privileged IPC; the panel uses browser sessions. See [ADR-0018](../decisions/0018-electron-desktop-shell-and-supervision.md).
 
 ---
 
@@ -347,7 +344,7 @@ The desktop app can supervise a backend with `ONX_DEPLOYMENT_PROFILE=local`, or 
 - Default: SQLite via `sqlite+aiosqlite` (`data/onx.db`; Compose uses `/app/data/onx.db`).
 - The engine accepts `postgresql+asyncpg` URLs, but PostgreSQL is not an end-to-end deployment option in `v0.1.0`; see [Database Architecture](DATABASE.md).
 - ORM: SQLAlchemy 2.0 async with repository adapters.
-- Alembic: **55 revisions**; head and fail-closed startup floor are `b1e2100000035` (`backend/app/core/persistence/db_revision.py`).
+- Alembic: **59 revisions**; current head and startup floor are `b1e2100000039`.
 
 Python application startup never auto-runs migrations and fails closed below the floor. The shipped `backend/Dockerfile` entrypoint runs `alembic upgrade head` before starting `uvicorn`; this is a deployment-wrapper behavior, not application startup behavior.
 
@@ -365,7 +362,7 @@ Docker assets live at `backend/Dockerfile`, `frontend/Dockerfile`, and root `doc
 
 ## Testing & CI Quality Gates
 
-See the [Testing Guide](../testing.md#quality-gates) for the six repository gates and CI jobs, and [Development](../DEVELOPMENT.md) for the local workflow.
+See the [Testing Guide](../testing.md#quality-gates) for repository invariants, platform jobs and the standalone docs-only PR gate.
 
 ---
 
@@ -373,9 +370,7 @@ See the [Testing Guide](../testing.md#quality-gates) for the six repository gate
 
 See the [ADR index](../decisions/README.md) for decisions, their status, and links to the full records.
 
-## Accepted v0.1.1 target — pending implementation
-
-See the [public roadmap](../roadmap/v0.1.1.md) for sequencing and exit evidence. The architecture changes are recorded in [ADR-0021: Transactional Recovery](../decisions/0021-transactional-recovery-and-fail-closed-liveness.md) (Waves 0–3), [ADR-0022: Cookie Sessions and WS Tickets](../decisions/0022-cookie-sessions-csrf-and-ws-tickets.md) (Wave 1), and [ADR-0023: HTTPS Ingress and Async Operations](../decisions/0023-https-ingress-private-api-and-async-operations.md) (Waves 0 and 3).
+Recovery, sessions and ingress are implemented under [ADR-0021](../decisions/0021-transactional-recovery-and-fail-closed-liveness.md), [ADR-0022](../decisions/0022-cookie-sessions-csrf-and-ws-tickets.md) and [ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md). See the [roadmap](../roadmap/v0.1.1.md#release-gate) for acceptance required before release.
 
 ---
 

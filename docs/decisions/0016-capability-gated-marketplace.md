@@ -19,6 +19,6 @@ Catalogs can mix plugins, mods, and client-only add-ons. Installing the wrong ar
 - Operators get a compatible default where one is available and can review other releases before choosing.
 - Version ranking does not guarantee compatibility among all installed add-ons.
 
-## Planned v0.1.1 Amendment (Wave 2)
+## Server and Branch Scope
 
 Use a compatible default for the selected server and branch, with a deliberate version override; a recommendation is not permission to install an incompatible artifact. Carry the Modpack type and selected branch from browse through detail and install, never through the single-JAR path. Default global pack discovery to **Create Server**; installation on an existing server requires explicitly choosing that target.

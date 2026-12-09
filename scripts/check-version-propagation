@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Verify application version propagation across pyproject.toml, package.json, and runtime.
+"""Verify application version propagation across source, package artifacts and runtime.
 
-Checks that the single authoritative internal version (backend/pyproject.toml [project].version)
-agrees with:
-  A. frontend/package.json version (build metadata)
-  B. the runtime-reported version from GET /api/v1/settings
+The backend project version must agree with the root, frontend and desktop npm
+manifests, frontend and desktop lockfile roots, and GET /api/v1/settings.
 
 Exit code 0 on agreement, 1 on mismatch.
 """
@@ -36,6 +34,18 @@ def read_package_json_version(path: Path) -> str:
     with path.open("r", encoding="utf-8") as fh:
         data = json.load(fh)
     return data["version"]
+
+
+def artifact_versions(root: Path) -> dict[str, str]:
+    versions = {
+        path: read_package_json_version(root / path)
+        for path in ("package.json", "desktop/package.json")
+    }
+    for path in ("frontend/package-lock.json", "desktop/package-lock.json"):
+        lock = json.loads((root / path).read_text(encoding="utf-8"))
+        versions[path] = lock["version"]
+        versions[f'{path} packages[""]'] = lock["packages"][""]["version"]
+    return versions
 
 
 async def _probe_runtime_version() -> str:
@@ -119,12 +129,17 @@ def probe_runtime_version() -> str:
 
 
 def check(
-    pyproject_version: str, package_json_version: str, runtime_version: str
+    pyproject_version: str,
+    package_json_version: str,
+    runtime_version: str,
+    *,
+    artifacts: dict[str, str] | None = None,
 ) -> tuple[bool, str]:
     versions = {
         "pyproject.toml": pyproject_version,
-        "package.json": package_json_version,
+        "frontend/package.json": package_json_version,
         "runtime": runtime_version,
+        **(artifacts or {}),
     }
     lines = [f"{k}: {v}" for k, v in versions.items()]
     agree = len(set(versions.values())) == 1
@@ -147,7 +162,12 @@ def main(argv: list[str] | None = None) -> int:
     package_json_version = read_package_json_version(args.package_json)
     runtime_version = args.runtime_version or probe_runtime_version()
 
-    agree, report = check(pyproject_version, package_json_version, runtime_version)
+    agree, report = check(
+        pyproject_version,
+        package_json_version,
+        runtime_version,
+        artifacts=artifact_versions(_REPO_ROOT),
+    )
     print(report)
     return 0 if agree else 1
 

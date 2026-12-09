@@ -7,7 +7,7 @@
 | Deployment database | SQLite 3 (`aiosqlite`), default `backend/data/onx.db` |
 | Cache | None — no Redis cache, pub/sub, or task queue in the running system |
 | ORM | SQLAlchemy 2.0 async (repository pattern) |
-| Migrations | Alembic (55 revisions, head `b1e2100000035`, floor `b1e2100000035`) |
+| Migrations | Alembic (59 revisions; current head and floor `b1e2100000039`) |
 | Pre-backend reconciler | `backend/app/core/persistence/reconciler.py` — launcher and Electron preflight with SQLite backups and forward migration checks; separate from the application's startup gate |
 
 The runtime uses the SQLite-backed `InProcessQueue` for task persistence and executes handlers in the backend process.
@@ -108,38 +108,15 @@ Supporting tables:
 
 - **`roles`** — RBAC roles with permission text field
 - **`user_roles`** — many-to-many join table
-- **`api_keys`** — machine credentials; `key_hash` stored as **SHA-256** via `hash_api_key()` (`backend/app/core/security.py`) — unsalted; prefix (`mcs_`) for display
-- **`refresh_tokens`** — opaque refresh token tracking; `token_hash` stored as SHA-256; revocable
+- **`api_keys`** — scoped `onx_` machine credentials; hashes are stored with SHA-256.
+- **`auth_sessions`** / **`refresh_tokens`** — durable browser sessions and hashed rotating credentials, with idle/absolute expiry, family reuse detection and revocation.
 - **`server_memberships`** — server-scoped RBAC membership (`server_id`, `user_id`, `role`); foreign keys to `servers` and `users`, unique on `(server_id, user_id)`. `servers.owner_id` is a separate source of server assignment. See [Security Architecture](SECURITY.md#role-definitions) for role resolution.
 - **`system_state`** — singleton instance row (`id` default `"default"`, `initialized`, `access_mode` `LOCAL`/`GLOBAL`); created by migration `a957791492a7`
 - **`invitations`** — invitation tokens: `token_hash` (SHA-256, unique, indexed), `token_prefix` (for display), `creator_id` (FK `users`, SET NULL), `email` (nullable, indexed), `global_role` (default `viewer`), `server_id`/`server_role` (nullable; FK `servers` CASCADE), `server_ids_json` (JSON list of servers, default `[]`), `denied_permissions_json` (JSON list, default `[]`), `all_servers_access` (boolean, default `false`), `status` (`ACTIVE`/`USED`/`REVOKED`/`EXPIRED`, default `ACTIVE`), `max_uses` (default 1), `use_count` (default 0), `expires_at`, `used_at`; created by migration `a957791492a7`, extended for RBAC v2/multi-server invites by `b1e2100000035`
 
-### Event Store
+### Retired Ledgers
 
-`event_store` — `backend/app/modules/event_store/models.py`
-
-The event repository implements append for hash-chained records, but no runtime path calls it. This reserved table is not the active authentication audit log, the activity feed, or an operation replay ledger.
-
-| Column | Type | Notes |
-|---|---|---|
-| `id` | `Integer` PK | Auto-increment |
-| `event_id` | `String(36)` | Unique, UUID |
-| `event_type` | `String(128)` | Indexed |
-| `correlation_id` | `String(36)` | Indexed, for traceability |
-| `data_json` | `Text` | Full event payload |
-| `schema_version` | `Integer` | Default 1 |
-| `previous_hash` | `String(64)` | SHA-256 of the preceding row |
-| `hash` | `String(64)` | SHA-256 of `(previous_hash + event_id + event_type + data_json + created_at)` |
-
-The event-chain hash is computed as:
-
-```
-hash = SHA-256(previous_hash + event_id + event_type + data_json + created_at_iso)
-```
-
-The chain can be verified by recomputing hashes. The cleanup job can delete old rows; see [Audit and Event Retention](#audit-and-event-retention).
-
-`dead_letter_events` stores persisted dead-letter entries and replay metadata. The `EventBus` retry queue itself is bounded and in memory.
+Revision `b1e2100000039` drops the inactive feature flag, circuit breaker, saga, event store and dead-letter tables. It refuses unexpected records in retiring tables. Domain events remain in-process; authentication audit and operation records remain active.
 
 ### Plugin Registry
 
@@ -219,7 +196,7 @@ Introduced in `b1e2100000021` for persistent, multi-step asynchronous operation 
 - **`operation_steps`** — Per-step state and progress.
   - Columns: `id` (PK), `operation_id` (FK `operations.id`), `step_id`, `sequence`, `status`, `progress`, `elapsed_ms`, `message_key`, `safe_to_retry`, `context_json`, `started_at`, `completed_at`. Sequence and step ID are each unique within an operation.
 
-These tables record operation and step state; they are not a durable transaction log for files or container actions. Startup marks interrupted active operations failed, including cancellation requests that had not settled. The default `PURGE` policy fails queued rows; `RE_DISPATCH` preserves them but does not itself enqueue or resume execution. Durable leases, reservation and per-operation recovery are pending under [ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md). Filesystem intent and the corresponding repairable DB projection are pending under [ADR-0021](../decisions/0021-transactional-recovery-and-fail-closed-liveness.md).
+Operation and step state is not a durable transaction log for files or containers. Startup settles interrupted records according to recovery policy, not unconditional replay. Lifecycle leases fence concurrent effects; filesystem journals and tree identities remain authoritative for restore, refresh and rollback.
 
 ### Exposure Subsystem
 
@@ -239,13 +216,8 @@ Introduced in `b1e2100000001` through `b1e2100000006`:
 | Table | Purpose |
 |---|---|
 | `idempotency_keys` | Deduplication — 24h TTL, stores result JSON |
-| `feature_flags` | Migration-defined, unused at runtime; Boolean toggle and percentage rollout |
-| `feature_flag_overrides` | Migration-defined, unused at runtime; per-user flag value |
-| `circuit_breaker_states` | Migration-defined, unused at runtime; per-circuit state, failure count, timestamps |
-| `saga_instances` | Migration-defined, unused at runtime; saga status and progress. The default saga store is in memory. |
-| `saga_steps` | Migration-defined, unused at runtime; per-step index, name, status, error |
-| `task_queue` | Active SQLite-backed task storage and status tracking for `InProcessQueue`; handlers execute in the backend process, without Redis |
-| `cron_jobs` | Active schedule definitions and dispatch timestamps, distinct from `task_queue` and `backup_jobs` outcomes |
+| `task_queue` | Durable task state and claim leases; handlers run in-process |
+| `cron_jobs` | Owned schedule definitions and dispatch/success tracking; deletion retires associated schedules |
 
 ## Entity-Relationship Summary
 
@@ -286,7 +258,7 @@ the release minimum — **fail closed**, never auto-upgraded.
 
 | Release | Minimum DB revision |
 |---------|---------------------|
-| `0.1.0` | `b1e2100000035` (current head and floor) |
+| Current `0.1.0` checkout | `b1e2100000039` (head and floor) |
 
 - **Authoritative source:** `backend/app/core/persistence/db_revision.py`
   (`RELEASE_MINIMUM_DB_REVISION`).
@@ -308,8 +280,8 @@ the release minimum — **fail closed**, never auto-upgraded.
 ## Audit and Event Retention
 
 - `audit_log` stores hash-chained authentication audit entries, such as successful logins. HTTP mutation middleware logs request summaries through application logging, rather than writing every request to `audit_log`.
-- `event_store` is the separate event persistence table. The `UnitOfWork` publishes to `EventBus` after commit; it does not automatically write domain events to this table.
-- The daily cleanup job defaults to deleting rows older than 30 days from both tables. If pruning removes the audit chain's original prefix but leaves newer entries, the default audit `verify_chain()` fails: it starts from a zero hash, while the first retained entry still points to its deleted predecessor. Hash chaining is not an immutability guarantee, and neither table is partitioned by month.
+- The in-process bus is not a permanent event store and the retired tables are not replay sources.
+- Audit pruning verifies the chain and preserves a retention anchor. This supports verification after pruning but does not make a writable database immutable.
 
 ## Query Patterns
 

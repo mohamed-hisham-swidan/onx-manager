@@ -74,13 +74,13 @@ Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `perf`, `style`, `ci`
 
 ## Quality Gates
 
-Use the [Testing Guide](../docs/testing.md) for the six repository CI gates and the backend, frontend, and desktop checks. Run the checks for the code you changed before submitting a PR.
+Use the [Testing Guide](../docs/testing.md#quality-gates) for repository and platform gates. For docs-only changes, run `./scripts/check-docs-sync`; the standalone Docs Sync job always runs on PRs.
 
 ### PR Checklist
 
 - [ ] Relevant behavioral tests pass without unexpected external HTTP or leftover timers
 - [ ] Applicable [CI gates](../docs/testing.md#quality-gates) are covered and verification is recorded
-- [ ] For docs-only changes, relative links, anchors and referenced facts were checked; current runtime workflows do not run on docs-only PRs
+- [ ] Docs-only changes pass `./scripts/check-docs-sync`
 - [ ] Documentation updated if API routes, env vars, or architecture changed
 
 ---

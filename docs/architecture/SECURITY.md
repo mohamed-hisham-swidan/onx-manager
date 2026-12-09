@@ -69,25 +69,7 @@ database-backed authorization checks (`backend/app/core/authorization.py`).
 
 Login and refresh compute global permissions from the assigned role and capability denials. Request-time checks resolve live authorization rather than treating JWT role claims as sufficient.
 
-The [route contract](../../contracts/permissions.yaml) tracks 219 live routes (218 HTTP method/path pairs and one WebSocket). It includes four app-level docs endpoints marked `not-applicable-public`; the runtime visibility gate above still applies.
-
-> **Ten contract routes marked `missing`.** These use `get_current_user` rather than a declarative route-level permission dependency:
->
-> - **Self-service and account reads:**
->   `POST /api/v1/auth/logout` (revokes a supplied matching refresh token), `GET /api/v1/auth/me`
->   (own profile), `GET /api/v1/auth/api-keys` (filters strictly to the caller's
->   own non-revoked keys), and `GET /api/v1/users/{user_id}` (in-handler check
->   allows only `owner`/`admin` or self, returning `403` otherwise).
-> - **Server-scoped filtered collection & aggregate reads (in-handler RBAC v2 filtering):**
->   `GET /api/v1/servers` (filtered via `accessible_server_ids_for_user`),
->   `GET /api/v1/backups` (`backups.view` check + per-server filtering),
->   `GET /api/v1/monitoring/alerts` (`view` check + per-server filtering),
->   `GET /api/v1/health/dashboard` (filtered via `accessible_server_ids_for_user`),
->   and `GET /api/v1/schedules` (global jobs restricted to `owner`/`admin`;
->   server-scoped jobs filtered by `backups.view`).
-> - **Role-checked host read:**
->   `GET /api/v1/monitoring/host-resources` (in-handler check restricts access to
->   `owner`, `admin`, or `server_admin`; `viewer` receives `403`).
+The [route contract](../../contracts/permissions.yaml) tracks 231 live routes (230 HTTP method/path pairs and one WebSocket). `missing` means no recognized declarative dependency, not public access. Self-service session and ticket routes require browser authority; other `missing` routes can apply in-handler role, account and server-scope checks.
 
 ### Server-scoped files & the sensitive-file guard
 
@@ -186,7 +168,7 @@ lifecycle status is `ACTIVE` / `USED` / `REVOKED` / `EXPIRED`.
 
 ### Local zero-login & exposure gate
 
-When the `local` profile is bound only to loopback and no Owner password or external exposure is configured, the panel supports passwordless Local Owner access. It verifies one valid loopback Host at the active port, direct loopback peer, no proxy headers, and browser Origin/intent or explicit native capability proof. Opt-in capability enforcement, rotation, and recovery are documented in [Local capability operations](../DEPLOYMENT.md#local-capability). Managed exposure and non-loopback binds require an Owner password.
+Passwordless Local Owner access requires a loopback-only Local Panel, a valid loopback Host on the active port, a direct loopback peer and no proxy headers. Browser requests need same-origin intent; native callers can prove private capability. Panel Exposure and non-loopback binds require a password; game exposure is independent. See [Local capability](../DEPLOYMENT.md#local-capability) and [Panel and Game Exposure](../DEPLOYMENT.md#panel-and-game-exposure).
 
 ### One-time setup token
 
@@ -245,8 +227,7 @@ This ensures identical hashes across write and verification reads regardless of 
 ### Database Enforcement
 
 - No database-level privilege restrictions exist: the default SQLite deployment has no per-user `UPDATE`/`DELETE` restrictions on audit tables, and no migration defines any
-- Chain integrity verification: `verify_chain()` exists (it recomputes all hashes and reports mismatches), but **nothing schedules or calls it** — there is currently no automatic periodic integrity check running
-- The scheduled cleanup job prunes old audit rows (30-day retention by default). Once pruning removes the beginning of the chain, default `verify_chain()` fails: it expects the first surviving row's `previous_hash` to be the all-zero genesis hash, but that row still references its deleted predecessor. HTTP request-summary logs are separate from the database chain.
+- Audit pruning verifies chain integrity before recording the retained boundary. Verification checks against the stored retention anchor after pruning. It does not protect against an attacker who can rewrite the entire database.
 
 ### Query Format
 
@@ -320,9 +301,9 @@ Background reads, socket pings, ticket minting, focus and renewal do not extend 
 
 Logout and session revocation invalidate the durable session including current access-cookie authority. Password changes and deactivation revoke affected sessions; later reactivation does not restore them. Users can inspect and revoke their own sessions from **Settings → Sessions & Devices**.
 
-### Other v0.1.1 targets
+### Desktop isolation and deferred authentication work
 
-- **D14 (Waves 0/1):** Isolated Electron launcher and panel profiles, coordinated connection intent and no certificate bypass ([ADR-0018](../decisions/0018-electron-desktop-shell-and-supervision.md)).
+- Electron separates launcher authority from per-profile panel sessions and does not bypass certificate checks ([ADR-0018](../decisions/0018-electron-desktop-shell-and-supervision.md)).
 - **D17 (post-v0.1.1):** [Passkeys and break-glass account recovery](../roadmap/v0.1.1.md#planned-for-future-releases-post-v011) need a stable RP origin, operator recovery, domain migration and tested authenticators/clients.
 
 ---
@@ -353,15 +334,7 @@ runner) uses `backend/app/core/container_hardening.py`, which enforces:
 
 ### Electron desktop IPC origin lock
 
-The shipped desktop shell (`desktop/src/main.js`) uses one sandboxed, context-isolated window without Node integration for launcher and panel, with a shared browser session. Saved profiles are URL/label metadata, not isolated credential stores. Remote HTTP is accepted today; HTTPS uses ordinary certificate validation. The current navigation and IPC checks are:
-
-- `will-navigate` permits only the launcher file URL or the active panel target
-  origin; other `http(s)` URLs open in the system browser.
-- Privileged IPC handlers call `assertLauncherSender()` to compare the exact launcher file URL, using the sender frame URL with a webContents URL fallback. This is not an independent main-frame identity check.
-- `setWindowOpenHandler` denies in-app popups and forwards external `http(s)`
-  links to the OS browser.
-- A `did-fail-load` for the active origin returns to the launcher screen instead
-  of leaving a blank failed page.
+Electron **45.6.1** uses separate sandboxed, context-isolated windows without Node integration. Launcher IPC checks the launcher window and main frame; panel preload does not expose the launcher bridge. Each panel profile has persistent isolated storage. Remote connections use HTTPS with normal trust validation. A failed candidate does not commit a profile.
 
 ### Docker-outside-of-Docker (DooD) Opt-In Override (`docker-compose.dood.yml`)
 

@@ -6,9 +6,11 @@ For end-user installation, use [Getting Started](../docs/getting-started.md). Th
 
 ## CI & Verification Gates
 
-See the [Testing Guide](../docs/testing.md#quality-gates) for the six repository gates, scope and workflow coverage. `check-route-contract` compares route and dependency shape, not runtime authorization; see [Repository Contracts](../contracts/README.md).
+Use `./scripts/check-docs-sync` to verify tracked Markdown links/anchors, ADR parity and source facts without a virtualenv or network access. Run `python3 scripts/test_check_docs_sync.py` for the checker fixtures. See the [Testing Guide](../docs/testing.md#quality-gates) for repository and platform checks.
 
 `scripts/reverify` and `scripts/reverify.ps1` run the same repository gates and dependency parity check as Linux and Windows CI, followed by local backend tests and frontend checks. They do not reproduce the desktop, Docker, or platform CI jobs. `scripts/pre-push-check.sh` is a separate pre-push hygiene check.
+
+With the backend environment active, `python3 scripts/repo-checks.py` defaults to `invariants`. Run `./scripts/check-compose-ingress` separately where Docker Compose is installed.
 
 ## Developer & Preflight Utilities
 

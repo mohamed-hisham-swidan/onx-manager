@@ -1,17 +1,19 @@
 # ADR-0023: HTTPS Ingress, Private API, and Async Operations
 
-**Status:** Accepted — Scheduled for v0.1.1 (Wave 0)
+**Status:** Accepted — Implemented; release acceptance pending
 **Date:** 2026-12-07
 **Author:** ONX Manager Maintainers
 
-## Current Baseline
+## Context
 
-Base and Docker-outside-of-Docker (DooD) Compose publish the backend directly even though the frontend already proxies the API and WebSocket on the service network. The in-process operation engine records phases, steps and timing and reconciles interrupted records on startup; that does not replay an interrupted filesystem transaction.
+The panel needs one trusted ingress and a runtime contract that does not make game continuity depend on the panel process. An operation row cannot substitute for a filesystem recovery journal.
 
-## Target Decision
+## Decision
 
 - **D11 (Wave 0):** Remove default backend host publishing in both Compose topologies; keep service-network access, provider egress and container health checks. Allow an explicit `127.0.0.1:8000` diagnostic override, not shared plaintext ingress. Use one canonical HTTPS origin and one supported Nginx configuration for native and Compose installs. A native service stays on loopback; a host edge in front of Compose proxies a loopback-bound frontend, or a containerized edge shares the frontend network and is the sole publisher. Trust forwarded scheme and authority only from the configured edge, which replaces incoming forwarding headers. Support trusted private CAs and SSH tunneling for private access; no certificate bypass or subpath deployment support.
-- **D19 (Wave 3):** Preserve games when the panel stops and reattach to verified owned runtimes on restart. Unknown daemon or runtime state fences affected operations. Offer explicit **Safe Drain / Stop All** that stops admission and confirms game exits, rather than stopping games on ordinary panel shutdown. Use asynchronous REST acceptance and authoritative status/cancellation; WebSocket reports progress, not completion authority. Reserve peak disk usage per device and cgroup memory headroom beyond JVM heap. Use durable fenced leases and an explicit replay, reconcile or fail policy per operation; cancellation is a request until execution settles.
+- **D19 (Wave 3):** Preserve games when the panel stops and reattach verified owned runtimes on restart. Owner-only **Safe Drain / Stop All** holds lifecycle leases for confirmed main runtimes and reports save/exit evidence per target. It is not a global shutdown latch. REST status owns asynchronous operation outcomes; cancellation is a request until settled. Admission accounts for peak disk per device and effective memory limits with headroom. Retry only under the workload's replay or reconciliation policy.
+- Panel and game exposure are separate authority and networking layers. Panel Exposure requires credentials; managed game routes can be configured without a Local Panel password. Disabling a game route leaves Docker binds intact. Diagnostic reads do not reconcile state.
+- The [native update foundation](../DEPLOYMENT.md#upgrading) uses separate authenticated preview and host apply, staged health verification, and rollback that refuses to discard later changes. First supported baseline is `v0.1.1` after platform acceptance, not the historical `v0.1.0` tag.
 
 ## Consequences
 

@@ -20,7 +20,7 @@ See [API Reference](../API.md) for routes and [Software Support](ARCHITECTURE.md
 makes the `plugins` DB table reflect the actual filesystem state:
 
 - In Simple mode, reconciliation scans `plugins/` and `mods/` for `.jar` and `.jar.disabled` files, preferring the directory for the server's software when both contain the same add-on. The database keeps metadata and catalog provenance.
-- Simple installed-list GET can reconcile before returning: it can create rows for discovered files and prune stale rows unless pending deletion. Simple uninstall can mark a JAR for deletion on next start/restart.
+- Simple installed-list GET is observational. Use the authorized **Rescan** action to reconcile files with the registry. Simple uninstall can still defer JAR deletion until next start/restart.
 - Advanced inventory reads the selected branch's lockfile. Edits target a writable branch/worktree, not the Simple live-directory registry; protected `main` and branch operation locks restrict writes.
 
 ### DB columns relevant to the plugin registry
@@ -102,7 +102,5 @@ the client computes its Recommended version from the chosen server.
 ## 4. Frontend
 
 - `PluginListPage` and `ServerModsPage` expose installed inventory and its scope-specific actions. Global routes browse without a fixed server; JAR install chooses a target. Project detail is routed, not an overlay.
-- Scoped browsing requires management; routed detail admits view access even where recommendation endpoints require management. The browser keeps the branch for installed state and installation but omits it from scoped search and recommendations, although the server accepts it.
-- Compatible-only currently seeds missing filter choices; explicit choices can override them. Global Modpack cards correctly take the pack-version → Create path, but routed detail can infer a pack as a mod and open the JAR installer. This does not break the separate pack wizard or every catalog install.
-
-**D10 target, not shipped:** default scoped discovery to compatibility for the selected server **and branch**, with a visible override. Preserve branch and project type from search through detail, recommendation and submission, and never treat required pack files as optional. Global Modpacks should lead to Create Server with a separate, explicit install-into-existing-server choice.
+- Scoped browsing defaults to compatible results for the selected server and branch, with deliberate overrides. Detail and install retain scope and project type; Modpacks do not use the single-JAR installer.
+- Global Modpacks can create a server. Installing into an existing server requires a distinct explicit target. **Select** starts inspection, not install.

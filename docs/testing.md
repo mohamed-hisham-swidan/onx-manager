@@ -189,16 +189,18 @@ Use a cancellable watchdog or clear the timeout in `finally` when waiting for a 
 
 ## Quality Gates
 
-The [Linux](../.github/workflows/ci-linux.yml) and [Windows](../.github/workflows/ci-windows.yml) workflows run the six repository gates plus backend, frontend, and desktop checks on eligible pushes and non-draft PRs to `master`. The [macOS](../.github/workflows/ci-macos.yml) and [Docker](../.github/workflows/ci-docker.yml) workflows also exclude changes limited to Markdown and `docs/` paths for push/PR events. There is **no current docs-only PR check**. Wave 3 will add a lightweight offline `scripts/check-docs-sync` gate that runs on docs-only PRs (tracked relative links and anchors, ADR index consistency, and durable facts derived from source), not a runtime build or external link crawl.
+**Documentation CI** (`.github/workflows/ci-docs.yml`) runs **Docs Sync** on every pull request, including docs-only and draft PRs, without runtime setup. Configure this check as required in branch protection. The [Linux](../.github/workflows/ci-linux.yml) and [Windows](../.github/workflows/ci-windows.yml) workflows run repository invariants and platform checks for eligible changes; [macOS](../.github/workflows/ci-macos.yml) and [Docker](../.github/workflows/ci-docker.yml) run separate smoke jobs.
 
-Run each gate with `python` and the backend development environment active.
+Use the backend environment for `python3 scripts/repo-checks.py` (defaults to `invariants`). The runner checks dependencies against `backend/pyproject.toml` and runs the first seven gates; Compose is separate.
 
-1. **DB Compatibility Floor** (`scripts/check-db-revision`): checks that the migration graph has exactly one head and that it equals the release floor (`b1e2100000035`); it neither opens a deployed database nor runs migrations.
-2. **Route/Permission Contract** (`scripts/check-route-contract`): compares the live FastAPI route inventory and dependency shape with [`contracts/permissions.yaml`](../contracts/permissions.yaml): 219 entries (218 HTTP method/path pairs and one WebSocket). The four docs entries are `not-applicable-public` in the contract, but [middleware still controls access](DEVELOPMENT.md#debugging-tips). Ten entries lack a recognized declarative permission dependency; some check account/scope inline. This gate does not verify handler or WebSocket authorization behavior. See [Repository Contracts](../contracts/README.md).
-3. **Ruff Baseline Gate** (`scripts/check-ruff-baseline`): zero new violations beyond the tracked baseline (`backend/ruff-baseline.json`).
-4. **Version Propagation** (`scripts/check-version-propagation`): checks that the backend `pyproject.toml`, frontend `package.json`, and live settings API response agree.
-5. **PowerShell UTF-8 BOM** (`scripts/check-ps1-bom`): checks all five tracked `.ps1` files for a UTF-8 BOM.
-6. **Stray DB Check** (`scripts/check-stray-db`): detects SQLite database and sidecar files directly in the repository root or backend root.
+1. **DB Compatibility Floor** (`scripts/check-db-revision`): the sole migration head must equal the startup floor (`b1e2100000039`). No live DB is opened.
+2. **Route/Permission Contract** (`scripts/check-route-contract`): 231 live routes (230 HTTP and one WebSocket), matched to [`contracts/permissions.yaml`](../contracts/permissions.yaml). Dependency shape is not proof of [runtime authorization](../contracts/README.md).
+3. **Ruff Baseline** (`scripts/check-ruff-baseline`): no new violations and no stale allowances.
+4. **Version Propagation** (`scripts/check-version-propagation`): backend project, npm manifests and lockfile roots, and the real settings API version agree.
+5. **PowerShell UTF-8 BOM** (`scripts/check-ps1-bom`): tracked PowerShell scripts start with the expected BOM; this is not a Windows parser test.
+6. **Stray DB** (`scripts/check-stray-db`): checks the repository and backend roots for SQLite database and sidecar files.
+7. **Docs Sync** (`scripts/check-docs-sync`): validates tracked Markdown links, path case, anchors and line ranges; rejects local-only artifacts; checks ADR metadata and [source facts](README.md#current-checkout-facts). It needs only Python 3.12+ and Git.
+8. **Compose Ingress** (`scripts/check-compose-ingress`): renders base, DooD and diagnostic configurations. Only the diagnostic override publishes the API, on loopback. Render evidence does not prove live TLS or DooD game networking.
 
 CI test & build jobs:
 - **Backend**: two Linux and Windows shards split versioning from other domains; macOS runs selected `not docker` smoke cases.
@@ -211,12 +213,12 @@ CI test & build jobs:
 - **Pyright** (`cd backend && pyright` or `./scripts/typecheck`): **advisory / local only** — not run in CI workflows and does not block merges.
 - **Coverage** (`pytest --cov=app`): optional locally and not enforced by CI.
 
-The current local, pre-push, reverify and CI entry points overlap but do not run identical checks. Wave 3 will consolidate shared orchestration while preserving platform-specific adapters. Python checks use the existing [requirements-based setup](DEVELOPMENT.md#backend).
+Shell and PowerShell `check`/`reverify` adapters share the repository runner. The backend test harness rejects unexpected outbound HTTP; the normal suites do not prove live provider downloads.
 
 Run these from the repository root:
 
 ```bash
-./scripts/check  # Backend lint, typecheck, and tests; not all six CI gate scripts
+./scripts/check  # Backend Ruff baseline, Pyright and tests; not all repository invariants
 (cd frontend && npm run typecheck && npm run lint && npm test && npm run build)
 (cd desktop && npm run lint && npm test)
 ```

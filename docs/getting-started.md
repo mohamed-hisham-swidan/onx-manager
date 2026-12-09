@@ -47,7 +47,7 @@ Add `-InstallDocker` to let the installer attempt Docker Desktop installation wh
 
 On current builds, the native installers update progress on one line in an interactive terminal. Use `--verbose` on Linux/macOS or `-VerboseOutput` on Windows to stream full command output. The Windows installer creates an **ONX Manager (Web)** browser shortcut.
 
-**`onx` quick reference:** `onx start`, `onx stop`, `onx restart`, `onx status`, `onx logs`, and `onx open`. Linux/macOS also provide `onx update` and `onx version`; see [Upgrading](DEPLOYMENT.md#upgrading).
+**`onx` quick reference:** `onx start`, `stop`, `restart`, `status`, `logs`, and `open`. The current native shims also support staged `onx update` commands; see [Upgrading](DEPLOYMENT.md#upgrading).
 
 ### Option 2: Docker Compose with DooD
 
@@ -81,11 +81,11 @@ New-Item -ItemType Directory -Force -Path backend/data/servers | Out-Null
 docker compose -f docker-compose.yml -f docker-compose.dood.yml up -d --build
 ```
 
-Open the frontend publish (port `80` by default), not `:8000` (the raw API, not the login UI). See [Deployment](DEPLOYMENT.md#option-2-docker-compose-with-dood) for health checks, `backend` service logs, and the published-port warning.
+Open the frontend publish (port `80` by default). In the current checkout the API port is private; the historical `v0.1.0` tag still has a raw API mapping. See [Deployment](DEPLOYMENT.md#option-2-docker-compose-with-dood) for health checks, `backend` logs and the diagnostic override.
 
 ### Option 3: Desktop App
 
-Use the Linux `.AppImage` or Windows `.exe` from the [release](https://github.com/mohamed-hisham-swidan/onx-manager/releases/tag/v0.1.0). On macOS, only a source path or optional unsigned build is available. **Remote VPS** needs the protected panel's root URL. **Local Panel** needs a separate native install; if it’s missing, the launcher shows a one-time setup command with **Copy Command**. On Linux use `--mode=local` explicitly: the copied command may not specify it.
+Use the Linux `.AppImage` or Windows `.exe` from the [release](https://github.com/mohamed-hisham-swidan/onx-manager/releases/tag/v0.1.0). On macOS, use the source path or an optional unsigned build. **Remote VPS** needs the protected panel's root URL. **Local Panel** needs a native install; the current launcher's **Copy Command** includes `--mode=local` on Linux.
 
 In the current desktop launcher, **Start Local Panel automatically** is on by default and remembers your choice. **Stop** cancels startup or stops the Local Panel from the launcher, so you can switch to **Remote VPS**. See [Desktop App](../desktop/README.md) for commands and packaging.
 

@@ -72,7 +72,7 @@ frontend/src/
 │   ├── InvitePage.tsx            # Token-based registration (/invite/:token)
 │   └── NotFoundPage.tsx          # 404 catch-all
 ├── stores/
-│   ├── authStore.ts             # JWT + refresh token persistence
+│   ├── authStore.ts             # Browser session metadata and permissions
 │   ├── uiStore.ts               # Theme + skin/accent/corner/density + sidebar state
 │   ├── wsStore.ts               # WebSocket connection state
 │   └── …                        # activity, last-used server, marketplace source, provision progress, toasts
@@ -128,7 +128,7 @@ Default options: `staleTime: 10s`, `retry: 1`, `refetchOnWindowFocus: false`.
 
 Zustand stores expose selectors so components can subscribe to the state they use:
 
-- **`authStore`** (`frontend/src/stores/authStore.ts`) — Access token, refresh token, and auth state. Persists both tokens in `localStorage` under `onx_auth`, not in HttpOnly cookies; XSS in the panel origin can read them.
+- **`authStore`** holds browser session metadata and authorization state. Host-only HttpOnly cookies hold the credentials, not `localStorage`.
 - **`uiStore`** (`frontend/src/stores/uiStore.ts`) — Mode, six skins (12 base palettes), accent, corners and shell state. Appearance preferences persist as `onx_theme`, `onx_skin`, `onx_accent` and `onx_corner_style`; density is composition guidance, not a stored setting. The inline HTML initializer writes dark on first visit before the TypeScript initializer runs; account for it when adding CSP. See [skin initialization](../design/SKINS.md#pre-paint-initialization-flicker-prevention).
 - **`wsStore`** (`frontend/src/stores/wsStore.ts`) — WebSocket `connectionState` and `connected` boolean.
 - **`activityStore`** (`frontend/src/stores/activityStore.ts`) — Server activity stream and notification logs.
@@ -178,11 +178,9 @@ Forms use controlled React inputs and submit through the API client, often via T
 
 `SystemStatusGuard` checks `GET /api/v1/setup/status` for guest and protected routes. In JWT mode, it sends uninitialized instances to `/setup` and redirects `/setup` to `/login` once initialized. In `local_zero_login` mode, it redirects `/setup` and `/login` to `/`. The invitation page verifies its own token.
 
-`AuthGuard` allows protected routes without a JWT in `local_zero_login` mode. Otherwise it uses the authenticated state, attempting refresh when a refresh token is available before redirecting to `/login`. `RequirePermission` gates UI routes; the backend independently authorizes requests. See the [access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matrix).
+`AuthGuard` admits eligible Local Owner requests or recovers a browser session before redirecting to `/login`. Backend authorization remains independent of `RequirePermission`. Successful remote bootstrap sends the operator to Login without issuing a session.
 
-`ServerShell` resolves URL or persisted branch context for Advanced servers. Working branches are not independent servers; catalog, installed inventory, files and runtime operations can use different scopes. Scoped Marketplace keeps branch for installed state and submission but does not pass it into search and recommendation requests today. See [Marketplace](plugins-and-marketplace.md#4-frontend). The Files route admits log viewers, but its current page/query checks still require Files access.
-
-**D13/D16 target:** replace browser token storage with coordinated, revocable cookie sessions; require explicit Login after successful remote bootstrap rather than issuing credentials that race the guard. See [ADR-0022](../decisions/0022-cookie-sessions-csrf-and-ws-tickets.md).
+`ServerShell` resolves URL or persisted branch context for Advanced servers. Scoped Marketplace preserves branch and product type. A Logs-only viewer can open logs without general Files access.
 
 Exposure controls can prompt for Owner credentials when the backend returns `403 PASSWORD_REQUIRED_FOR_EXPOSURE`.
 
@@ -220,15 +218,15 @@ The manager connects for JWT-authenticated or eligible local zero-login sessions
 
 ### Client (`frontend/src/websocket/client.ts`)
 
-- Connects to `/ws` with `?token=<access-jwt>` for JWT sessions, or without a token for local zero-login. Use `wss://` remotely and keep the query credential out of [upgrade logs and traces](../API.md#websocket-protocol).
+- Requests a fresh opaque ticket from `/api/v1/ws/ticket` before each `/ws` connection. The one-use ticket expires after 30 seconds and travels in the subprotocol offer, not the URL.
 - Auto-reconnect with exponential backoff: base 1s, max 30s, max 10 retries
 - 30-second ping interval for keepalive
-- `auth_expired` destroys the current socket client; ordinary transport closure can reconnect, reread credentials and resubscribe.
+- Expiry, revocation and transport loss end the current socket. Reconnect uses current browser authority and a new ticket.
 - Message queue flushes on reconnect
 - Channel subscriptions automatically re-sent on reconnect
 - Binary type set to `arraybuffer` for binary frame support
 
-The client exposes in-band access JWT renewal, but ordinary HTTP rotation is not wired into it and may leave HTTP working while live updates stop. Initial and reconnected views also use REST fetches; WebSocket delivery is not proof of operation completion. **D15 target:** obtain a fresh one-use ticket on reconnect and recover authoritative operation state via REST, independently of Console delivery. See [ADR-0022](../decisions/0022-cookie-sessions-csrf-and-ws-tickets.md).
+On reconnect or foreground recovery, refetch operation status through REST. WebSocket progress is not a completion or replay guarantee. See [ADR-0022](../decisions/0022-cookie-sessions-csrf-and-ws-tickets.md).
 
 ### Message Protocol
 
@@ -260,8 +258,8 @@ Invalidation events are derived from domain event types: `ServerCreated`/`Server
 
 `frontend/src/services/api.ts` — `createApiClient` returns a typed fetch wrapper with:
 
-- Automatic Bearer token injection from `authStore`
-- Auto-refresh on 401 responses (deduplicated via `refreshing` promise guard)
+- Same-origin requests use cookies and send the intent header for CSRF protection.
+- Session refresh on eligible 401s is coordinated within and across tabs; browser code does not inject bearer credentials.
 - Structured error handling: `ApiError` with status, code, message, detail
 - Covers the REST surface under `/api/v1/*` across auth, servers, backups, plugins, monitoring, users, settings, software catalog, and schedules
 

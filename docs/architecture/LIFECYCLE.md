@@ -18,13 +18,15 @@
 | `STOPPING` | `"stopping"` | A stop is in progress; the panel is waiting for the container to exit. |
 | `STOPPED` | `"stopped"` | The panel recorded a clean stop or reconciled the runtime as stopped; this is not independent proof of runtime absence. |
 | `CRASHED` | `"crashed"` | The panel detected an abnormal container exit or provider failure and recorded diagnostics when available. |
-| `RESTORING` | `"restoring"` | The immediate restore command persists this guard before file work so ordinary concurrent starts are rejected. Its `finally` path attempts to return the server to `STOPPED`, even after a reported restore failure. The state alone proves neither settlement nor recoverability. |
+| `RESTORING` | `"restoring"` | Immediate restore holds a mutation guard. An on-next-start restore stays pending until start/restart consumes it. |
 
 Container liveness comes from Docker rather than a host PID. While the backend is running, its supervisor checks the container and uses startup logs and crash reports to determine readiness; a delayed boot can also be verified with a Server List Ping. A running container can therefore remain `STARTING`. On backend restart, reconciliation checks Docker state and can reattach supervision to a live container.
 
-Persisted state, container liveness and Minecraft readiness are separate facts. Current recovery does not prove runtime absence across every error path or replay every interrupted filesystem transaction. A backend crash can strand `RESTORING`; the two-tier path stages and journals directory swaps, but startup does not discover every restore journal and a failed take-back is not proof that the previous live tree survived. An on-next-start restore stays pending until start/restart consumes it, not in `RESTORING` merely because it was accepted.
+Persisted status, Docker liveness and readiness are separate facts. An unavailable daemon does not prove absence. Startup recovery replays durable swap journals or fences the affected server as `RECOVERY_REQUIRED` rather than discarding an ambiguous tree. See [ADR-0021](../decisions/0021-transactional-recovery-and-fail-closed-liveness.md).
 
-**Accepted, pending:** [ADR-0021](../decisions/0021-transactional-recovery-and-fail-closed-liveness.md) requires durable fenced intent, verified preimages, replay or per-server fencing, and positive absence rather than assumed stopped. [ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md) defines deferred durable operation leases, reattachment, Safe Drain and authoritative REST outcomes. Current asynchronous tracking does not resume all interrupted operations; see [Database](DATABASE.md#operations-subsystem).
+Ordinary panel shutdown leaves games running. Owner-only **Safe Drain / Stop All** previews main runtimes and rechecks confirmed identities before stopping them. An unknown or failed result is unresolved. See [ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md).
+
+Confirm the discovered world inventory before import or protected capture; add supported custom roots for plugin-managed worlds instead of assuming the default `world` directory. A missing required root is not a new world to initialize. Review explicit backup/template delete-or-archive choices when deleting a server. Investigate unknown liveness, ambiguous ownership and pinned recovery data before orphan cleanup.
 
 See [Providers](PROVIDERS.md) for Docker status and RCON behavior and [Provisioning](PROVISIONING.md) for installer behavior.
 

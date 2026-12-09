@@ -23,24 +23,17 @@ reads it first, then falls back to installed package metadata and finally
 settings API use that resolver. The frontend Settings page reads `version`
 from `GET /api/v1/settings`, not from frontend package metadata.
 
-When bumping the version, keep the fallback and the frontend `package.json`
-and `package-lock.json` version metadata in sync. `scripts/check-version-propagation`
-compares `pyproject.toml`, `frontend/package.json`, and an in-process settings
-API response; it does not check the lockfile independently.
+Keep the fallback, root/frontend/desktop npm manifests and tracked lockfiles
+in sync. `scripts/check-version-propagation` compares them against the backend
+project version and an in-process settings API response. Electron packages get
+their version from `desktop/package.json`.
 
 ## Release
 
-Run `./scripts/release v0.1.0` with release dependencies installed, once the
-version changes are committed. The script rejects tracked uncommitted changes
-and uses its argument as the tag; it neither bumps versions nor checks that
-the tag matches the package version.
-
-The script runs `scripts/check` (backend Ruff baseline, Pyright, and backend
-tests), then `check-version-propagation`, `check-db-revision`, and
-`check-stray-db` from `scripts/`. Pyright is advisory for CI and merges, but
-a Pyright failure stops `scripts/check` and thus the release. The release
-script does not run `check-route-contract`, `check-ps1-bom`, or frontend or
-desktop tests.
+Use the [release acceptance checklist](roadmap/v0.1.1.md#release-gate) before
+changing versions or tagging. `scripts/release` is not that checklist:
+it takes a tag as input, runs only a subset of the gates and pushes the tag
+to `origin` after building. Do not run it during pre-QA.
 
 It builds the backend image as `onx-manager:latest` and the frontend assets.
 With `IMAGE_REPO` set to a registry-qualified name it tags
@@ -50,14 +43,14 @@ annotated Git tag and push the tag to `origin`.
 
 ## Upgrade Compatibility
 
-The published `v0.1.0` installers and the current branch's `onx update` are not a safe release-upgrade mechanism. `v0.1.1` is planned as the first public release and a clean installation baseline, not a supported in-place migration from `v0.1.0`. Preserve existing data and config separately; do not point a clean installation at an existing database expecting a compatibility guarantee.
+`v0.1.1` is intended as the first public release and clean installation baseline, not a supported in-place migration from the historical `v0.1.0` tag. Preserve existing data and config separately.
 
-The `/update` foundation for safe release upgrades and rollback starts at `v0.1.1`; it is planned, not shipped. The release workflow must preflight the target, preserve a recoverable copy of the database, config/keys and server data, apply migrations and verify health, with a documented recovery path on failure. The current [deployment commands](DEPLOYMENT.md#upgrading) do not provide these guarantees. This panel upgrade policy is separate from changing a Minecraft server's version.
+The [native update foundation](DEPLOYMENT.md#upgrading) separates panel preview from host apply, verifies a recovery snapshot, stages migrations and checks health before activation. Rollback refuses to discard later data. Support requires Linux and Windows rehearsal from the candidate baseline. Panel upgrades are separate from changing a Minecraft server's version.
 
 ## Database Compatibility
 
-The minimum database revision for `0.1.0` is `b1e2100000035`, also the current
-Alembic head. `RELEASE_MINIMUM_DB_REVISION` in
+The minimum database revision for this `0.1.0` checkout is `b1e2100000039`, also
+the current Alembic head. `RELEASE_MINIMUM_DB_REVISION` in
 `backend/app/core/persistence/db_revision.py` is the runtime declaration. The
 application checks the live revision against migration ancestry, not textual
 ordering. It accepts the floor or a compatible descendant and refuses startup

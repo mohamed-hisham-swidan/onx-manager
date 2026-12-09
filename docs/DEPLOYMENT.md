@@ -12,20 +12,18 @@ These are fresh-install defaults for explicitly selected profiles. `ONX_DEPLOYME
 
 | Profile | Bind address | Default access mode | Auth mode | One-Time Setup Token | Panel / API URL (default ports) |
 |---|---|---|---|---|---|
-| `local` | Loopback (`127.0.0.1` or `::1`) | `LOCAL` | `local_zero_login` only while uninitialized or in `LOCAL`, and only without a configured password; otherwise JWT | No | Same origin, e.g. `http://127.0.0.1:8000/` and `/api/v1/…` |
-| `local` | Non-loopback | `GLOBAL` | JWT | Required for first setup | Native panel/API on port `8000`; use HTTPS or an SSH tunnel |
-| `vps` | Loopback | `GLOBAL` | JWT | Required for first setup | Same origin, e.g. `http://127.0.0.1:8000/` and `/api/v1/…`; use a tunnel for remote administration |
-| `vps` | Non-loopback | `GLOBAL` | JWT | Required for first setup | Use the [protected panel origin](#remote-panel-ingress). Native serves the built panel/API; Compose serves the panel and proxied API on `80` and also publishes a raw API port on `8000`. |
+| `local` | Loopback (`127.0.0.1` or `::1`) | `LOCAL` | `local_zero_login` if eligible and passwordless; otherwise browser session | No | Same origin, e.g. `http://127.0.0.1:8000/` and `/api/v1/…` |
+| `local` | Non-loopback | `GLOBAL` | Browser session | Required for first setup | Use a protected HTTPS panel origin |
+| `vps` | Loopback | `GLOBAL` | Browser session | Required for first setup | Configure local TLS or reach a trusted HTTPS listener through an SSH tunnel |
+| `vps` | Non-loopback | `GLOBAL` | Browser session | Required for first setup | Use the [protected panel origin](#remote-panel-ingress). Compose publishes the frontend only. |
 
-`LOCAL` permits self-registration as a Viewer; `GLOBAL` is invite-only. Updating access mode does not change the deployment profile. In `local_zero_login`, the panel opens without `/setup` or `/login`. Set Owner credentials before enabling external exposure or changing the bind to a non-loopback address. Attempting `LOCAL` → `GLOBAL` without a password returns `403 PASSWORD_REQUIRED_FOR_EXPOSURE` and leaves the mode unchanged, so it does not lock out the Owner.
+`LOCAL` permits self-registration as a Viewer; `GLOBAL` is invite-only. The access mode does not change the deployment profile. Eligible Local Owner access opens the panel without `/setup` or `/login`. First-time VPS setup creates the Owner, then sends the user to Login without signing in. Browser sign-in uses host-only `HttpOnly; Secure; SameSite=Lax` cookies and same-origin CSRF checks; machine callers use [scoped API keys](API.md#authentication).
 
 If you start Uvicorn manually on loopback without setting a profile, the application settings default to `vps` (JWT and a setup token), but the initial access mode defaults to `LOCAL`. Set the profile explicitly to get the installer defaults above.
 
 ### One-Time Setup Token
 
-The token is single-use and expires after 30 minutes by default. Get it from `onx logs`, `journalctl -u onx-manager -n 40` on Linux with systemd, or `backend/config/.bootstrap_token` on the native host. In Compose use `docker compose -f docker-compose.yml -f docker-compose.dood.yml logs backend` (base-only: `docker compose logs backend`). Set `ONX_BOOTSTRAP_TOKEN` before first boot to supply your own. For a backend-generated token, restart the backend if it expires before setup.
-
-If the setup screen or API response suggests `docker compose logs onx-backend`, use `backend` instead: `onx-backend` is the container name, not the Compose service. `docker logs onx-backend` addresses the container directly. Treat the setup token and logs containing it as credentials.
+The token is single-use and expires after 30 minutes by default. Get it from `onx logs`, `journalctl -u onx-manager.service -n 40` on Linux, or `backend/config/.bootstrap_token` on the native host. In Compose use `docker compose logs backend` (include both Compose files when using DooD). `backend` is the service name; `onx-backend` is the container name. Set `ONX_BOOTSTRAP_TOKEN` before first boot to supply your own. Treat the token and logs containing it as credentials.
 
 ## Option 1: Native Installer
 
@@ -45,7 +43,7 @@ The native installers provision Python 3.12 via `uv`, build the SPA for FastAPI 
 
 The current checkout's native installers accept system Node major 20 or newer with npm, or provision portable Node 22. The `v0.1.0` tag accepted major 18 or newer; neither check guarantees compatibility with the locked dependencies. Use Node 22.13+ within 22.x, or see the [exact frontend test floor](DEVELOPMENT.md#prerequisites). Interactive installs on the current checkout update progress on one line. To stream full output, pass `--verbose` to `install.sh` or `-VerboseOutput` to `install.ps1`.
 
-On Linux/macOS: `onx start`, `onx stop`, `onx restart`, `onx status`, `onx logs`, `onx open`, `onx update`, and `onx version`. The Windows shim supports `start`, `stop`, `restart`, `status`, `logs`, and `open`.
+The native CLI supports `onx start`, `stop`, `restart`, `status`, `logs`, `open` and `update`. The shell shim also exposes `onx version` as an alias for `onx update status`.
 
 > [!WARNING]
 > Run the backend with **`--workers 1` only**. RCON clients, rate limits, `InProcessQueue`, and APScheduler are process-local. The systemd unit and Docker startup already use one worker.
@@ -62,7 +60,7 @@ Start from the tagged clone above or the [`v0.1.0` ZIP](https://github.com/moham
 > DooD mounts `/var/run/docker.sock`: the backend container has root-equivalent access to the host. Keep the panel off untrusted networks unless protected by TLS, authentication, and network controls. Keep **`--workers 1`** if customizing startup.
 
 > [!WARNING]
-> The current Compose stack publishes `${ONX_API_PORT:-8000}:8000` on all host interfaces by default, bypassing Nginx. This is the backend API, **not the SPA or login UI** (`ONX_STATIC_DIR=off`). Remove the backend host mapping in your deployment copy, or bind it to `127.0.0.1` only for deliberate local diagnostics. Do not expose it directly to the Internet. Protect the frontend's HTTP listener separately.
+> Base and merged DooD Compose files in this checkout do not publish the raw API. For host-local diagnosis only, explicitly add [`docker-compose.dev-api.yml`](../docker-compose.dev-api.yml); it publishes `127.0.0.1:8000` and does not serve the SPA. The historical `v0.1.0` tag still publishes the API by default; do not expose that legacy mapping.
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.dood.yml up -d --build
@@ -113,9 +111,9 @@ Use one canonical HTTPS origin at the domain root, e.g. `https://panel.example.c
 Set `ONX_PANEL_ORIGIN=https://panel.example.com` on the backend to pin that origin for browser sessions and invite links. Use an origin only: no trailing slash, path, query, or fragment. Include the port if it is not the default HTTPS port.
 
 - **Native Linux:** Bind the backend to `127.0.0.1` with the `vps` profile; serve the built SPA from that backend. Terminate TLS at host Nginx and proxy `/` (including API and WebSocket paths) to the backend's loopback port.
-- **Compose:** Proxy to the frontend Nginx, not directly to `backend:8000`. For host Nginx, bind the frontend publish to loopback; for an Nginx edge in Compose, join the frontend's network and publish only the edge. Keep `backend` reachable by service DNS without a host port. The shipped Compose files do **not** implement that private-by-default layout yet; adjust binds/publishes and firewall rules before opening the edge. The planned default removes the backend publish from base and DooD, with a separate opt-in `127.0.0.1:8000` diagnostic override and corrected forwarded-scheme handling.
+- **Compose:** Proxy to the frontend Nginx, not directly to `backend:8000`. For host Nginx, bind the frontend publish to loopback in deployment configuration; for a containerized edge, remove the frontend host publish and expose only the edge. The backend remains private on the Compose service network.
 
-Forward the canonical `Host` and trusted scheme/client metadata, replacing untrusted client forwarding headers at the edge and trusting only the intended proxy hops. The bundled frontend Nginx currently uses its immediate HTTP scheme for `X-Forwarded-Proto` behind a TLS edge; do not assume the backend sees the original scheme. Forward `Upgrade`/`Connection` for `/ws` over upstream HTTP/1.1 and set idle timeouts for long-lived connections. Log paths without WebSocket query credentials. Check upload limits and timeouts at **every** hop (the bundled proxy's body limit is `1024m`); a successful login does not validate WebSockets or large uploads. Verify first-run/login, authenticated API, WebSocket reconnect, and representative uploads through the canonical origin before relying on an ingress.
+The edge must replace client forwarding headers with canonical `Host`, scheme and client metadata. The bundled frontend preserves the supplied `X-Forwarded-Proto`, falling back to its own scheme when absent. Restrict direct access to the frontend behind TLS, and configure backend trust only for the intended proxy hops. Forward WebSocket upgrades over HTTP/1.1. Check limits at **every** proxy (bundled body limit `1024m`; modpack inspection read timeout `660s`). Verify setup, login, API, WSS reconnect and uploads through the canonical origin.
 
 For a host Nginx edge, put the following in the `http` context. The upstream shown is native; for host Nginx in front of Compose, use the **loopback-published frontend** port instead. Install a certificate for the canonical hostname before enabling the listener.
 
@@ -164,21 +162,24 @@ The [desktop app](../desktop/README.md) connects to a **Remote VPS** without a l
 
 ## Upgrading
 
-Stop the native backend and back up `backend/data` and `backend/config` first.
+The native update foundation starts with a clean `v0.1.1` baseline. It does not upgrade an installation from the historical `v0.1.0` tag. Do not use raw Git pull or reinstall over an update-managed installation.
 
-- **Branch checkout:** `onx update` runs `git pull --ff-only` against the current branch's upstream, then re-runs the local installer.
-- **Detached release tag** (such as `v0.1.0`): fetch the new release tag, check it out, then re-run `./install.sh`. `onx update` does not switch tags.
+1. As Owner/admin, use **Update** (`/update`) to preview a supported release tag and the SHA-256 of a trusted release bundle. The host CLI also supports `onx update preview <tag> <sha256>`.
+2. Stop the games using **Safe Drain / Stop All**, confirm the outcomes, and stop the panel before applying on the host. Run `onx update apply <authorization> <bundle>` as the installation owner. The updater checks the bundle, stages code/dependencies and a migrated DB, verifies the recovery snapshot and staged health, then activates the new generation.
+3. Use `onx update status` for the active receipt. For rollback, stop the panel and games and run `onx update rollback`; it refuses to discard later DB/config/world changes. Keep an independent backup.
 
-The native installers and Docker image run `alembic upgrade head` directly. `launcher.py` and Electron run the schema reconciler before launching the backend. See [Database Migrations & Compatibility Floor](#database-migrations--compatibility-floor).
+Compose does not participate in native update. Linux/Windows update and rollback acceptance is pending; see [upgrade compatibility](VERSIONING.md#upgrade-compatibility).
 
-`onx update` is a branch helper, not a transactional release updater. It does not prove backup recovery, validate the new instance, or revert failed migrations. The `v0.1.1` release is planned as a clean installation baseline, with no supported in-place `v0.1.0` migration promise. A safe release upgrade workflow from `v0.1.1` onward is planned, not shipped; see [upgrade compatibility](VERSIONING.md#upgrade-compatibility).
+## Panel and Game Exposure
+
+**Panel Exposure** or a non-loopback panel bind requires Owner credentials. **Server Exposure** can be managed by an authorized operator even on a passwordless Local Panel; the UI warns about disabled online mode or whitelist. **Off** disables the managed provider route, not Docker's published bind: direct, LAN or router access may still work. Provider state does not prove external TCP, UDP or HTTP reachability.
 
 ## Environment Variables
 
 | Variable | Default | Description |
 |---|---|---|
 | `ONX_DEPLOYMENT_PROFILE` | `vps` | Panel UI profile (`vps` or `local`) |
-| `ONX_PANEL_PORT` / `ONX_API_PORT` | `80` / `8000` | Host port mappings used by `docker-compose.yml` |
+| `ONX_PANEL_PORT` | `80` | Frontend host port in base Compose; there is no base API host mapping. |
 | `ONX_PANEL_BIND_HOST` / `ONX_PANEL_BIND_PORT` | `127.0.0.1` / `8000` | Uvicorn bind address and port. A new installer `.env` uses `0.0.0.0` for `vps` and `127.0.0.1` for `local`; `docker-compose.yml` sets `0.0.0.0` inside the container. |
 | `ONX_STATIC_DIR` | Auto-detects `frontend/dist` when available | Path to built SPA; `off` disables backend static serving |
 | `ONX_DATABASE_URL` | `sqlite+aiosqlite:///data/onx.db` (`sqlite+aiosqlite:////app/data/onx.db` in Compose) | SQLite deployment URL. PostgreSQL URLs are recognized, but the release migration chain is SQLite-specific; see [Database Architecture](architecture/DATABASE.md). |
@@ -243,7 +244,7 @@ docker compose -f docker-compose.yml -f docker-compose.dood.yml build && docker 
 
 ## Database Migrations & Compatibility Floor
 
-**ONX Manager 0.1.0 requires Alembic revision `b1e2100000035`** (enforced fail-closed at startup via `app.core.persistence.db_revision`).
+**This `0.1.0` development checkout requires Alembic revision `b1e2100000039`**, enforced fail-closed at app startup. The historical tag has a different floor.
 
 - The Docker startup command and both native installers run `alembic upgrade head` before the app starts. For local backend startup, `launcher.py` and Electron run `app.core.persistence.reconciler`. Backend app startup itself checks the revision; it does not migrate it.
 - For manual upgrades, stop the app and use the backend virtual environment:

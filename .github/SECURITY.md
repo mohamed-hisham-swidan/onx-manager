@@ -22,4 +22,4 @@ Instead, report them privately using [GitHub Private Vulnerability Reporting](ht
 
 ## Security Architecture Reference
 
-See [Security Architecture](../docs/architecture/SECURITY.md) for authentication, runtime RBAC, file sandboxing, encryption and container boundaries. The [contract inventory](../contracts/README.md) records route and dependency shape; authorization is enforced by the application, not by that inventory. Before entering credentials remotely, follow [protected ingress](../docs/DEPLOYMENT.md#remote-panel-ingress) and review the [DooD socket warning](../docs/DEPLOYMENT.md#option-2-docker-compose-with-dood).
+See the [Security Architecture](../docs/architecture/SECURITY.md) for browser sessions, CSRF, scoped `onx_` keys and WebSocket tickets. The [route inventory](../contracts/README.md) checks route/dependency shape, not authorization. Configure [protected ingress](../docs/DEPLOYMENT.md#remote-panel-ingress) before using remote credentials and review the [DooD socket warning](../docs/DEPLOYMENT.md#option-2-docker-compose-with-dood).

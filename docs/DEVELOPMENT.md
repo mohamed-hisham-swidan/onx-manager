@@ -85,8 +85,8 @@ runs `scripts/preflight.py` before launching. Normal preflight preserves healthy
 services; force cleanup is for an intentional stop or restart.
 
 Launcher port preference is `ONX_BACKEND_PORT`, legacy `MCS_BACKEND_PORT`, then
-`backend_port` in `.onx/config.json`, then `8000`. If the launcher selects a
-fallback port, it records the active port in `.onx/backend.port` and passes it
+the `backend_port` launcher setting, then `8000`. If the launcher selects a
+fallback port, it records the active port and passes it
 to Vite. Standalone Vite reads `ONX_BACKEND_PORT` or defaults to `8000`.
 
 ### Runtime Reconciliation and Legacy Cleanup
@@ -171,19 +171,19 @@ See the [Testing Guide](testing.md) for test commands, isolation, and CI quality
 
 ## Docker Development
 
-For a panel-only build, run `docker compose up --build` from the root. Open the frontend publish (`http://localhost/` by default), not `:8000`, which is the separately published raw API in the current stack. Use `docker compose logs backend`; `onx-backend` is the container name. See [DooD deployment](DEPLOYMENT.md#option-2-docker-compose-with-dood) for Minecraft containers, persistent host paths and the socket warning.
+For a panel-only build, run `docker compose up --build` and open the frontend (`http://localhost/` by default). Use `docker compose logs backend`; `onx-backend` is a container name. The API port is private unless you add the loopback-only diagnostic override. See [DooD deployment](DEPLOYMENT.md#option-2-docker-compose-with-dood) for Minecraft containers and the socket warning.
 
 ## Module Structure
 
-The 10 layered bounded contexts organize domain code, application handlers, and infrastructure adapters. Three flat support modules provide event storage, shared primitives, and storage adapters. See the [architecture module map](architecture/ARCHITECTURE.md#repository--layered-architecture).
+The layered contexts organize domain code, application handlers and infrastructure adapters. Flat support packages provide shared primitives and storage adapters. See the [architecture module map](architecture/ARCHITECTURE.md#repository--layered-architecture).
 
 ## Debugging Tips
 
 - **Database lock errors**: Check process status for duplicate backends before running [preflight cleanup](#local-process-preflight).
-- **WebSocket not connecting**: Vite proxies `/ws` to `ONX_BACKEND_PORT`, defaulting to `8000`. If running Vite manually with a launcher-selected fallback port, set `ONX_BACKEND_PORT` to the active port from `.onx/backend.port`.
+- **WebSocket not connecting**: Set `ONX_BACKEND_PORT` to the active backend port when starting standalone Vite after a fallback. Check ticket minting, exact Origin and the `/ws` upgrade separately.
 - **Migration conflicts**: `alembic merge` to resolve branch points
-- **401 on API calls**: Check auth store — tokens expire after 15 minutes; refresh is automatic but requires a valid refresh token
-- **FastAPI auto-docs**: Open `http://127.0.0.1:<port>/docs` on the active backend port (default `8000`). With debug off, docs are served only to direct loopback requests on the `local` profile and return `404` on the `vps` profile or for non-loopback requests. Forwarding headers such as `X-Forwarded-For`, `Forwarded`, or `X-Real-IP` disqualify a request from direct-loopback access even if the reported client IP is loopback. Debug enables docs regardless of profile or client; keep it off on exposed deployments. See the [access and first-run matrix](DEPLOYMENT.md#access-and-first-run-matrix).
+- **401 on API calls**: Check the browser session and HTTPS origin, or the scopes and expiry of the `onx_` API key. Browser JWTs are not bearer credentials.
+- **FastAPI auto-docs**: Use `http://127.0.0.1:<port>/docs` on a direct Local Panel listener. VPS denies docs even with debug enabled. Forwarded requests do not qualify as direct loopback. See [runtime visibility](architecture/SECURITY.md#documentation--metrics-exposure).
 
 ## Cross-References
 

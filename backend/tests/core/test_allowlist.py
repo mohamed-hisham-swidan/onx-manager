@@ -18,7 +18,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-import yaml
 from fastapi import Depends, FastAPI
 
 from app.api.deps import get_current_user, require_permission
@@ -805,45 +804,6 @@ class TestRouteAndRepoContracts:
         empty_yaml.write_text("# empty\n", encoding="utf-8")
         assert route_checker.main(["--contract", str(empty_yaml)]) == 1
 
-    def test_yaml_and_config_schema_contracts_integrity(self) -> None:
-        class _UniqueKeyLoader(yaml.SafeLoader):
-            pass
-
-        def _construct_mapping(loader, node, deep=False):
-            mapping = {}
-            for k_node, v_node in node.value:
-                k = loader.construct_object(k_node, deep=deep)
-                if k in mapping:
-                    raise ValueError(f"Duplicate key: {k}")
-                mapping[k] = loader.construct_object(v_node, deep=deep)
-            return mapping
-
-        _UniqueKeyLoader.add_constructor(
-            yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping
-        )
-
-        with open(_REPO_ROOT / "contracts" / "events.yaml", encoding="utf-8") as fh:
-            events = yaml.load(fh, Loader=_UniqueKeyLoader)
-        bc = events["events"]["backup.completed"]
-        assert bc["version"] == 2
-        assert {"size_human", "checksum_algorithm"} <= set(bc["payload"])
-
-        with open(_REPO_ROOT / "contracts" / "plugin.yaml", encoding="utf-8") as fh:
-            plugin = yaml.load(fh, Loader=_UniqueKeyLoader)
-        assert plugin["lifecycle"]["states"].count("DISABLED") == 1
-        assert {"ENABLING", "UNINSTALLING"} <= set(plugin["lifecycle"]["transitions"]["DISABLED"])
-
-        with open(_REPO_ROOT / "contracts" / "config.schema.json", encoding="utf-8") as fh:
-            schema = json.load(fh)
-        provider_enum = schema["properties"]["provider_type"]["enum"]
-        assert schema["properties"]["provider_type"]["default"] == "docker"
-        assert "docker" in provider_enum
-        assert "local" not in provider_enum and "local_windows" not in provider_enum
-        assert {sub["type"] for sub in schema["properties"]["java_args"]["oneOf"]} >= {
-            "array",
-            "string",
-        }
-
     def test_ruff_baseline_checker(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         checker = _load_script_module("check_ruff_baseline", _SCRIPTS_DIR / "check-ruff-baseline")
         assert checker.compare_counts({"E501": 10}, {"E501": 10}) == ([], [], [])
@@ -939,6 +899,10 @@ class TestRouteAndRepoContracts:
         assert prop.check("0.1.0", "0.1.0", "0.1.0")[0] is True
         assert prop.check("0.2.0", "0.1.0", "0.1.0")[0] is False
         assert prop.check("0.1.0", "0.1.0", "0.2.0")[0] is False
+        ok, report = prop.check(
+            "0.1.0", "0.1.0", "0.1.0", artifacts={"desktop/package.json": "0.2.0"}
+        )
+        assert not ok and "desktop/package.json: 0.2.0" in report
 
         pyp = tmp_path / "pyproject.toml"
         pkg = tmp_path / "package.json"

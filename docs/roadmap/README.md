@@ -11,7 +11,7 @@ Each upcoming milestone gets its own dedicated file in this folder once its scop
 | Version | Status | Highlights |
 |---|---|---|
 | `v0.1.0` | Tagged baseline | See the [changelog](../../CHANGELOG.md) for release notes and [Architecture](../architecture/ARCHITECTURE.md) for supported workflows. |
-| [`v0.1.1`](v0.1.1.md) | Accepted; pending implementation | Four waves covering recovery, ingress, auth, operator workflows, runtime hardening, and release acceptance. |
+| [`v0.1.1`](v0.1.1.md) | Pre-QA; release not cut | Recovery, ingress, auth, operator workflows, runtime hardening, and release acceptance. |
 | [Post-`v0.1.1`](v0.1.1.md#planned-for-future-releases-post-v011) | Planned; unscheduled | WebAuthn passkeys, break-glass account recovery, resumable uploads, managed proxies, and opt-in online backups. |
 
 ## Contribute / shape the roadmap

@@ -71,6 +71,6 @@ Location: `backend/app/modules/server/infrastructure/providers/docker.py`
 
 See the [access and first-run matrix](../DEPLOYMENT.md#access-and-first-run-matrix) for deployment choices.
 
-## Accepted v0.1.1 target — pending implementation (Wave 3)
+## Panel Shutdown and Orphan Handling
 
-Panel shutdown should leave games running and restart should reattach supervision. A separate operator **Safe Drain / Stop All** must verify game exits. See [ADR-0023](../decisions/0023-https-ingress-private-api-and-async-operations.md) for supervision and resource bounds, and the [release roadmap](../roadmap/v0.1.1.md) for platform acceptance. The inactive SSH provider is scheduled for removal; this does not retire live legacy ownership checks.
+Panel shutdown leaves games running; startup checks ownership before reattaching supervision. **Safe Drain / Stop All** is an Owner action with a target preview and per-server results. The inactive SSH provider was removed; legacy `tmux` and `/proc` checks still identify owned processes. Do not blanket-prune Docker resources or treat a diagnostic report as deletion authorization.

@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / "backend"
 SCRIPTS = ROOT / "scripts"
 GATES = (
+    "check-docs-sync",
     "check-route-contract",
     "check-db-revision",
     "check-version-propagation",
@@ -48,7 +49,9 @@ def run_gate(name: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("invariants", "backend", "reverify"))
+    parser.add_argument(
+        "mode", nargs="?", default="invariants", choices=("invariants", "backend", "reverify")
+    )
     args = parser.parse_args()
     try:
         if args.mode == "backend":

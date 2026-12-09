@@ -1,9 +1,9 @@
 # ONX Manager Desktop App
 
-The Electron app opens the same ONX Manager web panel in a native window. Use the system tray to open the window, switch connections, restart the Local Panel, or quit.
+The Electron app (locked to **45.6.1** in this checkout) opens the same ONX Manager web panel in a native window. Use the system tray to open the window, switch connections, restart the Local Panel, or quit.
 
 - **Local Panel:** Starts an existing installation and waits for it to be ready. **Start Local Panel automatically** is on by default and remembers your choice. On the launcher, **Stop** cancels startup or stops a running Local Panel. If the Local Panel exits unexpectedly, the launcher shows the reason, logs, and a **Restart Local Panel** action.
-- **Remote VPS:** Enter the canonical panel root URL, not an `/api` endpoint, subpath or raw Compose backend port. Use [protected ingress](../docs/DEPLOYMENT.md#remote-panel-ingress); both the Node connection probe and browser renderer must trust the certificate. A successful probe does not verify the SPA or WebSocket behavior. A successful remote connection switch stops the Local Panel, not necessarily its Minecraft containers.
+- **Remote VPS:** Enter the canonical HTTPS panel root URL, not an `/api` endpoint, subpath or raw Compose backend port. Use [protected ingress](../docs/DEPLOYMENT.md#remote-panel-ingress); the Node connection probe and browser renderer must trust the certificate. The probe is followed by a panel load before committing the switch; this does not replace login or WebSocket acceptance. Switching from the Local Panel stops its backend, not its Minecraft containers.
 
 ## Prerequisites & Standalone Installers
 
@@ -39,9 +39,9 @@ Modern npm versions block package `postinstall` scripts (including `electron`'s 
 
 If `desktop/node_modules` lives on a filesystem mounted with `noexec` (`EACCES`), `ensure-electron.js` prints instructions to copy `dist/` to an executable folder and set `ELECTRON_OVERRIDE_DIST_PATH`.
 
-Press `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) or select **Switch Connection** from the system tray to return to the launcher and switch between the Local Panel and saved remote servers.
+Use **Switch Connection** in the panel, the system tray, or `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS).
 
-Saved connections do not have separate storage partitions. Different origins have separate Web Storage; two labels for the same origin share it. Removing a saved connection does not revoke a session.
+The launcher and panel use separate sandboxed windows and preloads. The launcher has an in-memory partition; Local Panel has a dedicated persistent partition, and each saved remote profile has its own persistent partition even when origins match. Cookies stay in those panel profiles; there is no native `safeStorage` grant. Removing a saved profile clears that profile's local browser data, not server-side sessions.
 
 ## Packaging Installers
 

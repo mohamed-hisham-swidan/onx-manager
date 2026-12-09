@@ -23,10 +23,10 @@ Run Minecraft servers in containers, manage plugins, mods, and modpacks, and tes
 These features describe the current development branch. The quick start below installs the latest tagged release; see the [changelog](CHANGELOG.md#unreleased) for unreleased changes.
 
 - **Simple Mode & Git & Versioning**: Start in Simple Mode, or switch to Advanced Mode on Linux to test config and plugin changes on isolated Git branches before going live.
-- **Change Version**: Checks Modrinth compatibility, attempts a pre-change backup, checks health, and supports rollback. Do not rely on automatic rollback as your only copy of server data. See the [software support matrix](docs/architecture/ARCHITECTURE.md#software-support) for creation, upgrade, and modpack loaders.
-- **Plugins, Mods & Modpacks**: Browse all three tabs in the Marketplace. Install a Modrinth pack into a new server, or choose **Modpack** in **Create Server** to select a catalog pack or drop in a local `.mrpack` or CurseForge `.zip` on a supported POSIX host.
-- **Network Exposure**: Use Playit.gg, Cloudflare Tunnel, or UPnP. Companion services include Bedrock Edition (Geyser, `19132/UDP`), Simple Voice Chat (`24454/UDP`), and BlueMap (`8100/TCP`).
-- **Backups & Desktop**: Schedule backups, configure local or S3 archive storage, and use the optional Electron app to start the Local Panel or connect to a remote panel.
+- **Change Version**: Checks compatibility and requires a verified recovery artifact before changing the live server. Keep an independent backup. See the [software support matrix](docs/architecture/ARCHITECTURE.md#software-support) for supported loaders.
+- **Plugins, Mods & Modpacks**: Browse add-ons and create a server from a Modrinth pack or a local archive. Installing into an existing server is a separate action; selecting a pack for inspection does not install it.
+- **Network Exposure**: Panel access and Minecraft exposure are separate. The panel needs credentials before external exposure; turning off managed game exposure does not unpublish Docker ports.
+- **Backups & Desktop**: Schedule backups, use local or S3 archive storage, and start a Local Panel or connect to a Remote VPS with the isolated [Electron app](desktop/README.md).
 
 > **Security:** Role and credential controls do not protect host ports published directly. See [remote ingress](docs/DEPLOYMENT.md#remote-panel-ingress), the [DooD socket warning](docs/DEPLOYMENT.md#option-2-docker-compose-with-dood), and the [Security Policy](.github/SECURITY.md).
 
@@ -80,7 +80,7 @@ See [Getting Started](docs/getting-started.md) for prerequisites and [Access and
 
 ## Architecture
 
-ONX Manager is a FastAPI modular monolith with 13 backend modules (10 layered bounded contexts and 3 flat support modules), SQLite by default, and an in-process task queue. The native install serves the React SPA from the backend; the Electron shell is optional. Minecraft servers run in Docker containers managed by the host daemon.
+ONX Manager is a FastAPI modular monolith with SQLite and an in-process task queue. The native install serves the React SPA from the backend; the Electron shell is optional. Minecraft servers run in Docker containers managed by the host daemon. Stopping the panel normally leaves games running; use **Safe Drain / Stop All** for a planned game shutdown.
 
 See [Architecture Overview](docs/architecture/ARCHITECTURE.md) for the runtime topology and module boundaries.
 

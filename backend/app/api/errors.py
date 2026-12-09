@@ -322,7 +322,6 @@ def _error_response(
     return JSONResponse(
         status_code=status,
         content={
-            # Contract specification keys (contracts/api.yaml)
             "code": code,
             "message": safe_error,
             "details": detail,

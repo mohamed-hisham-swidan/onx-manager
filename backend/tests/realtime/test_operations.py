@@ -893,7 +893,7 @@ async def test_run_isolated_test_timeout_budget_covers_full_run(tmp_path: Path) 
 
 
 # ---------------------------------------------------------------------------
-# Operation WS projection, authorization, and contracts/events.yaml parity
+# Operation WS projection, authorization, and operation event field inventory
 # ---------------------------------------------------------------------------
 
 

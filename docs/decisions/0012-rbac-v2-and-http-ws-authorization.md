@@ -18,9 +18,9 @@ Instance owners need to delegate administration without granting every operator 
 - Operators can delegate limited access without creating custom roles.
 - New or changed routes must update the contract. Coverage is not a claim that every route requires authentication.
 
-## Planned v0.1.1 Amendment (Wave 1)
+## Credential Scope and Audit Retention
 
 - Scope invite authority and delegated grants to the acting credential, not merely its owning user; an invite can still assign several authorized servers.
 - Keep API documentation and metrics off public VPS ingress, including with debug enabled. Expose diagnostics only through deliberately configured private access with appropriate authorization.
-- Redact secrets from errors, logs and audit records. Before pruning `audit_log`, commit a verifiable retention checkpoint independently of the mutable chain so retained entries remain verifiable.
-- Use only the `onx_` API-key prefix at cutover; legacy API keys must be replaced. Browser sessions and socket revocation follow [ADR-0022](0022-cookie-sessions-csrf-and-ws-tickets.md).
+- Redact secrets in errors and logs. Audit pruning verifies the chain and retains a checkpoint for subsequent verification; it does not defend against wholesale DB rewrite.
+- Machine keys use only the `onx_` prefix; reissue legacy keys. Browser sessions and socket revocation follow [ADR-0022](0022-cookie-sessions-csrf-and-ws-tickets.md).
