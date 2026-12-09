@@ -287,8 +287,6 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                 return (
                   <tr
                     key={file.path}
-                    draggable={canDragDownload}
-                    onDragStart={canDragDownload ? (e) => onDownloadDragStart(e.dataTransfer, file) : undefined}
                     className={`transition-colors ${
                       isRowSelectedInSplit
                         ? "bg-accent-primary/10"
@@ -413,7 +411,9 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                               <IconButton
                                 icon="download"
                                 aria-label="Download"
-                                title={`Download ${file.name}`}
+                                title={canDragDownload ? `Download or drag out ${file.name}` : `Download ${file.name}`}
+                                draggable={canDragDownload}
+                                onDragStart={canDragDownload ? (e) => onDownloadDragStart(e.dataTransfer, file) : undefined}
                                 size="sm"
                                 variant="ghost"
                                 className="text-text-muted hover:text-text-primary hover:bg-surface-muted"

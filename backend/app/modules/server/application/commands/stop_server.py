@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from pydantic import Field
 
@@ -82,7 +82,9 @@ class StopServerHandler(CommandHandler[StopServerCommand]):
                 if pinned and (
                     provider_type != "docker" or handle.external_id != pinned.expected_external_id
                 ):
-                    raise ConflictError(f"Server '{sid}' runtime changed before maintenance stop")
+                    raise ConflictError(
+                        f"Server '{sid}' runtime handle changed before maintenance stop"
+                    )
                 if initial_status not in _ACTIVE:
                     raise ServerNotRunningError(sid)
                 if initial_status != ServerStatus.STOPPING:
@@ -112,14 +114,25 @@ class StopServerHandler(CommandHandler[StopServerCommand]):
                                 status = ServerRuntimeStatus.STOPPED
                         else:
                             if not delivery_unknown:
-                                save_verified = (
-                                    await provider.stop(handle, force=command.force) is True
-                                )
+                                stop_handle = handle
+                                if (
+                                    provider_type == "docker"
+                                    and initial_status == ServerStatus.STARTING
+                                    and not command.force
+                                ):
+                                    stop_handle = replace(
+                                        handle, metadata={**handle.metadata, "cancel_boot": True}
+                                    )
+                                save_verified = await provider.stop(
+                                    stop_handle, force=command.force
+                                ) is True
                             status = await provider.status(handle)
                             runtime_verified = status in _EXITED
                     if not runtime_verified:
                         failure = f"Runtime exit not confirmed ({status.value})"
                 except TimeoutError as exc:
+                    if pinned:
+                        raise
                     # The daemon may have accepted a mutation even when its CLI timed out.
                     raise LifecycleRecoveryRequiredError(sid) from exc
                 except Exception as exc:

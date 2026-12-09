@@ -180,8 +180,9 @@ describe("ServerFilesPage", () => {
 
     const row = await screen.findByRole("row", { name: /notes : ü\+\.txt/ });
     const dataTransfer = { setData: vi.fn(), effectAllowed: "uninitialized" };
-    expect(row).toHaveAttribute("draggable", "true");
-    fireEvent.dragStart(row, { dataTransfer });
+    const download = within(row).getByRole("button", { name: "Download" });
+    expect(download).toHaveAttribute("draggable", "true");
+    fireEvent.dragStart(download, { dataTransfer });
     expect(dataTransfer.setData).toHaveBeenCalledWith(
       "DownloadURL",
       `application/octet-stream:notes%20%3A%20%C3%BC%2B.txt:${window.location.origin}/api/v1/servers/srv-1/files/download?path=config%2Fnotes+%3A+%C3%BC%2B.txt&branch=dev%2Fconfig`,
@@ -201,7 +202,6 @@ describe("ServerFilesPage", () => {
     expect(uploadServerFileMock).not.toHaveBeenCalled();
 
     const directory = screen.getByRole("row", { name: /world/ });
-    expect(directory).toHaveAttribute("draggable", "false");
     dataTransfer.setData.mockClear();
     fireEvent.dragStart(directory, { dataTransfer });
     expect(dataTransfer.setData).not.toHaveBeenCalled();
@@ -214,8 +214,9 @@ describe("ServerFilesPage", () => {
 
     const row = await screen.findByTestId("log-row-logs/latest.log");
     const dataTransfer = { setData: vi.fn() };
-    expect(row).toHaveAttribute("draggable", "true");
-    fireEvent.dragStart(row, { dataTransfer });
+    const download = within(row).getByRole("button", { name: "Download latest.log" });
+    expect(download).toHaveAttribute("draggable", "true");
+    fireEvent.dragStart(download, { dataTransfer });
     expect(dataTransfer.setData).toHaveBeenCalledWith(
       "DownloadURL",
       `application/octet-stream:latest.log:${window.location.origin}/api/v1/servers/srv-1/files/download?path=logs%2Flatest.log&branch=dev&scope=logs`,
@@ -227,7 +228,7 @@ describe("ServerFilesPage", () => {
     renderPage();
 
     const row = await screen.findByRole("row", { name: /server\.properties/ });
-    expect(row).toHaveAttribute("draggable", "false");
+    expect(within(row).getByRole("button", { name: "Download" })).toHaveAttribute("draggable", "false");
   });
 
   it("ISS-044: opening a file shows actual file content, not a JSON wrapper", async () => {
@@ -520,7 +521,8 @@ describe("ServerFilesPage", () => {
     renderPage("srv-1", ["/servers/srv-1/files?view=live-state&path=%2Fplugins"]);
 
     expect(await screen.findByText("whitelist.json")).toBeInTheDocument();
-    expect(screen.getByRole("row", { name: /whitelist\.json/ })).toHaveAttribute("draggable", "false");
+    const liveRow = screen.getByRole("row", { name: /whitelist\.json/ });
+    expect(within(liveRow).queryByRole("button", { name: "Download" })).not.toBeInTheDocument();
     expect(screen.getAllByText("2.0 KB").length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/Read-Only Binary/i)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Navigate to parent directory" })).toBeInTheDocument();

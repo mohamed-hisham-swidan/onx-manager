@@ -318,6 +318,7 @@ class TestClassDRconSelfHealing:
                 port=25565,
                 pid=12345,
                 metadata={"container_id": f"onx-{sid}"},
+                start_time=1767225600,
             )
         )
 
@@ -402,6 +403,7 @@ class TestClassDRconSelfHealing:
                 port=25566,
                 pid=22345,
                 metadata={"container_id": f"onx-{sid}"},
+                start_time=1767225600,
             )
         )
 
@@ -1986,6 +1988,7 @@ class TestPortAllocationAndRconIsolation:
                         port=25569,
                         pid=9001,
                         metadata={"session_name": f"onx-{sid}", "rcon_port": 25579},
+                        start_time=1767225600,
                     )
                 ),
                 console=AsyncMock(return_value=[]),

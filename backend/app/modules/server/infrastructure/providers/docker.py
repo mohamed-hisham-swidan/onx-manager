@@ -1336,11 +1336,9 @@ class DockerProvider(ServerProvider):
                             container_rcon_port=container_rcon_port,
                         )
 
-                    started_at_dt = await self.get_container_started_at(target_container)
-                    if started_at_dt is None:
-                        started_at_dt = datetime.now(UTC)
-                    start_time_epoch = int(started_at_dt.timestamp())
-                    started_at_iso = started_at_dt.isoformat().replace("+00:00", "Z")
+                    start_time_epoch, started_at_iso = await self._launch_epoch(
+                        server_id, str(existing_info.get("Id") or ""), target_container
+                    )
 
                     handle = ServerHandle(
                         provider="docker",
@@ -1432,7 +1430,6 @@ class DockerProvider(ServerProvider):
             raise ProviderError("docker", "start", f"Container creation failed: {output.strip()}")
         created_container_id = output.strip()
 
-        launch_fallback_utc = datetime.now(UTC)
         returncode, output = await self._docker_command("start", container_name)
         if (
             returncode != 0
@@ -1477,7 +1474,6 @@ class DockerProvider(ServerProvider):
                         "docker", "start", f"Container creation failed: {out_c.strip()}"
                     )
                 created_container_id = out_c.strip()
-                launch_fallback_utc = datetime.now(UTC)
                 returncode, output = await self._docker_command("start", container_name)
 
         if returncode != 0:
@@ -1551,11 +1547,9 @@ class DockerProvider(ServerProvider):
             self._rcon_cache[server_id] = entry
             self._rcon_info[server_id] = entry
 
-        started_at_dt = await self.get_container_started_at(container_name)
-        if started_at_dt is None:
-            started_at_dt = launch_fallback_utc
-        start_time_epoch = int(started_at_dt.timestamp())
-        started_at_iso = started_at_dt.isoformat().replace("+00:00", "Z")
+        start_time_epoch, started_at_iso = await self._launch_epoch(
+            server_id, created_container_id, container_name
+        )
 
         return DeploymentResult(
             status=ServerRuntimeStatus.RUNNING,
@@ -1802,8 +1796,16 @@ class DockerProvider(ServerProvider):
             handle.provider, handle.server_id, identity,
             {**handle.metadata, "started_at_iso": epoch},
         )
+        cancel_boot = handle.metadata.get("cancel_boot") is True and not force
         if force:
             await self._docker_command("kill", identity)
+        elif cancel_boot:
+            rc, output = await self._docker_command("stop", "--time", "20", identity)
+            if rc != 0:
+                raise ProviderError(
+                    "docker", "stop", f"Could not cancel server startup: {output.strip()}",
+                    details={"delivery": "unknown"},
+                )
         else:
             reply = await self.execute_command(pinned, "save-all flush")
             if not _SAVE_FLUSH_ACK.search(reply):
@@ -1830,7 +1832,7 @@ class DockerProvider(ServerProvider):
             )
         await self._close_rcon_client(handle.server_id)
         self._evict_rcon_state(handle)
-        return not force and observed and status == ServerRuntimeStatus.STOPPED
+        return not (force or cancel_boot) and observed and status == ServerRuntimeStatus.STOPPED
 
     async def status(self, handle: ServerHandle) -> ServerRuntimeStatus:
         status, _, _ = await self._observe_runtime(handle)
@@ -1853,6 +1855,22 @@ class DockerProvider(ServerProvider):
         if returncode != 0 or not output.strip():
             return None
         return parse_rfc3339_timestamp(output.strip())
+
+    async def _launch_epoch(
+        self, server_id: str, container_id: str, container_name: str,
+    ) -> tuple[int | None, str | None]:
+        reference = container_id or container_name
+        started_at = await self.get_container_started_at(reference)
+        if started_at is None:
+            from app.modules.server.infrastructure.signal_detection import parse_rfc3339_timestamp
+
+            # A formatted inspect can fail transiently. Read the owned state instead
+            # of substituting the panel's clock, which is not Docker's boot epoch.
+            _, _, epoch = await self._observe_runtime(ServerHandle("docker", server_id, reference))
+            started_at = parse_rfc3339_timestamp(epoch)
+        if started_at is None:
+            return None, None
+        return int(started_at.timestamp()), started_at.isoformat().replace("+00:00", "Z")
 
     async def wait_ready(
         self,
@@ -1979,9 +1997,12 @@ class DockerProvider(ServerProvider):
         return None
 
     async def execute_command(self, handle: ServerHandle, command: str) -> str:
+        def console_error(message: str) -> ProviderError:
+            return ProviderError("docker", "execute_command", message, operator_message=message)
+
         disabled = self._rcon_disabled_reason(handle)
         if disabled:
-            raise ProviderError("docker", "execute_command", disabled)
+            raise console_error(disabled)
         rcon_creds = await self._resolve_rcon_credentials(handle)
         if rcon_creds:
             host, port, password = rcon_creds
@@ -2032,8 +2053,8 @@ class DockerProvider(ServerProvider):
                     handle.server_id,
                     port,
                 )
-                raise ProviderError(
-                    "docker", "execute_command", f"RCON authentication failed: {exc}"
+                raise console_error(
+                    "RCON authentication failed. Check the RCON configuration."
                 ) from exc
             except RCONCommandNotSentError as exc:
                 logger.warning(
@@ -2047,15 +2068,11 @@ class DockerProvider(ServerProvider):
                 with contextlib.suppress(Exception):
                     container_alive = await self.status(handle) == ServerRuntimeStatus.RUNNING
                 if container_alive:
-                    raise ProviderError(
-                        "docker",
-                        "execute_command",
+                    raise console_error(
                         "Server console is still starting up (RCON is not ready yet). "
                         "Wait for 'Done!' in the logs and try again.",
                     ) from exc
-                raise ProviderError(
-                    "docker",
-                    "execute_command",
+                raise console_error(
                     "Server container is not running or RCON is unavailable.",
                 ) from exc
 
@@ -2063,17 +2080,11 @@ class DockerProvider(ServerProvider):
         with contextlib.suppress(Exception):
             container_alive = await self.status(handle) == ServerRuntimeStatus.RUNNING
         if container_alive:
-            raise ProviderError(
-                "docker",
-                "execute_command",
+            raise console_error(
                 "Server console is still starting up (RCON is not ready yet). "
                 "Wait for 'Done!' in the logs and try again.",
             )
-        raise ProviderError(
-            "docker",
-            "execute_command",
-            "RCON is not enabled or server container is not running.",
-        )
+        raise console_error("RCON is not enabled or server container is not running.")
 
     async def write_exec_input(
         self,

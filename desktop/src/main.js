@@ -55,6 +55,7 @@ const PANEL_LOAD_TIMEOUT_MS = 20000;
 
 const coordinator = new ConnectionCoordinator();
 const configuredSessions = new WeakSet();
+const dragSavePaths = new Set();
 let localCapabilityMediationInstalled = false;
 
 let launcherWindow = null;
@@ -275,6 +276,29 @@ function loadCandidatePanelWindow({ mode, url, label, partition, signal, gen }) 
         backgroundThrottling: true,
       },
     });
+
+    const saveDragDownload = (_event, item, sender) => {
+      if (panelWindow !== candidateWin || sender !== candidateWin.webContents) return;
+      const chain = item.getURLChain();
+      if (chain.length !== 1 || !isSameOrigin(chain[0], url)) return;
+      const target = new URL(chain[0]);
+      if (!/^\/api\/v1\/servers\/[^/]+\/files\/download$/.test(target.pathname)) return;
+      if (target.searchParams.get("desktop_drag") !== "1") return;
+
+      const name = path.win32.basename(item.getFilename())
+        .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/[. ]+$/, "");
+      const { name: stem, ext } = path.parse(name || "download");
+      const desktop = app.getPath("desktop");
+      let destination = path.join(desktop, `${stem}${ext}`);
+      for (let i = 1; fs.existsSync(destination) || dragSavePaths.has(destination); i++) {
+        destination = path.join(desktop, `${stem} (${i})${ext}`);
+      }
+      dragSavePaths.add(destination);
+      item.once("done", () => dragSavePaths.delete(destination));
+      item.setSavePath(destination);
+    };
+    panelSession.on("will-download", saveDragDownload);
+    candidateWin.once("closed", () => panelSession.removeListener("will-download", saveDragDownload));
 
     candidateWin.setMenuBarVisibility(false);
     if (typeof candidateWin.removeMenu === "function") {

@@ -110,8 +110,14 @@ async def test_quick_restart_stale_latest_log_fresh_mtime_cannot_mark_docker_rea
         seen_commands.append(args)
         if args[0] == "inspect" and any("{{.State.StartedAt}}" in a for a in args):
             return 0, f"{started_at_iso}\n"
-        if args[0] == "inspect" and any("{{.State.Status}}" in a for a in args):
-            return 0, "running 0 false\n"
+        if args[0] == "inspect" and any("{{.Id}}|" in a for a in args):
+            cid = "a" * 64
+            lbl = '{"com.onx-manager.server_id":"srv-quick-restart"}'
+            st = (
+                '{"Status":"running","Running":true,"ExitCode":0,'
+                f'"OOMKilled":false,"StartedAt":"{started_at_iso}"}}'
+            )
+            return 0, f"{cid}|{lbl}|{st}\n"
         if args[0] == "logs":
             assert "--since" in args, f"Expected --since in docker logs call, got {args}"
             ts = now.strftime("%Y-%m-%dT%H:%M:%S.500000000Z")
@@ -167,8 +173,14 @@ async def test_reused_container_ignores_pre_cutoff_done_and_passes_only_after_cu
     async def fake_docker_command(*args: str, **_kwargs: object) -> tuple[int, str]:
         if args[0] == "inspect" and any("{{.State.StartedAt}}" in a for a in args):
             return 0, f"{started_at_iso}\n"
-        if args[0] == "inspect" and any("{{.State.Status}}" in a for a in args):
-            return 0, "running 0 false\n"
+        if args[0] == "inspect" and any("{{.Id}}|" in a for a in args):
+            cid = "a" * 64
+            lbl = '{"com.onx-manager.server_id":"srv-reused"}'
+            st = (
+                '{"Status":"running","Running":true,"ExitCode":0,'
+                f'"OOMKilled":false,"StartedAt":"{started_at_iso}"}}'
+            )
+            return 0, f"{cid}|{lbl}|{st}\n"
         if args[0] == "logs":
             assert "--since" in args
             idx = args.index("--since")

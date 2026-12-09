@@ -1071,7 +1071,14 @@ export function ServerShell() {
                         onClick={() =>
                           isNonMainBranch
                             ? branchStartMutation.mutate()
-                            : startMutation.mutate(serverId!)
+                            : startMutation.mutate(serverId!, {
+                                onError: (err) => {
+                                  toast("error", "Server start failed", err.message);
+                                  void queryClient.invalidateQueries({
+                                    queryKey: queryKeys.console.history(serverId!),
+                                  });
+                                },
+                              })
                         }
                       >
                         Start

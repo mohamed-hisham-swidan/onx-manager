@@ -40,7 +40,10 @@ export function useServerFilesController() {
   const { copy } = useClipboard();
   const queryClient = useQueryClient();
   const api = useMemo(() => createAuthenticatedApi(), []);
-  const hasCookieSession = useAuthStore((state) => state.user?.auth_type === "cookie");
+  const canDragDownload = useAuthStore((state) =>
+    state.user?.auth_type === "cookie" ||
+    (state.user?.auth_type === "local_zero_login" && window.onxDesktop?.isDesktop === true),
+  );
 
   const canAccessFiles = serverId ? permissions.canFiles(serverId) : false;
   const canViewLogsOnly = Boolean(
@@ -717,12 +720,13 @@ export function useServerFilesController() {
     }
   };
 
-  // Native downloads use the session cookie. Live Data's content API returns
-  // JSON, and the raw download route can resolve to a different branch worktree.
-  const onDownloadDragStart = hasCookieSession && serverId && !isLiveState
+  // Native downloads use the cookie or the isolated Local panel's capability.
+  // Live Data returns JSON and cannot use the raw branch download route.
+  const onDownloadDragStart = canDragDownload && serverId && !isLiveState
     ? (dataTransfer: DataTransfer, file: Pick<FileItem, "name" | "path">) => {
-        const url = getServerFileDownloadUrl(serverId, file.path, activeBranch, isLogsView ? "logs" : undefined);
-        setFileDownloadDragData(dataTransfer, file.name, url);
+        const url = new URL(getServerFileDownloadUrl(serverId, file.path, activeBranch, isLogsView ? "logs" : undefined));
+        if (window.onxDesktop?.isDesktop) url.searchParams.set("desktop_drag", "1");
+        setFileDownloadDragData(dataTransfer, file.name, url.href);
       }
     : undefined;
 

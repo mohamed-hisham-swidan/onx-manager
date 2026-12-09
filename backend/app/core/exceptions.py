@@ -449,6 +449,8 @@ class ProviderError(InfrastructureError):
         operation: str,
         detail: str = "",
         details: dict[str, Any] | None = None,
+        *,
+        operator_message: str | None = None,
     ) -> None:
         msg = f"{provider} {operation} failed"
         if detail:
@@ -458,7 +460,7 @@ class ProviderError(InfrastructureError):
             d["detail"] = detail
         if details:
             d.update(details)
-        super().__init__(msg, retryable=True, details=d)
+        super().__init__(operator_message or msg, retryable=True, details=d)
         self.provider = provider
         self.operation = operation
         self.detail = detail

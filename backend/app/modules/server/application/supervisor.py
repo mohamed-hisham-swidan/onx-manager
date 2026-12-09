@@ -147,7 +147,8 @@ class RuntimeSupervisor:
             # stalled ~39 min in TestServers::test_stop_server with the only
             # unbounded await in the path being this one.
             logger.warning(
-                'Supervisor task for server "%s" did not exit within %.1fs — detaching (task=%s sid=%s)',
+                'Supervisor task for server "%s" did not exit within %.1fs — '
+                "detaching (task=%s sid=%s)",
                 self._server_name,
                 timeout,
                 task.get_name() if hasattr(task, "get_name") else "?",
@@ -223,7 +224,8 @@ class RuntimeSupervisor:
                 server = await self._repo_get(ServerId(self._server_id))
                 if self._stop_event.is_set():
                     logger.info(
-                        'Concurrent stop detected during RUNNING transition for server "%s" — skipping sid=%s',
+                        'Concurrent stop detected during RUNNING transition for server "%s" — '
+                        "skipping sid=%s",
                         self._server_name,
                         self._server_id,
                     )
@@ -722,11 +724,15 @@ class RuntimeSupervisor:
         await self._stop_runtime_on_crash()
         await self._cleanup_os_resources()
 
+        crash_lines = diag.last_log_lines or []
+        if not self._startup_verified:
+            reason = diag.failure_reason or "The Minecraft process exited before it was ready."
+            crash_lines = [f"[ERROR] Server startup failed: {reason}", *crash_lines]
         try:
             server = await self._repo_get(ServerId(self._server_id))
             server.crash(
                 exit_code=diag.exit_code or -1,
-                last_log_lines=diag.last_log_lines or [],
+                last_log_lines=crash_lines,
             )
             await self._repo_save(server)
         except Exception:
@@ -746,7 +752,8 @@ class RuntimeSupervisor:
                 self._on_crash(self._server_id, diag)
             except Exception:
                 logger.exception(
-                    'Crash callback failed server="%s" sid=%s provider=%s handle=%s phase=_handle_crash callback',
+                    'Crash callback failed server="%s" sid=%s provider=%s handle=%s '
+                    "phase=_handle_crash callback",
                     self._server_name,
                     self._server_id,
                     prov_type,

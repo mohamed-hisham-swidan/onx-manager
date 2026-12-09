@@ -55,6 +55,7 @@ async function launchRemotePanel(t, windowImageEmpty) {
   const windows = [];
   const identity = {};
   const ipcHandlers = new Map();
+  const sessions = new Map();
   const noop = () => {};
   let startup;
 
@@ -112,7 +113,15 @@ async function launchRemotePanel(t, windowImageEmpty) {
       }),
     },
     session: {
-      fromPartition: () => ({ setPermissionRequestHandler: noop, setPermissionCheckHandler: noop }),
+      fromPartition: (partition) => {
+        if (!sessions.has(partition)) {
+          sessions.set(partition, Object.assign(new EventEmitter(), {
+            setPermissionRequestHandler: noop,
+            setPermissionCheckHandler: noop,
+          }));
+        }
+        return sessions.get(partition);
+      },
     },
   };
   const mainPath = path.join(desktopRoot, "src", "main.js");
@@ -121,6 +130,7 @@ async function launchRemotePanel(t, windowImageEmpty) {
     __dirname: path.dirname(mainPath),
     process: { platform: "linux", argv: ["--chooser"], on: noop },
     setTimeout,
+    URL,
     clearTimeout,
     require: (id) => {
       if (id === "electron") return fakeElectron;
@@ -152,7 +162,7 @@ async function launchRemotePanel(t, windowImageEmpty) {
   assert.equal(panel.visible, true);
   assert.equal(launcher.options.webPreferences.partition, LAUNCHER_PARTITION);
   assert.equal(panel.options.webPreferences.partition, getRemotePartitionName(profile.id));
-  return { windows, iconPath };
+  return { windows, iconPath, dataDir, sessions };
 }
 
 test("Launcher and remote Panel share the packaged Linux identity and window icon", async (t) => {
@@ -177,6 +187,32 @@ test("an empty native image leaves the resolved constructor icon path in place",
     assert.equal(win.options.icon, iconPath);
     assert.equal(win.appliedIcon, undefined);
   }
+});
+
+test("only matching panel drag downloads save to the Desktop without overwriting", async (t) => {
+  const { windows: [launcher, panel], dataDir, sessions } = await launchRemotePanel(t, false);
+  const session = sessions.get(panel.options.webPreferences.partition);
+  const url = "https://panel.example/api/v1/servers/a/files/download?path=a.txt&desktop_drag=1";
+  const item = (target = url) => Object.assign(new EventEmitter(), {
+    getURLChain: () => [target],
+    getFilename: () => "a.txt",
+    setSavePath(destination) { this.destination = destination; },
+  });
+  fs.writeFileSync(path.join(dataDir, "a.txt"), "original");
+  const wrongSender = item();
+  session.emit("will-download", {}, wrongSender, launcher.webContents);
+  assert.equal(wrongSender.destination, undefined);
+  const wrongOrigin = item(url.replace("panel.example", "elsewhere.example"));
+  session.emit("will-download", {}, wrongOrigin, panel.webContents);
+  assert.equal(wrongOrigin.destination, undefined);
+  const dragged = item();
+  session.emit("will-download", {}, dragged, panel.webContents);
+  assert.equal(dragged.destination, path.join(dataDir, "a (1).txt"));
+  const simultaneous = item();
+  session.emit("will-download", {}, simultaneous, panel.webContents);
+  assert.equal(simultaneous.destination, path.join(dataDir, "a (2).txt"));
+  panel.emit("closed");
+  assert.equal(session.listenerCount("will-download"), 0);
 });
 
 test("launcher.html uses Obsidian Graphite tokens, inline X-and-ring SVG, and single-row local actions", () => {

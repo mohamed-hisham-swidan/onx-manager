@@ -334,8 +334,6 @@ export const LogsTabView: React.FC<LogsTabViewProps> = ({
                       key={item.path}
                       data-testid={`log-row-${item.path}`}
                       onClick={() => onOpenLog(item)}
-                      draggable={canDragDownload}
-                      onDragStart={canDragDownload ? (e) => onDownloadDragStart(e.dataTransfer, item) : undefined}
                       className={`cursor-pointer transition-colors ${
                         isSelected
                           ? "bg-accent-primary/10"
@@ -373,7 +371,9 @@ export const LogsTabView: React.FC<LogsTabViewProps> = ({
                         <IconButton
                           icon="download"
                           aria-label={`Download ${item.name}`}
-                          title={`Download ${item.name}`}
+                          title={canDragDownload ? `Download or drag out ${item.name}` : `Download ${item.name}`}
+                          draggable={canDragDownload}
+                          onDragStart={canDragDownload ? (e) => onDownloadDragStart(e.dataTransfer, item) : undefined}
                           size="sm"
                           variant="ghost"
                           className="text-text-muted hover:bg-surface-muted hover:text-text-primary"

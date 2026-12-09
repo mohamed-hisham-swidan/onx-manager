@@ -486,6 +486,31 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                             launch_config=server.launch_config,
                         )
                 add_timeline_milestone(None, "Provider.start() completed", server_name, sid)
+                external_id = (
+                    result.metadata.get("container_id") or result.metadata.get("session_name")
+                )
+                epoch = result.start_time or result.metadata.get("start_time")
+                if not external_id:
+                    raise LifecycleRecoveryRequiredError(sid)
+                startup_handle = ServerHandle(
+                    provider_type, sid, external_id,
+                    {"start_time": epoch, "server_dir": server_dir},
+                )
+                observed = await provider.status(startup_handle)
+                if observed in (ServerRuntimeStatus.STOPPED, ServerRuntimeStatus.EXITED_ERROR):
+                    diagnostics = await provider.collect_diagnostics(startup_handle)
+                    from app.core.exceptions import ProviderError
+
+                    raise ProviderError(
+                        provider_type,
+                        "start",
+                        diagnostics.failure_reason or "Minecraft exited before startup completed.",
+                        details={"container_logs": diagnostics.last_log_lines},
+                    )
+                if observed != ServerRuntimeStatus.RUNNING or (
+                    provider_type == "docker" and not epoch
+                ):
+                    raise LifecycleRecoveryRequiredError(sid)
             except TimeoutError as exc:
                 if spawn_entered:
                     raise LifecycleRecoveryRequiredError(sid) from exc
@@ -494,6 +519,8 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                     error="Provider pre-flight timed out",
                     error_code="STARTUP_TIMEOUT",
                 )
+            except LifecycleRecoveryRequiredError:
+                raise
             except Exception as exc:
                 if spawn_entered:
                     failure_handle = ServerHandle(
@@ -540,15 +567,6 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                     },
                 )
 
-            external_id = result.metadata.get("container_id") or result.metadata.get("session_name")
-            epoch = result.start_time or result.metadata.get("start_time")
-            if not external_id:
-                raise LifecycleRecoveryRequiredError(sid)
-            observed = await provider.status(
-                ServerHandle(provider_type, sid, external_id, {"start_time": epoch})
-            )
-            if observed != ServerRuntimeStatus.RUNNING:
-                raise LifecycleRecoveryRequiredError(sid)
             await manager.assert_current(lease)
             async with UnitOfWork(self._event_bus) as uow:
                 repo = SQLServerRepository(uow.session)
