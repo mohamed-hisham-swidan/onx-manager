@@ -150,11 +150,11 @@ describe("PluginListPage", () => {
     expect(screen.getByText("Select a server")).toBeInTheDocument();
   });
 
-  it("hides install button until a server is selected", () => {
+  it("hides marketplace browsing until a server is selected", () => {
     renderPage();
-    expect(screen.queryByText("Install Plugin")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Browse Marketplace" })).not.toBeInTheDocument();
     selectServer();
-    expect(screen.getByText("Install Plugin")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Browse Marketplace" })).toBeInTheDocument();
   });
 
   it("renders plugin cards by default after selecting a server", () => {
@@ -260,11 +260,11 @@ describe("PluginListPage", () => {
     expect(mockUninstallMutate).toHaveBeenCalledWith("plg-1", expect.any(Object));
   });
 
-  it("navigates to the marketplace when install is clicked", () => {
+  it("navigates to the marketplace from the action bar", () => {
     renderPage();
     selectServer();
     mockNavigate.mockReset();
-    fireEvent.click(screen.getByText("Install Plugin"));
+    fireEvent.click(screen.getByRole("button", { name: "Browse Marketplace" }));
     expect(mockNavigate).toHaveBeenCalledWith("/marketplace?server=srv-1");
   });
 
@@ -465,9 +465,14 @@ describe("PluginListPage", () => {
         </QueryClientProvider>,
       );
 
-      const dropzone = screen.getByTestId("plugins-dropzone");
+      const dropzone = document.body;
       const jarFile = new File(["jar-bytes"], "MyPlugin.jar", { type: "application/java-archive" });
-      fireEvent.drop(dropzone, { dataTransfer: { files: [jarFile], types: ["Files"] } });
+      expect(screen.queryByTestId("full-area-drop-overlay")).not.toBeInTheDocument();
+      const drag = { dataTransfer: { files: [jarFile], types: ["Files"] } };
+      fireEvent.dragEnter(dropzone, drag);
+      expect(screen.getByTestId("full-area-drop-overlay")).toBeInTheDocument();
+      fireEvent.drop(dropzone, drag);
+      expect(screen.queryByTestId("full-area-drop-overlay")).not.toBeInTheDocument();
 
       await waitFor(() => {
         expect(mockUploadPluginMutateAsync).toHaveBeenCalledWith(jarFile);
@@ -477,6 +482,7 @@ describe("PluginListPage", () => {
         "Plugin uploaded",
         expect.stringContaining("DroppedPlugin"),
       );
+      await waitFor(() => expect(screen.getByRole("button", { name: "Upload .jar" })).toBeEnabled());
 
       // Rejects non-.jar client-side without calling backend
       mockUploadPluginMutateAsync.mockClear();
@@ -530,10 +536,11 @@ describe("PluginListPage", () => {
       );
 
       const jarFile = new File(["jar-bytes"], "BranchPlugin.jar", { type: "application/java-archive" });
-      const dropzoneMain = screen.getByTestId("plugins-dropzone");
-      fireEvent.dragEnter(dropzoneMain, { dataTransfer: { files: [jarFile], types: ["Files"] } });
-      expect(await screen.findByTestId("plugins-drop-main-blocked-notice")).toBeInTheDocument();
-      fireEvent.drop(dropzoneMain, { dataTransfer: { files: [jarFile], types: ["Files"] } });
+      const drag = { dataTransfer: { files: [jarFile], types: ["Files"] } };
+      expect(screen.getByRole("button", { name: "Upload .jar" })).toBeDisabled();
+      fireEvent.dragEnter(document.body, drag);
+      expect(screen.queryByTestId("full-area-drop-overlay")).not.toBeInTheDocument();
+      fireEvent.drop(document.body, drag);
       expect(mockUploadPluginMutateAsync).not.toHaveBeenCalled();
       unmount();
 
@@ -549,7 +556,7 @@ describe("PluginListPage", () => {
           </MemoryRouter>
         </QueryClientProvider>,
       );
-      fireEvent.drop(screen.getByTestId("plugins-dropzone"), {
+      fireEvent.drop(document.body, {
         dataTransfer: { files: [jarFile], types: ["Files"] },
       });
       await waitFor(() => {
@@ -571,8 +578,7 @@ describe("PluginListPage", () => {
 
       expect(screen.queryByTestId("plugins-open-change-version-btn")).not.toBeInTheDocument();
       expect(screen.queryByText("Change Version")).not.toBeInTheDocument();
-      expect(screen.queryByText("Browse Marketplace")).not.toBeInTheDocument();
-      expect(screen.getByText("Install Plugin")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Browse Marketplace" })).toBeInTheDocument();
     });
 
     it("renders non-plugin guard with Manage Mods link on Fabric servers and never lists mods as plugins", async () => {

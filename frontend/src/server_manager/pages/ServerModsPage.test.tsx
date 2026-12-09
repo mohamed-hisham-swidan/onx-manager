@@ -153,13 +153,26 @@ describe("ServerModsPage", () => {
     useLastUsedServerStore.setState({ lastUsedServerId: "" });
   });
 
-  it("renders the page header and upload zone", () => {
+  it("shows a compact upload action and only shows the overlay during a file drag", () => {
     renderServerModsPage();
     expect(screen.getByRole("heading", { name: "Mods" })).toBeInTheDocument();
     expect(screen.getByText("Browse Marketplace")).toBeInTheDocument();
-    expect(
-      screen.getByText("Drop custom .jar mod file here, or browse"),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Upload .jar" })).toBeEnabled();
+    const overlay = "mods-full-area-drop-overlay";
+    expect(screen.queryByTestId(overlay)).not.toBeInTheDocument();
+    fireEvent.dragEnter(document.body, { dataTransfer: { types: ["text/plain"] } });
+    expect(screen.queryByTestId(overlay)).not.toBeInTheDocument();
+
+    const file = new File(["mod"], "sodium.jar");
+    const drag = { dataTransfer: { types: ["Files"], files: [file] } };
+    fireEvent.dragEnter(document.body, drag);
+    expect(screen.getByTestId(overlay)).toBeInTheDocument();
+    fireEvent.dragLeave(document.body, drag);
+    expect(screen.queryByTestId(overlay)).not.toBeInTheDocument();
+    fireEvent.dragEnter(document.body, drag);
+    fireEvent.drop(document.body, drag);
+    expect(mockUploadMutate).toHaveBeenCalledWith(file, expect.any(Object));
+    expect(screen.queryByTestId(overlay)).not.toBeInTheDocument();
   });
 
   it("renders mod cards by default with names, IDs, versions, and filenames", () => {
@@ -335,9 +348,7 @@ describe("ServerModsPage", () => {
     mockModsData = [];
     renderServerModsPage();
     expect(screen.getByText("No mods found")).toBeInTheDocument();
-    expect(
-      screen.getByText("No mods are installed yet. Drop a .jar file in the upload zone above or browse the marketplace."),
-    ).toBeInTheDocument();
+    expect(screen.getByText("Upload a mod or browse the marketplace to get started.")).toBeInTheDocument();
   });
 
   it("renders server selector when no serverId in route", () => {
@@ -379,7 +390,7 @@ describe("ServerModsPage", () => {
     expect(screen.queryByTestId("mods-branch-badge")).not.toBeInTheDocument();
   });
 
-  it("shows disabled upload zone (not Uploading mod...) when branch main is protected", () => {
+  it("disables both upload paths on protected main", () => {
     mockServersData = [{ server_id: "srv-1", name: "Fabric Server", server_type: "fabric" }];
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
@@ -396,8 +407,12 @@ describe("ServerModsPage", () => {
       </QueryClientProvider>,
     );
 
-    expect(screen.queryByText("Uploading mod...")).not.toBeInTheDocument();
-    expect(screen.getByText("Mod uploads are currently disabled")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Upload .jar" })).toBeDisabled();
+    const drag = { dataTransfer: { types: ["Files"], files: [new File(["mod"], "mod.jar")] } };
+    fireEvent.dragEnter(document.body, drag);
+    expect(screen.queryByTestId("mods-full-area-drop-overlay")).not.toBeInTheDocument();
+    fireEvent.drop(document.body, drag);
+    expect(mockUploadMutate).not.toHaveBeenCalled();
   });
 
   it("renders mod icon_url (https and data URI) and resets error state when icon_url updates", () => {

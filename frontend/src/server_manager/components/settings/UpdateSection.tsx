@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { createAuthenticatedApi } from "@/services/api";
 
-export function UpdatePage() {
+export function UpdateSection() {
   const api = createAuthenticatedApi();
   const status = useQuery({ queryKey: ["native-update"], queryFn: api.getUpdate });
   const preview = useMutation({ mutationFn: api.previewUpdate });
@@ -15,8 +15,8 @@ export function UpdatePage() {
   }
 
   return (
-    <section className="max-w-2xl space-y-4 p-6">
-      <h1 className="text-2xl font-semibold">Update</h1>
+    <section className="max-w-2xl space-y-4">
+      <h2 className="text-lg font-semibold text-text-primary">Update</h2>
       {status.isPending && <p>Checking the installed release…</p>}
       {status.error && <p role="alert">{status.error.message}</p>}
       {status.data && <p>Installed release: {status.data.current}</p>}

@@ -76,6 +76,7 @@ from app.modules.operations.domain.enums import OperationStatus, StepStatus
 from app.modules.operations.domain.events import OperationStepEvent
 from app.modules.operations.infrastructure.models import OperationModel, OperationStepModel
 from app.modules.plugin.application.commands import reconcile_plugins
+from app.modules.plugin.application.services import modrinth_enrichment
 from app.modules.plugin.application.services.version_selector import select_best_version
 from app.modules.plugin.infrastructure.models import PluginModel
 from app.modules.plugin.infrastructure.providers.base import (
@@ -921,6 +922,17 @@ class _UpgradeEnv:
     repo_lease: RepoLeaseManager
     cas: ArtifactCas
     lec_store: LecStore
+
+
+@pytest.fixture
+def offline_addon_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Upgrade and rollback still reconcile disk add-ons; these synthetic jars
+    # do not exist in the public catalog.
+    catalog = SimpleNamespace(
+        lookup_version_files_by_hashes=AsyncMock(return_value={}),
+        get_projects_by_ids=AsyncMock(return_value={}),
+    )
+    monkeypatch.setattr(modrinth_enrichment, "ModrinthProvider", lambda: catalog)
 
 
 @pytest.fixture
@@ -4685,6 +4697,7 @@ class TestUpgradeOrchestration:
         assert backup.pinned[res.pre_upgrade_backup_id] is False
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("offline_addon_catalog")
     async def test_advanced_upgrade_flow_template_cleanup_backup_before_merge_and_rollback(
         self, upgrade_env: _UpgradeEnv
     ) -> None:
@@ -4902,6 +4915,7 @@ class TestUpgradeOrchestration:
         assert backup.pinned[res_pass.pre_upgrade_backup_id] is False
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("offline_addon_catalog")
     async def test_simple_mode_5_step_swap_rollback_and_confirm(
         self, upgrade_env: _UpgradeEnv
     ) -> None:
@@ -5344,6 +5358,7 @@ class TestUpgradeOrchestration:
         assert not confirmed.previous_tree_retained
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("offline_addon_catalog")
     async def test_simple_purpur_upgrade_replaces_server_jar_and_excludes_superseded_plugins(
         self, upgrade_env: _UpgradeEnv
     ) -> None:
@@ -7296,6 +7311,7 @@ class TestModpackUpgradeApi:
             )
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("offline_addon_catalog")
     async def test_one_click_upgrade_simple_and_advanced_e2e_confirm_and_rollback(
         self, p55_api: Any
     ) -> None:

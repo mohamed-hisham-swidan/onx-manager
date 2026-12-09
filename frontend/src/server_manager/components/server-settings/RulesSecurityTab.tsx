@@ -30,7 +30,7 @@ export function RulesSecurityTab({
           description="Verify players with Mojang authentication."
           badge={!form.onlineMode ? "Critical" : undefined}
           hint={!form.onlineMode ? "Cracked / offline launchers allowed" : null}
-          icon="globe"
+          icon="shield"
           checked={form.onlineMode}
           disabled={disabled}
           onChange={(onlineMode) => onUpdateForm({ onlineMode })}
@@ -71,7 +71,7 @@ export function RulesSecurityTab({
           id="srv-setting-pvp"
           label="PvP"
           description="Allow combat damage between players."
-          icon="activity"
+          icon="swords"
           checked={form.pvp}
           disabled={disabled}
           onChange={(pvp) => onUpdateForm({ pvp })}
@@ -80,7 +80,7 @@ export function RulesSecurityTab({
           id="srv-setting-hardcore"
           label="Hardcore Mode"
           description="Lock or ban players permanently on death."
-          icon="alert"
+          icon="skull"
           checked={form.hardcore}
           disabled={disabled}
           onChange={(hardcore) => onUpdateForm({ hardcore })}
@@ -100,7 +100,7 @@ export function RulesSecurityTab({
           id="srv-setting-allow-flight"
           label="Allow Flight"
           description="Prevent automated survival flight kicks."
-          icon="paper"
+          icon="feather"
           checked={form.allowFlight}
           disabled={disabled}
           onChange={(allowFlight) => onUpdateForm({ allowFlight })}
@@ -112,7 +112,7 @@ export function RulesSecurityTab({
           id="srv-setting-allow-nether"
           label="Allow Nether"
           description="Enable Nether portals and dimension."
-          icon="globe"
+          icon="flame"
           checked={form.allowNether}
           disabled={disabled}
           onChange={(allowNether) => onUpdateForm({ allowNether })}
@@ -121,7 +121,7 @@ export function RulesSecurityTab({
           id="srv-setting-spawn-monsters"
           label="Spawn Monsters"
           description="Spawn hostile mobs in the world."
-          icon="alert"
+          icon="skull"
           checked={form.spawnMonsters}
           disabled={disabled}
           onChange={(spawnMonsters) => onUpdateForm({ spawnMonsters })}
@@ -130,7 +130,7 @@ export function RulesSecurityTab({
           id="srv-setting-spawn-animals"
           label="Spawn Animals"
           description="Spawn passive wildlife across chunks."
-          icon="heart"
+          icon="paw"
           checked={form.spawnAnimals}
           disabled={disabled}
           onChange={(spawnAnimals) => onUpdateForm({ spawnAnimals })}
@@ -151,7 +151,7 @@ export function RulesSecurityTab({
           id="srv-setting-generate-structures"
           label="Generate Structures"
           description="Applies to newly generated chunks only."
-          icon="world"
+          icon="server"
           checked={form.generateStructures}
           disabled={disabled}
           onChange={(generateStructures) =>
@@ -162,7 +162,7 @@ export function RulesSecurityTab({
           id="srv-setting-sync-chunk-writes"
           label="Sync Chunk Writes"
           description="Flush chunk saves synchronously to prevent corruption."
-          icon="file"
+          icon="save"
           checked={form.syncChunkWrites}
           disabled={disabled}
           onChange={(syncChunkWrites) => onUpdateForm({ syncChunkWrites })}

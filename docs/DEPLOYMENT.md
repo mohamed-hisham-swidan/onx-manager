@@ -164,7 +164,7 @@ The [desktop app](../desktop/README.md) connects to a **Remote VPS** without a l
 
 The native update foundation starts with a clean `v0.1.1` baseline. It does not upgrade an installation from the historical `v0.1.0` tag. Do not use raw Git pull or reinstall over an update-managed installation.
 
-1. As Owner/admin, use **Update** (`/update`) to preview a supported release tag and the SHA-256 of a trusted release bundle. The host CLI also supports `onx update preview <tag> <sha256>`.
+1. As Owner/admin, open **Settings → Update** to preview a supported release tag and the SHA-256 of a trusted release bundle. The host CLI also supports `onx update preview <tag> <sha256>`.
 2. Stop the games using **Safe Drain / Stop All**, confirm the outcomes, and stop the panel before applying on the host. Run `onx update apply <authorization> <bundle>` as the installation owner. The updater checks the bundle, stages code/dependencies and a migrated DB, verifies the recovery snapshot and staged health, then activates the new generation.
 3. Use `onx update status` for the active receipt. For rollback, stop the panel and games and run `onx update rollback`; it refuses to discard later DB/config/world changes. Keep an independent backup.
 

@@ -362,7 +362,7 @@ describe("Multi-Tab Branch Isolation", () => {
     );
 
     expect(await screen.findByTestId("plugins-main-protected-banner")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Install Plugin/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Browse Marketplace" })).toBeDisabled();
     unmount();
 
     render(

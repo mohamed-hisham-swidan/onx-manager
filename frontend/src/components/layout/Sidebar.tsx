@@ -37,7 +37,7 @@ const GLOBAL_NAV_ITEMS: { to: string; label: string; icon: IconName; end?: boole
   { to: "/backups", label: "Backups", icon: "backup" },
   { to: "/marketplace", label: "Marketplace", icon: "store" },
   { to: "/settings", label: "Settings", icon: "settings" },
-  { to: "/update", label: "Update", icon: "settings" },
+  { to: "/info", label: "Info", icon: "info" },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({ serverContext }) => {
@@ -363,7 +363,6 @@ function GlobalSidebarNav({
   const auth = useAuthPermissions();
   const visibleItems = GLOBAL_NAV_ITEMS.filter((item) => {
     if (item.to === "/settings") return auth.canAccessGlobalSettings;
-    if (item.to === "/update") return auth.isAdmin;
     if (item.to === "/marketplace") {
       return auth.isAdmin || (!auth.isViewer && auth.canViewPlugins());
     }

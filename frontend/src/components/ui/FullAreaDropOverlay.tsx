@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { hasUploadFilePayload } from "@/utils/fileDrag";
 import { Icon } from "./Icon";
 
@@ -6,6 +6,7 @@ export interface FullAreaDropOverlayProps {
   children: React.ReactNode;
   onDropFiles: (files: File[]) => void;
   disabled?: boolean;
+  scope?: "container" | "window";
   title?: string;
   description?: string;
   className?: string;
@@ -17,13 +18,14 @@ export interface FullAreaDropOverlayProps {
  * Full-area drag-and-drop wrapper that stays invisible during normal browsing
  * and illuminates the entire relative container when files are dragged over it.
  *
- * Uses absolute positioning inside a relative container to stay scoped to its
- * host surface and comply with the overlay design ratchet.
+ * Container scope is the default; window scope also accepts drops outside the
+ * page content, such as over the sidebar.
  */
 export function FullAreaDropOverlay({
   children,
   onDropFiles,
   disabled = false,
+  scope = "container",
   title = "Drop files to upload",
   description = "Release to upload files here.",
   className = "",
@@ -40,49 +42,62 @@ export function FullAreaDropOverlay({
     }
   }, [disabled, isDragging]);
 
-  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
-    if (disabled || !hasUploadFilePayload(e.dataTransfer)) return;
-    e.preventDefault();
-    dragDepthRef.current += 1;
-    if (!isDragging) {
-      setIsDragging(true);
-    }
-  };
-
-  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-    if (disabled || !hasUploadFilePayload(e.dataTransfer)) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "copy";
-  };
-
-  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
-    if (disabled || dragDepthRef.current === 0) return;
-    e.preventDefault();
-    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-    if (dragDepthRef.current === 0) {
-      setIsDragging(false);
-    }
-  };
-
-  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!hasUploadFilePayload(e.dataTransfer)) return;
-    e.preventDefault();
+  const resetDrag = useCallback(() => {
     dragDepthRef.current = 0;
     setIsDragging(false);
-    if (disabled) return;
-    const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
-    if (files.length > 0) {
-      onDropFiles(files);
+  }, []);
+
+  const handleDragEnter = useCallback((e: DragEvent | React.DragEvent<HTMLDivElement>) => {
+    if (disabled || !hasUploadFilePayload(e.dataTransfer)) return;
+    e.preventDefault();
+    if (++dragDepthRef.current === 1) setIsDragging(true);
+  }, [disabled]);
+
+  const handleDragOver = useCallback((e: DragEvent | React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer || !hasUploadFilePayload(e.dataTransfer)) return;
+    if (disabled && scope === "container") return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = disabled ? "none" : "copy";
+  }, [disabled, scope]);
+
+  const handleDragLeave = useCallback((e: DragEvent | React.DragEvent<HTMLDivElement>) => {
+    if (dragDepthRef.current === 0) return;
+    e.preventDefault();
+    if (--dragDepthRef.current === 0) setIsDragging(false);
+  }, []);
+
+  const handleDrop = useCallback((e: DragEvent | React.DragEvent<HTMLDivElement>) => {
+    if (!hasUploadFilePayload(e.dataTransfer)) return;
+    e.preventDefault();
+    resetDrag();
+    if (!disabled && e.dataTransfer?.files.length) {
+      onDropFiles(Array.from(e.dataTransfer.files));
     }
-  };
+  }, [disabled, onDropFiles, resetDrag]);
+
+  useEffect(() => {
+    if (scope !== "window") return;
+    window.addEventListener("dragenter", handleDragEnter, true);
+    window.addEventListener("dragleave", handleDragLeave, true);
+    window.addEventListener("dragover", handleDragOver);
+    window.addEventListener("drop", resetDrag, true);
+    window.addEventListener("drop", handleDrop);
+    return () => {
+      window.removeEventListener("dragenter", handleDragEnter, true);
+      window.removeEventListener("dragleave", handleDragLeave, true);
+      window.removeEventListener("dragover", handleDragOver);
+      window.removeEventListener("drop", resetDrag, true);
+      window.removeEventListener("drop", handleDrop);
+    };
+  }, [scope, handleDragEnter, handleDragLeave, handleDragOver, handleDrop, resetDrag]);
 
   return (
     <div
       data-testid={containerTestId}
-      onDragEnter={handleDragEnter}
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDrop}
+      onDragEnter={scope === "container" ? handleDragEnter : undefined}
+      onDragOver={scope === "container" ? handleDragOver : undefined}
+      onDragLeave={scope === "container" ? handleDragLeave : undefined}
+      onDrop={scope === "container" ? handleDrop : undefined}
       className={`relative ${className}`}
     >
       {children}
@@ -91,7 +106,7 @@ export function FullAreaDropOverlay({
         <div
           data-testid={overlayTestId}
           aria-live="polite"
-          className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center rounded-xl border-2 border-dashed border-accent-primary bg-accent-primary/10 backdrop-blur-xs p-6 transition-opacity"
+          className={`pointer-events-none ${scope === "window" ? "fixed" : "absolute rounded-xl"} inset-0 z-30 flex items-center justify-center border-2 border-dashed border-accent-primary bg-accent-primary/10 backdrop-blur-xs p-6 transition-opacity`}
         >
           <div className="flex max-w-md flex-col items-center gap-2 rounded-xl border border-border-subtle bg-surface-card/95 px-6 py-5 text-center shadow-lg">
             <span className="flex h-11 w-11 items-center justify-center rounded-full bg-accent-primary/15 text-accent-primary">

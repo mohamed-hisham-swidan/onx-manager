@@ -339,7 +339,6 @@ export function ServerFilesPage() {
           onNavigateFolder={(row) => c.updateCurrentPath(c.isLiveState ? row.path : (c.currentPath ? `${c.currentPath}/${row.name}` : row.name))}
           onOpenFile={(row) => c.openFileEditor(row, c.viewMode)}
           onDownload={(row) => c.handleDownload(row, c.isLiveState ? "live-state" : "branch")}
-          onDownloadDragStart={c.onDownloadDragStart}
           onDelete={c.setFileToDelete}
           onOpenNewFile={() => c.setShowNewFile(true)}
           onTriggerUpload={() => fileInputRef.current?.click()}

@@ -146,13 +146,22 @@ describe("ServerSettingsPage", () => {
     await user.click(document.getElementById("server-settings-tab-danger")!);
     await user.click(screen.getByRole("button", { name: "Delete Server" }));
     expect(screen.getByRole("dialog")).toBeInTheDocument();
-
+    await user.click(screen.getByRole("checkbox", { name: "Delete all backups for this server" }));
+    await user.click(screen.getByRole("checkbox", { name: "Delete saved world snapshots" }));
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(mockDeleteMutate).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Delete Server" }));
+    expect(screen.getByRole("checkbox", { name: "Delete all backups for this server" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Delete saved world snapshots" })).not.toBeChecked();
   });
 
-  it("triggers delete mutation on confirmation and navigates to fleet", async () => {
+  it.each([
+    [false, false, "archive", "archive"],
+    [true, false, "delete", "archive"],
+    [false, true, "archive", "delete"],
+    [true, true, "delete", "delete"],
+  ])("can delete the server with delete backups=%s and delete snapshots=%s", async (backups, snapshots, backupDisposition, templateDisposition) => {
     const user = userEvent.setup();
     mockDeleteMutate.mockImplementation((_id, options) => {
       options?.onSuccess?.();
@@ -163,14 +172,15 @@ describe("ServerSettingsPage", () => {
     await user.click(document.getElementById("server-settings-tab-danger")!);
     await user.click(screen.getByRole("button", { name: "Delete Server" }));
     const dialogConfirmBtn = screen.getAllByRole("button", { name: "Delete Server" })[1];
-    expect(dialogConfirmBtn).toBeDisabled();
-    await user.selectOptions(screen.getByRole("combobox", { name: "Backups" }), "archive");
-    expect(dialogConfirmBtn).toBeDisabled();
-    await user.selectOptions(screen.getByRole("combobox", { name: "Data templates" }), "delete");
+    expect(dialogConfirmBtn).toBeEnabled();
+    const backupOption = screen.getByRole("checkbox", { name: "Delete all backups for this server" });
+    const snapshotOption = screen.getByRole("checkbox", { name: "Delete saved world snapshots" });
+    if (backups) await user.click(backupOption);
+    if (snapshots) await user.click(snapshotOption);
     await user.click(dialogConfirmBtn);
 
     expect(mockDeleteMutate).toHaveBeenCalledWith(
-      { serverId: "srv-settings-1", artifacts: { backup_disposition: "archive", template_disposition: "delete" } },
+      { serverId: "srv-settings-1", artifacts: { backup_disposition: backupDisposition, template_disposition: templateDisposition } },
       expect.any(Object),
     );
     expect(screen.getByTestId("servers-fleet")).toBeInTheDocument();

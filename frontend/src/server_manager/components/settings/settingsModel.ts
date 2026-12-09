@@ -9,7 +9,8 @@ export type SettingsTabId =
   | "access"
   | "users"
   | "sessions"
-  | "api-keys";
+  | "api-keys"
+  | "update";
 
 export interface SettingsNavItem {
   id: SettingsTabId;
@@ -26,6 +27,7 @@ export const SETTINGS_NAV_ITEMS: SettingsNavItem[] = [
   { id: "general", label: "General", icon: "sliders", group: "panel", adminOnly: true },
   { id: "appearance", label: "Appearance", icon: "palette", group: "panel" },
   { id: "integrations", label: "Modpacks & Cache", icon: "mod", group: "panel", adminOnly: true },
+  { id: "update", label: "Update", icon: "download", group: "panel", adminOnly: true },
   {
     id: "access",
     label: "Remote & Access",

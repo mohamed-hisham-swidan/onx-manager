@@ -172,39 +172,23 @@ describe("ServerFilesPage", () => {
     vi.restoreAllMocks();
   });
 
-  it("drags a file as an encoded same-origin download for its branch, but not directories", async () => {
+  it("downloads a file from the selected branch on click, not on drag", async () => {
     useAuthStore.setState({ user: { ...filesUser, auth_type: "cookie" } });
     const name = "notes : ü+.txt";
     currentFileList.push({ name, path: `config/${name}`, is_dir: false, size: 12 });
     renderPage("srv-1", ["/servers/srv-1/files?branch=dev%2Fconfig"]);
 
     const row = await screen.findByRole("row", { name: /notes : ü\+\.txt/ });
-    const dataTransfer = { setData: vi.fn(), effectAllowed: "uninitialized" };
     const download = within(row).getByRole("button", { name: "Download" });
-    expect(download).toHaveAttribute("draggable", "true");
+    expect(row).not.toHaveAttribute("draggable");
+    expect(download).not.toHaveAttribute("draggable");
+    const dataTransfer = { setData: vi.fn() };
     fireEvent.dragStart(download, { dataTransfer });
-    expect(dataTransfer.setData).toHaveBeenCalledWith(
-      "DownloadURL",
-      `application/octet-stream:notes%20%3A%20%C3%BC%2B.txt:${window.location.origin}/api/v1/servers/srv-1/files/download?path=config%2Fnotes+%3A+%C3%BC%2B.txt&branch=dev%2Fconfig`,
-    );
-    expect(dataTransfer.effectAllowed).toBe("copy");
+    expect(dataTransfer.setData).not.toHaveBeenCalled();
     expect(downloadServerFileMock).not.toHaveBeenCalled();
 
-    const dropzone = screen.getByTestId("files-dropzone");
-    const internal = { dataTransfer: {
-      types: ["Files", ...dataTransfer.setData.mock.calls.map(([type]) => String(type).toLowerCase())],
-      files: [new File(["file"], name)],
-    } };
-    fireEvent.dragEnter(dropzone, internal);
-    expect(screen.queryByTestId("files-drop-indicator")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("files-full-area-drop-overlay")).not.toBeInTheDocument();
-    fireEvent.drop(dropzone, internal);
-    expect(uploadServerFileMock).not.toHaveBeenCalled();
-
-    const directory = screen.getByRole("row", { name: /world/ });
-    dataTransfer.setData.mockClear();
-    fireEvent.dragStart(directory, { dataTransfer });
-    expect(dataTransfer.setData).not.toHaveBeenCalled();
+    fireEvent.click(download);
+    expect(downloadServerFileMock).toHaveBeenCalledWith("srv-1", `config/${name}`, "dev/config");
   });
 
   it("keeps the selected runtime branch and logs scope when dragging a log", async () => {
@@ -221,14 +205,6 @@ describe("ServerFilesPage", () => {
       "DownloadURL",
       `application/octet-stream:latest.log:${window.location.origin}/api/v1/servers/srv-1/files/download?path=logs%2Flatest.log&branch=dev&scope=logs`,
     );
-  });
-
-  it("does not offer native drag downloads in local zero-login mode", async () => {
-    useAuthStore.setState({ user: { ...filesUser, auth_type: "local_zero_login" } });
-    renderPage();
-
-    const row = await screen.findByRole("row", { name: /server\.properties/ });
-    expect(within(row).getByRole("button", { name: "Download" })).toHaveAttribute("draggable", "false");
   });
 
   it("ISS-044: opening a file shows actual file content, not a JSON wrapper", async () => {

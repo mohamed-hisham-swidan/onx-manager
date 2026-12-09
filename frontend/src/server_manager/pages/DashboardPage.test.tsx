@@ -368,7 +368,7 @@ describe("DashboardPage", () => {
     expect(alert).toHaveTextContent(/Docker engine is offline/i);
   });
 
-  it("renders honest 4-card KPI strip with real backup size, schedules, Server CPU, Shared CPU, and consistent free RAM", async () => {
+  it("shows host usage alongside ONX server usage and allocation, with backup and fleet totals", async () => {
     renderPage();
 
     const fleetRegion = screen.getByRole("region", { name: "Fleet and Players" });
@@ -390,15 +390,13 @@ describe("DashboardPage", () => {
     const computeRegion = screen.getByRole("region", { name: "CPU & TPS" });
     expect(await within(computeRegion).findByText("34.5%")).toBeInTheDocument();
     expect(within(computeRegion).getByText("19.8 TPS")).toBeInTheDocument();
-    expect(within(computeRegion).getByText("Server CPU (1 active)")).toBeInTheDocument();
-    expect(screen.queryByText(/Host CPU/i)).not.toBeInTheDocument();
+    expect(within(computeRegion).getByText("ONX Servers CPU").parentElement).toHaveTextContent("34.5%");
+    expect(within(computeRegion).getByText("Host System CPU").parentElement).toHaveTextContent("12.5%");
 
     const memRegion = screen.getByRole("region", { name: "Memory and Capacity" });
-    expect(within(memRegion).getByText("4.0 GB")).toBeInTheDocument();
-    expect(within(memRegion).getByText("/ 12.0 GB")).toBeInTheDocument();
-    expect(within(memRegion).getByText("33% allocated")).toBeInTheDocument();
-    expect(within(memRegion).getByText("Live RSS: 2.4 GB")).toBeInTheDocument();
-    expect(within(memRegion).getByText("8 GB free")).toBeInTheDocument();
+    expect(within(memRegion).getByText("Host System RAM").parentElement).toHaveTextContent("6.0 GB / 16.0 GB used");
+    expect(within(memRegion).getByText("ONX Servers allocation").parentElement).toHaveTextContent("4.0 GB/ 12.0 GB budget");
+    expect(within(memRegion).getByText("ONX Servers RAM in use").parentElement).toHaveTextContent("2.4 GB");
 
     expect(screen.queryByRole("region", { name: "Host Resource Budget" })).not.toBeInTheDocument();
 
@@ -627,7 +625,10 @@ describe("DashboardPage", () => {
     expect(screen.queryByText("Host Storage")).not.toBeInTheDocument();
     expect(screen.getByText("No public tunnels active")).toBeInTheDocument();
     expect(screen.queryByText(/NaN/i)).not.toBeInTheDocument();
-    expect(screen.getByText("Budget loading")).toBeInTheDocument();
+    const memory = within(screen.getByRole("region", { name: "Memory and Capacity" }));
+    expect(memory.getByText("Host System RAM").parentElement).toHaveTextContent("Unavailable");
+    expect(memory.getByText("ONX Servers allocation").parentElement).toHaveTextContent("4.0 GB");
+    expect(memory.queryByText(/budget/)).not.toBeInTheDocument();
   });
 
   it("ignores orphaned critical health entries for deleted servers and keeps left fleet panel unstretched", async () => {

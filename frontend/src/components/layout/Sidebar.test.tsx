@@ -29,6 +29,8 @@ describe("Sidebar", () => {
     expect(screen.getByText("Backups")).toBeInTheDocument();
     expect(screen.getByText("Marketplace")).toBeInTheDocument();
     expect(screen.getByText("Settings")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Info" })).toHaveAttribute("href", "/info");
+    expect(screen.queryByRole("link", { name: "Update" })).not.toBeInTheDocument();
   });
 
   it("does not render nested Modrinth or CurseForge sublinks under Marketplace", () => {

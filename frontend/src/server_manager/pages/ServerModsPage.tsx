@@ -26,6 +26,7 @@ import {
 } from "@/server_manager/hooks/usePlugins";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Icon } from "@/components/ui/Icon";
+import { Button } from "@/components/ui/Button";
 import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState } from "@/components/ui/States";
 import { ViewModeToggle, type ViewMode } from "@/components/ui/ViewModeToggle";
@@ -91,6 +92,7 @@ const ModIcon = memo(function ModIcon({
       }`}
       onDragOver={(e) => {
         if (!onSelectCustomIcon) return;
+        if (!Array.from(e.dataTransfer.items ?? []).some((item) => item.type.startsWith("image/"))) return;
         e.preventDefault();
         e.stopPropagation();
         setIsDragOver(true);
@@ -102,11 +104,12 @@ const ModIcon = memo(function ModIcon({
         setIsDragOver(false);
       }}
       onDrop={(e) => {
-        if (!onSelectCustomIcon) return;
+        const file = e.dataTransfer.files?.[0];
+        if (!onSelectCustomIcon || !file?.type.startsWith("image/")) return;
         e.preventDefault();
         e.stopPropagation();
         setIsDragOver(false);
-        handleFile(e.dataTransfer.files?.[0]);
+        handleFile(file);
       }}
     >
       {effectiveUrl && !failed ? (
@@ -267,107 +270,6 @@ const InstalledMod = memo(function InstalledMod({
   );
 });
 
-function ModUploadZone({
-  onUpload,
-  isUploading,
-  disabled = false,
-}: {
-  onUpload: (file: File) => void;
-  isUploading: boolean;
-  disabled?: boolean;
-}) {
-  const [isDragging, setIsDragging] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const isBlocked = isUploading || disabled;
-
-  const handleDragOver = (e: React.DragEvent) => {
-    e.preventDefault();
-    if (!isBlocked) setIsDragging(true);
-  };
-
-  const handleDragLeave = (e: React.DragEvent) => {
-    e.preventDefault();
-    setIsDragging(false);
-  };
-
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    setIsDragging(false);
-    if (isBlocked) return;
-    const file = e.dataTransfer.files?.[0];
-    if (file) {
-      if (!file.name.toLowerCase().endsWith(".jar")) {
-        toast("error", "Invalid file", "Only .jar mod files are supported.");
-        return;
-      }
-      onUpload(file);
-    }
-  };
-
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (isBlocked) return;
-    const file = e.target.files?.[0];
-    if (file) {
-      if (!file.name.toLowerCase().endsWith(".jar")) {
-        toast("error", "Invalid file", "Only .jar mod files are supported.");
-        return;
-      }
-      onUpload(file);
-      e.target.value = "";
-    }
-  };
-
-  return (
-    <>
-      <input
-        ref={fileInputRef}
-        type="file"
-        aria-label="Choose custom mod jar file"
-        accept=".jar"
-        disabled={isBlocked}
-        onChange={handleFileChange}
-        className="hidden"
-        data-testid="mod-file-input"
-      />
-      <div
-        role="button"
-        tabIndex={isBlocked ? -1 : 0}
-        aria-disabled={isBlocked}
-        aria-label="Upload custom mod jar file"
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-        onDrop={handleDrop}
-        onClick={() => !isBlocked && fileInputRef.current?.click()}
-        onKeyDown={(e) => {
-          if (!isBlocked && (e.key === "Enter" || e.key === " ")) {
-            e.preventDefault();
-            fileInputRef.current?.click();
-          }
-        }}
-        className={`relative flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-6 text-center transition-colors focus:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus ${
-          isDragging
-            ? "border-accent-primary bg-accent-primary/15"
-            : "border-border-default hover:border-accent-primary bg-surface-card hover:bg-surface-hover/50"
-        } ${isBlocked ? "pointer-events-none opacity-60 cursor-not-allowed" : "cursor-pointer"}`}
-      >
-        <div className="mb-2 flex h-10 w-10 items-center justify-center rounded-full bg-accent-primary/20 text-accent-primary">
-          <Icon name="upload" size={20} />
-        </div>
-        <p className="text-sm font-medium text-text-primary">
-          {isUploading
-            ? "Uploading mod..."
-            : disabled
-              ? "Mod uploads are currently disabled"
-              : "Drop custom .jar mod file here, or browse"}
-        </p>
-        <p className="mt-1 text-xs text-text-muted">
-          Supports Forge, NeoForge, Fabric, and Quilt mods (.jar)
-        </p>
-      </div>
-    </>
-  );
-}
-
 export function ServerModsPage() {
   const { serverId: routeServerId } = useParams<{ serverId: string }>();
   const navigate = useNavigate();
@@ -380,6 +282,7 @@ export function ServerModsPage() {
   const [viewMode, setViewMode] = useInstalledAddonViewMode(VIEW_MODE_STORAGE_KEY);
   const [isModpackWizardOpen, setIsModpackWizardOpen] = useState(false);
   const [droppedPackFile, setDroppedPackFile] = useState<File | null>(null);
+  const uploadInputRef = useRef<HTMLInputElement>(null);
   const [customIcons, setCustomIcons] = useState<Record<string, string>>(() =>
     loadCustomModIcons(),
   );
@@ -491,7 +394,11 @@ export function ServerModsPage() {
   }
 
   function handleUpload(file: File) {
-    if (isMainProtected || !canManagePlugins || isServerLocked) return;
+    if (isMainProtected || !canManagePlugins || isServerLocked || uploadMod.isPending) return;
+    if (!file.name.toLowerCase().endsWith(".jar")) {
+      toast("error", "Invalid file", "Only .jar mod files are supported.");
+      return;
+    }
     uploadMod.mutate(file, {
       onSuccess: () => {
         toast("success", "Mod uploaded", `"${file.name}" uploaded successfully.`);
@@ -503,22 +410,18 @@ export function ServerModsPage() {
   }
 
   function handleFullAreaDrop(files: File[]) {
-    if (isMainProtected || isServerLocked || isNonModdedServer) return;
+    if (isDropDisabled) return;
     const modpackFile = files.find((f) => {
       const lower = f.name.toLowerCase();
       return lower.endsWith(".mrpack") || lower.endsWith(".zip");
     });
-    if (modpackFile && supportsModpacks && canWrite) {
+    if (modpackFile && canDropModpack) {
       useOperationStore.getState().closeDrawer();
       setDroppedPackFile(modpackFile);
       setIsModpackWizardOpen(true);
       return;
     }
-    if (!canManagePlugins) return;
-    const jarFiles = files.filter((f) => f.name.toLowerCase().endsWith(".jar"));
-    for (const jarFile of jarFiles) {
-      handleUpload(jarFile);
-    }
+    for (const file of files) handleUpload(file);
   }
 
   const { mutate: toggleModMutate } = toggleMod;
@@ -624,27 +527,35 @@ export function ServerModsPage() {
 
   const trimmedSearchQuery = searchQuery.trim();
   const isActionDisabled = isMainProtected || !canManagePlugins || isServerLocked;
-  const isDropDisabled =
-    !effectiveServerId ||
-    isNonModdedServer ||
-    isMainProtected ||
-    isServerLocked ||
-    (!canManagePlugins && !canWrite);
+  const canUploadJar = !isActionDisabled && !isNonModdedServer && !uploadMod.isPending;
+  const canDropModpack = supportsModpacks && canWrite && !isMainProtected && !isNonModdedServer && !isServerLocked;
+  const isDropDisabled = !effectiveServerId || isModpackWizardOpen || (!canUploadJar && !canDropModpack);
 
   return (
     <FullAreaDropOverlay
+      scope="window"
       containerTestId="mods-full-area-drop-container"
       overlayTestId="mods-full-area-drop-overlay"
       onDropFiles={handleFullAreaDrop}
       disabled={isDropDisabled}
-      title="Drop mods or modpack"
-      description={
-        supportsModpacks && canWrite
-          ? "Drop .jar mods to upload, or .mrpack / .zip to install a modpack."
-          : "Drop .jar mods anywhere here to upload."
-      }
+      title={canDropModpack ? "Drop mods or modpack" : "Drop .jar mods to upload"}
+      description={canDropModpack ? "Use .jar for mods or .mrpack / .zip for a modpack." : ""}
       className="space-y-6"
     >
+      <input
+        ref={uploadInputRef}
+        type="file"
+        accept=".jar"
+        aria-label="Choose custom mod jar file"
+        disabled={!canUploadJar}
+        className="hidden"
+        data-testid="mod-file-input"
+        onChange={(e) => {
+          const file = e.currentTarget.files?.[0];
+          if (file && canUploadJar) handleUpload(file);
+          e.currentTarget.value = "";
+        }}
+      />
       <PageHeader
         title="Mods"
         description={
@@ -656,6 +567,17 @@ export function ServerModsPage() {
         actions={
           effectiveServerId ? (
             <>
+              {!isNonModdedServer && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  icon="upload"
+                  disabled={!canUploadJar}
+                  onClick={() => uploadInputRef.current?.click()}
+                >
+                  {uploadMod.isPending ? "Uploading..." : "Upload .jar"}
+                </Button>
+              )}
               {supportsModpacks && (
                 <button
                   type="button"
@@ -673,8 +595,8 @@ export function ServerModsPage() {
                   }}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 py-2 text-sm font-medium text-text-primary transition-colors hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                 >
-                  <Icon name="download" size={16} />
-                  Install Modpack (.mrpack / CurseForge)
+                  <Icon name="package" size={16} />
+                  Install Modpack
                 </button>
               )}
               {!isNonModdedServer && (
@@ -684,7 +606,7 @@ export function ServerModsPage() {
                   onClick={handleBrowseMarketplace}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-sm font-medium text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shadow-xs"
                 >
-                  <Icon name="plus" size={16} />
+                  <Icon name="store" size={16} />
                   Browse Marketplace
                 </button>
               )}
@@ -823,13 +745,13 @@ export function ServerModsPage() {
             </div>
           )}
 
-          {/* Upload Zone */}
-          <ModUploadZone
-            onUpload={handleUpload}
-            isUploading={uploadMod.isPending}
-            disabled={isMainProtected || !canManagePlugins || isNonModdedServer || isServerLocked}
-          />
-
+          {!isDropDisabled && (
+            <p className="text-xs text-text-muted">
+              {canDropModpack
+                ? "Drop .jar mods or a .mrpack / .zip modpack anywhere on this page."
+                : "Drop .jar mods anywhere on this page to upload."}
+            </p>
+          )}
           {/* Search and Filters */}
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex flex-wrap items-center gap-3 flex-1">
@@ -905,7 +827,7 @@ export function ServerModsPage() {
               description={
                 trimmedSearchQuery
                   ? `No mods matched "${trimmedSearchQuery}".`
-                  : "No mods are installed yet. Drop a .jar file in the upload zone above or browse the marketplace."
+                  : "Upload a mod or browse the marketplace to get started."
               }
               action={
                 trimmedSearchQuery ? (
@@ -926,7 +848,7 @@ export function ServerModsPage() {
                     onClick={handleBrowseMarketplace}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-sm font-medium text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shadow-xs"
                   >
-                    <Icon name="plus" size={16} />
+                    <Icon name="store" size={16} />
                     Browse Marketplace
                   </button>
                 ) : undefined

@@ -37,7 +37,6 @@ export interface FilesTableProps {
   onNavigateFolder: (row: UnifiedFileRow) => void;
   onOpenFile: (row: UnifiedFileRow) => void;
   onDownload: (row: UnifiedFileRow) => void;
-  onDownloadDragStart?: (dataTransfer: DataTransfer, row: UnifiedFileRow) => void;
   onDelete: (row: UnifiedFileRow) => void;
   onOpenNewFile: () => void;
   onTriggerUpload: () => void;
@@ -75,7 +74,6 @@ export const FilesTable: React.FC<FilesTableProps> = ({
   onNavigateFolder,
   onOpenFile,
   onDownload,
-  onDownloadDragStart,
   onDelete,
   onOpenNewFile,
   onTriggerUpload,
@@ -282,7 +280,6 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                   (isLiveState ? file.writable === false : file.editable === false);
 
                 const isRowSelectedInSplit = Boolean(activeFilePath && activeFilePath === file.path);
-                const canDragDownload = !file.is_dir && onDownloadDragStart !== undefined;
 
                 return (
                   <tr
@@ -411,9 +408,7 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                               <IconButton
                                 icon="download"
                                 aria-label="Download"
-                                title={canDragDownload ? `Download or drag out ${file.name}` : `Download ${file.name}`}
-                                draggable={canDragDownload}
-                                onDragStart={canDragDownload ? (e) => onDownloadDragStart(e.dataTransfer, file) : undefined}
+                                title={`Download ${file.name}`}
                                 size="sm"
                                 variant="ghost"
                                 className="text-text-muted hover:text-text-primary hover:bg-surface-muted"

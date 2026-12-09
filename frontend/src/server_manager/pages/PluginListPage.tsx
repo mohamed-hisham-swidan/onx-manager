@@ -16,6 +16,7 @@ import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Icon } from "@/components/ui/Icon";
+import { FullAreaDropOverlay } from "@/components/ui/FullAreaDropOverlay";
 import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState } from "@/components/ui/States";
 import { TableSkeleton } from "@/components/Skeleton";
@@ -262,9 +263,6 @@ export function PluginListPage() {
     effectiveServerId && canManagePlugins && !isMainProtected && !isNonPluginServer,
   );
   const jarInputRef = useRef<HTMLInputElement>(null);
-  const dragCounterRef = useRef(0);
-  const [isDraggingOver, setIsDraggingOver] = useState(false);
-  const [isBlockedDragOver, setIsBlockedDragOver] = useState(false);
   const [uploadBatchState, setUploadBatchState] = useState<{
     current: number;
     total: number;
@@ -411,57 +409,16 @@ export function PluginListPage() {
     }
   }
 
-  function handleDragEnter(e: React.DragEvent<HTMLDivElement>) {
-    if (!effectiveServerId || !e.dataTransfer.types.includes("Files")) return;
-    e.preventDefault();
-    e.stopPropagation();
-    dragCounterRef.current += 1;
-    if (canDropUploadJar) {
-      setIsDraggingOver(true);
-    } else if (isMainProtected && canManagePlugins) {
-      setIsBlockedDragOver(true);
-    }
-  }
-
-  function handleDragOver(e: React.DragEvent<HTMLDivElement>) {
-    if (!effectiveServerId || !e.dataTransfer.types.includes("Files")) return;
-    e.preventDefault();
-    e.stopPropagation();
-    e.dataTransfer.dropEffect = canDropUploadJar ? "copy" : "none";
-  }
-
-  function handleDragLeave(e: React.DragEvent<HTMLDivElement>) {
-    e.preventDefault();
-    e.stopPropagation();
-    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
-    if (dragCounterRef.current === 0) {
-      setIsDraggingOver(false);
-      setIsBlockedDragOver(false);
-    }
-  }
-
-  function handleDrop(e: React.DragEvent<HTMLDivElement>) {
-    if (!effectiveServerId || !e.dataTransfer.types.includes("Files")) return;
-    e.preventDefault();
-    e.stopPropagation();
-    dragCounterRef.current = 0;
-    setIsDraggingOver(false);
-    setIsBlockedDragOver(false);
-    if (!canDropUploadJar) return;
-    const dropped = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
-    if (dropped.length > 0) {
-      void handleJarFiles(dropped);
-    }
-  }
+  const isUploadDisabled = !canDropUploadJar || uploadBatchState !== null;
 
   return (
-    <div
-      data-testid="plugins-dropzone"
-      onDragEnter={handleDragEnter}
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDrop}
-      className="relative space-y-6"
+    <FullAreaDropOverlay
+      scope="window"
+      onDropFiles={(files) => void handleJarFiles(files)}
+      disabled={isUploadDisabled}
+      title="Drop .jar plugins to upload"
+      description={isWorkingBranch && activeBranch ? `Install on branch "${activeBranch}".` : ""}
+      className="space-y-6"
     >
       <input
         type="file"
@@ -469,6 +426,7 @@ export function PluginListPage() {
         multiple
         ref={jarInputRef}
         aria-label="Upload plugin JAR"
+        disabled={isUploadDisabled}
         className="hidden"
         onChange={(e) => {
           const selected = e.target.files ? Array.from(e.target.files) : [];
@@ -476,24 +434,6 @@ export function PluginListPage() {
           e.target.value = "";
         }}
       />
-
-      {isDraggingOver && canDropUploadJar && (
-        <div
-          data-testid="plugins-jar-drop-overlay"
-          className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-accent-primary bg-surface-card/95 p-8 text-center backdrop-blur-xs"
-        >
-          <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-accent-primary/15 text-accent-primary">
-            <Icon name="upload" size={24} />
-          </div>
-          <p className="text-sm font-semibold text-text-primary">
-            Drop .jar plugin file(s) to validate &amp; install
-            {isWorkingBranch && activeBranch ? ` on branch "${activeBranch}"` : ""}
-          </p>
-          <p className="mt-1 text-xs text-text-muted">
-            Validates plugin.yml, paper-plugin.yml, bungee.yml, or velocity-plugin.json before installing
-          </p>
-        </div>
-      )}
 
       <PageHeader
         title="Plugins"
@@ -510,7 +450,7 @@ export function PluginListPage() {
                 <button
                   type="button"
                   data-testid="plugins-upload-jar-btn"
-                  disabled={isMainProtected || uploadBatchState !== null}
+                  disabled={isUploadDisabled}
                   onClick={() => jarInputRef.current?.click()}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3.5 py-2 text-sm font-medium text-text-primary transition-colors hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shadow-xs"
                 >
@@ -525,8 +465,8 @@ export function PluginListPage() {
                   onClick={handleInstall}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-sm font-semibold text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shadow-xs"
                 >
-                  <Icon name="plus" size={16} />
-                  Install Plugin
+                  <Icon name="store" size={16} />
+                  Browse Marketplace
                 </button>
               )}
             </div>
@@ -534,16 +474,8 @@ export function PluginListPage() {
         }
       />
 
-      {isBlockedDragOver && isMainProtected && effectiveServerId && (
-        <div
-          data-testid="plugins-drop-main-blocked-notice"
-          className="flex items-center gap-2 rounded-xl border border-status-warning-border bg-status-warning-bg px-4 py-2.5 text-xs font-medium text-status-warning"
-        >
-          <Icon name="lock" size={14} />
-          <span>
-            Uploading plugins is disabled on protected branch &ldquo;main&rdquo;. Switch to or create a working branch first.
-          </span>
-        </div>
+      {!isUploadDisabled && (
+        <p className="text-xs text-text-muted">Drop .jar plugins anywhere on this page to upload.</p>
       )}
 
       {uploadBatchState && (
@@ -882,22 +814,9 @@ export function PluginListPage() {
           icon="plugin"
           title="No plugins installed"
           description="Install a plugin from the marketplace, or drop a .jar file directly into the server's plugins/ folder — it will appear here automatically."
-          action={
-            canManagePlugins ? (
-              <button
-                type="button"
-                disabled={isMainProtected}
-                onClick={handleInstall}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-sm font-semibold text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shadow-xs"
-              >
-                <Icon name="plus" size={16} />
-                Install Plugin
-              </button>
-            ) : undefined
-          }
         />
       )}
 
-    </div>
+    </FullAreaDropOverlay>
   );
 }

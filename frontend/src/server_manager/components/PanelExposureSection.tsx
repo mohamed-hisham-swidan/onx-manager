@@ -394,7 +394,8 @@ export function PanelExposureSection() {
       {/* Header */}
       <div className="border-b border-border-subtle pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h3 className="text-sm font-semibold text-text-primary">
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-text-primary">
+            <Icon name="globe" size={16} className="text-text-accent" />
             Panel Remote Access
           </h3>
           <p className="text-xs text-text-muted mt-0.5">

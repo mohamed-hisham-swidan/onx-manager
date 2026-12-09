@@ -2,8 +2,6 @@ import { useState } from "react";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import type { DeleteServerArtifacts } from "@/server_manager/types";
 
-type Disposition = DeleteServerArtifacts["backup_disposition"];
-
 export function DeleteServerDialog({
   title, serverName, confirmLabel, isPending, onConfirm, onCancel,
 }: {
@@ -14,38 +12,40 @@ export function DeleteServerDialog({
   onConfirm: (artifacts: DeleteServerArtifacts) => void;
   onCancel: () => void;
 }) {
-  const [backups, setBackups] = useState<Disposition | "">("");
-  const [templates, setTemplates] = useState<Disposition | "">("");
+  const [deleteBackups, setDeleteBackups] = useState(false);
+  const [deleteSnapshots, setDeleteSnapshots] = useState(false);
   return (
     <ConfirmDialog
       open
       title={title}
-      description={`This permanently deletes the live files and worlds for "${serverName}". Choose separately what happens to stored backups and templates, if present.`}
+      description={`This permanently deletes the live files and worlds for "${serverName}". Backups and saved world snapshots are kept unless you choose to delete them.`}
       confirmLabel={isPending ? "Deleting..." : confirmLabel}
       isPending={isPending}
-      confirmDisabled={!backups || !templates}
-      onConfirm={() => {
-        if (backups && templates) onConfirm({ backup_disposition: backups, template_disposition: templates });
-      }}
+      onConfirm={() => onConfirm({
+        backup_disposition: deleteBackups ? "delete" : "archive",
+        template_disposition: deleteSnapshots ? "delete" : "archive",
+      })}
       onCancel={onCancel}
     >
       <fieldset disabled={isPending} className="space-y-3 text-sm">
-        <legend className="sr-only">Stored artifacts</legend>
-        <label className="block">
-          Backups
-          <select value={backups} onChange={(event) => setBackups(event.target.value as Disposition | "")} className="mt-1 block w-full rounded border border-border-subtle bg-surface-page p-2">
-            <option value="" disabled>Choose an action</option>
-            <option value="archive">Archive backups</option>
-            <option value="delete">Delete backups permanently</option>
-          </select>
+        <legend className="sr-only">Optional deletions</legend>
+        <label className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            className="onx-checkbox"
+            checked={deleteBackups}
+            onChange={(event) => setDeleteBackups(event.target.checked)}
+          />
+          Delete all backups for this server
         </label>
-        <label className="block">
-          Data templates
-          <select value={templates} onChange={(event) => setTemplates(event.target.value as Disposition | "")} className="mt-1 block w-full rounded border border-border-subtle bg-surface-page p-2">
-            <option value="" disabled>Choose an action</option>
-            <option value="archive">Archive data templates</option>
-            <option value="delete">Delete data templates permanently</option>
-          </select>
+        <label className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            className="onx-checkbox"
+            checked={deleteSnapshots}
+            onChange={(event) => setDeleteSnapshots(event.target.checked)}
+          />
+          Delete saved world snapshots
         </label>
       </fieldset>
     </ConfirmDialog>

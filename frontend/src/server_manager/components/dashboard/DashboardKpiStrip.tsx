@@ -2,7 +2,6 @@ import { useId } from "react";
 import { Link } from "react-router-dom";
 import { Icon } from "@/components/ui/Icon";
 import { formatBytes } from "@/server_manager/utils/format";
-import { formatMemoryMb } from "@/server_manager/components/servers/serversUtils";
 import {
   formatRamGb,
   type HostTelemetryMetrics,
@@ -120,37 +119,11 @@ export function DashboardKpiStrip({
     hasBackups && telemetry.backupCompletedCount === telemetry.backupTotalCount;
   const showBackupRatioBar = hasBackups && telemetry.backupCompletedCount < telemetry.backupTotalCount;
 
-  const hasAllocatableCapacity =
-    telemetry.allocatableRamMb !== null && telemetry.allocatableRamMb > 0;
-  const allocatedPct = hasAllocatableCapacity
-    ? Math.min(
-        100,
-        Math.max(
-          0,
-          Math.round((telemetry.activeAllocatedMb / telemetry.allocatableRamMb!) * 100),
-        ),
-      )
-    : 0;
-
+  const { allocatableRamMb, hostCpuPercent, hostRamUsedMb, hostTotalRamMb } = telemetry;
+  const allocatedPct = allocatableRamMb && allocatableRamMb > 0
+    ? Math.round((telemetry.activeAllocatedMb / allocatableRamMb) * 100)
+    : null;
   const hasRunningServers = counts.onlineCount > 0;
-  const showHostCpu = !hasRunningServers && telemetry.hostCpuPercent !== null;
-  const hostCpuValue = showHostCpu ? telemetry.hostCpuPercent! : telemetry.cpuPercent;
-  const safeCpuValue = Number.isFinite(hostCpuValue) ? hostCpuValue : 0;
-
-  const showHostRam =
-    !hasRunningServers &&
-    telemetry.hostRamUsedMb !== null &&
-    telemetry.hostTotalRamMb !== null &&
-    telemetry.hostTotalRamMb > 0;
-  const hostRamUsedPct = showHostRam
-    ? Math.min(
-        100,
-        Math.max(
-          0,
-          Math.round((telemetry.hostRamUsedMb! / telemetry.hostTotalRamMb!) * 100),
-        ),
-      )
-    : 0;
 
   const serverById = servers ? new Map(servers.map((s) => [s.server_id, s])) : null;
   const healthAlertsCount =
@@ -248,60 +221,32 @@ export function DashboardKpiStrip({
 
         <dl className="grid grid-cols-2 divide-x divide-border-subtle">
           <div className="min-w-0 pr-2">
-            <dt className="text-xs text-text-muted">CPU usage</dt>
-            <dd className="font-mono text-xl font-semibold tracking-tight text-text-primary tabular-nums 2xl:text-2xl">
-              {safeCpuValue.toFixed(1)}%
+            <dt className="text-xs text-text-muted">Host System CPU</dt>
+            <dd className="font-mono text-xl font-semibold tracking-tight text-text-primary tabular-nums">
+              {hostCpuPercent === null ? "—" : `${hostCpuPercent.toFixed(1)}%`}
             </dd>
           </div>
           <div className="min-w-0 pl-3">
-            <dt className="text-xs text-text-muted">Tickrate</dt>
-            <dd className={`mt-0.5 inline-flex min-h-6 max-w-full items-center rounded-full px-2 font-mono text-[11px] font-semibold tabular-nums ${getTpsToneClass(
-              counts.onlineCount > 0 ? telemetry.tpsAvg : null,
-            )}`}>
-              {counts.onlineCount === 0
-                ? "Idle"
-                : telemetry.tpsAvg === null
-                  ? "No data"
-                  : `${telemetry.tpsAvg.toFixed(1)} TPS`}
+            <dt className="text-xs text-text-muted">ONX Servers CPU</dt>
+            <dd className="font-mono text-xl font-semibold tracking-tight text-text-primary tabular-nums">
+              {hasRunningServers ? `${telemetry.cpuPercent.toFixed(1)}%` : "Idle"}
             </dd>
           </div>
         </dl>
 
-        {showHostCpu ? (
-          <div
-            className="flex h-7 w-full items-center"
-            role="img"
-            aria-label="Host CPU utilisation"
-          >
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-muted">
-              <div
-                className="h-full bg-accent-primary transition-all duration-300"
-                style={{ width: `${Math.min(100, Math.max(0, safeCpuValue))}%` }}
-              />
-            </div>
-          </div>
-        ) : (
-          <CpuSparkline
-            points={telemetry.cpuHistory}
-            isCollecting={counts.onlineCount > 0 && telemetry.cpuHistory.length < 2}
-          />
-        )}
+        <CpuSparkline
+          points={telemetry.cpuHistory}
+          isCollecting={hasRunningServers && telemetry.cpuHistory.length < 2}
+        />
 
-        <div className="flex items-center justify-between gap-2 text-xs">
-          <span className="text-text-muted truncate">
-            {showHostCpu
-              ? "Host CPU · 0 servers active"
-              : `Server CPU (${counts.onlineCount} active)`}
-          </span>
-          <span
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap font-medium ${
-              hasRunningServers || showHostCpu ? "text-status-success" : "text-text-muted"
-            }`}
-          >
-            <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
-            {hasRunningServers || showHostCpu ? "Live" : "Standby"}
-          </span>
-        </div>
+        <dl className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <dt className="text-text-muted">ONX Servers tickrate</dt>
+          <dd className={`inline-flex min-h-6 items-center rounded-full px-2 font-mono text-[11px] font-semibold tabular-nums ${getTpsToneClass(
+            hasRunningServers ? telemetry.tpsAvg : null,
+          )}`}>
+            {!hasRunningServers ? "Idle" : telemetry.tpsAvg === null ? "No data" : `${telemetry.tpsAvg.toFixed(1)} TPS`}
+          </dd>
+        </dl>
       </section>
 
       {/* Card 3: Memory & Capacity */}
@@ -309,92 +254,41 @@ export function DashboardKpiStrip({
         aria-label="Memory and Capacity"
         className="flex flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0 overflow-hidden"
       >
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-text-secondary truncate">
-            Memory &amp; Capacity
-          </span>
-          <span className="inline-flex h-6 items-center rounded-full bg-surface-muted px-2 text-[11px] font-mono tabular-nums text-text-secondary whitespace-nowrap shrink-0">
-            {showHostRam
-              ? `${hostRamUsedPct}% used`
-              : hasAllocatableCapacity
-                ? telemetry.activeAllocatedMb > 0
-                  ? `${allocatedPct}% allocated`
-                  : "Idle"
-                : telemetry.activeAllocatedMb > 0
-                  ? `${formatRamGb(telemetry.activeAllocatedMb)} alloc`
-                  : "Idle"}
-          </span>
-        </div>
+        <h2 className="text-xs font-semibold text-text-secondary">Memory &amp; Capacity</h2>
 
-        {showHostRam ? (
-          <>
-            <div className="flex flex-wrap items-baseline gap-x-1.5 text-xl 2xl:text-2xl font-semibold tracking-tight text-text-primary font-mono tabular-nums min-w-0">
-              <span>{formatRamGb(telemetry.hostRamUsedMb!)}</span>
-              <span className="text-xs sm:text-sm font-normal text-text-muted">
-                / {formatRamGb(telemetry.hostTotalRamMb!)}
-              </span>
-            </div>
-
-            <div className="h-2 w-full overflow-hidden rounded-full bg-surface-muted">
-              <div
-                className={`h-full transition-all duration-300 ${
-                  hostRamUsedPct >= 90
-                    ? "bg-status-danger"
-                    : hostRamUsedPct >= 75
-                      ? "bg-status-warning"
-                      : "bg-accent-primary"
-                }`}
-                style={{ width: `${hostRamUsedPct}%` }}
-              />
-            </div>
-
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="text-text-muted truncate">
-                {hasAllocatableCapacity
-                  ? `${formatRamGb(telemetry.allocatableRamMb!)} allocatable`
-                  : "Host RAM"}
-              </span>
-              <span className="font-mono font-medium tabular-nums text-text-secondary whitespace-nowrap">
-                {telemetry.availableRamMb !== null
-                  ? `${formatMemoryMb(telemetry.availableRamMb)} free`
-                  : "0 servers active"}
-              </span>
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="flex flex-wrap items-baseline gap-x-1.5 text-xl 2xl:text-2xl font-semibold tracking-tight text-text-primary font-mono tabular-nums min-w-0">
-              <span>{formatRamGb(telemetry.activeAllocatedMb)}</span>
-              {hasAllocatableCapacity ? (
-                <span className="text-xs sm:text-sm font-normal text-text-muted">
-                  / {formatRamGb(telemetry.allocatableRamMb!)}
+        <dl className="space-y-2.5">
+          <div className="flex flex-wrap items-baseline justify-between gap-x-2 text-xs">
+            <dt className="text-text-muted">Host System RAM</dt>
+            <dd className="font-mono font-medium text-text-primary tabular-nums">
+              {hostRamUsedMb !== null && hostTotalRamMb !== null
+                ? `${formatRamGb(hostRamUsedMb)} / ${formatRamGb(hostTotalRamMb)} used`
+                : "Unavailable"}
+            </dd>
+          </div>
+          <div className="space-y-1 border-t border-border-subtle pt-2">
+            <dt className="text-xs text-text-muted">ONX Servers allocation</dt>
+            <dd className="space-y-1.5">
+              <div className="flex flex-wrap items-baseline gap-x-1.5 font-mono tabular-nums">
+                <span className="text-xl font-semibold tracking-tight text-text-primary">{formatRamGb(telemetry.activeAllocatedMb)}</span>
+                <span className="text-xs text-text-muted">
+                  {allocatableRamMb === null ? "allocated" : `/ ${formatRamGb(allocatableRamMb)} budget`}
                 </span>
-              ) : (
-                <span className="text-xs sm:text-sm font-normal text-text-muted">allocated</span>
+              </div>
+              {allocatedPct !== null && (
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-muted" aria-hidden="true">
+                  <div
+                    className={`h-full transition-all duration-300 ${allocatedPct >= 85 ? "bg-status-warning" : "bg-accent-primary"}`}
+                    style={{ width: `${Math.min(100, allocatedPct)}%` }}
+                  />
+                </div>
               )}
-            </div>
-
-            <div className="h-2 w-full overflow-hidden rounded-full bg-surface-muted">
-              <div
-                className={`h-full transition-all duration-300 ${
-                  allocatedPct >= 85 ? "bg-status-warning" : "bg-accent-primary"
-                }`}
-                style={{ width: `${allocatedPct}%` }}
-              />
-            </div>
-
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="text-text-muted whitespace-nowrap">
-                Live RSS: {formatRamGb(telemetry.liveRssMb)}
-              </span>
-              <span className="font-mono font-medium tabular-nums text-text-secondary whitespace-nowrap">
-                {telemetry.availableRamMb !== null
-                  ? `${formatMemoryMb(telemetry.availableRamMb)} free`
-                  : "Budget loading"}
-              </span>
-            </div>
-          </>
-        )}
+            </dd>
+          </div>
+          <div className="flex flex-wrap items-baseline justify-between gap-x-2 text-xs">
+            <dt className="text-text-muted">ONX Servers RAM in use</dt>
+            <dd className="font-mono font-medium text-text-primary tabular-nums">{formatRamGb(telemetry.liveRssMb)}</dd>
+          </div>
+        </dl>
       </section>
 
       {/* Card 4: Backups & Schedules */}

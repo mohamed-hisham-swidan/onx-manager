@@ -37,6 +37,7 @@ let mockIsPending = false;
 const mockToast = vi.fn();
 const listBrowserSessions = vi.fn();
 const revokeOtherBrowserSessions = vi.fn();
+const getUpdate = vi.fn();
 
 vi.mock("@/server_manager/hooks/useSettings", () => ({
   useSettings: vi.fn(() => ({
@@ -78,6 +79,7 @@ vi.mock("@/services/api", () => ({
     }),
     listBrowserSessions,
     revokeOtherBrowserSessions,
+    getUpdate,
     listInvites: vi.fn().mockResolvedValue([]),
     listServers: vi.fn().mockResolvedValue([]),
     createInvite: vi.fn(),
@@ -153,6 +155,16 @@ describe("SettingsPage", () => {
       requires_restart: [],
       settings: mockSettings,
     });
+  });
+
+  it("opens Update inside Settings even if the general settings request failed", async () => {
+    mockError = new Error("Could not load general settings");
+    getUpdate.mockResolvedValue({ current: "v0.1.0", native: false });
+    renderPage("/settings?tab=update");
+
+    expect(await screen.findByText("Installed release: v0.1.0")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Settings" })).toBeInTheDocument();
+    expect(screen.getAllByRole("tab", { name: "Update" })[0]).toHaveAttribute("aria-selected", "true");
   });
 
   it("renders 2-column settings shell and everyday General sections", () => {

@@ -174,6 +174,8 @@ Forms use controlled React inputs and submit through the API client, often via T
 | `/servers/:serverId/{mods,plugins}/marketplace/:projectId` | `ServerShell` → `PluginDetailPage` | Scoped detail admits viewers; scoped recommendation APIs can still require management |
 | `/settings` | `AppShell` → `SettingsPage` | Global application settings, access mode, invitations |
 | `/settings/api-keys` | `AppShell` → `ApiKeysPage` | API key management |
+| `/settings?tab=update` | `SettingsPage` → `UpdateSection` | Native update status and preview for Owners and Administrators; `/update` redirects here |
+| `/info` | `AppShell` → `InfoPage` | Panel version, runtime profile, and links to community support, source code, and documentation |
 | `*` | `AppShell` → `NotFoundPage` | 404 catch-all error page |
 
 `SystemStatusGuard` checks `GET /api/v1/setup/status` for guest and protected routes. In JWT mode, it sends uninitialized instances to `/setup` and redirects `/setup` to `/login` once initialized. In `local_zero_login` mode, it redirects `/setup` and `/login` to `/`. The invitation page verifies its own token.
@@ -194,6 +196,8 @@ For token-based setup, see [where to retrieve the setup token](../DEPLOYMENT.md#
 - **Mutations**: Toast on success/failure (via TanStack Query callbacks)
 - **Routine confirmations**: `<InlineConfirmButton>` changes to **Sure?** on the first click and executes on the second. Use it for Stop, add-on Uninstall, and backup schedule deletion.
 - **Lifecycle wizards**: Change Version and Install Modpack share `LifecycleWizardModal` on top of `<Modal>`. `<ModpackSourcePicker>` is shared by Install Modpack and Create Server for Modrinth browsing and local archive drops.
+- **Add-on uploads**: Use **Upload .jar** or drop files anywhere in the window while the Mods or Plugins page is active. On supported servers, dropping a modpack archive opens the install wizard for review.
+- **Server deletion**: Deleting a server removes its live data. Existing backups and saved world snapshots are kept unless explicitly selected for deletion.
 - **Responsive**: Fleet and contextual server navigation replace one another. Desktop fleet navigation resizes, but the current `AppShell` custom property can leave the main inset stale; mobile has an off-canvas sidebar.
 - **Theme**: See the stored preferences and first-paint behavior above.
 

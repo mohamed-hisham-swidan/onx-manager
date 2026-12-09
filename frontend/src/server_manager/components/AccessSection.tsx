@@ -22,7 +22,10 @@ export function AccessSection() {
   return (
     <div className="space-y-6">
       <div>
-        <h2 className="text-lg font-semibold text-text-primary">Remote &amp; Access</h2>
+        <h2 className="flex items-center gap-2 text-lg font-semibold text-text-primary">
+          <Icon name="network" size={19} className="text-text-accent" />
+          Remote &amp; Access
+        </h2>
         <p className="text-sm text-text-muted mt-0.5">
           Expose the panel remotely and control user sign-up.
         </p>
