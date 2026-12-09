@@ -43,12 +43,7 @@ describe("TopBar", () => {
       skin: "graphite",
       accent: "theme",
     });
-    useOperationStore.setState({
-      operations: {},
-      activeDrawerId: null,
-      logs: {},
-      gapDetectedOperations: {},
-    });
+    useOperationStore.getState().reset();
   });
 
   it("renders app title", () => {
@@ -154,11 +149,29 @@ describe("TopBar", () => {
     expect(screen.getByTestId("operation-inbox-popover")).toBeInTheDocument();
     const modpackItem = screen.getByRole("menuitem", { name: /Modpack Install/i });
     expect(modpackItem).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: /Create Backup/i })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /^Create Backup/i })).toBeInTheDocument();
 
     fireEvent.click(modpackItem);
     expect(useOperationStore.getState().activeDrawerId).toBe("op-1");
     expect(screen.queryByTestId("operation-inbox-popover")).not.toBeInTheDocument();
+
+    const failed = useOperationStore.getState().operations["op-2"];
+    act(() => useOperationStore.getState().setOperation({ ...failed, id: "op-3", status: "COMPLETED" }));
+    fireEvent.click(opBtn);
+    expect(screen.queryByRole("menuitem", { name: "Dismiss Modpack Install" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("menuitem", { name: "Dismiss Create Backup" })[0]);
+    // A refresh of the dismissed entry must not put it back in the inbox.
+    act(() => useOperationStore.getState().setOperation(failed));
+    expect(screen.getAllByRole("menuitem", { name: "Dismiss Create Backup" })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Clear finished" }));
+    expect(screen.queryByRole("menuitem", { name: "Clear finished" })).not.toBeInTheDocument();
+    expect(opBtn).toHaveTextContent("Running (1)");
+    act(() => useOperationStore.getState().setOperation({
+      ...useOperationStore.getState().operations["op-1"], status: "FAILED",
+    }));
+    expect(opBtn).toHaveTextContent("Failed (1)");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Dismiss Modpack Install" }));
+    expect(screen.queryByLabelText("Background Operations")).not.toBeInTheDocument();
   });
 
   it("hides Switch Connection button in a standard web browser", () => {

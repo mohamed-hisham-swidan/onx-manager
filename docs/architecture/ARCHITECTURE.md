@@ -280,6 +280,7 @@ The `operations` module provides the shared long-running task model:
 - Tracked Refresh/Rollback operations verify local CAS/LEC state, expose ordered steps, and accept `run_health_gate` (default `true`).
 - Change Version and modpack installs run as tracked operations. Live Change Version exposes six stages, with `BACKUP_AND_MERGE` before file staging; branch-only upgrades use a shorter path.
 - The subsystem tracks cancellation requests, retry, idempotency, and startup reconciliation. A `202` or WebSocket progress message is not a terminal outcome; query operation details over REST.
+- The operation inbox can dismiss individual finished items or clear all finished items for the current panel session. This does not delete their records or affect active operations. A modpack retry replaces the previous attempt in the inbox and reuses verified downloads.
 
 ### Monitoring & Persistent RCON
 

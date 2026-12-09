@@ -13,12 +13,14 @@ import asyncio
 import contextlib
 import hashlib
 import ipaddress
+import logging
 import os
 import re
 import socket
 import tempfile
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from math import ceil
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -35,16 +37,23 @@ from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
 
 MAX_REDIRECT_HOPS = 5
 DEFAULT_MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
-_FILE_DOWNLOAD_TIMEOUT = 180.0
-_MODPACK_ARCHIVE_TIMEOUT = 600.0
+_METADATA_DOWNLOAD_TIMEOUT = 180.0
+MAX_FILE_DOWNLOAD_TIMEOUT = 1800
 _READ_TIMEOUT = 30.0
 _STREAM_DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(
-    total=None,  # The file deadline spans requests, redirects, and retry backoff.
+    total=None,  # The asyncio deadline can be adjusted when response headers arrive.
     connect=15,
     sock_connect=15,
     sock_read=_READ_TIMEOUT,
     ceil_threshold=float("inf"),
 )
+logger = logging.getLogger(__name__)
+
+
+def _download_budget(size: int | None) -> int:
+    if size is None:
+        return MAX_FILE_DOWNLOAD_TIMEOUT
+    return min(MAX_FILE_DOWNLOAD_TIMEOUT, max(300, ceil(size / (40 * 1024))))
 
 DEFAULT_ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
     {
@@ -226,6 +235,9 @@ async def _stream_download(
     expected_sha256: str | None,
     client: aiohttp.ClientSession | None,
     on_progress: Callable[[int, int | None], Any] | None = None,
+    deadline: asyncio.Timeout | None = None,
+    started_at: float = 0,
+    latest_deadline: float = float("inf"),
 ) -> VerifiedDownloadResult:
     effective_max = min(max_bytes, expected_size) if expected_size is not None else max_bytes
     session = client or get_http_client()
@@ -269,7 +281,17 @@ async def _stream_download(
                         parsed_cl = int(raw_cl)
                         if parsed_cl > 0:
                             total_bytes = parsed_cl
+                if deadline is not None and total_bytes is not None:
+                    deadline.reschedule(
+                        min(latest_deadline, started_at + _download_budget(total_bytes))
+                    )
                 last_progress_at = 0.0
+                if on_progress is not None:
+                    with contextlib.suppress(Exception):
+                        maybe = on_progress(0, total_bytes)
+                        if asyncio.iscoroutine(maybe):
+                            await maybe
+                    last_progress_at = asyncio.get_running_loop().time()
                 while True:
                     async with asyncio.timeout(_READ_TIMEOUT):
                         chunk = await resp.content.read(65536)
@@ -372,22 +394,25 @@ async def download_verified_to_cas(
     pending = list(dict.fromkeys((url, *fallback_urls)))
     attempts = max(1, int(max_retries))
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + _FILE_DOWNLOAD_TIMEOUT
+    deadline = loop.time() + MAX_FILE_DOWNLOAD_TIMEOUT
     last_error: DownloadError | None = None
     try:
         with os.fdopen(fd, "wb") as handle:
             result: VerifiedDownloadResult | None = None
             for attempt in range(attempts):
                 retry_urls: list[str] = []
-                for index, mirror in enumerate(pending):
+                for mirror in pending:
                     handle.seek(0)
                     handle.truncate(0)
-                    # A slow mirror must leave time for the remaining mirrors.
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
+                    # Each mirror gets its size-based allowance, within the shared hard cap.
+                    started_at = loop.time()
+                    if started_at >= deadline:
                         break
                     try:
-                        async with asyncio.timeout(remaining / (len(pending) - index)):
+                        mirror_deadline = min(
+                            deadline, started_at + _download_budget(expected_size)
+                        )
+                        async with asyncio.timeout_at(mirror_deadline) as transfer_deadline:
                             result = await _stream_download(
                                 mirror,
                                 write_chunk=handle.write,
@@ -400,9 +425,12 @@ async def download_verified_to_cas(
                                 expected_sha256=expected_sha256,
                                 client=client,
                                 on_progress=on_progress,
+                                deadline=transfer_deadline,
+                                started_at=started_at,
+                                latest_deadline=deadline,
                             )
                     except TimeoutError:
-                        last_error = DownloadError(mirror, 0, "Mirror time budget exhausted")
+                        last_error = DownloadError(mirror, 0, "File download timed out")
                         retry_urls.append(mirror)
                     except DownloadError as exc:
                         last_error = exc
@@ -421,7 +449,8 @@ async def download_verified_to_cas(
                 pending = retry_urls
             if result is None:
                 if last_error is None:
-                    raise DownloadError(url, 0, "File download time budget exhausted")
+                    last_error = DownloadError(url, 0, "File download timed out")
+                logger.warning("Download failed for %s: %s", last_error.url, last_error.details)
                 raise last_error
         # CAS fsyncs its own copy. Don't let cancellation unlink the source
         # while a background thread is still publishing it.
@@ -449,13 +478,15 @@ async def download_modrinth_archive(
     expected_sha512: str | None,
     max_bytes: int,
     client: aiohttp.ClientSession | None = None,
+    on_progress: Callable[[int, int | None], Any] | None = None,
 ) -> None:
     """Stream a full archive into a private staging path owned by the caller."""
     host = (urlsplit(url).hostname or "").lower()
     if host != "modrinth.com" and not host.endswith(".modrinth.com"):
         raise UntrustedDownloadHostError(host, "not_a_modrinth_host")
+    started_at = asyncio.get_running_loop().time()
     try:
-        async with asyncio.timeout(_MODPACK_ARCHIVE_TIMEOUT):
+        async with asyncio.timeout_at(started_at + _download_budget(expected_size)) as deadline:
             with path.open("xb") as archive:
                 await _stream_download(
                     url,
@@ -468,9 +499,16 @@ async def download_modrinth_archive(
                     expected_sha1=expected_sha1,
                     expected_sha256=None,
                     client=client,
+                    on_progress=on_progress,
+                    deadline=deadline,
+                    started_at=started_at,
                 )
     except TimeoutError as exc:
-        raise DownloadError(url, 0, "Modpack archive download time budget exhausted") from exc
+        logger.warning("Archive download timed out for %s", url)
+        raise DownloadError(url, 0, "Archive download timed out") from exc
+    except DownloadError as exc:
+        logger.warning("Archive download failed for %s: %s", exc.url, exc.details)
+        raise
 
 
 async def download_verified_bytes(
@@ -482,7 +520,7 @@ async def download_verified_bytes(
     expected_sha256: str | None = None,
     extra_allowed_hosts: Iterable[str] = (),
     max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
-    total_timeout: float = _FILE_DOWNLOAD_TIMEOUT,
+    total_timeout: float = _METADATA_DOWNLOAD_TIMEOUT,
     max_redirects: int = MAX_REDIRECT_HOPS,
     client: aiohttp.ClientSession | None = None,
 ) -> tuple[bytes, VerifiedDownloadResult]:
@@ -503,7 +541,7 @@ async def download_verified_bytes(
                 client=client,
             )
     except TimeoutError as exc:
-        raise DownloadError(url, 0, "Download time budget exhausted") from exc
+        raise DownloadError(url, 0, "Download timed out") from exc
     return bytes(buffer), result
 
 
@@ -514,6 +552,7 @@ __all__ = [
     "GITHUB_REDIRECT_ASSET_HOSTS",
     "GITHUB_RELEASE_DOWNLOAD_PATH_RE",
     "GITHUB_RELEASE_HOST",
+    "MAX_FILE_DOWNLOAD_TIMEOUT",
     "MAX_REDIRECT_HOPS",
     "ValidatedDownloadUrl",
     "VerifiedDownloadResult",

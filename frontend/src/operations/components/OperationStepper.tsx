@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from "react";
+import { isOperationTerminalStatus } from "../types";
+import { TransferProgressBar } from "./TransferProgressBar";
 import type {
   OperationArtifactProgress,
   OperationHealthCheckItem,
@@ -13,13 +15,6 @@ export interface OperationStepperProps {
   nowMs?: number;
   operationStatus?: OperationStatus;
 }
-
-const TERMINAL_OP_STATUSES = new Set<OperationStatus>([
-  "COMPLETED",
-  "FAILED",
-  "CANCELLED",
-  "TIMED_OUT",
-]);
 
 function formatStepName(stepId: string): string {
   return stepId
@@ -335,9 +330,7 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
   nowMs,
   operationStatus,
 }) => {
-  const parentTerminal = operationStatus
-    ? TERMINAL_OP_STATUSES.has(operationStatus)
-    : false;
+  const parentTerminal = isOperationTerminalStatus(operationStatus);
 
   const hasActiveStep = Boolean(
     !parentTerminal &&
@@ -394,6 +387,8 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
         const elapsedSec = (effectiveElapsedMs / 1000).toFixed(1);
         const progressPct = clampProgressPct(step.progress);
         const transfer = extractTransferSummary(step.context);
+        const isModDownload = step.step_id === "DOWNLOAD_MODS";
+        const hasByteTotal = (transfer?.bytesTotal ?? 0) > 0;
         const showSlowWarning = Boolean(
           !parentTerminal &&
             effectiveStatus === "IN_PROGRESS" &&
@@ -428,24 +423,18 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
                   ) : effectiveStatus === "COMPLETED" ||
                     effectiveStatus === "IN_PROGRESS" ||
                     (effectiveStatus === "FAILED" && effectiveElapsedMs > 0) ? (
-                    `${elapsedSec}s`
+                    effectiveStatus === "IN_PROGRESS" && isModDownload && hasByteTotal ? null : `${elapsedSec}s`
                   ) : (
                     effectiveStatus
                   )}
                 </span>
               </div>
 
-              {effectiveStatus === "IN_PROGRESS" && step.progress !== null && (
-                <div
-                  role="progressbar"
-                  aria-valuenow={progressPct}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  className="mt-2 w-full bg-surface-muted rounded-full h-1.5 overflow-hidden"
-                >
-                  <div
-                    className="bg-accent-primary h-1.5 rounded-full transition-all duration-300"
-                    style={{ width: `${progressPct}%` }}
+              {effectiveStatus === "IN_PROGRESS" && (isModDownload || step.progress !== null) && (
+                <div className="mt-2">
+                  <TransferProgressBar
+                    label={formatStepName(step.step_id)}
+                    progress={isModDownload && !hasByteTotal ? null : step.progress}
                   />
                 </div>
               )}
@@ -456,6 +445,9 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
                   className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-md border border-border-subtle bg-surface-muted px-2.5 py-1.5 text-[11px] text-text-secondary"
                 >
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono">
+                    {isModDownload && effectiveStatus === "IN_PROGRESS" && hasByteTotal && (
+                      <span>{progressPct}%</span>
+                    )}
                     {transfer.totalFiles !== undefined && (
                       <span>
                         {transfer.completedFiles ?? 0} / {transfer.totalFiles} files
@@ -465,6 +457,9 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
                       <span>
                         {formatMb(transfer.bytesDone ?? 0)} / {formatMb(transfer.bytesTotal)}
                       </span>
+                    )}
+                    {!hasByteTotal && (transfer.bytesDone ?? 0) > 0 && (
+                      <span>{formatMb(transfer.bytesDone ?? 0)}</span>
                     )}
                     {transfer.speedBps !== undefined && transfer.speedBps > 0 && (
                       <span className="text-text-muted">{formatSpeed(transfer.speedBps)}</span>

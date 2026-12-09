@@ -7,6 +7,7 @@ from collections import defaultdict
 from typing import Any
 
 from app.core.event_bus import DomainEvent, EventBus, EventHandler
+from app.modules.versioning.domain.events import ModpackArchiveProgressEvent
 from app.websocket.buffer import BufferedMessage, OfflineMessageBuffer
 from app.websocket.manager import ConnectionRegistry
 from app.websocket.serializers import MessageSerializer
@@ -58,6 +59,7 @@ WS_DISPATCH_ALLOWLIST: list[str] = [
     "RecoveryFailedEvent",
     "RecoverySucceededEvent",
     "HealthStatusChangedEvent",
+    "ModpackArchiveProgressEvent",
     # Operations
     "OperationStartedEvent",
     "OperationStepEvent",
@@ -98,6 +100,8 @@ class EventDispatcher(EventHandler):
         serialized = message.to_json()
 
         await self._registry.broadcast_channels(channels, serialized)
+        if isinstance(event, ModpackArchiveProgressEvent):
+            return  # Progress snapshots are superseded by the next sample.
 
         user_ids_from_disconnected = await self._find_disconnected_user_ids(channels)
         for user_id in user_ids_from_disconnected:

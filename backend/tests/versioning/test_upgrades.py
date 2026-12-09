@@ -172,6 +172,7 @@ from app.modules.versioning.domain.port_sets import HostPortSet
 from app.modules.versioning.domain.runtime_liveness import RuntimeLiveness, RuntimeState
 from app.modules.versioning.infrastructure import (
     curseforge_adapter,
+    download_allowlist,
     lec_builder,
     modpack_parser,
     transfer_telemetry,
@@ -9446,21 +9447,42 @@ async def test_exhausted_modpack_download_fails_operation_and_cancels_sibling(
     stalled_url = f"{MODRINTH_CDN}?stalled"
     mirror_url = f"{MODRINTH_CDN}?mirror"
 
-    async def download(
-        url: str, _cas: Any, *, fallback_urls: tuple[str, ...] = (), **_kwargs: Any
-    ) -> VerifiedDownloadResult:
-        if url == stalled_url:
-            assert fallback_urls == (mirror_url,)
-            await sibling_started.wait()
-            raise DownloadError(url, 0, "Connection or response read timed out")
-        sibling_started.set()
-        try:
+    class Stream:
+        def __init__(self, url: str) -> None:
+            self.status = 200
+            self.headers: dict[str, str] = {}
+            self.content = self
+            self.url = url
+
+        async def __aenter__(self) -> Stream:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            if self.url == MODRINTH_CDN:
+                sibling_cancelled.set()
+
+        async def read(self, _size: int) -> bytes:
+            if self.url == MODRINTH_CDN:
+                sibling_started.set()
+            else:
+                await sibling_started.wait()
             await asyncio.Event().wait()
-        finally:
-            sibling_cancelled.set()
-        raise AssertionError("sibling stream should be cancelled")
+            raise AssertionError("stream should be interrupted")
+
+    async def download(url: str, cas: ArtifactCas, **options: Any) -> VerifiedDownloadResult:
+        if url == MODRINTH_CDN:
+            # Give the sibling a chunk wait longer than both failed mirrors.
+            async with Stream(url) as stream:
+                await stream.read(65536)
+            raise AssertionError("sibling should be cancelled")
+        assert options["fallback_urls"] == (mirror_url,)
+        return await download_allowlist.download_verified_to_cas(
+            url, cas, client=SimpleNamespace(get=lambda url, **_kwargs: Stream(url)),
+            max_retries=1, **options,
+        )
 
     monkeypatch.setattr(p55_api.upgrade_service, "_download_to_cas", download)
+    monkeypatch.setattr(download_allowlist, "_READ_TIMEOUT", 0.01)
     pack_id = await _stage_pack(
         p55_api,
         "pack.mrpack",
@@ -9478,7 +9500,10 @@ async def test_exhausted_modpack_download_fails_operation_and_cancels_sibling(
     op_id = response.json()["operation_id"]
     row = await _wait_for_operation(op_id, timeout=2)
     assert row.status == OperationStatus.FAILED
-    assert "response read timed out" in (row.error_message or "")
+    assert row.error_message == (
+        "Could not finish downloading file.jar — the connection timed out or stalled. Try again."
+    )
+    assert not list((p55_api.upgrade_service._cas.root / ".tmp").glob("*.part"))
     assert sibling_cancelled.is_set()
     operation = await get_operation_service(p55_api.event_bus).get_operation(op_id)
     assert operation.get_step("DOWNLOAD_MODS").status == StepStatus.FAILED

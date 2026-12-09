@@ -7,14 +7,15 @@ import {
   registerOverlay,
   restoreOverlayFocus,
 } from "@/components/ui/overlayStack";
-import { createAuthenticatedApi } from "@/services/api";
+import { ApiError, createAuthenticatedApi } from "@/services/api";
 import { invalidateServerMutationQueries, queryClient } from "@/services/queryClient";
+import type { ModpackInstallRequest } from "@/server_manager/types";
 import { useOperationStore } from "../stores/operationStore";
 import { useOperationPoller } from "../hooks/useOperationPoller";
 import { OperationStepper } from "./OperationStepper";
 import { OperationFailure } from "./OperationFailure";
 import { OperationLogs } from "./OperationLogs";
-import type { OperationStatus } from "../types";
+import { isOperationTerminalStatus, type OperationStatus } from "../types";
 import type { OperationLogLine } from "../stores/operationStore";
 
 const EMPTY_LOGS: OperationLogLine[] = [];
@@ -86,9 +87,11 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
   );
   const closeDrawer = useOperationStore((state) => state.closeDrawer);
   const setOperation = useOperationStore((state) => state.setOperation);
+  const dismissOperation = useOperationStore((state) => state.dismissOperation);
 
   const [isCancelling, setIsCancelling] = useState(false);
   const [isRetrying, setIsRetrying] = useState(false);
+  const [retryError, setRetryError] = useState<{ operationId: string; message: string } | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const prevStatusRef = useRef<OperationStatus | undefined>(undefined);
   const drawerRef = useRef<HTMLElement>(null);
@@ -108,9 +111,7 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
   useBodyScrollLock(isMobileModal);
 
   const opStatus = storeOp?.status;
-  const isTerminal = storeOp
-    ? ["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"].includes(storeOp.status)
-    : false;
+  const isTerminal = isOperationTerminalStatus(opStatus);
 
   // Single shared poller per active operation so Drawer, Banner, and Wizards never triple-poll.
   const retryLoad = useOperationPoller(operationId, Boolean(operationId) && !isTerminal);
@@ -206,10 +207,32 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
   };
 
   const handleRetry = async () => {
-    if (!onRetry || isRetrying) return;
+    if (!onRetry || isRetrying || !storeOp) return;
     setIsRetrying(true);
+    setRetryError(null);
     try {
-      await onRetry(operationId);
+      const stagedPackId = storeOp.metadata?.staged_pack_id;
+      if (storeOp.type === "MODPACK_INSTALL" && storeOp.target_id && typeof stagedPackId === "string") {
+        const saved = storeOp.metadata?.install_request as ModpackInstallRequest | undefined;
+        const branch = typeof storeOp.metadata?.branch === "string" ? storeOp.metadata.branch : undefined;
+        const result = await api.installModpack(storeOp.target_id, {
+          branch,
+          ...saved,
+          staged_pack_id: stagedPackId,
+          async_mode: true,
+        });
+        const store = useOperationStore.getState();
+        store.dismissOperation(operationId);
+        if (result.operation_id) store.openDrawer(result.operation_id);
+      } else {
+        await onRetry(operationId);
+        dismissOperation(operationId);
+      }
+    } catch (error) {
+      setRetryError({
+        operationId,
+        message: error instanceof ApiError ? error.message : "Could not retry this operation. Try again.",
+      });
     } finally {
       setIsRetrying(false);
     }
@@ -333,6 +356,9 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
                   isRetrying={isRetrying}
                 />
               )}
+              {retryError?.operationId === operationId && (
+                <p role="alert" className="text-sm text-status-danger">{retryError.message}</p>
+              )}
 
               {/* Logs */}
               <div>
@@ -358,6 +384,17 @@ export const OperationDrawer: React.FC<OperationDrawerProps> = ({
               {isCancelRequested || isCancelling
                 ? "Cancelling Operation..."
                 : "Cancel Operation"}
+            </button>
+          </div>
+        )}
+        {isTerminal && (
+          <div className="flex justify-end border-t border-border-subtle px-4 py-3">
+            <button type="button" disabled={isRetrying} onClick={() => {
+              dismissOperation(operationId);
+              onClose?.();
+            }} className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-text-muted hover:bg-surface-muted hover:text-text-primary">
+              <Icon name="x" size={14} />
+              Dismiss operation
             </button>
           </div>
         )}

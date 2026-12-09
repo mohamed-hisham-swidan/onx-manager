@@ -166,7 +166,7 @@ describe("OperationStepper — artifacts, 5-check health gate & terminal freeze"
     expect(screen.getByTestId("operation-step-HEALTH_GATE_RUNNING")).toHaveAttribute("data-status", "FAILED");
   });
 
-  it("renders SKIPPED cleanly, clamps progress > 1, displays transfer summary & slow warning, and updates elapsed timer with nowMs", () => {
+  it("clamps download progress, displays transfer stats, and renders skipped steps cleanly", () => {
     const startIso = "2026-11-25T10:00:00.000Z";
     const steps: OperationStep[] = [
       {
@@ -233,17 +233,17 @@ describe("OperationStepper — artifacts, 5-check health gate & terminal freeze"
     expect(screen.getByTestId("step-skipped-badge-HEALTH_GATE")).toHaveTextContent("Skipped");
     expect(screen.queryByTestId("step-icon-completed")).not.toBeInTheDocument();
 
-    // Live elapsed timer updates with nowMs
-    expect(screen.getByText("5.5s")).toBeInTheDocument();
+    expect(screen.queryByText("5.5s")).not.toBeInTheDocument();
     rerender(
       <OperationStepper
-        steps={steps}
+        steps={steps.map((step) => step.step_id === "DOWNLOAD_MODS" ? { ...step, progress: 0.25 } : step)}
         currentStepId="DOWNLOAD_MODS"
         nowMs={Date.parse("2026-11-25T10:00:12.000Z")}
         operationStatus="RUNNING"
       />,
     );
-    expect(screen.getByText("12.0s")).toBeInTheDocument();
+    expect(progressBar).toHaveAttribute("aria-valuenow", "25");
+    expect(transfer).toHaveTextContent("25%");
   });
 
   it("ticks during a stalled download without a fresh progress payload", () => {
@@ -269,6 +269,7 @@ describe("OperationStepper — artifacts, 5-check health gate & terminal freeze"
         completed_at: null,
       }];
       const { rerender } = render(<OperationStepper steps={steps} operationStatus="RUNNING" />);
+      expect(screen.getByRole("progressbar", { name: "Download Mods" })).not.toHaveAttribute("aria-valuenow");
       expect(screen.getByText("65.7s")).toBeInTheDocument();
       act(() => { vi.advanceTimersByTime(250); });
       expect(screen.getByText("66.0s")).toBeInTheDocument();

@@ -8,6 +8,7 @@ import type { OperationDetail } from "../types";
 const mockApi = vi.hoisted(() => ({
   getOperation: vi.fn(),
   cancelOperation: vi.fn(),
+  installModpack: vi.fn(),
 }));
 
 vi.mock("@/services/api", () => ({
@@ -53,6 +54,7 @@ describe("OperationDrawer", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    useOperationStore.getState().reset();
     mockApi.getOperation.mockResolvedValue(mockOp);
     mockApi.cancelOperation.mockResolvedValue({ ...mockOp, status: "CANCEL_REQUESTED" });
     useOperationStore.setState({
@@ -105,9 +107,29 @@ describe("OperationDrawer", () => {
     render(<OperationDrawer operationId="op-drawer-1" onCancel={handleCancel} />);
 
     const cancelBtn = screen.getByTestId("operation-cancel-button");
+    expect(screen.queryByRole("button", { name: "Dismiss operation" })).not.toBeInTheDocument();
     expect(cancelBtn).toBeInTheDocument();
     fireEvent.click(cancelBtn);
     expect(handleCancel).toHaveBeenCalledWith("op-drawer-1");
+  });
+
+  it("retries the same staged pack with its saved options and supersedes the failed attempt", async () => {
+    const failed: OperationDetail = {
+      ...mockOp, type: "MODPACK_INSTALL", status: "FAILED",
+      metadata: {
+        staged_pack_id: "pack-1",
+        install_request: { staged_pack_id: "pack-1", branch: "modpack", excluded_paths: ["mods/a.jar"] },
+      },
+    };
+    useOperationStore.getState().setOperation(failed);
+    mockApi.installModpack.mockResolvedValue({ operation_id: "replacement" });
+    render(<OperationDrawer operationId={failed.id} onRetry={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Retry Operation" }));
+    await waitFor(() => expect(useOperationStore.getState().activeDrawerId).toBe("replacement"));
+    expect(mockApi.installModpack).toHaveBeenCalledWith("srv-alpha", {
+      staged_pack_id: "pack-1", branch: "modpack", excluded_paths: ["mods/a.jar"], async_mode: true,
+    });
+    expect(useOperationStore.getState().dismissedOperations.has(failed.id)).toBe(true);
   });
 
   it("invokes onClose and closes drawer on close button click", () => {

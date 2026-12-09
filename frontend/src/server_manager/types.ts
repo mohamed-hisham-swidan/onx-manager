@@ -1471,6 +1471,7 @@ export interface InstallPlanPayload {
   version_id: string;
   version_label: string;
   index_sha256: string;
+  modrinth_icon_url?: string;
   mc_version: string;
   loader_id: string;
   loader_version: string;

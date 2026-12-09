@@ -467,12 +467,6 @@ class ResourceBudgetService:
             requested_cpu_cores > 0 and requested_cpu_cores > allocatable_cpus
         ):
             raise InsufficientHostResourcesError(
-                message=(
-                    f"Server allocation ({requested_ram_mb} MB RAM"
-                    + (f", {requested_cpu_cores:g} CPU cores" if requested_cpu_cores > 0 else "")
-                    + f") exceeds host allocatable capacity ({allocatable_ram_mb} MB RAM, "
-                    + f"{allocatable_cpus:g} CPU cores) after {os_reserve_ram_mb} MB OS reserve."
-                ),
                 requested_ram_mb=requested_ram_mb,
                 available_ram_mb=allocatable_ram_mb,
                 requested_cpu_cores=requested_cpu_cores,

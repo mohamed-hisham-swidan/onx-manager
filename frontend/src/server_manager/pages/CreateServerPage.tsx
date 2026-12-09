@@ -930,12 +930,7 @@ export function CreateServerPage() {
               initialFile={selectedModpack?.source === "file" ? selectedModpack.file : null}
               initialModrinthVersion={
                 selectedModpack?.source === "modrinth"
-                  ? {
-                      projectId: selectedModpack.projectId,
-                      versionId: selectedModpack.versionId,
-                      title: selectedModpack.title,
-                      versionNumber: selectedModpack.versionNumber,
-                    }
+                  ? selectedModpack
                   : null
               }
               isOpen={isModpackWizardOpen}

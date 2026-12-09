@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { OperationDetail, OperationEvent, OperationStep } from "../types";
+import { isOperationTerminalStatus } from "../types";
 
 export interface OperationLogLine {
   level: string;
@@ -13,12 +14,15 @@ export interface OperationStoreState {
   logs: Record<string, OperationLogLine[]>;
   gapDetectedOperations: Record<string, boolean>;
   loadErrors: Record<string, boolean>;
+  dismissedOperations: ReadonlySet<string>;
 
   openDrawer: (operationId: string) => void;
   closeDrawer: () => void;
   setOperation: (operation: OperationDetail) => void;
   setLoadError: (operationId: string, failed: boolean) => void;
   removeOperation: (operationId: string) => void;
+  dismissOperation: (operationId: string) => void;
+  clearFinished: () => void;
   appendLog: (operationId: string, level: string, line: string, timestamp?: number) => void;
   clearGap: (operationId: string) => void;
   reset: () => void;
@@ -33,11 +37,13 @@ export const useOperationStore = create<OperationStoreState>((set, get) => ({
   logs: {},
   gapDetectedOperations: {},
   loadErrors: {},
+  dismissedOperations: new Set(),
 
   openDrawer: (operationId: string) => set({ activeDrawerId: operationId }),
   closeDrawer: () => set({ activeDrawerId: null }),
   reset: () => set({
     operations: {}, activeDrawerId: null, logs: {}, gapDetectedOperations: {}, loadErrors: {},
+    dismissedOperations: new Set(),
   }),
 
   setLoadError: (operationId, failed) =>
@@ -99,6 +105,31 @@ export const useOperationStore = create<OperationStoreState>((set, get) => ({
         gapDetectedOperations: nextGaps,
         loadErrors,
         activeDrawerId: state.activeDrawerId === operationId ? null : state.activeDrawerId,
+      };
+    }),
+
+  dismissOperation: (operationId) =>
+    set((state) => {
+      if (!isOperationTerminalStatus(state.operations[operationId]?.status) ||
+          state.dismissedOperations.has(operationId)) return state;
+      const dismissedOperations = new Set(state.dismissedOperations).add(operationId);
+      return {
+        dismissedOperations,
+        activeDrawerId: state.activeDrawerId === operationId ? null : state.activeDrawerId,
+      };
+    }),
+
+  clearFinished: () =>
+    set((state) => {
+      const dismissedOperations = new Set(state.dismissedOperations);
+      for (const op of Object.values(state.operations)) {
+        if (isOperationTerminalStatus(op.status)) dismissedOperations.add(op.id);
+      }
+      return {
+        dismissedOperations,
+        activeDrawerId: state.activeDrawerId && dismissedOperations.has(state.activeDrawerId)
+          ? null
+          : state.activeDrawerId,
       };
     }),
 

@@ -13,12 +13,14 @@ from fastapi import HTTPException, Request
 
 from app.api.v1.routers import modpacks_upgrades
 from app.api.v1.routers import plugins as plugins_router
+from app.core.event_bus import DomainEvent, EventBus, EventHandler
 from app.modules.plugin.infrastructure.providers.base import (
     PluginFile,
     PluginSearchPage,
     PluginVersionInfo,
 )
 from app.modules.plugin.infrastructure.providers.modrinth import ModrinthProvider
+from app.modules.versioning.domain.events import ModpackArchiveProgressEvent
 from tests.versioning.test_upgrades import (
     _POSIX_ONLY,
     SIMPLE_SERVER_ID,
@@ -233,10 +235,20 @@ async def test_inspect_modpack_from_modrinth_version_id_and_validations(
         return version_without_mrpack
 
     download_calls: list[dict[str, Any]] = []
+    progress: list[ModpackArchiveProgressEvent] = []
+
+    class ProgressListener(EventHandler):
+        async def handle(self, event: DomainEvent) -> None:
+            assert isinstance(event, ModpackArchiveProgressEvent)
+            progress.append(event)
+
+    p55_api.event_bus.subscribe("ModpackArchiveProgressEvent", ProgressListener())
+    inspection_id = "12345678123456781234567812345678"
 
     async def fake_download(url: str, path: Path, **options: Any) -> None:
         download_calls.append({"url": url, **options})
         path.write_bytes(archive_bytes)
+        await options["on_progress"](len(archive_bytes), len(archive_bytes))
 
     async def fake_get_projects(
         _self: ModrinthProvider, _ids: tuple[str, ...], **_kwargs: Any
@@ -253,6 +265,7 @@ async def test_inspect_modpack_from_modrinth_version_id_and_validations(
         files=[
             ("modrinth_version_id", (None, "ver-pack-1")),
             ("modrinth_project_id", (None, "proj-pack-1")),
+            ("inspection_id", (None, inspection_id)),
         ],
         headers=p55_api.headers,
     )
@@ -264,6 +277,10 @@ async def test_inspect_modpack_from_modrinth_version_id_and_validations(
     assert payload["loader_id"] == "fabric"
     assert payload["loader_version"] == "0.15.11"
     assert len(payload["plan"]["files"]) == 1
+    assert [(item.inspection_id, item.bytes_done, item.bytes_total) for item in progress] == [
+        (inspection_id, 0, len(archive_bytes)),
+        (inspection_id, len(archive_bytes), len(archive_bytes)),
+    ]
     assert download_calls[0]["expected_sha512"] == sha512
     assert download_calls[0]["expected_size"] == len(archive_bytes)
 
@@ -329,6 +346,7 @@ async def test_inspect_modpack_from_modrinth_version_id_and_validations(
                 Request({"type": "http"}, receive_disconnect),
                 p55_api.upgrade_service,
                 {},
+                EventBus(),
                 modrinth_version_id="ver-pack-1",
             )
     assert failure.value.status_code == 499

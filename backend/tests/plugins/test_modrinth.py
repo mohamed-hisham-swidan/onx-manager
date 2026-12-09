@@ -838,7 +838,7 @@ class TestDownloadAllowList:
                     [_FakeResponse(302, headers={"Location": "https://evil.example.com/file"})]
                 ),
             )
-        with pytest.raises(DownloadError, match="Too many redirects"):
+        with pytest.raises(DownloadError, match="Could not finish downloading") as redirected:
             await download_verified_to_cas(
                 CDN,
                 cas,
@@ -849,6 +849,8 @@ class TestDownloadAllowList:
                     ]
                 ),
             )
+        assert redirected.value.status == 302
+        assert redirected.value.details["detail"] == "Too many redirects"
 
         # Hash mismatch, size mismatch, oversized stream must not pollute CAS
         bad_body = b"corrupted-stream"
@@ -947,7 +949,7 @@ class TestDownloadAllowList:
             [response for _ in range(3) for response in (_FakeResponse(503), stalled_response())]
         )
         async with asyncio.timeout(1):
-            with pytest.raises(DownloadError, match="response read timed out"):
+            with pytest.raises(DownloadError, match="connection timed out or stalled"):
                 await download_verified_to_cas(
                     CDN, cas, fallback_urls=[secondary], client=exhausted,
                 )
@@ -965,21 +967,61 @@ class TestDownloadAllowList:
                 return b"x"
 
         monkeypatch.setattr(
-            "app.modules.versioning.infrastructure.download_allowlist._FILE_DOWNLOAD_TIMEOUT", 0.03
+            "app.modules.versioning.infrastructure.download_allowlist.MAX_FILE_DOWNLOAD_TIMEOUT",
+            0.03,
         )
         cas = ArtifactCas(tmp_path / "cas")
         response = _FakeResponse(200)
         response.content = TrickleContent(b"")
         session = _FakeSession([response])
         async with asyncio.timeout(1):
-            with pytest.raises(DownloadError, match="time budget exhausted"):
+            with pytest.raises(DownloadError, match="connection timed out or stalled"):
                 await download_verified_to_cas(CDN, cas, client=session)
         assert len(session.calls) == 1
         assert not list((cas.root / ".tmp").glob("*.part"))
 
-    @pytest.mark.parametrize("expired_budget", [None, 30.0, 600.0])
+    @pytest.mark.parametrize(
+        ("expected_size", "content_length", "seconds"),
+        [(1, None, 300), (50 << 20, None, 1280), (None, (50 << 20) + 1, 1281),
+         (None, 150 << 20, 1800), (None, None, 1800)],
+    )
+    @pytest.mark.skipif(sys.platform == "win32", reason="ArtifactCas requires POSIX")
+    async def test_file_deadline_uses_manifest_or_response_size(
+        self, tmp_path: Path, expected_size: int | None, content_length: int | None, seconds: int
+    ) -> None:
+        deadlines: list[asyncio.Timeout] = []
+        observed: list[float] = []
+        real_timeout_at = asyncio.timeout_at
+        loop = asyncio.get_running_loop()
+
+        def capture_deadline(when: float) -> asyncio.Timeout:
+            deadline = real_timeout_at(when)
+            deadlines.append(deadline)
+            return deadline
+
+        class DisconnectedContent(_FakeContent):
+            async def read(self, _size: int = -1) -> bytes:
+                observed.append((deadlines[0].when() or 0) - loop.time())
+                raise ConnectionResetError
+
+        response = _FakeResponse(200)
+        response.content = DisconnectedContent(b"")
+        if content_length is not None:
+            response.headers["Content-Length"] = str(content_length)
+        cas = ArtifactCas(tmp_path / "cas")
+        with (
+            patch.object(asyncio, "timeout_at", side_effect=capture_deadline),
+            pytest.raises(DownloadError),
+        ):
+            await download_verified_to_cas(
+                CDN, cas, client=_FakeSession([response]),
+                expected_size=expected_size, max_retries=1,
+            )
+        assert observed == pytest.approx([seconds], abs=0.5)
+
+    @pytest.mark.parametrize("expires", [None, "stall", "total"])
     async def test_modpack_archive_total_deadline_does_not_relax_stall_protection(
-        self, tmp_path: Path, expired_budget: float | None
+        self, tmp_path: Path, expires: str | None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         class Chunks(_FakeContent):
             async def read(self, _size: int = -1) -> bytes:
@@ -991,18 +1033,18 @@ class TestDownloadAllowList:
         response = _FakeResponse(200)
         response.content = Chunks(b"")
         destination = tmp_path / "archive.mrpack"
-        real_timeout = asyncio.timeout
-        budgets: list[float] = []
-
-        def fast_timeout(seconds: float):
-            budgets.append(seconds)
-            return real_timeout(0 if seconds == expired_budget else None)
+        if expires == "stall":
+            monkeypatch.setattr(
+                "app.modules.versioning.infrastructure.download_allowlist._READ_TIMEOUT", 0,
+            )
+        elif expires == "total":
+            monkeypatch.setattr(
+                "app.modules.versioning.infrastructure.download_allowlist._download_budget",
+                lambda _size: 0,
+            )
 
         async with aiohttp.ClientSession() as client:
-            with (
-                patch.object(client, "get", return_value=response) as get,
-                patch.object(asyncio, "timeout", side_effect=fast_timeout),
-            ):
+            with patch.object(client, "get", return_value=response) as get:
                 args = {
                     "expected_size": len(body),
                     "expected_sha1": _sha1(body),
@@ -1010,22 +1052,16 @@ class TestDownloadAllowList:
                     "max_bytes": len(body),
                     "client": client,
                 }
-                if expired_budget is None:
+                if expires is None:
                     await download_modrinth_archive(CDN, destination, **args)
                     assert destination.read_bytes() == body
                 else:
-                    reason = (
-                        "response read timed out" if expired_budget == 30
-                        else "archive download time budget exhausted"
-                    )
-                    with pytest.raises(DownloadError, match=reason):
+                    with pytest.raises(DownloadError, match="connection timed out or stalled"):
                         await download_modrinth_archive(CDN, destination, **args)
 
             timeout = get.call_args.kwargs["timeout"]
             assert timeout.connect == timeout.sock_connect == 15
             assert timeout.sock_read == 30 and timeout.total is None
-        assert budgets[0] == 600
-        assert budgets[1:] == [30] * (3 if expired_budget is None else 1)
 
     async def test_download_verified_bytes_variant(self) -> None:
         body = b"bytes"

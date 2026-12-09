@@ -72,6 +72,9 @@ export function TopBar() {
   const toggleMobileSidebar = useUIStore((s) => s.toggleMobileSidebar);
 
   const operations = useOperationStore((s) => s.operations);
+  const dismissedOperations = useOperationStore((s) => s.dismissedOperations);
+  const dismissOperation = useOperationStore((s) => s.dismissOperation);
+  const clearFinished = useOperationStore((s) => s.clearFinished);
   const activeDrawerId = useOperationStore((s) => s.activeDrawerId);
   const openDrawer = useOperationStore((s) => s.openDrawer);
 
@@ -143,19 +146,19 @@ export function TopBar() {
   }, [desktopBridge, switchingConnection]);
 
   const { activeOpList, failedOpList, completedOpList, totalOps } = useMemo(() => {
-    const sorted = Object.values(operations).sort(
+    const sorted = Object.values(operations).filter((op) => !dismissedOperations.has(op.id)).sort(
       (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at),
     );
     const active = sorted.filter((op) => isActiveStatus(op.status));
-    const failed = sorted.filter((op) => isFailedStatus(op.status)).slice(0, 5);
-    const completed = sorted.filter((op) => op.status === "COMPLETED").slice(0, 5);
+    const failed = sorted.filter((op) => isFailedStatus(op.status));
+    const completed = sorted.filter((op) => op.status === "COMPLETED");
     return {
       activeOpList: active,
       failedOpList: failed,
       completedOpList: completed,
       totalOps: active.length + failed.length + completed.length,
     };
-  }, [operations]);
+  }, [operations, dismissedOperations]);
 
   const hasActiveOps = activeOpList.length > 0;
   const hasFailedOps = failedOpList.length > 0;
@@ -277,101 +280,56 @@ export function TopBar() {
                     <span className="text-[11px] font-mono text-text-muted">
                       {activeOpList.length} active
                     </span>
+                    {(failedOpList.length > 0 || completedOpList.length > 0) && (
+                      <button type="button" role="menuitem" onClick={clearFinished}
+                        className="cursor-pointer text-xs font-semibold text-text-secondary hover:text-text-primary">
+                        Clear finished
+                      </button>
+                    )}
                   </div>
 
                   <div className="max-h-80 overflow-y-auto divide-y divide-border-subtle">
-                    {activeOpList.length > 0 && (
-                      <div className="p-2 space-y-1">
-                        <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-text-muted">
-                          Active
+                    {[
+                      { label: "Active", items: activeOpList, tone: "text-text-muted" },
+                      { label: "Failed", items: failedOpList, tone: "text-status-danger" },
+                      { label: "Completed", items: completedOpList, tone: "text-text-muted" },
+                    ].filter(({ items }) => items.length > 0).map(({ label, items, tone }) => (
+                      <div key={label} className="space-y-1 p-2">
+                        <div className={`px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${tone}`}>
+                          {label}
                         </div>
-                        {activeOpList.map((op) => (
-                          <button
-                            key={op.id}
-                            type="button"
-                            role="menuitem"
-                            onClick={() => handleSelectOperation(op.id)}
-                            className={`w-full text-left rounded-lg px-2.5 py-2 transition-colors hover:bg-surface-hover cursor-pointer flex items-start justify-between gap-2 ${
-                              activeDrawerId === op.id ? "bg-accent-primary/10" : ""
-                            }`}
-                          >
-                            <div className="min-w-0">
-                              <div className="text-xs font-semibold text-text-primary truncate">
-                                {formatOperationLabel(op)}
-                              </div>
-                              <div className="text-[11px] text-text-muted truncate">
-                                {getOperationSubtitle(op)}
-                              </div>
+                        {items.map((op) => {
+                          const active = isActiveStatus(op.status);
+                          const title = formatOperationLabel(op);
+                          const badge = active ? "bg-status-info-bg border-status-info-border text-status-info"
+                            : op.status === "COMPLETED" ? "bg-status-success-bg border-status-success-border text-status-success"
+                              : "bg-status-danger-bg border-status-danger-border text-status-danger";
+                          return (
+                            <div key={op.id} className="flex items-center gap-1">
+                              <button type="button" role="menuitem" onClick={() => handleSelectOperation(op.id)}
+                                className={`flex min-w-0 flex-1 cursor-pointer items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-surface-hover ${
+                                  activeDrawerId === op.id ? "bg-accent-primary/10" : ""
+                                }`}>
+                                <div className="min-w-0">
+                                  <div className="truncate text-xs font-semibold text-text-primary">{title}</div>
+                                  <div className="truncate text-[11px] text-text-muted">{getOperationSubtitle(op)}</div>
+                                </div>
+                                <span className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${badge}`}>
+                                  {op.status === "COMPLETED" ? "Done" : op.status.replace(/_/g, " ").toLowerCase().replace(/^./, (c) => c.toUpperCase())}
+                                </span>
+                              </button>
+                              {!active && (
+                                <button type="button" role="menuitem" aria-label={`Dismiss ${title}`}
+                                  onClick={() => dismissOperation(op.id)}
+                                  className="shrink-0 cursor-pointer rounded-md p-2 text-text-muted hover:bg-surface-hover hover:text-text-primary">
+                                  <Icon name="x" size={14} />
+                                </button>
+                              )}
                             </div>
-                            <span className="shrink-0 rounded-full bg-status-info-bg border border-status-info-border px-1.5 py-0.5 text-[10px] font-medium text-status-info">
-                              {op.status === "QUEUED" ? "Queued" : "Running"}
-                            </span>
-                          </button>
-                        ))}
+                          );
+                        })}
                       </div>
-                    )}
-
-                    {failedOpList.length > 0 && (
-                      <div className="p-2 space-y-1">
-                        <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-status-danger">
-                          Failed
-                        </div>
-                        {failedOpList.map((op) => (
-                          <button
-                            key={op.id}
-                            type="button"
-                            role="menuitem"
-                            onClick={() => handleSelectOperation(op.id)}
-                            className={`w-full text-left rounded-lg px-2.5 py-2 transition-colors hover:bg-surface-hover cursor-pointer flex items-start justify-between gap-2 ${
-                              activeDrawerId === op.id ? "bg-accent-primary/10" : ""
-                            }`}
-                          >
-                            <div className="min-w-0">
-                              <div className="text-xs font-semibold text-text-primary truncate">
-                                {formatOperationLabel(op)}
-                              </div>
-                              <div className="text-[11px] text-text-muted truncate">
-                                {getOperationSubtitle(op)}
-                              </div>
-                            </div>
-                            <span className="shrink-0 rounded-full bg-status-danger-bg border border-status-danger-border px-1.5 py-0.5 text-[10px] font-medium text-status-danger">
-                              {op.status === "CANCELLED" ? "Cancelled" : "Failed"}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    {completedOpList.length > 0 && (
-                      <div className="p-2 space-y-1">
-                        <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-text-muted">
-                          Completed
-                        </div>
-                        {completedOpList.map((op) => (
-                          <button
-                            key={op.id}
-                            type="button"
-                            role="menuitem"
-                            onClick={() => handleSelectOperation(op.id)}
-                            className={`w-full text-left rounded-lg px-2.5 py-2 transition-colors hover:bg-surface-hover cursor-pointer flex items-start justify-between gap-2 ${
-                              activeDrawerId === op.id ? "bg-accent-primary/10" : ""
-                            }`}
-                          >
-                            <div className="min-w-0">
-                              <div className="text-xs font-semibold text-text-primary truncate">
-                                {formatOperationLabel(op)}
-                              </div>
-                              <div className="text-[11px] text-text-muted truncate">
-                                {getOperationSubtitle(op)}
-                              </div>
-                            </div>
-                            <span className="shrink-0 rounded-full bg-status-success-bg border border-status-success-border px-1.5 py-0.5 text-[10px] font-medium text-status-success">
-                              Done
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
+                    ))}
                   </div>
                 </div>
               )}

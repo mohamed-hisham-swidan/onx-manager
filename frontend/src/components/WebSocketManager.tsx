@@ -10,6 +10,7 @@ import type { OperationEvent } from "@/operations/types";
 import { ACTIVE_OPERATION_STATUSES } from "@/operations/hooks/useServerActiveOperation";
 import { createAuthenticatedApi, type MetricsSnapshot } from "@/services/api";
 import { MAX_POINTS } from "@/server_manager/hooks/useServerMetrics";
+import { dispatchModpackArchiveProgress } from "@/websocket/modpackArchiveProgress";
 
 const WS_KEY_MAP: Record<string, string[]> = {
   "servers:list": ["servers", "list"],
@@ -133,6 +134,10 @@ export function WebSocketManager() {
 
   const onEvent = useCallback(
     (event: Record<string, unknown>) => {
+      if (event.event_type === "ModpackArchiveProgressEvent") {
+        dispatchModpackArchiveProgress(event);
+        return;
+      }
       addEvent(toActivityEvent(event));
       const eventType = event.event_type as string | undefined;
       if (

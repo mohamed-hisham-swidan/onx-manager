@@ -1622,6 +1622,7 @@ export function createApiClient(
         install_optional_server_files?: boolean;
         branch?: string | null;
         onUploadProgress?: (percent: number) => void;
+        inspectionId?: string;
         signal?: AbortSignal;
       },
     ): Promise<ModpackInspectResponse> => {
@@ -1634,6 +1635,7 @@ export function createApiClient(
         if (source.modrinthProjectId) {
           formData.append("modrinth_project_id", source.modrinthProjectId);
         }
+        if (options?.inspectionId) formData.append("inspection_id", options.inspectionId);
       }
       if (options?.project_id) formData.append("project_id", options.project_id);
       if (options?.version_id) formData.append("version_id", options.version_id);

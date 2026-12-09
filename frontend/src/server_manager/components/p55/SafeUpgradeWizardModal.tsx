@@ -10,7 +10,7 @@ import {
   OperationStepper,
 } from "@/operations/components/OperationStepper";
 import { useOperationPoller } from "@/operations/hooks/useOperationPoller";
-import { isOperationTerminalStatus } from "@/operations/hooks/useServerActiveOperation";
+import { isOperationTerminalStatus } from "@/operations/types";
 import type {
   OperationDetail,
   OperationHealthCheckItem,

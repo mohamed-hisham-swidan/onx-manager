@@ -229,6 +229,8 @@ class TestHostBudgetAdmissionAndApi:
                 )
             )
         assert exc_info.value.code == "INSUFFICIENT_HOST_RESOURCES"
+        assert "needs 8.0 GB" in str(exc_info.value)
+        assert "Host Reserve in Settings" in str(exc_info.value)
 
         s1_dir, s2_dir = tmp_path / "servers" / "s1", tmp_path / "servers" / "s2"
         for d in (s1_dir, s2_dir):
@@ -296,6 +298,16 @@ class TestHostBudgetAdmissionAndApi:
         ):
             await StartServerHandler(bus).handle(StartServerCommand(server_id="s2"))
         assert start_exc.value.code == "INSUFFICIENT_HOST_RESOURCES"
+        assert start_exc.value.http_status == 409
+        assert "Not enough free memory" in str(start_exc.value)
+        async with database._session_factory() as session:
+            with pytest.raises(
+                InsufficientHostResourcesError, match="Not enough CPU capacity",
+            ) as cpu:
+                await ResourceBudgetService.check_admission(
+                    session, requested_ram_mb=1024, requested_cpu_cores=8,
+                )
+        assert "Lower the server’s CPU limit" in str(cpu.value)
 
         if Path("/").anchor == "/":
             with (

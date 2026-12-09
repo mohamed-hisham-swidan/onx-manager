@@ -73,6 +73,10 @@ class TransferTelemetry:
         self._current_file = path
         await self._emit()
 
+    async def start(self) -> None:
+        await self.checkpoint()
+        await self._emit(force=True)
+
     async def finish(self) -> None:
         await self.checkpoint()
         self._current_file = None

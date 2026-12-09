@@ -19,6 +19,7 @@ import { SafeUpgradeWizardModal } from "./SafeUpgradeWizardModal";
 import { UpgradePinnedBanner } from "./UpgradePinnedBanner";
 import { ServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { useOperationStore } from "@/operations/stores/operationStore";
+import { dispatchModpackArchiveProgress } from "@/websocket/modpackArchiveProgress";
 
 const mockApi = {
   getMe: vi.fn(),
@@ -433,6 +434,7 @@ describe("ModpackInstallWizardModal", () => {
     projectId: "cave-horror-project",
     versionId: "cave-horror-version",
     title: "Cave Horror Project",
+    iconUrl: "https://cdn.modrinth.com/data/cave-horror/icon.png",
   };
 
   it("focuses a preselected download, counts elapsed time, and ignores completion after Cancel", async () => {
@@ -440,8 +442,10 @@ describe("ModpackInstallWizardModal", () => {
       toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "performance"],
     });
     let signal: AbortSignal | undefined;
+    let inspectionId: string;
     mockApi.inspectModpack.mockImplementation((_id, _source, options) => {
       signal = options.signal;
+      inspectionId = options.inspectionId;
       return new Promise((resolve) => setTimeout(() => resolve(INSPECTION), 3000));
     });
     const { unmount } = renderWithProviders(
@@ -458,6 +462,19 @@ describe("ModpackInstallWizardModal", () => {
       expect(screen.queryByLabelText("Search Modrinth modpacks")).not.toBeInTheDocument();
       await act(() => vi.advanceTimersByTimeAsync(2000));
       expect(screen.getByText("Elapsed: 0:02")).toBeInTheDocument();
+      const progress = screen.getByRole("progressbar", { name: "Modpack archive download" });
+      expect(progress).not.toHaveAttribute("aria-valuenow");
+      expect(document.querySelector(`img[src="${caveHorror.iconUrl}"]`)).toBeInTheDocument();
+      const sample = {
+        server_id: "srv-p55", inspection_id: inspectionId!,
+        bytes_done: 25 << 20, bytes_total: 50 << 20, speed_bps: 1 << 20,
+      };
+      act(() => dispatchModpackArchiveProgress({ ...sample, inspection_id: "unrelated" }));
+      expect(progress).not.toHaveAttribute("aria-valuenow");
+      act(() => dispatchModpackArchiveProgress(sample));
+      expect(progress).toHaveAttribute("aria-valuenow", "50");
+      expect(screen.getByText(/50% · 25.0 MB \/ 50.0 MB · 1.00 MB\/s/)).toBeInTheDocument();
+      expect(screen.queryByText(/Elapsed:/)).not.toBeInTheDocument();
 
       fireEvent.click(screen.getByRole("button", { name: /^Cancel$/ }));
       expect(signal?.aborted).toBe(true);
@@ -473,7 +490,7 @@ describe("ModpackInstallWizardModal", () => {
 
   it("shows a readable inspection error and retries the same pack on the same branch", async () => {
     const user = userEvent.setup();
-    const message = `Download timed out: https://cdn.modrinth.com/${"x".repeat(160)}/pack.mrpack`;
+    const message = "Could not finish downloading pack.mrpack — the connection timed out or stalled. Try again.";
     mockApi.inspectModpack
       .mockRejectedValueOnce(new ApiError(502, "DOWNLOAD_ERROR", message, { internal: "raw-payload" }))
       .mockResolvedValueOnce(INSPECTION);
@@ -898,14 +915,10 @@ describe("ModpackInstallWizardModal", () => {
     });
   });
 
-  it("displays operation error banner when background modpack install fails", async () => {
+  it("clears the previous error and inbox entry while retrying a failed modpack install", async () => {
     const user = userEvent.setup();
-    useOperationStore.setState({
-      operations: {},
-      activeDrawerId: null,
-      logs: {},
-      gapDetectedOperations: {},
-    });
+    const failedMessage = "Could not finish downloading mod.jar — the connection timed out or stalled. Try again.";
+    useOperationStore.getState().reset();
     mockApi.inspectModpack.mockResolvedValue(INSPECTION);
     mockApi.installModpack.mockResolvedValue({
       server_id: "srv-p55",
@@ -931,7 +944,7 @@ describe("ModpackInstallWizardModal", () => {
       current_step_id: "INSTALL_MODPACK",
       last_event_seq: 2,
       failure_code: "INFRASTRUCTURE_ERROR",
-      error_message: "Download failed: HTTP 0 — Download timed out",
+      error_message: failedMessage,
       cancellation_requested: false,
       timeout_seconds: 600,
       created_at: "2026-01-01T00:00:00Z",
@@ -965,10 +978,13 @@ describe("ModpackInstallWizardModal", () => {
 
     await user.click(screen.getByTestId("confirm-install-modpack-btn"));
 
-    expect(
-      await screen.findByText("Download failed: HTTP 0 — Download timed out", {}, { timeout: 3000 }),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(failedMessage, {}, { timeout: 3000 })).toBeInTheDocument();
     expect(screen.getByTestId("retry-modpack-install-btn")).toBeEnabled();
+    mockApi.installModpack.mockImplementationOnce(() => new Promise(() => {}));
+    await user.click(screen.getByTestId("retry-modpack-install-btn"));
+    expect(screen.queryByText(failedMessage)).not.toBeInTheDocument();
+    expect(screen.getByText("Starting installation…")).toBeInTheDocument();
+    expect(useOperationStore.getState().dismissedOperations.has("op-bg-fail")).toBe(true);
   });
 
   it("hydrates optional toggle from server upgrade settings, shows client-heavy warning banner, and lists skipped override/optional files", async () => {

@@ -115,6 +115,7 @@ from app.modules.versioning.application.upgrade_health_gate import (
     validate_health_gate_timeout,
 )
 from app.modules.versioning.domain.events import (
+    ModpackArchiveProgressEvent,
     ModpackInstalledEvent,
     ServerP55SettingsUpdatedEvent,
     UpgradeAppliedEvent,
@@ -146,6 +147,7 @@ from app.modules.versioning.infrastructure.curseforge_adapter import (
 from app.modules.versioning.infrastructure.download_allowlist import (
     ALL_NORMATIVE_DOWNLOAD_HOSTS,
     DEFAULT_MAX_DOWNLOAD_BYTES,
+    MAX_FILE_DOWNLOAD_TIMEOUT,
     VerifiedDownloadResult,
     download_modrinth_archive,
 )
@@ -2909,6 +2911,7 @@ async def inspect_modpack(
     request: Request,
     upgrade_service: Annotated[ModpackUpgradeService, Depends(get_modpack_upgrade_service)],
     _current_user: Annotated[dict, Depends(require_server_permission("server.{id}.write"))],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     file: Annotated[UploadFile | None, File()] = None,
     format: Annotated[Literal["auto", "mrpack", "curseforge"], Form()] = "auto",
     project_id: Annotated[str, Form()] = "local",
@@ -2917,6 +2920,7 @@ async def inspect_modpack(
     modrinth_project_id: Annotated[str | None, Form()] = None,
     install_optional_server_files: Annotated[bool | None, Form()] = None,
     branch: Annotated[str | None, Form()] = None,
+    inspection_id: Annotated[uuid.UUID | None, Form()] = None,
 ) -> ModpackInspectResponse:
     clean_modrinth_version_id = (modrinth_version_id or "").strip() or None
     clean_modrinth_project_id = (modrinth_project_id or "").strip() or None
@@ -3010,14 +3014,34 @@ async def inspect_modpack(
                     detail=f"Downloaded archive exceeds maximum size of {max_mb} MB",
                 )
             staged_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            expected_size = target_file.size_bytes or None
+            loop = asyncio.get_running_loop()
+            started_at = loop.time()
+
+            async def _archive_progress(done: int, total: int | None) -> None:
+                await event_bus.publish(
+                    ModpackArchiveProgressEvent(
+                        server_id=server_id,
+                        inspection_id=inspection_id.hex if inspection_id is not None else "",
+                        bytes_done=done,
+                        bytes_total=total,
+                        speed_bps=done / max(loop.time() - started_at, 0.001),
+                    )
+                )
+
+            progress_options = {}
+            if inspection_id is not None:
+                await _archive_progress(0, expected_size)
+                progress_options["on_progress"] = _archive_progress
             download = asyncio.create_task(
                 download_modrinth_archive(
                     target_file.url,
                     archive_path,
-                    expected_size=target_file.size_bytes or None,
+                    expected_size=expected_size,
                     expected_sha1=target_file.sha1 or None,
                     expected_sha512=target_file.sha512 or None,
                     max_bytes=max_bytes or DEFAULT_MAX_DOWNLOAD_BYTES,
+                    **progress_options,
                 )
             )
             disconnected = asyncio.create_task(_wait_for_disconnect())
@@ -3217,7 +3241,10 @@ async def install_modpack(
     staged_dir = _staged_pack_dir(layout, server_id, body.staged_pack_id)
     actor_id = _actor_id_from_user(current_user)
     op_service = get_operation_service(event_bus)
-    op_metadata: dict[str, Any] = {"staged_pack_id": body.staged_pack_id}
+    op_metadata: dict[str, Any] = {
+        "staged_pack_id": body.staged_pack_id,
+        "install_request": body.model_dump(exclude_none=True, exclude={"async_mode"}),
+    }
     if target_branch is not None:
         op_metadata["branch"] = target_branch
     op = await op_service.create_operation(
@@ -3226,7 +3253,8 @@ async def install_modpack(
         target_id=server_id,
         actor_id=actor_id,
         metadata=op_metadata,
-        timeout_seconds=body.timeout_seconds or _UPGRADE_TIMEOUT_SECONDS,
+        timeout_seconds=body.timeout_seconds
+        or (_UPGRADE_TIMEOUT_SECONDS + MAX_FILE_DOWNLOAD_TIMEOUT),
         initial_steps=_operation_steps(*_MODPACK_INSTALL_STEPS),
     )
 
@@ -3285,6 +3313,7 @@ async def install_modpack(
                 on_progress=_emit_transfer,
                 checkpoint=_transfer_checkpoint,
             )
+            await transfer.start()
             if is_curseforge:
                 current_plan, downloaded = await download_curseforge_plan_files(
                     current_plan,

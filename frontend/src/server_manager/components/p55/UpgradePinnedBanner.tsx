@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { useOperationPoller } from "@/operations/hooks/useOperationPoller";
-import { isOperationTerminalStatus } from "@/operations/hooks/useServerActiveOperation";
+import { isOperationTerminalStatus } from "@/operations/types";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { useFleetPermissions } from "@/server_manager/components/servers/serversUtils";
 import { createAuthenticatedApi, ApiError } from "@/services/api";

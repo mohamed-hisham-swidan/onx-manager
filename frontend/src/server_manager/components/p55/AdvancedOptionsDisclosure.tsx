@@ -1,12 +1,7 @@
 import React, { useState } from "react";
 import { Icon } from "@/components/ui/Icon";
 
-const TIMEOUT_PRESETS_MINUTES = [
-  { minutes: 10, label: "10m" },
-  { minutes: 15, label: "15m (Default)" },
-  { minutes: 30, label: "30m" },
-  { minutes: 45, label: "45m" },
-] as const;
+const TIMEOUT_PRESETS_MINUTES = [10, 15, 30, 45] as const;
 
 export interface AdvancedOptionsDisclosureProps {
   title?: string;
@@ -14,6 +9,7 @@ export interface AdvancedOptionsDisclosureProps {
   defaultOpen?: boolean;
   showTimeoutControl?: boolean;
   timeoutSeconds?: number | null;
+  defaultTimeoutMinutes?: 15 | 45;
   onTimeoutSecondsChange?: (seconds: number | null) => void;
   disabled?: boolean;
   testId?: string;
@@ -30,6 +26,7 @@ export function AdvancedOptionsDisclosure({
   defaultOpen = false,
   showTimeoutControl = true,
   timeoutSeconds = null,
+  defaultTimeoutMinutes = 15,
   onTimeoutSecondsChange,
   disabled = false,
   testId = "advanced-options-disclosure",
@@ -37,10 +34,10 @@ export function AdvancedOptionsDisclosure({
 }: AdvancedOptionsDisclosureProps) {
   const [isOpen, setIsOpen] = useState(defaultOpen);
   const effectiveMinutes =
-    timeoutSeconds != null ? Math.round(timeoutSeconds / 60) : 15;
+    timeoutSeconds != null ? Math.round(timeoutSeconds / 60) : defaultTimeoutMinutes;
   const isCustomMinutes =
     timeoutSeconds != null &&
-    !TIMEOUT_PRESETS_MINUTES.some((p) => p.minutes === effectiveMinutes);
+    !TIMEOUT_PRESETS_MINUTES.some((minutes) => minutes === effectiveMinutes);
 
   return (
     <div
@@ -86,20 +83,18 @@ export function AdvancedOptionsDisclosure({
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                {TIMEOUT_PRESETS_MINUTES.map((preset) => {
-                  const selected =
-                    preset.minutes === 15
-                      ? timeoutSeconds == null || timeoutSeconds === 900
-                      : timeoutSeconds === preset.minutes * 60;
+                {TIMEOUT_PRESETS_MINUTES.map((minutes) => {
+                  const isDefault = minutes === defaultTimeoutMinutes;
+                  const selected = effectiveMinutes === minutes;
                   return (
                     <button
-                      key={preset.minutes}
+                      key={minutes}
                       type="button"
                       disabled={disabled}
-                      data-testid={`timeout-preset-${preset.minutes}m`}
+                      data-testid={`timeout-preset-${minutes}m`}
                       onClick={() =>
                         onTimeoutSecondsChange(
-                          preset.minutes === 15 ? null : preset.minutes * 60,
+                          isDefault ? null : minutes * 60,
                         )
                       }
                       className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
@@ -108,7 +103,7 @@ export function AdvancedOptionsDisclosure({
                           : "border-border-default bg-surface-page text-text-secondary hover:bg-surface-hover"
                       }`}
                     >
-                      {preset.label}
+                      {minutes}m{isDefault ? " (Default)" : ""}
                     </button>
                   );
                 })}

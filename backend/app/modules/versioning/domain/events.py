@@ -172,6 +172,14 @@ class GitHubWebhookReceivedEvent(DomainEvent):
 # --- Modpack & 1-Click Safe Upgrade events ---
 
 
+class ModpackArchiveProgressEvent(DomainEvent):
+    server_id: str
+    inspection_id: str
+    bytes_done: int
+    bytes_total: int | None
+    speed_bps: float
+
+
 class ModpackInstalledEvent(DomainEvent):
     server_id: str
     upgrade_id: str

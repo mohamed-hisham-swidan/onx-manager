@@ -1,8 +1,7 @@
 import { useCallback, useEffect } from "react";
 import { createAuthenticatedApi } from "@/services/api";
 import { useOperationStore } from "../stores/operationStore";
-import { isOperationTerminalStatus } from "./useServerActiveOperation";
-import type { OperationDetail } from "../types";
+import { isOperationTerminalStatus, type OperationDetail } from "../types";
 
 interface PollerEntry {
   refCount: number;

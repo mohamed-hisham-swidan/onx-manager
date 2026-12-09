@@ -9,13 +9,6 @@ export const ACTIVE_OPERATION_STATUSES = new Set<OperationStatus>([
   "CANCEL_REQUESTED",
 ]);
 
-export const TERMINAL_OPERATION_STATUSES = new Set<OperationStatus>([
-  "COMPLETED",
-  "FAILED",
-  "CANCELLED",
-  "TIMED_OUT",
-]);
-
 export const SERVER_LIFECYCLE_LOCK_TYPES = new Set<string>([
   "MODPACK_INSTALL",
   "SERVER_UPGRADE",
@@ -29,10 +22,6 @@ export const SERVER_LIFECYCLE_LOCK_TYPES = new Set<string>([
 
 export function isOperationActiveStatus(status: OperationStatus | string | undefined): boolean {
   return Boolean(status && ACTIVE_OPERATION_STATUSES.has(status as OperationStatus));
-}
-
-export function isOperationTerminalStatus(status: OperationStatus | string | undefined): boolean {
-  return Boolean(status && TERMINAL_OPERATION_STATUSES.has(status as OperationStatus));
 }
 
 export function formatLifecycleLockLabel(type: string | undefined): string {

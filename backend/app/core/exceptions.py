@@ -1,4 +1,5 @@
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 
 class MCSError(Exception):
@@ -520,11 +521,29 @@ class VersionNotFoundError(ProvisioningError):
         self.server_type = server_type
 
 
+def _download_name(url: str) -> str:
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return "the requested file"
+    return unquote(path.rsplit("/", 1)[-1]).replace("\n", " ").replace("\r", " ") or (
+        "the requested file"
+    )
+
+
 class DownloadError(ProvisioningError):
     def __init__(self, url: str, status: int, detail: str = "") -> None:
-        msg = f"Download failed: HTTP {status} for {url}"
-        if detail:
-            msg += f" — {detail}"
+        if "timed out" in detail.lower():
+            cause = "the connection timed out or stalled"
+        elif status in (401, 403):
+            cause = "the download provider denied access"
+        elif status in (404, 410):
+            cause = "the file is no longer available from the download provider"
+        elif status == 429:
+            cause = "the download provider is limiting requests"
+        else:
+            cause = "the download provider could not deliver the file"
+        msg = f"Could not finish downloading {_download_name(url)} — {cause}. Try again."
         d: dict[str, Any] = {"url": url, "status": status}
         if detail:
             d["detail"] = detail
@@ -547,7 +566,7 @@ class DownloadTimeoutError(ProvisioningError):
 class CorruptedDownloadError(ProvisioningError):
     def __init__(self, path: str, reason: str) -> None:
         super().__init__(
-            message=f"Downloaded file is corrupted: {path} — {reason}",
+            message=f"Could not verify {_download_name(path)} — {reason}.",
             retryable=False,
             details={"path": path, "reason": reason},
         )
@@ -1683,12 +1702,23 @@ class InsufficientHostResourcesError(MCSError):
             "available_cpus": float(available_cpus),
             **(details or {}),
         }
+        shortages: list[str] = []
+        limits: list[str] = []
+        if requested_ram_mb > available_ram_mb:
+            shortages.append(
+                f"Not enough free memory for this server — needs {requested_ram_mb / 1024:.1f} GB, "
+                f"but {available_ram_mb / 1024:.1f} GB is available."
+            )
+            limits.append("memory")
+        if requested_cpu_cores > available_cpus:
+            shortages.append(
+                f"Not enough CPU capacity for this server — needs {requested_cpu_cores:g} cores, "
+                f"but {available_cpus:g} are available."
+            )
+            limits.append("CPU")
         default_msg = (
-            f"Insufficient host resources: requested {requested_ram_mb} MB RAM"
-            + (f", {requested_cpu_cores:g} CPU cores" if requested_cpu_cores > 0 else "")
-            + f", but only {available_ram_mb} MB RAM"
-            + (f" and {available_cpus:g} CPU cores are" if requested_cpu_cores > 0 else " is")
-            + " available after OS reserve."
+            f"{' '.join(shortages)} Lower the server’s {' and '.join(limits)} "
+            "limit or adjust Host Reserve in Settings."
         )
         super().__init__(
             message or default_msg,

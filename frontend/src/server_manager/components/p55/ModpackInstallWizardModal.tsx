@@ -8,12 +8,13 @@ import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { OperationStepper } from "@/operations/components/OperationStepper";
 import { useOperationPoller } from "@/operations/hooks/useOperationPoller";
-import { isOperationTerminalStatus } from "@/operations/hooks/useServerActiveOperation";
+import { TransferProgressBar } from "@/operations/components/TransferProgressBar";
 import { useOperationStore } from "@/operations/stores/operationStore";
-import type { OperationDetail, OperationStep } from "@/operations/types";
+import { isOperationTerminalStatus, type OperationDetail, type OperationStep } from "@/operations/types";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
 import { invalidateServerMutationQueries } from "@/services/queryClient";
+import { listenForModpackArchiveProgress, type ModpackArchiveProgress } from "@/websocket/modpackArchiveProgress";
 import type {
   ManualDownloadBlockerItem,
   ModpackInspectResponse,
@@ -37,7 +38,10 @@ export interface InitialModrinthModpackVersion {
   versionId: string;
   title: string;
   versionNumber?: string;
+  iconUrl?: string | null;
 }
+
+const DEFAULT_INSTALL_TIMEOUT_MINUTES = 45;
 
 export interface ModpackInstallWizardModalProps {
   serverId: string;
@@ -201,24 +205,56 @@ function extractDowngradeWarnings(warnings: string[] | undefined): string[] {
   return (warnings ?? []).filter((w) => /downgrade/i.test(w));
 }
 
-function RemoteInspectionCard({ title, onCancel }: { title: string; onCancel: () => void }) {
+function PackIcon({ url }: { url?: string | null }) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const src = url && /^https:\/\/cdn\.modrinth\.com\//i.test(url) && failedUrl !== url ? url : null;
+  return (
+    <span className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-surface-elevated text-text-muted">
+      {src ? (
+        <img src={src} alt="" referrerPolicy="no-referrer" className="size-full object-cover"
+          onError={() => setFailedUrl(src)} />
+      ) : <Icon name="mod" size={20} />}
+    </span>
+  );
+}
+
+function RemoteInspectionCard({ title, iconUrl, transfer, onCancel }: {
+  title: string;
+  iconUrl?: string | null;
+  transfer: ModpackArchiveProgress | null;
+  onCancel: () => void;
+}) {
+  const total = transfer?.bytesTotal ?? 0;
+  const known = total > 0;
+  const done = transfer?.bytesDone ?? 0;
+  const progress = known ? Math.min(1, done / total) : null;
   const [elapsed, setElapsed] = useState(0);
   useEffect(() => {
+    if (known) return;
     const started = performance.now();
     const interval = window.setInterval(() => {
       setElapsed(Math.floor((performance.now() - started) / 1000));
     }, 1000);
     return () => window.clearInterval(interval);
-  }, []);
+  }, [known]);
 
   return (
     <div className="min-w-0 space-y-3 rounded-xl border border-border-subtle bg-surface-muted p-4">
-      <p role="status" className="break-words font-semibold text-text-primary">
-        Downloading &amp; inspecting {title}…
-      </p>
+      <div className="flex items-center gap-3">
+        <PackIcon url={iconUrl} />
+        <p role="status" className="break-words font-semibold text-text-primary">
+          {progress === 1 ? `Inspecting ${title}…` : `Downloading & inspecting ${title}…`}
+        </p>
+      </div>
+      <TransferProgressBar label="Modpack archive download" progress={progress} />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <span className="font-mono text-sm tabular-nums text-text-muted">
-          Elapsed: {Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, "0")}
+          {progress !== null
+            ? `${Math.round(progress * 100)}% · ${formatBytes(done)} / ${formatBytes(total)}`
+            : `${done > 0 ? `${formatBytes(done)} · ` : ""}Elapsed: ${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, "0")}`}
+          {transfer && transfer.speedBps > 0 && progress !== 1
+            ? ` · ${formatBytes(transfer.speedBps)}/s`
+            : ""}
         </span>
         <Button type="button" variant="secondary" onClick={onCancel}>Cancel</Button>
       </div>
@@ -353,6 +389,7 @@ function ModpackInstallWizardModalInner({
   const optionalTouchedRef = useRef(false);
   const [isInspecting, setIsInspecting] = useState(false);
   const [uploadPercent, setUploadPercent] = useState<number | null>(null);
+  const [archiveProgress, setArchiveProgress] = useState<ModpackArchiveProgress | null>(null);
   const [inspectError, setInspectError] = useState<ApiError | null>(null);
   const [inspection, setInspection] = useState<ModpackInspectResponse | null>(
     null,
@@ -580,6 +617,7 @@ function ModpackInstallWizardModalInner({
     controller?.abort();
     setIsInspecting(false);
     setUploadPercent(null);
+    setArchiveProgress(null);
   }
 
   async function handleInspect(target: File | InitialModrinthModpackVersion | null = file) {
@@ -593,6 +631,18 @@ function ModpackInstallWizardModalInner({
     setIsInspecting(true);
     setUploadPercent(local ? 0 : null);
     setInspectError(null);
+    setArchiveProgress(null);
+    setInstallError(null);
+    pendingAsyncBaseRef.current = null;
+    setActiveOperationId(null);
+    const inspectionId = local ? undefined : Array.from(
+      crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0"),
+    ).join("");
+    const unlisten = inspectionId
+      ? listenForModpackArchiveProgress(serverId, inspectionId, (progress) => {
+          if (inspectAbortRef.current === controller) setArchiveProgress(progress);
+        })
+      : undefined;
     try {
       const response = await api.inspectModpack(
         serverId,
@@ -609,6 +659,7 @@ function ModpackInstallWizardModalInner({
               if (inspectAbortRef.current === controller) setUploadPercent(pct);
             },
           } : {}),
+          ...(inspectionId ? { inspectionId } : {}),
           signal: controller.signal,
         },
       );
@@ -619,10 +670,6 @@ function ModpackInstallWizardModalInner({
       setModFilter("");
       setInspectDetailsOpen(false);
       setInstallResult(null);
-      setInstallError(null);
-      pendingAsyncBaseRef.current = null;
-      handledTerminalOpRef.current = null;
-      setActiveOperationId(null);
     } catch (error) {
       if (inspectAbortRef.current !== controller) return;
       if (!(error instanceof ApiError && error.code === "ABORTED")) {
@@ -633,10 +680,12 @@ function ModpackInstallWizardModalInner({
         );
       }
     } finally {
+      unlisten?.();
       if (inspectAbortRef.current === controller) {
         inspectAbortRef.current = null;
         setIsInspecting(false);
         setUploadPercent(null);
+        setArchiveProgress(null);
       }
     }
   }
@@ -716,7 +765,17 @@ function ModpackInstallWizardModalInner({
     if (!inspection || typeof api.installModpack !== "function") return;
     setIsSubmittingInstall(true);
     setInstallError(null);
-    handledTerminalOpRef.current = null;
+    setActiveOperationId(null);
+    pendingAsyncBaseRef.current = null;
+    const store = useOperationStore.getState();
+    if (activeOperationId) store.dismissOperation(activeOperationId);
+    for (const operation of Object.values(store.operations)) {
+      if (operation.type === "MODPACK_INSTALL" && operation.target_id === serverId &&
+          operation.metadata?.staged_pack_id === inspection.staged_pack_id &&
+          operation.status !== "COMPLETED") {
+        store.dismissOperation(operation.id);
+      }
+    }
     try {
       const result = await api.installModpack(serverId, {
         staged_pack_id: inspection.staged_pack_id,
@@ -749,7 +808,7 @@ function ModpackInstallWizardModalInner({
           failure_code: null,
           error_message: null,
           cancellation_requested: false,
-          timeout_seconds: timeoutSeconds ?? 900,
+          timeout_seconds: timeoutSeconds ?? DEFAULT_INSTALL_TIMEOUT_MINUTES * 60,
           steps: DEFAULT_MODPACK_STEPS,
           created_at: new Date().toISOString(),
           started_at: null,
@@ -891,7 +950,7 @@ function ModpackInstallWizardModalInner({
   // Determine current 1..4 wizard step
   const currentStep = installResult
     ? 4
-    : activeOperationId
+    : activeOperationId || isSubmittingInstall
       ? 3
       : inspection
         ? 2
@@ -918,7 +977,7 @@ function ModpackInstallWizardModalInner({
   const advancedBadge = useMemo(() => {
     const parts: string[] = [];
     if (excludedPaths.length > 0) parts.push(`${excludedPaths.length} excluded`);
-    if (timeoutSeconds != null && timeoutSeconds !== 900) {
+    if (timeoutSeconds != null && timeoutSeconds !== DEFAULT_INSTALL_TIMEOUT_MINUTES * 60) {
       parts.push(`${Math.round(timeoutSeconds / 60)}m timeout`);
     }
     if (buildLec) parts.push("Strict cache");
@@ -1048,7 +1107,9 @@ function ModpackInstallWizardModalInner({
       </div>
     ) : currentStep === 3 ? (
       <div className="flex flex-wrap items-center justify-between gap-3">
-        {isActiveOpRunning ? (
+        {isSubmittingInstall ? (
+          <span role="status" className="text-sm text-text-secondary">Starting installation…</span>
+        ) : isActiveOpRunning ? (
           <>
             <Button
               type="button"
@@ -1194,10 +1255,18 @@ function ModpackInstallWizardModalInner({
         <RemoteInspectionCard
           key={downloading.versionId}
           title={downloading.title}
+          iconUrl={downloading.iconUrl}
+          transfer={archiveProgress}
           onCancel={cancelInspect}
         />
       ) : (
         <div className="space-y-4">
+          {(file || remoteSelection) && (
+            <div className="flex items-center gap-3 text-sm font-semibold text-text-primary">
+              <PackIcon url={remoteSelection?.iconUrl} />
+              <span className="min-w-0 break-words">{remoteSelection?.title ?? file?.name}</span>
+            </div>
+          )}
           {inspectError && (
             <InspectErrorCallout
               error={inspectError}
@@ -1230,14 +1299,10 @@ function ModpackInstallWizardModalInner({
                   </span>
                 )}
               </div>
-              <div className="h-2 w-full overflow-hidden rounded-full bg-surface-elevated">
-                <div
-                  className="h-full rounded-full bg-accent-primary transition-all duration-200"
-                  style={{
-                    width: `${uploadPercent != null ? Math.max(5, uploadPercent) : 100}%`,
-                  }}
-                />
-              </div>
+              <TransferProgressBar
+                label="Modpack archive upload"
+                progress={uploadPercent === null ? null : uploadPercent / 100}
+              />
             </div>
           )}
 
@@ -1295,6 +1360,7 @@ function ModpackInstallWizardModalInner({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
+                  <PackIcon url={remoteSelection?.iconUrl ?? plan.modrinth_icon_url} />
                   <h3 className="text-sm font-bold text-text-primary truncate">
                     {plan.version_label || file?.name || `MC ${inspection.mc_version}`}
                   </h3>
@@ -1562,6 +1628,7 @@ function ModpackInstallWizardModalInner({
             title="Advanced Options"
             summaryBadge={advancedBadge}
             timeoutSeconds={timeoutSeconds}
+            defaultTimeoutMinutes={DEFAULT_INSTALL_TIMEOUT_MINUTES}
             onTimeoutSecondsChange={setTimeoutSeconds}
             disabled={isSubmittingInstall || isStoppingServer}
             testId="modpack-advanced-options"
@@ -1667,6 +1734,7 @@ function ModpackInstallWizardModalInner({
           <div className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
+                <PackIcon url={remoteSelection?.iconUrl ?? plan?.modrinth_icon_url} />
                 {isActiveOpRunning && (
                   <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-accent-primary animate-pulse" />
                 )}

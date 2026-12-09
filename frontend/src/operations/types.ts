@@ -8,6 +8,10 @@ export type OperationStatus =
   | "TIMED_OUT"
   | "COMPLETED";
 
+export function isOperationTerminalStatus(status: string | undefined): boolean {
+  return status === "COMPLETED" || status === "FAILED" || status === "CANCELLED" || status === "TIMED_OUT";
+}
+
 export type StepStatus =
   | "PENDING"
   | "IN_PROGRESS"
