@@ -36,6 +36,7 @@ from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
 MAX_REDIRECT_HOPS = 5
 DEFAULT_MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
 _FILE_DOWNLOAD_TIMEOUT = 180.0
+_MODPACK_ARCHIVE_TIMEOUT = 600.0
 _READ_TIMEOUT = 30.0
 _STREAM_DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(
     total=None,  # The file deadline spans requests, redirects, and retry backoff.
@@ -439,6 +440,39 @@ async def download_verified_to_cas(
             tmp_path.unlink()
 
 
+async def download_modrinth_archive(
+    url: str,
+    path: Path,
+    *,
+    expected_size: int | None,
+    expected_sha1: str | None,
+    expected_sha512: str | None,
+    max_bytes: int,
+    client: aiohttp.ClientSession | None = None,
+) -> None:
+    """Stream a full archive into a private staging path owned by the caller."""
+    host = (urlsplit(url).hostname or "").lower()
+    if host != "modrinth.com" and not host.endswith(".modrinth.com"):
+        raise UntrustedDownloadHostError(host, "not_a_modrinth_host")
+    try:
+        async with asyncio.timeout(_MODPACK_ARCHIVE_TIMEOUT):
+            with path.open("xb") as archive:
+                await _stream_download(
+                    url,
+                    write_chunk=archive.write,
+                    extra_allowed_hosts=(),
+                    max_bytes=min(max_bytes, DEFAULT_MAX_DOWNLOAD_BYTES),
+                    max_redirects=MAX_REDIRECT_HOPS,
+                    expected_size=expected_size,
+                    expected_sha512=expected_sha512,
+                    expected_sha1=expected_sha1,
+                    expected_sha256=None,
+                    client=client,
+                )
+    except TimeoutError as exc:
+        raise DownloadError(url, 0, "Modpack archive download time budget exhausted") from exc
+
+
 async def download_verified_bytes(
     url: str,
     *,
@@ -483,6 +517,7 @@ __all__ = [
     "MAX_REDIRECT_HOPS",
     "ValidatedDownloadUrl",
     "VerifiedDownloadResult",
+    "download_modrinth_archive",
     "download_verified_bytes",
     "download_verified_to_cas",
     "normalize_allowed_host",

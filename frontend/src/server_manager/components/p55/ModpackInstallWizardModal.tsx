@@ -57,7 +57,7 @@ type ModpackFormat = "auto" | "mrpack" | "curseforge";
 type InspectFileTab = "mods" | "overrides" | "client" | "warnings";
 
 const MODPACK_WIZARD_STEPS: WizardStepDefinition[] = [
-  { step: 1, label: "Upload" },
+  { step: 1, label: "Select" },
   { step: 2, label: "Review" },
   { step: 3, label: "Install" },
   { step: 4, label: "Done" },
@@ -98,13 +98,6 @@ function formatBytes(bytes: number | null | undefined): string {
     unit += 1;
   }
   return `${value.toFixed(value >= 10 ? 1 : 2)} ${units[unit]}`;
-}
-
-function detailText(detail: ApiError["detail"]): string | null {
-  if (!detail) return null;
-  if (typeof detail === "string") return detail;
-  if (Array.isArray(detail)) return detail.join("; ");
-  return JSON.stringify(detail);
 }
 
 function formatLabel(source: string): string {
@@ -208,14 +201,43 @@ function extractDowngradeWarnings(warnings: string[] | undefined): string[] {
   return (warnings ?? []).filter((w) => /downgrade/i.test(w));
 }
 
+function RemoteInspectionCard({ title, onCancel }: { title: string; onCancel: () => void }) {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    const started = performance.now();
+    const interval = window.setInterval(() => {
+      setElapsed(Math.floor((performance.now() - started) / 1000));
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, []);
+
+  return (
+    <div className="min-w-0 space-y-3 rounded-xl border border-border-subtle bg-surface-muted p-4">
+      <p role="status" className="break-words font-semibold text-text-primary">
+        Downloading &amp; inspecting {title}…
+      </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <span className="font-mono text-sm tabular-nums text-text-muted">
+          Elapsed: {Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, "0")}
+        </span>
+        <Button type="button" variant="secondary" onClick={onCancel}>Cancel</Button>
+      </div>
+    </div>
+  );
+}
+
 function InspectErrorCallout({
   error,
   onDismiss,
+  onRetry,
 }: {
   error: ApiError;
   onDismiss: () => void;
+  onRetry: () => void;
 }) {
-  const detail = detailText(error.detail);
+  const retry = (
+    <Button type="button" variant="secondary" size="sm" onClick={onRetry}>Retry</Button>
+  );
 
   if (error.status === 409 && error.code === "CURSEFORGE_API_KEY_MISSING") {
     return (
@@ -224,6 +246,7 @@ function InspectErrorCallout({
           variant="warning"
           title="CurseForge API key required"
           description="Add a CurseForge API key in Panel Settings, then upload this pack again."
+          className="min-w-0 break-words"
           action={
             <Link
               to="/settings?tab=integrations"
@@ -234,7 +257,9 @@ function InspectErrorCallout({
             </Link>
           }
           onDismiss={onDismiss}
-        />
+        >
+          <div className="mt-2">{retry}</div>
+        </Banner>
       </div>
     );
   }
@@ -250,30 +275,12 @@ function InspectErrorCallout({
     );
   }
 
-  if (
-    error.code === "HOSTILE_EXECUTABLE_REJECTED" ||
-    error.code === "UNTRUSTED_DOWNLOAD_HOST" ||
-    error.code === "MODPACK_FORMAT_INVALID"
-  ) {
-    return (
-      <Banner
-        variant="danger"
-        title={error.message}
-        description={
-          detail ? (
-            <span className="font-mono text-[11px] break-all">{detail}</span>
-          ) : undefined
-        }
-        onDismiss={onDismiss}
-      />
-    );
-  }
-
   return (
     <Banner
       variant="danger"
+      className="min-w-0 break-all"
       title={error.message || "Modpack inspection failed"}
-      description={detail ?? undefined}
+      action={retry}
       onDismiss={onDismiss}
     />
   );
@@ -339,10 +346,7 @@ function ModpackInstallWizardModalInner({
   const [file, setFile] = useState<File | null>(initialFile);
   const autoInspectedFileRef = useRef<File | null>(null);
   const autoInspectedModrinthRef = useRef<string | null>(null);
-  const [inspectingModrinthTitle, setInspectingModrinthTitle] = useState<string | null>(null);
-  const [selectedModrinthVersionId, setSelectedModrinthVersionId] = useState<string | null>(
-    initialModrinthVersion?.versionId ?? null,
-  );
+  const [remoteSelection, setRemoteSelection] = useState<InitialModrinthModpackVersion | null>(null);
   const inspectAbortRef = useRef<AbortController | null>(null);
   const [format, setFormat] = useState<ModpackFormat>(initialFormat);
   const [includeOptional, setIncludeOptional] = useState(false);
@@ -411,7 +415,11 @@ function ModpackInstallWizardModalInner({
   // Cleanup aborts on unmount
   useEffect(() => {
     return () => {
-      inspectAbortRef.current?.abort();
+      const controller = inspectAbortRef.current;
+      inspectAbortRef.current = null;
+      autoInspectedFileRef.current = null;
+      autoInspectedModrinthRef.current = null;
+      controller?.abort();
     };
   }, []);
 
@@ -566,85 +574,45 @@ function ModpackInstallWizardModalInner({
     (effectiveServerStatus === "running" ||
       effectiveServerStatus === "starting");
 
-  async function handleInspect(overrideFile?: File) {
-    const targetFile = overrideFile ?? file;
-    if (!targetFile || typeof api.inspectModpack !== "function") return;
-    inspectAbortRef.current?.abort();
-    const controller = new AbortController();
-    inspectAbortRef.current = controller;
-
-    setIsInspecting(true);
-    setUploadPercent(0);
-    setInspectError(null);
-    try {
-      const response = await api.inspectModpack(serverId, targetFile, {
-        format,
-        install_optional_server_files: includeOptional,
-        ...(effectiveBranch ? { branch: effectiveBranch } : {}),
-        onUploadProgress: (pct) => setUploadPercent(pct),
-        signal: controller.signal,
-      });
-      setInspection(response);
-      setResolvedBlockers({});
-      setExcludedPaths([]);
-      setModFilter("");
-      setInspectDetailsOpen(false);
-      setInstallResult(null);
-      setInstallError(null);
-      pendingAsyncBaseRef.current = null;
-      handledTerminalOpRef.current = null;
-      setActiveOperationId(null);
-    } catch (error) {
-      if (error instanceof ApiError && error.code === "ABORTED") {
-        // User cancelled upload cleanly
-      } else if (error instanceof ApiError) {
-        setInspectError(error);
-      } else {
-        setInspectError(
-          new ApiError(
-            0,
-            "UNKNOWN",
-            error instanceof Error ? error.message : "Inspection failed",
-          ),
-        );
-      }
-    } finally {
-      if (inspectAbortRef.current === controller) {
-        inspectAbortRef.current = null;
-      }
-      setIsInspecting(false);
-      setUploadPercent(null);
-    }
+  function cancelInspect() {
+    const controller = inspectAbortRef.current;
+    inspectAbortRef.current = null;
+    controller?.abort();
+    setIsInspecting(false);
+    setUploadPercent(null);
   }
 
-  async function handleInspectModrinth(target: {
-    projectId: string;
-    versionId: string;
-    title: string;
-  }) {
-    if (typeof api.inspectModpack !== "function") return;
+  async function handleInspect(target: File | InitialModrinthModpackVersion | null = file) {
+    if (!target || typeof api.inspectModpack !== "function") return;
     inspectAbortRef.current?.abort();
     const controller = new AbortController();
     inspectAbortRef.current = controller;
+    const local = target instanceof File;
 
-    setSelectedModrinthVersionId(target.versionId);
-    setInspectingModrinthTitle(target.title);
+    setRemoteSelection(local ? null : target);
     setIsInspecting(true);
-    setUploadPercent(null);
+    setUploadPercent(local ? 0 : null);
     setInspectError(null);
     try {
       const response = await api.inspectModpack(
         serverId,
-        {
+        local ? target : {
           modrinthVersionId: target.versionId,
           modrinthProjectId: target.projectId,
         },
         {
           install_optional_server_files: includeOptional,
           ...(effectiveBranch ? { branch: effectiveBranch } : {}),
+          ...(local ? {
+            format,
+            onUploadProgress: (pct: number) => {
+              if (inspectAbortRef.current === controller) setUploadPercent(pct);
+            },
+          } : {}),
           signal: controller.signal,
         },
       );
+      if (inspectAbortRef.current !== controller) return;
       setInspection(response);
       setResolvedBlockers({});
       setExcludedPaths([]);
@@ -656,25 +624,20 @@ function ModpackInstallWizardModalInner({
       handledTerminalOpRef.current = null;
       setActiveOperationId(null);
     } catch (error) {
-      if (error instanceof ApiError && error.code === "ABORTED") {
-        // User cancelled cleanly
-      } else if (error instanceof ApiError) {
-        setInspectError(error);
-      } else {
+      if (inspectAbortRef.current !== controller) return;
+      if (!(error instanceof ApiError && error.code === "ABORTED")) {
         setInspectError(
-          new ApiError(
-            0,
-            "UNKNOWN",
-            error instanceof Error ? error.message : "Inspection failed",
-          ),
+          error instanceof ApiError
+            ? error
+            : new ApiError(0, "UNKNOWN", error instanceof Error ? error.message : "Inspection failed"),
         );
       }
     } finally {
       if (inspectAbortRef.current === controller) {
         inspectAbortRef.current = null;
+        setIsInspecting(false);
+        setUploadPercent(null);
       }
-      setIsInspecting(false);
-      setInspectingModrinthTitle(null);
     }
   }
 
@@ -694,20 +657,18 @@ function ModpackInstallWizardModalInner({
       return;
     }
     autoInspectedModrinthRef.current = initialModrinthVersion.versionId;
-    void handleInspectModrinth(initialModrinthVersion);
+    void handleInspect(initialModrinthVersion);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialModrinthVersion]);
 
   function handleSourceSelected(selection: ModpackSourceSelection) {
     if (selection.source === "modrinth") {
-      void handleInspectModrinth({
-        projectId: selection.projectId,
-        versionId: selection.versionId,
-        title: selection.title,
-      });
+      void handleInspect(selection);
       return;
     }
     setFile(selection.file);
+    setRemoteSelection(null);
+    setInspectError(null);
     if (selection.trigger === "drop") {
       void handleInspect(selection.file);
     }
@@ -994,6 +955,8 @@ function ModpackInstallWizardModalInner({
       />
     ) : null;
 
+  const downloading = isInspecting ? remoteSelection : null;
+
   // Sticky footer per step
   const footer =
     currentStep === 1 ? (
@@ -1007,7 +970,7 @@ function ModpackInstallWizardModalInner({
               type="button"
               variant="secondary"
               data-testid="cancel-modpack-upload-btn"
-              onClick={() => inspectAbortRef.current?.abort()}
+              onClick={cancelInspect}
             >
               Cancel Upload
             </Button>
@@ -1037,7 +1000,7 @@ function ModpackInstallWizardModalInner({
             setInstallError(null);
           }}
         >
-          Back to Upload
+          Back to Selection
         </Button>
         <div className="flex flex-wrap items-center gap-2">
           {hasUnresolvedBlockers && (
@@ -1051,7 +1014,7 @@ function ModpackInstallWizardModalInner({
               variant="danger"
               size="md"
               icon="stop"
-              label="Stop & Install"
+              label={installError ? "Stop & Retry" : "Stop & Install"}
               confirmLabel="Sure?"
               loadingLabel="Stopping server…"
               isLoading={isSubmittingInstall || isStoppingServer}
@@ -1078,7 +1041,7 @@ function ModpackInstallWizardModalInner({
               }
               onClick={() => void launchInstall()}
             >
-              Install Modpack
+              {installError ? "Retry Install" : "Install Modpack"}
             </Button>
           )}
         </div>
@@ -1221,19 +1184,32 @@ function ModpackInstallWizardModalInner({
       steps={MODPACK_WIZARD_STEPS}
       currentStep={currentStep}
       blockDismiss={blockDismiss}
-      footer={footer}
+      footer={currentStep === 1 && downloading ? null : footer}
       modalTestId="modpack-install-modal"
     >
       {targetBanner}
 
       {/* STEP 1: Select Source & Inspect */}
-      {currentStep === 1 && (
+      {currentStep === 1 && (downloading ? (
+        <RemoteInspectionCard
+          key={downloading.versionId}
+          title={downloading.title}
+          onCancel={cancelInspect}
+        />
+      ) : (
         <div className="space-y-4">
+          {inspectError && (
+            <InspectErrorCallout
+              error={inspectError}
+              onDismiss={() => setInspectError(null)}
+              onRetry={() => void handleInspect(remoteSelection ?? file)}
+            />
+          )}
           <ModpackSourcePicker
-            defaultTab={initialModrinthVersion ? "modrinth" : "file"}
+            defaultTab={remoteSelection || initialModrinthVersion ? "modrinth" : "file"}
             disabled={isInspecting}
             selectedFile={file}
-            selectedModrinthVersionId={selectedModrinthVersionId}
+            selectedModrinthVersionId={remoteSelection?.versionId ?? null}
             onSelect={handleSourceSelected}
           />
 
@@ -1244,13 +1220,11 @@ function ModpackInstallWizardModalInner({
             >
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="font-semibold text-text-primary">
-                  {inspectingModrinthTitle
-                    ? `Downloading & inspecting ${inspectingModrinthTitle}…`
-                    : uploadPercent != null && uploadPercent < 100
-                      ? `Uploading ${uploadPercent}%`
-                      : "Inspecting modpack…"}
+                  {uploadPercent != null && uploadPercent < 100
+                    ? `Uploading ${uploadPercent}%`
+                    : "Inspecting modpack…"}
                 </span>
-                {uploadPercent != null && !inspectingModrinthTitle && (
+                {uploadPercent != null && (
                   <span className="font-mono text-text-muted">
                     {uploadPercent}%
                   </span>
@@ -1307,15 +1281,8 @@ function ModpackInstallWizardModalInner({
               </label>
             </div>
           </AdvancedOptionsDisclosure>
-
-          {inspectError && (
-            <InspectErrorCallout
-              error={inspectError}
-              onDismiss={() => setInspectError(null)}
-            />
-          )}
         </div>
-      )}
+      ))}
 
       {/* STEP 2: Clean Review & Collapsed Advanced Options */}
       {currentStep === 2 && inspection && plan && (
@@ -1688,7 +1655,9 @@ function ModpackInstallWizardModalInner({
             )}
           </AdvancedOptionsDisclosure>
 
-          {installError && <Banner variant="danger" title={installError} />}
+          {installError && (
+            <Banner variant="danger" className="min-w-0 break-all" title={installError} />
+          )}
         </div>
       )}
 
@@ -1730,6 +1699,7 @@ function ModpackInstallWizardModalInner({
           {installError && (
             <Banner
               variant="danger"
+              className="min-w-0 break-all"
               title={installError}
               description="You can retry immediately — already-downloaded files are cached."
             />

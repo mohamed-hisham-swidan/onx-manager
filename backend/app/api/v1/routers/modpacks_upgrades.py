@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol, cast
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
 from sqlalchemy import select
 
 from app.api.deps import (
@@ -145,7 +145,9 @@ from app.modules.versioning.infrastructure.curseforge_adapter import (
 )
 from app.modules.versioning.infrastructure.download_allowlist import (
     ALL_NORMATIVE_DOWNLOAD_HOSTS,
+    DEFAULT_MAX_DOWNLOAD_BYTES,
     VerifiedDownloadResult,
+    download_modrinth_archive,
 )
 from app.modules.versioning.infrastructure.fs_atomic import atomic_write_private
 from app.modules.versioning.infrastructure.git_branches import GitBranchService
@@ -2904,6 +2906,7 @@ def _write_staged_modpack_plan(
 @server_p55_router.post("/modpacks/inspect", response_model=ModpackInspectResponse)
 async def inspect_modpack(
     server_id: str,
+    request: Request,
     upgrade_service: Annotated[ModpackUpgradeService, Depends(get_modpack_upgrade_service)],
     _current_user: Annotated[dict, Depends(require_server_permission("server.{id}.write"))],
     file: Annotated[UploadFile | None, File()] = None,
@@ -2968,10 +2971,9 @@ async def inspect_modpack(
                     )
                 fh.write(chunk)
 
-    def _write_downloaded_archive(payload: bytes, checkpoint: Callable[[], None]) -> None:
-        staged_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        checkpoint()
-        archive_path.write_bytes(payload)
+    async def _wait_for_disconnect() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
 
     try:
         if clean_modrinth_version_id is not None:
@@ -3002,19 +3004,33 @@ async def inspect_modpack(
                     ".mrpack archive",
                     field="modrinth_version_id",
                 )
-            mrpack_bytes = await provider.download(
-                target_file.url,
-                expected_sha1=target_file.sha1 or None,
-                expected_sha512=target_file.sha512 or None,
-            )
-            if max_bytes and len(mrpack_bytes) > max_bytes:
+            if max_bytes and target_file.size_bytes > max_bytes:
                 raise HTTPException(
                     status_code=413,
                     detail=f"Downloaded archive exceeds maximum size of {max_mb} MB",
                 )
-            await _run_disk_step(
-                lambda checkpoint: _write_downloaded_archive(mrpack_bytes, checkpoint)
+            staged_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            download = asyncio.create_task(
+                download_modrinth_archive(
+                    target_file.url,
+                    archive_path,
+                    expected_size=target_file.size_bytes or None,
+                    expected_sha1=target_file.sha1 or None,
+                    expected_sha512=target_file.sha512 or None,
+                    max_bytes=max_bytes or DEFAULT_MAX_DOWNLOAD_BYTES,
+                )
             )
+            disconnected = asyncio.create_task(_wait_for_disconnect())
+            try:
+                await asyncio.wait((download, disconnected), return_when=asyncio.FIRST_COMPLETED)
+                if not download.done():
+                    raise HTTPException(status_code=499, detail="Modpack inspection cancelled")
+                await download
+            finally:
+                disconnected.cancel()
+                if not download.done():
+                    download.cancel()
+                await asyncio.gather(download, disconnected, return_exceptions=True)
             effective_project_id = (
                 version_info.project_id or clean_modrinth_project_id or project_id
             )

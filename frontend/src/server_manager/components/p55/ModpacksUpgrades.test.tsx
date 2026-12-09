@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -428,6 +428,77 @@ describe("Upgrade & Modpack Settings Card", () => {
 
 describe("ModpackInstallWizardModal", () => {
   beforeEach(resetApi);
+
+  const caveHorror = {
+    projectId: "cave-horror-project",
+    versionId: "cave-horror-version",
+    title: "Cave Horror Project",
+  };
+
+  it("focuses a preselected download, counts elapsed time, and ignores completion after Cancel", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "performance"],
+    });
+    let signal: AbortSignal | undefined;
+    mockApi.inspectModpack.mockImplementation((_id, _source, options) => {
+      signal = options.signal;
+      return new Promise((resolve) => setTimeout(() => resolve(INSPECTION), 3000));
+    });
+    const { unmount } = renderWithProviders(
+      <ModpackInstallWizardModal
+        serverId="srv-p55"
+        initialModrinthVersion={caveHorror}
+        isOpen
+        onClose={vi.fn()}
+      />,
+    );
+    try {
+      expect(screen.getByText("Select", { exact: true })).toBeInTheDocument();
+      expect(screen.getByText("Downloading & inspecting Cave Horror Project…")).toBeInTheDocument();
+      expect(screen.queryByLabelText("Search Modrinth modpacks")).not.toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(2000));
+      expect(screen.getByText("Elapsed: 0:02")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: /^Cancel$/ }));
+      expect(signal?.aborted).toBe(true);
+      expect(screen.getByLabelText("Search Modrinth modpacks")).toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      expect(screen.queryByRole("button", { name: "Back to Selection" })).not.toBeInTheDocument();
+      expect(screen.queryByText(/Downloading & inspecting/)).not.toBeInTheDocument();
+    } finally {
+      unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a readable inspection error and retries the same pack on the same branch", async () => {
+    const user = userEvent.setup();
+    const message = `Download timed out: https://cdn.modrinth.com/${"x".repeat(160)}/pack.mrpack`;
+    mockApi.inspectModpack
+      .mockRejectedValueOnce(new ApiError(502, "DOWNLOAD_ERROR", message, { internal: "raw-payload" }))
+      .mockResolvedValueOnce(INSPECTION);
+    renderWithProviders(
+      <ModpackInstallWizardModal
+        serverId="srv-p55"
+        branch="modpack-test"
+        initialModrinthVersion={caveHorror}
+        isOpen
+        onClose={vi.fn()}
+      />,
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(message);
+    expect(alert).not.toHaveTextContent(/raw-payload|internal/);
+    await user.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: "Back to Selection" })).toBeInTheDocument();
+    expect(mockApi.inspectModpack).toHaveBeenNthCalledWith(
+      2,
+      "srv-p55",
+      { modrinthVersionId: caveHorror.versionId, modrinthProjectId: caveHorror.projectId },
+      expect.objectContaining({ branch: "modpack-test" }),
+    );
+  });
 
   it("inspects an .mrpack preview before writing, then installs", async () => {
     const user = userEvent.setup();

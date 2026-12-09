@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import HTTPException, Request
 
+from app.api.v1.routers import modpacks_upgrades
 from app.api.v1.routers import plugins as plugins_router
 from app.modules.plugin.infrastructure.providers.base import (
     PluginFile,
@@ -230,16 +234,9 @@ async def test_inspect_modpack_from_modrinth_version_id_and_validations(
 
     download_calls: list[dict[str, Any]] = []
 
-    async def fake_download(
-        _self: ModrinthProvider,
-        url: str,
-        expected_sha1: str | None = None,
-        expected_sha512: str | None = None,
-    ) -> bytes:
-        download_calls.append(
-            {"url": url, "sha1": expected_sha1, "sha512": expected_sha512}
-        )
-        return archive_bytes
+    async def fake_download(url: str, path: Path, **options: Any) -> None:
+        download_calls.append({"url": url, **options})
+        path.write_bytes(archive_bytes)
 
     async def fake_get_projects(
         _self: ModrinthProvider, _ids: tuple[str, ...], **_kwargs: Any
@@ -247,7 +244,7 @@ async def test_inspect_modpack_from_modrinth_version_id_and_validations(
         return {}
 
     monkeypatch.setattr(ModrinthProvider, "get_version", fake_get_version)
-    monkeypatch.setattr(ModrinthProvider, "download", fake_download)
+    monkeypatch.setattr(modpacks_upgrades, "download_modrinth_archive", fake_download)
     monkeypatch.setattr(ModrinthProvider, "get_projects_by_ids", fake_get_projects)
 
     # 1. Valid direct Modrinth inspect (multipart/form-data, matching browser FormData)
@@ -267,7 +264,8 @@ async def test_inspect_modpack_from_modrinth_version_id_and_validations(
     assert payload["loader_id"] == "fabric"
     assert payload["loader_version"] == "0.15.11"
     assert len(payload["plan"]["files"]) == 1
-    assert download_calls[0]["sha512"] == sha512
+    assert download_calls[0]["expected_sha512"] == sha512
+    assert download_calls[0]["expected_size"] == len(archive_bytes)
 
     # 2. Missing both file and modrinth_version_id -> 422
     missing_resp = await p55_api.client.post(
@@ -304,3 +302,35 @@ async def test_inspect_modpack_from_modrinth_version_id_and_validations(
         headers=p55_api.headers,
     )
     assert non_mrpack_resp.status_code == 422
+
+    # A disconnected browser must not leave the CDN transfer or its partial archive running.
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    staged_paths: list[Path] = []
+
+    async def held_download(_url: str, path: Path, **_options: Any) -> None:
+        staged_paths.append(path)
+        path.write_bytes(b"partial archive")
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    async def receive_disconnect():
+        await started.wait()
+        return {"type": "http.disconnect"}
+
+    monkeypatch.setattr(modpacks_upgrades, "download_modrinth_archive", held_download)
+    async with asyncio.timeout(2):
+        with pytest.raises(HTTPException, match="Modpack inspection cancelled") as failure:
+            await modpacks_upgrades.inspect_modpack(
+                SIMPLE_SERVER_ID,
+                Request({"type": "http"}, receive_disconnect),
+                p55_api.upgrade_service,
+                {},
+                modrinth_version_id="ver-pack-1",
+            )
+    assert failure.value.status_code == 499
+    assert cancelled.is_set()
+    assert not staged_paths[0].parent.exists()

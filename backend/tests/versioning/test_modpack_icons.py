@@ -7,12 +7,14 @@ import io
 import json
 import subprocess
 import zipfile
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image
 
+from app.api.v1.routers import modpacks_upgrades
 from app.modules.plugin.infrastructure.providers.base import PluginFile, PluginVersionInfo
 from app.modules.plugin.infrastructure.providers.modrinth import (
     ModrinthProjectMeta,
@@ -162,7 +164,11 @@ async def test_install_modrinth_project_icon(
         ],
     )
     monkeypatch.setattr(ModrinthProvider, "get_version", AsyncMock(return_value=version))
-    monkeypatch.setattr(ModrinthProvider, "download", AsyncMock(return_value=archive))
+
+    async def stage_archive(_url: str, path: Path, **_options: Any) -> None:
+        path.write_bytes(archive)
+
+    monkeypatch.setattr(modpacks_upgrades, "download_modrinth_archive", stage_archive)
     project = ModrinthProjectMeta(
         project_id="icon-pack",
         slug="icon-pack",

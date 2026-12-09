@@ -60,6 +60,7 @@ from app.modules.versioning.infrastructure.download_allowlist import (
     ALL_NORMATIVE_DOWNLOAD_HOSTS,
     DEFAULT_ALLOWED_DOWNLOAD_HOSTS,
     GITHUB_REDIRECT_ASSET_HOSTS,
+    download_modrinth_archive,
     download_verified_bytes,
     download_verified_to_cas,
     normalize_allowed_host,
@@ -975,6 +976,56 @@ class TestDownloadAllowList:
                 await download_verified_to_cas(CDN, cas, client=session)
         assert len(session.calls) == 1
         assert not list((cas.root / ".tmp").glob("*.part"))
+
+    @pytest.mark.parametrize("expired_budget", [None, 30.0, 600.0])
+    async def test_modpack_archive_total_deadline_does_not_relax_stall_protection(
+        self, tmp_path: Path, expired_budget: float | None
+    ) -> None:
+        class Chunks(_FakeContent):
+            async def read(self, _size: int = -1) -> bytes:
+                await asyncio.sleep(0)
+                return next(chunks)
+
+        chunks = iter((b"pack", b"-bytes", b""))
+        body = b"pack-bytes"
+        response = _FakeResponse(200)
+        response.content = Chunks(b"")
+        destination = tmp_path / "archive.mrpack"
+        real_timeout = asyncio.timeout
+        budgets: list[float] = []
+
+        def fast_timeout(seconds: float):
+            budgets.append(seconds)
+            return real_timeout(0 if seconds == expired_budget else None)
+
+        async with aiohttp.ClientSession() as client:
+            with (
+                patch.object(client, "get", return_value=response) as get,
+                patch.object(asyncio, "timeout", side_effect=fast_timeout),
+            ):
+                args = {
+                    "expected_size": len(body),
+                    "expected_sha1": _sha1(body),
+                    "expected_sha512": hashlib.sha512(body).hexdigest(),
+                    "max_bytes": len(body),
+                    "client": client,
+                }
+                if expired_budget is None:
+                    await download_modrinth_archive(CDN, destination, **args)
+                    assert destination.read_bytes() == body
+                else:
+                    reason = (
+                        "response read timed out" if expired_budget == 30
+                        else "archive download time budget exhausted"
+                    )
+                    with pytest.raises(DownloadError, match=reason):
+                        await download_modrinth_archive(CDN, destination, **args)
+
+            timeout = get.call_args.kwargs["timeout"]
+            assert timeout.connect == timeout.sock_connect == 15
+            assert timeout.sock_read == 30 and timeout.total is None
+        assert budgets[0] == 600
+        assert budgets[1:] == [30] * (3 if expired_budget is None else 1)
 
     async def test_download_verified_bytes_variant(self) -> None:
         body = b"bytes"
