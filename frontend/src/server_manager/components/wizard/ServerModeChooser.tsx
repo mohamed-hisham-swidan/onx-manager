@@ -27,9 +27,9 @@ export function ServerModeChooser({
           data-testid="server-mode-simple"
           onClick={() => onChange("simple")}
           disabled={disabled}
-          className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
+          className={`px-3.5 py-3 rounded-lg border text-left transition-colors cursor-pointer ${
             isSimple
-              ? "border-accent-primary bg-accent-primary/15 shadow-xs"
+              ? "border-accent-primary bg-accent-primary/10"
               : "border-border-default hover:border-accent-primary bg-surface-card"
           }`}
         >
@@ -54,9 +54,9 @@ export function ServerModeChooser({
             data-testid="server-mode-advanced"
             onClick={() => onChange("advanced")}
             disabled={disabled}
-            className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
+            className={`px-3.5 py-3 rounded-lg border text-left transition-colors cursor-pointer ${
               isAdvanced
-                ? "border-accent-primary bg-accent-primary/15 shadow-xs"
+                ? "border-accent-primary bg-accent-primary/10"
                 : "border-border-default hover:border-accent-primary bg-surface-card"
             }`}
           >

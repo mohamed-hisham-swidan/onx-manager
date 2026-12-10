@@ -186,6 +186,56 @@ describe("ServerSettingsPage", () => {
     expect(screen.getByTestId("servers-fleet")).toBeInTheDocument();
   });
 
+  it("renders the Memory section without the Host Resource Budget widget", async () => {
+    const user = userEvent.setup();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["auth", "me"], {
+      user_id: "u1",
+      username: "admin",
+      email: null,
+      display_name: "Admin",
+      is_active: true,
+      roles: ["owner"],
+      permissions: ["admin:full"],
+      created_at: "",
+      last_login_at: null,
+    });
+    qc.setQueryData(["hostResources"], {
+      total_ram_mb: 16384,
+      os_reserve_ram_mb: 2048,
+      allocatable_ram_mb: 14336,
+      allocated_ram_mb: 0,
+      available_ram_mb: 14336,
+      total_cpus: 8,
+      reserved_cpus: 1,
+      allocatable_cpus: 7,
+      allocated_cpus: 0,
+      available_cpus: 7,
+      profile: "local",
+      ram_reserve_override_mb: 0,
+      cpu_reserve_override: 0,
+      allocations: [],
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-settings-1/settings"]}>
+          <Routes>
+            <Route path="/servers/:serverId/settings" element={<ServerSettingsPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await user.click(document.getElementById("server-settings-tab-resources")!);
+    expect(screen.getByTestId("server-settings-tab-resources")).toBeInTheDocument();
+    expect(document.getElementById("srv-setting-min-ram")).toBeInTheDocument();
+    expect(document.getElementById("srv-setting-max-ram")).toBeInTheDocument();
+    expect(screen.getAllByText(/Minimum Memory/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Maximum Memory/).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("region", { name: "Host Resource Budget" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Host Resource Budget|Desktop Safe Reserve|Memory & Host Budget/i)).not.toBeInTheDocument();
+  });
+
   it("renders Upgrades & Mode tab with P55 settings and ServerModeConversionCard", async () => {
     const user = userEvent.setup();
     renderSettingsPage();

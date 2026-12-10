@@ -610,9 +610,9 @@ async function stopLocalPanel() {
   return backendManager.getSnapshot();
 }
 
-async function connectRemote({ id, name, url, keepLocalRunning }) {
+async function connectRemote({ id, name, url }) {
   const result = await coordinator.connectRemote(
-    { id, name, url, keepLocalRunning: Boolean(keepLocalRunning) },
+    { id, name, url },
     {
       probeRemote: (targetUrl, opts) => probePanelEndpoint(targetUrl, opts),
       loadPanel: (opts) => loadCandidatePanelWindow(opts),
@@ -625,10 +625,6 @@ async function connectRemote({ id, name, url, keepLocalRunning }) {
         });
         setActiveTarget(getStorePath(), "remote", entry.id);
         return { store: loadStore(getStorePath()), entry };
-      },
-      stopLocalBackend: async () => {
-        activeLocalOrigin = null;
-        await backendManager.stop();
       },
       onBroadcast: () => broadcastStatus(),
     },

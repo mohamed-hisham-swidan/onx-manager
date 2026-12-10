@@ -830,6 +830,10 @@ describe("CreateServerPage mandatory Modpack creation flow", () => {
     await waitFor(() => expect(screen.getByPlaceholderText("1024")).toHaveValue(2048));
     expect(screen.getByPlaceholderText("2048")).toHaveValue(2048);
     expect(screen.getByRole("button", { name: "Next" })).toBeEnabled();
+    // The host budget widget is not rendered on the configuration step
+    // (its ceiling still clamps automatic RAM above).
+    expect(screen.queryByRole("region", { name: "Host Resource Budget" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Host Resource Budget|Desktop Safe Reserve/i)).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Decrease Min RAM by 512 MB" }));
     await user.click(screen.getByRole("button", { name: "Back" }));
@@ -1209,6 +1213,137 @@ describe("CreateServerPage sequential naming, stepper, and optional add-ons step
     });
     expect(mergeServerCommitsMock).toHaveBeenCalledTimes(1);
     expect(createServerCommitMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks console navigation until async add-ons finish merging and deploying live", async () => {
+    useProvisionProgressStore.getState().clear();
+    listServersMock.mockResolvedValue([]);
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: true });
+    mutateAsyncMock.mockResolvedValue({
+      server_id: "srv-async-addons",
+      provisioning_progress: {
+        status: "provisioning",
+        percent: 20,
+        current_step_id: "download_core",
+        message: "Downloading server core...",
+        steps: [],
+        activity: [],
+        artifacts: [],
+      },
+    });
+    let resolveMerge: ((value: unknown) => void) | null = null;
+    mergeServerCommitsMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveMerge = resolve as (value: unknown) => void;
+        }),
+    );
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: /Paper/i }));
+    await user.click(await screen.findByRole("button", { name: "1.21.1" }));
+    await user.click(await screen.findByTestId("server-mode-advanced"));
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Browse Plugins (Optional)")).toBeInTheDocument();
+    await user.click(await screen.findByTestId("addon-card-pl-essentials"));
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    await user.click(screen.getByRole("button", { name: "Create Server" }));
+
+    expect(await screen.findByTestId("creation-progress-checklist")).toBeInTheDocument();
+    expect(screen.getByTestId("creation-stage-Creating server")).toHaveAttribute(
+      "data-status",
+      "active",
+    );
+    expect(screen.queryByRole("button", { name: /Open Server Console/i })).not.toBeInTheDocument();
+
+    act(() => {
+      useProvisionProgressStore.getState().setProgress("srv-async-addons", {
+        stage: "success",
+        percent: 100,
+        message: "Server ready",
+        timestamp: Date.now(),
+        snapshot: {
+          server_id: "srv-async-addons",
+          status: "completed",
+          percent: 100,
+          current_step_id: "finalize",
+          message: "Server ready",
+          started_at: "2026-12-07T10:00:00Z",
+          elapsed_ms: 4200,
+          steps: [],
+          activity: [],
+          artifacts: [],
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(mergeServerCommitsMock).toHaveBeenCalledWith(
+        "srv-async-addons",
+        expect.objectContaining({ source_branch_name: "setup-initial-addons" }),
+      );
+    });
+    // Merge still in flight: console stays blocked and branch is not deleted.
+    expect(screen.queryByRole("button", { name: /Open Server Console/i })).not.toBeInTheDocument();
+    expect(screen.getByTestId("creation-stage-Applying changes to main")).toHaveAttribute(
+      "data-status",
+      "active",
+    );
+    expect(deleteServerBranchMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveMerge?.({ commit_id: "m1", live_sync: "applied" });
+    });
+
+    await waitFor(() => {
+      expect(deleteServerBranchMock).toHaveBeenCalledWith(
+        "srv-async-addons",
+        "setup-initial-addons",
+      );
+    });
+    expect(await screen.findByRole("button", { name: /Open Server Console/i })).toBeInTheDocument();
+    expect(screen.getByTestId("creation-stage-Ready")).toHaveAttribute("data-status", "done");
+  });
+
+  it("keeps console blocked with Retry finalize when merge reports live_sync pending", async () => {
+    listServersMock.mockResolvedValue([]);
+    listSoftwareMock.mockResolvedValue([
+      { type: "purpur", name: "Purpur", description: "Feature-rich fork" },
+    ]);
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: true });
+    mergeServerCommitsMock.mockResolvedValueOnce({
+      commit_id: "m1",
+      live_sync: "pending",
+      live_sync_reason: "Server is running; stop it before applying merged changes.",
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await driveAdvancedPurpurWithEssentials(user);
+
+    expect(await screen.findByTestId("addons-finalize-error")).toHaveTextContent(
+      /not live yet/i,
+    );
+    expect(deleteServerBranchMock).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: /Open Server Console/i })).not.toBeInTheDocument();
+    expect(screen.getByTestId("creation-stage-Applying changes to main")).toHaveAttribute(
+      "data-status",
+      "failed",
+    );
+
+    await user.click(screen.getByTestId("retry-addons-finalize-btn"));
+
+    await waitFor(() => {
+      expect(mergeServerCommitsMock).toHaveBeenCalledTimes(2);
+      expect(deleteServerBranchMock).toHaveBeenCalledWith(
+        "srv-addons-1",
+        "setup-initial-addons",
+      );
+      expect(screen.queryByTestId("addons-finalize-error")).not.toBeInTheDocument();
+    });
+    expect(await screen.findByRole("button", { name: /Open Server Console/i })).toBeInTheDocument();
   });
 
   it("defaults VersionStep to Main Versions and separates 26.x / snapshots into their own tab", async () => {

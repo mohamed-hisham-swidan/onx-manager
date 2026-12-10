@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
-import { HostResourceBudgetBar } from "@/server_manager/components/HostResourceBudgetBar";
 import type { HostResourceBudget } from "@/types";
 import { NumberStepper, SettingsCard, SettingsRow } from "./ServerSettingsControls";
 import {
@@ -51,11 +50,6 @@ export function ResourcesJvmTab({
   const maxAllocCpus = hostBudget?.allocatable_cpus
     ? Math.max(1, Math.floor(hostBudget.allocatable_cpus))
     : undefined;
-  const heapRatio = Math.min(
-    100,
-    Math.max(4, Math.round((form.minRam / (form.maxRam || 1)) * 100)),
-  );
-
   const cpuQuickChips = [
     { label: "Unlimited (0)", value: 0 },
     ...(maxAllocCpus === undefined || maxAllocCpus >= 2
@@ -81,36 +75,8 @@ export function ResourcesJvmTab({
         </p>
       </header>
 
-      {/* Memory & Host Budget */}
-      <SettingsCard title="Memory & Host Budget">
+      <SettingsCard title="Memory">
         <div className="p-5 space-y-4">
-          {hostBudget && (
-            <HostResourceBudgetBar
-              budget={hostBudget}
-              requestedRamMb={form.maxRam}
-              requestedCpuCores={form.cpuCores}
-              compact
-            />
-          )}
-
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-medium text-text-primary">
-                Min {(form.minRam / 1024).toFixed(1)} GB / Max{" "}
-                {(form.maxRam / 1024).toFixed(1)} GB
-              </span>
-              <span className="rounded-full bg-surface-muted px-2 py-0.5 font-mono text-[11px] font-medium text-text-secondary">
-                {heapRatio}% Heap Ratio
-              </span>
-            </div>
-            <div className="h-2.5 w-full overflow-hidden rounded-full bg-surface-muted">
-              <div
-                className="h-full rounded-full bg-accent-primary transition-all duration-300"
-                style={{ width: `${heapRatio}%` }}
-              />
-            </div>
-          </div>
-
           <div className="flex flex-wrap items-center gap-1.5">
             {RAM_PRESETS.map((preset) => {
               const selected =
@@ -141,7 +107,7 @@ export function ResourcesJvmTab({
             })}
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-border-subtle">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="space-y-1.5">
               <label
                 htmlFor="srv-setting-min-ram"

@@ -6,7 +6,6 @@ import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { toast } from "@/stores/toastStore";
 import { useHostResources } from "@/server_manager/hooks/useHostResources";
-import { HostResourceBudgetBar } from "@/server_manager/components/HostResourceBudgetBar";
 import type {
   BranchConsoleLogsResponse,
   DataTemplate,
@@ -417,15 +416,6 @@ function StartBranchRunBody({
           </div>
         )}
       </div>
-
-      {hostBudget && (
-        <HostResourceBudgetBar
-          budget={hostBudget}
-          requestedRamMb={parseOptionalInteger(memoryMb)}
-          requestedCpuCores={parseOptionalInteger(cpuCores)}
-          compact
-        />
-      )}
 
       <div className="grid grid-cols-2 gap-2">
         <div>

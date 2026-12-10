@@ -185,8 +185,8 @@ class ConnectionCoordinator {
   }
 
   async connectRemote(
-    { id, name, url, keepLocalRunning },
-    { probeRemote, loadPanel, commitPanel, persistRemote, stopLocalBackend, onBroadcast },
+    { id, name, url },
+    { probeRemote, loadPanel, commitPanel, persistRemote, onBroadcast },
   ) {
     const { gen, signal } = this.beginIntent("remote");
     const probe = await probeRemote(url, { signal });
@@ -242,17 +242,12 @@ class ConnectionCoordinator {
       await commitPanel(candidate, this.activeTarget);
     }
 
-    // Stop Local Panel process after successful remote handoff unless the user
-    // explicitly asked to keep it running in the background (for example a
-    // tunnel hosted by the local panel). App quit still stops it via the
-    // main-process quit handler. Minecraft servers remain unaffected.
-    const keptLocalRunning = Boolean(keepLocalRunning);
-    if (stopLocalBackend && !keptLocalRunning) {
-      await stopLocalBackend();
-    }
-
+    // Connecting to a remote panel never stops the local panel on this
+    // machine: it stays independent in the background, the user can stop it
+    // explicitly from the launcher, and app quit still stops it cleanly via
+    // the main-process quit handler.
     if (onBroadcast) onBroadcast();
-    return { committed: true, cancelled: false, entry, store, probe, keptLocalRunning };
+    return { committed: true, cancelled: false, entry, store, probe };
   }
 }
 

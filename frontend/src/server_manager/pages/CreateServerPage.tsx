@@ -119,6 +119,8 @@ export function CreateServerPage() {
   const [addonFinalizing, setAddonFinalizing] = useState(false);
   const [addonFinalizeError, setAddonFinalizeError] = useState<string | null>(null);
   const [addonFinalizePending, setAddonFinalizePending] = useState(false);
+  const [addonFinalized, setAddonFinalized] = useState(false);
+  const [addonInstallSettled, setAddonInstallSettled] = useState(false);
   const addonFinalizeRef = useRef<FinalizeJob | null>(null);
   const modpackFinalizeRef = useRef<FinalizeJob | null>(null);
   const [addonInstallStatus, setAddonInstallStatus] = useState<string | null>(null);
@@ -289,6 +291,16 @@ export function CreateServerPage() {
         });
         job.liveSync = mergeRes?.live_sync;
         job.liveSyncReason = mergeRes?.live_sync_reason;
+        if (job.liveSync === "pending") {
+          // Merged but not live yet: keep the job at the merge stage and do
+          // not delete the setup branch, so Retry finalize can re-run the
+          // merge and live deploy instead of stranding a half-applied setup.
+          throw new Error(
+            job.liveSyncReason
+              ? `Merged into main, but the changes are not live yet: ${job.liveSyncReason}`
+              : "Merged into main, but the changes are not live yet. Use Retry finalize to apply them before opening the server.",
+          );
+        }
         job.stage = "delete";
       }
       if (job.stage === "delete") {
@@ -311,17 +323,11 @@ export function CreateServerPage() {
       await advanceFinalizeJob(job);
       addonFinalizeRef.current = null;
       setAddonFinalizePending(false);
+      setAddonFinalized(true);
       if (job.titles.length > 0) {
         setInstalledAddonTitles([...job.titles]);
       }
       void invalidateServerMutationQueries(queryClient, job.serverId);
-      if (job.liveSync === "pending") {
-        setAddonFinalizeError(
-          job.liveSyncReason
-            ? `Merged into main, but the changes are not live yet: ${job.liveSyncReason}`
-            : "Merged into main, but the changes are not live yet. Apply them from the console before starting the server.",
-        );
-      }
       return true;
     } catch (finalizeErr) {
       setAddonFinalizeError(
@@ -439,6 +445,7 @@ export function CreateServerPage() {
       }
 
       if (!isCancelled?.()) {
+        setAddonInstallSettled(true);
         setInstallingAddons(false);
         setAddonInstallStatus(null);
       }
@@ -453,6 +460,8 @@ export function CreateServerPage() {
     setAddonInstallStatus(null);
     setAddonFinalizeError(null);
     setAddonFinalizePending(false);
+    setAddonFinalized(false);
+    setAddonInstallSettled(false);
     addonFinalizeRef.current = null;
     modpackFinalizeRef.current = null;
     try {
@@ -689,6 +698,77 @@ export function CreateServerPage() {
   const isModpackWaitingProvisioning =
     isModpackAwaitingInstall && provisioningStatus === "provisioning";
 
+  // Navigation to the console stays blocked until the initial add-ons (or
+  // modpack) have been committed, merged into main, deployed live, and the
+  // temporary setup branch deleted. A failed finalize keeps the block (and
+  // its Retry) in place instead of letting the user into a half-set-up server.
+  const needsAdvancedAddons =
+    data.mode === "advanced" &&
+    data.selectedAddons.length > 0 &&
+    typeof api.installFromMarketplace === "function";
+  const addonCreationBlocked =
+    needsAdvancedAddons &&
+    !addonFinalized &&
+    (addonFinalizePending || !addonInstallSettled);
+  const modpackCreationBlocked =
+    creationMode === "modpack" && data.mode === "advanced" && !modpackInstalled;
+  const creationBlocked = addonCreationBlocked || modpackCreationBlocked;
+  const showCreationChecklist = needsAdvancedAddons || creationMode === "modpack";
+
+  type CreationStageStatus = "done" | "active" | "pending" | "failed";
+  const creationStages: Array<{ label: string; status: CreationStageStatus }> = [
+    {
+      label: "Creating server",
+      status:
+        provisioningStatus === "failed"
+          ? "failed"
+          : provisioningStatus === "completed"
+            ? "done"
+            : "active",
+    },
+    {
+      label: "Installing selected plugins / mods",
+      status:
+        creationMode === "modpack"
+          ? modpackInstalled || modpackFinalizing || modpackFinalizeError
+            ? "done"
+            : provisioningStatus === "completed"
+              ? "active"
+              : "pending"
+          : addonFinalized || addonInstallSettled || installedAddonTitles.length > 0
+            ? "done"
+            : installingAddons && !addonFinalizing
+              ? "active"
+              : "pending",
+    },
+    {
+      label: "Applying changes to main",
+      status:
+        addonFinalizeError || modpackFinalizeError
+          ? "failed"
+          : addonFinalizing ||
+              modpackFinalizing ||
+              addonFinalizePending ||
+              (creationMode === "modpack" &&
+                data.mode === "advanced" &&
+                modpackFinalizeError)
+            ? "active"
+            : (needsAdvancedAddons && addonFinalized) ||
+                (creationMode === "modpack" && modpackInstalled)
+              ? "done"
+              : "pending",
+    },
+    {
+      label: "Ready",
+      status:
+        provisioningStatus === "completed" &&
+        !addonCreationBlocked &&
+        !(creationMode === "modpack" && !modpackInstalled)
+          ? "done"
+          : "pending",
+    },
+  ];
+
   return (
     <div className="w-full min-w-0 max-w-3xl mx-auto">
       <div className="flex items-center justify-between mb-6">
@@ -918,7 +998,7 @@ export function CreateServerPage() {
                     <Icon name="download" size={14} />
                     {selectedModpack ? "Install Selected Modpack" : "Install Modpack"}
                   </button>
-                  {createdId && (
+                  {createdId && !modpackCreationBlocked && (
                     <button
                       type="button"
                       data-testid="skip-modpack-open-console-btn"
@@ -963,6 +1043,51 @@ export function CreateServerPage() {
               </button>
             </div>
           </div>
+
+          {showCreationChecklist && (
+            <div
+              data-testid="creation-progress-checklist"
+              className="rounded-xl border border-border-default bg-surface-card px-4 py-3"
+            >
+              <ol className="space-y-1.5">
+                {creationStages.map((stage) => (
+                  <li
+                    key={stage.label}
+                    data-testid={`creation-stage-${stage.label}`}
+                    data-status={stage.status}
+                    className="flex items-center gap-2.5 text-sm"
+                  >
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                      {stage.status === "done" ? (
+                        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-status-success-bg text-status-success">
+                          <Icon name="check" size={12} />
+                        </span>
+                      ) : stage.status === "active" ? (
+                        <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-status-info/30 border-t-status-info" />
+                      ) : stage.status === "failed" ? (
+                        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-status-danger-bg text-status-danger">
+                          <Icon name="x" size={12} />
+                        </span>
+                      ) : (
+                        <span className="h-1.5 w-1.5 rounded-full bg-text-muted/50" />
+                      )}
+                    </span>
+                    <span
+                      className={
+                        stage.status === "active" || stage.status === "failed"
+                          ? "font-medium text-text-primary"
+                          : stage.status === "done"
+                            ? "text-text-secondary"
+                            : "text-text-muted"
+                      }
+                    >
+                      {stage.label}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
 
           {isModpackWaitingProvisioning && (
             <div
@@ -1072,7 +1197,9 @@ export function CreateServerPage() {
               port={Number(data.port) || 25565}
               initialSnapshot={createdSnapshot}
               enablePollingFallback
-              hideCompletionActions={isModpackAwaitingInstall}
+              hideCompletionActions={
+                creationBlocked || installingAddons || isModpackAwaitingInstall
+              }
               onStatusChange={setProvisioningStatus}
               onOpenConsole={() => navigate(`/servers/${createdId}/console`)}
             />

@@ -126,6 +126,6 @@ describe("ServerModeChooser", () => {
     expect(simpleCard.className).toContain("border-border-default");
     // Advanced card has selected styling
     expect(advancedCard.className).toContain("border-accent-primary");
-    expect(advancedCard.className).toContain("bg-accent-primary/15");
+    expect(advancedCard.className).toContain("bg-accent-primary/10");
   });
 });

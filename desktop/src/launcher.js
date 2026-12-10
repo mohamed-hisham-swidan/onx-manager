@@ -24,8 +24,6 @@
   const remoteStatus = document.getElementById("remote-status");
   const btnTestRemote = document.getElementById("btn-test-remote");
   const btnConnectRemote = document.getElementById("btn-connect-remote");
-  const localRunningNotice = document.getElementById("local-running-notice");
-  const chkKeepLocalRunning = document.getElementById("chk-keep-local-running");
   const savedRemotesWrap = document.getElementById("saved-remotes-wrap");
   const savedRemotesList = document.getElementById("saved-remotes");
 
@@ -66,16 +64,6 @@
     btnStopLocal.style.display = canStop ? "inline-flex" : "none";
   }
 
-  function updateLocalRunningNotice(status) {
-    if (!localRunningNotice) return;
-    const localIsRunning = status === "starting" || status === "running";
-    localRunningNotice.style.display = localIsRunning ? "block" : "none";
-  }
-
-  function shouldKeepLocalRunning() {
-    return Boolean(chkKeepLocalRunning && chkKeepLocalRunning.checked);
-  }
-
   function renderBackendStatus(backend) {
     if (!backend) return;
 
@@ -86,7 +74,6 @@
       backendDot.className = "dot";
       backendStatusText.textContent = "Local Panel not installed";
       updateStopButtonVisibility("stopped");
-      updateLocalRunningNotice("stopped");
       if (localSplash) {
         localSplash.style.display = "none";
       }
@@ -97,7 +84,6 @@
 
     backendDot.className = `dot ${backend.status}`;
     updateStopButtonVisibility(backend.status);
-    updateLocalRunningNotice(backend.status);
     if (backend.status === "running") {
       backendStatusText.textContent = `Running on 127.0.0.1:${backend.port}`;
       if (localSplash) {
@@ -175,7 +161,6 @@
             id: item.id,
             name: item.name,
             url: item.url,
-            keepLocalRunning: shouldKeepLocalRunning(),
           });
         } catch (err) {
           showRemoteMessage(err.message || "Failed to connect", "error");
@@ -360,7 +345,7 @@
     btnConnectRemote.disabled = true;
     showRemoteMessage(`Connecting to ${url}...`);
     try {
-      await api.connectRemote({ name, url, keepLocalRunning: shouldKeepLocalRunning() });
+      await api.connectRemote({ name, url });
     } catch (err) {
       showRemoteMessage(err.message || "Failed to connect to remote panel.", "error");
     } finally {

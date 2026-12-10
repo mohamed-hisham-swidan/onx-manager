@@ -2,7 +2,6 @@ import { type WizardData, RAM_PRESETS } from "./types";
 import { Icon } from "@/components/ui/Icon";
 import { ServerModeChooser } from "./ServerModeChooser";
 import type { HostResourceBudget } from "@/types";
-import { HostResourceBudgetBar } from "@/server_manager/components/HostResourceBudgetBar";
 
 interface RamStepperFieldProps {
   label: string;
@@ -41,11 +40,7 @@ function RamStepperField({
         <label className="block text-xs font-semibold text-text-secondary uppercase tracking-wider">
           {label}
         </label>
-        {gbDisplay && (
-          <span className="text-[11px] font-bold text-accent-primary bg-accent-primary/20 px-2 py-0.5 rounded-full border border-accent-primary/40">
-            {gbDisplay}
-          </span>
-        )}
+        {gbDisplay && <span className="text-[11px] text-text-muted">{gbDisplay}</span>}
       </div>
       <div className="relative flex items-stretch rounded-lg border border-border-default bg-surface-page focus-within:ring-2 focus-within:ring-accent-primary focus-within:border-accent-primary shadow-xs overflow-hidden">
         <button
@@ -145,10 +140,10 @@ export function ConfigStep({
               data-testid="docker-provider-card"
               disabled={dockerAvailable === false}
               onClick={() => onChange({ provider: "docker" })}
-              className={`text-left p-3.5 rounded-xl border-2 transition-all cursor-pointer ${
+              className={`text-left px-3.5 py-3 rounded-lg border transition-colors cursor-pointer ${
                 dockerAvailable === false
                   ? "opacity-50 cursor-not-allowed border-border-subtle bg-surface-page/50"
-                  : "border-accent-primary bg-accent-primary/15 shadow-xs"
+                  : "border-accent-primary bg-accent-primary/10"
               }`}
               title="Runs safely isolated in its own Docker container"
             >
@@ -206,14 +201,7 @@ export function ConfigStep({
           </div>
         </div>
 
-        <div className="rounded-xl border border-border-default bg-surface-card p-4 space-y-3.5">
-          {hostBudget && (
-            <HostResourceBudgetBar
-              budget={hostBudget}
-              requestedRamMb={typeof data.maxMemoryMb === "number" ? data.maxMemoryMb : null}
-              compact
-            />
-          )}
+        <div className="space-y-3.5">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <RamStepperField
               label="Min RAM"

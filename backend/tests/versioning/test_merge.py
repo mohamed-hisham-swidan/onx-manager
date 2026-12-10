@@ -2330,3 +2330,176 @@ async def test_initial_addons_branch_commit_merge_applies_live_sync_with_jars(
     )
     assert preview.status_code == 200, preview.text
     assert not any(e["action"] == "conflict" for e in preview.json()["entries"])
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_handler_created_server_addons_merge_always_applies_live_sync(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server created by the real create handler merges add-ons live.
+
+    Uses the actual ``CreateServerHandler`` provisioning path (including
+    every file it writes on disk) with async provisioning, then installs an
+    initial plugin on a setup branch, commits, and merges into ``main``.
+    The merge must report ``live_sync == "applied"``.
+    """
+    from dataclasses import replace as _dc_replace
+
+    from app.core.event_bus import EventBus
+    from app.core.persistence.db import database as _db
+    from app.modules.server.application.commands.create_server import (
+        CreateServerCommand,
+        CreateServerHandler,
+    )
+    from app.modules.server.infrastructure.providers import provider_factory
+    from app.modules.server.infrastructure.repository import SQLServerRepository
+    from app.modules.shared.value_objects import ServerId as _ServerId
+    from app.modules.versioning.domain.runtime_liveness import (
+        RuntimeLiveness,
+        RuntimeState,
+    )
+    from app.modules.versioning.infrastructure import runtime_adapters
+    from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
+
+    client, _root, _worktree, header = advanced_http_env
+
+    class _FakeDockerRuntime:
+        def __init__(self, **_kwargs: object) -> None:
+            self._running = False
+
+        def runtime_liveness(self) -> RuntimeLiveness:
+            if self._running:
+                return RuntimeLiveness(RuntimeState.RUNNING, identity="test-container")
+            return RuntimeLiveness(RuntimeState.STOPPED)
+
+        def stop(self, *, expected_identity: str | None = None) -> bool:
+            assert expected_identity in (None, "test-container")
+            self._running = False
+            return True
+
+        def start(self) -> bool:
+            self._running = True
+            return True
+
+        def process_alive(self) -> bool:
+            return self._running
+
+        def boot_log(self) -> str:
+            return 'Done (0.1s)! For help, type "help"\n'
+
+        def ready(self) -> bool:
+            return self._running
+
+    monkeypatch.setattr(runtime_adapters, "DockerServerRuntimeAdapter", _FakeDockerRuntime)
+
+    class _FakeProvider:
+        async def ping(self) -> bool:
+            return True
+
+        async def ensure_image(self, _image: str) -> None:
+            return None
+
+    monkeypatch.setattr(provider_factory, "get", lambda _name: _FakeProvider())
+
+    async def _download(*_args: object, **kwargs: object) -> str:
+        deployment = kwargs["deployment"]
+        target = Path(deployment.jar_path())
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"hermetic-server-jar")
+        return str(target)
+
+    monkeypatch.setattr(
+        "app.modules.server.application.services.jar_service.download_server_jar",
+        _download,
+    )
+
+    created = await CreateServerHandler(EventBus()).handle(
+        CreateServerCommand(
+            name="Handler Created Advanced",
+            server_type="paper",
+            minecraft_version="1.20.4",
+            provider="docker",
+            mode="advanced",
+            async_provisioning=True,
+        )
+    )
+    assert created.success, created
+    new_id = created.data["server_id"]
+
+    # Wait for background provisioning to finish (status leaves PROVISIONING).
+    deadline = asyncio.get_running_loop().time() + 60.0
+    server_root: Path | None = None
+    last_status = ""
+    while asyncio.get_running_loop().time() < deadline:
+        async with _db.session_factory() as session:
+            srv = await SQLServerRepository(session).get(_ServerId(new_id))
+        assert srv is not None
+        last_status = srv.status.value if hasattr(srv.status, "value") else str(srv.status)
+        if last_status == "created":
+            server_root = Path(srv.deployment.server_directory())
+            break
+        await asyncio.sleep(0.05)
+    assert server_root is not None, f"provisioning never finished, last status={last_status}"
+    assert server_root.is_dir()
+
+    layout = ensure_host_state_layout()
+    cas = ArtifactCas(layout.cas)
+    branch = GitBranchService(layout).create_branch(new_id, server_root, "setup-initial-addons")
+    assert branch.worktree_path is not None
+
+    jar = b"handler-created-plugin-jar"
+    digest = cas.put_bytes(jar)
+    entry = LockfileFile(
+        path="plugins/HandlerPlugin.jar",
+        sha256=digest,
+        size=len(jar),
+        optional=False,
+        env_server=EnvServer.REQUIRED,
+        origin=Origin.MODRINTH,
+        project_id="pl-handler",
+        version_id="ver-handler-1",
+    )
+    worktree_lock = parse_lockfile((branch.worktree_path / "onx-jars.lock.json").read_bytes())
+    updated = _dc_replace(worktree_lock, files=worktree_lock.files + (entry,))
+    (branch.worktree_path / "onx-jars.lock.json").write_bytes(dump_lockfile(updated))
+
+    res = await client.post(
+        f"/api/v1/servers/{new_id}/versioning/commits",
+        json={"message": "Install initial plugins", "branch_name": "setup-initial-addons"},
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+
+    res = await client.post(
+        f"/api/v1/servers/{new_id}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "setup-initial-addons",
+            "message": "Install initial plugins",
+            "force": True,
+            "force_bypass_protection": True,
+            "force_reason": "Initial server creation add-on setup",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+    body = res.json()
+    assert body["live_sync"] == "applied", body
+
+    live_jar = server_root / "plugins" / "HandlerPlugin.jar"
+    deadline = asyncio.get_running_loop().time() + 30.0
+    while asyncio.get_running_loop().time() < deadline:
+        if live_jar.is_file() and live_jar.read_bytes() == jar:
+            break
+        await asyncio.sleep(0.05)
+    assert live_jar.is_file(), "handler-created server plugin JAR never landed live"
+    assert live_jar.read_bytes() == jar
+
+    preview = await client.get(
+        f"/api/v1/servers/{new_id}/versioning/refresh/preview",
+        headers=header,
+    )
+    assert preview.status_code == 200, preview.text
+    assert not any(e["action"] == "conflict" for e in preview.json()["entries"])

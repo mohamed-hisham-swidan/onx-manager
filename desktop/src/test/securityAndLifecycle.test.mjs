@@ -318,7 +318,8 @@ test("ConnectionCoordinator cancels superseded remote A when remote B connects, 
   assert.equal(resB.committed, true);
   assert.equal(persisted.length, 1);
   assert.equal(persisted[0].url, "https://b.example.com");
-  assert.equal(stoppedLocalCount, 1);
+  // Connecting to a remote panel never stops the local panel.
+  assert.equal(stoppedLocalCount, 0);
   assert.equal(coord.getActiveTarget().url, "https://b.example.com");
 
   // Failed candidate C must NOT persist or stop incumbent
@@ -342,7 +343,7 @@ test("ConnectionCoordinator cancels superseded remote A when remote B connects, 
     /TLS handshake failed/,
   );
   assert.equal(persisted.length, 1);
-  assert.equal(stoppedLocalCount, 1);
+  assert.equal(stoppedLocalCount, 0);
   assert.equal(coord.getActiveTarget().url, "https://b.example.com");
 });
 
@@ -380,37 +381,25 @@ test("launcher.js Linux Copy Command includes --mode=local while preserving Wind
   assert.doesNotMatch(launcherJs, /Backend crashed unexpectedly/i);
 });
 
-test("connectRemote keeps local panel running only when explicitly requested", async () => {
-  const makeDeps = (counter) => ({
-    probeRemote: async () => ({ ok: true, url: "https://vps.example.com" }),
-    loadPanel: async () => ({ ok: true }),
-    commitPanel: async () => {},
-    persistRemote: (p) => ({ store: {}, entry: p }),
-    stopLocalBackend: async () => {
-      counter.stops += 1;
-    },
-  });
-
-  const kept = { stops: 0 };
-  const coordKept = new ConnectionCoordinator();
-  const keptResult = await coordKept.connectRemote(
-    { name: "VPS", url: "https://vps.example.com", keepLocalRunning: true },
-    makeDeps(kept),
-  );
-  assert.equal(keptResult.committed, true);
-  assert.equal(keptResult.keptLocalRunning, true);
-  assert.equal(kept.stops, 0);
-  assert.equal(coordKept.getActiveTarget().mode, "remote");
-
-  const stopped = { stops: 0 };
-  const coordStopped = new ConnectionCoordinator();
-  const stoppedResult = await coordStopped.connectRemote(
+test("connectRemote leaves the local panel running by default", async () => {
+  const counter = { stops: 0 };
+  const coord = new ConnectionCoordinator();
+  const result = await coord.connectRemote(
     { name: "VPS", url: "https://vps.example.com" },
-    makeDeps(stopped),
+    {
+      probeRemote: async () => ({ ok: true, url: "https://vps.example.com" }),
+      loadPanel: async () => ({ ok: true }),
+      commitPanel: async () => {},
+      persistRemote: (p) => ({ store: {}, entry: p }),
+      // Even if a caller passes a stop hook, remote connect must not use it.
+      stopLocalBackend: async () => {
+        counter.stops += 1;
+      },
+    },
   );
-  assert.equal(stoppedResult.committed, true);
-  assert.equal(stoppedResult.keptLocalRunning, false);
-  assert.equal(stopped.stops, 1);
+  assert.equal(result.committed, true);
+  assert.equal(counter.stops, 0);
+  assert.equal(coord.getActiveTarget().mode, "remote");
 });
 
 test("failed remote connection preserves incumbent and chooser remains the recovery path", async () => {
@@ -446,20 +435,21 @@ test("failed remote connection preserves incumbent and chooser remains the recov
   assert.match(coord.lastRemoteError, /Could not reach remote panel/);
 });
 
-test("launcher warns before stopping local panel on remote switch and offers keep-running", () => {
+test("launcher keeps local panel independent: no stop warning or keep-running toggle", () => {
   const html = fs.readFileSync(path.join(SRC_DIR, "launcher.html"), "utf8");
   const launcherJs = fs.readFileSync(path.join(SRC_DIR, "launcher.js"), "utf8");
   const mainJs = fs.readFileSync(path.join(SRC_DIR, "main.js"), "utf8");
   const coordinatorJs = fs.readFileSync(path.join(SRC_DIR, "connectionCoordinator.js"), "utf8");
-  assert.match(html, /Connecting to a remote server will stop the local panel running on this machine/);
-  assert.match(html, /id="chk-keep-local-running"/);
-  assert.match(html, /Keep local panel running in background/);
-  assert.match(launcherJs, /updateLocalRunningNotice/);
-  assert.match(launcherJs, /keepLocalRunning: shouldKeepLocalRunning\(\)/);
-  assert.match(launcherJs, /keepLocalRunning: shouldKeepLocalRunning\(\)/);
-  assert.match(mainJs, /keepLocalRunning: Boolean\(keepLocalRunning\)/);
-  assert.match(coordinatorJs, /if \(stopLocalBackend && !keptLocalRunning\)/);
-  // App quit must still stop a kept-running local backend (no leaked process).
+  assert.doesNotMatch(html, /Connecting to a remote server will stop the local panel/);
+  assert.doesNotMatch(html, /id="local-running-notice"/);
+  assert.doesNotMatch(html, /id="chk-keep-local-running"/);
+  assert.doesNotMatch(html, /Keep local panel running in background/);
+  assert.doesNotMatch(launcherJs, /updateLocalRunningNotice|shouldKeepLocalRunning|keepLocalRunning/);
+  assert.doesNotMatch(mainJs, /keepLocalRunning/);
+  assert.doesNotMatch(coordinatorJs, /stopLocalBackend|keptLocalRunning/);
+  // The explicit Stop control on the Local Panel card remains available.
+  assert.match(html, /id="btn-stop-local"/);
+  // App quit must still stop the local backend (no leaked process).
   assert.match(mainJs, /app\.on\("before-quit"[\s\S]*?await backendManager\.stop\(\)/);
   assert.match(mainJs, /backendManager\.stop\(\)\.finally\(\(\) => app\.exit\(0\)\)/);
 });

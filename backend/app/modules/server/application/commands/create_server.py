@@ -320,6 +320,11 @@ class CreateServerHandler(CommandHandler[CreateServerCommand]):
                 provider=resolved_provider,
                 fs=local_fs,
             )
+            # A fresh server has never booted, so it has no world yet. Create
+            # the primary world directory now so later live-state operations
+            # (for example the mandatory backup taken before deploying a
+            # merged main) see the same tree shape as a started server.
+            local_fs.ensure_dir(str(Path(server_dir_path) / "world"))
             write_eula(str(server_id), deployment=deployment)
             write_server_properties(
                 str(server_id),
