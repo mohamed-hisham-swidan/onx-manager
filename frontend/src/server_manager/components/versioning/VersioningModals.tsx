@@ -676,6 +676,14 @@ export function MergeBranchModal({
 
   const sources = nonArchived.filter((b) => b.name !== targetBranch);
   const targetBranchObj = nonArchived.find((b) => b.name === targetBranch) ?? null;
+  const sourceBranchObj = nonArchived.find((b) => b.name === sourceBranch) ?? null;
+  const branchVersionLabel = (branch: ServerBranch | null) =>
+    [
+      branch?.server_type ? formatServerTypeLabel(branch.server_type) : "",
+      branch?.minecraft_version ?? "",
+    ]
+      .filter(Boolean)
+      .join(" ") || null;
   const requiresForceForCustomProtected = Boolean(
     targetBranch !== "main" &&
       targetBranchObj?.is_protected &&
@@ -731,6 +739,28 @@ export function MergeBranchModal({
   );
 
   const isUpToDate = Boolean(previewDiff && !previewLoading && !hasAnyChanges);
+
+  // The source can already be merged into main's history while the live
+  // main server still runs an older version (for example when the
+  // automatic live sync after the merge could not complete). The branch
+  // list reports main's live version and the source branch's version, so
+  // a mismatch here means deploying main — not merging again — is the
+  // action that applies the source version to the live server.
+  const liveMainLabel =
+    targetBranch === "main" ? branchVersionLabel(targetBranchObj) : null;
+  const sourceVersionLabel = branchVersionLabel(sourceBranchObj);
+  const liveMainBehindSource = Boolean(
+    isUpToDate &&
+      targetBranch === "main" &&
+      sourceBranch &&
+      sourceBranch !== "main" &&
+      liveMainLabel &&
+      sourceVersionLabel &&
+      (targetBranchObj?.minecraft_version !== sourceBranchObj?.minecraft_version ||
+        (targetBranchObj?.server_type &&
+          sourceBranchObj?.server_type &&
+          targetBranchObj.server_type !== sourceBranchObj.server_type)),
+  );
 
   const canSubmit =
     !pending &&
@@ -1222,20 +1252,48 @@ export function MergeBranchModal({
               data-testid="merge-up-to-date-note"
               className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface-page p-3 text-xs text-text-secondary"
             >
-              <p>
-                This branch has no unmerged changes relative to {targetBranch}.
-              </p>
-              {sourceBranch && sourceBranch !== "main" && (
-                <button
-                  type="button"
-                  disabled={pending}
-                  onClick={() => void handleDeleteSourceBranchNow()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50 cursor-pointer shrink-0"
-                >
-                  <Icon name="trash" size={12} />
-                  Delete branch '{sourceBranch}'
-                </button>
+              {liveMainBehindSource ? (
+                <div>
+                  <p>
+                    {sourceBranch} is already merged into {targetBranch}.
+                  </p>
+                  <p>
+                    The live main server is still on {liveMainLabel} — deploy main
+                    to apply {sourceVersionLabel}.
+                  </p>
+                </div>
+              ) : (
+                <p>
+                  This branch has no unmerged changes relative to {targetBranch}.
+                </p>
               )}
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {liveMainBehindSource && onDeployMain && (
+                  <button
+                    type="button"
+                    disabled={pending}
+                    onClick={() => {
+                      onClose();
+                      onDeployMain();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer shrink-0"
+                  >
+                    <Icon name="upload" size={12} />
+                    Deploy main to Live
+                  </button>
+                )}
+                {sourceBranch && sourceBranch !== "main" && (
+                  <button
+                    type="button"
+                    disabled={pending}
+                    onClick={() => void handleDeleteSourceBranchNow()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50 cursor-pointer shrink-0"
+                  >
+                    <Icon name="trash" size={12} />
+                    Delete branch '{sourceBranch}'
+                  </button>
+                )}
+              </div>
             </div>
           )}
 

@@ -990,6 +990,63 @@ describe("VersioningModals accessibility and migration contracts", () => {
       expect(screen.getByRole("button", { name: "Merge Branch" })).toBeDisabled();
     });
 
+    it("offers deploy when the source is already merged but live main is behind", async () => {
+      const user = userEvent.setup();
+      const onDeployMain = vi.fn();
+      const onClose = vi.fn();
+      mockDiffCommits.mockResolvedValueOnce({
+        from_commit_id: "main",
+        to_commit_id: "test",
+        has_changes: false,
+        version_changed: false,
+        core_jar_changed: false,
+        plugins_mods_changed: 0,
+        config_files_changed: 0,
+        settings_changed: false,
+        settings_changed_count: 0,
+        commits_ahead: 0,
+        server_type: null,
+        minecraft_version: null,
+        configs: { added: {}, modified: {}, removed: {} },
+        env_vars: {},
+        mods: { added: [], modified: [], removed: [] },
+      });
+      const versionedBranches: ServerBranch[] = [
+        {
+          ...branches[0],
+          minecraft_version: "1.21.4",
+          server_type: "purpur",
+        },
+        {
+          ...branches[1],
+          minecraft_version: "1.21.11",
+          server_type: "purpur",
+        },
+      ];
+      render(
+        <MergeBranchModal
+          isOpen={true}
+          serverId="srv-1"
+          branches={versionedBranches}
+          initialSourceBranch="test"
+          onDeployMain={onDeployMain}
+          onClose={onClose}
+        />,
+      );
+
+      expect(
+        await screen.findByText(/is already merged into main/),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(/live main server is still on Purpur 1\.21\.4/),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Merge Branch" })).toBeDisabled();
+
+      await user.click(screen.getByRole("button", { name: "Deploy main to Live" }));
+      expect(onDeployMain).toHaveBeenCalledTimes(1);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
     it("disables merge and hides test-boot when the branch has no unmerged changes", async () => {
       const user = userEvent.setup();
       const onClose = vi.fn();
