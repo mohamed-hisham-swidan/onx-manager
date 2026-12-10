@@ -384,6 +384,53 @@ describe("VersioningModals accessibility and migration contracts", () => {
       });
     });
 
+    it("Save Changes & Merge works from the proactive dirty panel even when the committed preview is empty", async () => {
+      const user = userEvent.setup();
+      // Only uncommitted changes exist: neither branch head differs yet, so
+      // the preview is empty and the plain Merge button is disabled. The
+      // dirty-panel Save action must still save and merge.
+      mockDiffCommits.mockResolvedValue({
+        from_commit_id: "main",
+        to_commit_id: "add_plugin",
+        has_changes: false,
+        configs: { added: {}, modified: {}, removed: {} },
+        env_vars: {},
+        mods: { added: [], modified: [], removed: [] },
+      });
+      mockGetLiveChanges.mockResolvedValue({
+        changes: [{ path: "onx-jars.lock.json" }],
+        auto_commit: null,
+      });
+      mockMergeServerCommits.mockResolvedValue({ commit_id: "dddd4444", warnings: [] });
+
+      render(
+        <MergeBranchModal
+          isOpen={true}
+          serverId="srv-1"
+          branches={branches}
+          initialSourceBranch="add_plugin"
+          onClose={vi.fn()}
+        />,
+      );
+
+      const panel = await screen.findByTestId("merge-dirty-worktree-panel");
+      expect(panel).toHaveTextContent("add_plugin");
+      expect(screen.getByRole("button", { name: "Merge Branch" })).toBeDisabled();
+
+      await user.click(screen.getByTestId("merge-save-and-continue-btn"));
+
+      await waitFor(() => {
+        expect(mockMergeServerCommits).toHaveBeenCalledWith(
+          "srv-1",
+          expect.objectContaining({
+            target_branch_name: "main",
+            source_branch_name: "add_plugin",
+            on_dirty: "commit",
+          }),
+        );
+      });
+    });
+
     it("hides auto-discard buttons when main itself is dirty", async () => {
       const user = userEvent.setup();
       const mainDirtyErr = Object.assign(

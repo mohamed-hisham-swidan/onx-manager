@@ -729,14 +729,15 @@ class TestRefreshRouter:
             SimpleNamespace(status_code=200),  # type: ignore[arg-type]
             SimpleNamespace(),  # type: ignore[arg-type]
         )
-        # Schema keeps True for older clients that omit the field.
-        assert bus.commands[0].run_health_gate is True
+        # Test-boot is opt-in: clients that omit the field never boot a test server.
+        assert bus.commands[0].run_health_gate is False
 
     def test_background_flag_defaults_false_for_backward_compat(self) -> None:
         selection = {"preview_id": "a" * 64, "choices": {}}
         assert RefreshServerHttpRequest(edit_selection=selection).background is False
         assert RollbackRefreshHttpRequest().background is False
-        assert RollbackRefreshHttpRequest().run_health_gate is True
+        assert RollbackRefreshHttpRequest().run_health_gate is False
+        assert RefreshServerHttpRequest(edit_selection=selection).run_health_gate is False
 
 
 # ----------------------------------------------------------------------

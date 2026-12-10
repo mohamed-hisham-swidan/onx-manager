@@ -12,6 +12,8 @@ and never staged. Class-C/Class-E changes are intentionally left untracked.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import os
 import re
 import stat
@@ -565,6 +567,42 @@ class GitSaveCommitService:
             changed.append(relpath)
 
         _assert_no_case_collisions(tracked_paths, changed_paths)
+
+        # Every entry written to the committed lockfile must have its blob in
+        # CAS. Entries installed through the branch plugin flow only update
+        # the worktree lockfile, so a cache cleanup before this save could
+        # have removed their blobs; recover a hash-matching worktree file
+        # when present and fail the save instead of committing a dangling
+        # entry when it is not.
+        cas = ArtifactCas(self._layout.cas)
+        for lock_entry in sorted(files_by_path.values(), key=lambda item: item.path):
+            if lock_entry.optional:
+                continue
+            with contextlib.suppress(Exception):
+                if cas.has(lock_entry.sha256):
+                    continue
+            candidate = worktree.joinpath(*lock_entry.path.split("/"))
+            healed = False
+            with contextlib.suppress(Exception):
+                cand_stat = candidate.lstat()
+                if not stat.S_ISLNK(cand_stat.st_mode) and stat.S_ISREG(cand_stat.st_mode):
+                    digest = hashlib.sha256()
+                    with candidate.open("rb") as handle:
+                        while chunk := handle.read(65536):
+                            digest.update(chunk)
+                    if digest.hexdigest() == lock_entry.sha256:
+                        healed = cas.put_file(candidate) == lock_entry.sha256
+            if not healed:
+                with contextlib.suppress(Exception):
+                    if cas.has(lock_entry.sha256):
+                        continue
+                raise ValidationError(
+                    f"Lockfile entry '{lock_entry.path}' is missing from the local "
+                    "cache and no matching file exists in the branch worktree; "
+                    "re-install it, then save again",
+                    field="path",
+                    details={"path": lock_entry.path[:128]},
+                )
 
         lockfile = replace(
             lockfile,

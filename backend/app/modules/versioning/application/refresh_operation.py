@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable
+import hashlib
+import os
+import stat
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -48,7 +51,7 @@ REFRESH_STEPS: list[dict[str, Any]] = [
     {
         "step_id": STEP_HEALTH_GATE,
         "sequence": 4,
-        "message_key": "Health Gate",
+        "message_key": "Test Boot",
     },
     {
         "step_id": STEP_FINALIZE,
@@ -66,7 +69,7 @@ ROLLBACK_STEPS: list[dict[str, Any]] = [
     {
         "step_id": STEP_HEALTH_GATE,
         "sequence": 2,
-        "message_key": "Health Gate",
+        "message_key": "Test Boot",
     },
     {
         "step_id": STEP_FINALIZE,
@@ -84,11 +87,70 @@ def _pretty_loader(loader_id: str) -> str:
     return text[:1].upper() + text[1:]
 
 
-def verify_local_cache(layout: HostStateLayout, lockfile: Any) -> list[dict[str, Any]]:
+def _hash_regular_file(path: Path) -> str | None:
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as handle:
+            while chunk := handle.read(1024 * 1024):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _heal_missing_blob(cas: Any, roots: Iterable[Path], entry: Any) -> bool:
+    """Ingest a missing CAS blob from a hash-matching local file, if present.
+
+    Only an exact SHA-256 match with the lockfile entry is accepted; a
+    mismatched file is never ingested under the expected digest.
+    """
+    from app.core.allowlist import validate_canonical_relpath
+
+    expected = str(getattr(entry, "sha256", "") or "")
+    try:
+        relpath = validate_canonical_relpath(str(entry.path))
+    except ValueError:
+        return False
+    for root in roots:
+        candidate = Path(root).joinpath(*relpath.split("/"))
+        if _hash_regular_file(candidate) != expected:
+            continue
+        with contextlib.suppress(Exception):
+            if cas.put_file(candidate) == expected and cas.has(expected):
+                return True
+    return False
+
+
+def cas_search_roots(live_dir: str | os.PathLike[str]) -> list[Path]:
+    """Live directory plus every branch worktree directory for this server."""
+    live = Path(live_dir)
+    roots = [live]
+    base = live / ".onx" / "worktrees"
+    if base.is_dir() and not base.is_symlink():
+        for current, dirs, _files in os.walk(base, topdown=True, followlinks=False):
+            dirs[:] = [d for d in dirs if not (Path(current) / d).is_symlink()]
+            roots.append(Path(current))
+    return roots
+
+
+def verify_local_cache(
+    layout: HostStateLayout,
+    lockfile: Any,
+    search_roots: Iterable[Path] | None = None,
+) -> list[dict[str, Any]]:
     """Check every Class-A artifact and the LEC against local stores only.
 
-    Never touches the network. Returns artifact rows shaped for
-    ``OperationStepper`` (``cached`` or ``missing``).
+    Never touches the network. A lockfile artifact missing from CAS is
+    recovered when a file with the exact lockfile SHA-256 already exists
+    under one of ``search_roots`` (the server's live directory or branch
+    worktrees); mismatched files are rejected. Returns artifact rows shaped
+    for ``OperationStepper`` (``cached`` or ``missing``).
     """
     from app.modules.versioning.domain.lockfile import parse_lec_key
     from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
@@ -98,6 +160,7 @@ def verify_local_cache(layout: HostStateLayout, lockfile: Any) -> list[dict[str,
     if lockfile is None:
         return artifacts
     cas = ArtifactCas(layout.cas)
+    roots = list(search_roots or ())
     loader_id = str(getattr(getattr(lockfile, "loader", None), "id", "") or "")
     mc = str(getattr(lockfile, "mc", "") or "")
     for entry in getattr(lockfile, "files", ()):
@@ -106,6 +169,8 @@ def verify_local_cache(layout: HostStateLayout, lockfile: Any) -> list[dict[str,
         present = False
         with contextlib.suppress(Exception):
             present = bool(cas.has(entry.sha256))
+        if not present and roots:
+            present = _heal_missing_blob(cas, roots, entry)
         optional = bool(getattr(entry, "optional", False))
         artifacts.append(
             {
@@ -207,7 +272,10 @@ async def run_tracked_refresh(
         await op_service.start_step(op_id, STEP_VERIFY_CACHE)
         await _log(f"Verifying local cache for {target_label} (no downloads)...")
         artifacts = await asyncio.to_thread(
-            verify_local_cache, layout, request.target_lockfile
+            verify_local_cache,
+            layout,
+            request.target_lockfile,
+            cas_search_roots(request.live_dir),
         )
         with contextlib.suppress(Exception):
             await op_service.record_step_progress(
@@ -399,6 +467,7 @@ def new_background_task(
 
 __all__ = [
     "REFRESH_STEPS",
+    "cas_search_roots",
     "ROLLBACK_STEPS",
     "ROLLED_BACK_NOTE",
     "SUCCESS_PHASES",

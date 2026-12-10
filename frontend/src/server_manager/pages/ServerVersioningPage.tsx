@@ -645,7 +645,7 @@ function ServerVersioningPageInner() {
       );
       return;
     }
-    setDeployTestBoot(true);
+    setDeployTestBoot(false);
     setDeployModalTarget({ open: true, commit: null });
   };
 

@@ -327,6 +327,61 @@ describe("OperationStepper — artifacts, 5-check health gate & terminal freeze"
     expect(screen.queryByText("Apply And Commit")).not.toBeInTheDocument();
   });
 
+  it("labels the boot-verification step as Test Boot, never Health Gate", () => {
+    const steps: OperationStep[] = [
+      {
+        id: "s-hg",
+        step_id: "HEALTH_GATE",
+        sequence: 4,
+        status: "IN_PROGRESS",
+        progress: 0.5,
+        elapsed_ms: 1000,
+        message_key: "Health Gate",
+        safe_to_retry: false,
+        context: {},
+        started_at: "2026-11-25T10:00:00Z",
+        completed_at: null,
+      },
+    ];
+    render(
+      <OperationStepper
+        steps={steps}
+        currentStepId="HEALTH_GATE"
+        operationStatus="RUNNING"
+      />,
+    );
+    expect(screen.getByText("Test Boot")).toBeInTheDocument();
+    expect(screen.queryByText("Health Gate")).not.toBeInTheDocument();
+  });
+
+  it("labels a skipped boot-verification step as Test Boot with a Skipped badge", () => {
+    const steps: OperationStep[] = [
+      {
+        id: "s-hg-skipped",
+        step_id: "HEALTH_GATE",
+        sequence: 4,
+        status: "SKIPPED",
+        progress: null,
+        elapsed_ms: 0,
+        message_key: "Test Boot",
+        safe_to_retry: false,
+        context: {},
+        started_at: null,
+        completed_at: null,
+      },
+    ];
+    render(
+      <OperationStepper
+        steps={steps}
+        currentStepId={null}
+        operationStatus="COMPLETED"
+      />,
+    );
+    expect(screen.getByText("Test Boot")).toBeInTheDocument();
+    expect(screen.getByTestId("step-skipped-badge-HEALTH_GATE")).toHaveTextContent("Skipped");
+    expect(screen.queryByText("Health Gate")).not.toBeInTheDocument();
+  });
+
   it("honors the backend mode-aware label when no mode prop is given", () => {
     const { rerender } = render(
       <OperationStepper

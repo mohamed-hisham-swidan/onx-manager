@@ -572,6 +572,7 @@ export function MergeBranchModal({
 
   const [rawPreviewDiff, setRawPreviewDiff] = useState<DiffResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewNonce, setPreviewNonce] = useState(0);
 
   const [prevIsOpen, setPrevIsOpen] = useState(isOpen);
   if (isOpen !== prevIsOpen) {
@@ -635,7 +636,7 @@ export function MergeBranchModal({
     return () => {
       alive = false;
     };
-  }, [canPreviewDiff, serverId, sourceBranch, targetBranch, api]);
+  }, [canPreviewDiff, serverId, sourceBranch, targetBranch, api, previewNonce]);
 
   // Proactive non-blocking check for uncommitted changes on the selected source branch
   useEffect(() => {
@@ -734,7 +735,21 @@ export function MergeBranchModal({
   };
 
   const submit = async (onDirty: "reject" | "commit" | "discard" = "reject") => {
-    if (!canSubmit) return;
+    if (pending) return;
+    if (onDirty === "reject") {
+      if (!canSubmit) return;
+    } else if (
+      // Dirty-panel actions must run even when the committed preview looks
+      // up to date: the pending changes are not in either branch head yet,
+      // so the preview alone would block (and silently swallow) the save.
+      !sourceBranch ||
+      !targetBranch ||
+      sourceBranch === targetBranch ||
+      !dirtyState ||
+      dirtyState.branch !== sourceBranch
+    ) {
+      return;
+    }
     setPending(true);
     setLiveSyncReason(null);
     setBranchDeleteNotice(null);
@@ -754,6 +769,11 @@ export function MergeBranchModal({
         ...(onDirty !== "reject" ? { on_dirty: onDirty } : {}),
       });
       setDirtyState(null);
+      if (onDirty !== "reject") {
+        // The save/discard just landed on the source branch; re-run the
+        // compare preview against the new heads before continuing.
+        setPreviewNonce((n) => n + 1);
+      }
       const nextWarnings = Array.isArray(res?.warnings)
         ? res.warnings.map((w) => String(w))
         : [];
@@ -827,6 +847,8 @@ export function MergeBranchModal({
       }
       if (!handledDirty) {
         setError(errObj?.message ?? "Merge failed.");
+      } else if (onDirty !== "reject") {
+        setPreviewNonce((n) => n + 1);
       }
     } finally {
       setPending(false);
@@ -1336,7 +1358,7 @@ export function MergeBranchModal({
                       className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
                     >
                       <Icon name="check" size={12} />
-                      Save Changes &amp; Merge
+                      {pending ? "Saving & Merging..." : "Save Changes & Merge"}
                     </button>
                     <button
                       type="button"

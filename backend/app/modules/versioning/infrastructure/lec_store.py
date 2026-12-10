@@ -875,6 +875,28 @@ class LecStore:
             Path(root) / path for path in ("onx-jars.lock.json", ".onx-manager/onx-jars.lock.json")
         ]
 
+    def _worktree_lockfiles(self, root: str | Path | None) -> list[Path]:
+        """Branch worktree lockfiles under ``<root>/.onx/worktrees/``.
+
+        Installing a plugin on a working branch writes its lockfile entry to
+        the worktree before any Save & Commit, so until that commit lands the
+        worktree lockfile is the only reference to the new CAS blob. GC must
+        count it or a purge would delete freshly installed branch jars.
+        """
+        if not root:
+            return []
+        base = Path(root) / ".onx" / "worktrees"
+        if base.is_symlink() or not base.is_dir():
+            return []
+        found: list[Path] = []
+        for current, dirs, files in os.walk(base, topdown=True, followlinks=False):
+            dirs[:] = [
+                d for d in dirs if not (Path(current) / d).is_symlink()
+            ]
+            if "onx-jars.lock.json" in files:
+                found.append(Path(current) / "onx-jars.lock.json")
+        return found
+
     def _git_references(
         self, repo: Path, *, history_cas: bool = False
     ) -> tuple[set[str], set[str]]:
@@ -897,6 +919,7 @@ class LecStore:
     ) -> tuple[set[str], set[str]]:
         lockfiles = [self._layout.server_meta_dir(server_id) / "onx-jars.lock.json"]
         lockfiles.extend(self._server_root_lockfiles(root))
+        lockfiles.extend(self._worktree_lockfiles(root))
         keys, digests = self._collect_lockfile_references(lockfiles)
         git_keys, git_digests = self._git_references(
             self._layout.repo_dir(server_id), history_cas=history_cas
@@ -1158,6 +1181,19 @@ class LecStore:
             | set(classification.orphan_cas_digests)
             | set(classification.tier1_cas_digests)
         )
+        # This helper has no live-server rows, so conservatively protect every
+        # repository's branch-head lockfiles as well.
+        repos = self._layout.repos
+        if repos.is_dir() and not repos.is_symlink():
+            for child in sorted(repos.iterdir()):
+                if _safe_server_child_dir(repos, child.name) is None:
+                    continue
+                with contextlib.suppress(Exception):
+                    git_keys, git_digests = self._git_references(
+                        child, history_cas=include_cas
+                    )
+                    lec_keys.update(git_keys)
+                    cas_digests.update(git_digests)
         return lec_keys, cas_digests
 
     async def gc_unused_caches(
