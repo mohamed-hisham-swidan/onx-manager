@@ -1089,6 +1089,128 @@ describe("CreateServerPage sequential naming, stepper, and optional add-ons step
     expect(screen.queryByText(/Some optional add-ons could not be installed/i)).not.toBeInTheDocument();
   });
 
+  async function driveAdvancedPurpurWithEssentials(
+    user: ReturnType<typeof userEvent.setup>,
+  ) {
+    await user.click(await screen.findByRole("button", { name: /Purpur/i }));
+    await user.click(await screen.findByRole("button", { name: "1.21.1" }));
+    await user.click(await screen.findByTestId("server-mode-advanced"));
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Browse Plugins (Optional)")).toBeInTheDocument();
+    await user.click(await screen.findByTestId("addon-card-pl-essentials"));
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    await user.click(screen.getByRole("button", { name: "Create Server" }));
+  }
+
+  it("advanced Purpur creation saves, merges, live-syncs and deletes the initial plugins branch in order", async () => {
+    listServersMock.mockResolvedValue([]);
+    listSoftwareMock.mockResolvedValue([
+      { type: "purpur", name: "Purpur", description: "Feature-rich fork" },
+    ]);
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: true });
+    const qc = new QueryClient();
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+    const user = userEvent.setup();
+    renderPage(qc);
+
+    await driveAdvancedPurpurWithEssentials(user);
+
+    await waitFor(() => {
+      expect(deleteServerBranchMock).toHaveBeenCalledWith(
+        "srv-addons-1",
+        "setup-initial-addons",
+      );
+    });
+    const order = [
+      createServerBranchMock,
+      installFromMarketplaceMock,
+      createServerCommitMock,
+      mergeServerCommitsMock,
+      deleteServerBranchMock,
+    ].map((m) => m.mock.invocationCallOrder[0]);
+    expect(order.every((n) => typeof n === "number")).toBe(true);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(createServerCommitMock).toHaveBeenCalledWith(
+      "srv-addons-1",
+      expect.objectContaining({
+        branch_name: "setup-initial-addons",
+        message: expect.stringMatching(/install initial add-ons/i),
+      }),
+    );
+    expect(mergeServerCommitsMock).toHaveBeenCalledWith(
+      "srv-addons-1",
+      expect.objectContaining({
+        target_branch_name: "main",
+        source_branch_name: "setup-initial-addons",
+        force: true,
+        force_bypass_protection: true,
+      }),
+    );
+    expect(invalidateSpy).toHaveBeenCalled();
+    expect(await screen.findByText("Server Created")).toBeInTheDocument();
+    expect(screen.queryByTestId("addons-finalize-error")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Some optional add-ons could not be installed/i)).not.toBeInTheDocument();
+  });
+
+  it("shows a recoverable Retry finalize when saving initial plugins to main fails", async () => {
+    listServersMock.mockResolvedValue([]);
+    listSoftwareMock.mockResolvedValue([
+      { type: "purpur", name: "Purpur", description: "Feature-rich fork" },
+    ]);
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: true });
+    mergeServerCommitsMock.mockRejectedValueOnce(new Error("merge exploded"));
+    const user = userEvent.setup();
+    renderPage();
+
+    await driveAdvancedPurpurWithEssentials(user);
+
+    expect(await screen.findByTestId("addons-finalize-error")).toHaveTextContent(
+      /merge exploded/i,
+    );
+    expect(deleteServerBranchMock).not.toHaveBeenCalled();
+
+    await user.click(screen.getByTestId("retry-addons-finalize-btn"));
+
+    await waitFor(() => {
+      expect(mergeServerCommitsMock).toHaveBeenCalledTimes(2);
+      expect(deleteServerBranchMock).toHaveBeenCalledWith(
+        "srv-addons-1",
+        "setup-initial-addons",
+      );
+      expect(screen.queryByTestId("addons-finalize-error")).not.toBeInTheDocument();
+    });
+    // Retry resumes at the merge stage: the branch is not committed twice.
+    expect(createServerCommitMock).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(/ready with 1 installed \(EssentialsX\)/i)).toBeInTheDocument();
+  });
+
+  it("surfaces setup-branch delete failures instead of swallowing them and retries only the delete", async () => {
+    listServersMock.mockResolvedValue([]);
+    listSoftwareMock.mockResolvedValue([
+      { type: "purpur", name: "Purpur", description: "Feature-rich fork" },
+    ]);
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: true });
+    deleteServerBranchMock.mockRejectedValueOnce(new Error("delete exploded"));
+    const user = userEvent.setup();
+    renderPage();
+
+    await driveAdvancedPurpurWithEssentials(user);
+
+    expect(await screen.findByTestId("addons-finalize-error")).toHaveTextContent(
+      /delete exploded/i,
+    );
+
+    await user.click(screen.getByTestId("retry-addons-finalize-btn"));
+
+    await waitFor(() => {
+      expect(deleteServerBranchMock).toHaveBeenCalledTimes(2);
+      expect(screen.queryByTestId("addons-finalize-error")).not.toBeInTheDocument();
+    });
+    expect(mergeServerCommitsMock).toHaveBeenCalledTimes(1);
+    expect(createServerCommitMock).toHaveBeenCalledTimes(1);
+  });
+
   it("defaults VersionStep to Main Versions and separates 26.x / snapshots into their own tab", async () => {
     listSoftwareVersionsMock.mockResolvedValue([
       "26.1-snapshot-1",

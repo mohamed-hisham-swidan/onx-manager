@@ -2199,3 +2199,134 @@ async def test_merge_into_main_stopped_with_only_non_conflicting_entries_applies
     assert body["live_sync"] == "applied"
     assert "live_sync_reason" not in body
     fake_refresh.assert_awaited_once()
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_initial_addons_branch_commit_merge_applies_live_sync_with_jars(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fresh stopped server: setup-branch plugin install -> commit -> merge lands live.
+
+    Mirrors the Create Server wizard's Advanced-mode initial add-ons flow:
+    a plugin is ingested into CAS and recorded in the setup branch worktree
+    lockfile, the setup branch is committed, then merged into ``main``. The
+    merge must report ``live_sync == "applied"`` and the JAR must be present
+    in the live ``plugins/`` directory with no pending-sync warning state.
+    """
+    from dataclasses import replace as _dc_replace
+
+    from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
+
+    client, root, _worktree, header = advanced_http_env
+    # Hermetic stopped-runtime stub (same pattern as the refresh e2e above):
+    # the real Docker adapter must never be probed from tests.
+    from app.modules.versioning.domain.runtime_liveness import (
+        RuntimeLiveness,
+        RuntimeState,
+    )
+    from app.modules.versioning.infrastructure import runtime_adapters
+
+    class _FakeDockerRuntime:
+        def __init__(self, **_kwargs: object) -> None:
+            self._running = False
+
+        def runtime_liveness(self) -> RuntimeLiveness:
+            if self._running:
+                return RuntimeLiveness(RuntimeState.RUNNING, identity="test-container")
+            return RuntimeLiveness(RuntimeState.STOPPED)
+
+        def stop(self, *, expected_identity: str | None = None) -> bool:
+            assert expected_identity in (None, "test-container")
+            self._running = False
+            return True
+
+        def start(self) -> bool:
+            self._running = True
+            return True
+
+        def process_alive(self) -> bool:
+            return self._running
+
+        def boot_log(self) -> str:
+            return 'Done (0.1s)! For help, type "help"\n'
+
+        def ready(self) -> bool:
+            return self._running
+
+    monkeypatch.setattr(runtime_adapters, "DockerServerRuntimeAdapter", _FakeDockerRuntime)
+
+    layout = ensure_host_state_layout()
+    cas = ArtifactCas(layout.cas)
+
+    branch = GitBranchService(layout).create_branch(SERVER_ID, root, "setup-initial-addons")
+    assert branch.worktree_path is not None
+
+    jar = b"initial-plugin-jar-bytes"
+    digest = cas.put_bytes(jar)
+    entry = LockfileFile(
+        path="plugins/InitialPlugin.jar",
+        sha256=digest,
+        size=len(jar),
+        optional=False,
+        env_server=EnvServer.REQUIRED,
+        origin=Origin.MODRINTH,
+        project_id="pl-initial",
+        version_id="ver-initial-1",
+    )
+    worktree_lock = parse_lockfile((branch.worktree_path / "onx-jars.lock.json").read_bytes())
+    updated = _dc_replace(worktree_lock, files=worktree_lock.files + (entry,))
+    (branch.worktree_path / "onx-jars.lock.json").write_bytes(dump_lockfile(updated))
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits",
+        json={
+            "message": "Install initial plugins",
+            "branch_name": "setup-initial-addons",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "setup-initial-addons",
+            "message": "Install initial plugins",
+            "force": True,
+            "force_bypass_protection": True,
+            "force_reason": "Initial server creation add-on setup",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+    body = res.json()
+    assert body["live_sync"] == "applied", body
+    assert body["server_running"] is False
+
+    live_jar = root / "plugins" / "InitialPlugin.jar"
+    import time as _time
+
+    deadline = _time.monotonic() + 30.0
+    while _time.monotonic() < deadline:
+        if live_jar.is_file() and live_jar.read_bytes() == jar:
+            break
+        await asyncio.sleep(0.05)
+    assert live_jar.is_file(), "initial plugin JAR never landed in live plugins/"
+    assert live_jar.read_bytes() == jar
+
+    main_lock = LockfileService(layout).read(SERVER_ID)
+    assert main_lock is not None
+    assert any(
+        f.path == "plugins/InitialPlugin.jar" and f.sha256 == digest for f in main_lock.files
+    )
+
+    # No pending-sync state: deployed preview against merged main is clean.
+    preview = await client.get(
+        f"/api/v1/servers/{SERVER_ID}/versioning/refresh/preview",
+        headers=header,
+    )
+    assert preview.status_code == 200, preview.text
+    assert not any(e["action"] == "conflict" for e in preview.json()["entries"])

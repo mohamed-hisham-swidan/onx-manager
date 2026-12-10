@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { invalidateServerMutationQueries } from "@/services/queryClient";
@@ -30,6 +30,21 @@ import { useHostResources } from "@/server_manager/hooks/useHostResources";
 const MIN_RAM_MB = 512;
 const MODPACK_MIN_RAM_MB = 4096;
 const MODPACK_MAX_RAM_MB = 6144;
+
+type FinalizeStage = "commit" | "merge" | "delete" | "done";
+
+interface FinalizeJob {
+  serverId: string;
+  branchName: string;
+  stage: FinalizeStage;
+  commitMessage: string;
+  mergeMessage: string;
+  forceReason: string;
+  statusLabel: string;
+  titles: string[];
+  liveSync?: string;
+  liveSyncReason?: string;
+}
 
 export function CreateServerPage() {
   const navigate = useNavigate();
@@ -101,6 +116,11 @@ export function CreateServerPage() {
   const hasInstalledAddonsRef = useRef<string | null>(null);
   const modpackBranchRef = useRef<string | null>(null);
   const [installingAddons, setInstallingAddons] = useState(false);
+  const [addonFinalizing, setAddonFinalizing] = useState(false);
+  const [addonFinalizeError, setAddonFinalizeError] = useState<string | null>(null);
+  const [addonFinalizePending, setAddonFinalizePending] = useState(false);
+  const addonFinalizeRef = useRef<FinalizeJob | null>(null);
+  const modpackFinalizeRef = useRef<FinalizeJob | null>(null);
   const [addonInstallStatus, setAddonInstallStatus] = useState<string | null>(null);
   const [installedAddonTitles, setInstalledAddonTitles] = useState<string[]>([]);
   const [failedAddonTitles, setFailedAddonTitles] = useState<{ title: string; error: string }[]>([]);
@@ -231,11 +251,210 @@ export function CreateServerPage() {
     setData((d) => ({ ...d, ...partial }));
   };
 
+  // Advance one staged finalize job: commit the setup branch, merge it into
+  // main, then delete the setup branch. The job keeps its stage on failure so
+  // "Retry finalize" resumes where it stopped instead of starting over (a
+  // re-commit of an already-clean branch would be rejected, and a second
+  // merge of an already-merged branch must never happen). Delete failures
+  // are never swallowed: they keep the job at the delete stage for retry.
+  const advanceFinalizeJob = useCallback(
+    async (job: FinalizeJob) => {
+      if (job.stage === "commit") {
+        if (typeof api.createServerCommit === "function") {
+          try {
+            await api.createServerCommit(job.serverId, {
+              branch_name: job.branchName,
+              message: job.commitMessage,
+            });
+          } catch (commitErr) {
+            const msg = commitErr instanceof Error ? commitErr.message : "";
+            if (!/no changes to commit/i.test(msg)) throw commitErr;
+          }
+        }
+        job.stage = "merge";
+      }
+      if (job.stage === "merge") {
+        if (typeof api.mergeServerCommits !== "function") {
+          throw new Error(
+            "Merging into main is unavailable right now. Use Retry finalize to try again.",
+          );
+        }
+        const mergeRes = await api.mergeServerCommits(job.serverId, {
+          target_branch_name: "main",
+          source_branch_name: job.branchName,
+          message: job.mergeMessage,
+          force: true,
+          force_bypass_protection: true,
+          force_reason: job.forceReason,
+        });
+        job.liveSync = mergeRes?.live_sync;
+        job.liveSyncReason = mergeRes?.live_sync_reason;
+        job.stage = "delete";
+      }
+      if (job.stage === "delete") {
+        if (typeof api.deleteServerBranch === "function") {
+          await api.deleteServerBranch(job.serverId, job.branchName);
+        }
+        job.stage = "done";
+      }
+    },
+    [api],
+  );
+
+  const finalizeInitialAddons = useCallback(async (): Promise<boolean> => {
+    const job = addonFinalizeRef.current;
+    if (!job) return false;
+    setAddonFinalizing(true);
+    setAddonFinalizeError(null);
+    setAddonInstallStatus(job.statusLabel);
+    try {
+      await advanceFinalizeJob(job);
+      addonFinalizeRef.current = null;
+      setAddonFinalizePending(false);
+      if (job.titles.length > 0) {
+        setInstalledAddonTitles([...job.titles]);
+      }
+      void invalidateServerMutationQueries(queryClient, job.serverId);
+      if (job.liveSync === "pending") {
+        setAddonFinalizeError(
+          job.liveSyncReason
+            ? `Merged into main, but the changes are not live yet: ${job.liveSyncReason}`
+            : "Merged into main, but the changes are not live yet. Apply them from the console before starting the server.",
+        );
+      }
+      return true;
+    } catch (finalizeErr) {
+      setAddonFinalizeError(
+        finalizeErr instanceof Error
+          ? finalizeErr.message
+          : "Failed to save your initial add-ons to main. Use Retry finalize to try again.",
+      );
+      return false;
+    } finally {
+      setAddonFinalizing(false);
+      setAddonInstallStatus(null);
+    }
+  }, [advanceFinalizeJob, queryClient]);
+
+  const installSelectedAddons = useCallback(
+    async (targetServerId: string, isCancelled?: () => boolean) => {
+      if (data.selectedAddons.length === 0 || !api.installFromMarketplace) return;
+      hasInstalledAddonsRef.current = targetServerId;
+      setInstallingAddons(true);
+      const installed: string[] = [];
+      const failed: { title: string; error: string }[] = [];
+
+      const useBranchWorkflow = data.mode === "advanced";
+      const setupBranch = "setup-initial-addons";
+      let branchReady = !useBranchWorkflow;
+
+      if (useBranchWorkflow) {
+        setAddonInstallStatus("Preparing add-ons workspace...");
+        try {
+          await api.createServerBranch(targetServerId, { name: setupBranch });
+          branchReady = true;
+        } catch (branchErr) {
+          const msg =
+            branchErr instanceof Error ? branchErr.message : "Failed to prepare add-ons workspace";
+          for (const addon of data.selectedAddons) {
+            failed.push({ title: addon.title, error: msg });
+          }
+        }
+      }
+
+      if (branchReady) {
+        for (let i = 0; i < data.selectedAddons.length; i += 1) {
+          if (isCancelled?.()) return;
+          const addon = data.selectedAddons[i];
+          setAddonInstallStatus(
+            `Installing ${addon.project_type === "mod" ? "mods" : "plugins"} (${i + 1}/${data.selectedAddons.length}): ${addon.title}...`,
+          );
+          try {
+            if (useBranchWorkflow) {
+              await api.installFromMarketplace(
+                targetServerId,
+                {
+                  project_id: addon.project_id,
+                  minecraft_version: data.minecraftVersion || undefined,
+                },
+                setupBranch,
+              );
+            } else {
+              await api.installFromMarketplace(targetServerId, {
+                project_id: addon.project_id,
+                minecraft_version: data.minecraftVersion || undefined,
+              });
+            }
+            installed.push(addon.title);
+          } catch (addonErr) {
+            failed.push({
+              title: addon.title,
+              error: addonErr instanceof Error ? addonErr.message : "Install failed",
+            });
+          }
+        }
+
+        if (useBranchWorkflow && installed.length > 0) {
+          const hasMods = data.selectedAddons.some((a) => a.project_type === "mod");
+          addonFinalizeRef.current = {
+            serverId: targetServerId,
+            branchName: setupBranch,
+            stage: "commit",
+            commitMessage: `chore(addons): install initial add-ons (${installed.join(", ")})`,
+            mergeMessage: `chore(addons): merge initial add-ons into main (${installed.join(", ")})`,
+            forceReason: "Initial server creation add-on setup",
+            statusLabel: hasMods
+              ? "Saving & applying initial add-ons to main…"
+              : "Saving & applying initial plugins to main…",
+            titles: [...installed],
+          };
+          setAddonFinalizePending(true);
+          setFailedAddonTitles(failed);
+          await finalizeInitialAddons();
+        } else if (useBranchWorkflow) {
+          // Nothing installed: clean up the empty setup branch. If cleanup
+          // itself fails, keep a delete-stage job so retry can finish it.
+          addonFinalizeRef.current = {
+            serverId: targetServerId,
+            branchName: setupBranch,
+            stage: "delete",
+            commitMessage: "",
+            mergeMessage: "",
+            forceReason: "Initial server creation add-on setup",
+            statusLabel: "Saving & applying initial plugins to main…",
+            titles: [],
+          };
+          setAddonFinalizePending(true);
+          setFailedAddonTitles(failed);
+          await finalizeInitialAddons();
+        } else {
+          setInstalledAddonTitles(installed);
+          setFailedAddonTitles(failed);
+          if (installed.length > 0) {
+            void invalidateServerMutationQueries(queryClient, targetServerId);
+          }
+        }
+      } else {
+        setFailedAddonTitles(failed);
+      }
+
+      if (!isCancelled?.()) {
+        setInstallingAddons(false);
+        setAddonInstallStatus(null);
+      }
+    },
+    [api, data.minecraftVersion, data.mode, data.selectedAddons, finalizeInitialAddons, queryClient],
+  );
+
   const handleCreate = async () => {
     setError("");
     setInstalledAddonTitles([]);
     setFailedAddonTitles([]);
     setAddonInstallStatus(null);
+    setAddonFinalizeError(null);
+    setAddonFinalizePending(false);
+    addonFinalizeRef.current = null;
+    modpackFinalizeRef.current = null;
     try {
       const minMem = Math.max(MIN_RAM_MB, Number(data.minMemoryMb) || 1024);
       const maxMem = Math.max(minMem, Number(data.maxMemoryMb) || 2048);
@@ -290,106 +509,13 @@ export function CreateServerPage() {
               ? "failed"
               : "provisioning";
 
-      const runSelectedAddonInstalls = async (targetServerId: string) => {
-        if (data.selectedAddons.length === 0 || !api.installFromMarketplace) return;
-        hasInstalledAddonsRef.current = targetServerId;
-        setInstallingAddons(true);
-        const installed: string[] = [];
-        const failed: { title: string; error: string }[] = [];
-
-        const useBranchWorkflow = data.mode === "advanced";
-        const setupBranch = "setup-initial-addons";
-        let branchReady = !useBranchWorkflow;
-
-        if (useBranchWorkflow) {
-          setAddonInstallStatus("Preparing add-ons workspace...");
-          try {
-            await api.createServerBranch(targetServerId, { name: setupBranch });
-            branchReady = true;
-          } catch (branchErr) {
-            const msg =
-              branchErr instanceof Error ? branchErr.message : "Failed to prepare add-ons workspace";
-            for (const addon of data.selectedAddons) {
-              failed.push({ title: addon.title, error: msg });
-            }
-          }
-        }
-
-        if (branchReady) {
-          for (let i = 0; i < data.selectedAddons.length; i += 1) {
-            const addon = data.selectedAddons[i];
-            setAddonInstallStatus(
-              `Installing ${addon.project_type === "mod" ? "mods" : "plugins"} (${i + 1}/${data.selectedAddons.length}): ${addon.title}...`,
-            );
-            try {
-              if (useBranchWorkflow) {
-                await api.installFromMarketplace(
-                  targetServerId,
-                  {
-                    project_id: addon.project_id,
-                    minecraft_version: data.minecraftVersion || undefined,
-                  },
-                  setupBranch,
-                );
-              } else {
-                await api.installFromMarketplace(targetServerId, {
-                  project_id: addon.project_id,
-                  minecraft_version: data.minecraftVersion || undefined,
-                });
-              }
-              installed.push(addon.title);
-            } catch (addonErr) {
-              failed.push({
-                title: addon.title,
-                error: addonErr instanceof Error ? addonErr.message : "Install failed",
-              });
-            }
-          }
-
-          if (useBranchWorkflow && installed.length > 0) {
-            setAddonInstallStatus("Saving add-ons to your server...");
-            try {
-              await api.createServerCommit(targetServerId, {
-                branch_name: setupBranch,
-                message: `chore(addons): install initial add-ons (${installed.join(", ")})`,
-              });
-              await api.mergeServerCommits(targetServerId, {
-                target_branch_name: "main",
-                source_branch_name: setupBranch,
-                message: `chore(addons): merge initial add-ons into main (${installed.join(", ")})`,
-                force: true,
-                force_bypass_protection: true,
-                force_reason: "Initial server creation add-on setup",
-              });
-              await api.deleteServerBranch(targetServerId, setupBranch).catch(() => {});
-            } catch (mergeErr) {
-              const mergeMsg =
-                mergeErr instanceof Error
-                  ? mergeErr.message
-                  : "Failed to save add-ons to your server";
-              for (const title of installed) {
-                failed.push({ title, error: mergeMsg });
-              }
-              installed.length = 0;
-            }
-          } else if (useBranchWorkflow && installed.length === 0) {
-            await api.deleteServerBranch(targetServerId, setupBranch).catch(() => {});
-          }
-        }
-
-        setInstalledAddonTitles(installed);
-        setFailedAddonTitles(failed);
-        setInstallingAddons(false);
-        setAddonInstallStatus(null);
-      };
-
       hasInstalledAddonsRef.current = null;
       if (
         initialProvStatus === "completed" &&
         data.selectedAddons.length > 0 &&
         typeof api.installFromMarketplace === "function"
       ) {
-        await runSelectedAddonInstalls(newServerId);
+        await installSelectedAddons(newServerId);
       }
 
       let preparedModpackBranch: string | null = null;
@@ -459,105 +585,12 @@ export function CreateServerPage() {
     ) {
       return;
     }
-    hasInstalledAddonsRef.current = createdId;
     let cancelled = false;
-    const installDeferredAddons = async () => {
-      setInstallingAddons(true);
-      const installed: string[] = [];
-      const failed: { title: string; error: string }[] = [];
-      const useBranchWorkflow = data.mode === "advanced";
-      const setupBranch = "setup-initial-addons";
-      let branchReady = !useBranchWorkflow;
-
-      if (useBranchWorkflow) {
-        setAddonInstallStatus("Preparing add-ons workspace...");
-        try {
-          await api.createServerBranch(createdId, { name: setupBranch });
-          branchReady = true;
-        } catch (branchErr) {
-          const msg =
-            branchErr instanceof Error ? branchErr.message : "Failed to prepare add-ons workspace";
-          for (const addon of data.selectedAddons) {
-            failed.push({ title: addon.title, error: msg });
-          }
-        }
-      }
-
-      if (branchReady) {
-        for (let i = 0; i < data.selectedAddons.length; i += 1) {
-          if (cancelled) return;
-          const addon = data.selectedAddons[i];
-          setAddonInstallStatus(
-            `Installing ${addon.project_type === "mod" ? "mods" : "plugins"} (${i + 1}/${data.selectedAddons.length}): ${addon.title}...`,
-          );
-          try {
-            if (useBranchWorkflow) {
-              await api.installFromMarketplace(
-                createdId,
-                {
-                  project_id: addon.project_id,
-                  minecraft_version: data.minecraftVersion || undefined,
-                },
-                setupBranch,
-              );
-            } else {
-              await api.installFromMarketplace(createdId, {
-                project_id: addon.project_id,
-                minecraft_version: data.minecraftVersion || undefined,
-              });
-            }
-            installed.push(addon.title);
-          } catch (addonErr) {
-            failed.push({
-              title: addon.title,
-              error: addonErr instanceof Error ? addonErr.message : "Install failed",
-            });
-          }
-        }
-
-        if (useBranchWorkflow && installed.length > 0) {
-          setAddonInstallStatus("Saving add-ons to your server...");
-          try {
-            await api.createServerCommit(createdId, {
-              branch_name: setupBranch,
-              message: `chore(addons): install initial add-ons (${installed.join(", ")})`,
-            });
-            await api.mergeServerCommits(createdId, {
-              target_branch_name: "main",
-              source_branch_name: setupBranch,
-              message: `chore(addons): merge initial add-ons into main (${installed.join(", ")})`,
-              force: true,
-              force_bypass_protection: true,
-              force_reason: "Initial server creation add-on setup",
-            });
-            await api.deleteServerBranch(createdId, setupBranch).catch(() => {});
-          } catch (mergeErr) {
-            const mergeMsg =
-              mergeErr instanceof Error
-                ? mergeErr.message
-                : "Failed to save add-ons to your server";
-            for (const title of installed) {
-              failed.push({ title, error: mergeMsg });
-            }
-            installed.length = 0;
-          }
-        } else if (useBranchWorkflow && installed.length === 0) {
-          await api.deleteServerBranch(createdId, setupBranch).catch(() => {});
-        }
-      }
-
-      if (!cancelled) {
-        setInstalledAddonTitles(installed);
-        setFailedAddonTitles(failed);
-        setInstallingAddons(false);
-        setAddonInstallStatus(null);
-      }
-    };
-    void installDeferredAddons();
+    void installSelectedAddons(createdId, () => cancelled);
     return () => {
       cancelled = true;
     };
-  }, [step, createdId, provisioningStatus, data.selectedAddons, data.mode, data.minecraftVersion, api]);
+  }, [step, createdId, provisioningStatus, data.selectedAddons, api, installSelectedAddons]);
 
   // Auto-open the modpack installer once async provisioning finishes.
   useEffect(() => {
@@ -605,24 +638,23 @@ export function CreateServerPage() {
       setModpackInstalled(true);
       return;
     }
-    if (typeof api.mergeServerCommits !== "function") {
-      setModpackFinalizeError(
-        "Your modpack is installed on a temporary branch, but merging it into main is unavailable right now. Use Retry finalize to try again.",
-      );
-      return;
+    if (!modpackFinalizeRef.current) {
+      modpackFinalizeRef.current = {
+        serverId: createdId,
+        branchName,
+        stage: "commit",
+        commitMessage: "Install initial modpack",
+        mergeMessage: "chore(modpack): merge initial modpack into main",
+        forceReason: "Initial server creation modpack setup",
+        statusLabel: "Saving & applying initial modpack to main…",
+        titles: [],
+      };
     }
     setModpackFinalizing(true);
     setModpackFinalizeError(null);
     try {
-      await api.mergeServerCommits(createdId, {
-        target_branch_name: "main",
-        source_branch_name: branchName,
-        message: "chore(modpack): merge initial modpack into main",
-        force: true,
-        force_bypass_protection: true,
-        force_reason: "Initial server creation modpack setup",
-      });
-      await api.deleteServerBranch?.(createdId, branchName).catch(() => {});
+      await advanceFinalizeJob(modpackFinalizeRef.current);
+      modpackFinalizeRef.current = null;
       modpackBranchRef.current = null;
       setModpackBranch(null);
       setModpackInstalled(true);
@@ -975,6 +1007,40 @@ export function CreateServerPage() {
               >
                 Retry finalize
               </button>
+            </div>
+          )}
+
+          {addonFinalizing && (
+            <div
+              role="status"
+              data-testid="addons-finalizing-banner"
+              className="flex items-center gap-2.5 rounded-xl border border-status-info-border bg-status-info-bg px-4 py-3 text-xs text-status-info"
+            >
+              <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-status-info/30 border-t-status-info" />
+              <span>{addonInstallStatus ?? "Saving & applying initial plugins to main…"}</span>
+            </div>
+          )}
+
+          {addonFinalizeError && (
+            <div
+              role="alert"
+              data-testid="addons-finalize-error"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning/30 bg-status-warning-bg px-4 py-3 text-left text-xs text-status-warning"
+            >
+              <span>
+                Your initial add-ons need one more step to finish setting up.{" "}
+                {addonFinalizeError}
+              </span>
+              {addonFinalizePending && (
+                <button
+                  type="button"
+                  data-testid="retry-addons-finalize-btn"
+                  onClick={() => void finalizeInitialAddons()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent-primary hover:bg-accent-hover text-accent-contrast-text text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  Retry finalize
+                </button>
+              )}
             </div>
           )}
 
