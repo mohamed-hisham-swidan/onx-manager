@@ -91,11 +91,13 @@ describe("DashboardKpiStrip", () => {
     expect(within(backups).getByText("2 scheduled")).toBeInTheDocument();
     expect(within(backups).getByText("Last: 2h ago")).toBeInTheDocument();
     expect(
-      within(backups).getByRole("progressbar", { name: "Backup completion ratio" }),
-    ).toBeInTheDocument();
+      within(backups).queryByRole("progressbar", { name: "Backup completion ratio" }),
+    ).not.toBeInTheDocument();
+    expect(backups.querySelector('[class*="bg-status-success"]')).toBeNull();
+    expect(backups.querySelector('[class*="bg-status-danger"]')).toBeNull();
   });
 
-  it("replaces the 100% completion bar with an honest completed status when all backups are completed", () => {
+  it("renders clean backup data with no status bar when all backups are completed", () => {
     render(
       <MemoryRouter>
         <DashboardKpiStrip
@@ -113,10 +115,12 @@ describe("DashboardKpiStrip", () => {
 
     const backups = screen.getByRole("region", { name: "Backups and Schedules" });
     expect(within(backups).getByText("4 saved")).toBeInTheDocument();
-    expect(within(backups).getByText("All snapshots completed")).toBeInTheDocument();
+    expect(within(backups).queryByText("All snapshots completed")).not.toBeInTheDocument();
     expect(
       within(backups).queryByRole("progressbar", { name: "Backup completion ratio" }),
     ).not.toBeInTheDocument();
+    expect(backups.querySelector('[class*="bg-status-success"]')).toBeNull();
+    expect(backups.querySelector('[class*="bg-status-danger"]')).toBeNull();
   });
 
   it("folds pending upgrades into the fleet attention count", () => {

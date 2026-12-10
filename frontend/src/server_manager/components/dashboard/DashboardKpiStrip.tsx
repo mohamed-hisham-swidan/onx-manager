@@ -111,14 +111,6 @@ export function DashboardKpiStrip({
   const onlinePct = (counts.onlineCount / safeTotal) * 100;
   const attentionPct = (counts.attentionCount / safeTotal) * 100;
 
-  const backupSafeTotal = Math.max(1, telemetry.backupTotalCount);
-  const backupSuccessPct = (telemetry.backupCompletedCount / backupSafeTotal) * 100;
-  const backupFailedPct = (telemetry.backupFailedCount / backupSafeTotal) * 100;
-  const hasBackups = telemetry.backupTotalCount > 0;
-  const allBackupsCompleted =
-    hasBackups && telemetry.backupCompletedCount === telemetry.backupTotalCount;
-  const showBackupRatioBar = hasBackups && telemetry.backupCompletedCount < telemetry.backupTotalCount;
-
   const { allocatableRamMb, hostCpuPercent, hostRamUsedMb, hostTotalRamMb } = telemetry;
   const allocatedPct = allocatableRamMb && allocatableRamMb > 0
     ? Math.round((telemetry.activeAllocatedMb / allocatableRamMb) * 100)
@@ -317,40 +309,6 @@ export function DashboardKpiStrip({
             {telemetry.backupCompletedCount} saved
           </span>
         </div>
-
-        {allBackupsCompleted ? (
-          <div className="flex h-2 items-center gap-1.5 text-xs leading-none text-text-muted">
-            <span
-              className="h-1.5 w-1.5 shrink-0 rounded-full bg-status-success"
-              aria-hidden="true"
-            />
-            <span>All snapshots completed</span>
-          </div>
-        ) : showBackupRatioBar ? (
-          <div
-            className="h-2 w-full overflow-hidden rounded-full bg-surface-muted flex"
-            role="progressbar"
-            aria-label="Backup completion ratio"
-            aria-valuemin={0}
-            aria-valuemax={telemetry.backupTotalCount}
-            aria-valuenow={telemetry.backupCompletedCount}
-          >
-            {backupSuccessPct > 0 && (
-              <div
-                className="h-full bg-status-success transition-all duration-300"
-                style={{ width: `${backupSuccessPct}%` }}
-              />
-            )}
-            {backupFailedPct > 0 && (
-              <div
-                className="h-full bg-status-danger transition-all duration-300"
-                style={{ width: `${backupFailedPct}%` }}
-              />
-            )}
-          </div>
-        ) : (
-          <div className="h-2 w-full rounded-full bg-surface-muted" aria-hidden="true" />
-        )}
 
         <div className="flex items-center justify-between gap-2 text-xs">
           <span className="text-text-muted truncate">

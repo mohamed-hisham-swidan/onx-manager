@@ -1977,7 +1977,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       new ApiError(
         409,
         "CONFLICT",
-        "A previous tree retained until confirmation blocks this refresh: journal j-1, path /data/srv.prev, requested policy until_confirm",
+        "A previous update snapshot is still awaiting confirmation. Confirm the previous update, then try again.",
       ),
     );
 
@@ -1998,6 +1998,9 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     await user.click(screen.getByTestId("apply-upgrade-live-btn"));
 
     const banner = await screen.findByTestId("upgrade-error-banner");
+    expect(banner).toHaveTextContent(
+      "A previous update snapshot is still awaiting confirmation.",
+    );
     expect(banner).toHaveTextContent(/Confirm or roll back the previous version change/i);
     expect(banner).not.toHaveTextContent(/conflicting config files/i);
   });
@@ -2032,7 +2035,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       new ApiError(
         409,
         "CONFLICT",
-        "A previous tree retained until confirmation blocks this refresh: journal j-prev, path /data/srv.prev, requested policy until_confirm",
+        "A previous update snapshot is still awaiting confirmation. Confirm the previous update, then try again.",
       ),
     );
     mockApi.confirmServerUpgrade.mockResolvedValue({
@@ -2064,6 +2067,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     const confirmPrevBtn = await screen.findByTestId(
       "inline-confirm-prev-upgrade-btn",
     );
+    expect(confirmPrevBtn).toHaveTextContent("Confirm Previous Update & Retry");
     expect(
       screen.getByTestId("inline-rollback-prev-upgrade-btn"),
     ).toBeInTheDocument();

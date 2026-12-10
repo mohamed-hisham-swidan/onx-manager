@@ -40,9 +40,14 @@ describe("InfoPage", () => {
     const runtime = screen.getByRole("region", { name: "Panel Runtime" });
     expect(await within(runtime).findByText("v0.1.1")).toBeInTheDocument();
     expect(within(runtime).getByText("Local Panel")).toBeInTheDocument();
-    expect(within(runtime).getByText("Simple and Advanced")).toBeInTheDocument();
-    expect(within(runtime).getByText("Invitation only")).toBeInTheDocument();
     expect(within(runtime).getByText("AGPL-3.0")).toBeInTheDocument();
+    expect(within(runtime).getByText("Panel version")).toBeInTheDocument();
+    expect(within(runtime).getByText("Deployment")).toBeInTheDocument();
+    expect(within(runtime).getByText("License")).toBeInTheDocument();
+    expect(within(runtime).queryByText("Server modes")).not.toBeInTheDocument();
+    expect(within(runtime).queryByText("Simple and Advanced")).not.toBeInTheDocument();
+    expect(within(runtime).queryByText("Panel access")).not.toBeInTheDocument();
+    expect(within(runtime).queryByText("Invitation only")).not.toBeInTheDocument();
 
     expect(screen.getByText(/self-hosted panel for running Minecraft servers/)).toBeInTheDocument();
 

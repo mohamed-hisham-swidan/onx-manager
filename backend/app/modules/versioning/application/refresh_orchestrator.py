@@ -784,12 +784,16 @@ class RefreshOrchestrator:
         *,
         retention_policy: str | int = RETENTION_UNTIL_HEALTH_GATE,
         clean: bool = True,
+        confirm_completed_until_confirm: bool = False,
     ) -> tuple[str, ...]:
         """Refuse an unconfirmed ``until_confirm`` tree, else clean prior ``.prev``.
 
         Returns the removed previous-tree paths. A retained tree from a prior
         ``until_confirm`` refresh blocks the next refresh with HTTP 409 until
-        the journal reaches ``UPGRADE_CONFIRMED``.
+        the journal reaches ``UPGRADE_CONFIRMED``. When
+        ``confirm_completed_until_confirm`` is set (a new intentional refresh
+        that has already taken its own fresh backup), a prior ``COMPLETED``
+        tree is confirmed and cleaned instead of blocking.
         """
         segment = validate_server_segment(server_id)
         requested, _ = parse_retention_policy(retention_policy)
@@ -804,6 +808,7 @@ class RefreshOrchestrator:
         # disk or whose linked ServerUpgradeModel is already terminal, must never
         # permanently deadlock future refreshes.
         orphan_cleanup_ids: set[str] = set()
+        auto_confirm_ids: set[str] = set()
         for record in retained:
             if record.phase in ("ROLLING_BACK", "ROLLED_BACK", "FAILED", "FAILED_CLEAN"):
                 orphan_cleanup_ids.add(record.journal_id)
@@ -853,18 +858,20 @@ class RefreshOrchestrator:
                     orphan_cleanup_ids.add(record.journal_id)
                     continue
 
+                if confirm_completed_until_confirm and record.phase == "COMPLETED":
+                    auto_confirm_ids.add(record.journal_id)
+                    continue
+
         for record in retained:
-            if record.journal_id in orphan_cleanup_ids:
+            if record.journal_id in orphan_cleanup_ids or record.journal_id in auto_confirm_ids:
                 continue
             if (
                 record.retention_policy == RETENTION_UNTIL_CONFIRM
                 and record.phase != "UPGRADE_CONFIRMED"
             ):
                 raise ConflictError(
-                    "A previous tree retained until confirmation blocks this refresh: "
-                    f"journal {record.journal_id}, path "
-                    f"{record.previous_path or record.staging_path}, "
-                    f"requested policy {requested}"
+                    "A previous update snapshot is still awaiting confirmation. "
+                    "Confirm the previous update, then try again."
                 )
 
         # A non-terminal journal still owns its previous tree as the operator's
@@ -872,13 +879,12 @@ class RefreshOrchestrator:
         # journal index) would degrade rollback to a re-export that may not even
         # be possible (F1).
         for record in retained:
-            if record.journal_id in orphan_cleanup_ids:
+            if record.journal_id in orphan_cleanup_ids or record.journal_id in auto_confirm_ids:
                 continue
             if not record.terminal:
                 raise ConflictError(
-                    f"A non-terminal refresh journal {record.journal_id} "
-                    f"({record.phase}) owns a retained previous tree; roll back "
-                    "or resolve it before refreshing"
+                    "A previous update is still being resolved. "
+                    "Roll back or confirm it, then try again."
                 )
 
         if not clean:
@@ -903,6 +909,14 @@ class RefreshOrchestrator:
                     await run_thread_shielded(partial(shutil.rmtree, path))
                     removed.append(str(path))
             await self._repository.mark_previous_tree_cleaned(record.journal_id)
+            if record.journal_id in auto_confirm_ids:
+                mark_confirmed = getattr(self._repository, "mark_upgrade_confirmed", None)
+                if callable(mark_confirmed):
+                    with contextlib.suppress(Exception):
+                        await mark_confirmed(
+                            record.journal_id, fencing_token=record.fencing_token
+                        )
+                await self._mark_linked_upgrades_confirmed(record.journal_id)
         return tuple(sorted(removed))
 
     async def _journal_linked_upgrade_is_terminal(self, journal_id: str) -> bool:
@@ -924,6 +938,27 @@ class RefreshOrchestrator:
                 )
         except Exception:
             return False
+
+    async def _mark_linked_upgrades_confirmed(self, journal_id: str) -> None:
+        """Mark any upgrade row linked to ``journal_id`` as confirmed (best effort)."""
+        session_factory = getattr(self._repository, "_session_factory", None)
+        if session_factory is None:
+            return
+        try:
+            from sqlalchemy import text
+
+            async with session_factory() as session:
+                await session.execute(
+                    text(
+                        "UPDATE server_upgrades SET status = 'confirmed', "
+                        "pinned_until_confirm = 0, confirmed_at = :now "
+                        "WHERE journal_id = :jid AND status = 'active_pinned'"
+                    ),
+                    {"jid": journal_id, "now": datetime.now(UTC)},
+                )
+                await session.commit()
+        except Exception:  # noqa: BLE001 - journal confirmation already succeeded
+            return
 
     def previous_tree_for(self, journal: RefreshJournalRecord) -> Path:
         """Resolve the retained previous tree path for a journal (path-validated)."""
@@ -988,7 +1023,8 @@ class RefreshOrchestrator:
         previous = previous_tree_path(live)
         if os.path.lexists(previous):
             raise ConflictError(
-                f"A previous tree already exists; clean it before refreshing: {previous}"
+                "A previous update snapshot still exists. "
+                "Confirm the previous update, then try again."
             )
 
         carrying = await self._repository.transition(
@@ -2478,7 +2514,10 @@ class LiveRefreshService:
                     operation="refresh",
                 )
             await self._orchestrator.prepare_prior_previous_tree(
-                segment, retention_policy=policy, clean=False
+                segment,
+                retention_policy=policy,
+                clean=False,
+                confirm_completed_until_confirm=True,
             )
             if guard is not None:
                 await guard.assert_live()
@@ -2808,7 +2847,10 @@ class LiveRefreshService:
             pre_upgrade_backup_id=attempt.backup_id,
             class_c_snapshot_id=attempt.snapshot_id,
         )
-        await self._orchestrator.prepare_prior_previous_tree(segment, retention_policy=policy)
+        await self._unpin_prior_completed_snapshots(segment, backup, guard)
+        await self._orchestrator.prepare_prior_previous_tree(
+            segment, retention_policy=policy, confirm_completed_until_confirm=True
+        )
 
         effective_target_main_sha = request.target_main_sha
         if pre_stage_hook is not None:
@@ -3117,7 +3159,9 @@ class LiveRefreshService:
                         journal.journal_id,
                         fencing_token=token,
                         phase="QUIESCING",
-                        error=f"runtime restart after aborted refresh failed: {restart_error}"[:200],
+                        error=(
+                            f"runtime restart after aborted refresh failed: {restart_error}"[:200]
+                        ),
                         runtime_liveness=attempt.before_stop,
                         pre_upgrade_backup_id="" if unverified else None,
                     )
@@ -3163,6 +3207,31 @@ class LiveRefreshService:
                     shutil.rmtree(staging)
 
             await run_thread_shielded(_remove_owned_stage)
+
+    async def _unpin_prior_completed_snapshots(
+        self, segment: str, backup: BackupServicePort, guard: FencingGuard | None = None
+    ) -> None:
+        """Unpin artifacts of prior completed snapshots a new refresh supersedes.
+
+        Called only after the new refresh has created its own backup and
+        snapshot, so releasing the prior pins cannot strand the server
+        without a rollback artifact.
+        """
+        for record in await self._repository.list_retained_previous_trees():
+            if record.server_id != segment:
+                continue
+            if record.retention_policy != RETENTION_UNTIL_CONFIRM or record.phase != "COMPLETED":
+                continue
+            if record.pre_upgrade_backup_id:
+                if guard is not None:
+                    await guard.assert_live()
+                await backup.set_pinned(segment, record.pre_upgrade_backup_id, False)
+            if record.class_c_snapshot_id:
+                if guard is not None:
+                    await guard.assert_live()
+                await asyncio.to_thread(
+                    self._class_c.unpin_snapshot, segment, record.class_c_snapshot_id
+                )
 
     async def _clean_previous(
         self, journal: RefreshJournalRecord, guard: FencingGuard | None = None

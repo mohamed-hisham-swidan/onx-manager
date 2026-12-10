@@ -50,7 +50,7 @@ export function InfoPage({ supportDonationUrl = SUPPORT_DONATION_URL }: InfoPage
           Panel Runtime
         </h2>
         {status ? (
-          <dl className="grid grid-cols-2 gap-4 rounded-xl border border-border-subtle bg-surface-card p-5 text-sm sm:grid-cols-3 lg:grid-cols-5">
+          <dl className="grid grid-cols-1 gap-4 rounded-xl border border-border-subtle bg-surface-card p-5 text-sm sm:grid-cols-3">
             <div>
               <dt className="text-xs text-text-muted">Panel version</dt>
               <dd className="font-mono font-medium text-text-primary">v{status.version.replace(/^v/i, "")}</dd>
@@ -58,14 +58,6 @@ export function InfoPage({ supportDonationUrl = SUPPORT_DONATION_URL }: InfoPage
             <div>
               <dt className="text-xs text-text-muted">Deployment</dt>
               <dd className="font-medium text-text-primary">{profile}</dd>
-            </div>
-            <div>
-              <dt className="text-xs text-text-muted">Server modes</dt>
-              <dd className="font-medium text-text-primary">{status.advanced_mode_enabled ? "Simple and Advanced" : "Simple"}</dd>
-            </div>
-            <div>
-              <dt className="text-xs text-text-muted">Panel access</dt>
-              <dd className="font-medium text-text-primary">{status.access_mode === "GLOBAL" ? "Invitation only" : "Open registration"}</dd>
             </div>
             <div>
               <dt className="text-xs text-text-muted">License</dt>

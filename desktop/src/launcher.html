@@ -48,7 +48,7 @@
     }
     .shell {
       width: 100%;
-      max-width: 540px;
+      max-width: 860px;
       min-width: 0;
       display: flex;
       flex-direction: column;
@@ -107,10 +107,26 @@
       color: var(--text-secondary);
     }
     .stack {
-      display: flex;
-      flex-direction: column;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      align-items: start;
       gap: 14px;
       min-width: 0;
+    }
+    @media (max-width: 760px) {
+      .stack {
+        grid-template-columns: 1fr;
+      }
+    }
+    .add-remote-toggle {
+      align-self: flex-start;
+      height: 32px;
+      padding: 0 10px;
+      font-size: 12px;
+    }
+    .add-remote-chevron {
+      margin-right: 6px;
+      font-size: 10px;
     }
     .card-head {
       display: flex;
@@ -465,6 +481,10 @@
           <label>Saved Remote Panels</label>
           <div id="saved-remotes" class="saved-list"></div>
         </div>
+        <button id="btn-toggle-add-remote" class="ghost add-remote-toggle" type="button" aria-expanded="true" aria-controls="remote-form" style="display:none;">
+          <span id="add-remote-chevron" class="add-remote-chevron" aria-hidden="true">▾</span>Add another remote panel
+        </button>
+        <div id="remote-status" class="alert" role="status" aria-live="polite" style="display:none;"></div>
         <form id="remote-form">
           <div style="margin-bottom: 8px;">
             <label for="remote-name">Label (optional)</label>
@@ -474,7 +494,6 @@
             <label for="remote-url">Panel URL</label>
             <input id="remote-url" type="text" inputmode="url" placeholder="https://mc.example.com" required />
           </div>
-          <div id="remote-status" class="alert" role="status" aria-live="polite" style="display:none; margin-bottom: 10px;"></div>
           <div class="row">
             <button id="btn-test-remote" type="button">Test Connection</button>
             <button id="btn-connect-remote" class="primary" type="submit">Connect &amp; Save</button>

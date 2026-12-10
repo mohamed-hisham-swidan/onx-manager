@@ -2128,7 +2128,10 @@ class TestStageCarryAndSwap:
             await _orchestrator(env).prepare_prior_previous_tree(SERVER_ID)
 
         assert exc.value.http_status == 409
-        assert "confirmation" in str(exc.value)
+        assert "awaiting confirmation" in str(exc.value)
+        assert record.journal_id not in str(exc.value)
+        assert str(previous) not in str(exc.value)
+        assert "until_confirm" not in str(exc.value)
         assert previous.is_dir()
         stored = await env.repository.get(record.journal_id)
         assert stored is not None
@@ -3004,6 +3007,30 @@ class TestLiveRefreshAndRollback:
         again = await service.confirm_upgrade_unpin(SERVER_ID)
         assert again.phase == "UPGRADE_CONFIRMED"
 
+    async def test_new_refresh_auto_confirms_prior_completed_until_confirm(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+        previous = previous_tree_path(live)
+        _write(previous, "server.properties", "old\n")
+        prior = await TestStageCarryAndSwap._retained_journal(env, policy="until_confirm")
+        assert prior.phase == "COMPLETED"
+        backup = _FakeBackupService()
+        service = _live_service(
+            env, runtime=_FakeRuntime(), backup=backup, exporter=_FakeExporter()
+        )
+
+        result = await service.refresh(_live_request(env, retention="until_confirm"))
+
+        assert result.journal.phase == "COMPLETED"
+        assert not previous.exists()
+        stored_prior = await env.repository.get(prior.journal_id)
+        assert stored_prior is not None
+        assert stored_prior.phase == "UPGRADE_CONFIRMED"
+        assert stored_prior.previous_tree_retained is False
+
     async def test_hour_policy_retains_previous_tree_with_expiry(
         self, refresh_env: RefreshTestEnv
     ) -> None:
@@ -3766,9 +3793,10 @@ class TestLiveRefreshAndRollback:
             previous_tree_expires_at=datetime.now(UTC) - timedelta(hours=1),
         )
 
-        with pytest.raises(ConflictError, match=created.journal_id) as blocked:
+        with pytest.raises(ConflictError, match="still being resolved") as blocked:
             await _orchestrator(env).prepare_prior_previous_tree(SERVER_ID)
 
+        assert created.journal_id not in str(blocked.value)
         assert blocked.value.http_status == 409
         assert (previous / "old.txt").read_text(encoding="utf-8") == "old"
         stored = env.repository.get_sync(created.journal_id)

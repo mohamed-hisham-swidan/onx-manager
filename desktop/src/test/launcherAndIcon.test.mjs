@@ -238,23 +238,37 @@ test("launcher.html uses Obsidian Graphite tokens, inline X-and-ring SVG, and si
   assert.match(html, /Not an official Minecraft product/i);
 });
 
-test("launcher.html uses a centered single-column stack with saved remotes above the form", () => {
+test("launcher.html uses a balanced two-card grid with saved remotes above the collapsible form", () => {
   const html = fs.readFileSync(path.join(desktopRoot, "src", "launcher.html"), "utf8");
+  const launcherJs = fs.readFileSync(path.join(desktopRoot, "src", "launcher.js"), "utf8");
 
-  // Balanced single column, no asymmetric two-column grid
-  assert.match(html, /\.shell\s*\{[^}]*max-width:\s*540px/s);
+  // Balanced equal-width two-card grid at desktop width
+  assert.match(html, /\.shell\s*\{[^}]*max-width:\s*860px/s);
   assert.match(html, /class="stack"/);
-  assert.doesNotMatch(html, /class="grid"/);
-  assert.doesNotMatch(html, /grid-template-columns:\s*repeat\(auto-fit/);
+  assert.match(html, /\.stack\s*\{[^}]*display:\s*grid/s);
+  assert.match(html, /\.stack\s*\{[^}]*grid-template-columns:\s*1fr 1fr/s);
+  assert.match(html, /\.stack\s*\{[^}]*align-items:\s*start/s);
 
   // Local Panel title and live status pill share one header row
   assert.match(html, /class="card-head"[\s\S]*?<h2>Local Panel<\/h2>[\s\S]*?id="backend-status-text"/);
 
-  // Saved panels render before the connect form
+  // Saved panels render before the disclosure toggle and connect form
   const savedIndex = html.indexOf('id="saved-remotes-wrap"');
+  const toggleIndex = html.indexOf('id="btn-toggle-add-remote"');
   const formIndex = html.indexOf('id="remote-form"');
   assert.ok(savedIndex > -1 && formIndex > -1, "saved list and remote form must both exist");
   assert.ok(savedIndex < formIndex, "saved remotes must appear above the remote form");
+  assert.ok(toggleIndex > savedIndex && toggleIndex < formIndex, "toggle must sit between saved list and form");
+  assert.match(html, /id="btn-toggle-add-remote"[^>]*aria-controls="remote-form"/);
+  assert.match(html, /Add another remote panel/);
+  assert.match(html, /id="add-remote-chevron"/);
+
+  // No saved panels: form stays open. Saved panels: form collapses behind the toggle.
+  assert.match(launcherJs, /btnToggleAddRemote\.style\.display = "none"/);
+  assert.match(launcherJs, /setAddRemoteFormOpen\(true\)/);
+  assert.match(launcherJs, /setAddRemoteFormOpen\(false\)/);
+  assert.match(launcherJs, /remoteForm\.style\.display = open \? "block" : "none"/);
+  assert.match(launcherJs, /btnToggleAddRemote\.addEventListener\("click"/);
 });
 
 test("launcher cleanErrorMessage strips Electron IPC wrapper prefixes", () => {

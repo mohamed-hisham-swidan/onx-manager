@@ -43,6 +43,8 @@ if (typeof module !== "undefined" && module.exports) {
   const btnConnectRemote = document.getElementById("btn-connect-remote");
   const savedRemotesWrap = document.getElementById("saved-remotes-wrap");
   const savedRemotesList = document.getElementById("saved-remotes");
+  const btnToggleAddRemote = document.getElementById("btn-toggle-add-remote");
+  const addRemoteChevron = document.getElementById("add-remote-chevron");
 
   let hasLocalInstall = true;
   let currentPlatform = "linux";
@@ -143,13 +145,37 @@ if (typeof module !== "undefined" && module.exports) {
     remoteStatus.textContent = cleanErrorMessage(text);
   }
 
+  function setAddRemoteFormOpen(open) {
+    remoteForm.style.display = open ? "block" : "none";
+    if (btnToggleAddRemote) {
+      btnToggleAddRemote.setAttribute("aria-expanded", String(open));
+    }
+    if (addRemoteChevron) {
+      addRemoteChevron.textContent = open ? "▾" : "▸";
+    }
+  }
+
+  if (btnToggleAddRemote) {
+    btnToggleAddRemote.addEventListener("click", () => {
+      setAddRemoteFormOpen(remoteForm.style.display === "none");
+    });
+  }
+
   function renderSavedRemotes(remotes) {
     if (!Array.isArray(remotes) || remotes.length === 0) {
       savedRemotesWrap.style.display = "none";
       savedRemotesList.innerHTML = "";
+      if (btnToggleAddRemote) {
+        btnToggleAddRemote.style.display = "none";
+      }
+      setAddRemoteFormOpen(true);
       return;
     }
     savedRemotesWrap.style.display = "block";
+    if (btnToggleAddRemote) {
+      btnToggleAddRemote.style.display = "inline-flex";
+    }
+    setAddRemoteFormOpen(false);
     savedRemotesList.innerHTML = "";
     for (const item of remotes) {
       const row = document.createElement("div");

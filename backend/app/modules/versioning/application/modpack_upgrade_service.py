@@ -941,18 +941,6 @@ class ModpackUpgradeService:
     ) -> tuple[ServerUpgradeModel, CompatibilityMatrix]:
         """Adopt baseline if Simple, build hash-only matrix, and persist ``ServerUpgradeModel``."""
         segment = validate_server_segment(server_id)
-        list_fn = getattr(self._upgrade_repo, "list_for_server", None)
-        if callable(list_fn):
-            existing_rows = await list_fn(segment)
-            pinned = next(
-                (r for r in existing_rows if str(getattr(r, "status", "")) == "active_pinned"),
-                None,
-            )
-            if pinned is not None:
-                raise ConflictError(
-                    "An active version change is waiting for confirmation. "
-                    "Confirm or roll back the previous upgrade before planning a new one."
-                )
         resolved_mode = await self._resolve_server_mode(segment, mode)
 
         source_branch = "main"
@@ -978,6 +966,22 @@ class ModpackUpgradeService:
                 if not is_live:
                     in_place = True
                     pre_upgrade_branch = source_branch
+
+        # A snapshot pinned on live 'main' only blocks another live change;
+        # branch-scoped work never touches the live tree, so it proceeds.
+        if targets_main:
+            list_fn = getattr(self._upgrade_repo, "list_for_server", None)
+            if callable(list_fn):
+                existing_rows = await list_fn(segment)
+                pinned = next(
+                    (r for r in existing_rows if str(getattr(r, "status", "")) == "active_pinned"),
+                    None,
+                )
+                if pinned is not None:
+                    raise ConflictError(
+                        "An active version change is waiting for confirmation. "
+                        "Confirm or roll back the previous upgrade before planning a new one."
+                    )
 
         if current_lockfile is None:
             if resolved_mode == "simple":

@@ -4738,8 +4738,11 @@ class TestUpgradeMatrixAndMerge:
             error=None,
         )
         svc._repository = _FakeRepo([pinned])
-        with pytest.raises(ConflictError, match="previous tree retained until confirmation"):
+        with pytest.raises(ConflictError, match="still awaiting confirmation") as blocked:
             await svc.prepare_prior_previous_tree("srv-1", retention_policy=RETENTION_UNTIL_CONFIRM)
+        assert "j-pinned" not in str(blocked.value)
+        assert str(pinned_prev) not in str(blocked.value)
+        assert "until_confirm" not in str(blocked.value)
 
 
 # ===========================================================================
@@ -5488,7 +5491,7 @@ class TestUpgradeOrchestration:
         assert not prev_dir.exists()
 
     @pytest.mark.asyncio
-    async def test_unlinked_until_confirm_journal_blocks_apply_until_confirmed(
+    async def test_unlinked_until_confirm_journal_is_auto_confirmed_on_new_upgrade(
         self, upgrade_env: _UpgradeEnv
     ) -> None:
         server_id = "server-orphan-prev"
@@ -5560,15 +5563,6 @@ class TestUpgradeOrchestration:
             servers_data_dir=upgrade_env.servers_root,
             live_root=server_root,
         )
-        with pytest.raises(ConflictError, match="retained until confirmation"):
-            await svc.execute_simple_upgrade(
-                str(upgrade.id), server_root=server_root, refresh_service=refresh_svc
-            )
-        assert (prev_dir / "legacy.txt").read_text(encoding="utf-8") == "prior recovery data"
-
-        await refresh_svc.confirm_upgrade_unpin(server_id, prior.journal_id)
-        assert not (prev_dir / "legacy.txt").exists()
-
         res = await svc.execute_simple_upgrade(
             str(upgrade.id),
             server_root=server_root,
@@ -5576,6 +5570,7 @@ class TestUpgradeOrchestration:
             health_gate=_FakeHealthGate(passed=True),  # type: ignore[arg-type]
         )
         assert res.rolled_back is False
+        assert not (prev_dir / "legacy.txt").exists()
         confirmed = await upgrade_env.journal_repo.get(prior.journal_id)
         assert confirmed is not None and confirmed.phase == "UPGRADE_CONFIRMED"
         assert not confirmed.previous_tree_retained
@@ -10401,6 +10396,58 @@ async def test_cv22_plan_upgrade_emits_downgrade_warning(tmp_path: Path) -> None
     assert "downgrade_world_and_config_warning" in matrix_json
     assert "1.21.4" in matrix_json["downgrade_world_and_config_warning"]
     assert "1.20.4" in matrix_json["downgrade_world_and_config_warning"]
+
+
+@pytest.mark.asyncio
+async def test_plan_upgrade_branch_not_blocked_by_pinned_live_snapshot(tmp_path: Path) -> None:
+    layout = _make_runtime_layout(tmp_path)
+    current_lf = LockfileV21(
+        format=2,
+        mc="1.21.4",
+        loader=LoaderRef(id="paper", version="130"),
+        base_overrides={},
+        files=(),
+    )
+
+    async def _fake_create(**kwargs: Any) -> Any:
+        return SimpleNamespace(id="upg-branch", **kwargs)
+
+    repo = MagicMock()
+    repo.create = AsyncMock(side_effect=_fake_create)
+    repo.list_for_server = AsyncMock(
+        return_value=[SimpleNamespace(status="active_pinned")]
+    )
+
+    svc = ModpackUpgradeService(
+        layout=layout,
+        session_factory=MagicMock(),
+        upgrade_repo=repo,  # type: ignore[arg-type]
+    )
+    svc._is_branch_online_or_locked = AsyncMock(return_value=False)  # type: ignore[method-assign]
+
+    upgrade, _matrix = await svc.plan_upgrade(
+        "srv1",
+        target_mc="1.21.4",
+        target_loader=LoaderRef(id="paper", version="496"),
+        mode="advanced",
+        branch="feat-work",
+        current_lockfile=current_lf,
+    )
+    from app.modules.versioning.application.modpack_upgrade_service import (
+        extract_upgrade_branch_policy,
+    )
+
+    policy = extract_upgrade_branch_policy(upgrade.matrix_json)
+    assert policy["targets_main"] is False
+
+    with pytest.raises(ConflictError, match="waiting for confirmation"):
+        await svc.plan_upgrade(
+            "srv1",
+            target_mc="1.21.4",
+            target_loader=LoaderRef(id="paper", version="496"),
+            mode="simple",
+            current_lockfile=current_lf,
+        )
 
 
 @pytest.mark.asyncio

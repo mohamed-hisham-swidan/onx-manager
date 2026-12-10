@@ -204,6 +204,16 @@ function extractOperationIdFromError(error: ApiError | null): string | null {
     : null;
 }
 
+function isAwaitingConfirmationError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("awaiting confirmation") ||
+    lower.includes("previous update snapshot") ||
+    lower.includes("previous tree retained") ||
+    lower.includes("until confirmation")
+  );
+}
+
 function buildUpgradeRecoveryHint(
   message: string,
   code?: string | null,
@@ -212,12 +222,7 @@ function buildUpgradeRecoveryHint(
   if (isConcurrencyConflictError(message, code)) {
     return "A version change is already running in the background for this server.";
   }
-  if (
-    lower.includes("previous tree retained") ||
-    lower.includes("until confirmation") ||
-    lower.includes("until_confirm") ||
-    lower.includes(".prev")
-  ) {
+  if (isAwaitingConfirmationError(message) || lower.includes("until_confirm")) {
     return "Confirm or roll back the previous version change before starting a new one.";
   }
   if (lower.includes("no changes to commit")) {
@@ -1606,11 +1611,14 @@ function SafeUpgradeWizardModalInner({
     (activeRun?.status === "active_pinned" ? activeRun : null);
 
   async function handleUnblockConfirmPinned() {
-    if (!activePinnedUpgrade || typeof api.confirmServerUpgrade !== "function") {
-      return;
-    }
     try {
-      await api.confirmServerUpgrade(serverId, activePinnedUpgrade.id);
+      if (activePinnedUpgrade && typeof api.confirmServerUpgrade === "function") {
+        await api.confirmServerUpgrade(serverId, activePinnedUpgrade.id);
+      } else if (typeof api.confirmUpgrade === "function") {
+        await api.confirmUpgrade(serverId, {});
+      } else {
+        return;
+      }
       setApplyError(null);
       setPrepareError(null);
       setNotice("Previous upgrade confirmed. You can retry now.");
@@ -3019,24 +3027,19 @@ function SafeUpgradeWizardModalInner({
                   View Live Progress
                 </Button>
               )}
-              {activePinnedUpgrade &&
-                (applyError.message
-                  .toLowerCase()
-                  .includes("previous tree retained") ||
-                  applyError.message
-                    .toLowerCase()
-                    .includes("until confirmation")) && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      type="button"
-                      data-testid="inline-confirm-prev-upgrade-btn"
-                      size="sm"
-                      variant="primary"
-                      icon="check"
-                      onClick={() => void handleUnblockConfirmPinned()}
-                    >
-                      Confirm Previous Upgrade
-                    </Button>
+              {isAwaitingConfirmationError(applyError.message) && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    data-testid="inline-confirm-prev-upgrade-btn"
+                    size="sm"
+                    variant="primary"
+                    icon="check"
+                    onClick={() => void handleUnblockConfirmPinned()}
+                  >
+                    Confirm Previous Update &amp; Retry
+                  </Button>
+                  {activePinnedUpgrade && (
                     <Button
                       type="button"
                       data-testid="inline-rollback-prev-upgrade-btn"
@@ -3047,8 +3050,9 @@ function SafeUpgradeWizardModalInner({
                     >
                       Rollback Previous Upgrade
                     </Button>
-                  </div>
-                )}
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
