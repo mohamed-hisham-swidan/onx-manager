@@ -149,10 +149,6 @@ export function ReviewStep({
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-text-muted">Server Runtime</span>
-              <span className="font-medium text-text-primary">Docker Container</span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
               <span className="text-text-muted">Server Port</span>
               <span className="font-mono font-medium text-text-primary tabular-nums">{port}</span>
             </div>

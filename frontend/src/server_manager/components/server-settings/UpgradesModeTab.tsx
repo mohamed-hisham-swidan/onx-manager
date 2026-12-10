@@ -40,7 +40,7 @@ export function UpgradesModeTab({
   const isNonMainBranch = Boolean(branchCtx?.gitBacked && activeBranch !== "main");
   const { isServerLocked } = useServerActiveOperation(serverId);
   const canLaunchChangeVersion = canWrite && !isWorktreeLocked && !isServerLocked;
-  const [isDrawerOpen, setIsDrawerOpen] = useState(
+  const [isChangeVersionOpen, setIsChangeVersionOpen] = useState(
     Boolean(initialChangeVersionOpen && canLaunchChangeVersion),
   );
   const [prevTrigger, setPrevTrigger] = useState(
@@ -48,7 +48,7 @@ export function UpgradesModeTab({
   );
   if (initialChangeVersionOpen && canLaunchChangeVersion && !prevTrigger) {
     setPrevTrigger(true);
-    setIsDrawerOpen(true);
+    setIsChangeVersionOpen(true);
   } else if (!initialChangeVersionOpen && prevTrigger) {
     setPrevTrigger(false);
   }
@@ -117,7 +117,7 @@ export function UpgradesModeTab({
               variant="primary"
               size="sm"
               icon="restart"
-              disabled={isDrawerOpen || isWorktreeLocked || isServerLocked}
+              disabled={isChangeVersionOpen || isWorktreeLocked || isServerLocked}
               title={
                 isWorktreeLocked
                   ? "Stop the running branch container before changing versions."
@@ -125,9 +125,9 @@ export function UpgradesModeTab({
                     ? "Another lifecycle operation is currently running on this server."
                     : undefined
               }
-              onClick={() => setIsDrawerOpen(true)}
+              onClick={() => setIsChangeVersionOpen(true)}
             >
-              {isDrawerOpen
+              {isChangeVersionOpen
                 ? "Change Version Open"
                 : hasResumableUpgrade
                   ? "Resume Change Version"
@@ -183,8 +183,8 @@ export function UpgradesModeTab({
       <SafeUpgradeWizardModal
         key={serverId}
         serverId={serverId}
-        isOpen={isDrawerOpen}
-        onClose={() => setIsDrawerOpen(false)}
+        isOpen={isChangeVersionOpen}
+        onClose={() => setIsChangeVersionOpen(false)}
         serverMode={server.mode}
         serverType={server.server_type}
         currentMc={server.minecraft_version}

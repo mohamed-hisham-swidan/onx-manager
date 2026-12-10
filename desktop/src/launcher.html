@@ -48,10 +48,11 @@
     }
     .shell {
       width: 100%;
-      max-width: 900px;
+      max-width: 540px;
       min-width: 0;
-      display: grid;
-      gap: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
     }
     .header {
       display: flex;
@@ -91,11 +92,6 @@
       font-weight: 300;
       color: var(--text-secondary);
     }
-    .brand p {
-      margin: 3px 0 0;
-      font-size: 12px;
-      color: var(--muted);
-    }
     .shortcut-hint {
       margin: 0;
       font-size: 12px;
@@ -110,11 +106,18 @@
       background: var(--elevated);
       color: var(--text-secondary);
     }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
-      gap: 16px;
-      align-items: start;
+    .stack {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-width: 0;
+    }
+    .card-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
     }
     .card {
       background: var(--card);
@@ -132,12 +135,6 @@
       font-weight: 600;
       letter-spacing: -0.01em;
       color: var(--text);
-    }
-    .desc {
-      margin: 0;
-      font-size: 13px;
-      color: var(--muted);
-      line-height: 1.5;
     }
     .status-pill {
       display: inline-flex;
@@ -418,31 +415,27 @@
           </g>
           <circle cx="32" cy="32" r="13" fill="#171b29" stroke="#cbd5e1" stroke-width="5.5" />
         </svg>
-        <div>
-          <h1 class="brand-title">
-            <span class="brand-title-strong">ONX</span>
-            <span class="brand-title-light">Manager</span>
-          </h1>
-          <p>Desktop Launcher · Local Panel or Remote VPS Connection</p>
-        </div>
+        <h1 class="brand-title">
+          <span class="brand-title-strong">ONX</span>
+          <span class="brand-title-light">Manager</span>
+        </h1>
       </div>
       <p id="shortcut-hint" class="shortcut-hint">
         Tip: Press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>K</kbd> anytime to switch panels
       </p>
     </header>
 
-    <section class="grid">
+    <section class="stack">
       <article class="card">
-        <h2>1. Local Panel (This Machine)</h2>
-        <p class="desc">
-          Runs the ONX Manager Local Panel silently in the background with your isolated Python 3.12 runtime and loads the UI directly.
-        </p>
-        <div class="status-pill" role="status" aria-live="polite">
-          <span id="backend-dot" class="dot"></span>
-          <span id="backend-status-text">Checking Local Panel...</span>
+        <div class="card-head">
+          <h2>Local Panel</h2>
+          <div class="status-pill" role="status" aria-live="polite">
+            <span id="backend-dot" class="dot"></span>
+            <span id="backend-status-text">Checking Local Panel...</span>
+          </div>
         </div>
         <div id="local-setup-card" class="alert info setup-card">
-          <p>Local Panel is not installed yet. You can connect to a Remote VPS on the right immediately, or run the one-time setup command below:</p>
+          <p>Local Panel is not installed yet. You can connect to a Remote VPS below immediately, or run the one-time setup command below:</p>
           <div class="setup-cmd-box">
             <div class="setup-cmd-header">
               <span class="setup-cmd-title">Install Local Panel (one-time setup)</span>
@@ -467,10 +460,11 @@
       </article>
 
       <article class="card">
-        <h2>2. Connect to Remote Server / VPS</h2>
-        <p class="desc">
-          Connect directly to your VPS or a friend's shared ONX panel URL (including Cloudflare Tunnels or reverse proxies).
-        </p>
+        <h2>Remote Server / VPS</h2>
+        <div id="saved-remotes-wrap" style="display:none;">
+          <label>Saved Remote Panels</label>
+          <div id="saved-remotes" class="saved-list"></div>
+        </div>
         <form id="remote-form">
           <div style="margin-bottom: 8px;">
             <label for="remote-name">Label (optional)</label>
@@ -486,10 +480,6 @@
             <button id="btn-connect-remote" class="primary" type="submit">Connect &amp; Save</button>
           </div>
         </form>
-        <div id="saved-remotes-wrap" style="display:none;">
-          <label>Saved Remote Panels</label>
-          <div id="saved-remotes" class="saved-list"></div>
-        </div>
       </article>
     </section>
 

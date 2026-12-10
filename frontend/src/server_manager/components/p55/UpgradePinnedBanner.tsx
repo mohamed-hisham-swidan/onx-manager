@@ -12,7 +12,6 @@ import { createAuthenticatedApi, ApiError } from "@/services/api";
 import { invalidateServerMutationQueries, queryKeys } from "@/services/queryClient";
 import { formatUpgradeStatus } from "@/server_manager/utils/versioningFormat";
 import { toast } from "@/stores/toastStore";
-import { useUIStore } from "@/stores/uiStore";
 import {
   isUpgradeOutcomeDismissed,
   readDismissedUpgradeOutcomeIds,
@@ -195,7 +194,6 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
   const queryClient = useQueryClient();
   const permissions = useFleetPermissions();
   const canWrite = Boolean(serverId && permissions.canWrite(serverId));
-  const changeVersionOpen = useUIStore((s) => s.changeVersionOpen);
   const hasUpgradeApi = typeof api.listServerUpgrades === "function";
 
   const activeBranch =
@@ -345,7 +343,6 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
   }
 
   const isPinned = active.status === "active_pinned" && active.pinned_until_confirm;
-  // (changeVersionOpen is read at the top of the component)
   const overdue = data?.reminder_72h_overdue || active.reminder_72h_overdue;
 
   if (!isPinned) {
@@ -641,7 +638,7 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                     Apply to Live
                   </Button>
                 )}
-                {canWrite && !changeVersionOpen && (
+                {canWrite && (
                   <Button
                     type="button"
                     data-testid="banner-resume-upgrade-btn"

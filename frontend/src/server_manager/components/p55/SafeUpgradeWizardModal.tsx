@@ -26,7 +26,6 @@ import {
   writeDismissedUpgradeOutcomeId,
 } from "./upgradeDismissal";
 import { formatUpgradeStatus } from "@/server_manager/utils/versioningFormat";
-import { useUIStore } from "@/stores/uiStore";
 import type {
   CompatibilityMatrixPayload,
   ManualDownloadBlockerItem,
@@ -1723,11 +1722,6 @@ function SafeUpgradeWizardModalInner({
 
   const blockDismiss =
     isApplying || isPreparing || isDiscarding || isConfirming || isRollingBack;
-
-  useEffect(() => {
-    useUIStore.getState().setChangeVersionOpen(true);
-    return () => useUIStore.getState().setChangeVersionOpen(false);
-  }, []);
 
   const combinedLogs = useMemo(() => {
     const live = (trackedOperationLogs ?? []).map((l) => l.line);

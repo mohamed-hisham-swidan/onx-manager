@@ -343,7 +343,7 @@ describe("CreateServerPage Configuration step", () => {
     expect(portInput.value).toBe("25570");
   });
 
-  it("disables Docker option when docker daemon is not available", async () => {
+  it("shows a Docker warning instead of a runtime selector when docker is not available", async () => {
     healthMock.mockResolvedValue({ docker: false });
     const user = userEvent.setup();
     renderPage();
@@ -351,15 +351,16 @@ describe("CreateServerPage Configuration step", () => {
     await user.click(await screen.findByRole("button", { name: /Paper/i }));
     await user.click(await screen.findByRole("button", { name: "1.21.1" }));
 
-    expect(await screen.findByText("Server Runtime")).toBeInTheDocument();
-    const dockerBtn = screen.getByRole("button", { name: /Docker Container/i });
-    expect(dockerBtn).toBeDisabled();
-    expect(screen.getByText("Docker not running")).toBeInTheDocument();
-    expect(screen.getByTestId("docker-provider-card")).toBeDisabled();
+    expect(screen.queryByText("Server Runtime")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("docker-provider-card")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Docker Container/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Host Process/i })).not.toBeInTheDocument();
+    const warning = await screen.findByTestId("docker-unavailable-warning");
+    expect(warning).toHaveTextContent(/Docker must be running/i);
+    expect(screen.getByRole("button", { name: "Next" })).toBeDisabled();
   });
 
-  it("allows selecting Docker Container when available and forwards provider on create", async () => {
+  it("creates with the docker provider without a runtime selector when docker is ready", async () => {
     healthMock.mockResolvedValue({ docker: true });
     const user = userEvent.setup();
     renderPage();
@@ -367,10 +368,11 @@ describe("CreateServerPage Configuration step", () => {
     await user.click(await screen.findByRole("button", { name: /Paper/i }));
     await user.click(await screen.findByRole("button", { name: "1.21.1" }));
 
-    expect(await screen.findByText("Server Runtime")).toBeInTheDocument();
-    const dockerBtn = screen.getByRole("button", { name: /Docker Container/i });
-    expect(dockerBtn).not.toBeDisabled();
-    await user.click(dockerBtn);
+    await screen.findByPlaceholderText("Server");
+    expect(screen.queryByText("Server Runtime")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("docker-provider-card")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Docker Container/i })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("docker-unavailable-warning")).not.toBeInTheDocument();
 
     const nameInput = screen.getByPlaceholderText("Server");
     await user.clear(nameInput);
@@ -383,9 +385,10 @@ describe("CreateServerPage Configuration step", () => {
     // Next to Review
     await user.click(screen.getByRole("button", { name: "Next" }));
 
-    // Review step shows Server Runtime as Docker Container
+    // Review step carries no runtime selector summary
     expect(await screen.findByText("Review & Create")).toBeInTheDocument();
-    expect(screen.getByText("Docker Container")).toBeInTheDocument();
+    expect(screen.queryByText("Docker Container")).not.toBeInTheDocument();
+    expect(screen.queryByText("Server Runtime")).not.toBeInTheDocument();
     expect(screen.getByText("Mode")).toBeInTheDocument();
     expect(screen.getByText("Simple")).toBeInTheDocument();
 
@@ -409,9 +412,9 @@ describe("CreateServerPage Configuration step", () => {
     await user.click(await screen.findByRole("button", { name: /Paper/i }));
     await user.click(await screen.findByRole("button", { name: "1.21.1" }));
 
-    expect(await screen.findByText("Server Runtime")).toBeInTheDocument();
-    const dockerCard = screen.getByTestId("docker-provider-card");
-    expect(dockerCard).not.toBeDisabled();
+    await screen.findByPlaceholderText("Server");
+    expect(screen.queryByText("Server Runtime")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("docker-provider-card")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Host Process/i })).not.toBeInTheDocument();
 
     const nameInput = screen.getByPlaceholderText("Server");
@@ -426,7 +429,7 @@ describe("CreateServerPage Configuration step", () => {
     await user.click(screen.getByRole("button", { name: "Next" }));
 
     expect(await screen.findByText("Review & Create")).toBeInTheDocument();
-    expect(screen.getByText("Docker Container")).toBeInTheDocument();
+    expect(screen.queryByText("Docker Container")).not.toBeInTheDocument();
     expect(screen.queryByText("Host Process")).not.toBeInTheDocument();
     expect(screen.getByText("Mode")).toBeInTheDocument();
     expect(screen.getByText("Simple")).toBeInTheDocument();

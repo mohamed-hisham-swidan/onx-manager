@@ -237,3 +237,45 @@ test("launcher.html uses Obsidian Graphite tokens, inline X-and-ring SVG, and si
   // Mandatory public Minecraft disclaimer
   assert.match(html, /Not an official Minecraft product/i);
 });
+
+test("launcher.html uses a centered single-column stack with saved remotes above the form", () => {
+  const html = fs.readFileSync(path.join(desktopRoot, "src", "launcher.html"), "utf8");
+
+  // Balanced single column, no asymmetric two-column grid
+  assert.match(html, /\.shell\s*\{[^}]*max-width:\s*540px/s);
+  assert.match(html, /class="stack"/);
+  assert.doesNotMatch(html, /class="grid"/);
+  assert.doesNotMatch(html, /grid-template-columns:\s*repeat\(auto-fit/);
+
+  // Local Panel title and live status pill share one header row
+  assert.match(html, /class="card-head"[\s\S]*?<h2>Local Panel<\/h2>[\s\S]*?id="backend-status-text"/);
+
+  // Saved panels render before the connect form
+  const savedIndex = html.indexOf('id="saved-remotes-wrap"');
+  const formIndex = html.indexOf('id="remote-form"');
+  assert.ok(savedIndex > -1 && formIndex > -1, "saved list and remote form must both exist");
+  assert.ok(savedIndex < formIndex, "saved remotes must appear above the remote form");
+});
+
+test("launcher cleanErrorMessage strips Electron IPC wrapper prefixes", () => {
+  const { cleanErrorMessage } = require("../launcher.js");
+
+  assert.equal(
+    cleanErrorMessage(
+      "Error invoking remote method 'desktop:connect-remote': Error: Could not reach https://example.com (host not found). Verify the URL and that ONX Manager is running.",
+    ),
+    "Could not reach https://example.com (host not found). Verify the URL and that ONX Manager is running.",
+  );
+  assert.equal(
+    cleanErrorMessage("Error invoking remote method 'desktop:probe-remote': Probe failed."),
+    "Probe failed.",
+  );
+  assert.equal(cleanErrorMessage("Error: Something broke"), "Something broke");
+  assert.equal(cleanErrorMessage("Could not reach https://example.com."), "Could not reach https://example.com.");
+  assert.equal(cleanErrorMessage(""), "");
+  assert.equal(cleanErrorMessage(undefined), undefined);
+
+  // The launcher source must route remote errors through the formatter
+  const launcherJs = fs.readFileSync(path.join(desktopRoot, "src", "launcher.js"), "utf8");
+  assert.match(launcherJs, /remoteStatus\.textContent = cleanErrorMessage\(text\)/);
+});

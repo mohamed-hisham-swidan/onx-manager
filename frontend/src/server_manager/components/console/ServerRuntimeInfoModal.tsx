@@ -1,5 +1,6 @@
 import { Link } from "react-router-dom";
-import { SidePanel } from "@/components/ui/SidePanel";
+import { Modal } from "@/components/ui/Modal";
+import { Button } from "@/components/ui/Button";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { Icon } from "@/components/ui/Icon";
 import { stripMinecraftFormatting } from "@/server_manager/utils/motd";
@@ -9,7 +10,7 @@ import type {
 } from "@/server_manager/types";
 import type { ServerExposureResponse } from "@/types";
 
-export interface ServerDiagnosticsDrawerProps {
+export interface ServerRuntimeInfoModalProps {
   open: boolean;
   onClose: () => void;
   server: ServerDetailResponse;
@@ -17,7 +18,7 @@ export interface ServerDiagnosticsDrawerProps {
   exposure?: ServerExposureResponse | null;
 }
 
-function DrawerRow({ label, children }: { label: string; children: React.ReactNode }) {
+function InfoRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="flex items-start justify-between gap-4 py-2">
       <dt className="shrink-0 text-xs text-text-muted">{label}</dt>
@@ -26,10 +27,10 @@ function DrawerRow({ label, children }: { label: string; children: React.ReactNo
   );
 }
 
-function DrawerSection({ title, children }: { title: string; children: React.ReactNode }) {
+function InfoSection({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <section className="rounded-xl border border-border-subtle bg-surface-muted/50 p-4">
-      <h4 className="mb-2 text-[11px] font-bold uppercase tracking-wider text-text-secondary">
+    <section>
+      <h4 className="mb-1 text-[11px] font-bold uppercase tracking-wider text-text-secondary">
         {title}
       </h4>
       <dl className="divide-y divide-border-subtle/60">{children}</dl>
@@ -37,13 +38,23 @@ function DrawerSection({ title, children }: { title: string; children: React.Rea
   );
 }
 
-export function ServerDiagnosticsDrawer({
+function formatUptime(totalSeconds: number | null | undefined): string {
+  if (totalSeconds == null || totalSeconds <= 0) return "—";
+  const days = Math.floor(totalSeconds / 86400);
+  const hours = Math.floor((totalSeconds % 86400) / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  return `${minutes}m`;
+}
+
+export function ServerRuntimeInfoModal({
   open,
   onClose,
   server,
   runtime,
   exposure,
-}: ServerDiagnosticsDrawerProps) {
+}: ServerRuntimeInfoModalProps) {
   const cleanedMotd = stripMinecraftFormatting(server.motd ?? "") || "—";
   const providerLabel =
     server.provider === "docker"
@@ -51,46 +62,60 @@ export function ServerDiagnosticsDrawer({
       : server.provider
         ? "Host Process"
         : "Docker Container (Default)";
+  const containerStatus = runtime?.provider_status || runtime?.status || "—";
 
   return (
-    <SidePanel
+    <Modal
       open={open}
       onClose={onClose}
-      title="Diagnostics & Runtime Info"
+      size="md"
+      title="Runtime Info"
       description={`${server.name} · ${server.server_type} ${server.minecraft_version}`}
-      panelTestId="server-diagnostics-side-panel"
-      closeButtonTestId="hide-diagnostics-panel-btn"
-      closeButtonAriaLabel="Hide Diagnostics & Runtime Info panel"
+      footer={
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button type="button" variant="secondary" size="sm" onClick={onClose}>
+            Close
+          </Button>
+        </div>
+      }
     >
-      <div data-testid="server-diagnostics-drawer" className="space-y-4">
-        <DrawerSection title="Runtime & Process">
-          <DrawerRow label="Provider">{providerLabel}</DrawerRow>
-          <DrawerRow label="Runtime Handle">
+      <div data-testid="server-runtime-info-modal" className="space-y-4">
+        <InfoSection title="Runtime & Process">
+          <InfoRow label="Provider">{providerLabel}</InfoRow>
+          <InfoRow label="Container Status">
+            <span className="font-mono">{containerStatus}</span>
+          </InfoRow>
+          <InfoRow label="Runtime Handle">
             <span className="font-mono">{runtime?.runtime_handle ?? "—"}</span>
-          </DrawerRow>
-          <DrawerRow label={server.provider === "docker" ? "Internal Container IP" : "Host"}>
+          </InfoRow>
+          <InfoRow label={server.provider === "docker" ? "Internal Container IP" : "Host"}>
             <span className="font-mono">
               {server.deployment_host
                 ? `${server.deployment_host}:${server.deployment_port ?? server.port}`
                 : "—"}
             </span>
-          </DrawerRow>
-          <DrawerRow label="Game Port">
+          </InfoRow>
+          <InfoRow label="Game Port">
             <span className="font-mono">{server.port}</span>
-          </DrawerRow>
-          <DrawerRow label="PID">
+          </InfoRow>
+          <InfoRow label="Uptime">
+            <span className="font-mono">
+              {formatUptime(runtime?.uptime_seconds ?? server.uptime_seconds)}
+            </span>
+          </InfoRow>
+          <InfoRow label="PID">
             <span className="font-mono">{runtime?.pid ?? server.deployment_pid ?? "—"}</span>
-          </DrawerRow>
-          <DrawerRow label="Supervised">{runtime?.supervised ? "Yes" : "No"}</DrawerRow>
-          <DrawerRow label="Restart Count">
+          </InfoRow>
+          <InfoRow label="Supervised">{runtime?.supervised ? "Yes" : "No"}</InfoRow>
+          <InfoRow label="Restart Count">
             <span className="font-mono">{runtime?.restart_count ?? 0}</span>
-          </DrawerRow>
+          </InfoRow>
           {runtime?.startup_duration_seconds != null && (
-            <DrawerRow label="Last Startup Duration">
+            <InfoRow label="Last Startup Duration">
               <span className="font-mono">{runtime.startup_duration_seconds.toFixed(1)}s</span>
-            </DrawerRow>
+            </InfoRow>
           )}
-          <DrawerRow label="Public Exposure">
+          <InfoRow label="Public Exposure">
             {exposure?.desired_state === "ENABLED" && exposure.targets?.[0]?.public_address ? (
               <div className="inline-flex items-center gap-1.5 flex-wrap justify-end">
                 <StatusBadge status={exposure.aggregate_status} />
@@ -117,8 +142,8 @@ export function ServerDiagnosticsDrawer({
                 </Link>
               </div>
             )}
-          </DrawerRow>
-        </DrawerSection>
+          </InfoRow>
+        </InfoSection>
 
         {runtime?.owner_conflicts && runtime.owner_conflicts.length > 0 && (
           <section className="rounded-xl border border-status-warning-border bg-status-warning-bg p-4 space-y-1.5">
@@ -137,7 +162,7 @@ export function ServerDiagnosticsDrawer({
         )}
 
         {runtime?.validation_chain && runtime.validation_chain.length > 0 && (
-          <DrawerSection title="Validation Chain">
+          <InfoSection title="Validation Chain">
             <div className="pt-1 space-y-1">
               {runtime.validation_chain.map((step, idx) => (
                 <div key={idx} className="font-mono text-[11px] text-text-secondary">
@@ -145,59 +170,59 @@ export function ServerDiagnosticsDrawer({
                 </div>
               ))}
             </div>
-          </DrawerSection>
+          </InfoSection>
         )}
 
-        <DrawerSection title="JVM & Deployment">
-          <DrawerRow label="Memory Heap">
+        <InfoSection title="JVM & Deployment">
+          <InfoRow label="Memory Heap">
             <span className="font-mono">
               {server.min_memory_mb} MB – {server.max_memory_mb} MB
             </span>
-          </DrawerRow>
+          </InfoRow>
           {server.cpu_cores != null && server.cpu_cores > 0 && (
-            <DrawerRow label="CPU Limit">
+            <InfoRow label="CPU Limit">
               <span className="font-mono">{server.cpu_cores} cores</span>
-            </DrawerRow>
+            </InfoRow>
           )}
-          <DrawerRow label="Root Path">
+          <InfoRow label="Java">
+            <span className="font-mono text-[11px]">{runtime?.jvm_command || server.java_args || "—"}</span>
+          </InfoRow>
+          <InfoRow label="Root Path">
             <span className="font-mono">{server.root_path ?? "—"}</span>
-          </DrawerRow>
-          <DrawerRow label="Startup Jar">
+          </InfoRow>
+          <InfoRow label="Startup Jar">
             <span className="font-mono">{server.startup_jar ?? "—"}</span>
-          </DrawerRow>
-          <DrawerRow label="Java Args">
-            <span className="font-mono text-[11px]">{server.java_args || "—"}</span>
-          </DrawerRow>
-        </DrawerSection>
+          </InfoRow>
+        </InfoSection>
 
-        <DrawerSection title="Gameplay Snapshot">
-          <DrawerRow label="Minecraft Version">
+        <InfoSection title="Gameplay Snapshot">
+          <InfoRow label="Minecraft Version">
             <span className="font-mono">{server.minecraft_version}</span>
-          </DrawerRow>
-          <DrawerRow label="Server Type">{server.server_type}</DrawerRow>
-          <DrawerRow label="Gamemode">
+          </InfoRow>
+          <InfoRow label="Server Type">{server.server_type}</InfoRow>
+          <InfoRow label="Gamemode">
             <span className="capitalize">{server.gamemode}</span>
-          </DrawerRow>
-          <DrawerRow label="Difficulty">
+          </InfoRow>
+          <InfoRow label="Difficulty">
             <span className="capitalize">{server.difficulty}</span>
-          </DrawerRow>
-          <DrawerRow label="Max Players">
+          </InfoRow>
+          <InfoRow label="Max Players">
             <span className="font-mono">{server.max_players}</span>
-          </DrawerRow>
-          <DrawerRow label="View / Sim Distance">
+          </InfoRow>
+          <InfoRow label="View / Sim Distance">
             <span className="font-mono">
               {server.view_distance} / {server.simulation_distance} chunks
             </span>
-          </DrawerRow>
-          <DrawerRow label="PvP / Whitelist / Online">
+          </InfoRow>
+          <InfoRow label="PvP / Whitelist / Online">
             <span>
               {server.pvp ? "PvP" : "No PvP"} ·{" "}
               {server.whitelist ? "Whitelisted" : "Open"} ·{" "}
               {server.online_mode ? "Online" : "Offline"}
             </span>
-          </DrawerRow>
-          <DrawerRow label="MOTD">{cleanedMotd}</DrawerRow>
-        </DrawerSection>
+          </InfoRow>
+          <InfoRow label="MOTD">{cleanedMotd}</InfoRow>
+        </InfoSection>
 
         <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-border-subtle">
           <Link
@@ -227,6 +252,6 @@ export function ServerDiagnosticsDrawer({
           </Link>
         </div>
       </div>
-    </SidePanel>
+    </Modal>
   );
 }

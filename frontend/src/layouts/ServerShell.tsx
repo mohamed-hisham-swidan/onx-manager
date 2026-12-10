@@ -275,19 +275,11 @@ export function ServerShell() {
   const { serverId } = useParams<{ serverId: string }>();
   const navigate = useNavigate();
   const sidebarOpen = useUIStore((s) => s.sidebarOpen);
-  const changeVersionOpen = useUIStore((s) => s.changeVersionOpen);
-  const rightPanelCount = useUIStore((s) => s.rightPanelCount);
-  const syncRightPanelSidebarCollapse = useUIStore((s) => s.syncRightPanelSidebarCollapse);
   const setMobileSidebarOpen = useUIStore((s) => s.setMobileSidebarOpen);
   const activeDrawerId = useOperationStore((s) => s.activeDrawerId);
   const closeDrawer = useOperationStore((s) => s.closeDrawer);
   const openDrawer = useOperationStore((s) => s.openDrawer);
   const setOperation = useOperationStore((s) => s.setOperation);
-  const rightPanelOpen = changeVersionOpen || rightPanelCount > 0;
-
-  useEffect(() => {
-    syncRightPanelSidebarCollapse(rightPanelOpen);
-  }, [rightPanelOpen, syncRightPanelSidebarCollapse]);
   const location = useLocation();
   const { copy } = useClipboard();
   const permissions = useFleetPermissions();
@@ -772,7 +764,7 @@ export function ServerShell() {
         tabIndex={-1}
         className={`min-h-[calc(100vh-3.5rem)] pt-14 overflow-y-auto pb-12 transition-all duration-200 outline-hidden flex flex-col flex-1 min-h-0 min-w-0 ${
           sidebarOpen ? "lg:pl-56" : "lg:pl-0"
-        } ${rightPanelOpen ? "lg:pr-[508px] xl:pr-[568px]" : ""}`}
+        }`}
       >
         <div className="@container mx-auto w-full max-w-[1880px] p-4 sm:p-5 lg:px-7 lg:py-5 space-y-3.5 pb-12 flex flex-col flex-1 min-h-0">
           {/* Breadcrumb Navigation */}

@@ -20,7 +20,7 @@ import { ServerConsole } from "@/server_manager/components/ServerConsole";
 import { StartingMonitorBanner } from "@/server_manager/components/StartingMonitorBanner";
 import { ProvisioningProgress } from "@/server_manager/components/ProvisioningProgress";
 import { ServerVitalsRail } from "@/server_manager/components/console/ServerVitalsRail";
-import { ServerDiagnosticsDrawer } from "@/server_manager/components/console/ServerDiagnosticsDrawer";
+import { ServerRuntimeInfoModal } from "@/server_manager/components/console/ServerRuntimeInfoModal";
 import { useServerMetrics } from "@/server_manager/hooks/useServerMetrics";
 import { ApiError, createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
@@ -163,7 +163,7 @@ export function ServerDetailPage() {
 
   const [selectedTemplateId, setSelectedTemplateId] = useState("");
   const [showDestroyConfirm, setShowDestroyConfirm] = useState(false);
-  const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false);
+  const [isRuntimeInfoOpen, setIsRuntimeInfoOpen] = useState(false);
   const [isModpackWizardOpen, setIsModpackWizardOpen] = useState(false);
   const [showVitalsDeck, setShowVitalsDeck] = useState<boolean>(readVitalsOpenPreference);
 
@@ -616,11 +616,11 @@ export function ServerDetailPage() {
           <div className="ml-auto flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              data-testid="open-diagnostics-drawer-btn"
+              data-testid="open-runtime-info-btn"
               onClick={() => {
                 setIsModpackWizardOpen(false);
                 useOperationStore.getState().closeDrawer();
-                setIsDiagnosticsOpen(true);
+                setIsRuntimeInfoOpen(true);
               }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-muted px-2.5 py-1 text-xs font-medium text-text-primary transition-colors hover:border-border-hover hover:bg-surface-hover cursor-pointer"
             >
@@ -641,7 +641,7 @@ export function ServerDetailPage() {
                       : undefined
                 }
                 onClick={() => {
-                  setIsDiagnosticsOpen(false);
+                  setIsRuntimeInfoOpen(false);
                   useOperationStore.getState().closeDrawer();
                   setIsModpackWizardOpen(true);
                 }}
@@ -778,10 +778,10 @@ export function ServerDetailPage() {
                 exposure={exposure}
                 healthStatus={healthStatusQuery.data}
                 canConsole={canConsole}
-                onOpenDiagnostics={() => {
+                onOpenRuntimeInfo={() => {
                   setIsModpackWizardOpen(false);
                   useOperationStore.getState().closeDrawer();
-                  setIsDiagnosticsOpen(true);
+                  setIsRuntimeInfoOpen(true);
                 }}
               />
             </section>
@@ -789,9 +789,9 @@ export function ServerDetailPage() {
         </div>
       </div>
 
-      <ServerDiagnosticsDrawer
-        open={isDiagnosticsOpen}
-        onClose={() => setIsDiagnosticsOpen(false)}
+      <ServerRuntimeInfoModal
+        open={isRuntimeInfoOpen}
+        onClose={() => setIsRuntimeInfoOpen(false)}
         server={server}
         runtime={runtime}
         exposure={exposure}

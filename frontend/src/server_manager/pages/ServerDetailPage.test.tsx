@@ -211,36 +211,39 @@ describe("ServerDetailPage", () => {
     expect(screen.queryByText("Request failed with status 404")).not.toBeInTheDocument();
   });
 
-  it("opens Diagnostics & Runtime Info drawer with server configuration and no Zone ID placeholder", async () => {
+  it("opens Runtime Info as a centered modal with server configuration and no Zone ID placeholder", async () => {
     const user = userEvent.setup();
     renderPage();
-    await user.click(screen.getByTestId("open-diagnostics-drawer-btn"));
+    await user.click(screen.getByTestId("open-runtime-info-btn"));
     expect(
-      screen.getByRole("complementary", { name: "Diagnostics & Runtime Info" }),
+      screen.getByRole("dialog", { name: "Runtime Info" }),
     ).toBeInTheDocument();
-    const drawer = screen.getByTestId("server-diagnostics-drawer");
-    expect(drawer).toBeInTheDocument();
-    expect(drawer).toHaveTextContent("1.20.4");
-    expect(drawer).toHaveTextContent("25565");
-    expect(drawer).toHaveTextContent("Runtime & Process");
-    expect(drawer).toHaveTextContent("Gameplay Snapshot");
-    expect(drawer).not.toHaveTextContent("Zone ID");
-    expect(drawer).not.toHaveTextContent("Coming Soon");
+    const dialog = screen.getByRole("dialog", { name: "Runtime Info" });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
+    const modal = screen.getByTestId("server-runtime-info-modal");
+    expect(modal).toBeInTheDocument();
+    expect(modal).toHaveTextContent("1.20.4");
+    expect(modal).toHaveTextContent("25565");
+    expect(modal).toHaveTextContent("Runtime & Process");
+    expect(modal).toHaveTextContent("Gameplay Snapshot");
+    expect(modal).not.toHaveTextContent("Zone ID");
+    expect(modal).not.toHaveTextContent("Coming Soon");
   });
 
-  it("opens Install Modpack as a complementary side panel and switches cleanly with Diagnostics", async () => {
+  it("opens Install Modpack modal and switches cleanly with Runtime Info", async () => {
     const user = userEvent.setup();
     mockData = { ...mockServer, server_type: "fabric" };
     renderPage();
 
-    await user.click(screen.getByTestId("open-diagnostics-drawer-btn"));
+    await user.click(screen.getByTestId("open-runtime-info-btn"));
     expect(
-      screen.getByRole("complementary", { name: "Diagnostics & Runtime Info" }),
+      screen.getByRole("dialog", { name: "Runtime Info" }),
     ).toBeInTheDocument();
 
     await user.click(screen.getByTestId("detail-open-modpack-wizard-btn"));
     expect(
-      screen.queryByRole("complementary", { name: "Diagnostics & Runtime Info" }),
+      screen.queryByRole("dialog", { name: "Runtime Info" }),
     ).not.toBeInTheDocument();
     expect(
       screen.getByRole("dialog", { name: "Install Modpack" }),
@@ -252,19 +255,19 @@ describe("ServerDetailPage", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("renders a cleaned MOTD inside Diagnostics drawer", async () => {
+  it("renders a cleaned MOTD inside Runtime Info modal", async () => {
     const user = userEvent.setup();
     mockData = { ...mockServer, motd: "\u00a7bWelcome\u00a7r &6to &ethe server" };
     renderPage();
-    await user.click(screen.getByTestId("open-diagnostics-drawer-btn"));
+    await user.click(screen.getByTestId("open-runtime-info-btn"));
     expect(screen.getByText("Welcome to the server")).toBeInTheDocument();
   });
 
-  it("shows a placeholder MOTD when empty inside Diagnostics drawer", async () => {
+  it("shows a placeholder MOTD when empty inside Runtime Info modal", async () => {
     const user = userEvent.setup();
     mockData = { ...mockServer, motd: "" };
     renderPage();
-    await user.click(screen.getByTestId("open-diagnostics-drawer-btn"));
+    await user.click(screen.getByTestId("open-runtime-info-btn"));
     const motdRow = screen.getByText("MOTD").parentElement!;
     expect(motdRow.querySelector("dd")!.textContent).toBe("—");
   });
@@ -489,7 +492,7 @@ describe("ServerDetailPage", () => {
     expect(subscribeChannelsMock).toHaveBeenCalledWith(["metrics:srv-2"]);
   });
 
-  it("filters Docker bridge IP from join address while showing Internal Container IP in Diagnostics drawer", async () => {
+  it("filters Docker bridge IP from join address while showing Internal Container IP in Runtime Info modal", async () => {
     const user = userEvent.setup();
     mockData = {
       ...mockServer,
@@ -500,12 +503,12 @@ describe("ServerDetailPage", () => {
     };
     renderPage();
     expect(screen.getByTestId("vitals-join-address")).toHaveTextContent("localhost:25569");
-    await user.click(screen.getByTestId("open-diagnostics-drawer-btn"));
+    await user.click(screen.getByTestId("open-runtime-info-btn"));
     expect(screen.getByText("Internal Container IP")).toBeInTheDocument();
     expect(screen.getByText("172.17.0.3:25569")).toBeInTheDocument();
   });
 
-  it("renders LAN Host in join address and Diagnostics drawer for host process server", async () => {
+  it("renders LAN Host in join address and Runtime Info modal for host process server", async () => {
     const user = userEvent.setup();
     mockData = {
       ...mockServer,
@@ -516,7 +519,7 @@ describe("ServerDetailPage", () => {
     };
     renderPage();
     expect(screen.getByTestId("vitals-join-address")).toHaveTextContent("192.168.1.253:25565");
-    await user.click(screen.getByTestId("open-diagnostics-drawer-btn"));
+    await user.click(screen.getByTestId("open-runtime-info-btn"));
     expect(screen.getByText("Host")).toBeInTheDocument();
   });
 
@@ -547,7 +550,7 @@ describe("ServerDetailPage", () => {
     expect(screen.getByTestId("detail-open-safe-upgrade-wizard-btn")).toBeInTheDocument();
   });
 
-  it("navigates to Settings Change Version drawer when Change Version is clicked", async () => {
+  it("navigates to Settings Change Version when Change Version is clicked", async () => {
     const user = userEvent.setup();
     renderPage("srv-1");
     const btn = screen.getByTestId("detail-open-safe-upgrade-wizard-btn");

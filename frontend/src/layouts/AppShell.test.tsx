@@ -73,11 +73,9 @@ describe("AppShell", () => {
     expect(innerWrapper.className).toContain("min-h-0");
   });
 
-  it("auto-collapses desktop sidebar and pushes main content when a right panel opens, then restores sidebar on close", () => {
+  it("never reserves right-panel space or collapses the sidebar for centered dialogs", () => {
     useUIStore.setState({
       sidebarOpen: true,
-      sidebarSavedBeforeRightPanel: null,
-      changeVersionOpen: false,
     });
     useOperationStore.setState({ activeDrawerId: null, operations: {} });
 
@@ -85,29 +83,12 @@ describe("AppShell", () => {
     const main = document.getElementById("main-content");
     expect(useUIStore.getState().sidebarOpen).toBe(true);
     expect(main?.className).not.toContain("lg:pr-[508px]");
-
-    // Simulate opening Change Version panel
-    act(() => {
-      useUIStore.getState().setChangeVersionOpen(true);
-    });
-    expect(useUIStore.getState().sidebarOpen).toBe(false);
-    expect(document.getElementById("main-content")?.className).toContain("lg:pr-[508px]");
-    expect(document.getElementById("main-content")?.className).toContain("xl:pr-[568px]");
-
-    // Closing right panel restores sidebarOpen
-    act(() => {
-      useUIStore.getState().setChangeVersionOpen(false);
-    });
-    expect(useUIStore.getState().sidebarOpen).toBe(true);
-    expect(document.getElementById("main-content")?.className).not.toContain("lg:pr-[508px]");
+    expect(main?.className).not.toContain("xl:pr-[568px]");
   });
 
   it("does not self-reference --sidebar-width and keeps workspace unreflowed when OperationDrawer opens", () => {
     useUIStore.setState({
       sidebarOpen: true,
-      sidebarSavedBeforeRightPanel: null,
-      changeVersionOpen: false,
-      rightPanelCount: 0,
     });
     useOperationStore.setState({
       activeDrawerId: null,

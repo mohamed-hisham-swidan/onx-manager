@@ -130,53 +130,16 @@ export function ConfigStep({
           advancedEnabled={advancedEnabled}
         />
 
-        <div>
-          <label className="block text-sm font-medium text-text-secondary mb-1">
-            Server Runtime
-          </label>
-          <div className="grid grid-cols-1 gap-3">
-            <button
-              type="button"
-              data-testid="docker-provider-card"
-              disabled={dockerAvailable === false}
-              onClick={() => onChange({ provider: "docker" })}
-              className={`text-left px-3.5 py-3 rounded-lg border transition-colors cursor-pointer ${
-                dockerAvailable === false
-                  ? "opacity-50 cursor-not-allowed border-border-subtle bg-surface-page/50"
-                  : "border-accent-primary bg-accent-primary/10"
-              }`}
-              title="Runs safely isolated in its own Docker container"
-            >
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-sm text-text-primary">
-                  Docker Container
-                </span>
-                {dockerAvailable === false && (
-                  <span className="text-[10px] bg-status-warning-bg text-status-warning px-1.5 py-0.5 rounded font-medium border border-status-warning/30">
-                    Docker not running
-                  </span>
-                )}
-                {dockerAvailable === true && (
-                  <span className="text-[10px] bg-status-success-bg text-status-success px-1.5 py-0.5 rounded font-medium border border-status-success/30">
-                    Docker ready
-                  </span>
-                )}
-              </div>
-              <div className="text-xs text-text-muted mt-0.5">
-                Runs safely isolated in its own Docker container
-              </div>
-            </button>
+        {dockerAvailable === false && (
+          <div
+            role="alert"
+            data-testid="docker-unavailable-warning"
+            className="rounded-lg border border-status-warning/30 bg-status-warning-bg px-3 py-2 text-xs text-status-warning"
+          >
+            Docker must be running to create and start this server. Start Docker,
+            then refresh this page.
           </div>
-          {dockerAvailable === false && (
-            <div
-              role="alert"
-              className="mt-3 rounded-lg border border-status-warning/30 bg-status-warning-bg px-3 py-2 text-xs text-status-warning"
-            >
-              Docker is required to create and run servers. Start Docker and refresh
-              this page.
-            </div>
-          )}
-        </div>
+        )}
 
         <div className="grid grid-cols-2 gap-4">
           <div>

@@ -27,7 +27,7 @@ export interface ServerVitalsRailProps {
   exposure?: ServerExposureResponse | null;
   healthStatus?: ServerHealthStatusResponse | null;
   canConsole: boolean;
-  onOpenDiagnostics: () => void;
+  onOpenRuntimeInfo: () => void;
 }
 
 function formatDetailedUptime(seconds: number): string {
@@ -161,7 +161,7 @@ export function ServerVitalsRail({
   exposure,
   healthStatus,
   canConsole,
-  onOpenDiagnostics,
+  onOpenRuntimeInfo,
 }: ServerVitalsRailProps) {
   const { copy } = useClipboard();
 
@@ -361,7 +361,7 @@ export function ServerVitalsRail({
           <button
             type="button"
             data-testid="runtime-conflict-alert"
-            onClick={onOpenDiagnostics}
+            onClick={onOpenRuntimeInfo}
             className="w-full flex items-center justify-between gap-2 rounded-lg border border-status-warning-border bg-status-warning-bg px-2.5 py-1.5 text-[11px] font-medium text-status-warning hover:opacity-90 transition-opacity cursor-pointer"
           >
             <span className="flex items-center gap-1.5 truncate">

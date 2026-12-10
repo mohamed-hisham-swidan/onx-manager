@@ -39,10 +39,11 @@ test("launcher.html enforces hardened CSP, has no inline handlers, and accepts s
   assert.match(html, /id="chk-auto-start-local"/);
   assert.match(html, /Start Local Panel automatically/);
   assert.match(html, /Install Local Panel \(one-time setup\)/);
-  // Connection cards must not stretch to equal height: the Local Panel card
-  // keeps its natural compact height beside the taller Remote card.
-  assert.match(html, /\.grid\s*\{[^}]*align-items:\s*start;/);
-  assert.doesNotMatch(html, /\.grid\s*\{[^}]*align-items:\s*stretch;/);
+  // Connection cards stack in one centered column at a shared width, so
+  // neither card leaves an empty void beneath the shorter one.
+  assert.match(html, /\.stack\s*\{[^}]*flex-direction:\s*column;/);
+  assert.match(html, /\.shell\s*\{[^}]*max-width:\s*540px;/);
+  assert.doesNotMatch(html, /class="grid"/);
   assert.doesNotMatch(html, /\bRestart Backend\b/i);
   assert.doesNotMatch(html, /\blocal backend\b/i);
 });

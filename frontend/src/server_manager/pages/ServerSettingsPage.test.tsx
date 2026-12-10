@@ -247,7 +247,7 @@ describe("ServerSettingsPage", () => {
     expect(screen.getByTestId("server-mode-conversion-card")).toBeInTheDocument();
   });
 
-  it("opens Upgrades & Mode and the Change Version drawer from ?tab=lifecycle&action=change-version", async () => {
+  it("opens Upgrades & Mode and the centered Change Version dialog from ?tab=lifecycle&action=change-version", async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     qc.setQueryData(["auth", "me"], {
       user_id: "u1",
@@ -273,6 +273,12 @@ describe("ServerSettingsPage", () => {
     );
 
     expect(await screen.findByTestId("server-settings-tab-lifecycle")).toBeInTheDocument();
-    expect(await screen.findByRole("dialog", { name: "Change Version" })).toBeInTheDocument();
+    const dialog = await screen.findByRole("dialog", { name: "Change Version" });
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(screen.getByTestId("change-version-modal")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("complementary", { name: /change version/i }),
+    ).not.toBeInTheDocument();
   });
 });

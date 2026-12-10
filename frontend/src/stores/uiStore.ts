@@ -121,9 +121,6 @@ export interface UIState {
   accent: AccentColor;
   cornerStyle: CornerStyle;
   sidebarOpen: boolean;
-  sidebarSavedBeforeRightPanel: boolean | null;
-  changeVersionOpen: boolean;
-  rightPanelCount: number;
   mobileSidebarOpen: boolean;
   showFullVpsControls: boolean;
   setTheme: (theme: Theme) => void;
@@ -134,10 +131,6 @@ export interface UIState {
   toggleCornerStyle: () => void;
   setSidebarOpen: (open: boolean) => void;
   toggleSidebar: () => void;
-  setChangeVersionOpen: (open: boolean) => void;
-  acquireRightPanel: () => void;
-  releaseRightPanel: () => void;
-  syncRightPanelSidebarCollapse: (rightPanelOpen: boolean) => void;
   setMobileSidebarOpen: (open: boolean) => void;
   toggleMobileSidebar: () => void;
   setShowFullVpsControls: (show: boolean) => void;
@@ -162,9 +155,6 @@ export const useUIStore = create<UIState>((set) => {
     accent: initialAccent,
     cornerStyle: initialCornerStyle,
     sidebarOpen: true,
-    sidebarSavedBeforeRightPanel: null,
-    changeVersionOpen: false,
-    rightPanelCount: 0,
     mobileSidebarOpen: false,
     showFullVpsControls: initialShowFullVpsControls,
 
@@ -208,37 +198,12 @@ export const useUIStore = create<UIState>((set) => {
         return { cornerStyle: next };
       }),
 
-    setSidebarOpen: (sidebarOpen) => set({ sidebarOpen, sidebarSavedBeforeRightPanel: null }),
+    setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
 
     toggleSidebar: () =>
       set((state) => ({
         sidebarOpen: !state.sidebarOpen,
-        sidebarSavedBeforeRightPanel: null,
       })),
-
-    setChangeVersionOpen: (changeVersionOpen) => set({ changeVersionOpen }),
-
-    acquireRightPanel: () =>
-      set((state) => ({ rightPanelCount: state.rightPanelCount + 1 })),
-
-    releaseRightPanel: () =>
-      set((state) => ({ rightPanelCount: Math.max(0, state.rightPanelCount - 1) })),
-
-    syncRightPanelSidebarCollapse: (rightPanelOpen) =>
-      set((state) => {
-        if (rightPanelOpen) {
-          if (state.sidebarSavedBeforeRightPanel !== null) return state;
-          return {
-            sidebarSavedBeforeRightPanel: state.sidebarOpen,
-            sidebarOpen: false,
-          };
-        }
-        if (state.sidebarSavedBeforeRightPanel === null) return state;
-        return {
-          sidebarOpen: state.sidebarSavedBeforeRightPanel,
-          sidebarSavedBeforeRightPanel: null,
-        };
-      }),
 
     setMobileSidebarOpen: (mobileSidebarOpen) => set({ mobileSidebarOpen }),
 

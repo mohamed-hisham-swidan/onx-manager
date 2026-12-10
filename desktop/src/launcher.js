@@ -1,7 +1,24 @@
 "use strict";
 
+function cleanErrorMessage(message) {
+  if (typeof message !== "string") return message;
+  let cleaned = message.trim();
+  // Strip the Electron IPC wrapper, e.g.
+  // "Error invoking remote method 'desktop:connect-remote': Error: Could not reach ..."
+  cleaned = cleaned.replace(
+    /^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i,
+    "",
+  );
+  cleaned = cleaned.replace(/^Error:\s*/, "");
+  return cleaned;
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { cleanErrorMessage };
+}
+
 (function initLauncher() {
-  const api = window.onxDesktop;
+  const api = typeof window !== "undefined" ? window.onxDesktop : undefined;
   if (!api) return;
 
   const backendDot = document.getElementById("backend-dot");
@@ -113,7 +130,7 @@
 
     if (backend.error) {
       localError.style.display = "block";
-      localError.textContent = backend.error;
+      localError.textContent = cleanErrorMessage(backend.error);
     } else {
       localError.style.display = "none";
       localError.textContent = "";
@@ -123,7 +140,7 @@
   function showRemoteMessage(text, kind) {
     remoteStatus.style.display = "block";
     remoteStatus.className = `alert ${kind || ""}`;
-    remoteStatus.textContent = text;
+    remoteStatus.textContent = cleanErrorMessage(text);
   }
 
   function renderSavedRemotes(remotes) {
@@ -224,7 +241,7 @@
     try {
       await api.connectLocal();
     } catch (err) {
-      const msg = err.message || "Failed to start Local Panel.";
+      const msg = cleanErrorMessage(err.message || "Failed to start Local Panel.");
       if (hasLocalInstall === false && isMissingVenvError(msg)) {
         renderLocalSetupCard(false, currentPlatform);
         localError.style.display = "none";
@@ -245,7 +262,7 @@
         await api.stopLocal();
       } catch (err) {
         localError.style.display = "block";
-        localError.textContent = err.message || "Failed to stop Local Panel.";
+        localError.textContent = cleanErrorMessage(err.message || "Failed to stop Local Panel.");
       } finally {
         btnStopLocal.disabled = false;
       }
@@ -257,7 +274,7 @@
     try {
       await api.restartBackend();
     } catch (err) {
-      const msg = err.message || "Failed to restart Local Panel.";
+      const msg = cleanErrorMessage(err.message || "Failed to restart Local Panel.");
       if (hasLocalInstall === false && isMissingVenvError(msg)) {
         renderLocalSetupCard(false, currentPlatform);
         localError.style.display = "none";

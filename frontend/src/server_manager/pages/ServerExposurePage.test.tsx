@@ -836,7 +836,7 @@ describe("ServerExposurePage", () => {
     expect(navLinks[0]).toHaveAttribute("href", "/servers/srv-123/network");
   });
 
-  it("renders Public Exposure status and Manage link in ServerDetailPage diagnostics drawer", async () => {
+  it("renders Public Exposure status and Manage link in ServerDetailPage Runtime Info modal", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -861,8 +861,8 @@ describe("ServerExposurePage", () => {
 
     renderServerExposurePage("/servers/srv-123/console");
 
-    // Open Runtime & Server Info diagnostics drawer
-    const diagnosticsBtn = await screen.findByTestId("open-diagnostics-drawer-btn");
+    // Open Runtime Info modal
+    const diagnosticsBtn = await screen.findByTestId("open-runtime-info-btn");
     fireEvent.click(diagnosticsBtn);
 
     expect(await screen.findByText("Public Exposure")).toBeInTheDocument();
