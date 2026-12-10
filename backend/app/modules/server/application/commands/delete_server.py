@@ -1,7 +1,8 @@
 import asyncio
 import contextlib
 import logging
-from typing import Any
+from pathlib import Path
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -45,6 +46,8 @@ DESTROY_TIMEOUT_SECONDS: float = 10.0
 class DeleteServerCommand(Command):
     idempotency_key: IdempotencyKey = Field(default_factory=IdempotencyKey)
     server_id: str
+    backup_disposition: Literal["archive", "delete"] | None = None
+    template_disposition: Literal["archive", "delete"] | None = None
 
 
 class DeleteServerHandler(CommandHandler[DeleteServerCommand]):
@@ -274,6 +277,12 @@ class DeleteServerHandler(CommandHandler[DeleteServerCommand]):
 
             await cleanup_server_materializations(sid, self._event_bus)
 
+        await _cleanup_deleted_server_host_state(
+            sid,
+            backup_disposition=command.backup_disposition,
+            template_disposition=command.template_disposition,
+        )
+
         if server_dir:
             try:
                 assert_inside_root(server_dir, AppSettings().servers_data_dir)
@@ -310,6 +319,94 @@ class DeleteServerHandler(CommandHandler[DeleteServerCommand]):
                 )
 
         return CommandResult(success=True, data={"server_id": command.server_id})
+
+
+async def _cleanup_deleted_server_host_state(
+    server_id: str,
+    *,
+    backup_disposition: Literal["archive", "delete"] | None = None,
+    template_disposition: Literal["archive", "delete"] | None = None,
+) -> None:
+    """Remove a deleted server's host-state data, then reclaim caches.
+
+    Backups and saved world snapshots are removed only when the caller
+    explicitly chose ``delete`` for them; otherwise they are preserved.
+    Failures are logged and swallowed so cleanup never fails a deletion
+    that has already been committed.
+    """
+    try:
+        from app.core.host_state import ensure_host_state_layout
+        from app.core.persistence.db import database
+        from app.modules.server.infrastructure.models import ServerModel
+        from app.modules.versioning.infrastructure.lec_store import LecStore
+
+        settings = AppSettings()
+        layout = ensure_host_state_layout(settings)
+        store = LecStore(layout, settings=settings)
+
+        await asyncio.to_thread(store.remove_host_state_server_dirs, server_id)
+
+        if template_disposition == "delete":
+            assert layout.data_templates is not None
+            await asyncio.to_thread(
+                store.remove_server_subdir, layout.data_templates, server_id
+            )
+
+        if backup_disposition == "delete":
+            backup_root = Path(settings.backup_storage_path) / "tier1"
+            await asyncio.to_thread(store.remove_server_subdir, backup_root, server_id)
+            if database._session_factory is not None:
+                from sqlalchemy import delete
+
+                from app.modules.backup.infrastructure.models import BackupJobModel
+
+                async with database.session_factory() as session:
+                    await session.execute(
+                        delete(BackupJobModel).where(
+                            BackupJobModel.server_id == server_id
+                        )
+                    )
+                    await session.commit()
+
+        if database._session_factory is None:
+            return
+        async with database.session_factory() as session:
+            from sqlalchemy import select
+
+            result = await session.execute(
+                select(
+                    ServerModel.id,
+                    ServerModel.name,
+                    ServerModel.root_path,
+                    ServerModel.working_directory,
+                )
+            )
+            live_servers = [
+                (
+                    str(server_id_value),
+                    str(name),
+                    str(Path(root) / (workdir or "."))
+                    if root
+                    else None,
+                )
+                for server_id_value, name, root, workdir in result.all()
+            ]
+            await store.gc_unused_caches(
+                min_age_days=0,
+                session=session,
+                settings=settings,
+                scope="all",
+                live_servers=live_servers,
+                live_server_ids=[sid for sid, _name, _root in live_servers],
+                purge_orphans=True,
+            )
+            await session.commit()
+    except Exception as exc:
+        logger.warning(
+            "Host-state cleanup after deleting server %s failed (continuing): %s",
+            server_id,
+            exc,
+        )
 
 
 async def _teardown_server_exposures(server_id: str) -> None:

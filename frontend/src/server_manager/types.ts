@@ -1360,6 +1360,8 @@ export interface CurseForgeIntegrationStatusResponse {
   hint: string | null;
 }
 
+export type LecReferenceStatus = "in_use" | "orphaned" | "unused";
+
 export interface LecEntryResponse {
   lec_key: string;
   loader_id: string;
@@ -1375,12 +1377,16 @@ export interface LecEntryResponse {
   last_used_at: string | null;
   updated_at: string | null;
   used_by: { server_id: string; name: string }[];
+  reference_status?: LecReferenceStatus;
+  orphan_server_ids?: string[];
 }
 
 export interface CacheUsageResponse {
   loader_bytes: number;
   modpack_bytes: number;
   modpack_file_count: number;
+  orphaned_server_count?: number;
+  orphaned_bytes?: number;
 }
 
 export interface LecPrewarmRequest {
@@ -1407,12 +1413,14 @@ export interface LecGcRequest {
   scope?: "all" | "loaders" | "modpacks";
   lec_key?: string;
   confirm_in_use?: boolean;
+  purge_orphans?: boolean;
 }
 
 export interface LecGcResponse {
   pruned_lec_keys: string[];
   pruned_cas_digests: string[];
   freed_bytes: number;
+  pruned_orphan_server_ids?: string[];
 }
 
 export interface ServerP55SettingsUpdateRequest {

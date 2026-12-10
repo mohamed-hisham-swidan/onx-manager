@@ -37,6 +37,7 @@ export function CleanCacheModal({ open, onClose, onSuccess }: CleanCacheModalPro
   const queryClient = useQueryClient();
 
   const [minAgeInput, setMinAgeInput] = useState("7");
+  const [purgeOrphans, setPurgeOrphans] = useState(false);
   const [isPending, setIsPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -63,7 +64,11 @@ export function CleanCacheModal({ open, onClose, onSuccess }: CleanCacheModalPro
     setIsPending(true);
     setError(null);
     try {
-      const result = await api.gcLecEntries({ min_age_days: minAgeDays, scope: "loaders" });
+      const result = await api.gcLecEntries({
+        min_age_days: purgeOrphans ? 0 : minAgeDays,
+        scope: purgeOrphans ? "all" : "loaders",
+        purge_orphans: purgeOrphans,
+      });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.p55.lecEntries() }),
         queryClient.invalidateQueries({ queryKey: queryKeys.p55.cacheUsage() }),
@@ -114,6 +119,20 @@ export function CleanCacheModal({ open, onClose, onSuccess }: CleanCacheModalPro
           />
           <span>days.</span>
         </div>
+
+        <label className="flex items-start gap-2 text-sm text-text-secondary">
+          <input
+            type="checkbox"
+            className="onx-checkbox mt-0.5"
+            checked={purgeOrphans}
+            disabled={isPending}
+            onChange={(e) => setPurgeOrphans(e.target.checked)}
+          />
+          <span>
+            Also clean orphaned data from deleted servers. Live servers and backups keep the
+            data they reference.
+          </span>
+        </label>
 
         <div className="flex justify-end gap-2 pt-2 border-t border-border-subtle">
           <Button type="button" variant="outline" size="sm" disabled={isPending} onClick={handleClose}>

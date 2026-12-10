@@ -757,10 +757,10 @@ Prefix `/api/v1/lec`.
 
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
-| `GET` | `/api/v1/lec/entries` | `settings:read` | — | `200 list[dict]` | List cached loaders; `used_by` includes the IDs and names of servers whose live lock or current branches reference each loader |
-| `GET` | `/api/v1/lec/usage` | `settings:read` | — | `200 dict` | Files on disk: `loader_bytes`, `modpack_bytes`, and `modpack_file_count` |
+| `GET` | `/api/v1/lec/entries` | `settings:read` | — | `200 list[dict]` | List cached loaders; `used_by` includes the IDs and names of servers whose live lock or current branches reference each loader. `reference_status` is `in_use`, `orphaned` (referenced only by leftover host data from a deleted server), or `unused`; `orphan_server_ids` lists the deleted-server IDs for orphaned entries |
+| `GET` | `/api/v1/lec/usage` | `settings:read` | — | `200 dict` | Files on disk: `loader_bytes`, `modpack_bytes`, `modpack_file_count`, `orphaned_server_count`, and `orphaned_bytes` (leftover per-server host data for deleted servers) |
 | `POST` | `/api/v1/lec/prewarm` | `settings:write` | `dict` | `200 dict` | Prewarm loader environment cache |
-| `POST` | `/api/v1/lec/gc` | `settings:write` | `scope`, `min_age_days`, optional `lec_key` and `confirm_in_use` | `200 dict` | Clean both caches (`all`), only `loaders`, or only `modpacks`. A referenced loader can be removed only by key with explicit confirmation; deployed files are not changed. |
+| `POST` | `/api/v1/lec/gc` | `settings:write` | `scope`, `min_age_days`, optional `lec_key`, `confirm_in_use`, and `purge_orphans` | `200 dict` | Clean both caches (`all`), only `loaders`, or only `modpacks`. A loader in use by a live server can be removed only by key with explicit confirmation; an orphaned loader can be removed by key without that confirmation. With `purge_orphans`, leftover per-server host data for deleted servers is removed first, then newly unreferenced loaders and files are pruned; live servers and local snapshots keep the data they reference. Deployed files are not changed. |
 
 Modpack cache cleanup excludes files referenced by server lockfiles, reachable Git history, and local snapshots. It also keeps files less than seven days old and files with other hard links. Cleanup is blocked while an operation is active.
 

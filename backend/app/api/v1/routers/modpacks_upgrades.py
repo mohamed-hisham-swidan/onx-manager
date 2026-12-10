@@ -2503,7 +2503,9 @@ async def list_lec_entries(
             )
             for row in servers
         ]
-    users_by_key = await asyncio.to_thread(lec_store.loader_users, server_rows)
+    classification = await asyncio.to_thread(
+        lec_store.classify_lec_references, server_rows
+    )
 
     entries: dict[str, LecEntryResponse] = {}
     for row in rows:
@@ -2549,9 +2551,11 @@ async def list_lec_entries(
             updated_at=None,
         )
 
-    for key, servers_for_key in users_by_key.items():
-        if key in entries:
-            entries[key].used_by = [CachedLoaderServer(**server) for server in servers_for_key]
+    for key, entry in entries.items():
+        info = classification.info_for(key)
+        entry.used_by = [CachedLoaderServer(**server) for server in info.used_by]
+        entry.reference_status = info.status
+        entry.orphan_server_ids = list(info.orphan_server_ids)
     return [entries[k] for k in sorted(entries)]
 
 
@@ -2563,10 +2567,18 @@ async def get_cache_usage(
     loader_bytes, modpack_bytes, modpack_file_count = await asyncio.to_thread(
         lec_store.cache_usage
     )
+    async with database.session_factory() as session:
+        live_result = await session.execute(select(ServerModel.id))
+        live_server_ids = [str(row[0]) for row in live_result.all()]
+    orphaned_server_count, orphaned_bytes, _orphan_ids = await asyncio.to_thread(
+        lec_store.orphaned_host_state_summary, live_server_ids
+    )
     return CacheUsageResponse(
         loader_bytes=loader_bytes,
         modpack_bytes=modpack_bytes,
         modpack_file_count=modpack_file_count,
+        orphaned_server_count=orphaned_server_count,
+        orphaned_bytes=orphaned_bytes,
     )
 
 
@@ -2696,24 +2708,41 @@ async def gc_lec_cache(
         )
         if active_operation is not None:
             raise ConflictError("Wait for active operations to finish before cleaning caches.")
-        roots = await session.execute(
-            select(ServerModel.root_path, ServerModel.working_directory)
-            .where(ServerModel.root_path.is_not(None))
+        servers_result = await session.execute(
+            select(
+                ServerModel.id,
+                ServerModel.name,
+                ServerModel.root_path,
+                ServerModel.working_directory,
+            )
         )
+        live_servers = [
+            (
+                str(server_id),
+                str(name),
+                str(Path(root) / (workdir or "."))
+                if root
+                else None,
+            )
+            for server_id, name, root, workdir in servers_result.all()
+        ]
         report = await lec_store.gc_unused_caches(
-            min_age_days=0 if req.lec_key else req.min_age_days,
+            min_age_days=0 if (req.lec_key or req.purge_orphans) else req.min_age_days,
             session=session,
             settings=AppSettings(),
             scope=req.scope,
             lec_key=req.lec_key,
             confirm_in_use=req.confirm_in_use,
-            server_roots=[str(Path(root) / (workdir or ".")) for root, workdir in roots if root],
+            live_servers=live_servers,
+            live_server_ids=[sid for sid, _name, _root in live_servers],
+            purge_orphans=req.purge_orphans,
         )
         await session.commit()
     return LecGcResponse(
         pruned_lec_keys=list(report.pruned_lec_keys),
         pruned_cas_digests=list(report.pruned_cas_digests),
         freed_bytes=int(report.freed_bytes),
+        pruned_orphan_server_ids=list(report.pruned_orphan_server_ids),
     )
 
 

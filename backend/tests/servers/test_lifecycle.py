@@ -655,6 +655,129 @@ class TestLifecycleLocksAndHandlers:
             ).success is True
         assert task.cancelled() or task.done()
 
+    async def test_delete_server_cascades_host_state_and_frees_dead_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.core.host_state import ensure_host_state_layout
+        from app.modules.versioning.domain.lockfile import (
+            EnvServer,
+            LecRef,
+            LoaderRef,
+            LockfileFile,
+            LockfileV21,
+            Origin,
+            dump_lockfile,
+        )
+        from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
+        from app.modules.versioning.infrastructure.lec_store import LecStore
+
+        monkeypatch.setenv("ONX_HOST_STATE_DIR", str(tmp_path / "host-state"))
+        monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(tmp_path / "servers"))
+        monkeypatch.setenv("ONX_BACKUP_STORAGE_PATH", str(tmp_path / "backups"))
+
+        ev = EventBus()
+        dead_sid = "srv-del-host"
+        live_sid = "srv-keep-host"
+        await _seed_runtime_server(dead_sid, status=ServerStatus.STOPPED, port=25661)
+        await _seed_runtime_server(live_sid, status=ServerStatus.STOPPED, port=25662)
+
+        settings = AppSettings()
+        layout = ensure_host_state_layout(settings)
+        store = LecStore(layout, settings=settings)
+        cas = ArtifactCas(layout.cas)
+
+        dead_key = "paper/1.21.1/100"
+        live_key = "paper/1.21.1/101"
+        dead_digest = cas.put_bytes(b"dead-mod")
+        live_digest = cas.put_bytes(b"live-mod")
+        async with database.session_factory() as session:
+            for key in (dead_key, live_key):
+                staging = store.create_staging_dir(key)
+                cache_dir = staging / "cache"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                (cache_dir / "paper.jar").write_bytes(b"p")
+                await store.publish_staged_entry(
+                    staging, key, java_major=21, session=session
+                )
+            await session.commit()
+
+        def _lock(key: str, digest: bytes | str) -> bytes:
+            return dump_lockfile(
+                LockfileV21(
+                    format=2,
+                    mc="1.21.1",
+                    loader=LoaderRef(id="paper", version=key.rsplit("/", 1)[-1]),
+                    base_overrides={},
+                    files=(
+                        LockfileFile(
+                            path="mods/mod.jar",
+                            sha256=str(digest),
+                            size=8,
+                            optional=False,
+                            env_server=EnvServer.REQUIRED,
+                            origin=Origin.PAPERMC,
+                        ),
+                    ),
+                    lec=LecRef(key=key),
+                )
+            )
+
+        for sid, key, digest in (
+            (dead_sid, dead_key, dead_digest),
+            (live_sid, live_key, live_digest),
+        ):
+            meta_dir = layout.server_meta_dir(sid)
+            meta_dir.mkdir(parents=True, exist_ok=True)
+            (meta_dir / "onx-jars.lock.json").write_bytes(_lock(key, digest))
+
+        for subdir in (layout.repos, layout.journal, layout.class_c_vault, layout.quarantine):
+            per_server = subdir / dead_sid
+            per_server.mkdir(parents=True, exist_ok=True)
+            (per_server / "marker.txt").write_text("dead", encoding="utf-8")
+        live_repos = layout.repos / live_sid
+        live_repos.mkdir(parents=True, exist_ok=True)
+        (live_repos / "marker.txt").write_text("live", encoding="utf-8")
+
+        template_dir = layout.data_templates_dir(dead_sid) / "tpl-1"
+        template_dir.mkdir(parents=True, exist_ok=True)
+        (template_dir / "world.txt").write_text("kept", encoding="utf-8")
+        backup_dir = Path(settings.backup_storage_path) / "tier1" / dead_sid / "b1"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        (backup_dir / "marker.txt").write_text("kept", encoding="utf-8")
+
+        mock_factory = MagicMock(
+            get=MagicMock(
+                return_value=MagicMock(
+                    status=AsyncMock(return_value=ServerRuntimeStatus.STOPPED),
+                    destroy=AsyncMock(),
+                )
+            )
+        )
+        result = await DeleteServerHandler(ev, provider_factory=mock_factory).handle(
+            DeleteServerCommand(
+                server_id=dead_sid,
+                backup_disposition="archive",
+                template_disposition="archive",
+            )
+        )
+        assert result.success is True, result.error
+
+        for subdir in (
+            layout.repos,
+            layout.server_meta,
+            layout.journal,
+            layout.class_c_vault,
+            layout.quarantine,
+        ):
+            assert not (subdir / dead_sid).exists()
+        assert template_dir.is_dir()
+        assert backup_dir.is_dir()
+        assert not store.entry_dir(dead_key).exists()
+        assert not cas.has(dead_digest)
+        assert store.is_ready(live_key)
+        assert cas.has(live_digest)
+        assert (live_repos / "marker.txt").is_file()
+
     async def test_supervisor_stale_deadline_cleanup_and_query_update(self) -> None:
         RuntimeSupervisor._instances.clear()
         srv = Server.create(

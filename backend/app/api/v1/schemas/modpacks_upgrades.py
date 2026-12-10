@@ -66,12 +66,16 @@ class LecEntryResponse(BaseResponse):
     last_used_at: datetime | None = None
     updated_at: datetime | None = None
     used_by: list[CachedLoaderServer] = Field(default_factory=list)
+    reference_status: Literal["in_use", "orphaned", "unused"] = "unused"
+    orphan_server_ids: list[str] = Field(default_factory=list)
 
 
 class CacheUsageResponse(BaseResponse):
     loader_bytes: int
     modpack_bytes: int
     modpack_file_count: int
+    orphaned_server_count: int = 0
+    orphaned_bytes: int = 0
 
 
 class LecPrewarmRequest(BaseModel):
@@ -131,12 +135,14 @@ class LecGcRequest(BaseModel):
     scope: Literal["all", "loaders", "modpacks"] = "all"
     lec_key: str | None = Field(default=None, min_length=3, max_length=256)
     confirm_in_use: bool = Field(default=False, strict=True)
+    purge_orphans: bool = Field(default=False, strict=True)
 
 
 class LecGcResponse(BaseResponse):
     pruned_lec_keys: list[str]
     pruned_cas_digests: list[str]
     freed_bytes: int
+    pruned_orphan_server_ids: list[str] = Field(default_factory=list)
 
 
 class ServerP55SettingsUpdateRequest(BaseModel):

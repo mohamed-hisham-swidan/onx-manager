@@ -2894,6 +2894,219 @@ class TestLecStoreAndBuilder:
             assert await session.get(LoaderEnvCacheEntryModel, "forge/1.20.1/47.4.23") is None
             assert await session.get(LoaderEnvCacheEntryModel, "paper/1.21.1/100") is not None
 
+    async def _seed_orphan_cache_scenario(self, tmp_path: Path) -> Any:
+        settings = _make_settings(
+            tmp_path, backup_storage_path=str(tmp_path / "backups")
+        )
+        layout = ensure_host_state_layout(settings)
+        store = LecStore(layout, settings=settings)
+        cas = ArtifactCas(layout.cas)
+        now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+        old_time = now - timedelta(days=8)
+
+        digests = {
+            "live": cas.put_bytes(b"live-jar"),
+            "orphan": cas.put_bytes(b"orphan-jar"),
+            "tier1": cas.put_bytes(b"tier1-jar"),
+            "unused": cas.put_bytes(b"unused-jar"),
+        }
+        for digest in digests.values():
+            epoch = old_time.timestamp()
+            os.utime(cas.blob_path(digest), (epoch, epoch))
+
+        keys = {
+            "live": "paper/1.21.1/100",
+            "orphan": "fabric/1.21.1/0.16.10/1.0.1",
+            "unused": "forge/1.20.1/47.4.23",
+        }
+        payloads: dict[str, dict[str, bytes]] = {
+            keys["live"]: {"cache/paper.jar": b"p"},
+            keys["orphan"]: {"libraries/fabric.jar": b"f"},
+            keys["unused"]: {
+                "libraries/net/minecraftforge/forge/1.20.1-47.4.23/unix_args.txt": b"-cp b\n"
+            },
+        }
+        async with database.session_factory() as session:
+            for key, files in payloads.items():
+                staging = store.create_staging_dir(key)
+                for relpath, data in files.items():
+                    _write_file(staging / relpath, data)
+                await store.publish_staged_entry(
+                    staging, key, java_major=21, session=session, completed_at=old_time
+                )
+            await session.commit()
+
+        def _lock(lec_key: str, loader_id: str, version: str, digest: str) -> bytes:
+            return dump_lockfile(
+                LockfileV21(
+                    format=2,
+                    mc="1.21.1",
+                    loader=LoaderRef(id=loader_id, version=version),
+                    base_overrides={},
+                    files=(
+                        LockfileFile(
+                            path="mods/mod.jar",
+                            sha256=digest,
+                            size=4,
+                            optional=False,
+                            env_server=EnvServer.REQUIRED,
+                            origin=Origin.MODRINTH,
+                        ),
+                    ),
+                    lec=LecRef(key=lec_key),
+                )
+            )
+
+        _write_file(
+            layout.server_meta / "srv-live" / "onx-jars.lock.json",
+            _lock(keys["live"], "paper", "100", digests["live"]),
+        )
+        _write_file(
+            layout.server_meta / "srv-gone" / "onx-jars.lock.json",
+            _lock(keys["orphan"], "fabric", "0.16.10", digests["orphan"]),
+        )
+        _write_file(layout.repos / "srv-live" / "marker.txt", b"live")
+        for subdir in (
+            layout.repos,
+            layout.journal,
+            layout.class_c_vault,
+            layout.quarantine,
+        ):
+            _write_file(subdir / "srv-gone" / "marker.txt", b"orphan")
+
+        tier1_dir = (
+            Path(settings.backup_storage_path) / "tier1" / "srv-gone" / "backup-1"
+        )
+        _write_file(
+            tier1_dir / ".onx-complete.json",
+            json.dumps(
+                {
+                    "tier": "tier_1",
+                    "backup_id": "backup-1",
+                    "cas_digests": [digests["tier1"]],
+                }
+            ).encode("utf-8"),
+        )
+
+        return SimpleNamespace(
+            settings=settings,
+            layout=layout,
+            store=store,
+            cas=cas,
+            digests=digests,
+            keys=keys,
+            now=now,
+            tier1_dir=tier1_dir,
+            live_servers=[("srv-live", "Live", None)],
+        )
+
+    @pytest.mark.asyncio
+    async def test_classify_lec_references_and_orphan_single_delete(
+        self, tmp_path: Path
+    ) -> None:
+        sc = await self._seed_orphan_cache_scenario(tmp_path)
+        store = sc.store
+
+        classification = store.classify_lec_references(
+            sc.live_servers, settings=sc.settings, include_cas=True
+        )
+        live_info = classification.info_for(sc.keys["live"])
+        assert live_info.status == "in_use"
+        assert live_info.used_by == ({"server_id": "srv-live", "name": "Live"},)
+        orphan_info = classification.info_for(sc.keys["orphan"])
+        assert orphan_info.status == "orphaned"
+        assert orphan_info.orphan_server_ids == ("srv-gone",)
+        assert orphan_info.used_by == ()
+        assert classification.info_for(sc.keys["unused"]).status == "unused"
+
+        count, orphaned_bytes, orphan_ids = store.orphaned_host_state_summary(["srv-live"])
+        assert count == 1
+        assert orphan_ids == ("srv-gone",)
+        assert orphaned_bytes > 0
+
+        async with database.session_factory() as session:
+            report = await store.gc_unused_caches(
+                session=session,
+                settings=sc.settings,
+                now=sc.now,
+                live_servers=sc.live_servers,
+            )
+            await session.commit()
+            assert report.pruned_lec_keys == (sc.keys["unused"],)
+            assert report.pruned_cas_digests == (sc.digests["unused"],)
+            assert store.is_ready(sc.keys["orphan"])
+            assert sc.cas.blob_path(sc.digests["orphan"]).is_file()
+            assert sc.cas.blob_path(sc.digests["tier1"]).is_file()
+
+            with pytest.raises(ConflictError):
+                await store.gc_unused_caches(
+                    session=session,
+                    settings=sc.settings,
+                    now=sc.now,
+                    lec_key=sc.keys["live"],
+                    live_servers=sc.live_servers,
+                )
+
+            deleted = await store.gc_unused_caches(
+                session=session,
+                settings=sc.settings,
+                now=sc.now,
+                lec_key=sc.keys["orphan"],
+                live_servers=sc.live_servers,
+            )
+            await session.commit()
+            assert deleted.pruned_lec_keys == (sc.keys["orphan"],)
+            assert not store.entry_dir(sc.keys["orphan"]).exists()
+
+            confirmed = await store.gc_unused_caches(
+                session=session,
+                settings=sc.settings,
+                now=sc.now,
+                lec_key=sc.keys["live"],
+                confirm_in_use=True,
+                live_servers=sc.live_servers,
+            )
+            await session.commit()
+            assert confirmed.pruned_lec_keys == (sc.keys["live"],)
+
+    @pytest.mark.asyncio
+    async def test_purge_orphans_removes_host_state_and_dead_blobs(
+        self, tmp_path: Path
+    ) -> None:
+        sc = await self._seed_orphan_cache_scenario(tmp_path)
+        store = sc.store
+
+        async with database.session_factory() as session:
+            report = await store.gc_unused_caches(
+                session=session,
+                settings=sc.settings,
+                now=sc.now,
+                live_servers=sc.live_servers,
+                purge_orphans=True,
+            )
+            await session.commit()
+
+        assert report.pruned_orphan_server_ids == ("srv-gone",)
+        layout = sc.layout
+        for subdir in (
+            layout.repos,
+            layout.server_meta,
+            layout.journal,
+            layout.class_c_vault,
+            layout.quarantine,
+        ):
+            assert not (subdir / "srv-gone").exists()
+        assert (layout.server_meta / "srv-live" / "onx-jars.lock.json").is_file()
+        assert (layout.repos / "srv-live" / "marker.txt").is_file()
+        assert sc.tier1_dir.is_dir()
+        assert store.is_ready(sc.keys["live"])
+        assert not store.entry_dir(sc.keys["orphan"]).exists()
+        assert not store.entry_dir(sc.keys["unused"]).exists()
+        assert sc.cas.blob_path(sc.digests["live"]).is_file()
+        assert sc.cas.blob_path(sc.digests["tier1"]).is_file()
+        assert not sc.cas.blob_path(sc.digests["orphan"]).exists()
+        assert not sc.cas.blob_path(sc.digests["unused"]).exists()
+
 
 # ===========================================================================
 # 5. NBT Reader, MC SLP, 5-Check Health Gate v2 & Terminal Sync
@@ -7683,11 +7896,15 @@ class TestModpackUpgradeApi:
         entry = next(item for item in entries.json() if item["lec_key"] == loader)
         assert entry["used_by"][0]["server_id"] == SIMPLE_SERVER_ID
         assert entry["used_by"][0]["name"]
+        assert entry["reference_status"] == "in_use"
+        assert entry["orphan_server_ids"] == []
         usage = await api.client.get("/api/v1/lec/usage", headers=api.headers)
         assert usage.status_code == 200, usage.text
         assert usage.json()["loader_bytes"] > 0
         assert usage.json()["modpack_file_count"] == 2
         assert usage.json()["modpack_bytes"] == len(b"referenced modunreferenced mod")
+        assert usage.json()["orphaned_server_count"] == 0
+        assert usage.json()["orphaned_bytes"] == 0
 
         cleanup = await api.client.post(
             "/api/v1/lec/gc", json={"scope": "modpacks"}, headers=api.headers
@@ -7700,12 +7917,53 @@ class TestModpackUpgradeApi:
         deletion = {"scope": "loaders", "lec_key": loader}
         blocked = await api.client.post("/api/v1/lec/gc", json=deletion, headers=api.headers)
         assert blocked.status_code == 409, blocked.text
-        removed = await api.client.post(
-            "/api/v1/lec/gc", json={**deletion, "confirm_in_use": True}, headers=api.headers
+
+        # Move the only reference to leftover host data for a deleted server:
+        # listing and deletion must now agree that the loader is orphaned.
+        orphan_lock = LockfileV21(
+            format=2,
+            mc="1.20.4",
+            loader=LoaderRef(id="fabric", version="0.16.0"),
+            lec=LecRef(key=loader),
+            base_overrides={},
+            files=(LockfileFile(
+                path="mods/mod.jar",
+                sha256=keep,
+                size=len(b"referenced mod"),
+                optional=False,
+                env_server=EnvServer.REQUIRED,
+                origin=Origin.MODRINTH,
+            ),),
         )
+        _write_file(
+            api.layout.server_meta / "srv-gone" / "onx-jars.lock.json",
+            dump_lockfile(orphan_lock),
+        )
+        (api.layout.server_meta_dir(SIMPLE_SERVER_ID) / "onx-jars.lock.json").unlink()
+
+        entries = await api.client.get("/api/v1/lec/entries", headers=api.headers)
+        entry = next(item for item in entries.json() if item["lec_key"] == loader)
+        assert entry["used_by"] == []
+        assert entry["reference_status"] == "orphaned"
+        assert entry["orphan_server_ids"] == ["srv-gone"]
+        usage = await api.client.get("/api/v1/lec/usage", headers=api.headers)
+        assert usage.json()["orphaned_server_count"] >= 1
+        assert usage.json()["orphaned_bytes"] > 0
+
+        removed = await api.client.post("/api/v1/lec/gc", json=deletion, headers=api.headers)
         assert removed.status_code == 200, removed.text
         assert removed.json()["pruned_lec_keys"] == [loader]
         assert api.cas.has(keep)
+
+        swept = await api.client.post(
+            "/api/v1/lec/gc",
+            json={"scope": "all", "min_age_days": 0, "purge_orphans": True},
+            headers=api.headers,
+        )
+        assert swept.status_code == 200, swept.text
+        assert "srv-gone" in swept.json()["pruned_orphan_server_ids"]
+        assert not (api.layout.server_meta / "srv-gone").exists()
+        assert not api.cas.has(keep)
 
     @pytest.mark.asyncio
     async def test_p55_rbac_unauthenticated_and_activity_log_zero_secret_leakage(

@@ -16,6 +16,7 @@ import type {
   LecGcResponse,
   LecEntryResponse,
   LecPrewarmResponse,
+  LecReferenceStatus,
 } from "@/server_manager/types";
 import { useSettingsPermissions } from "./settingsModel";
 import { PreWarmCacheModal } from "./PreWarmCacheModal";
@@ -37,6 +38,14 @@ function formatBytes(bytes: number): string {
 function errorMessage(error: unknown): string {
   if (error instanceof ApiError) return error.message;
   return error instanceof Error ? error.message : "Action failed";
+}
+
+function referenceStatus(entry: LecEntryResponse): LecReferenceStatus {
+  if (entry.reference_status === "in_use" || entry.reference_status === "orphaned") {
+    return entry.reference_status;
+  }
+  if (entry.reference_status === "unused") return "unused";
+  return entry.used_by.length > 0 ? "in_use" : "unused";
 }
 
 function StatusPill({
@@ -226,18 +235,27 @@ function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
     enabled: hasLecApi,
   });
 
+  const usageQuery = useQuery({
+    queryKey: queryKeys.p55.cacheUsage(),
+    queryFn: async () => api.getCacheUsage?.(),
+    enabled: typeof api.getCacheUsage === "function",
+  });
+  const orphanedCount = usageQuery.data?.orphaned_server_count ?? 0;
+  const orphanedBytes = usageQuery.data?.orphaned_bytes ?? 0;
+
   const [prewarmOpen, setPrewarmOpen] = useState(false);
   const [cleanOpen, setCleanOpen] = useState(false);
+  const [orphanCleanOpen, setOrphanCleanOpen] = useState(false);
   const [lastPrewarmOpId, setLastPrewarmOpId] = useState<string | null>(null);
   const [lastGcSummary, setLastGcSummary] = useState<string | null>(null);
-  const [inUseEntry, setInUseEntry] = useState<LecEntryResponse | null>(null);
+  const [pendingDeleteEntry, setPendingDeleteEntry] = useState<LecEntryResponse | null>(null);
   const removeEntry = useMutation({
     mutationFn: ({ entry, confirmed }: { entry: LecEntryResponse; confirmed: boolean }) =>
       api.gcLecEntries({
         scope: "loaders", min_age_days: 0, lec_key: entry.lec_key, confirm_in_use: confirmed,
       }),
     onSuccess: async (result) => {
-      setInUseEntry(null);
+      setPendingDeleteEntry(null);
       handleGcSuccess(result);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.p55.lecEntries() }),
@@ -247,6 +265,21 @@ function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
     onError: (error) => {
       toast("error", "Could not delete cached loader", errorMessage(error));
       void queryClient.invalidateQueries({ queryKey: queryKeys.p55.lecEntries() });
+    },
+  });
+  const purgeOrphans = useMutation({
+    mutationFn: () =>
+      api.gcLecEntries({ scope: "all", min_age_days: 0, purge_orphans: true }),
+    onSuccess: async (result) => {
+      setOrphanCleanOpen(false);
+      handleGcSuccess(result);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.p55.lecEntries() }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.p55.cacheUsage() }),
+      ]);
+    },
+    onError: (error) => {
+      toast("error", "Could not clean orphaned data", errorMessage(error));
     },
   });
 
@@ -259,8 +292,11 @@ function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
   };
 
   const handleGcSuccess = (res: LecGcResponse) => {
+    const orphanNote = res.pruned_orphan_server_ids?.length
+      ? ` · ${res.pruned_orphan_server_ids.length} orphaned server records removed`
+      : "";
     setLastGcSummary(
-      `${res.pruned_lec_keys.length} cached loaders removed · ${formatBytes(res.freed_bytes)} freed`,
+      `${res.pruned_lec_keys.length} cached loaders removed · ${formatBytes(res.freed_bytes)} freed${orphanNote}`,
     );
   };
 
@@ -327,6 +363,31 @@ function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
         </div>
       )}
 
+      {orphanedCount > 0 && (
+        <div
+          data-testid="orphaned-host-data-summary"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning-border bg-status-warning-bg px-3 py-2 text-xs text-text-secondary"
+        >
+          <span>
+            <span className="font-medium text-status-warning">Orphaned data:</span>{" "}
+            leftover data from {orphanedCount}{" "}
+            {orphanedCount === 1 ? "deleted server" : "deleted servers"} ({formatBytes(orphanedBytes)})
+            {" "}can be reclaimed.
+          </span>
+          <Button
+            type="button"
+            data-testid="clean-orphaned-data-btn"
+            variant="secondary"
+            size="sm"
+            icon="trash"
+            disabled={!canWrite || purgeOrphans.isPending}
+            onClick={() => setOrphanCleanOpen(true)}
+          >
+            Clean Orphaned Data
+          </Button>
+        </div>
+      )}
+
       {entriesQuery.isLoading ? (
         <div className="space-y-2">
           <Skeleton className="h-9 w-full" />
@@ -388,7 +449,16 @@ function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
                     )}
                   </td>
                   <td className="px-3 py-2.5 text-xs">
-                    {entry.used_by.length > 0 ? (
+                    {referenceStatus(entry) === "orphaned" ? (
+                      <span
+                        data-testid={`orphaned-data-badge-${entry.lec_key}`}
+                        title="Leftover data from a deleted server"
+                        className="inline-flex items-center gap-1 rounded-full border border-status-warning-border bg-status-warning-bg px-2 py-0.5 font-medium text-status-warning"
+                      >
+                        <Icon name="alert" size={11} />
+                        Orphaned data
+                      </span>
+                    ) : entry.used_by.length > 0 ? (
                       <ul className="space-y-0.5">
                         {entry.used_by.map((server) => (
                           <li key={server.server_id}>
@@ -408,8 +478,12 @@ function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
                       title="Delete cached loader"
                       disabled={!canWrite || removeEntry.isPending}
                       onClick={() => {
-                        if (entry.used_by.length > 0) setInUseEntry(entry);
-                        else removeEntry.mutate({ entry, confirmed: false });
+                        const status = referenceStatus(entry);
+                        if (status === "in_use" || status === "orphaned") {
+                          setPendingDeleteEntry(entry);
+                        } else {
+                          removeEntry.mutate({ entry, confirmed: false });
+                        }
                       }}
                     />
                   </td>
@@ -431,15 +505,33 @@ function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
         onSuccess={handleGcSuccess}
       />
       <ConfirmDialog
-        open={inUseEntry !== null}
+        open={pendingDeleteEntry !== null}
         title="Delete cached loader?"
-        description="Servers using this loader keep their existing files. ONX may need to download or rebuild the loader the next time it is needed."
+        description={
+          pendingDeleteEntry && referenceStatus(pendingDeleteEntry) === "orphaned"
+            ? "This loader is only referenced by leftover data from a deleted server. Deleting it removes the cached loader. Leftover server data can be cleaned separately with Clean Orphaned Data."
+            : "Servers using this loader keep their existing files. ONX may need to download or rebuild the loader the next time it is needed."
+        }
         confirmLabel="Delete cached loader"
         isPending={removeEntry.isPending}
-        onCancel={() => setInUseEntry(null)}
+        onCancel={() => setPendingDeleteEntry(null)}
         onConfirm={() => {
-          if (inUseEntry) removeEntry.mutate({ entry: inUseEntry, confirmed: true });
+          if (pendingDeleteEntry) {
+            removeEntry.mutate({
+              entry: pendingDeleteEntry,
+              confirmed: referenceStatus(pendingDeleteEntry) === "in_use",
+            });
+          }
         }}
+      />
+      <ConfirmDialog
+        open={orphanCleanOpen}
+        title="Clean orphaned data?"
+        description={`This removes leftover data from ${orphanedCount} deleted ${orphanedCount === 1 ? "server" : "servers"} (${formatBytes(orphanedBytes)}), then deletes cached loaders and files that are no longer referenced. Live servers and backups keep the data they reference.`}
+        confirmLabel="Clean Orphaned Data"
+        isPending={purgeOrphans.isPending}
+        onCancel={() => setOrphanCleanOpen(false)}
+        onConfirm={() => purgeOrphans.mutate()}
       />
     </section>
   );

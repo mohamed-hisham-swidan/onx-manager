@@ -40,7 +40,7 @@ from app.core.exceptions import (
     LecMissingError,
     ValidationError,
 )
-from app.core.host_state import HostStateLayout, ensure_host_state_layout
+from app.core.host_state import HostStateLayout, ensure_host_state_layout, validate_server_segment
 from app.modules.versioning.domain.lockfile import (
     LecKeyParts,
     LockfileV21,
@@ -96,6 +96,49 @@ class CacheGcReport:
     pruned_lec_keys: tuple[str, ...]
     pruned_cas_digests: tuple[str, ...]
     freed_bytes: int
+    pruned_orphan_server_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class LecReferenceInfo:
+    lec_key: str
+    status: Literal["in_use", "orphaned", "unused"]
+    used_by: tuple[dict[str, str], ...] = ()
+    orphan_server_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class LecReferenceClassification:
+    live_users_by_key: dict[str, tuple[dict[str, str], ...]]
+    orphan_server_ids_by_key: dict[str, tuple[str, ...]]
+    live_cas_digests: frozenset[str] = frozenset()
+    orphan_cas_digests: frozenset[str] = frozenset()
+    tier1_cas_digests: frozenset[str] = frozenset()
+
+    @property
+    def live_lec_keys(self) -> frozenset[str]:
+        return frozenset(self.live_users_by_key)
+
+    @property
+    def orphan_lec_keys(self) -> frozenset[str]:
+        return frozenset(self.orphan_server_ids_by_key)
+
+    def info_for(self, lec_key: str) -> LecReferenceInfo:
+        if lec_key in self.live_users_by_key:
+            return LecReferenceInfo(
+                lec_key=lec_key,
+                status="in_use",
+                used_by=self.live_users_by_key[lec_key],
+            )
+        orphans = self.orphan_server_ids_by_key.get(lec_key, ())
+        if orphans:
+            return LecReferenceInfo(
+                lec_key=lec_key, status="orphaned", orphan_server_ids=orphans
+            )
+        return LecReferenceInfo(lec_key=lec_key, status="unused")
+
+    def status_for(self, lec_key: str) -> Literal["in_use", "orphaned", "unused"]:
+        return self.info_for(lec_key).status
 
 
 def _utc_now() -> datetime:
@@ -186,6 +229,56 @@ def _remove_tree(path: Path) -> int:
     with contextlib.suppress(OSError):
         path.rmdir()
     return freed
+
+
+def _tree_bytes(path: Path) -> int:
+    total = 0
+    if path.is_symlink():
+        return 0
+    if path.is_file():
+        with contextlib.suppress(OSError):
+            total += path.lstat().st_size
+        return total
+    for current, _dirs, files in os.walk(path, topdown=True, followlinks=False):
+        for name in files:
+            target = Path(current) / name
+            with contextlib.suppress(OSError):
+                metadata = target.lstat()
+                if stat.S_ISREG(metadata.st_mode):
+                    total += metadata.st_size
+    return total
+
+
+def _remove_tree_safely(path: Path) -> int:
+    freed = _tree_bytes(path)
+    if path.is_symlink() or path.is_file():
+        with contextlib.suppress(OSError):
+            path.unlink()
+        return freed
+    try:
+        shutil.rmtree(path)
+    except (OSError, RuntimeError):
+        _remove_tree(path)
+    return freed
+
+
+def _safe_server_child_dir(root: Path, server_id: str) -> Path | None:
+    """Return a direct, non-symlink child ``<root>/<server_id>`` or ``None``."""
+    try:
+        segment = validate_server_segment(server_id)
+    except Exception:
+        return None
+    candidate = root / segment
+    if candidate.is_symlink() or not candidate.is_dir():
+        return None
+    try:
+        resolved_root = root.resolve()
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    if resolved.parent != resolved_root or resolved.name != segment:
+        return None
+    return candidate
 
 
 class LecStore:
@@ -766,24 +859,208 @@ class LecStore:
                 )
                 yield blob.stdout
 
+    def _server_root_lockfiles(self, root: str | Path | None) -> list[Path]:
+        if not root:
+            return []
+        return [
+            Path(root) / path
+            for path in ("onx-jars.lock.json", ".onx-manager/onx-jars.lock.json")
+        ]
+
+    def _git_references(
+        self, repo: Path, *, history_cas: bool = False
+    ) -> tuple[set[str], set[str]]:
+        lec_keys: set[str] = set()
+        cas_digests: set[str] = set()
+        for raw in self._git_lockfiles(repo):
+            self._accumulate_refs(parse_lockfile(raw), lec_keys, cas_digests)
+        if history_cas:
+            history_keys: set[str] = set()
+            for raw in self._git_lockfiles(repo, history=True):
+                self._accumulate_refs(parse_lockfile(raw), history_keys, cas_digests)
+        return lec_keys, cas_digests
+
+    def _live_server_references(
+        self,
+        server_id: str,
+        root: str | None,
+        *,
+        history_cas: bool = False,
+    ) -> tuple[set[str], set[str]]:
+        lockfiles = [self._layout.server_meta_dir(server_id) / "onx-jars.lock.json"]
+        lockfiles.extend(self._server_root_lockfiles(root))
+        keys, digests = self._collect_lockfile_references(lockfiles)
+        git_keys, git_digests = self._git_references(
+            self._layout.repo_dir(server_id), history_cas=history_cas
+        )
+        return keys | git_keys, digests | git_digests
+
     def loader_users(
         self, servers: Iterable[tuple[str, str, str | None]]
     ) -> dict[str, list[dict[str, str]]]:
         users: dict[str, list[dict[str, str]]] = {}
         for server_id, name, root in servers:
-            lockfiles = [self._layout.server_meta_dir(server_id) / "onx-jars.lock.json"]
-            if root:
-                lockfiles.extend(
-                    Path(root) / path for path in (
-                        "onx-jars.lock.json", ".onx-manager/onx-jars.lock.json"
-                    )
-                )
-            keys, digests = self._collect_lockfile_references(lockfiles)
-            for raw in self._git_lockfiles(self._layout.repo_dir(server_id)):
-                self._accumulate_refs(parse_lockfile(raw), keys, digests)
+            keys, _digests = self._live_server_references(server_id, root)
             for key in keys:
                 users.setdefault(key, []).append({"server_id": server_id, "name": name})
         return users
+
+    def _host_state_subdirs(self) -> tuple[Path, ...]:
+        return (
+            self._layout.repos,
+            self._layout.server_meta,
+            self._layout.journal,
+            self._layout.class_c_vault,
+            self._layout.quarantine,
+        )
+
+    def orphaned_host_state_ids(self, live_server_ids: Iterable[str]) -> set[str]:
+        live = set(live_server_ids)
+        found: set[str] = set()
+        for subdir in self._host_state_subdirs():
+            if subdir.is_symlink() or not subdir.is_dir():
+                continue
+            for child in subdir.iterdir():
+                if child.name in live:
+                    continue
+                if _safe_server_child_dir(subdir, child.name) is None:
+                    continue
+                found.add(child.name)
+        return found
+
+    def orphaned_host_state_summary(
+        self, live_server_ids: Iterable[str]
+    ) -> tuple[int, int, tuple[str, ...]]:
+        orphan_ids = sorted(self.orphaned_host_state_ids(live_server_ids))
+        total_bytes = 0
+        for server_id in orphan_ids:
+            for subdir in self._host_state_subdirs():
+                child = _safe_server_child_dir(subdir, server_id)
+                if child is not None:
+                    total_bytes += _tree_bytes(child)
+        return len(orphan_ids), total_bytes, tuple(orphan_ids)
+
+    def remove_server_subdir(self, root: Path, server_id: str) -> int:
+        """Remove ``<root>/<server_id>`` after strict containment checks."""
+        candidate = _safe_server_child_dir(root, server_id)
+        if candidate is None:
+            return 0
+        return _remove_tree_safely(candidate)
+
+    def remove_host_state_server_dirs(self, server_id: str) -> int:
+        """Remove a server's per-server host-state directories."""
+        freed = 0
+        for subdir in self._host_state_subdirs():
+            freed += self.remove_server_subdir(subdir, server_id)
+        return freed
+
+    def purge_orphaned_host_state(
+        self, live_server_ids: Iterable[str]
+    ) -> tuple[tuple[str, ...], int]:
+        """Remove host-state directories for servers that no longer exist."""
+        orphan_ids = sorted(self.orphaned_host_state_ids(live_server_ids))
+        freed = 0
+        for server_id in orphan_ids:
+            freed += self.remove_host_state_server_dirs(server_id)
+        return tuple(orphan_ids), freed
+
+    def classify_lec_references(
+        self,
+        live_servers: Iterable[tuple[str, str, str | None]] = (),
+        *,
+        live_server_ids: Iterable[str] | None = None,
+        extra_live_roots: Iterable[str] = (),
+        settings: AppSettings | None = None,
+        include_cas: bool = False,
+    ) -> LecReferenceClassification:
+        """Classify each loader key as in use, orphaned, or unused.
+
+        Live references come from live servers (their metadata lockfile,
+        deployed roots, and branch heads). Orphaned references come only
+        from per-server host-state directories whose server id is not live.
+        """
+        live_rows = list(live_servers)
+        live_ids: set[str] = {str(sid) for sid, _name, _root in live_rows}
+        if live_server_ids is not None:
+            live_ids.update(str(sid) for sid in live_server_ids)
+
+        users_by_key: dict[str, list[dict[str, str]]] = {}
+        live_cas: set[str] = set()
+        for server_id, name, root in live_rows:
+            keys, digests = self._live_server_references(
+                server_id, root, history_cas=include_cas
+            )
+            live_cas.update(digests)
+            for key in keys:
+                users_by_key.setdefault(key, []).append(
+                    {"server_id": server_id, "name": name}
+                )
+
+        extra_keys, extra_digests = self._collect_lockfile_references(
+            [
+                Path(root_path) / path
+                for root_path in extra_live_roots
+                for path in ("onx-jars.lock.json", ".onx-manager/onx-jars.lock.json")
+            ]
+        )
+        live_cas.update(extra_digests)
+        for key in extra_keys:
+            users_by_key.setdefault(key, [])
+
+        orphan_by_key: dict[str, set[str]] = {}
+        orphan_cas: set[str] = set()
+
+        def _note_orphan(owner_id: str, keys: Iterable[str], digests: Iterable[str]) -> None:
+            for key in keys:
+                orphan_by_key.setdefault(key, set()).add(owner_id)
+            orphan_cas.update(digests)
+
+        server_meta = self._layout.server_meta
+        if server_meta.is_dir() and not server_meta.is_symlink():
+            for child in sorted(server_meta.iterdir()):
+                if child.name in live_ids:
+                    continue
+                if _safe_server_child_dir(server_meta, child.name) is None:
+                    continue
+                keys, digests = self._collect_lockfile_references(
+                    [child / "onx-jars.lock.json"]
+                )
+                _note_orphan(child.name, keys, digests if include_cas else ())
+
+        repos = self._layout.repos
+        if repos.is_dir() and not repos.is_symlink():
+            for child in sorted(repos.iterdir()):
+                if child.name in live_ids:
+                    continue
+                if _safe_server_child_dir(repos, child.name) is None:
+                    continue
+                keys, digests = self._git_references(child, history_cas=include_cas)
+                _note_orphan(child.name, keys, digests if include_cas else ())
+
+        tier1_cas: set[str] = set()
+        if include_cas:
+            active_settings = settings or self._settings or AppSettings()
+            from app.modules.backup.infrastructure.tier1_snapshot import collect_tier1_gc_roots
+
+            snapshots = Path(active_settings.backup_storage_path) / "tier1"
+            if snapshots.is_dir() and not snapshots.is_symlink():
+                for server_dir in sorted(snapshots.iterdir()):
+                    if server_dir.is_dir() and not server_dir.is_symlink():
+                        tier1_cas.update(collect_tier1_gc_roots(server_dir))
+
+        return LecReferenceClassification(
+            live_users_by_key={
+                key: tuple(users) for key, users in users_by_key.items()
+            },
+            orphan_server_ids_by_key={
+                key: tuple(sorted(ids)) for key, ids in orphan_by_key.items()
+            },
+            live_cas_digests=frozenset(live_cas),
+            orphan_cas_digests=frozenset(orphan_cas),
+            tier1_cas_digests=frozenset(tier1_cas),
+        )
+
+    classify_references = classify_lec_references
 
     def _cas_blobs(self) -> Iterator[tuple[Path, os.stat_result]]:
         root = self._layout.cas / "sha256"
@@ -853,31 +1130,18 @@ class LecStore:
     def _collect_all_references(
         self, settings: AppSettings, server_roots: Iterable[str], *, include_cas: bool
     ) -> tuple[set[str], set[str]]:
-        lockfiles: list[Path] = []
-        for root in server_roots:
-            for path in ("onx-jars.lock.json", ".onx-manager/onx-jars.lock.json"):
-                lockfiles.append(Path(root) / path)
-        server_meta = self._layout.server_meta
-        if server_meta.is_dir():
-            lockfiles.extend(sorted(server_meta.glob("*/onx-jars.lock.json")))
-        servers_dir = Path(settings.servers_data_dir)
-        if servers_dir.is_dir():
-            lockfiles.extend(sorted(servers_dir.glob("*/.onx-manager/onx-jars.lock.json")))
-            lockfiles.extend(sorted(servers_dir.glob("*/onx-jars.lock.json")))
-        lec_keys, cas_digests = self._collect_lockfile_references(lockfiles)
-        if self._layout.repos.is_dir():
-            for repo in self._layout.repos.iterdir():
-                if repo.is_dir() and not repo.is_symlink():
-                    for raw in self._git_lockfiles(repo, history=include_cas):
-                        self._accumulate_refs(parse_lockfile(raw), lec_keys, cas_digests)
-        if include_cas:
-            from app.modules.backup.infrastructure.tier1_snapshot import collect_tier1_gc_roots
-
-            snapshots = Path(settings.backup_storage_path) / "tier1"
-            if snapshots.is_dir():
-                for server_dir in snapshots.iterdir():
-                    if server_dir.is_dir() and not server_dir.is_symlink():
-                        cas_digests.update(collect_tier1_gc_roots(server_dir))
+        classification = self.classify_lec_references(
+            (),
+            extra_live_roots=list(server_roots),
+            settings=settings,
+            include_cas=include_cas,
+        )
+        lec_keys = set(classification.live_lec_keys) | set(classification.orphan_lec_keys)
+        cas_digests = (
+            set(classification.live_cas_digests)
+            | set(classification.orphan_cas_digests)
+            | set(classification.tier1_cas_digests)
+        )
         return lec_keys, cas_digests
 
     async def gc_unused_caches(
@@ -891,18 +1155,40 @@ class LecStore:
         lec_key: str | None = None,
         confirm_in_use: bool = False,
         server_roots: Iterable[str] = (),
+        live_servers: Iterable[tuple[str, str, str | None]] | None = None,
+        live_server_ids: Iterable[str] | None = None,
+        purge_orphans: bool = False,
     ) -> CacheGcReport:
         active_settings = settings or self._settings or AppSettings()
         current = now or _utc_now()
         cutoff = current - timedelta(days=min_age_days)
         cas_cutoff = min(cutoff, current - timedelta(days=DEFAULT_GC_MIN_AGE_DAYS))
-        referenced_lec_keys, referenced_cas = await asyncio.to_thread(
-            self._collect_all_references, active_settings, server_roots,
+        live_rows = list(live_servers) if live_servers is not None else []
+        live_ids: set[str] = {str(sid) for sid, _name, _root in live_rows}
+        if live_server_ids is not None:
+            live_ids.update(str(sid) for sid in live_server_ids)
+        extra_roots = [str(root) for root in server_roots]
+
+        pruned_orphan_ids: tuple[str, ...] = ()
+        orphan_freed = 0
+        if purge_orphans:
+            pruned_orphan_ids, orphan_freed = await asyncio.to_thread(
+                self.purge_orphaned_host_state, live_ids
+            )
+
+        classification = await asyncio.to_thread(
+            self.classify_lec_references,
+            live_rows,
+            live_server_ids=live_ids,
+            extra_live_roots=extra_roots,
+            settings=active_settings,
             include_cas=scope != "loaders",
         )
+        live_lec_keys = classification.live_lec_keys
+        orphan_lec_keys = classification.orphan_lec_keys - live_lec_keys
         if lec_key is not None:
             parse_lec_key(lec_key)
-            if lec_key in referenced_lec_keys and not confirm_in_use:
+            if classification.status_for(lec_key) == "in_use" and not confirm_in_use:
                 raise ConflictError("This cached loader is still referenced by a server or branch.")
 
         rows: dict[str, LoaderEnvCacheEntryModel] = {}
@@ -914,12 +1200,18 @@ class LecStore:
             }
 
         pruned_lec: list[str] = []
-        freed = 0
+        freed = orphan_freed
         entries = self._iter_lec_entry_dirs() if scope != "modpacks" else []
         for norm, entry in entries:
             if lec_key is not None and norm != lec_key:
                 continue
-            if norm in referenced_lec_keys and not (lec_key == norm and confirm_in_use):
+            if norm in live_lec_keys and not (lec_key == norm and confirm_in_use):
+                continue
+            if (
+                norm in orphan_lec_keys
+                and lec_key != norm
+                and not purge_orphans
+            ):
                 continue
             row = rows.get(norm)
             last_used: datetime | None = None
@@ -941,10 +1233,10 @@ class LecStore:
                     except OSError:
                         stamp = current.timestamp()
                 last_used = datetime.fromtimestamp(stamp, tz=UTC)
-            if lec_key is None and last_used > cutoff:
+            if lec_key is None and not purge_orphans and last_used > cutoff:
                 continue
             with self._key_lock(norm):
-                freed += _remove_tree(entry)
+                freed += _remove_tree_safely(entry)
                 if entry.exists():
                     raise ConflictError("Could not remove all files for this cached loader.")
                 self._prune_empty_lec_parents(entry)
@@ -959,10 +1251,18 @@ class LecStore:
 
         pruned_cas: list[str] = []
         if scope != "loaders":
+            protected_cas = set(classification.live_cas_digests) | set(
+                classification.tier1_cas_digests
+            )
+            if not purge_orphans:
+                protected_cas.update(classification.orphan_cas_digests)
             for blob, metadata in self._cas_blobs():
-                if blob.name in referenced_cas or metadata.st_nlink > 1:
+                if blob.name in protected_cas or metadata.st_nlink > 1:
                     continue
-                if datetime.fromtimestamp(metadata.st_mtime, tz=UTC) > cas_cutoff:
+                if (
+                    not purge_orphans
+                    and datetime.fromtimestamp(metadata.st_mtime, tz=UTC) > cas_cutoff
+                ):
                     continue
                 with contextlib.suppress(FileNotFoundError):
                     blob.unlink()
@@ -976,6 +1276,7 @@ class LecStore:
             pruned_lec_keys=tuple(sorted(pruned_lec)),
             pruned_cas_digests=tuple(sorted(pruned_cas)),
             freed_bytes=freed,
+            pruned_orphan_server_ids=tuple(sorted(pruned_orphan_ids)),
         )
 
 
@@ -986,5 +1287,7 @@ __all__ = [
     "EXPORT_MARKER_NAME",
     "FORBIDDEN_LEC_ROOT_FILES",
     "LecEntryMetadata",
+    "LecReferenceClassification",
+    "LecReferenceInfo",
     "LecStore",
 ]

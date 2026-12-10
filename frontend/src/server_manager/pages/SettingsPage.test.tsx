@@ -39,7 +39,7 @@ const listBrowserSessions = vi.fn();
 const revokeOtherBrowserSessions = vi.fn();
 const getUpdate = vi.fn();
 const listLecEntries = vi.fn().mockResolvedValue([]);
-const getCacheUsage = vi.fn().mockResolvedValue({ loader_bytes: 0, modpack_bytes: 0, modpack_file_count: 0 });
+const getCacheUsage = vi.fn().mockResolvedValue({ loader_bytes: 0, modpack_bytes: 0, modpack_file_count: 0, orphaned_server_count: 0, orphaned_bytes: 0 });
 const gcLecEntries = vi.fn();
 
 vi.mock("@/server_manager/hooks/useSettings", () => ({
@@ -377,6 +377,60 @@ describe("SettingsPage", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete cached loader" }));
     await waitFor(() => expect(gcLecEntries).toHaveBeenCalledWith({
       scope: "loaders", min_age_days: 0, lec_key: "fabric/1.21.1/0.16.0", confirm_in_use: true,
+    }));
+  });
+
+  it("shows orphaned badge, confirms orphan deletion, and cleans orphaned data", async () => {
+    const entry = {
+      loader_id: "fabric", mc_version: "1.21.1", loader_version: "0.16.0",
+      size_bytes: 1024, ready_on_disk: true,
+    };
+    listLecEntries.mockResolvedValueOnce([
+      {
+        ...entry, lec_key: "fabric/1.21.1/0.16.0",
+        used_by: [{ server_id: "srv-live", name: "Survival" }],
+        reference_status: "in_use", orphan_server_ids: [],
+      },
+      {
+        ...entry, lec_key: "fabric/1.21.1/0.16.1", used_by: [],
+        reference_status: "orphaned", orphan_server_ids: ["srv-gone"],
+      },
+      {
+        ...entry, lec_key: "fabric/1.21.1/0.16.2", used_by: [],
+        reference_status: "unused", orphan_server_ids: [],
+      },
+    ]);
+    getCacheUsage.mockResolvedValue({
+      loader_bytes: 2048, modpack_bytes: 4096, modpack_file_count: 3,
+      orphaned_server_count: 2, orphaned_bytes: 2048,
+    });
+    gcLecEntries.mockResolvedValue({
+      pruned_lec_keys: ["fabric/1.21.1/0.16.1"], pruned_cas_digests: [], freed_bytes: 1024,
+      pruned_orphan_server_ids: ["srv-gone"],
+    });
+    renderPage("/settings?tab=integrations");
+
+    expect(await screen.findByRole("link", { name: "Survival" })).toBeVisible();
+    const badge = screen.getByTestId("orphaned-data-badge-fabric/1.21.1/0.16.1");
+    expect(badge).toHaveTextContent("Orphaned data");
+    expect(badge).toHaveAttribute("title", "Leftover data from a deleted server");
+    expect(screen.getByText("Unused")).toBeVisible();
+    expect(screen.getByTestId("orphaned-host-data-summary")).toHaveTextContent(/2 deleted servers/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete cached loader fabric/1.21.1/0.16.1" }));
+    const deleteDialog = screen.getByRole("dialog", { name: "Delete cached loader?" });
+    expect(deleteDialog).toHaveTextContent(/leftover data from a deleted server/);
+    expect(gcLecEntries).not.toHaveBeenCalled();
+    fireEvent.click(within(deleteDialog).getByRole("button", { name: "Delete cached loader" }));
+    await waitFor(() => expect(gcLecEntries).toHaveBeenCalledWith({
+      scope: "loaders", min_age_days: 0, lec_key: "fabric/1.21.1/0.16.1", confirm_in_use: false,
+    }));
+
+    fireEvent.click(screen.getByTestId("clean-orphaned-data-btn"));
+    const cleanDialog = screen.getByRole("dialog", { name: "Clean orphaned data?" });
+    fireEvent.click(within(cleanDialog).getByRole("button", { name: "Clean Orphaned Data" }));
+    await waitFor(() => expect(gcLecEntries).toHaveBeenCalledWith({
+      scope: "all", min_age_days: 0, purge_orphans: true,
     }));
   });
 
