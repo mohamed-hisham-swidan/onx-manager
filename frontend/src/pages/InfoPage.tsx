@@ -2,7 +2,6 @@ import { useQuery } from "@tanstack/react-query";
 import { BrandLogo } from "@/components/brand/BrandLogo";
 import { BrandIcon } from "@/components/ui/BrandIcon";
 import { Icon } from "@/components/ui/Icon";
-import { PageHeader } from "@/components/ui/PageHeader";
 import { createAuthenticatedApi } from "@/services/api";
 import {
   DISCORD_URL,
@@ -31,8 +30,6 @@ export function InfoPage({ supportDonationUrl = SUPPORT_DONATION_URL }: InfoPage
 
   return (
     <div className="mx-auto max-w-4xl space-y-8">
-      <PageHeader title="Info" icon="info" description="About this panel and where to get help." />
-
       <section aria-labelledby="info-about" className="flex items-start gap-4">
         <BrandLogo variant="mark" size={48} className="mt-1 shrink-0" />
         <div className="min-w-0 space-y-2">

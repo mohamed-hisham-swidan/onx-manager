@@ -1830,6 +1830,15 @@ class BranchRuntimeService:
                 rcon_password,
             )
 
+            with contextlib.suppress(Exception):
+                from app.modules.exposure.application.commands import (
+                    reconcile_pending_exposure_on_start,
+                )
+
+                await reconcile_pending_exposure_on_start(
+                    request.server_id, request.branch_name
+                )
+
             return BranchStartResult(
                 runtime_id=runtime_id,
                 server_id=request.server_id,
@@ -2284,6 +2293,15 @@ class BranchRuntimeService:
                 port_set.rcon_port,
                 rcon_password,
             )
+
+            with contextlib.suppress(Exception):
+                from app.modules.exposure.application.commands import (
+                    reconcile_pending_exposure_on_start,
+                )
+
+                await reconcile_pending_exposure_on_start(
+                    request.server_id, request.branch_name
+                )
 
             return BranchStartResult(
                 runtime_id=runtime_id,

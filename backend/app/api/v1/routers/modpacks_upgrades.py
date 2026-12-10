@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import uuid
 import zipfile
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -194,6 +195,91 @@ from app.modules.versioning.infrastructure.transfer_telemetry import TransferTel
 
 logger = logging.getLogger(__name__)
 
+# Short-lived snapshot for the loader-cache listing and usage endpoints. The
+# fingerprint is built from cheap signals (database rows, server list, entry
+# names, CAS blob count), so creates/deletes/installs naturally miss the cache
+# while repeated reads within the TTL share one disk/git scan. Concurrent
+# callers await the same in-flight task instead of piling up overlapping scans.
+_LEC_SNAPSHOT_TTL_SECONDS = 45.0
+_lec_snapshot_guard = threading.Lock()
+_lec_snapshot_state: dict[str, Any] = {
+    "key": None,
+    "expires_at": 0.0,
+    "generation": 0,
+    "entries": None,
+    "usage": None,
+    "task": None,
+    "task_key": None,
+}
+
+
+def invalidate_lec_cache_snapshot() -> None:
+    """Drop the cached loader-cache snapshot (called after GC/pre-warm mutations)."""
+    with _lec_snapshot_guard:
+        _lec_snapshot_state["generation"] += 1
+        _lec_snapshot_state["key"] = None
+        _lec_snapshot_state["expires_at"] = 0.0
+        _lec_snapshot_state["entries"] = None
+        _lec_snapshot_state["usage"] = None
+        _lec_snapshot_state["task"] = None
+        _lec_snapshot_state["task_key"] = None
+
+
+def _lec_disk_fingerprint(lec_store: LecStore) -> tuple[tuple[str, ...], int]:
+    keys = tuple(sorted(key for key, _path in lec_store._iter_lec_entry_dirs()))
+    return keys, lec_store.cas_blob_count()
+
+
+def _lec_snapshot_key(
+    row_fingerprints: tuple[Any, ...],
+    server_rows: tuple[Any, ...],
+    disk_fingerprint: tuple[tuple[str, ...], int],
+) -> str:
+    material = repr((row_fingerprints, server_rows, disk_fingerprint)).encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
+
+
+async def _get_lec_snapshot(
+    key: str,
+    compute: Callable[[], Awaitable[tuple[list[LecEntryResponse], CacheUsageResponse]]],
+) -> tuple[list[LecEntryResponse], CacheUsageResponse]:
+    with _lec_snapshot_guard:
+        if (
+            _lec_snapshot_state["key"] == key
+            and _lec_snapshot_state["expires_at"] > time.monotonic()
+            and _lec_snapshot_state["entries"] is not None
+            and _lec_snapshot_state["usage"] is not None
+        ):
+            return list(_lec_snapshot_state["entries"]), _lec_snapshot_state["usage"]
+        task = _lec_snapshot_state["task"]
+        if task is not None and _lec_snapshot_state["task_key"] == key and not task.done():
+            generation = _lec_snapshot_state["generation"]
+        else:
+            generation = _lec_snapshot_state["generation"]
+            task = asyncio.ensure_future(_compute_and_store_lec_snapshot(key, generation, compute))
+            _lec_snapshot_state["task"] = task
+            _lec_snapshot_state["task_key"] = key
+    entries, usage = await asyncio.shield(task)
+    return list(entries), usage
+
+
+async def _compute_and_store_lec_snapshot(
+    key: str,
+    generation: int,
+    compute: Callable[[], Awaitable[tuple[list[LecEntryResponse], CacheUsageResponse]]],
+) -> tuple[list[LecEntryResponse], CacheUsageResponse]:
+    entries, usage = await compute()
+    with _lec_snapshot_guard:
+        if generation == _lec_snapshot_state["generation"]:
+            _lec_snapshot_state["key"] = key
+            _lec_snapshot_state["expires_at"] = time.monotonic() + _LEC_SNAPSHOT_TTL_SECONDS
+            _lec_snapshot_state["entries"] = entries
+            _lec_snapshot_state["usage"] = usage
+            _lec_snapshot_state["task"] = None
+            _lec_snapshot_state["task_key"] = None
+    return entries, usage
+
+
 server_p55_router = APIRouter(
     prefix="/api/v1/servers/{server_id}",
     tags=["modpacks", "upgrades"],
@@ -224,7 +310,11 @@ MODPACK_SUPPORTED_LOADERS = frozenset({"fabric", "forge", "neoforge", "quilt"})
 _UPGRADE_TIMEOUT_SECONDS = 900
 _UPGRADE_SOFT_WARNING_SECONDS = 600
 _UNAPPLICABLE_UPGRADE_STATUSES = {
-    "confirmed", "active_pinned", "rolled_back", "cancelled", "applying",
+    "confirmed",
+    "active_pinned",
+    "rolled_back",
+    "cancelled",
+    "applying",
 }
 _MODPACK_INSTALL_STEPS = (
     ("PREPARE_PLAN", "Prepare & validate plan"),
@@ -465,9 +555,7 @@ def _reset_main_ref_and_sync_state(
             )
             return
         raw_lock = (
-            show_res.stdout.encode("utf-8")
-            if isinstance(show_res.stdout, str)
-            else show_res.stdout
+            show_res.stdout.encode("utf-8") if isinstance(show_res.stdout, str) else show_res.stdout
         )
         prev_lockfile = parse_lockfile(raw_lock)
     except Exception as exc:
@@ -541,9 +629,7 @@ async def build_p55_live_refresh_service(
             "Live refresh requires a deployed server directory", field="server_id"
         )
     server_root = server.deployment.server_directory()
-    provider = require_docker_provider(
-        server.runtime.provider if server.runtime else None
-    )
+    provider = require_docker_provider(server.runtime.provider if server.runtime else None)
     from app.modules.server.infrastructure.models import ServerModel
     from app.modules.versioning.application.refresh_orchestrator import (
         resolve_refresh_boot_timeout,
@@ -581,12 +667,8 @@ async def build_p55_live_refresh_service(
         lockfile=lockfile,
         loop=loop,
     )
-    journal_repo = RefreshJournalRepository(
-        layout, session_factory=database.session_factory
-    )
-    class_c_service = ClassCSnapshotService(
-        layout, session_factory=database.session_factory
-    )
+    journal_repo = RefreshJournalRepository(layout, session_factory=database.session_factory)
+    class_c_service = ClassCSnapshotService(layout, session_factory=database.session_factory)
     from app.modules.server.application.lifecycle_lock import get_lifecycle_lease_manager
 
     def _reset_main_ref_sync(sid: str, target_sha: str) -> None:
@@ -705,15 +787,11 @@ def build_p55_upgrade_health_gate(
     target_mc = str(getattr(upgrade, "target_mc", "") or "")
     world_name = str(getattr(server, "primary_world", None) or "world")
     game_port = int(
-        getattr(server, "deployment_port", None)
-        or getattr(server, "port", None)
-        or 25565
+        getattr(server, "deployment_port", None) or getattr(server, "port", None) or 25565
     )
     raw_timeout = getattr(server, "health_gate_boot_timeout_seconds", None)
     boot_timeout = (
-        int(raw_timeout)
-        if isinstance(raw_timeout, int) and 300 <= raw_timeout <= 900
-        else 300
+        int(raw_timeout) if isinstance(raw_timeout, int) and 300 <= raw_timeout <= 900 else 300
     )
 
     from datetime import UTC, datetime, timedelta
@@ -975,9 +1053,7 @@ def _p55_settings_response(server: ServerModel) -> ServerP55SettingsResponse:
             getattr(server, "health_gate_boot_timeout_seconds", None)
             or DEFAULT_HEALTH_GATE_BOOT_TIMEOUT_SECONDS
         ),
-        install_optional_server_files=bool(
-            getattr(server, "install_optional_server_files", True)
-        ),
+        install_optional_server_files=bool(getattr(server, "install_optional_server_files", True)),
         allow_experimental_paper_builds=bool(
             getattr(server, "allow_experimental_paper_builds", False)
         ),
@@ -993,18 +1069,14 @@ def _staged_pack_dir(layout: HostStateLayout, server_id: str, staged_pack_id: st
     return layout.root / "staging" / "modpacks" / segment / staged_pack_id
 
 
-def _staged_upgrade_overrides_dir(
-    layout: HostStateLayout, server_id: str, upgrade_id: str
-) -> Path:
+def _staged_upgrade_overrides_dir(layout: HostStateLayout, server_id: str, upgrade_id: str) -> Path:
     segment = validate_server_segment(server_id)
     if not _SAFE_STAGED_ID_RE.fullmatch(upgrade_id):
         raise ValidationError("Invalid upgrade_id", field="upgrade_id")
     return layout.root / "staging" / "upgrades" / segment / upgrade_id / "overrides"
 
 
-def _read_override_blobs_from_dir(
-    overrides_dir: Path, plan: InstallPlan
-) -> dict[str, bytes]:
+def _read_override_blobs_from_dir(overrides_dir: Path, plan: InstallPlan) -> dict[str, bytes]:
     blobs: dict[str, bytes] = {}
     if not overrides_dir.is_dir():
         return blobs
@@ -1048,9 +1120,7 @@ def _upgrade_to_response(row: Any) -> ServerUpgradeResponse:
     raw_matrix = row.matrix_json if isinstance(row.matrix_json, dict) else {}
     raw_conflicts = raw_matrix.get("merge_conflicts")
     merge_conflicts = (
-        [c for c in raw_conflicts if isinstance(c, dict)]
-        if isinstance(raw_conflicts, list)
-        else []
+        [c for c in raw_conflicts if isinstance(c, dict)] if isinstance(raw_conflicts, list) else []
     )
     hg_passed: bool | None = (
         None
@@ -1204,9 +1274,7 @@ async def _download_modrinth_plan_files(
                 await on_progress(completed, total, f.path, True)
             continue
         if not f.downloads:
-            raise ValidationError(
-                f"Modpack file '{f.path}' has no download URLs", field="files"
-            )
+            raise ValidationError(f"Modpack file '{f.path}' has no download URLs", field="files")
         uncached.append(f)
 
     if not uncached:
@@ -1265,9 +1333,7 @@ async def _download_modrinth_plan_files(
 
 def _is_addon_jar_path(relpath: str) -> bool:
     lower = relpath.lower()
-    return lower.endswith(".jar") and (
-        lower.startswith("mods/") or lower.startswith("plugins/")
-    )
+    return lower.endswith(".jar") and (lower.startswith("mods/") or lower.startswith("plugins/"))
 
 
 def _filter_downloaded_client_only_jars(
@@ -1300,8 +1366,7 @@ def _filter_downloaded_client_only_jars(
         nonlocal warnings_added
         if req_java is not None and req_java > target_java:
             warn = (
-                f"java_bytecode_mismatch:{path}:"
-                f"requires_java_{req_java}_runtime_java_{target_java}"
+                f"java_bytecode_mismatch:{path}:requires_java_{req_java}_runtime_java_{target_java}"
             )
             if warn not in warnings:
                 warnings.append(warn)
@@ -1319,9 +1384,7 @@ def _filter_downloaded_client_only_jars(
         try:
             with cas.open_blob(sha256) as fh:
                 jar_bytes = fh.read()
-            meta = parse_jar_metadata(
-                jar_bytes, preferred_server_type=plan.loader_id
-            )
+            meta = parse_jar_metadata(jar_bytes, preferred_server_type=plan.loader_id)
         except InvalidJarError:
             kept_files.append(plan_file)
             continue
@@ -1547,9 +1610,7 @@ def _inspect_fabric_quilt_jar_deps(
                         ):
                             continue
                         nested_bytes = zf.read(nested_info)
-                        n_prov, n_req = _inspect_fabric_quilt_jar_deps(
-                            nested_bytes, _depth=1
-                        )
+                        n_prov, n_req = _inspect_fabric_quilt_jar_deps(nested_bytes, _depth=1)
                         provided |= n_prov
                         required |= n_req
     except (zipfile.BadZipFile, OSError):
@@ -1649,9 +1710,7 @@ async def _rescue_skipped_client_dependencies(
         if _is_addon_jar_path(e.path) and e.path.casefold() not in existing_paths
     ]
     skipped_client_paths = list(plan.skipped_client_files)
-    inspected_cache: dict[
-        str, tuple[set[str], set[str], VerifiedDownloadResult]
-    ] = {}
+    inspected_cache: dict[str, tuple[set[str], set[str], VerifiedDownloadResult]] = {}
     failed_downloads: set[str] = set()
     rescued: list[tuple[str, str]] = []
 
@@ -1730,10 +1789,7 @@ async def _rescue_skipped_client_dependencies(
                 or entry.path in inspected_cache
                 or entry.path in failed_downloads
                 or not entry.downloads
-                or not any(
-                    _filename_matches_dep_id(entry.path, dep_id)
-                    for dep_id in unsatisfied
-                )
+                or not any(_filename_matches_dep_id(entry.path, dep_id) for dep_id in unsatisfied)
             ):
                 next_remaining.append(entry)
                 continue
@@ -1760,9 +1816,7 @@ async def _rescue_skipped_client_dependencies(
                 continue
 
             try:
-                cand_prov, cand_req = await asyncio.to_thread(
-                    _inspect_cas_jar, verified_dl.sha256
-                )
+                cand_prov, cand_req = await asyncio.to_thread(_inspect_cas_jar, verified_dl.sha256)
             except Exception as exc:
                 logger.debug(
                     "Rescue candidate metadata inspection failed for %s (%s: %s)",
@@ -1809,16 +1863,12 @@ def _is_predominantly_text(text: str) -> bool:
     if not text:
         return True
     control_count = sum(
-        1
-        for ch in text
-        if not ch.isprintable() and ch not in ("\t", "\n", "\r", "\ufeff")
+        1 for ch in text if not ch.isprintable() and ch not in ("\t", "\n", "\r", "\ufeff")
     )
     return (control_count / len(text)) <= _MAX_NON_PRINTABLE_RATIO
 
 
-def _sanitize_modpack_class_b_bytes(
-    rel_path: str, raw: bytes
-) -> tuple[bytes | None, str | None]:
+def _sanitize_modpack_class_b_bytes(rel_path: str, raw: bytes) -> tuple[bytes | None, str | None]:
     """Sanitize encoding/NUL bytes and pre-screen secrets in modpack Class-B configs.
 
     Returns ``(sanitized_bytes, warning_message)``. ``sanitized_bytes`` is
@@ -1863,8 +1913,7 @@ def _sanitize_modpack_class_b_bytes(
             if not stripped:
                 return (
                     None,
-                    f"Skipped corrupt binary modpack config '{rel_path}' "
-                    "(contains only NUL bytes)",
+                    f"Skipped corrupt binary modpack config '{rel_path}' (contains only NUL bytes)",
                 )
             try:
                 text = stripped.decode("utf-8")
@@ -1987,10 +2036,7 @@ def _sanitize_install_plan_class_b(
 
     kept_files: list[InstallPlanFile] = []
     for plan_file in plan.files:
-        if (
-            plan_file.path.lower().endswith(".png")
-            or classify(plan_file.path) != "B"
-        ):
+        if plan_file.path.lower().endswith(".png") or classify(plan_file.path) != "B":
             kept_files.append(plan_file)
             continue
         verified = sanitized_downloaded.get(plan_file.path)
@@ -2063,9 +2109,7 @@ async def _enforce_main_branch_protection(server_id: str) -> None:
     is_protected = bool(getattr(main_row, "is_protected", False))
     policy = getattr(main_row, "protection_policy", None)
     allow_direct = (
-        bool(policy.get("allow_direct_commit", False))
-        if isinstance(policy, dict)
-        else False
+        bool(policy.get("allow_direct_commit", False)) if isinstance(policy, dict) else False
     )
     if is_protected and not allow_direct:
         raise BranchProtectedError(
@@ -2333,13 +2377,11 @@ async def _resolve_server_jar_entry_for_modpack(
             existing_lockfile.mc == plan.mc_version
             and existing_lockfile.loader.id.strip().lower() == loader_id
         )
-        exact_match = (
-            same_mc_and_loader
-            and existing_lockfile.loader.version == plan.loader_version
-        )
+        exact_match = same_mc_and_loader and existing_lockfile.loader.version == plan.loader_version
 
     if (
-        exact_match and existing_server_jar is not None
+        exact_match
+        and existing_server_jar is not None
         and await asyncio.to_thread(cas.has, existing_server_jar.sha256)
     ):
         return existing_server_jar
@@ -2413,9 +2455,7 @@ def _commit_advanced_modpack_install(
 ) -> tuple[str, list[str]]:
     repo_git = layout.repo_dir(server_id) / "repo.git"
     if not (repo_git.exists() or repo_git.is_symlink()):
-        init_res = GitRepositoryService(layout).initialize(
-            server_id, server_root, lockfile
-        )
+        init_res = GitRepositoryService(layout).initialize(server_id, server_root, lockfile)
         return init_res.main_sha, []
 
     branch_service = GitBranchService(layout)
@@ -2430,17 +2470,13 @@ def _commit_advanced_modpack_install(
     existing = branch_service.get_branch(server_id, server_root, install_branch)
     if existing is not None:
         with contextlib.suppress(Exception):
-            branch_service.delete_branch(
-                server_id, server_root, install_branch, force=True
-            )
+            branch_service.delete_branch(server_id, server_root, install_branch, force=True)
     branch_info = branch_service.create_branch(
         server_id, server_root, install_branch, start_point="main"
     )
     if branch_info.worktree_path is None:
         with contextlib.suppress(Exception):
-            branch_service.delete_branch(
-                server_id, server_root, install_branch, force=True
-            )
+            branch_service.delete_branch(server_id, server_root, install_branch, force=True)
         raise InfrastructureError(
             f"Modpack install branch '{install_branch}' has no active worktree"
         )
@@ -2476,9 +2512,7 @@ def _commit_advanced_modpack_install(
         )
     finally:
         with contextlib.suppress(Exception):
-            branch_service.delete_branch(
-                server_id, server_root, install_branch, force=True
-            )
+            branch_service.delete_branch(server_id, server_root, install_branch, force=True)
     warnings = [*save_res.warnings, *merge_res.warnings]
     return merge_res.commit_id, warnings
 
@@ -2486,64 +2520,72 @@ def _commit_advanced_modpack_install(
 # ── Host LEC endpoints ──────────────────────────────────────────────────────
 
 
-@lec_router.get("/entries", response_model=list[LecEntryResponse])
-async def list_lec_entries(
-    lec_store: Annotated[LecStore, Depends(get_lec_store)],
-    _current_user: Annotated[dict, Depends(require_admin_or_owner("settings:read"))],
-) -> list[LecEntryResponse]:
-    async with database.session_factory() as session:
-        result = await session.execute(
-            select(LoaderEnvCacheEntryModel).order_by(LoaderEnvCacheEntryModel.lec_key)
-        )
-        rows = list(result.scalars().all())
-        servers = await session.execute(
-            select(
-                ServerModel.id,
-                ServerModel.name,
-                ServerModel.root_path,
-                ServerModel.working_directory,
-            ).order_by(
-                ServerModel.name, ServerModel.id
-            )
-        )
-        server_rows = [
-            (
-                row.id,
-                row.name,
-                str(Path(row.root_path) / (row.working_directory or "."))
-                if row.root_path else None,
-            )
-            for row in servers
-        ]
-    classification = await asyncio.to_thread(
-        lec_store.classify_lec_references, server_rows
-    )
-
-    entries: dict[str, LecEntryResponse] = {}
+def _lec_rows_data(rows: Any) -> list[tuple[Any, ...]]:
+    data: list[tuple[Any, ...]] = []
     for row in rows:
         r = cast(Any, row)
-        key = str(r.lec_key)
+        data.append(
+            (
+                str(r.lec_key),
+                str(r.loader_id),
+                str(r.mc_version),
+                str(r.loader_version),
+                r.installer_version,
+                r.java_major,
+                str(r.status),
+                int(r.size_bytes or 0),
+                int(r.file_count or 0),
+                r.complete_manifest_sha256,
+                r.last_used_at,
+                r.updated_at,
+            )
+        )
+    return data
+
+
+async def _compute_lec_snapshot(
+    lec_store: LecStore,
+    rows_data: list[tuple[Any, ...]],
+    server_rows: list[tuple[str, str, str | None]],
+) -> tuple[list[LecEntryResponse], CacheUsageResponse]:
+    classification = await asyncio.to_thread(lec_store.classify_lec_references, server_rows)
+
+    entries: dict[str, LecEntryResponse] = {}
+    for (
+        key,
+        loader_id,
+        mc_version,
+        loader_version,
+        installer_version,
+        java_major,
+        status,
+        size_bytes,
+        file_count,
+        manifest_sha,
+        last_used_at,
+        updated_at,
+    ) in rows_data:
         entries[key] = LecEntryResponse(
             lec_key=key,
-            loader_id=str(r.loader_id),
-            mc_version=str(r.mc_version),
-            loader_version=str(r.loader_version),
-            installer_version=r.installer_version,
-            java_major=r.java_major,
-            status=str(r.status),
-            size_bytes=int(r.size_bytes or 0),
-            file_count=int(r.file_count or 0),
-            complete_manifest_sha256=r.complete_manifest_sha256,
-            ready_on_disk=lec_store.is_ready(key),
-            last_used_at=r.last_used_at,
-            updated_at=r.updated_at,
+            loader_id=loader_id,
+            mc_version=mc_version,
+            loader_version=loader_version,
+            installer_version=installer_version,
+            java_major=java_major,
+            status=status,
+            size_bytes=size_bytes,
+            file_count=file_count,
+            complete_manifest_sha256=manifest_sha,
+            ready_on_disk=lec_store.entry_present(key),
+            last_used_at=last_used_at,
+            updated_at=updated_at,
         )
 
     for norm, _entry_path in lec_store._iter_lec_entry_dirs():
         if norm in entries:
             continue
         try:
-            meta = lec_store.verify_entry(norm)
+            meta = lec_store._read_entry_metadata(norm)
             parts = parse_lec_key(norm)
         except Exception:
             continue
@@ -2568,7 +2610,64 @@ async def list_lec_entries(
         entry.used_by = [CachedLoaderServer(**server) for server in info.used_by]
         entry.reference_status = info.status
         entry.orphan_server_ids = list(info.orphan_server_ids)
-    return [entries[k] for k in sorted(entries)]
+    entry_list = [entries[k] for k in sorted(entries)]
+
+    loader_bytes, modpack_bytes, modpack_file_count = await asyncio.to_thread(lec_store.cache_usage)
+    live_server_ids = [str(row[0]) for row in server_rows]
+    orphaned_server_count, orphaned_bytes, _orphan_ids = await asyncio.to_thread(
+        lec_store.orphaned_host_state_summary, live_server_ids
+    )
+    usage = CacheUsageResponse(
+        loader_bytes=loader_bytes,
+        modpack_bytes=modpack_bytes,
+        modpack_file_count=modpack_file_count,
+        orphaned_server_count=orphaned_server_count,
+        orphaned_bytes=orphaned_bytes,
+    )
+    return entry_list, usage
+
+
+async def _load_lec_snapshot_inputs(
+    lec_store: LecStore,
+) -> tuple[str, list[tuple[Any, ...]], list[tuple[str, str, str | None]]]:
+    async with database.session_factory() as session:
+        result = await session.execute(
+            select(LoaderEnvCacheEntryModel).order_by(LoaderEnvCacheEntryModel.lec_key)
+        )
+        rows_data = _lec_rows_data(list(result.scalars().all()))
+        servers = await session.execute(
+            select(
+                ServerModel.id,
+                ServerModel.name,
+                ServerModel.root_path,
+                ServerModel.working_directory,
+            ).order_by(ServerModel.name, ServerModel.id)
+        )
+        server_rows = [
+            (
+                str(row.id),
+                str(row.name),
+                str(Path(row.root_path) / (row.working_directory or "."))
+                if row.root_path
+                else None,
+            )
+            for row in servers
+        ]
+    disk_fingerprint = await asyncio.to_thread(_lec_disk_fingerprint, lec_store)
+    key = _lec_snapshot_key(tuple(rows_data), tuple(server_rows), disk_fingerprint)
+    return key, rows_data, server_rows
+
+
+@lec_router.get("/entries", response_model=list[LecEntryResponse])
+async def list_lec_entries(
+    lec_store: Annotated[LecStore, Depends(get_lec_store)],
+    _current_user: Annotated[dict, Depends(require_admin_or_owner("settings:read"))],
+) -> list[LecEntryResponse]:
+    key, rows_data, server_rows = await _load_lec_snapshot_inputs(lec_store)
+    entries, _usage = await _get_lec_snapshot(
+        key, lambda: _compute_lec_snapshot(lec_store, rows_data, server_rows)
+    )
+    return entries
 
 
 @lec_router.get("/usage", response_model=CacheUsageResponse)
@@ -2576,22 +2675,11 @@ async def get_cache_usage(
     lec_store: Annotated[LecStore, Depends(get_lec_store)],
     _current_user: Annotated[dict, Depends(require_admin_or_owner("settings:read"))],
 ) -> CacheUsageResponse:
-    loader_bytes, modpack_bytes, modpack_file_count = await asyncio.to_thread(
-        lec_store.cache_usage
+    key, rows_data, server_rows = await _load_lec_snapshot_inputs(lec_store)
+    _entries, usage = await _get_lec_snapshot(
+        key, lambda: _compute_lec_snapshot(lec_store, rows_data, server_rows)
     )
-    async with database.session_factory() as session:
-        live_result = await session.execute(select(ServerModel.id))
-        live_server_ids = [str(row[0]) for row in live_result.all()]
-    orphaned_server_count, orphaned_bytes, _orphan_ids = await asyncio.to_thread(
-        lec_store.orphaned_host_state_summary, live_server_ids
-    )
-    return CacheUsageResponse(
-        loader_bytes=loader_bytes,
-        modpack_bytes=modpack_bytes,
-        modpack_file_count=modpack_file_count,
-        orphaned_server_count=orphaned_server_count,
-        orphaned_bytes=orphaned_bytes,
-    )
+    return usage
 
 
 @lec_router.post("/prewarm", response_model=LecPrewarmResponse, status_code=201)
@@ -2648,6 +2736,7 @@ async def prewarm_lec_entry(
                         )
                     )
                     await session.commit()
+            invalidate_lec_cache_snapshot()
             await op_service.complete_step(op.id, "PREWARM_LEC")
             await op_service.complete_operation(op.id)
             return res
@@ -2709,14 +2798,18 @@ async def gc_lec_cache(
         raise ValidationError("Confirmation applies to one cached loader only.", field="lec_key")
     async with database.session_factory() as session:
         active_operation = await session.scalar(
-            select(OperationModel.id).where(
-                OperationModel.status.in_((
-                    OperationStatus.QUEUED,
-                    OperationStatus.PREPARING,
-                    OperationStatus.RUNNING,
-                    OperationStatus.CANCEL_REQUESTED,
-                ))
-            ).limit(1)
+            select(OperationModel.id)
+            .where(
+                OperationModel.status.in_(
+                    (
+                        OperationStatus.QUEUED,
+                        OperationStatus.PREPARING,
+                        OperationStatus.RUNNING,
+                        OperationStatus.CANCEL_REQUESTED,
+                    )
+                )
+            )
+            .limit(1)
         )
         if active_operation is not None:
             raise ConflictError("Wait for active operations to finish before cleaning caches.")
@@ -2732,9 +2825,7 @@ async def gc_lec_cache(
             (
                 str(server_id),
                 str(name),
-                str(Path(root) / (workdir or "."))
-                if root
-                else None,
+                str(Path(root) / (workdir or ".")) if root else None,
             )
             for server_id, name, root, workdir in servers_result.all()
         ]
@@ -2750,6 +2841,7 @@ async def gc_lec_cache(
             purge_orphans=req.purge_orphans,
         )
         await session.commit()
+    invalidate_lec_cache_snapshot()
     return LecGcResponse(
         pruned_lec_keys=list(report.pruned_lec_keys),
         pruned_cas_digests=list(report.pruned_cas_digests),
@@ -2855,9 +2947,7 @@ def _collect_modpack_inspect_warnings(
         with contextlib.suppress(Exception):
             existing_lf = LockfileService(layout).read(server_id)
         if existing_lf is None and server_root is not None:
-            existing_lf = _read_lockfile_at(
-                server_root / ".onx-manager" / "onx-jars.lock.json"
-            )
+            existing_lf = _read_lockfile_at(server_root / ".onx-manager" / "onx-jars.lock.json")
         if existing_lf is None:
             repo_base = layout.repo_dir(server_id)
             repo_git = repo_base / "repo.git"
@@ -2893,9 +2983,7 @@ def _collect_modpack_inspect_warnings(
                 for dirpath, dirnames, filenames in os.walk(
                     mods_dir, topdown=True, followlinks=False
                 ):
-                    dirnames[:] = [
-                        d for d in dirnames if not (Path(dirpath) / d).is_symlink()
-                    ]
+                    dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
                     for filename in filenames:
                         lower_name = filename.lower()
                         if lower_name.endswith((".jar", ".jar.disabled")):
@@ -2909,14 +2997,12 @@ def _collect_modpack_inspect_warnings(
         warnings.append(f"existing_modpack_will_be_replaced:{existing_label}")
     elif existing_mod_count > 0:
         mod_word = "mod" if existing_mod_count == 1 else "mods"
-        warnings.append(
-            f"existing_modpack_will_be_replaced:{existing_mod_count} {mod_word}"
-        )
+        warnings.append(f"existing_modpack_will_be_replaced:{existing_mod_count} {mod_word}")
 
     eff_from_mc = (source_mc or (existing_lf.mc if existing_lf else "") or "").strip()
     eff_from_loader = (
-        source_loader or (existing_lf.loader.id if existing_lf else "") or ""
-    ).strip().lower()
+        (source_loader or (existing_lf.loader.id if existing_lf else "") or "").strip().lower()
+    )
     to_mc = (plan.mc_version or "").strip()
     to_loader = (plan.loader_id or "").strip().lower()
     mc_or_loader_changed = bool(
@@ -3134,9 +3220,7 @@ async def inspect_modpack(
                 now = loop.time()
                 speed_tracker.record(now, done)
                 speed_bps = (
-                    0.0
-                    if status in ("stalled", "retrying")
-                    else speed_tracker.speed_bps(now)
+                    0.0 if status in ("stalled", "retrying") else speed_tracker.speed_bps(now)
                 )
                 await event_bus.publish(
                     ModpackArchiveProgressEvent(
@@ -3257,9 +3341,7 @@ async def inspect_modpack(
         target_loader_id=plan.loader_id,
         target_loader_version=plan.loader_version,
         plan_json=plan_dict,
-        manual_blockers_json=[
-            cast(dict[str, Any], b.to_dict()) for b in plan.manual_blockers
-        ],
+        manual_blockers_json=[cast(dict[str, Any], b.to_dict()) for b in plan.manual_blockers],
     )
     return ModpackInspectResponse(
         server_id=server_id,
@@ -3305,9 +3387,7 @@ async def install_modpack(
     if server_mode == "advanced" and target_branch is None:
         target_branch = "main"
     is_working_branch_install = (
-        server_mode == "advanced"
-        and target_branch is not None
-        and target_branch != "main"
+        server_mode == "advanced" and target_branch is not None and target_branch != "main"
     )
     if server_mode == "advanced" and target_branch == "main":
         await _enforce_main_branch_protection(server_id)
@@ -3517,9 +3597,7 @@ async def install_modpack(
             target_unix_args_rel: str | None = None
             if current_plan.loader_id in ("forge", "neoforge", "quilt"):
                 with contextlib.suppress(Exception):
-                    target_unix_args_rel = lec_unix_args_relpath(
-                        parse_lec_key(candidate_lec_key)
-                    )
+                    target_unix_args_rel = lec_unix_args_relpath(parse_lec_key(candidate_lec_key))
 
             def _has_stale_loader_dirs(root: Path, expected_unix: str | None) -> bool:
                 for base_rel in (
@@ -3620,8 +3698,11 @@ async def install_modpack(
                 current_plan = replace_plan(
                     current_plan,
                     overrides=[
-                        *(override for override in current_plan.overrides
-                          if override.path != SERVER_ICON_PATH),
+                        *(
+                            override
+                            for override in current_plan.overrides
+                            if override.path != SERVER_ICON_PATH
+                        ),
                         icon_override,
                     ],
                 )
@@ -3783,10 +3864,7 @@ async def install_modpack(
                                 parsed_lc = json.loads(raw_lc)
                                 if isinstance(parsed_lc, dict):
                                     existing_lc = parsed_lc
-                        if (
-                            target_unix_args_rel
-                            and (server_root / target_unix_args_rel).is_file()
-                        ):
+                        if target_unix_args_rel and (server_root / target_unix_args_rel).is_file():
                             existing_lc["java_executable"] = existing_lc.get(
                                 "java_executable", "java"
                             )
@@ -3801,9 +3879,8 @@ async def install_modpack(
                             existing_lc.setdefault("environment", {})
                             existing_lc.setdefault("working_directory", "")
                             writable_srv.launch_config_json = json.dumps(existing_lc)
-                        elif (
-                            current_plan.loader_id not in ("forge", "neoforge", "quilt")
-                            and (existing_lc or (server_root / "server.jar").is_file())
+                        elif current_plan.loader_id not in ("forge", "neoforge", "quilt") and (
+                            existing_lc or (server_root / "server.jar").is_file()
                         ):
                             if (server_root / "server.jar").is_file():
                                 writable_srv.startup_jar = "server.jar"
@@ -3989,24 +4066,16 @@ async def plan_server_upgrade(
     target_install_plan: InstallPlan | None = None
     if body.staged_pack_id is not None:
         staged_row = cast(Any, await upgrade_service._upgrade_repo.get(body.staged_pack_id))
-        if (
-            staged_row is None
-            or str(staged_row.server_id) != server_id
-            or not staged_row.plan_json
-        ):
+        if staged_row is None or str(staged_row.server_id) != server_id or not staged_row.plan_json:
             raise NotFoundError(
                 f"Staged modpack '{body.staged_pack_id}' not found for server '{server_id}'"
             )
-        target_install_plan = _install_plan_from_dict(
-            cast(dict[str, Any], staged_row.plan_json)
-        )
+        target_install_plan = _install_plan_from_dict(cast(dict[str, Any], staged_row.plan_json))
 
     row, matrix = await upgrade_service.plan_upgrade(
         server_id,
         target_mc=body.target_mc,
-        target_loader=LoaderRef(
-            id=body.target_loader_id, version=body.target_loader_version
-        ),
+        target_loader=LoaderRef(id=body.target_loader_id, version=body.target_loader_version),
         mode=server_mode,
         branch=body.branch,
         server_root=server_root,
@@ -4078,9 +4147,7 @@ async def resolve_upgrade_manual_upload(
     while chunk := await file.read(_UPLOAD_CHUNK_BYTES):
         total += len(chunk)
         if total > _MAX_MANUAL_UPLOAD_BYTES:
-            raise HTTPException(
-                status_code=413, detail="Manual upload exceeds 512 MB limit"
-            )
+            raise HTTPException(status_code=413, detail="Manual upload exceeds 512 MB limit")
         chunks.append(chunk)
     payload = b"".join(chunks)
 
@@ -4393,9 +4460,7 @@ async def _verify_branch_container_boot(
         return True, None, 0.0
 
     async def _liveness_check() -> bool:
-        rc, out = await docker_runner(
-            ["inspect", "-f", "{{.State.Running}}", container_name]
-        )
+        rc, out = await docker_runner(["inspect", "-f", "{{.State.Running}}", container_name])
         return rc == 0 and str(out).strip().lower() == "true"
 
     async def _get_logs_since(since: datetime) -> str:
@@ -4575,13 +4640,9 @@ async def apply_server_upgrade(
 
         async def _emit_log(message: str, *, level: str = "info") -> None:
             with contextlib.suppress(Exception):
-                await op_service.emit_log(
-                    op.id, message, level=level, step_id=current_step_id
-                )
+                await op_service.emit_log(op.id, message, level=level, step_id=current_step_id)
 
-        async def _record_prepare_progress(
-            progress: float, context: dict[str, Any]
-        ) -> None:
+        async def _record_prepare_progress(progress: float, context: dict[str, Any]) -> None:
             if current_step_id != "PREPARE_AND_DOWNLOAD":
                 return
             await _operation_checkpoint(op_service, op.id)
@@ -4594,9 +4655,7 @@ async def apply_server_upgrade(
             if current_step_id == "BACKUP_AND_MERGE":
                 await op_service.record_step_progress(op.id, current_step_id, progress, context)
 
-        async def _record_health_checks(
-            checks: list[dict[str, Any]], progress: float
-        ) -> None:
+        async def _record_health_checks(checks: list[dict[str, Any]], progress: float) -> None:
             if current_step_id != "HEALTH_GATE":
                 return
             with contextlib.suppress(Exception):
@@ -4615,7 +4674,9 @@ async def apply_server_upgrade(
                 result = getattr(health_gate, "last_result", None)
                 if result is not None and result.warnings:
                     await op_service.record_step_progress(
-                        op.id, current_step_id, 1.0,
+                        op.id,
+                        current_step_id,
+                        1.0,
                         {"checks": list(result.checks), "warnings": list(result.warnings)},
                     )
             await op_service.complete_step(op.id, current_step_id)
@@ -4639,9 +4700,7 @@ async def apply_server_upgrade(
             ):
                 # Reflect target MC/loader right before Health Gate boot so Docker
                 # selects the exact target Java runtime (e.g. Java 21 or Java 25).
-                await _set_server_runtime_identity(
-                    str(row.target_mc), str(row.target_loader_id)
-                )
+                await _set_server_runtime_identity(str(row.target_mc), str(row.target_loader_id))
                 identity_updated = True
             stage_msg = stage_log_messages.get(next_step_id)
             if stage_msg:
@@ -4677,9 +4736,7 @@ async def apply_server_upgrade(
             target_overrides: dict[str, bytes] = {}
             if row.plan_json:
                 plan = _install_plan_from_dict(cast(dict[str, Any], row.plan_json))
-                overrides_dir = _staged_upgrade_overrides_dir(
-                    layout, server_id, upgrade_id
-                )
+                overrides_dir = _staged_upgrade_overrides_dir(layout, server_id, upgrade_id)
                 target_overrides = await asyncio.to_thread(
                     _read_override_blobs_from_dir, overrides_dir, plan
                 )
@@ -4696,14 +4753,10 @@ async def apply_server_upgrade(
                     on_check=_record_health_checks,
                     on_log=_emit_log,
                 )
-            resolved_bytes = {
-                k: v.encode("utf-8") for k, v in req.resolved_conflicts.items()
-            }
+            resolved_bytes = {k: v.encode("utf-8") for k, v in req.resolved_conflicts.items()}
 
             if server_mode == "advanced" and not targets_main:
-                branch_label = str(
-                    row.upgrade_branch or branch_policy["source_branch"]
-                )
+                branch_label = str(row.upgrade_branch or branch_policy["source_branch"])
                 branch_head_before: str | None = None
                 if in_place_branch_upgrade:
                     with contextlib.suppress(Exception):
@@ -4716,8 +4769,7 @@ async def apply_server_upgrade(
                         if pre_br is not None:
                             branch_head_before = pre_br.sha
                     await _emit_log(
-                        f"Upgrading offline branch '{branch_label}' in-place "
-                        f"to {target_label}..."
+                        f"Upgrading offline branch '{branch_label}' in-place to {target_label}..."
                     )
                 else:
                     await _emit_log(
@@ -4735,9 +4787,7 @@ async def apply_server_upgrade(
                     on_progress=_record_prepare_progress,
                 )
                 prepared_any = cast(Any, prepared_branch)
-                target_branch = str(
-                    prepared_any.upgrade_branch or branch_policy["source_branch"]
-                )
+                target_branch = str(prepared_any.upgrade_branch or branch_policy["source_branch"])
                 await event_bus.publish(
                     UpgradeBranchPreparedEvent(
                         server_id=server_id,
@@ -4769,9 +4819,7 @@ async def apply_server_upgrade(
                             "detail": "Skipped by user",
                         }
                     ]
-                    await _emit_log(
-                        f"Branch '{target_branch}' Health Gate skipped by user."
-                    )
+                    await _emit_log(f"Branch '{target_branch}' Health Gate skipped by user.")
                 elif upgrade_service._branch_runtime_service is not None:
                     await _advance_stage("HEALTH_GATE")
                     branch_checks = [
@@ -4866,6 +4914,7 @@ async def apply_server_upgrade(
                                 )
                         if in_place_branch_upgrade and branch_head_before:
                             with contextlib.suppress(Exception):
+
                                 def _revert_in_place() -> None:
                                     br_now = upgrade_service._git_branch_service.get_branch(
                                         server_id, server_root, target_branch
@@ -4937,9 +4986,7 @@ async def apply_server_upgrade(
                         )
                 await upgrade_service._cleanup_upgrade_staging_dir(server_id, upgrade_id)
                 enriched_ok = dict(
-                    getattr(latest_row, "matrix_json", None)
-                    or prepared_any.matrix_json
-                    or {}
+                    getattr(latest_row, "matrix_json", None) or prepared_any.matrix_json or {}
                 )
                 if branch_checks:
                     enriched_ok["health_gate_checks"] = list(branch_checks)

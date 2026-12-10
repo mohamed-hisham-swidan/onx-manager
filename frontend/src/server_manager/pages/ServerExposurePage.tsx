@@ -257,6 +257,11 @@ export function ServerExposurePage() {
 
   const isEnabled = exposure?.desired_state === "ENABLED";
   const aggregateStatus = exposure?.aggregate_status || "DISABLED";
+  const isPendingStart =
+    Boolean(exposure?.pending_start) || aggregateStatus === "PENDING_START";
+  const pendingStartMessage = isNonMainBranch
+    ? `Saved — tunnel will activate automatically when branch "${activeBranch}" starts.`
+    : "Saved — tunnel will activate automatically when this server starts.";
   const isReclaimRequired = aggregateStatus === "RECLAIM_REQUIRED";
   const teardownPending = exposure?.error_code === "EXPOSURE_TEARDOWN_PENDING";
   const network = exposure?.network_observation;
@@ -281,8 +286,10 @@ export function ServerExposurePage() {
   const tunnelStatusLabel =
     aggregateStatus === "ACTIVE"
       ? "Active"
-      : aggregateStatus === "STARTING"
-        ? "Starting..."
+      : isPendingStart
+        ? "Waiting to start"
+        : aggregateStatus === "STARTING"
+          ? "Starting..."
         : aggregateStatus === "ERROR"
           ? "Error"
           : aggregateStatus === "CLAIM_REQUIRED"
@@ -293,15 +300,20 @@ export function ServerExposurePage() {
                 ? "Degraded"
                 : "Off";
   const isTunnelStarting = aggregateStatus === "STARTING";
-  const probeDisabledReason = isTunnelStarting
-    ? "Tunnel is still starting — wait a moment and try again."
-    : isServerOfflineKnown
-      ? "Server is offline — start the server before testing reachability."
-      : null;
+  const probeDisabledReason = isPendingStart
+    ? "Tunnel will activate when the server starts — start the server before testing reachability."
+    : isTunnelStarting
+      ? "Tunnel is still starting — wait a moment and try again."
+      : isServerOfflineKnown
+        ? "Server is offline — start the server before testing reachability."
+        : null;
   const publicJavaAddress = javaRoute?.public_address ?? null;
   const connectionSummary = (() => {
     if (isEnabled && aggregateStatus === "ACTIVE" && publicJavaAddress) {
       return `Players can connect at ${publicJavaAddress}.`;
+    }
+    if (isPendingStart) {
+      return pendingStartMessage;
     }
     if (isTunnelStarting) {
       return "Tunnel is still starting — the public address will appear here once it is assigned.";
@@ -367,6 +379,7 @@ export function ServerExposurePage() {
                     : tunnelStatusLabel === "Error"
                       ? "border-status-danger-border bg-status-danger-bg text-status-danger"
                       : isTunnelStarting ||
+                          isPendingStart ||
                           ["Claim required", "Action required", "Degraded"].includes(
                             tunnelStatusLabel,
                           )
@@ -461,6 +474,17 @@ export function ServerExposurePage() {
               </p>
             )}
           </div>
+        </div>
+      )}
+
+      {isPendingStart && (
+        <div
+          data-testid="exposure-pending-start-banner"
+          role="status"
+          className="flex flex-wrap items-center gap-2 rounded-xl border border-status-warning-border bg-status-warning-bg p-4 text-xs"
+        >
+          <Icon name="info" size={16} className="shrink-0 text-status-warning" />
+          <p className="font-medium text-text-secondary">{pendingStartMessage}</p>
         </div>
       )}
 
@@ -691,8 +715,10 @@ export function ServerExposurePage() {
                     ? "Tunnel error"
                     : isEnabled && aggregateStatus === "CLAIM_REQUIRED"
                       ? "Claim required"
-                      : isEnabled && aggregateStatus === "STARTING"
-                        ? "Starting..."
+                      : isEnabled && isPendingStart
+                        ? "Waiting to start"
+                        : isEnabled && aggregateStatus === "STARTING"
+                          ? "Starting..."
                         : isEnabled && aggregateStatus === "DEGRADED"
                           ? "Degraded"
                           : teardownPending

@@ -84,6 +84,7 @@ function CurseForgeCard({ canWrite }: { canWrite: boolean }) {
     queryKey: queryKeys.p55.curseforgeIntegration(),
     queryFn: async () => api.getCurseForgeIntegrationStatus?.() ?? null,
     enabled: hasStatusApi,
+    staleTime: 30_000,
   });
 
   const [apiKey, setApiKey] = useState("");
@@ -137,9 +138,21 @@ function CurseForgeCard({ canWrite }: { canWrite: boolean }) {
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="space-y-0.5">
-          <h3 className="text-sm font-semibold text-text-primary">CurseForge API Key</h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold text-text-primary">CurseForge API Key</h3>
+            <span
+              data-testid="curseforge-experimental-badge"
+              className="inline-flex items-center rounded-full border border-status-warning-border bg-status-warning-bg px-2 py-0.5 text-[10px] font-semibold text-status-warning"
+            >
+              Experimental
+            </span>
+          </div>
           <p className="text-xs text-text-muted">
             Required for installing CurseForge modpacks. Stored encrypted.
+          </p>
+          <p className="text-xs text-text-muted">
+            Experimental — requires your own CurseForge developer API key; Modrinth is
+            recommended for built-in support.
           </p>
         </div>
 
@@ -233,12 +246,14 @@ function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
     queryKey: queryKeys.p55.lecEntries(),
     queryFn: async () => api.listLecEntries?.() ?? [],
     enabled: hasLecApi,
+    staleTime: 30_000,
   });
 
   const usageQuery = useQuery({
     queryKey: queryKeys.p55.cacheUsage(),
     queryFn: async () => api.getCacheUsage?.(),
     enabled: typeof api.getCacheUsage === "function",
+    staleTime: 30_000,
   });
   const orphanedCount = usageQuery.data?.orphaned_server_count ?? 0;
   const orphanedBytes = usageQuery.data?.orphaned_bytes ?? 0;
@@ -544,6 +559,7 @@ function ModpackFileCacheCard({ canWrite }: { canWrite: boolean }) {
   const usage = useQuery({
     queryKey: queryKeys.p55.cacheUsage(),
     queryFn: () => api.getCacheUsage(),
+    staleTime: 30_000,
   });
   const clean = useMutation({
     mutationFn: () => api.gcLecEntries({ scope: "modpacks", min_age_days: 7 }),

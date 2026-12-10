@@ -364,6 +364,12 @@ describe("SettingsPage", () => {
 
     fireEvent.click(screen.getAllByRole("tab", { name: /Modpacks & Cache/i })[0]);
     expect(await screen.findByText("CurseForge API Key")).toBeInTheDocument();
+    expect(await screen.findByTestId("curseforge-experimental-badge")).toHaveTextContent(
+      "Experimental",
+    );
+    expect(
+      screen.getByText(/requires your own CurseForge developer API key/i),
+    ).toBeInTheDocument();
 
     fireEvent.click(screen.getAllByRole("tab", { name: /Invitations/i })[0]);
     expect(await screen.findByRole("heading", { name: "Team Members" })).toBeInTheDocument();

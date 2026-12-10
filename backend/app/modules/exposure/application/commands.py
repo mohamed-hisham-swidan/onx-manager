@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import uuid
@@ -125,6 +126,27 @@ async def compute_desired_agent_running(session: AsyncSession) -> bool:
 
 TEARDOWN_PENDING = "EXPOSURE_TEARDOWN_PENDING"
 
+PENDING_START_CODE = "PENDING_START"
+
+
+def _pending_start_message(branch_name: str) -> str:
+    scope = f"branch '{branch_name}'" if branch_name and branch_name != "main" else "this server"
+    return f"Saved — tunnel will activate automatically when {scope} starts."
+
+
+def _is_runtime_up(ctx_info: dict[str, Any]) -> bool:
+    return str(ctx_info.get("branch_runtime_status") or "").strip().lower() in (
+        "running",
+        "starting",
+    )
+
+
+def _is_pending_start(exposure: ServerExposure) -> bool:
+    return exposure.aggregate_status == ExposureStatus.PENDING_START or any(
+        t.error_code == PENDING_START_CODE for t in exposure.targets
+    )
+
+
 _SERVER_ROUTE_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
@@ -141,6 +163,7 @@ def _serialized_server_route(handler):
     async def run(self, command):
         async with _server_route_lock(command.server_id):
             return await handler(self, command)
+
     return run
 
 
@@ -430,8 +453,10 @@ async def _sync_server_playit_targets(
         owner = _managed_target_name(target)
         matched = next(
             (
-                route for route in existing_tunnels
-                if route.name == owner and route.id
+                route
+                for route in existing_tunnels
+                if route.name == owner
+                and route.id
                 and route.local_port == target.local_port
                 and route.port_type == target.protocol.value
                 and not route.is_disabled
@@ -580,7 +605,6 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
             )
 
         async with UnitOfWork(self._event_bus) as uow:
-
             repo: ServerExposureRepository = SQLServerExposureRepository(uow.session)
             agent_repo: HostAgentRepository = SQLHostAgentRepository(uow.session)
             eff_branch = ctx_info["branch_name"]
@@ -598,12 +622,90 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                 exposure.set_method(method)
 
             if desired == DesiredState.ENABLED:
-                if ctx_info["is_branch"] and target_game_port is None:
-                    raise ConflictError(
-                        f"Branch '{eff_branch}' container is not provisioned yet. "
-                        "Create and start the branch container to allocate an isolated "
-                        "port before enabling external tunnels.",
-                        code="BRANCH_CONTAINER_NOT_PROVISIONED",
+                deferred = target_game_port is None or not _is_runtime_up(ctx_info)
+                if deferred:
+                    message = _pending_start_message(eff_branch)
+                    sub_prefix_d = (
+                        command.subdomain_prefix.strip() if command.subdomain_prefix else None
+                    )
+                    base_dom_d = command.base_domain.strip() if command.base_domain else None
+                    cf_mode_d = command.cloudflare_mode
+                    exposure.set_branch_routing(
+                        cloudflare_mode=cf_mode_d
+                        if method == ExposureMethod.CLOUDFLARE_TCP
+                        else None,
+                        subdomain_prefix=sub_prefix_d,
+                        base_domain=base_dom_d,
+                        srv_record_enabled=(
+                            bool(command.srv_record_enabled)
+                            if method != ExposureMethod.PLAYIT
+                            else False
+                        ),
+                        ephemeral=(
+                            cf_mode_d == "quick" and method == ExposureMethod.CLOUDFLARE_TCP
+                        ),
+                    )
+                    if target_game_port is not None:
+                        stale = [
+                            t
+                            for t in exposure.targets
+                            if t.service_type == ServiceType.JAVA
+                            and t.local_port != target_game_port
+                        ]
+                        for st in stale:
+                            exposure.remove_target(st.id or "")
+                        if not exposure.targets:
+                            exposure.enable(
+                                server_port=target_game_port,
+                                target_id=str(uuid.uuid4().hex),
+                            )
+                        ports_repo_d = SQLServerRegisteredPortRepository(uow.session)
+                        for t in exposure.targets:
+                            reg_port = None
+                            if t.service_type != ServiceType.JAVA:
+                                reg_model = await ports_repo_d.get_by_service_type(
+                                    command.server_id, t.service_type.value
+                                )
+                                reg_port = reg_model.port if reg_model else None
+                            exposure.validate_target_port(
+                                local_port=t.local_port,
+                                server_port=target_game_port,
+                                service_type=t.service_type,
+                                registered_port=reg_port,
+                            )
+                            t.mark_pending_start(message)
+                    else:
+                        for t in list(exposure.targets):
+                            exposure.remove_target(t.id or "")
+                    exposure.set_desired_state(DesiredState.ENABLED)
+                    if method == ExposureMethod.CLOUDFLARE_TCP:
+                        if command.cloudflare_token.strip():
+                            ciphertext = _panel_encryption().encrypt(
+                                command.cloudflare_token.strip().encode("utf-8")
+                            )
+                            exposure.set_cloudflare_credentials(
+                                exposure.cloudflare_tunnel_id or "", ciphertext
+                            )
+                        host_d = command.hostname.strip()
+                        if not host_d and sub_prefix_d and base_dom_d:
+                            host_d = f"{sub_prefix_d}.{base_dom_d}"
+                        if host_d:
+                            for t in exposure.targets:
+                                if not t.public_address:
+                                    t.set_public_address(host_d)
+                    _fold_aggregate(exposure)
+                    await repo.save(exposure)
+                    agent_d = await agent_repo.get()
+                    desired_running_d = await compute_desired_agent_running(uow.session)
+                    if desired_running_d != agent_d.desired_agent_running:
+                        agent_d.set_desired_agent_running(desired_running_d)
+                        await agent_repo.save(agent_d)
+                    for event in exposure.collect_events():
+                        uow.add_event(event)
+                    await uow.commit()
+                    return CommandResult(
+                        success=True,
+                        data=_exposure_payload(exposure, branch_context=ctx_info),
                     )
                 assert target_game_port is not None
 
@@ -794,8 +896,10 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
 
         token = command.cloudflare_token.strip()
         hostname = command.hostname.strip()
-        if not hostname and getattr(command, "subdomain_prefix", None) and getattr(
-            command, "base_domain", None
+        if (
+            not hostname
+            and getattr(command, "subdomain_prefix", None)
+            and getattr(command, "base_domain", None)
         ):
             hostname = f"{command.subdomain_prefix.strip()}.{command.base_domain.strip()}"
 
@@ -981,11 +1085,39 @@ class EnableServerExposureHandler(CommandHandler[EnableServerExposureCommand]):
                 raise WarningNotAcknowledgedError()
 
             game_port = ctx["game_port"]
-            if game_port is None:
-                raise ConflictError(
-                    "Provision this branch before enabling its provider route.",
-                    error_code="BRANCH_CONTAINER_NOT_PROVISIONED",
-                )
+            if game_port is None or not _is_runtime_up(ctx):
+                exposure.set_desired_state(DesiredState.ENABLED)
+                if game_port is not None:
+                    stale_e = [
+                        t
+                        for t in exposure.targets
+                        if t.service_type == ServiceType.JAVA and t.local_port != game_port
+                    ]
+                    for st in stale_e:
+                        exposure.remove_target(st.id or "")
+                    if not exposure.targets:
+                        exposure.enable(
+                            server_port=game_port,
+                            target_id=str(uuid.uuid4().hex),
+                        )
+                    for t in exposure.targets:
+                        t.mark_pending_start(_pending_start_message(ctx["branch_name"]))
+                else:
+                    for t in list(exposure.targets):
+                        exposure.remove_target(t.id or "")
+                _fold_aggregate(exposure)
+                await repo.save(exposure)
+                desired_running_e = await compute_desired_agent_running(uow.session)
+                agent_e = await agent_repo.get()
+                if desired_running_e != agent_e.desired_agent_running:
+                    agent_e.set_desired_agent_running(desired_running_e)
+                    await agent_repo.save(agent_e)
+                for event in exposure.collect_events():
+                    uow.add_event(event)
+                await uow.commit()
+                payload_e = _exposure_payload(exposure, branch_context=ctx)
+                payload_e["target"] = payload_e["targets"][-1] if payload_e["targets"] else None
+                return CommandResult(success=True, data=payload_e)
             exposure.enable(
                 server_port=game_port,
                 target_id=str(uuid.uuid4().hex),
@@ -1436,8 +1568,7 @@ class DeleteServerPortHandler(CommandHandler[DeleteServerPortCommand]):
                     )
                 all_ports = await ports_repo.list_for_server(command.server_id)
                 port_ids = [
-                    p.id for p in all_ports
-                    if p.service_type == target_to_remove.service_type.value
+                    p.id for p in all_ports if p.service_type == target_to_remove.service_type.value
                 ]
 
             if exposure and target_to_remove:
@@ -1518,7 +1649,6 @@ class GenerateClaimHandler(CommandHandler[GenerateClaimCommand]):
 
     async def handle(self, command: GenerateClaimCommand) -> CommandResult:
         async with UnitOfWork(self._event_bus) as uow:
-
             repo: HostAgentRepository = SQLHostAgentRepository(uow.session)
             agent = await repo.get()
 
@@ -1732,7 +1862,8 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
             # Evaluate idempotency while allowing retries from ERROR/STOPPED,
             # RECLAIM_REQUIRED credential rotation, port changes, and Cloudflare mode switches.
             if (
-                panel.method == method and panel.desired_state == desired
+                panel.method == method
+                and panel.desired_state == desired
                 and panel.error_code != TEARDOWN_PENDING
             ):
                 is_reclaim_rotation = (
@@ -1752,9 +1883,7 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
                     and command.external_port is not None
                     and command.external_port != panel.external_port
                 )
-                current_cf_mode = (
-                    "quick" if panel.cloudflare_tunnel_id == "quick" else "token"
-                )
+                current_cf_mode = "quick" if panel.cloudflare_tunnel_id == "quick" else "token"
                 is_cf_mode_switch = (
                     method == PanelExposureMethod.CLOUDFLARE_TUNNEL
                     and desired == DesiredState.ENABLED
@@ -1780,14 +1909,8 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
                     return CommandResult(
                         success=True, data=_panel_payload(panel, access_mode=access_mode)
                     )
-                if (
-                    access_mode_changed
-                    and not (
-                        is_reclaim_rotation
-                        or is_error_retry
-                        or is_port_change
-                        or is_cf_mode_switch
-                    )
+                if access_mode_changed and not (
+                    is_reclaim_rotation or is_error_retry or is_port_change or is_cf_mode_switch
                 ):
                     await uow.commit()
                     await close_local_authority()
@@ -1805,8 +1928,10 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
                 and command.external_port != panel.external_port
             )
             if (
-                prev_method != method or desired == DesiredState.DISABLED
-                or replace_mapping or panel.error_code == TEARDOWN_PENDING
+                prev_method != method
+                or desired == DesiredState.DISABLED
+                or replace_mapping
+                or panel.error_code == TEARDOWN_PENDING
             ) and not await _detach_panel_provider(uow, panel):
                 panel.update(prev_method, DesiredState.DISABLED)
                 panel.set_status(ExposureStatus.ERROR)
@@ -1996,7 +2121,9 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
             elif panel.cloudflare_token_ciphertext and panel.cloudflare_tunnel_id != "quick":
                 try:
                     token_str = (
-                        _panel_encryption().decrypt(panel.cloudflare_token_ciphertext).decode("utf-8")
+                        _panel_encryption()
+                        .decrypt(panel.cloudflare_token_ciphertext)
+                        .decode("utf-8")
                     )
                 except Exception as exc:
                     raise ValidationError(
@@ -2128,6 +2255,7 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
         panel.set_error(None)
         token_bytes = token.encode("utf-8")
         if is_token_mode:
+
             async def _restart_tok(t=token_bytes):
                 sup = get_cloudflared_supervisor()
                 if sup.is_running:
@@ -2475,7 +2603,8 @@ async def _reconcile_playit_tunnels() -> None:
                         t.name == f"{IDENTITY.temp_prefix_new}panel-{panel.id}"
                         and t.local_port == internal_port
                         and t.port_type == "tcp"
-                        and t.id and t.display_address
+                        and t.id
+                        and t.display_address
                         and not t.is_disabled
                     ):
                         addr = t.display_address
@@ -2493,6 +2622,8 @@ async def _reconcile_playit_tunnels() -> None:
             for exposure in exposures:
                 changed = False
                 for target in exposure.targets:
+                    if target.error_code == PENDING_START_CODE:
+                        continue
                     if target.status != ExposureStatus.DISABLED and (
                         target.status != ExposureStatus.ACTIVE or not target.playit_tunnel_id
                     ):
@@ -2501,7 +2632,8 @@ async def _reconcile_playit_tunnels() -> None:
                                 t.name == _managed_target_name(target)
                                 and t.local_port == target.local_port
                                 and t.port_type == target.protocol.value
-                                and t.id and t.display_address
+                                and t.id
+                                and t.display_address
                                 and not t.is_disabled
                             ):
                                 target.playit_tunnel_id = t.id
@@ -2640,6 +2772,8 @@ async def _persist_playit_status(status: ExposureStatus) -> None:
             exposures = await server_repo.list_playit_enabled()
             for exposure in exposures:
                 for target in exposure.targets:
+                    if target.error_code == PENDING_START_CODE:
+                        continue
                     if target.status != ExposureStatus.DISABLED:
                         if status == ExposureStatus.ACTIVE:
                             target.mark_active(target.public_address or "")
@@ -2748,11 +2882,13 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
                     exposure.desired_state == DesiredState.ENABLED
                     and exposure.method == ExposureMethod.PORT_FORWARD
                 ):
+
                     def _make_reconcile_upnp(exp=exposure):
                         async def _act():
                             for target in exp.targets:
                                 await _attempt_server_upnp_mapping(
-                                    exp.server_id, target,
+                                    exp.server_id,
+                                    target,
                                     external_port=_extract_target_external_port(target),
                                 )
                             _fold_aggregate(exp)
@@ -2760,6 +2896,7 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
                                 p_repo = SQLServerExposureRepository(post_uow.session)
                                 await p_repo.save(exp)
                                 await post_uow.commit()
+
                         return _act
 
                     post_commit.append(_make_reconcile_upnp())
@@ -2775,6 +2912,7 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
                         and not srv_supervisor.is_running
                     )
                     if should_start:
+
                         def _make_reconcile_cf(
                             sid=exposure.server_id,
                             bname=exposure.branch_name,
@@ -2795,6 +2933,7 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
                                     logger.exception(
                                         "Failed to decrypt server cloudflare token on reconcile"
                                     )
+
                             return _act
 
                         post_commit.append(_make_reconcile_cf())
@@ -2821,6 +2960,7 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
                 and agent.secret_ciphertext
                 and not supervisor.is_running
             ):
+
                 def _make_reconcile_playit(ctext=agent.secret_ciphertext):
                     async def _act():
                         sup = get_playit_supervisor()
@@ -2831,6 +2971,7 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
                             await sup.start(secret_bytes, on_status=_persist_playit_status)
                         except Exception:
                             logger.exception("Failed to decrypt secret on reconcile")
+
                     return _act
 
                 post_commit.append(_make_reconcile_playit())
@@ -3003,8 +3144,98 @@ def _fold_aggregate(exposure: ServerExposure) -> None:
         exposure.set_aggregate_status(ExposureStatus.DISABLED)
         return
     statuses = [t.status for t in exposure.targets]
+    if not statuses:
+        # Enabled with no provisioned port/target yet: saved, waiting for start.
+        if exposure.aggregate_status != ExposureStatus.ERROR:
+            exposure.set_aggregate_status(ExposureStatus.PENDING_START)
+        return
     folded = aggregate_precedence(statuses)
     exposure.set_aggregate_status(folded)
+
+
+async def reconcile_pending_exposure_on_start(
+    server_id: str,
+    branch_name: str = "main",
+    *,
+    event_bus: EventBus | None = None,
+) -> bool:
+    """Activate a saved exposure once its container has started.
+
+    Returns True when a pending exposure was found and activation ran.
+    Activation failures are recorded on the exposure targets as a readable
+    error instead of raising into the container-start lifecycle.
+    """
+    eff_branch = (branch_name or "main").strip() or "main"
+    async with UnitOfWork(event_bus) as uow:
+        exposure = await SQLServerExposureRepository(uow.session).get(
+            server_id, branch_name=eff_branch
+        )
+        if exposure is None or exposure.desired_state != DesiredState.ENABLED:
+            return False
+        if not _is_pending_start(exposure):
+            return False
+        method = exposure.method
+        cf_mode = exposure.cloudflare_mode
+        cf_token = ""
+        if exposure.cloudflare_token_ciphertext:
+            try:
+                cf_token = (
+                    _panel_encryption()
+                    .decrypt(exposure.cloudflare_token_ciphertext)
+                    .decode("utf-8")
+                )
+            except Exception:
+                cf_token = ""
+        hostname = ""
+        for t in exposure.targets:
+            if t.public_address:
+                hostname = t.public_address
+                break
+        cmd = SetServerExposureCommand(
+            server_id=server_id,
+            branch_name=eff_branch,
+            method=method.value,
+            desired_state="ENABLED",
+            cloudflare_mode=cf_mode if method == ExposureMethod.CLOUDFLARE_TCP else None,
+            cloudflare_token=cf_token,
+            hostname=hostname.split("://", 1)[-1].split("/", 1)[0].split(":")[0]
+            if hostname
+            else "",
+            subdomain_prefix=exposure.subdomain_prefix,
+            base_domain=exposure.base_domain,
+            srv_record_enabled=exposure.srv_record_enabled,
+            external_port=None,
+            acknowledged_warning=True,
+            actor_id="container-start",
+        )
+    try:
+        result = await SetServerExposureHandler(event_bus or EventBus()).handle(cmd)
+        if not result.success:
+            raise ConflictError(result.error or "Exposure activation failed after container start.")
+    except Exception as exc:
+        logger.warning(
+            "Deferred exposure activation failed for %s:%s: %s", server_id, eff_branch, exc
+        )
+        message = (
+            f"Could not activate the saved tunnel when the server started: {exc}. "
+            "Open Network & Public Exposure to review and retry."
+        )
+        async with UnitOfWork(event_bus) as uow:
+            repo = SQLServerExposureRepository(uow.session)
+            current = await repo.get(server_id, branch_name=eff_branch)
+            if current is not None:
+                for t in current.targets:
+                    if t.error_code == PENDING_START_CODE:
+                        with contextlib.suppress(Exception):
+                            t.mark_error(code="ACTIVATION_FAILED", message=message)
+                if not current.targets:
+                    current.set_aggregate_status(ExposureStatus.ERROR)
+                else:
+                    _fold_aggregate(current)
+                await repo.save(current)
+                await uow.commit()
+        return True
+    return True
 
 
 def _agent_payload(agent: HostPlayitAgent) -> dict:
@@ -3066,9 +3297,7 @@ def _panel_payload(
             "or switch to Cloudflare Tunnel / playit.gg."
         )
     elif panel.error_code == "CLOUDFLARED_NOT_FOUND":
-        fix_hint = (
-            "Install the cloudflared binary on this host and retry."
-        )
+        fix_hint = "Install the cloudflared binary on this host and retry."
     elif panel.error_code in ("DENY_LIST_VIOLATION", "INVALID_PORT"):
         fix_hint = (
             "Choose an unreserved port between 1024 and 65535 "
@@ -3168,11 +3397,7 @@ def _exposure_payload(
             upnp_status = "IDLE"
 
     srv_hint = None
-    if (
-        exposure.subdomain_prefix
-        and exposure.base_domain
-        and (allocated_port is not None)
-    ):
+    if exposure.subdomain_prefix and exposure.base_domain and (allocated_port is not None):
         ext_port = allocated_port
         if exposure.targets:
             ext_port = _extract_target_external_port(exposure.targets[0])
@@ -3186,6 +3411,10 @@ def _exposure_payload(
         else exposure.method.value
     )
 
+    if error_code is None and exposure.aggregate_status == ExposureStatus.PENDING_START:
+        error_code = PENDING_START_CODE
+        error_message = _pending_start_message(exposure.branch_name)
+
     return {
         "server_id": exposure.server_id,
         "branch_name": exposure.branch_name,
@@ -3195,6 +3424,8 @@ def _exposure_payload(
         "method": reported_method,
         "desired_state": exposure.desired_state.value,
         "aggregate_status": exposure.aggregate_status.value,
+        "pending_start": exposure.aggregate_status == ExposureStatus.PENDING_START,
+        "last_error": error_message if exposure.aggregate_status == ExposureStatus.ERROR else None,
         "error_code": error_code,
         "error_message": error_message,
         "cloudflare_tunnel_id": exposure.cloudflare_tunnel_id,

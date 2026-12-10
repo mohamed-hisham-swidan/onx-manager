@@ -111,7 +111,7 @@ const PANEL_EXPOSURE_METHODS: ReadonlyArray<ExposureMethodCardItem> = [
   },
   {
     id: "port_forward",
-    icon: { kind: "icon", name: "network" },
+    icon: { kind: "icon", name: "port-forward" },
     title: "Port Forward",
     description: "Direct access via your router's public IP.",
   },

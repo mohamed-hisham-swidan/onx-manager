@@ -98,6 +98,15 @@ describe("InfoPage", () => {
     expect(within(support).queryByRole("link", { name: "Star the GitHub repository" })).not.toBeInTheDocument();
   });
 
+  it("opens directly with the ONX Manager brand without a redundant Info header", async () => {
+    getSetupStatus.mockResolvedValue(STATUS);
+    renderInfoPage();
+
+    expect(screen.queryByRole("heading", { name: "Info" })).not.toBeInTheDocument();
+    expect(screen.queryByText("About this panel and where to get help.")).not.toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "ONX Manager" })).toBeInTheDocument();
+  });
+
   it("shows the unofficial-project notice", async () => {
     getSetupStatus.mockResolvedValue(STATUS);
     renderInfoPage();

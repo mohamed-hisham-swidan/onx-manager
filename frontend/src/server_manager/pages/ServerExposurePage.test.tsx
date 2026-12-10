@@ -1321,6 +1321,51 @@ describe("ServerExposurePage", () => {
       expect(await screen.findByText("Network & Public Exposure")).toBeInTheDocument();
       expect(container.querySelector('svg[aria-label="playit"]')).not.toBeNull();
       expect(container.querySelector('svg[aria-label="cloudflare"]')).not.toBeNull();
+
+      // Port Forward uses the bidirectional port glyph, not the generic network dots.
+      const portForwardCard = screen.getByRole("button", { name: /Port Forward/i });
+      expect(portForwardCard.innerHTML).toContain("M4 4v16");
+      expect(portForwardCard.innerHTML).not.toContain('cx="12" cy="5"');
+    });
+
+    it("shows the deferred pending-start state with calm saved copy", async () => {
+      mockGetServerExposure.mockResolvedValue({
+        ...defaultExposureResponse,
+        method: "playit",
+        desired_state: "ENABLED",
+        aggregate_status: "PENDING_START",
+        pending_start: true,
+        targets: [
+          {
+            id: "tgt-pending",
+            exposure_id: "exp-1",
+            protocol: "tcp",
+            service_type: "java",
+            local_port: 25565,
+            public_address: null,
+            status: "PENDING_START",
+            error_code: "PENDING_START",
+            error_message:
+              "Saved — tunnel will activate automatically when this server starts.",
+            dashboard_url: null,
+            setup_instructions: null,
+          },
+        ],
+      });
+
+      renderServerExposurePage();
+
+      const banner = await screen.findByTestId("exposure-pending-start-banner");
+      expect(banner).toHaveTextContent(
+        "Saved — tunnel will activate automatically when this server starts.",
+      );
+      expect(screen.getByTestId("tunnel-status-pill")).toHaveTextContent(
+        "Tunnel: Waiting to start",
+      );
+      expect(screen.getByTestId("connection-summary")).toHaveTextContent(
+        "Saved — tunnel will activate automatically when this server starts.",
+      );
+      expect(screen.getByTestId("test-reachability-btn")).toBeDisabled();
     });
   });
 });

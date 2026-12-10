@@ -206,8 +206,7 @@ class TestAsyncUPnPService:
                 )
             )
             assert (
-                await service.delete_mapping(external_port=8000, owner="ONX-Manager-Panel")
-                is True
+                await service.delete_mapping(external_port=8000, owner="ONX-Manager-Panel") is True
             )
             mock_upnp.delete_port_mapping.assert_awaited_once_with(
                 external_port=8000, protocol="TCP"
@@ -238,8 +237,8 @@ class TestServerUPnPCommands:
     async def test_mapping_success_address_format_conflict_retry_and_idempotency(
         self, tmp_path: Path
     ) -> None:
-        await seed_server("srv-upnp-1", "S1", tmp_path / "s1", port=25565)
-        await seed_server("srv-upnp-2", "S2", tmp_path / "s2", port=25565)
+        await seed_server("srv-upnp-1", "S1", tmp_path / "s1", port=25565, status="running")
+        await seed_server("srv-upnp-2", "S2", tmp_path / "s2", port=25565, status="running")
         bus = EventBus()
 
         # 1. Direct success reports bare {ip}:{port} (no http:// scheme) and is idempotent.
@@ -302,7 +301,7 @@ class TestServerUPnPCommands:
         self, tmp_path: Path, error_code: str, message: str
     ) -> None:
         sid = f"srv-err-{error_code.lower()}"
-        await seed_server(sid, "ErrSrv", tmp_path / sid, port=25565)
+        await seed_server(sid, "ErrSrv", tmp_path / sid, port=25565, status="running")
         await _seed_port_forward_exposure(sid)
 
         err_result = UPnPResult(success=False, error_code=error_code, error_message=message)
@@ -326,7 +325,7 @@ class TestServerUPnPCommands:
         assert valid is False and code == "DENY_LIST_VIOLATION"
 
         sid = f"srv-deny-{blocked_port}"
-        await seed_server(sid, "DenySrv", tmp_path / sid, port=blocked_port)
+        await seed_server(sid, "DenySrv", tmp_path / sid, port=blocked_port, status="running")
         with pytest.raises(InvalidValueError, match="deny-list|reserved for internal services"):
             await CreateExposureTargetHandler(EventBus()).handle(
                 CreateExposureTargetCommand(server_id=sid)
@@ -359,7 +358,7 @@ class TestServerUPnPCommands:
             )
 
         # Changing server's game port invalidates stale exposure target on enable.
-        await seed_server("srv-pchg", "PortChange", tmp_path / "pc", port=25565)
+        await seed_server("srv-pchg", "PortChange", tmp_path / "pc", port=25565, status="running")
         bus = EventBus()
         await CreateExposureTargetHandler(bus).handle(
             CreateExposureTargetCommand(server_id="srv-pchg")
@@ -380,7 +379,7 @@ class TestServerUPnPCommands:
             )
 
     async def test_reconcile_recovers_missing_mapping_and_restart(self, tmp_path: Path) -> None:
-        await seed_server("srv-rec", "RecSrv", tmp_path / "rec", port=25565)
+        await seed_server("srv-rec", "RecSrv", tmp_path / "rec", port=25565, status="running")
         await _seed_port_forward_exposure("srv-rec")
         bus = EventBus()
 
@@ -417,7 +416,7 @@ class TestServerUPnPCommands:
         self, tmp_path: Path, cleanup_action: str
     ) -> None:
         sid = f"srv-clean-{cleanup_action}"
-        await seed_server(sid, "CleanSrv", tmp_path / sid, port=25565)
+        await seed_server(sid, "CleanSrv", tmp_path / sid, port=25565, status="running")
         await _seed_port_forward_exposure(sid)
         bus = EventBus()
 

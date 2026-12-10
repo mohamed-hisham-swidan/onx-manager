@@ -592,8 +592,8 @@ class TestPlayitSupervisorLifecycle:
 class TestServerPlayitCommands:
     async def test_multi_server_and_panel_share_single_agent_process(self, tmp_path: Path) -> None:
         await _seed_claimed_agent()
-        await seed_server("srv-1", "Server 1", tmp_path / "s1", port=25565)
-        await seed_server("srv-2", "Server 2", tmp_path / "s2", port=25566)
+        await seed_server("srv-1", "Server 1", tmp_path / "s1", port=25565, status="running")
+        await seed_server("srv-2", "Server 2", tmp_path / "s2", port=25566, status="running")
 
         bus = EventBus()
         en = EnableServerExposureHandler(bus)
@@ -643,7 +643,7 @@ class TestServerPlayitCommands:
     async def test_unclaimed_target_and_manual_public_address_validation(
         self, tmp_path: Path
     ) -> None:
-        await seed_server("srv-addr", "Addr", tmp_path / "a", port=25565)
+        await seed_server("srv-addr", "Addr", tmp_path / "a", port=25565, status="running")
         bus = EventBus()
 
         with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()):
@@ -700,8 +700,8 @@ class TestServerPlayitCommands:
         self, tmp_path: Path
     ) -> None:
         await _seed_claimed_agent()
-        await seed_server("srv-mc", "MC", tmp_path / "mc", port=25565)
-        await seed_server("srv-adopt", "Adopt", tmp_path / "ad", port=25566)
+        await seed_server("srv-mc", "MC", tmp_path / "mc", port=25565, status="running")
+        await seed_server("srv-adopt", "Adopt", tmp_path / "ad", port=25566, status="running")
         bus = EventBus()
         en = EnableServerExposureHandler(bus)
         dis = DisableServerExposureHandler(bus)
@@ -818,7 +818,9 @@ class TestServerPlayitCommands:
             DisableServerExposureHandler,
         )
 
-        await seed_server("srv-clear-tid", "ClearTid", tmp_path / "srv-clear-tid", port=25565)
+        await seed_server(
+            "srv-clear-tid", "ClearTid", tmp_path / "srv-clear-tid", port=25565, status="running"
+        )
         bus = EventBus()
 
         async with UnitOfWork() as uow:
@@ -944,3 +946,36 @@ async def test_playit_monitor_stays_starting_until_socket_responds(tmp_path: Pat
         sup._stop_event.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_playit_monitor_starting_times_out_with_actionable_error(tmp_path: Path) -> None:
+    """A socket that never answers must surface ERROR instead of hanging on STARTING."""
+    sup = PlayitAgentSupervisor(
+        run_dir=tmp_path / "ready-timeout", health_interval=0.01, ready_timeout=0.05
+    )
+    sup._process = _mock_subprocess(pid=515151)
+    sup._set_status(ExposureStatus.STARTING)
+    assert sup.is_running is True
+
+    task = asyncio.create_task(sup._monitor_loop())
+    try:
+        with patch(
+            "app.modules.exposure.infrastructure.playit_agent._probe_unix_socket",
+            new_callable=AsyncMock,
+            return_value=False,
+        ):
+            await asyncio.wait_for(_wait_for_status(sup, ExposureStatus.ERROR), timeout=2.0)
+        assert "did not become ready" in (sup.error_message or "")
+        assert "socket" in (sup.error_message or "").lower()
+    finally:
+        sup._stop_event.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _wait_for_status(sup: PlayitAgentSupervisor, wanted: ExposureStatus) -> None:
+    for _ in range(400):
+        if sup.status == wanted:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"status stayed {sup.status}, expected {wanted}")

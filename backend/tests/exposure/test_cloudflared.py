@@ -645,7 +645,7 @@ class TestServerCloudflareTcpCommands:
     async def test_warning_acknowledgment_required(
         self, ack: bool | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        await seed_server("srv-w", "WarnSrv", tmp_path / "w", port=25565)
+        await seed_server("srv-w", "WarnSrv", tmp_path / "w", port=25565, status="running")
         client = _FakeCloudflareClient()
         self._patch_boundaries(monkeypatch, client)
 
@@ -665,7 +665,7 @@ class TestServerCloudflareTcpCommands:
         assert client.create_attempts == 0
 
     async def test_missing_token_or_hostname_rejected(self, tmp_path: Path) -> None:
-        await seed_server("srv-val", "ValSrv", tmp_path / "v", port=25565)
+        await seed_server("srv-val", "ValSrv", tmp_path / "v", port=25565, status="running")
         bus = EventBus()
         await CreateExposureTargetHandler(bus).handle(
             CreateExposureTargetCommand(server_id="srv-val")
@@ -698,7 +698,7 @@ class TestServerCloudflareTcpCommands:
     async def test_enable_idempotency_token_redaction_disable_reconcile_and_remove(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        await seed_server("srv-1", "Survival", tmp_path / "s1", port=25565)
+        await seed_server("srv-1", "Survival", tmp_path / "s1", port=25565, status="running")
         client = _FakeCloudflareClient()
         supervisors: dict[str, _FakeServerSupervisor] = {}
         self._patch_boundaries(monkeypatch, client, supervisors)
@@ -767,9 +767,9 @@ class TestServerCloudflareTcpCommands:
     async def test_reclaim_rotation_degraded_and_provider_errors(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        await seed_server("srv-rot", "RotSrv", tmp_path / "rot", port=25565)
-        await seed_server("srv-auth", "AuthSrv", tmp_path / "auth", port=25566)
-        await seed_server("srv-api", "ApiSrv", tmp_path / "api", port=25567)
+        await seed_server("srv-rot", "RotSrv", tmp_path / "rot", port=25565, status="running")
+        await seed_server("srv-auth", "AuthSrv", tmp_path / "auth", port=25566, status="running")
+        await seed_server("srv-api", "ApiSrv", tmp_path / "api", port=25567, status="running")
         bus = EventBus()
 
         # 1. Status callbacks (DEGRADED, RECLAIM_REQUIRED) + in-place rotation recovery.
@@ -861,8 +861,8 @@ class TestServerCloudflareTcpCommands:
     async def test_server_isolation_concurrent_enable_and_port_guards(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        await seed_server("srv-a", "A", tmp_path / "a", port=25565)
-        await seed_server("srv-b", "B", tmp_path / "b", port=25566)
+        await seed_server("srv-a", "A", tmp_path / "a", port=25565, status="running")
+        await seed_server("srv-b", "B", tmp_path / "b", port=25566, status="running")
         client = _FakeCloudflareClient()
         supervisors: dict[str, _FakeServerSupervisor] = {}
         self._patch_boundaries(monkeypatch, client, supervisors)

@@ -104,6 +104,7 @@ class ReachabilityProbeResult(BaseModel):
     state: (
         Literal[
             "tunnel_starting",
+            "pending_start",
             "server_offline",
             "not_configured",
             "unsupported_method",
@@ -126,6 +127,8 @@ class ServerExposureResponse(BaseResponse):
     method: str
     desired_state: str
     aggregate_status: str
+    pending_start: bool = False
+    last_error: str | None = None
     error_code: str | None = None
     error_message: str | None = None
     cloudflare_tunnel_id: str | None = None

@@ -1209,7 +1209,6 @@ async def test_refresh_rollback_confirm_and_release_pins_e2e(
     from app.modules.versioning.domain.runtime_liveness import RuntimeLiveness, RuntimeState
     from app.modules.versioning.infrastructure import runtime_adapters
 
-
     class _FakeDockerRuntime:
         """Hermetic ServerRuntimePort stub exercising real export, swap, journal & pins."""
 
@@ -1821,9 +1820,7 @@ async def test_merge_into_non_main_does_not_sync_live_icon_or_identity(
     feat = branch_svc.get_branch(SERVER_ID, root, "feat")
     assert feat is not None and feat.worktree_path is not None
     icon = _png_bytes(b"release-only-icon")
-    _commit_feat_identity(
-        feat.worktree_path, icon=icon, server_name="Release Name"
-    )
+    _commit_feat_identity(feat.worktree_path, icon=icon, server_name="Release Name")
 
     res = await client.post(
         f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
@@ -1840,3 +1837,71 @@ async def test_merge_into_non_main_does_not_sync_live_icon_or_identity(
     assert not (root / "server-icon.png").exists()
     row = await _read_server_row(SERVER_ID)
     assert row.name == "Merge HTTP Server"
+
+
+@POSIX_ONLY
+async def test_git_merge_never_touches_per_branch_exposure_rows(
+    git_env: tuple[HostStateLayout, Path, Path, str, str, Path],
+) -> None:
+    """Merging branches must not copy, overwrite, or disrupt exposure config."""
+    from app.core.persistence.unit_of_work import UnitOfWork
+    from app.modules.exposure.domain.aggregate import ServerExposure
+    from app.modules.exposure.domain.value_objects import (
+        DesiredState,
+        ExposureMethod,
+        ExposureStatus,
+    )
+    from app.modules.exposure.infrastructure.repository import SQLServerExposureRepository
+
+    layout, root, _repo_git, _main_sha, _feature_sha, feature_wt = git_env
+    await seed_server("srv-1", "Merge Exposure Server", root, port=25565, mode="advanced")
+
+    async with UnitOfWork() as uow:
+        repo = SQLServerExposureRepository(uow.session)
+        main_exp = ServerExposure(
+            server_id="srv-1",
+            branch_name="main",
+            method=ExposureMethod.PLAYIT,
+            id="exp-main-1",
+        )
+        main_exp.enable(server_port=25565, target_id="tgt-main-1")
+        main_exp.targets[0].mark_active("main.ply.gg:25565")
+        await repo.save(main_exp)
+
+        feature_exp = ServerExposure(
+            server_id="srv-1",
+            branch_name="feature",
+            method=ExposureMethod.PORT_FORWARD,
+            id="exp-feature-1",
+        )
+        feature_exp.enable(server_port=25600, target_id="tgt-feature-1")
+        feature_exp.targets[0].mark_pending_start("Saved — tunnel will activate automatically.")
+        feature_exp.set_aggregate_status(ExposureStatus.PENDING_START)
+        await repo.save(feature_exp)
+        await uow.commit()
+
+    main_wt = root / ".onx" / "worktrees" / "main"
+    main_head = _commit_file(main_wt, "config/app.yml", "a: 5\nb: 2\n", "main edit")
+    feature_head = _commit_file(feature_wt, "config/app.yml", "a: 1\nb: 20\n", "feature edit")
+    result = GitMergeService(layout).merge(
+        server_id="srv-1",
+        server_root=root,
+        target_branch_name="main",
+        parent_commit_ids=[main_head, feature_head],
+        message="clean merge with exposures intact",
+    )
+    assert len(result.commit_id) == 40
+
+    async with UnitOfWork() as uow:
+        repo = SQLServerExposureRepository(uow.session)
+        main_after = await repo.get("srv-1", branch_name="main")
+        feature_after = await repo.get("srv-1", branch_name="feature")
+        assert main_after is not None and feature_after is not None
+        assert main_after.method == ExposureMethod.PLAYIT
+        assert main_after.desired_state == DesiredState.ENABLED
+        assert main_after.targets[0].local_port == 25565
+        assert main_after.targets[0].public_address == "main.ply.gg:25565"
+        assert feature_after.method == ExposureMethod.PORT_FORWARD
+        assert feature_after.desired_state == DesiredState.ENABLED
+        assert feature_after.targets[0].local_port == 25600
+        assert feature_after.targets[0].status == ExposureStatus.PENDING_START

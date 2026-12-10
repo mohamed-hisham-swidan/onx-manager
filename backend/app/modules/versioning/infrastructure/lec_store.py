@@ -132,9 +132,7 @@ class LecReferenceClassification:
             )
         orphans = self.orphan_server_ids_by_key.get(lec_key, ())
         if orphans:
-            return LecReferenceInfo(
-                lec_key=lec_key, status="orphaned", orphan_server_ids=orphans
-            )
+            return LecReferenceInfo(lec_key=lec_key, status="orphaned", orphan_server_ids=orphans)
         return LecReferenceInfo(lec_key=lec_key, status="unused")
 
     def status_for(self, lec_key: str) -> Literal["in_use", "orphaned", "unused"]:
@@ -190,9 +188,7 @@ def _hash_fd(fd: int, max_bytes: int = 64 * 1024 * 1024) -> str:
 def _unix_args_relpath(parts: LecKeyParts) -> str:
     if parts.loader == "neoforge":
         if parts.version.startswith("1.20.1-"):
-            return (
-                f"libraries/net/minecraftforge/forge/{parts.version}/unix_args.txt"
-            )
+            return f"libraries/net/minecraftforge/forge/{parts.version}/unix_args.txt"
         return f"libraries/net/neoforged/neoforge/{parts.version}/unix_args.txt"
     if parts.loader == "forge":
         return f"libraries/net/minecraftforge/forge/{parts.mc}-{parts.version}/unix_args.txt"
@@ -235,17 +231,28 @@ def _tree_bytes(path: Path) -> int:
     total = 0
     if path.is_symlink():
         return 0
-    if path.is_file():
-        with contextlib.suppress(OSError):
-            total += path.lstat().st_size
-        return total
-    for current, _dirs, files in os.walk(path, topdown=True, followlinks=False):
-        for name in files:
-            target = Path(current) / name
+    try:
+        if path.is_file():
             with contextlib.suppress(OSError):
-                metadata = target.lstat()
-                if stat.S_ISREG(metadata.st_mode):
-                    total += metadata.st_size
+                total += path.lstat().st_size
+            return total
+    except OSError:
+        return 0
+    stack: list[Path] = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False):
+                    total += entry.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
     return total
 
 
@@ -309,6 +316,14 @@ class LecStore:
     def is_ready(self, lec_key: str) -> bool:
         try:
             self.verify_entry(lec_key)
+        except Exception:
+            return False
+        return True
+
+    def entry_present(self, lec_key: str) -> bool:
+        """Fast listing check: completion marker parses, without hashing the payload."""
+        try:
+            self._read_entry_metadata(lec_key)
         except Exception:
             return False
         return True
@@ -422,11 +437,7 @@ class LecStore:
         if parts.loader in {"forge", "neoforge", "quilt"}:
             unix_rel = _unix_args_relpath(parts)
             unix_path = entry / unix_rel
-            if (
-                unix_path.is_symlink()
-                or not unix_path.is_file()
-                or unix_path.stat().st_size <= 0
-            ):
+            if unix_path.is_symlink() or not unix_path.is_file() or unix_path.stat().st_size <= 0:
                 raise ValidationError("LEC entry has no non-empty unix_args.txt", field="lec")
 
         if file_count == 0:
@@ -715,9 +726,7 @@ class LecStore:
                 for name in files:
                     file_path = Path(current) / name
                     if file_path.is_symlink():
-                        raise ValidationError(
-                            "LEC tree must not contain symlinks", field="lec"
-                        )
+                        raise ValidationError("LEC tree must not contain symlinks", field="lec")
                     rel = _relative_to(entry, file_path)
                     sources.append((rel, file_path.lstat().st_size))
         if not sources:
@@ -807,9 +816,7 @@ class LecStore:
     # Eviction
     # ------------------------------------------------------------------
 
-    def _collect_lockfile_references(
-        self, lockfiles: Iterable[Path]
-    ) -> tuple[set[str], set[str]]:
+    def _collect_lockfile_references(self, lockfiles: Iterable[Path]) -> tuple[set[str], set[str]]:
         lec_keys: set[str] = set()
         cas_digests: set[str] = set()
         for path in lockfiles:
@@ -821,9 +828,7 @@ class LecStore:
         return lec_keys, cas_digests
 
     @staticmethod
-    def _accumulate_refs(
-        lockfile: LockfileV21, lec_keys: set[str], cas_digests: set[str]
-    ) -> None:
+    def _accumulate_refs(lockfile: LockfileV21, lec_keys: set[str], cas_digests: set[str]) -> None:
         if lockfile.lec is not None:
             with contextlib.suppress(Exception):
                 parse_lec_key(lockfile.lec.key)
@@ -850,12 +855,16 @@ class LecStore:
         for ref in refs.stdout.decode("ascii").splitlines():
             tree = subprocess.run(
                 [*git, "ls-tree", ref, "--", lockfile],
-                check=True, capture_output=True, timeout=15,
+                check=True,
+                capture_output=True,
+                timeout=15,
             )
             if tree.stdout:
                 blob = subprocess.run(
                     [*git, "show", f"{ref}:{lockfile}"],
-                    check=True, capture_output=True, timeout=15,
+                    check=True,
+                    capture_output=True,
+                    timeout=15,
                 )
                 yield blob.stdout
 
@@ -863,8 +872,7 @@ class LecStore:
         if not root:
             return []
         return [
-            Path(root) / path
-            for path in ("onx-jars.lock.json", ".onx-manager/onx-jars.lock.json")
+            Path(root) / path for path in ("onx-jars.lock.json", ".onx-manager/onx-jars.lock.json")
         ]
 
     def _git_references(
@@ -987,14 +995,10 @@ class LecStore:
         users_by_key: dict[str, list[dict[str, str]]] = {}
         live_cas: set[str] = set()
         for server_id, name, root in live_rows:
-            keys, digests = self._live_server_references(
-                server_id, root, history_cas=include_cas
-            )
+            keys, digests = self._live_server_references(server_id, root, history_cas=include_cas)
             live_cas.update(digests)
             for key in keys:
-                users_by_key.setdefault(key, []).append(
-                    {"server_id": server_id, "name": name}
-                )
+                users_by_key.setdefault(key, []).append({"server_id": server_id, "name": name})
 
         extra_keys, extra_digests = self._collect_lockfile_references(
             [
@@ -1022,9 +1026,7 @@ class LecStore:
                     continue
                 if _safe_server_child_dir(server_meta, child.name) is None:
                     continue
-                keys, digests = self._collect_lockfile_references(
-                    [child / "onx-jars.lock.json"]
-                )
+                keys, digests = self._collect_lockfile_references([child / "onx-jars.lock.json"])
                 _note_orphan(child.name, keys, digests if include_cas else ())
 
         repos = self._layout.repos
@@ -1049,9 +1051,7 @@ class LecStore:
                         tier1_cas.update(collect_tier1_gc_roots(server_dir))
 
         return LecReferenceClassification(
-            live_users_by_key={
-                key: tuple(users) for key, users in users_by_key.items()
-            },
+            live_users_by_key={key: tuple(users) for key, users in users_by_key.items()},
             orphan_server_ids_by_key={
                 key: tuple(sorted(ids)) for key, ids in orphan_by_key.items()
             },
@@ -1079,15 +1079,31 @@ class LecStore:
                 if stat.S_ISREG(metadata.st_mode):
                     yield blob, metadata
 
+    def cas_blob_count(self) -> int:
+        """Count CAS blobs by name only (no per-file stat), for cache fingerprints."""
+        root = self._layout.cas / "sha256"
+        if not root.is_dir() or root.is_symlink():
+            return 0
+        count = 0
+        try:
+            prefixes = list(os.scandir(root))
+        except OSError:
+            return 0
+        for prefix in prefixes:
+            try:
+                if prefix.is_symlink() or not prefix.is_dir(follow_symlinks=False):
+                    continue
+                for blob in os.scandir(prefix.path):
+                    if _SHA256_RE.fullmatch(blob.name) and blob.name[:2] == prefix.name:
+                        count += 1
+            except OSError:
+                continue
+        return count
+
     def cache_usage(self) -> tuple[int, int, int]:
         loader_bytes = 0
         for _key, entry in self._iter_lec_entry_dirs():
-            for directory, _, files in os.walk(entry):
-                for name in files:
-                    with contextlib.suppress(FileNotFoundError):
-                        metadata = (Path(directory) / name).lstat()
-                        if stat.S_ISREG(metadata.st_mode):
-                            loader_bytes += metadata.st_size
+            loader_bytes += _tree_bytes(entry)
         cas_bytes = cas_files = 0
         for _, metadata in self._cas_blobs():
             cas_bytes += metadata.st_size
@@ -1194,10 +1210,7 @@ class LecStore:
         rows: dict[str, LoaderEnvCacheEntryModel] = {}
         if session is not None:
             result = await session.execute(select(LoaderEnvCacheEntryModel))
-            rows = {
-                row.lec_key: row
-                for row in result.scalars().all()
-            }
+            rows = {row.lec_key: row for row in result.scalars().all()}
 
         pruned_lec: list[str] = []
         freed = orphan_freed
@@ -1207,11 +1220,7 @@ class LecStore:
                 continue
             if norm in live_lec_keys and not (lec_key == norm and confirm_in_use):
                 continue
-            if (
-                norm in orphan_lec_keys
-                and lec_key != norm
-                and not purge_orphans
-            ):
+            if norm in orphan_lec_keys and lec_key != norm and not purge_orphans:
                 continue
             row = rows.get(norm)
             last_used: datetime | None = None
@@ -1219,9 +1228,7 @@ class LecStore:
                 raw_last_used = cast(Any, row).last_used_at
                 if isinstance(raw_last_used, datetime):
                     last_used = (
-                        raw_last_used
-                        if raw_last_used.tzinfo
-                        else raw_last_used.replace(tzinfo=UTC)
+                        raw_last_used if raw_last_used.tzinfo else raw_last_used.replace(tzinfo=UTC)
                     )
             if last_used is None:
                 marker = entry / EXPORT_MARKER_NAME

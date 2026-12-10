@@ -135,6 +135,14 @@ export function useServerExposure(
         );
         return;
       }
+      if (updated.pending_start || updated.aggregate_status === "PENDING_START") {
+        toast(
+          "success",
+          "Exposure Saved",
+          "Saved — tunnel will activate automatically when this server starts.",
+        );
+        return;
+      }
       if (updated.aggregate_status === "STARTING") {
         toast(
           "info",
@@ -176,6 +184,14 @@ export function useServerExposure(
           "info",
           "Action Required",
           updated.error_message || "Authorization or token replacement is required to continue.",
+        );
+        return;
+      }
+      if (updated.pending_start || updated.aggregate_status === "PENDING_START") {
+        toast(
+          "success",
+          "Exposure Saved",
+          "Saved — tunnel will activate automatically when this server starts.",
         );
         return;
       }

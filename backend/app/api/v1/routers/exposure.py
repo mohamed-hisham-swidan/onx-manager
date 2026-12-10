@@ -269,6 +269,13 @@ def _classify_probe_prerequisite(result: dict) -> tuple[str, str, str, str] | No
         ),
         None,
     )
+    if result.get("pending_start") or result.get("aggregate_status") == "PENDING_START":
+        return (
+            "pending_start",
+            "pending_start",
+            "Tunnel will activate when the server starts.",
+            "The exposure is saved and will activate automatically when this server starts.",
+        )
     if (
         result.get("aggregate_status") == "STARTING"
         or (java_target is not None and java_target.get("status") == "STARTING")

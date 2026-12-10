@@ -1363,6 +1363,13 @@ function ModpackInstallWizardModalInner({
                   <option value="mrpack">Modrinth (.mrpack)</option>
                   <option value="curseforge">CurseForge (.zip)</option>
                 </select>
+                {format === "curseforge" && (
+                  <p data-testid="curseforge-experimental-note" className="mt-1.5 text-[11px] leading-relaxed text-text-muted">
+                    <span className="font-semibold text-status-warning">Experimental</span>
+                    {" "}— CurseForge packs need your own developer API key and may need
+                    manual downloads. Modrinth is recommended for built-in support.
+                  </p>
+                )}
               </div>
               <label className="flex items-end gap-2 pb-1.5 text-xs text-text-secondary cursor-pointer">
                 <input

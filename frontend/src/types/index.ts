@@ -638,6 +638,7 @@ export type DesiredStateType = "ENABLED" | "DISABLED";
 export type ExposureStatusType =
   | "DISABLED"
   | "STARTING"
+  | "PENDING_START"
   | "ACTIVE"
   | "STOPPING"
   | "STOPPED"
@@ -714,6 +715,7 @@ export interface TargetResponse {
 
 export type ReachabilityProbeState =
   | "tunnel_starting"
+  | "pending_start"
   | "server_offline"
   | "not_configured"
   | "unsupported_method"
@@ -754,6 +756,8 @@ export interface ServerExposureResponse {
   method: ExposureMethodType;
   desired_state: DesiredStateType;
   aggregate_status: ExposureStatusType;
+  pending_start?: boolean;
+  last_error?: string | null;
   error_code: string | null;
   error_message: string | null;
   cloudflare_tunnel_id: string | null;

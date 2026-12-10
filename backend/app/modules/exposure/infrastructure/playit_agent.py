@@ -39,6 +39,8 @@ MAX_RESTARTS = 5
 BACKOFF_BASE_SECONDS = 2.0
 RECONCILE_TIMEOUT_SECONDS = 2.0
 SOCKET_PROBE_TIMEOUT_SECONDS = 0.2
+READY_TIMEOUT_SECONDS = 90.0
+STARTING_POLL_SECONDS = 2.0
 SIGTERM_WAIT_SECONDS = 5.0
 SIGKILL_WAIT_SECONDS = 3.0
 
@@ -153,13 +155,20 @@ def _is_pid_alive_and_playit(pid: int) -> bool:
     if is_windows():
         return True
 
-    # Inspect /proc/{pid}/cmdline on Linux
+    # Inspect /proc/{pid}/cmdline on Linux; match whole argv tokens so an
+    # unrelated process that merely mentions playit in an argument (for
+    # example a test runner) is not mistaken for the agent binary.
     try:
         cmdline_path = Path(f"/proc/{pid}/cmdline")
         if cmdline_path.exists():
             raw = cmdline_path.read_bytes()
-            cmdline = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
-            return "playit" in cmdline or "playitd" in cmdline
+            tokens = raw.split(b"\x00")
+            for token in tokens:
+                name = token.decode("utf-8", errors="replace").strip().lower()
+                name = name.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+                if name in {"playit", "playitd", "agent"}:
+                    return True
+            return False
     except Exception:
         pass
     return True
@@ -178,9 +187,20 @@ async def _probe_unix_socket(
             asyncio.open_unix_connection(str(socket_path)),
             timeout=timeout,
         )
-        writer.close()
-        await writer.wait_closed()
-        return True
+        try:
+            # playitd answers every IPC connection with a JSON hello line.
+            # A listening socket that accepts the connection but stays silent
+            # within the probe window still proves the daemon is up; an
+            # immediate close with no data means a stale/non-playit socket.
+            try:
+                line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+            except TimeoutError:
+                return True
+            return bool(line)
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
     except Exception:
         return False
 
@@ -196,12 +216,15 @@ class PlayitAgentSupervisor:
         stale_after: float = STALE_AFTER_SECONDS,
         max_restarts: int = MAX_RESTARTS,
         backoff_base: float = BACKOFF_BASE_SECONDS,
+        ready_timeout: float = READY_TIMEOUT_SECONDS,
     ) -> None:
         self._run_dir = run_dir or _get_default_run_dir()
         self._health_interval = health_interval
         self._stale_after = stale_after
         self._max_restarts = max_restarts
         self._backoff_base = backoff_base
+        self._ready_timeout = ready_timeout
+        self._starting_since: float | None = None
 
         self._lifecycle_lock = asyncio.Lock()
         self._current_secret_bytes: bytes | None = None
@@ -655,7 +678,12 @@ class PlayitAgentSupervisor:
         """Periodic health monitoring and crash recovery."""
         while not self._stop_event.is_set():
             try:
-                await asyncio.sleep(self._health_interval)
+                interval = (
+                    min(self._health_interval, STARTING_POLL_SECONDS)
+                    if self._status == ExposureStatus.STARTING
+                    else self._health_interval
+                )
+                await asyncio.sleep(interval)
                 if self._stop_event.is_set():
                     break
 
@@ -669,6 +697,20 @@ class PlayitAgentSupervisor:
                         )
                         if socket_alive:
                             self._set_status(ExposureStatus.ACTIVE)
+                        elif (
+                            self._status == ExposureStatus.STARTING
+                            and self._starting_since is not None
+                            and time.monotonic() - self._starting_since > self._ready_timeout
+                        ):
+                            self._error_message = (
+                                "playit agent did not become ready: the playitd control "
+                                f"socket at {self.socket_path} did not respond within "
+                                f"{self._ready_timeout:.0f}s. Check that the installed "
+                                "playitd binary starts correctly, then re-authorize the "
+                                "agent from Network & Public Exposure."
+                            )
+                            logger.error("Playit readiness timed out: %s", self._error_message)
+                            self._set_status(ExposureStatus.ERROR)
                     if self._on_reconcile:
                         try:
                             await self._on_reconcile()
@@ -783,6 +825,8 @@ class PlayitAgentSupervisor:
 
     def _set_status(self, new_status: ExposureStatus) -> None:
         """Transition status and dispatch async notification callback."""
+        if new_status == ExposureStatus.STARTING and self._status != ExposureStatus.STARTING:
+            self._starting_since = time.monotonic()
         if self._status != new_status:
             logger.info("Playit status changed: %s -> %s", self._status, new_status)
             self._status = new_status

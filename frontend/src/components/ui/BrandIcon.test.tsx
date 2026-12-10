@@ -53,6 +53,18 @@ describe("BrandIcon", () => {
     }
   });
 
+  it("renders the playit portal frame with a play triangle, not a letter P", () => {
+    const { container } = render(<BrandIcon name="playit" colored />);
+    const path = container.querySelector("path")!;
+    // Rounded-square frame (outer + inner contours) plus a centered triangle.
+    expect(path.getAttribute("fill-rule") ?? path.getAttribute("fillRule")).toBeTruthy();
+    expect(path.getAttribute("d")).toContain("4.5 4.5 0 0 1 4.5 4.5");
+    expect(path.getAttribute("d")).toContain("v5.6");
+    // The previous invented letter-P silhouette is gone.
+    expect(path.getAttribute("d")).not.toContain("M4.5 3h6a6.5");
+    expect(container.innerHTML).toContain("#0091FF");
+  });
+
   it("exposes an accessible name when aria-label is passed", () => {
     const { container } = render(<BrandIcon name="discord" aria-label="Discord" />);
     const svg = container.querySelector("svg")!;

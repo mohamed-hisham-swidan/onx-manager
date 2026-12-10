@@ -66,6 +66,7 @@ export type IconName =
   | "console"
   | "files"
   | "network"
+  | "port-forward"
   | "version-branch"
   | "grid"
   | "list"
@@ -547,6 +548,13 @@ const PATHS: Record<IconName, JSX.Element> = {
       <circle cx="19" cy="19" r="3" />
       <line x1="12" y1="8" x2="5" y2="16" />
       <line x1="12" y1="8" x2="19" y2="16" />
+    </>
+  ),
+  "port-forward": (
+    <>
+      <path d="M4 4v16M20 4v16" />
+      <path d="M8 8h8M13 5l3 3-3 3" />
+      <path d="M16 16H8M11 13l-3 3 3 3" />
     </>
   ),
   "version-branch": (

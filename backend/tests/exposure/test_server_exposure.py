@@ -310,7 +310,12 @@ class TestExposureApiAndGrants:
         await seed_user("u-stranger", "stranger", role="member")
         await seed_user("u-grantee", "grantee", role="server_admin")
         await seed_server(
-            "srv-api-1", "API Server", tmp_path / "srv1", port=25565, owner_id="u-owner"
+            "srv-api-1",
+            "API Server",
+            tmp_path / "srv1",
+            port=25565,
+            owner_id="u-owner",
+            status="running",
         )
         await seed_server(
             "srv-deny", "Deny Server", tmp_path / "srv2", port=25575, owner_id="u-owner"
@@ -381,8 +386,12 @@ class TestExposureApiAndGrants:
     ) -> None:
         await seed_system_state()
         await seed_user("u-owner", "owner", role="owner")
-        await seed_server("srv-pf", "PF Server", tmp_path / "pf", port=25565, owner_id="u-owner")
-        await seed_server("srv-cf", "CF Server", tmp_path / "cf", port=25566, owner_id="u-owner")
+        await seed_server(
+            "srv-pf", "PF Server", tmp_path / "pf", port=25565, owner_id="u-owner", status="running"
+        )
+        await seed_server(
+            "srv-cf", "CF Server", tmp_path / "cf", port=25566, owner_id="u-owner", status="running"
+        )
         owner = await seed_api_key("u-owner", ["admin:full", "global:*"])
 
         async with open_test_client() as ac:
@@ -671,7 +680,7 @@ class TestDerivedStateAndSecurityRegressions:
 
 class TestUoWCommitsBeforeNetworkCalls:
     async def test_uow_commits_before_upnp_network_call(self, tmp_path: Path) -> None:
-        await seed_server("srv-iss017-1", "ISS017-1", tmp_path / "i1", port=25565)
+        await seed_server("srv-iss017-1", "ISS017-1", tmp_path / "i1", port=25565, status="running")
         bus = EventBus()
         await CreateExposureTargetHandler(bus).handle(
             CreateExposureTargetCommand(server_id="srv-iss017-1")
@@ -711,7 +720,7 @@ class TestUoWCommitsBeforeNetworkCalls:
             assert call_order.index("uow_commit") < call_order.index("network_upnp_mapping")
 
     async def test_network_failure_does_not_fail_db_transaction(self, tmp_path: Path) -> None:
-        await seed_server("srv-iss017-2", "ISS017-2", tmp_path / "i2", port=25566)
+        await seed_server("srv-iss017-2", "ISS017-2", tmp_path / "i2", port=25566, status="running")
         bus = EventBus()
         await CreateExposureTargetHandler(bus).handle(
             CreateExposureTargetCommand(server_id="srv-iss017-2")
@@ -746,7 +755,7 @@ class TestUoWCommitsBeforeNetworkCalls:
 
 class TestMultiTargetCompanionPorts:
     async def test_register_companion_ports_validation_and_duplicates(self, tmp_path: Path) -> None:
-        await seed_server("srv-mp-1", "Survival", tmp_path / "mp1", port=25565)
+        await seed_server("srv-mp-1", "Survival", tmp_path / "mp1", port=25565, status="running")
         bus = EventBus()
         reg = RegisterServerPortHandler(bus)
 
@@ -810,7 +819,7 @@ class TestMultiTargetCompanionPorts:
             await GetServerExposureHandler().handle(GetServerExposureQuery(server_id="srv-missing"))
 
     async def test_create_multi_targets_coexistence_and_rejections(self, tmp_path: Path) -> None:
-        await seed_server("srv-mp-2", "Survival", tmp_path / "mp2", port=25565)
+        await seed_server("srv-mp-2", "Survival", tmp_path / "mp2", port=25565, status="running")
         bus = EventBus()
         reg = RegisterServerPortHandler(bus)
         create_target = CreateExposureTargetHandler(bus)
@@ -886,9 +895,9 @@ class TestMultiTargetCompanionPorts:
     async def test_cloudflare_tcp_rejects_udp_and_allows_bluemap_tcp(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        await seed_server("srv-cf-udp1", "CF1", tmp_path / "c1", port=25565)
-        await seed_server("srv-cf-udp2", "CF2", tmp_path / "c2", port=25566)
-        await seed_server("srv-cf-bm", "CF3", tmp_path / "c3", port=25567)
+        await seed_server("srv-cf-udp1", "CF1", tmp_path / "c1", port=25565, status="running")
+        await seed_server("srv-cf-udp2", "CF2", tmp_path / "c2", port=25566, status="running")
+        await seed_server("srv-cf-bm", "CF3", tmp_path / "c3", port=25567, status="running")
         bus = EventBus()
 
         fake_client = _FakeCloudflareClient()
@@ -982,8 +991,8 @@ class TestMultiTargetCompanionPorts:
     async def test_multi_target_upnp_playit_delete_port_and_stop_all(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        await seed_server("srv-m1", "M1", tmp_path / "m1", port=25565)
-        await seed_server("srv-m2", "M2", tmp_path / "m2", port=25566)
+        await seed_server("srv-m1", "M1", tmp_path / "m1", port=25565, status="running")
+        await seed_server("srv-m2", "M2", tmp_path / "m2", port=25566, status="running")
         bus = EventBus()
 
         fake_upnp = _FakeUPnPService()
@@ -1045,7 +1054,7 @@ class TestMultiTargetCompanionPorts:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         await _seed_claimed_agent()
-        await seed_server("srv-fold-mp", "Fold", tmp_path / "f1", port=25565)
+        await seed_server("srv-fold-mp", "Fold", tmp_path / "f1", port=25565, status="running")
         bus = EventBus()
 
         await RegisterServerPortHandler(bus).handle(
@@ -1203,9 +1212,7 @@ class TestReachabilityProbeStates:
             await session.commit()
         return {"headers": await seed_api_key("u-owner", ["admin:full", "global:*"])}
 
-    async def test_probe_api_tunnel_starting_and_server_offline(
-        self, tmp_path: Path
-    ) -> None:
+    async def test_probe_api_tunnel_starting_and_server_offline(self, tmp_path: Path) -> None:
         await seed_system_state()
         await seed_user("u-owner", "owner", role="owner")
 
@@ -1254,9 +1261,7 @@ class TestReachabilityProbeStates:
                 assert "start the server" in reach2["summary"]
         mock_slp.assert_not_awaited()
 
-    async def test_probe_api_live_reachable_unreachable_and_ssrf_skip(
-        self, tmp_path: Path
-    ) -> None:
+    async def test_probe_api_live_reachable_unreachable_and_ssrf_skip(self, tmp_path: Path) -> None:
         from app.modules.versioning.infrastructure.mc_slp import SlpProbeResult
 
         await seed_system_state()
@@ -1357,3 +1362,186 @@ class TestReachabilityProbeStates:
                 assert reach["state"] == "unsupported_method"
                 assert reach["reachable"] is None
         mock_slp.assert_not_awaited()
+
+
+class TestDeferredExposureActivation:
+    """Saving exposure while stopped/unprovisioned persists as pending-start."""
+
+    async def _set_server_status(self, server_id: str, status: str) -> None:
+        from app.modules.server.infrastructure.models import ServerModel
+
+        async with database.session_factory() as session:
+            row = await session.get(ServerModel, server_id)
+            assert row is not None
+            row.status = status
+            await session.commit()
+
+    async def test_save_on_stopped_main_is_pending_then_reconciles_on_start(
+        self, tmp_path: Path
+    ) -> None:
+        await seed_server("srv-deferred", "Deferred", tmp_path / "d1", port=25565)
+        bus = EventBus()
+        handler = SetServerExposureHandler(bus)
+
+        res = await handler.handle(
+            SetServerExposureCommand(
+                server_id="srv-deferred", method="playit", desired_state="ENABLED"
+            )
+        )
+        assert res.success is True
+        assert res.data["pending_start"] is True
+        assert res.data["aggregate_status"] == "PENDING_START"
+        assert res.data["targets"][0]["status"] == "PENDING_START"
+        assert res.data["targets"][0]["error_code"] == "PENDING_START"
+        assert "activate automatically" in res.data["targets"][0]["error_message"]
+
+        await self._set_server_status("srv-deferred", "running")
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess_dup()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=RuntimeError("offline")),
+            ),
+        ):
+            assert (
+                await exposure_commands.reconcile_pending_exposure_on_start(
+                    "srv-deferred", "main", event_bus=bus
+                )
+                is True
+            )
+
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-deferred")
+            assert exp is not None
+            assert exp.aggregate_status != ExposureStatus.PENDING_START
+            assert exp.targets[0].error_code != "PENDING_START"
+
+    async def test_save_on_unprovisioned_branch_is_pending_then_reconciles(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.versioning.infrastructure.models import (
+            ServerBranchModel,
+            ServerCommitModel,
+            ServerRuntimeModel,
+        )
+
+        await seed_server(
+            "srv-branch-deferred", "BranchSrv", tmp_path / "bd", port=25565, mode="advanced"
+        )
+        async with database.session_factory() as session:
+            session.add(
+                ServerBranchModel(
+                    id="br-test-1",
+                    server_id="srv-branch-deferred",
+                    name="test",
+                )
+            )
+            await session.commit()
+
+        bus = EventBus()
+        res = await SetServerExposureHandler(bus).handle(
+            SetServerExposureCommand(
+                server_id="srv-branch-deferred",
+                branch_name="test",
+                method="playit",
+                desired_state="ENABLED",
+            )
+        )
+        assert res.success is True
+        assert res.data["branch_name"] == "test"
+        assert res.data["pending_start"] is True
+        assert res.data["aggregate_status"] == "PENDING_START"
+        assert res.data["targets"] == []
+
+        # Provision the branch container with an isolated port set and start it.
+        async with database.session_factory() as session:
+            session.add(
+                ServerCommitModel(
+                    id="c" * 40,
+                    server_id="srv-branch-deferred",
+                    message="branch head",
+                    manifest_json={},
+                )
+            )
+            session.add(
+                ServerRuntimeModel(
+                    id="rt-test-1",
+                    server_id="srv-branch-deferred",
+                    commit_id="c" * 40,
+                    branch_name="test",
+                    status="running",
+                    port_set_json={"game_port": 25600, "rcon_port": 25700},
+                )
+            )
+            await session.commit()
+
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess_dup()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=RuntimeError("offline")),
+            ),
+        ):
+            assert (
+                await exposure_commands.reconcile_pending_exposure_on_start(
+                    "srv-branch-deferred", "test", event_bus=bus
+                )
+                is True
+            )
+
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get(
+                "srv-branch-deferred", branch_name="test"
+            )
+            assert exp is not None
+            assert exp.aggregate_status != ExposureStatus.PENDING_START
+            assert exp.targets[0].local_port == 25600
+
+    async def test_reconcile_activation_failure_records_readable_last_error(
+        self, tmp_path: Path
+    ) -> None:
+        await seed_server("srv-deferred-fail", "DeferredFail", tmp_path / "df", port=25565)
+        bus = EventBus()
+        await SetServerExposureHandler(bus).handle(
+            SetServerExposureCommand(
+                server_id="srv-deferred-fail", method="playit", desired_state="ENABLED"
+            )
+        )
+        await self._set_server_status("srv-deferred-fail", "running")
+
+        class _BoomHandler:
+            def __init__(self, _bus: object) -> None:
+                pass
+
+            async def handle(self, _cmd: object) -> object:
+                raise RuntimeError("provider unreachable")
+
+        with patch.object(exposure_commands, "SetServerExposureHandler", _BoomHandler):
+            assert (
+                await exposure_commands.reconcile_pending_exposure_on_start(
+                    "srv-deferred-fail", "main", event_bus=bus
+                )
+                is True
+            )
+
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-deferred-fail")
+            assert exp is not None
+            assert exp.targets[0].error_code == "ACTIVATION_FAILED"
+            assert "provider unreachable" in (exp.targets[0].error_message or "")
+
+
+def _mock_subprocess_dup() -> AsyncMock:
+    proc = AsyncMock()
+    proc.pid = 424243
+    proc.returncode = None
+    proc.wait = AsyncMock(return_value=0)
+    proc.terminate = MagicMock()
+    proc.kill = MagicMock()
+
+    async def _readline() -> bytes:
+        return b""
+
+    proc.stdout = AsyncMock(readline=AsyncMock(side_effect=_readline))
+    proc.stderr = AsyncMock(readline=AsyncMock(side_effect=_readline))
+    return proc

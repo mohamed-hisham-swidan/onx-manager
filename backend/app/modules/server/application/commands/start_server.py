@@ -621,6 +621,21 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
 
             add_timeline_milestone(None, "Supervisor started", server_name, sid)
 
+        try:
+            from app.modules.exposure.application.commands import (
+                reconcile_pending_exposure_on_start,
+            )
+
+            await reconcile_pending_exposure_on_start(
+                sid, "main", event_bus=self._event_bus
+            )
+        except Exception as exc:
+            logger.warning(
+                'Deferred exposure activation after start failed — server="%s" error=%s',
+                server_name,
+                exc,
+            )
+
         return CommandResult(
             success=True,
             data={

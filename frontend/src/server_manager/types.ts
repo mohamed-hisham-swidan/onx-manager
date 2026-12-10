@@ -313,6 +313,12 @@ export const EXPOSURE_STATUS_MAP: Record<import("@/types").ExposureStatusType, E
     color: "bg-accent-primary/15 text-accent-primary border border-accent-primary/30",
     dotColor: "bg-accent-primary animate-pulse",
   },
+  PENDING_START: {
+    label: "Waiting to Start",
+    color: "bg-status-warning/15 text-status-warning border border-status-warning/30",
+    dotColor: "bg-status-warning",
+    iconName: "info",
+  },
   STOPPING: {
     label: "Stopping...",
     color: "bg-status-warning/15 text-status-warning border border-status-warning/30",

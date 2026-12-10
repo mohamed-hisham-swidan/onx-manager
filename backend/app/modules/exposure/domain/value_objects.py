@@ -20,6 +20,7 @@ class ExposureStatus(StrEnum):
     DISABLED = "DISABLED"
     CLAIM_REQUIRED = "CLAIM_REQUIRED"
     STARTING = "STARTING"
+    PENDING_START = "PENDING_START"
     ACTIVE = "ACTIVE"
     STOPPING = "STOPPING"
     STOPPED = "STOPPED"
@@ -62,6 +63,7 @@ _PRECEDENCE: list[ExposureStatus] = [
     ExposureStatus.DEGRADED,
     ExposureStatus.STOPPING,
     ExposureStatus.STARTING,
+    ExposureStatus.PENDING_START,
     ExposureStatus.ACTIVE,
     ExposureStatus.STOPPED,
     ExposureStatus.DISABLED,
@@ -94,7 +96,7 @@ def exposure_status_to_process_status(status: ExposureStatus | str) -> AgentProc
     match status:
         case ExposureStatus.ACTIVE | ExposureStatus.DEGRADED:
             return AgentProcessStatus.RUNNING
-        case ExposureStatus.STARTING:
+        case ExposureStatus.STARTING | ExposureStatus.PENDING_START:
             return AgentProcessStatus.STARTING
         case ExposureStatus.STOPPING:
             return AgentProcessStatus.STOPPING

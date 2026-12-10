@@ -297,18 +297,21 @@ class TestLocalZeroLoginAndVpsLockdown:
                     "/api/v1/exposure/panel",
                     {"method": "port_forward", "desired_state": "ENABLED"},
                 ),
-                (
-                    "PUT",
-                    f"/api/v1/servers/{sid}/exposure",
-                    {"method": "playit", "desired_state": "ENABLED"},
-                ),
-                ("POST", "/api/v1/exposure/agent/claim", None),
                 ("PATCH", "/api/v1/settings", {"panel_bind_host": "0.0.0.0"}),
                 ("PUT", "/api/v1/setup/access-mode", {"access_mode": "GLOBAL"}),
             ):
                 r = await loopback.request(method, url, json=payload)
                 assert r.status_code == 403
                 assert r.json()["code"] == "PASSWORD_REQUIRED_FOR_EXPOSURE"
+            # Per-server Minecraft exposure stays available in passwordless
+            # local mode; only panel-wide exposure/bind changes are gated.
+            srv_exp = await loopback.put(
+                f"/api/v1/servers/{sid}/exposure",
+                json={"method": "playit", "desired_state": "ENABLED"},
+            )
+            assert srv_exp.status_code == 200
+            claim = await loopback.post("/api/v1/exposure/agent/claim")
+            assert claim.status_code == 201
             assert get_live_settings().panel_bind_host == "127.0.0.1"
 
             # Configuring credentials permanently disables zero-login and requires explicit login
