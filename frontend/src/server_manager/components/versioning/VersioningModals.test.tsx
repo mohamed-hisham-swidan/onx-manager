@@ -880,6 +880,116 @@ describe("VersioningModals accessibility and migration contracts", () => {
       ).toBeInTheDocument();
     });
 
+    it("keeps merge enabled and shows the version transition when only the core version changed", async () => {
+      mockDiffCommits.mockResolvedValueOnce({
+        from_commit_id: "main",
+        to_commit_id: "test",
+        has_changes: true,
+        version_changed: true,
+        core_jar_changed: true,
+        source_version: "Purpur 1.21.4",
+        target_version: "Purpur 1.21.11",
+        runtime_changes: "Purpur 1.21.4 → Purpur 1.21.11",
+        plugins_mods_changed: 0,
+        config_files_changed: 0,
+        settings_changed: false,
+        settings_changed_count: 0,
+        commits_ahead: 1,
+        server_type: null,
+        minecraft_version: { from: "1.21.4", to: "1.21.11" },
+        configs: { added: {}, modified: {}, removed: {} },
+        env_vars: {},
+        mods: { added: [], modified: [], removed: [] },
+      });
+      render(
+        <MergeBranchModal
+          isOpen={true}
+          serverId="srv-1"
+          branches={branches}
+          initialSourceBranch="test"
+          onClose={vi.fn()}
+        />,
+      );
+
+      expect(
+        await screen.findByText(/Version: Purpur 1\.21\.4 → Purpur 1\.21\.11/),
+      ).toBeInTheDocument();
+      expect(screen.queryByTestId("merge-up-to-date-note")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Merge Branch" })).toBeEnabled();
+    });
+
+    it("keeps merge enabled when lockfile plugins or panel settings differ", async () => {
+      mockDiffCommits.mockResolvedValueOnce({
+        from_commit_id: "main",
+        to_commit_id: "test",
+        has_changes: true,
+        version_changed: false,
+        plugins_mods_changed: 2,
+        config_files_changed: 0,
+        settings_changed: true,
+        settings_changed_count: 1,
+        commits_ahead: 2,
+        server_type: null,
+        minecraft_version: null,
+        configs: { added: {}, modified: {}, removed: {} },
+        env_vars: {},
+        mods: {
+          added: ["plugins/NewPlugin.jar"],
+          modified: ["plugins/Essentials.jar"],
+          removed: [],
+        },
+      });
+      render(
+        <MergeBranchModal
+          isOpen={true}
+          serverId="srv-1"
+          branches={branches}
+          initialSourceBranch="test"
+          onClose={vi.fn()}
+        />,
+      );
+
+      expect(await screen.findByText(/settings changed/)).toBeInTheDocument();
+      expect(screen.queryByTestId("merge-up-to-date-note")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Merge Branch" })).toBeEnabled();
+    });
+
+    it("only disables merge when the branches are truly identical", async () => {
+      mockDiffCommits.mockResolvedValueOnce({
+        from_commit_id: "main",
+        to_commit_id: "test",
+        has_changes: false,
+        version_changed: false,
+        core_jar_changed: false,
+        plugins_mods_changed: 0,
+        config_files_changed: 0,
+        settings_changed: false,
+        settings_changed_count: 0,
+        commits_ahead: 0,
+        server_type: null,
+        minecraft_version: null,
+        configs: { added: {}, modified: {}, removed: {} },
+        env_vars: {},
+        mods: { added: [], modified: [], removed: [] },
+      });
+      render(
+        <MergeBranchModal
+          isOpen={true}
+          serverId="srv-1"
+          branches={branches}
+          initialSourceBranch="test"
+          onClose={vi.fn()}
+        />,
+      );
+
+      expect(
+        await screen.findByText(
+          "This branch has no unmerged changes relative to main.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Merge Branch" })).toBeDisabled();
+    });
+
     it("disables merge and hides test-boot when the branch has no unmerged changes", async () => {
       const user = userEvent.setup();
       const onClose = vi.fn();

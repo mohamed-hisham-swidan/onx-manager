@@ -123,11 +123,23 @@ class DiffResponse(BaseResponse):
     to_commit_id: str
     has_changes: bool
     server_type: dict[str, str] | None = None
+    loader_version: dict[str, str] | None = None
     minecraft_version: dict[str, str] | None = None
     java_args: dict[str, str] | None = None
     configs: dict[str, Any]
     env_vars: dict[str, Any]
     mods: dict[str, Any]
+    version_changed: bool = False
+    loader_changed: bool = False
+    core_jar_changed: bool = False
+    source_version: str | None = None
+    target_version: str | None = None
+    runtime_changes: str | None = None
+    plugins_mods_changed: int = 0
+    config_files_changed: int = 0
+    settings_changed: bool = False
+    settings_changed_count: int = 0
+    commits_ahead: int = 0
 
 
 class RunIsolatedTestRequest(BaseModel):

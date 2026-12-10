@@ -293,6 +293,329 @@ async def advanced_http_env(
 
 
 # ---------------------------------------------------------------------------
+# Branch compare / merge preview: core version, lockfile plugins, settings
+# ---------------------------------------------------------------------------
+
+_CORE_A = b"purpur-core-1.21.4-bytes"
+_CORE_B = b"purpur-core-1.21.11-bytes"
+_PLUGIN_A = b"essentials-plugin-v1-bytes"
+_PLUGIN_B = b"essentials-plugin-v2-bytes"
+
+
+def _purpur_lockfile(
+    *,
+    mc: str,
+    loader_version: str,
+    core_sha: str,
+    plugin_sha: str,
+) -> LockfileV21:
+    import hashlib
+
+    def _size_for(sha: str) -> int:
+        for blob in (_CORE_A, _CORE_B, _PLUGIN_A, _PLUGIN_B):
+            if hashlib.sha256(blob).hexdigest() == sha:
+                return len(blob)
+        return 24
+
+    return LockfileV21(
+        format=2,
+        mc=mc,
+        loader=LoaderRef(id="purpur", version=loader_version),
+        base_overrides={},
+        files=(
+            LockfileFile(
+                path="server.jar",
+                sha256=core_sha,
+                size=_size_for(core_sha),
+                optional=False,
+                env_server=EnvServer.REQUIRED,
+                origin=Origin.USER,
+            ),
+            LockfileFile(
+                path="plugins/Essentials.jar",
+                sha256=plugin_sha,
+                size=_size_for(plugin_sha),
+                optional=False,
+                env_server=EnvServer.REQUIRED,
+                origin=Origin.USER,
+            ),
+        ),
+    )
+
+
+@pytest.fixture
+async def versioned_compare_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[tuple[AsyncClient, Path, Path, dict[str, str], dict[str, str]]]:
+    """Advanced Purpur server: main on 1.21.4, test branch ready to upgrade."""
+    from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
+
+    monkeypatch.setenv("ONX_HOST_STATE_DIR", str(tmp_path / "host-state"))
+    monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(tmp_path / "servers"))
+    monkeypatch.setenv("ONX_MASTER_KEK", "01" * 32)
+
+    await seed_system_state()
+    root = tmp_path / "servers" / SERVER_ID
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "server.properties").write_text("motd=Main Server\n", encoding="utf-8")
+    (root / "world").mkdir(parents=True, exist_ok=True)
+    (root / "config").mkdir(exist_ok=True)
+    (root / "config" / "app.yml").write_text("enabled: true\n", encoding="utf-8")
+
+    await seed_server(
+        SERVER_ID,
+        "Compare Server",
+        root,
+        mode="advanced",
+        server_type="purpur",
+        minecraft_version="1.21.4",
+        port=29965,
+        status="STOPPED",
+    )
+    await _set_server_fields(SERVER_ID, provider="docker", deployment_host="127.0.0.1")
+
+    layout = ensure_host_state_layout()
+    cas = ArtifactCas(layout.cas)
+    digests = {
+        "core_a": cas.put_bytes(_CORE_A),
+        "core_b": cas.put_bytes(_CORE_B),
+        "plugin_a": cas.put_bytes(_PLUGIN_A),
+        "plugin_b": cas.put_bytes(_PLUGIN_B),
+    }
+    main_lock = _purpur_lockfile(
+        mc="1.21.4",
+        loader_version="2310",
+        core_sha=digests["core_a"],
+        plugin_sha=digests["plugin_a"],
+    )
+    GitRepositoryService(layout).initialize(SERVER_ID, root, main_lock)
+    LockfileService(layout).write(SERVER_ID, main_lock)
+    # Live tree matches deployed main (core JAR + plugin present on disk).
+    (root / "server.jar").write_bytes(_CORE_A)
+    (root / "plugins").mkdir(exist_ok=True)
+    (root / "plugins" / "Essentials.jar").write_bytes(_PLUGIN_A)
+    GitBranchService(layout).create_branch(SERVER_ID, root, "test")
+    header = await seed_admin_header()
+
+    async with open_test_client() as client:
+        yield client, root, root / ".onx" / "worktrees" / "test", header, digests
+
+
+def _commit_branch_upgrade(
+    *,
+    root: Path,
+    branch_name: str,
+    lockfile: LockfileV21,
+    properties_text: str | None = None,
+    runtime_settings_text: str | None = None,
+) -> str:
+    from app.modules.versioning.infrastructure.git_save_commit import GitSaveCommitService
+
+    layout = ensure_host_state_layout()
+    worktree = root / ".onx" / "worktrees" / branch_name
+    (worktree / "onx-jars.lock.json").write_bytes(dump_lockfile(lockfile))
+    if properties_text is not None:
+        (worktree / "server.properties").write_text(properties_text, encoding="utf-8")
+    if runtime_settings_text is not None:
+        runtime_path = worktree / "config" / "onx-runtime.json"
+        runtime_path.parent.mkdir(parents=True, exist_ok=True)
+        runtime_path.write_text(runtime_settings_text, encoding="utf-8")
+    result = GitSaveCommitService(layout).save(
+        SERVER_ID,
+        root,
+        branch_name,
+        f"Upgrade {branch_name} to {lockfile.mc}",
+        strict_config_parse=False,
+    )
+    return result.commit_id
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_branch_compare_reports_version_lockfile_plugins_and_settings(
+    versioned_compare_env: tuple[AsyncClient, Path, Path, dict[str, str], dict[str, str]],
+) -> None:
+    client, root, _wt, header, digests = versioned_compare_env
+    layout = ensure_host_state_layout()
+    git_branches = GitBranchService(layout)
+    main_before = git_branches.get_branch(SERVER_ID, root, "main")
+    assert main_before is not None
+
+    upgraded = _purpur_lockfile(
+        mc="1.21.11",
+        loader_version="2329",
+        core_sha=digests["core_b"],
+        plugin_sha=digests["plugin_b"],
+    )
+    _commit_branch_upgrade(
+        root=root,
+        branch_name="test",
+        lockfile=upgraded,
+        properties_text="motd=Upgraded Test Server\n",
+        runtime_settings_text='{"max_memory_mb": 4096}\n',
+    )
+
+    # The upgrade commit landed on test only; main is untouched.
+    main_after = git_branches.get_branch(SERVER_ID, root, "main")
+    assert main_after is not None and main_after.sha == main_before.sha
+
+    res = await client.get(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/diff",
+        params={"from": "main", "to": "test"},
+        headers=header,
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["has_changes"] is True
+    assert body["version_changed"] is True
+    assert body["core_jar_changed"] is True
+    assert body["source_version"] == "Purpur 1.21.4"
+    assert body["target_version"] == "Purpur 1.21.11"
+    assert body["runtime_changes"] == "Purpur 1.21.4 → Purpur 1.21.11"
+    assert body["minecraft_version"] == {"from": "1.21.4", "to": "1.21.11"}
+    # Only the plugin entry counts as a plugin/mod change; the core JAR
+    # change is reported through version/core fields instead.
+    assert body["plugins_mods_changed"] == 1
+    assert "plugins/Essentials.jar" in body["mods"]["modified"]
+    assert body["settings_changed"] is True
+    assert body["settings_changed_count"] == 2
+    assert body["config_files_changed"] == 2
+    assert body["commits_ahead"] >= 1
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_branch_compare_version_only_change_still_reports_changes(
+    versioned_compare_env: tuple[AsyncClient, Path, Path, dict[str, str], dict[str, str]],
+) -> None:
+    client, root, _wt, header, digests = versioned_compare_env
+    layout = ensure_host_state_layout()
+    GitBranchService(layout).create_branch(SERVER_ID, root, "coreonly")
+
+    upgraded = _purpur_lockfile(
+        mc="1.21.11",
+        loader_version="2329",
+        core_sha=digests["core_b"],
+        plugin_sha=digests["plugin_a"],
+    )
+    _commit_branch_upgrade(root=root, branch_name="coreonly", lockfile=upgraded)
+
+    res = await client.get(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/diff",
+        params={"from": "main", "to": "coreonly"},
+        headers=header,
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["version_changed"] is True
+    assert body["core_jar_changed"] is True
+    assert body["target_version"] == "Purpur 1.21.11"
+    assert body["plugins_mods_changed"] == 0
+    assert body["config_files_changed"] == 0
+    assert body["settings_changed"] is False
+    assert body["has_changes"] is True
+    assert body["commits_ahead"] >= 1
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_merge_version_upgrade_into_main_propagates_and_applies_live(
+    versioned_compare_env: tuple[AsyncClient, Path, Path, dict[str, str], dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.versioning.domain.runtime_liveness import (
+        RuntimeLiveness,
+        RuntimeState,
+    )
+    from app.modules.versioning.infrastructure import runtime_adapters
+
+    class _FakeDockerRuntime:
+        def __init__(self, **_kwargs: object) -> None:
+            self._running = False
+
+        def runtime_liveness(self) -> RuntimeLiveness:
+            if self._running:
+                return RuntimeLiveness(RuntimeState.RUNNING, identity="test-container")
+            return RuntimeLiveness(RuntimeState.STOPPED)
+
+        def stop(self, *, expected_identity: str | None = None) -> bool:  # noqa: ARG002
+            self._running = False
+            return True
+
+        def start(self) -> bool:
+            self._running = True
+            return True
+
+        def process_alive(self) -> bool:
+            return self._running
+
+        def boot_log(self) -> str:
+            return 'Done (0.1s)! For help, type "help"\n'
+
+        def ready(self) -> bool:
+            return self._running
+
+    monkeypatch.setattr(runtime_adapters, "DockerServerRuntimeAdapter", _FakeDockerRuntime)
+
+    client, root, _wt, header, digests = versioned_compare_env
+    upgraded = _purpur_lockfile(
+        mc="1.21.11",
+        loader_version="2329",
+        core_sha=digests["core_b"],
+        plugin_sha=digests["plugin_b"],
+    )
+    _commit_branch_upgrade(
+        root=root,
+        branch_name="test",
+        lockfile=upgraded,
+        properties_text="motd=Merged Upgraded Server\n",
+    )
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "test",
+            "message": "Merge upgraded test into main",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+    body = res.json()
+    assert body["live_sync"] == "applied", body
+
+    # DB identity synced from the merged main lockfile.
+    async with database.session_factory() as session:
+        srv = await session.get(ServerModel, SERVER_ID)
+        assert srv is not None
+        assert srv.minecraft_version == "1.21.11"
+        assert str(srv.server_type).lower().endswith("purpur")
+
+    # Deployed lockfile and live files carry the new core JAR and plugins.
+    layout = ensure_host_state_layout()
+    deadline = asyncio.get_event_loop().time() + 30.0
+    live_core = root / "server.jar"
+    live_plugin = root / "plugins" / "Essentials.jar"
+    while asyncio.get_event_loop().time() < deadline:
+        deployed = LockfileService(layout).read(SERVER_ID)
+        if (
+            deployed is not None
+            and deployed.mc == "1.21.11"
+            and live_core.is_file()
+            and live_core.read_bytes() == _CORE_B
+            and live_plugin.is_file()
+            and live_plugin.read_bytes() == _PLUGIN_B
+        ):
+            break
+        await asyncio.sleep(0.05)
+    deployed = LockfileService(layout).read(SERVER_ID)
+    assert deployed is not None and deployed.mc == "1.21.11"
+    assert live_core.is_file() and live_core.read_bytes() == _CORE_B
+    assert live_plugin.is_file() and live_plugin.read_bytes() == _PLUGIN_B
+
+
+# ---------------------------------------------------------------------------
 # 1. Pure merge engine (diff3, AST, arrays, lockfile, multi-doc, fallbacks)
 # ---------------------------------------------------------------------------
 

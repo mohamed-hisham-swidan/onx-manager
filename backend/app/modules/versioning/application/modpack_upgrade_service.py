@@ -1810,6 +1810,22 @@ class ModpackUpgradeService:
         source_branch = policy["source_branch"]
         in_place = bool(policy["in_place"])
 
+        # The plan-time online check is sticky in the persisted policy: a
+        # branch that was running at plan time stages onto a new upgrade
+        # branch even if it has since stopped. Re-check now so a stopped
+        # source branch receives the upgrade commit itself instead of
+        # stranding it on a staging branch the operator never merges.
+        if (
+            not in_place
+            and not policy["targets_main"]
+            and source_branch != "main"
+            and not str(upgrade.upgrade_branch or "").strip()
+            and not await self._is_branch_online_or_locked(
+                upgrade.server_id, server_root, source_branch
+            )
+        ):
+            in_place = True
+
         plan = _install_plan_from_dict(upgrade.plan_json) if upgrade.plan_json else None
         current_lockfile = await asyncio.to_thread(
             self._read_branch_lockfile, upgrade.server_id, server_root, source_branch
@@ -1964,6 +1980,7 @@ class ModpackUpgradeService:
         updated_matrix_json["branch_policy"] = {
             **policy,
             "target_branch": branch_name,
+            "in_place": in_place,
         }
 
         if merge_result.status == "needs_resolution":

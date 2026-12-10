@@ -88,6 +88,22 @@ class DiffCommitsHandler(QueryHandler[DiffCommitsQuery]):
                     lf_from.get("loader", {}).get("id") if isinstance(lf_from, dict) else None
                 )
                 loader_to = lf_to.get("loader", {}).get("id") if isinstance(lf_to, dict) else None
+                loader_ver_from = (
+                    lf_from.get("loader", {}).get("version") if isinstance(lf_from, dict) else None
+                )
+                loader_ver_to = (
+                    lf_to.get("loader", {}).get("version") if isinstance(lf_to, dict) else None
+                )
+                lec_from = (
+                    lf_from.get("lec", {}).get("key")
+                    if isinstance(lf_from, dict) and isinstance(lf_from.get("lec"), dict)
+                    else None
+                )
+                lec_to = (
+                    lf_to.get("lec", {}).get("key")
+                    if isinstance(lf_to, dict) and isinstance(lf_to.get("lec"), dict)
+                    else None
+                )
 
                 files_from = (
                     {
@@ -164,9 +180,70 @@ class DiffCommitsHandler(QueryHandler[DiffCommitsQuery]):
                             modified.append(path)
                     i += 2
 
+                def _is_core_jar(path: str) -> bool:
+                    return "/" not in path and path.lower().endswith(".jar")
+
+                lockfile_changed_paths = added_mods + removed_mods + modified_mods
+                core_jar_changed = any(_is_core_jar(p) for p in lockfile_changed_paths)
+                plugins_mods_changed = sum(
+                    1 for p in lockfile_changed_paths if not _is_core_jar(p)
+                )
+
+                loader_changed = (loader_from or "") != (loader_to or "")
+                loader_version_changed = (loader_ver_from or "") != (loader_ver_to or "")
+                lec_changed = (lec_from or "") != (lec_to or "")
+                version_changed = bool(
+                    (mc_from or "") != (mc_to or "")
+                    or loader_changed
+                    or loader_version_changed
+                    or lec_changed
+                    or core_jar_changed
+                )
+
+                def _version_label(mc: str | None, loader_id: str | None) -> str | None:
+                    parts = [
+                        (loader_id or "").strip().capitalize(),
+                        (mc or "").strip(),
+                    ]
+                    label = " ".join(p for p in parts if p)
+                    return label or None
+
+                source_version = _version_label(mc_from, loader_from)
+                target_version = _version_label(mc_to, loader_to)
+
+                all_git_paths = added + removed + modified
+                config_files_changed = sum(
+                    1 for p in all_git_paths if p != "onx-jars.lock.json"
+                )
+                settings_paths = {
+                    "server.properties",
+                    "config/onx-runtime.json",
+                    "server-icon.png",
+                }
+                settings_changed_count = sum(
+                    1 for p in all_git_paths if p in settings_paths
+                )
+                settings_changed = settings_changed_count > 0
+
+                commits_ahead = 0
+                ahead_res = runner.run(
+                    "rev-list",
+                    "--count",
+                    f"{from_resolved}..{to_resolved}",
+                    check=False,
+                )
+                if ahead_res.returncode == 0:
+                    try:
+                        commits_ahead = int(ahead_res.stdout.strip())
+                    except (TypeError, ValueError):
+                        commits_ahead = 0
+
                 server_type_diff = (
-                    {"from": loader_from or "", "to": loader_to or ""}
-                    if (loader_from or "") != (loader_to or "")
+                    {"from": loader_from or "", "to": loader_to or ""} if loader_changed else None
+                )
+                loader_version_diff = (
+                    {"from": loader_ver_from or "", "to": loader_ver_to or ""}
+                    if loader_version_changed
                     else None
                 )
                 mc_version_diff = (
@@ -178,16 +255,14 @@ class DiffCommitsHandler(QueryHandler[DiffCommitsQuery]):
                     "from_commit_id": query.from_commit_id,
                     "to_commit_id": query.to_commit_id,
                     "has_changes": bool(
-                        added
-                        or removed
-                        or modified
-                        or added_mods
-                        or removed_mods
-                        or modified_mods
-                        or server_type_diff is not None
-                        or mc_version_diff is not None
+                        all_git_paths
+                        or lockfile_changed_paths
+                        or version_changed
+                        or settings_changed
+                        or commits_ahead > 0
                     ),
                     "server_type": server_type_diff,
+                    "loader_version": loader_version_diff,
                     "minecraft_version": mc_version_diff,
                     "java_args": {},
                     "configs": {"added": added, "removed": removed, "modified": modified},
@@ -197,6 +272,21 @@ class DiffCommitsHandler(QueryHandler[DiffCommitsQuery]):
                         "removed": removed_mods,
                         "modified": modified_mods,
                     },
+                    "version_changed": version_changed,
+                    "loader_changed": loader_changed,
+                    "core_jar_changed": core_jar_changed,
+                    "source_version": source_version,
+                    "target_version": target_version,
+                    "runtime_changes": (
+                        f"{source_version} → {target_version}"
+                        if version_changed and source_version and target_version
+                        else None
+                    ),
+                    "plugins_mods_changed": plugins_mods_changed,
+                    "config_files_changed": config_files_changed,
+                    "settings_changed": settings_changed,
+                    "settings_changed_count": settings_changed_count,
+                    "commits_ahead": commits_ahead,
                 }
 
         commit_a = await versioning_repo.get_commit(query.from_commit_id)

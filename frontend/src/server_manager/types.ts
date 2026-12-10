@@ -676,11 +676,23 @@ export interface DiffResponse {
   to_commit_id: string;
   has_changes: boolean;
   server_type: Record<string, string> | null;
+  loader_version?: Record<string, string> | null;
   minecraft_version: Record<string, string> | null;
   java_args: Record<string, string> | null;
   configs: DictDiff;
   env_vars: DictDiff;
   mods: ModDiff;
+  version_changed?: boolean;
+  loader_changed?: boolean;
+  core_jar_changed?: boolean;
+  source_version?: string | null;
+  target_version?: string | null;
+  runtime_changes?: string | null;
+  plugins_mods_changed?: number;
+  config_files_changed?: number;
+  settings_changed?: boolean;
+  settings_changed_count?: number;
+  commits_ahead?: number;
 }
 
 export type TestRunStatus = "PENDING" | "BOOTING" | "RUNNING" | "PASSED" | "FAILED" | "CANCELLED";

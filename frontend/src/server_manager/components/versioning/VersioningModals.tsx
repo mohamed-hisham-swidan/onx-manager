@@ -683,7 +683,7 @@ export function MergeBranchModal({
       !targetBranchObj.protection_policy.allow_direct_commit,
   );
 
-  const configChangeCount = previewDiff
+  const legacyConfigChangeCount = previewDiff
     ? (Array.isArray(previewDiff.configs?.added)
         ? previewDiff.configs.added.length
         : Object.keys(previewDiff.configs?.added ?? {}).length) +
@@ -694,18 +694,43 @@ export function MergeBranchModal({
         ? previewDiff.configs.removed.length
         : Object.keys(previewDiff.configs?.removed ?? {}).length)
     : 0;
-  const modChangeCount = previewDiff
+  const legacyModChangeCount = previewDiff
     ? (previewDiff.mods?.added?.length ?? 0) +
       (previewDiff.mods?.modified?.length ?? 0) +
       (previewDiff.mods?.removed?.length ?? 0)
     : 0;
-
-  const isUpToDate = Boolean(
+  const configChangeCount =
+    typeof previewDiff?.config_files_changed === "number"
+      ? previewDiff.config_files_changed
+      : legacyConfigChangeCount;
+  const modChangeCount =
+    typeof previewDiff?.plugins_mods_changed === "number"
+      ? previewDiff.plugins_mods_changed
+      : legacyModChangeCount;
+  const versionChanged = Boolean(
     previewDiff &&
-      !previewLoading &&
-      configChangeCount === 0 &&
-      modChangeCount === 0,
+      (previewDiff.version_changed ||
+        previewDiff.core_jar_changed ||
+        previewDiff.loader_changed ||
+        previewDiff.minecraft_version ||
+        previewDiff.server_type),
   );
+  const settingsChanged = Boolean(
+    previewDiff &&
+      (previewDiff.settings_changed || (previewDiff.settings_changed_count ?? 0) > 0),
+  );
+  const commitsAhead = previewDiff?.commits_ahead ?? 0;
+  const hasAnyChanges = Boolean(
+    previewDiff &&
+      (previewDiff.has_changes ||
+        configChangeCount > 0 ||
+        modChangeCount > 0 ||
+        versionChanged ||
+        settingsChanged ||
+        commitsAhead > 0),
+  );
+
+  const isUpToDate = Boolean(previewDiff && !previewLoading && !hasAnyChanges);
 
   const canSubmit =
     !pending &&
@@ -1121,7 +1146,55 @@ export function MergeBranchModal({
                     <strong className="text-text-primary">{modChangeCount}</strong> plugin/mod
                     {modChangeCount === 1 ? "" : "s"} changed
                   </span>
-                  {previewDiff.server_type && (
+                  {settingsChanged && (
+                    <>
+                      <span>·</span>
+                      <span>
+                        <strong className="text-text-primary">
+                          {previewDiff.settings_changed_count ?? 0}
+                        </strong>{" "}
+                        settings changed
+                      </span>
+                    </>
+                  )}
+                  {versionChanged &&
+                    previewDiff.source_version &&
+                    previewDiff.target_version && (
+                      <>
+                        <span>·</span>
+                        <span>
+                          Version: {previewDiff.source_version} → {previewDiff.target_version}
+                        </span>
+                      </>
+                    )}
+                  {versionChanged &&
+                    !(previewDiff.source_version && previewDiff.target_version) && (
+                      <>
+                        <span>·</span>
+                        <span>
+                          Version:{" "}
+                          {previewDiff.runtime_changes ??
+                            [
+                              previewDiff.server_type
+                                ? formatServerTypeLabel(previewDiff.server_type.from)
+                                : "",
+                              previewDiff.minecraft_version?.from ?? "",
+                            ]
+                              .filter(Boolean)
+                              .join(" ")}
+                          {" → "}
+                          {[
+                            previewDiff.server_type
+                              ? formatServerTypeLabel(previewDiff.server_type.to)
+                              : "",
+                            previewDiff.minecraft_version?.to ?? "",
+                          ]
+                            .filter(Boolean)
+                            .join(" ") || "core server changed"}
+                        </span>
+                      </>
+                    )}
+                  {!versionChanged && previewDiff.server_type && (
                     <>
                       <span>·</span>
                       <span>
@@ -1130,7 +1203,7 @@ export function MergeBranchModal({
                       </span>
                     </>
                   )}
-                  {previewDiff.minecraft_version && (
+                  {!versionChanged && previewDiff.minecraft_version && (
                     <>
                       <span>·</span>
                       <span>
