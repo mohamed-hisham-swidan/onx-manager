@@ -14,6 +14,7 @@ import type { ServerBranch, ServerCommit } from "@/server_manager/types";
 const mockMergeServerCommits = vi.fn();
 const mockDiffCommits = vi.fn();
 const mockGetLiveChanges = vi.fn();
+const mockDeleteServerBranch = vi.fn();
 const mockPreviewVersioningRefresh = vi.fn((serverId: string, target?: string) =>
   Promise.resolve({
     server_id: serverId,
@@ -30,6 +31,7 @@ vi.mock("@/services/api", () => ({
     mergeServerCommits: mockMergeServerCommits,
     diffCommits: mockDiffCommits,
     getLiveChanges: mockGetLiveChanges,
+    deleteServerBranch: mockDeleteServerBranch,
     previewVersioningRefresh: mockPreviewVersioningRefresh,
   }),
 }));
@@ -61,10 +63,11 @@ describe("VersioningModals accessibility and migration contracts", () => {
       from_commit_id: "main",
       to_commit_id: "add_plugin",
       has_changes: true,
-      configs: { added: {}, modified: {}, removed: {} },
+      configs: { added: {}, modified: { "config/app.yml": { old: "a: 1", new: "a: 2" } }, removed: {} },
       env_vars: {},
       mods: { added: [], modified: [], removed: [] },
     });
+    mockDeleteServerBranch.mockResolvedValue({ deleted: true });
     mockGetLiveChanges.mockResolvedValue({ changes: [], auto_commit: null });
   });
 
@@ -592,4 +595,280 @@ describe("VersioningModals accessibility and migration contracts", () => {
       );
     });
   });
+
+  describe("DeployLiveModal decluttered preview", () => {
+    const previewWith = (entries: unknown[]) =>
+      ({
+        server_id: "srv-1",
+        operation: "deploy",
+        preview_id: "0".repeat(64),
+        saved_sha: "savedsha1234567890",
+        deployed_sha: null,
+        deployed_lock_sha256: null,
+        live_sha256: "livehash1234567890",
+        entries,
+      }) as never;
+
+    it("surfaces conflicts first with bulk action and keeps hashes in collapsed details", async () => {
+      const user = userEvent.setup();
+      const onConfirm = vi.fn().mockResolvedValue(undefined);
+      mockPreviewVersioningRefresh.mockResolvedValueOnce(
+        previewWith([
+          {
+            path: "config/app.yml",
+            classification: "B",
+            saved_change: "modify",
+            live_change: "modify",
+            action: "conflict",
+          },
+          {
+            path: "plugins/new.jar",
+            classification: "A-JAR",
+            saved_change: "add",
+            live_change: "unchanged",
+            action: "saved",
+          },
+          {
+            path: "bukkit.yml",
+            classification: "B",
+            saved_change: "unchanged",
+            live_change: "unchanged",
+            action: "carry",
+          },
+        ]),
+      );
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={qc}>
+          <DeployLiveModal
+            serverId="srv-1"
+            isOpen
+            targetCommit={null}
+            mainHeadSha="savedsha1234567890"
+            onConfirm={onConfirm}
+            onClose={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+
+      const dialog = await screen.findByRole("dialog", { name: "Deploy main to Live Server" });
+      expect(screen.queryByText(/Safe Live Update Guarantees/)).not.toBeInTheDocument();
+      expect(screen.getByText(/automatic backup protection.*Worlds and player data are preserved/)).toBeInTheDocument();
+
+      const deployBtn = await screen.findByRole("button", { name: "Deploy to Live" });
+      await waitFor(() => expect(deployBtn).toBeDisabled());
+      expect(screen.getByText(/Resolve 1 file conflict above/)).toBeInTheDocument();
+
+      const details = dialog.querySelector("details");
+      expect(details).not.toBeNull();
+      expect(details).not.toHaveAttribute("open");
+      expect(within(details as HTMLElement).getByText("Saved Git SHA")).toBeInTheDocument();
+      expect(within(details as HTMLElement).getByText("Deployed Git SHA")).toBeInTheDocument();
+      expect(within(details as HTMLElement).getByText(/bukkit\.yml/)).toBeInTheDocument();
+      expect(within(dialog).getByText(/plugins\/new\.jar/)).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Use merged files for all" }));
+      await waitFor(() => expect(deployBtn).not.toBeDisabled());
+      await user.click(deployBtn);
+      expect(onConfirm).toHaveBeenCalledWith(
+        { preview_id: "0".repeat(64), choices: { "config/app.yml": "saved" } },
+        "savedsha1234567890",
+        false,
+      );
+    });
+
+    it("shows a clean one-click confirmation when there are no conflicts", async () => {
+      mockPreviewVersioningRefresh.mockResolvedValueOnce(
+        previewWith([
+          {
+            path: "banned-ips.json",
+            classification: "C",
+            saved_change: "unchanged",
+            live_change: "unchanged",
+            action: "carry",
+          },
+        ]),
+      );
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={qc}>
+          <DeployLiveModal
+            serverId="srv-1"
+            isOpen
+            targetCommit={null}
+            mainHeadSha="savedsha1234567890"
+            onConfirm={vi.fn()}
+            onClose={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByText(/Ready to sync main to live/)).toBeInTheDocument();
+      const deployBtn = screen.getByRole("button", { name: "Deploy to Live" });
+      await waitFor(() => expect(deployBtn).not.toBeDisabled());
+    });
+
+    it("explains why deploy is disabled while the server is running", async () => {
+      mockPreviewVersioningRefresh.mockResolvedValueOnce(previewWith([]));
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={qc}>
+          <DeployLiveModal
+            serverId="srv-1"
+            isOpen
+            targetCommit={null}
+            mainHeadSha="savedsha1234567890"
+            serverRunning
+            onConfirm={vi.fn()}
+            onClose={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+
+      expect(
+        await screen.findByText("Stop the server first to apply changes."),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Deploy to Live" })).toBeDisabled();
+    });
+  });
+
+  describe("MergeBranchModal delete-after-merge and up-to-date guard", () => {
+    const branches: ServerBranch[] = [
+      {
+        id: "b-main",
+        server_id: "srv-1",
+        name: "main",
+        head_commit_id: "aaaa1111",
+        created_at: "2026-12-01T00:00:00Z",
+        status: "active",
+        is_protected: true,
+      },
+      {
+        id: "b-test",
+        server_id: "srv-1",
+        name: "test",
+        head_commit_id: "bbbb2222",
+        created_at: "2026-12-02T00:00:00Z",
+        status: "active",
+        is_protected: false,
+      },
+    ];
+
+    it("checks delete-after-merge by default for main and deletes after a clean merge", async () => {
+      const user = userEvent.setup();
+      const onSourceBranchDeleted = vi.fn();
+      mockMergeServerCommits.mockResolvedValueOnce({
+        commit_id: "cccc3333",
+        warnings: [],
+        live_sync: "applied",
+      });
+      render(
+        <MergeBranchModal
+          isOpen={true}
+          serverId="srv-1"
+          branches={branches}
+          initialSourceBranch="test"
+          onSourceBranchDeleted={onSourceBranchDeleted}
+          onClose={vi.fn()}
+        />,
+      );
+
+      const checkbox = screen.getByLabelText("Delete branch 'test' after merging");
+      expect(checkbox).toBeChecked();
+
+      await user.click(screen.getByRole("button", { name: "Merge Branch" }));
+      await waitFor(() => {
+        expect(mockDeleteServerBranch).toHaveBeenCalledWith("srv-1", "test");
+      });
+      expect(onSourceBranchDeleted).toHaveBeenCalledWith("test");
+    });
+
+    it("does not delete the source branch when the checkbox is unchecked", async () => {
+      const user = userEvent.setup();
+      mockMergeServerCommits.mockResolvedValueOnce({
+        commit_id: "cccc3333",
+        warnings: [],
+        live_sync: "applied",
+      });
+      render(
+        <MergeBranchModal
+          isOpen={true}
+          serverId="srv-1"
+          branches={branches}
+          initialSourceBranch="test"
+          onClose={vi.fn()}
+        />,
+      );
+
+      await user.click(screen.getByLabelText("Delete branch 'test' after merging"));
+      await user.click(screen.getByRole("button", { name: "Merge Branch" }));
+      expect(
+        await screen.findByText(/These changes are now live on your server/),
+      ).toBeInTheDocument();
+      expect(mockDeleteServerBranch).not.toHaveBeenCalled();
+    });
+
+    it("shows a non-fatal notice when deleting the merged branch fails", async () => {
+      const user = userEvent.setup();
+      mockMergeServerCommits.mockResolvedValueOnce({
+        commit_id: "cccc3333",
+        warnings: [],
+        live_sync: "applied",
+      });
+      mockDeleteServerBranch.mockRejectedValueOnce(new Error("branch in use"));
+      render(
+        <MergeBranchModal
+          isOpen={true}
+          serverId="srv-1"
+          branches={branches}
+          initialSourceBranch="test"
+          onClose={vi.fn()}
+        />,
+      );
+
+      await user.click(screen.getByRole("button", { name: "Merge Branch" }));
+      expect(await screen.findByText(/could not be deleted automatically/)).toBeInTheDocument();
+      expect(
+        screen.getByText(/These changes are now live on your server/),
+      ).toBeInTheDocument();
+    });
+
+    it("disables merge and hides test-boot when the branch has no unmerged changes", async () => {
+      const user = userEvent.setup();
+      const onClose = vi.fn();
+      mockDiffCommits.mockResolvedValueOnce({
+        from_commit_id: "main",
+        to_commit_id: "test",
+        has_changes: false,
+        configs: { added: {}, modified: {}, removed: {} },
+        env_vars: {},
+        mods: { added: [], modified: [], removed: [] },
+      });
+      render(
+        <MergeBranchModal
+          isOpen={true}
+          serverId="srv-1"
+          branches={branches}
+          initialSourceBranch="test"
+          onTestBootBranch={vi.fn()}
+          onClose={onClose}
+        />,
+      );
+
+      expect(
+        await screen.findByText(
+          "This branch has no unmerged changes relative to main.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByTestId("merge-test-boot-row")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Merge Branch" })).toBeDisabled();
+
+      await user.click(screen.getByRole("button", { name: "Delete branch 'test'" }));
+      await waitFor(() => {
+        expect(mockDeleteServerBranch).toHaveBeenCalledWith("srv-1", "test");
+      });
+      expect(onClose).toHaveBeenCalled();
+    });
+  });
+
 });

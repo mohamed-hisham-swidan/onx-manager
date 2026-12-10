@@ -15,6 +15,7 @@ import { DeployLiveModal } from "./VersioningModals";
 
 export interface LiveSyncBannerProps {
   serverId: string;
+  serverRunning?: boolean;
 }
 
 /**
@@ -22,7 +23,7 @@ export interface LiveSyncBannerProps {
  * directory, so the Console Start button can never silently boot stale
  * files while the Plugins/Mods views already show the merged tree.
  */
-export function LiveSyncBanner({ serverId }: LiveSyncBannerProps) {
+export function LiveSyncBanner({ serverId, serverRunning = false }: LiveSyncBannerProps) {
   const branchCtx = useServerBranchContext();
   const { canVersioning } = useAuthPermissions();
   const queryClient = useQueryClient();
@@ -118,6 +119,7 @@ export function LiveSyncBanner({ serverId }: LiveSyncBannerProps) {
         targetCommit={null}
         mainHeadSha={mainHeadSha}
         isPending={mutations.refreshServer.isPending}
+        serverRunning={serverRunning}
         onConfirm={handleApply}
         onClose={() => setDeployOpen(false)}
       />

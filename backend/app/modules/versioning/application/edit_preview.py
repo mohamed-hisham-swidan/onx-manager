@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -194,6 +195,19 @@ def _git(repo: Path, *args: str) -> bytes:
     return result.stdout
 
 
+def _root_commit(repo: Path, sha: str) -> str:
+    lines = [
+        line.strip()
+        for line in _git(repo, "rev-list", "--max-parents=0", "--end-of-options", sha)
+        .decode()
+        .splitlines()
+        if line.strip()
+    ]
+    if not lines or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", lines[0]):
+        raise ConflictError("Initial saved revision is unavailable")
+    return lines[0]
+
+
 def saved_revision(repo: Path, ref: str = "refs/heads/main") -> str:
     sha = (
         _git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
@@ -309,6 +323,20 @@ def build_edit_preview(
                     if path != "server.properties"
                 }
             )
+    if deployed_sha is None and saved_sha is not None:
+        # No deployment was ever recorded (the server was created or converted
+        # without a refresh marker/journal). The initial commit was staged
+        # from the live tree at setup, so it is the trustworthy baseline for
+        # files the live lock does not describe. Live-lock entries above win
+        # where present; the initial tree only fills the gaps.
+        with contextlib.suppress(ConflictError):
+            baseline_sha = _root_commit(repo, saved_sha)
+            for path, digest in _saved_files(repo, baseline_sha).items():
+                deployed.setdefault(path, digest)
+            deployed_sha = baseline_sha
+            if deployed_lock is None:
+                with contextlib.suppress(ConflictError):
+                    deployed_lock = saved_lockfile(repo, baseline_sha)
     host_digest = (
         hashlib.sha256(host_lock.read_bytes()).hexdigest() if host_lock.is_file() else None
     )
@@ -381,9 +409,18 @@ def build_edit_preview(
             )
         ):
             action = "regenerate"
-        elif s == lv and d == s:
+        elif s == lv:
+            # Identical on both sides is unchanged, never a conflict -- in
+            # particular when no deployed baseline was recorded.
             continue
         elif s is None and d is None:
+            action = "carry"
+        elif d is not None and s == d:
+            # Saved side did not move from the deployed baseline, so any live
+            # drift is server-generated or local-only. Preserve the live file
+            # instead of demanding a choice that would revert it.
+            action = "carry"
+        elif deployed_sha is None and d is None and category in {"C", "E"}:
             action = "carry"
         elif lv != s and (lv != d or (deployed_sha is None and d is None)):
             action = "conflict"

@@ -1490,6 +1490,9 @@ function ServerVersioningPageInner() {
         targetCommit={deployModalTarget.commit}
         mainHeadSha={mainBranchObj?.head_commit_id}
         isPending={mutations.refreshServer.isPending}
+        serverRunning={["running", "starting", "online"].includes(
+          (serverDetail?.status ?? "").toLowerCase(),
+        )}
         initialTestBoot={deployTestBoot}
         onConfirm={handleDeployOrRestore}
         onClose={() => {
@@ -1508,6 +1511,16 @@ function ServerVersioningPageInner() {
           (serverDetail?.status ?? "").toLowerCase(),
         )}
         onMerged={refreshAll}
+        onSourceBranchDeleted={(deletedName) => {
+          if (
+            selectedBranch === deletedName ||
+            candidateBranch === deletedName ||
+            branchCtx?.branch === deletedName
+          ) {
+            selectBranch("main");
+          }
+          refreshAll();
+        }}
         onDeployMain={() => {
           setDeployTestBoot(false);
           setDeployModalTarget({ open: true, commit: null });

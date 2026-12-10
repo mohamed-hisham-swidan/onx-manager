@@ -2016,3 +2016,186 @@ async def test_git_merge_never_touches_per_branch_exposure_rows(
         assert feature_after.desired_state == DesiredState.ENABLED
         assert feature_after.targets[0].local_port == 25600
         assert feature_after.targets[0].status == ExposureStatus.PENDING_START
+
+
+def _unrecorded_baseline_preview(
+    tmp_path: Path,
+) -> tuple[Path, Path, str, Path]:
+    """Repo initialized from live files, with no recorded deployment marker."""
+    layout = _make_layout(tmp_path)
+    root = tmp_path / "servers" / "srv-unrecorded"
+    (root / "config").mkdir(parents=True)
+    (root / "config" / "app.yml").write_text("a: 1\nb: 2\n", encoding="utf-8")
+    (root / "server.properties").write_text("motd=Hello\n", encoding="utf-8")
+    init = GitRepositoryService(layout).initialize(
+        "srv-unrecorded", root, _empty_lockfile()
+    )
+    return layout, root, init.main_sha, init.repo_path
+
+
+def test_preview_without_recorded_deployment_skips_identical_and_applies_new_plugin(
+    tmp_path: Path,
+) -> None:
+    from app.modules.versioning.application.edit_preview import build_edit_preview
+
+    _layout, root, _main_sha, repo_git = _unrecorded_baseline_preview(tmp_path)
+    main_wt = root / ".onx" / "worktrees" / "main"
+    (main_wt / "plugins").mkdir(exist_ok=True)
+    (main_wt / "plugins" / "new-plugin.jar").write_bytes(b"new-plugin-bytes")
+    _wt_git(main_wt, "add", "--", "plugins/new-plugin.jar")
+    _wt_git(main_wt, "commit", "-m", "add plugin")
+    saved_sha = _wt_git(main_wt, "rev-parse", "HEAD").stdout.strip()
+
+    (root / "banned-ips.json").write_text("[]\n", encoding="utf-8")
+
+    preview = build_edit_preview(
+        server_id="srv-unrecorded",
+        operation="deploy",
+        root=root,
+        repo=repo_git,
+        saved_sha=saved_sha,
+        deployed_sha=None,
+        host_lock=tmp_path / "missing-host-lock.json",
+    )
+
+    by_path = {row.path: row for row in preview.entries}
+    assert not any(row.action == "conflict" for row in preview.entries)
+    assert "config/app.yml" not in by_path
+    assert "server.properties" not in by_path
+    assert by_path["plugins/new-plugin.jar"].action == "saved"
+    assert by_path["banned-ips.json"].action == "carry"
+
+
+def test_preview_without_recorded_deployment_carries_server_generated_drift(
+    tmp_path: Path,
+) -> None:
+    from app.modules.versioning.application.edit_preview import build_edit_preview
+
+    _layout, root, main_sha, repo_git = _unrecorded_baseline_preview(tmp_path)
+    (root / "config" / "app.yml").write_text(
+        "a: 1\nb: 2\n# generated on boot\n", encoding="utf-8"
+    )
+
+    preview = build_edit_preview(
+        server_id="srv-unrecorded",
+        operation="deploy",
+        root=root,
+        repo=repo_git,
+        saved_sha=main_sha,
+        deployed_sha=None,
+        host_lock=tmp_path / "missing-host-lock.json",
+    )
+
+    by_path = {row.path: row for row in preview.entries}
+    assert "config/app.yml" in by_path
+    assert by_path["config/app.yml"].action == "carry"
+    assert not any(row.action == "conflict" for row in preview.entries)
+
+
+def test_preview_without_recorded_deployment_keeps_genuine_conflict(tmp_path: Path) -> None:
+    from app.modules.versioning.application.edit_preview import build_edit_preview
+
+    _layout, root, _main_sha, repo_git = _unrecorded_baseline_preview(tmp_path)
+    main_wt = root / ".onx" / "worktrees" / "main"
+    saved_sha = _commit_file(main_wt, "config/app.yml", "a: 10\nb: 2\n", "saved edit")
+    (root / "config" / "app.yml").write_text("a: 99\nb: 2\n", encoding="utf-8")
+
+    preview = build_edit_preview(
+        server_id="srv-unrecorded",
+        operation="deploy",
+        root=root,
+        repo=repo_git,
+        saved_sha=saved_sha,
+        deployed_sha=None,
+        host_lock=tmp_path / "missing-host-lock.json",
+    )
+
+    by_path = {row.path: row for row in preview.entries}
+    assert by_path["config/app.yml"].action == "conflict"
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_merge_into_main_with_conflicts_reports_live_sync_reason(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.v1.routers import versioning as versioning_router
+
+    client, _root, _worktree, header = advanced_http_env
+    fake_refresh = AsyncMock(return_value=SimpleNamespace(operation_id="op-live-1"))
+    monkeypatch.setattr(versioning_router, "post_refresh", fake_refresh)
+    monkeypatch.setattr(
+        versioning_router,
+        "preview_server_edit",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                entries=(
+                    SimpleNamespace(action="conflict", path="config/a.yml"),
+                    SimpleNamespace(action="carry", path="bukkit.yml"),
+                    SimpleNamespace(action="conflict", path="config/b.yml"),
+                ),
+                preview_id="0" * 64,
+            )
+        ),
+    )
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "feat",
+            "message": "merge feat with two conflicts",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+    body = res.json()
+    assert body["live_sync"] == "pending"
+    assert body["server_running"] is False
+    assert "2" in body["live_sync_reason"]
+    assert "conflict" in body["live_sync_reason"]
+    assert body["conflicting_files"] == ["config/a.yml", "config/b.yml"]
+    fake_refresh.assert_not_awaited()
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_merge_into_main_stopped_with_only_non_conflicting_entries_applies(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.v1.routers import versioning as versioning_router
+
+    client, _root, _worktree, header = advanced_http_env
+    fake_refresh = AsyncMock(return_value=SimpleNamespace(operation_id="op-live-2"))
+    monkeypatch.setattr(versioning_router, "post_refresh", fake_refresh)
+    monkeypatch.setattr(
+        versioning_router,
+        "preview_server_edit",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                entries=(
+                    SimpleNamespace(action="carry", path="bukkit.yml"),
+                    SimpleNamespace(action="regenerate", path="cache/mojang.jar"),
+                    SimpleNamespace(action="saved", path="plugins/new.jar"),
+                ),
+                preview_id="0" * 64,
+            )
+        ),
+    )
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "feat",
+            "message": "merge feat offline with additions only",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+    body = res.json()
+    assert body["live_sync"] == "applied"
+    assert "live_sync_reason" not in body
+    fake_refresh.assert_awaited_once()

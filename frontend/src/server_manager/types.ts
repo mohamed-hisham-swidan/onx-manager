@@ -854,6 +854,8 @@ export interface MergeCommitsResponse {
   engine?: string;
   /** Whether a merge into main was also applied to the live server directory. */
   live_sync?: "applied" | "pending";
+  live_sync_reason?: string;
+  conflicting_files?: string[];
   server_running?: boolean;
   operation_id?: string | null;
 }

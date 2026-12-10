@@ -956,15 +956,38 @@ async def _dispatch_live_sync_after_main_merge(
             row = await session.get(ServerModel, server_id)
             status = str(getattr(row, "status", "") or "").upper()
         if status not in ("STOPPED", "CREATED"):
-            return {**pending, "server_running": True}
+            return {
+                **pending,
+                "server_running": True,
+                "live_sync_reason": (
+                    "Server is running; stop it before applying merged "
+                    "changes to the live server."
+                ),
+            }
 
         from app.core.host_state import resolve_host_state_layout
 
         preview = await preview_server_edit(
             resolve_host_state_layout(), server_id, "deploy", commit_id
         )
-        if any(entry.action == "conflict" for entry in preview.entries):
-            return {**pending, "server_running": False}
+        conflicting = [
+            entry for entry in preview.entries if entry.action == "conflict"
+        ]
+        if conflicting:
+            count = len(conflicting)
+            return {
+                **pending,
+                "server_running": False,
+                "live_sync_reason": (
+                    f"{count} conflicting file(s) need confirmation before "
+                    "applying to the live server."
+                ),
+                "conflicting_files": [
+                    path
+                    for entry in conflicting
+                    if (path := getattr(entry, "path", None))
+                ],
+            }
 
         resp = await post_refresh(
             server_id,
@@ -990,7 +1013,13 @@ async def _dispatch_live_sync_after_main_merge(
             server_id,
             exc_info=True,
         )
-        return pending
+        return {
+            **pending,
+            "live_sync_reason": (
+                "Merged changes could not be applied to the live server "
+                "automatically; apply them manually before starting the server."
+            ),
+        }
 
 
 @router.post("/commits/merge", response_model=dict[str, Any], status_code=201)
