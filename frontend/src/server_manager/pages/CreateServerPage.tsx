@@ -1,5 +1,7 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
+import { invalidateServerMutationQueries } from "@/services/queryClient";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
 import { useCreateServer } from "@/server_manager/hooks/useServers";
 import { SoftwareStep } from "@/server_manager/components/wizard/SoftwareStep";
@@ -32,6 +34,7 @@ const MODPACK_MAX_RAM_MB = 6144;
 export function CreateServerPage() {
   const navigate = useNavigate();
   const location = useLocation();
+  const queryClient = useQueryClient();
   const createServer = useCreateServer();
   const api = useMemo(() => createAuthenticatedApi(), []);
   const { data: hostBudget } = useHostResources();
@@ -89,6 +92,8 @@ export function CreateServerPage() {
   const [modpackBranch, setModpackBranch] = useState<string | null>(null);
   const [isModpackWizardOpen, setIsModpackWizardOpen] = useState(false);
   const [modpackInstalled, setModpackInstalled] = useState(false);
+  const [modpackFinalizing, setModpackFinalizing] = useState(false);
+  const [modpackFinalizeError, setModpackFinalizeError] = useState<string | null>(null);
   const [provisioningStatus, setProvisioningStatus] = useState<
     "provisioning" | "completed" | "failed"
   >("provisioning");
@@ -594,6 +599,60 @@ export function CreateServerPage() {
     };
   }, [step, createdId, creationMode, modpackInstalled, provisioningStatus, data.mode, api]);
 
+  const finalizeModpackBranch = async () => {
+    const branchName = modpackBranchRef.current;
+    if (!createdId || !branchName || data.mode !== "advanced") {
+      setModpackInstalled(true);
+      return;
+    }
+    if (typeof api.mergeServerCommits !== "function") {
+      setModpackFinalizeError(
+        "Your modpack is installed on a temporary branch, but merging it into main is unavailable right now. Use Retry finalize to try again.",
+      );
+      return;
+    }
+    setModpackFinalizing(true);
+    setModpackFinalizeError(null);
+    try {
+      await api.mergeServerCommits(createdId, {
+        target_branch_name: "main",
+        source_branch_name: branchName,
+        message: "chore(modpack): merge initial modpack into main",
+        force: true,
+        force_bypass_protection: true,
+        force_reason: "Initial server creation modpack setup",
+      });
+      await api.deleteServerBranch?.(createdId, branchName).catch(() => {});
+      modpackBranchRef.current = null;
+      setModpackBranch(null);
+      setModpackInstalled(true);
+      void invalidateServerMutationQueries(queryClient, createdId);
+    } catch (finalizeErr) {
+      setModpackFinalizeError(
+        finalizeErr instanceof Error
+          ? finalizeErr.message
+          : "Failed to finalize your modpack onto main. Use Retry finalize to try again.",
+      );
+    } finally {
+      setModpackFinalizing(false);
+    }
+  };
+
+  const handleModpackInstalled = () => {
+    if (
+      data.mode === "advanced" &&
+      modpackBranchRef.current &&
+      typeof api.mergeServerCommits === "function"
+    ) {
+      void finalizeModpackBranch();
+      return;
+    }
+    setModpackInstalled(true);
+    if (createdId) {
+      void invalidateServerMutationQueries(queryClient, createdId);
+    }
+  };
+
   const isModpackAwaitingInstall = creationMode === "modpack" && !modpackInstalled;
   const isModpackWaitingProvisioning =
     isModpackAwaitingInstall && provisioningStatus === "provisioning";
@@ -887,6 +946,38 @@ export function CreateServerPage() {
             </div>
           )}
 
+          {modpackFinalizing && (
+            <div
+              role="status"
+              data-testid="modpack-finalizing-banner"
+              className="flex items-center gap-2.5 rounded-xl border border-status-info-border bg-status-info-bg px-4 py-3 text-xs text-status-info"
+            >
+              <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-status-info/30 border-t-status-info" />
+              <span>Finalizing modpack onto main branch…</span>
+            </div>
+          )}
+
+          {modpackFinalizeError && (
+            <div
+              role="alert"
+              data-testid="modpack-finalize-error"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning/30 bg-status-warning-bg px-4 py-3 text-left text-xs text-status-warning"
+            >
+              <span>
+                Your modpack is installed on a temporary branch, but it has not been merged into
+                main yet. {modpackFinalizeError}
+              </span>
+              <button
+                type="button"
+                data-testid="retry-modpack-finalize-btn"
+                onClick={() => void finalizeModpackBranch()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent-primary hover:bg-accent-hover text-accent-contrast-text text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Retry finalize
+              </button>
+            </div>
+          )}
+
           {failedAddonTitles.length > 0 && (
             <div
               role="alert"
@@ -935,7 +1026,7 @@ export function CreateServerPage() {
               }
               isOpen={isModpackWizardOpen}
               onClose={() => setIsModpackWizardOpen(false)}
-              onInstalled={() => setModpackInstalled(true)}
+              onInstalled={() => handleModpackInstalled()}
             />
           )}
         </div>

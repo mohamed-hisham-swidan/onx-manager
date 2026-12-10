@@ -488,6 +488,59 @@ describe("ModpackInstallWizardModal", () => {
     }
   });
 
+  it("shows stall/retrying feedback while the archive download stalls", async () => {
+    let inspectionId = "";
+    mockApi.inspectModpack.mockImplementation((_id: string, _source: unknown, options: { inspectionId?: string }) => {
+      inspectionId = options.inspectionId ?? "";
+      return new Promise(() => {});
+    });
+    const { unmount } = renderWithProviders(
+      <ModpackInstallWizardModal
+        serverId="srv-p55"
+        initialModrinthVersion={caveHorror}
+        isOpen
+        onClose={vi.fn()}
+      />,
+    );
+    try {
+      expect(
+        await screen.findByText(/Downloading & inspecting Cave Horror Project/),
+      ).toBeInTheDocument();
+      act(() =>
+        dispatchModpackArchiveProgress({
+          server_id: "srv-p55",
+          inspection_id: inspectionId,
+          bytes_done: 49 << 20,
+          bytes_total: 50 << 20,
+          speed_bps: 0,
+          status: "stalled",
+          retry_attempt: 0,
+          max_retries: 3,
+        }),
+      );
+      expect(screen.getByTestId("modpack-download-stalled")).toHaveTextContent(
+        /Connection stalled/,
+      );
+      act(() =>
+        dispatchModpackArchiveProgress({
+          server_id: "srv-p55",
+          inspection_id: inspectionId,
+          bytes_done: 49 << 20,
+          bytes_total: 50 << 20,
+          speed_bps: 0,
+          status: "retrying",
+          retry_attempt: 2,
+          max_retries: 3,
+        }),
+      );
+      expect(screen.getByTestId("modpack-download-retrying")).toHaveTextContent(
+        "Connection stalled — retrying (attempt 2/3)…",
+      );
+    } finally {
+      unmount();
+    }
+  });
+
   it("shows a readable inspection error and retries the same pack on the same branch", async () => {
     const user = userEvent.setup();
     const message = "Could not finish downloading pack.mrpack — the connection timed out or stalled. Try again.";

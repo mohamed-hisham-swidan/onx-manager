@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
+import logging
+import os
 import uuid
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy.exc import OperationalError
@@ -32,6 +37,81 @@ from app.modules.versioning.domain.value_objects import (
 )
 from app.modules.versioning.infrastructure.dynamic_class_c import DynamicClassCService
 from app.modules.versioning.infrastructure.git_merge import GitMergeService
+
+_logger = logging.getLogger(__name__)
+_SERVER_ICON_RELPATH = "server-icon.png"
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_RUNTIME_SETTINGS_RELPATH = "config/onx-runtime.json"
+
+
+def _read_worktree_bytes(worktree: Path, relpath: str, *, max_bytes: int) -> bytes | None:
+    """Read one regular file from a worktree without following symlinks."""
+    from app.core.allowlist import open_safe_path_fd
+
+    if not worktree.is_dir() or worktree.is_symlink():
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = open_safe_path_fd(str(worktree), relpath, flags=flags)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            return None
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _parse_merged_properties(text: str) -> dict[str, str]:
+    from app.modules.server.application.read_models import is_secret_property_key
+
+    parsed: dict[str, str] = {}
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw.strip()
+        if not line or line.startswith(("#", "!")) or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        clean_key = key.strip()
+        if is_secret_property_key(clean_key):
+            continue
+        parsed[clean_key] = value.strip()
+    return parsed
+
+
+def _sync_server_icon_to_live(server_root: Path, worktree: Path | None, changed_files) -> None:
+    """Mirror the merged main icon into the live directory (or remove it)."""
+    from app.modules.versioning.infrastructure.fs_atomic import atomic_write_private
+    from app.modules.versioning.infrastructure.git_save_commit import MAX_CLASS_B_FILE_BYTES
+
+    live_icon = server_root / _SERVER_ICON_RELPATH
+    icon_bytes: bytes | None = None
+    if worktree is not None:
+        icon_bytes = _read_worktree_bytes(
+            worktree, _SERVER_ICON_RELPATH, max_bytes=MAX_CLASS_B_FILE_BYTES
+        )
+    if icon_bytes:
+        if len(icon_bytes) > MAX_CLASS_B_FILE_BYTES or not icon_bytes.startswith(
+            _PNG_SIGNATURE
+        ):
+            _logger.warning("Skipping invalid merged server icon for %s", server_root)
+            return
+        if live_icon.is_symlink():
+            _logger.warning("Skipping symlinked live server icon for %s", server_root)
+            return
+        atomic_write_private(live_icon, icon_bytes, mode=0o644)
+        return
+    if _SERVER_ICON_RELPATH in set(changed_files or ()):
+        with contextlib.suppress(OSError):
+            live_icon.unlink(missing_ok=True)
 
 
 class MergeCommitsCommand(Command):
@@ -134,7 +214,13 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
         git_context = await asyncio.to_thread(git_branch_context, server)
         if git_context is not None:
             return await self._execute_native_git(
-                command, server, git_context, versioning_repo, activity_repo, events
+                command,
+                server,
+                git_context,
+                versioning_repo,
+                activity_repo,
+                events,
+                server_repo,
             )
 
         # DB-only manifest merge flow (legacy)
@@ -269,7 +355,14 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
         )
 
     async def _execute_native_git(
-        self, command, server, git_context, versioning_repo, activity_repo=None, events=None
+        self,
+        command,
+        server,
+        git_context,
+        versioning_repo,
+        activity_repo=None,
+        events=None,
+        server_repo=None,
     ):  # noqa: E501
 
         # validate parent count
@@ -386,6 +479,14 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
                     f"from {branch.head_commit_id!r} while the merge was being created."
                 )
 
+        await self._sync_main_identity_after_merge(
+            command=command,
+            server=server,
+            git_context=git_context,
+            merge_result=merge_result,
+            server_repo=server_repo,
+        )
+
         # Do NOT eagerly overwrite host-state LockfileService or live mods/ on merge
         # to `main`: Live Refresh diffs deployed_lockfile vs target_lockfile to trigger
         # is_full_upgrade + superseded_paths orphan cleanup cleanly.
@@ -420,6 +521,165 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
             },
         )
 
+    async def _sync_main_identity_after_merge(
+        self, *, command, server, git_context, merge_result, server_repo
+    ) -> None:
+        """Sync live icon and identity metadata after a successful merge to main.
+
+        Only merges into ``main`` mutate the live directory or the stored
+        server fields; merges into any other branch leave both untouched.
+        """
+        if command.target_branch_name != "main":
+            return
+        server_root = Path(git_context.server_root)
+        worktree: Path | None = None
+        with contextlib.suppress(Exception):
+            info = await asyncio.to_thread(
+                git_context.service.get_branch, command.server_id, server_root, "main"
+            )
+            if info is not None:
+                worktree = info.worktree_path
+        try:
+            await asyncio.to_thread(
+                _sync_server_icon_to_live,
+                server_root,
+                worktree,
+                merge_result.changed_files,
+            )
+        except Exception:  # noqa: BLE001 - post-merge sync must not fail the merge
+            _logger.warning(
+                "Failed to sync server icon after merge for server %s",
+                command.server_id,
+                exc_info=True,
+            )
+        if worktree is None:
+            return
+
+        changed = False
+
+        def _mark() -> None:
+            nonlocal changed
+            changed = True
+
+        # Server properties from the merged main tree.
+        props_bytes = _read_worktree_bytes(worktree, "server.properties", max_bytes=2 * 1024 * 1024)
+        if props_bytes:
+            props = _parse_merged_properties(props_bytes.decode("utf-8", errors="replace"))
+            server_name = (props.get("server-name") or "").strip()
+            if server_name:
+                with contextlib.suppress(Exception):
+                    if callable(getattr(server, "rename", None)):
+                        before = getattr(server, "name", None)
+                        server.rename(server_name)
+                        if getattr(server, "name", None) != before:
+                            _mark()
+                    elif getattr(server, "name", None) != server_name:
+                        server.name = server_name  # type: ignore[attr-defined]
+                        _mark()
+            prop_updates: dict[str, Any] = {}
+            for file_key, field in (
+                ("motd", "motd"),
+                ("gamemode", "gamemode"),
+                ("difficulty", "difficulty"),
+            ):
+                if file_key in props:
+                    prop_updates[field] = props[file_key]
+            for file_key, field in (
+                ("max-players", "max_players"),
+                ("spawn-protection", "spawn_protection"),
+                ("view-distance", "view_distance"),
+                ("simulation-distance", "simulation_distance"),
+                ("server-port", "port"),
+            ):
+                if file_key in props:
+                    with contextlib.suppress(ValueError):
+                        prop_updates[field] = int(props[file_key].strip())
+            for file_key, field in (
+                ("pvp", "pvp"),
+                ("enable-command-block", "enable_command_block"),
+                ("online-mode", "online_mode"),
+                ("white-list", "whitelist"),
+            ):
+                if file_key in props:
+                    prop_updates[field] = props[file_key].strip().lower() in (
+                        "true",
+                        "1",
+                        "yes",
+                    )
+            if prop_updates and callable(getattr(server, "update_properties", None)):
+                with contextlib.suppress(Exception):
+                    server.update_properties(**prop_updates)
+                    _mark()
+
+        # Runtime overrides (memory / CPU / JVM args) from the merged tree.
+        runtime_bytes = _read_worktree_bytes(
+            worktree, _RUNTIME_SETTINGS_RELPATH, max_bytes=1024 * 1024
+        )
+        if runtime_bytes:
+            with contextlib.suppress(Exception):
+                rt_doc = json.loads(runtime_bytes.decode("utf-8", errors="replace"))
+                if isinstance(rt_doc, dict):
+                    from app.modules.server.domain.value_objects import (
+                        CpuAllocation,
+                        JavaArguments,
+                        MemoryAllocation,
+                    )
+
+                    if "min_memory_mb" in rt_doc or "max_memory_mb" in rt_doc:
+                        current_min = int(getattr(server.memory, "min_mb", 128))
+                        current_max = int(getattr(server.memory, "max_mb", 128))
+                        server.update_memory(
+                            MemoryAllocation(
+                                min_mb=int(rt_doc.get("min_memory_mb", current_min)),
+                                max_mb=int(rt_doc.get("max_memory_mb", current_max)),
+                            )
+                        )
+                        _mark()
+                    if "cpu_cores" in rt_doc or "cpu_affinity" in rt_doc:
+                        current_cores = int(getattr(server.cpu, "cores", 0))
+                        current_affinity = str(getattr(server.cpu, "affinity", ""))
+                        server.update_cpu(
+                            CpuAllocation(
+                                cores=int(rt_doc.get("cpu_cores", current_cores)),
+                                affinity=str(rt_doc.get("cpu_affinity", current_affinity)),
+                            )
+                        )
+                        _mark()
+                    if "java_args" in rt_doc:
+                        server.update_java_args(
+                            JavaArguments(str(rt_doc["java_args"]).split())
+                        )
+                        _mark()
+
+        # Minecraft version / loader / modpack identity from the merged lockfile.
+        lockfile_bytes = _read_worktree_bytes(
+            worktree, "onx-jars.lock.json", max_bytes=16 * 1024 * 1024
+        )
+        if lockfile_bytes:
+            with contextlib.suppress(Exception):
+                from app.modules.server.domain.value_objects import ServerType
+                from app.modules.shared.value_objects import MinecraftVersion
+                from app.modules.versioning.domain.lockfile import parse_lockfile
+
+                merged_lockfile = parse_lockfile(lockfile_bytes)
+                if (
+                    merged_lockfile.mc
+                    and hasattr(server, "_minecraft_version")
+                    and str(server.minecraft_version) != merged_lockfile.mc
+                ):
+                    server._minecraft_version = MinecraftVersion.parse(merged_lockfile.mc)
+                    _mark()
+                loader_id = (merged_lockfile.loader.id or "").strip().lower()
+                if loader_id in ServerType.known_types() and hasattr(server, "_server_type"):
+                    current_loader = getattr(server.server_type, "value", str(server.server_type))
+                    if current_loader != loader_id:
+                        server._server_type = ServerType(loader_id)
+                        _mark()
+
+        if changed and server_repo is not None:
+            with contextlib.suppress(Exception):
+                await server_repo.save(server)
+
     async def _resolve_dirty_source_worktree(
         self,
         *,
@@ -433,7 +693,6 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
         """Commit or discard uncommitted changes on an unlocked non-main source branch."""
         import contextlib
         import os
-        from pathlib import Path
 
         from app.core.allowlist import classify, validate_canonical_relpath
         from app.modules.versioning.infrastructure.git_repository import MAIN_BRANCH

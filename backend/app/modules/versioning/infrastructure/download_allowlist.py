@@ -18,6 +18,7 @@ import os
 import re
 import socket
 import tempfile
+from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from math import ceil
@@ -48,6 +49,67 @@ _STREAM_DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(
     ceil_threshold=float("inf"),
 )
 logger = logging.getLogger(__name__)
+
+ROLLING_SPEED_WINDOW_SECONDS = 4.0
+_STALL_WINDOW_SECONDS = 10.0
+_STALL_MIN_BYTES = 8192
+_RESUME_BACKOFF_BASE_SECONDS = 0.5
+
+
+class _StalledDownloadError(Exception):
+    """Internal signal: the transfer stalled and may be resumed."""
+
+
+class _RangeRestartDownloadError(Exception):
+    """Internal signal: the resumed range did not match; restart cleanly."""
+
+
+class RollingSpeedTracker:
+    """Throughput over a recent sliding window instead of a lifetime average.
+
+    Samples are ``(timestamp, bytes_done)`` pairs. ``speed_bps`` drops to
+    ``0`` once no progress has been recorded inside the window, so a stalled
+    transfer reports zero instead of a decaying fake average.
+    """
+
+    def __init__(self, window_seconds: float = ROLLING_SPEED_WINDOW_SECONDS) -> None:
+        self._window = max(0.001, float(window_seconds))
+        self._samples: deque[tuple[float, int]] = deque()
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self._window
+        for index, (sample_at, _done) in enumerate(self._samples):
+            if sample_at >= cutoff:
+                for _ in range(index):
+                    self._samples.popleft()
+                return
+        # Every sample is older than the window: keep only the newest so the
+        # measured speed falls to zero until fresh progress arrives.
+        while len(self._samples) > 1:
+            self._samples.popleft()
+
+    def record(self, now: float, bytes_done: int) -> None:
+        if self._samples and now < self._samples[-1][0]:
+            self._samples.clear()
+        self._samples.append((float(now), int(bytes_done)))
+        self._prune(float(now))
+
+    def speed_bps(self, now: float) -> float:
+        self._prune(float(now))
+        if len(self._samples) < 2:
+            return 0.0
+        oldest_at, oldest_done = self._samples[0]
+        _, newest_done = self._samples[-1]
+        elapsed = float(now) - oldest_at
+        if elapsed <= 0:
+            return 0.0
+        gained = newest_done - oldest_done
+        if gained <= 0:
+            return 0.0
+        return gained / elapsed
+
+    def reset(self) -> None:
+        self._samples.clear()
 
 
 def _download_budget(size: int | None) -> int:
@@ -222,6 +284,54 @@ def validate_download_url(
     raise UntrustedDownloadHostError(host, "host_not_in_allowlist")
 
 
+async def _emit_progress(
+    on_progress: Callable[..., Any] | None,
+    done: int,
+    total: int | None,
+    *,
+    status: str = "downloading",
+    retry_attempt: int = 0,
+) -> None:
+    if on_progress is None:
+        return
+    with contextlib.suppress(Exception):
+        try:
+            maybe = on_progress(done, total, status=status, retry_attempt=retry_attempt)
+        except TypeError:
+            maybe = on_progress(done, total)
+        if asyncio.iscoroutine(maybe):
+            await maybe
+
+
+def _deadline_expired(deadline: asyncio.Timeout | None) -> bool:
+    if deadline is None:
+        return False
+    with contextlib.suppress(Exception):
+        return bool(deadline.expired())
+    return False
+
+
+def _parse_content_range(value: str | None) -> tuple[int | None, int | None]:
+    """Parse a Content-Range header into (start, total)."""
+    if not value:
+        return None, None
+    text = str(value).strip()
+    if not text.lower().startswith("bytes "):
+        return None, None
+    range_part, _, total_part = text[6:].partition("/")
+    start_text, _, _ = range_part.partition("-")
+    start: int | None = None
+    total: int | None = None
+    with contextlib.suppress(ValueError):
+        start = int(start_text.strip())
+    if total_part.strip() != "*":
+        with contextlib.suppress(ValueError):
+            parsed_total = int(total_part.strip())
+            if parsed_total > 0:
+                total = parsed_total
+    return start, total
+
+
 async def _stream_download(
     url: str,
     *,
@@ -238,95 +348,245 @@ async def _stream_download(
     deadline: asyncio.Timeout | None = None,
     started_at: float = 0,
     latest_deadline: float = float("inf"),
+    max_resume_retries: int = 0,
+    reset_writer: Callable[[], Any] | None = None,
+    stall_window_seconds: float | None = None,
+    stall_min_bytes: int | None = None,
 ) -> VerifiedDownloadResult:
     effective_max = min(max_bytes, expected_size) if expected_size is not None else max_bytes
     session = client or get_http_client()
-    current_url = url
-    from_github_release = False
-    redirect_count = 0
+    resume_enabled = reset_writer is not None and max_resume_retries > 0
+    attempts = (max(0, int(max_resume_retries)) + 1) if resume_enabled else 1
+    stall_window = (
+        float(stall_window_seconds) if stall_window_seconds is not None else _STALL_WINDOW_SECONDS
+    )
+    stall_min = int(stall_min_bytes) if stall_min_bytes is not None else _STALL_MIN_BYTES
 
-    while True:
-        validated = validate_download_url(
-            current_url,
-            extra_allowed_hosts=extra_allowed_hosts,
-            from_github_release=from_github_release,
-        )
+    sha256 = hashlib.sha256()
+    sha512 = hashlib.sha512()
+    sha1 = hashlib.sha1()
+    size = 0
+
+    def _reset_state() -> None:
+        nonlocal sha256, sha512, sha1, size
+        sha256 = hashlib.sha256()
+        sha512 = hashlib.sha512()
+        sha1 = hashlib.sha1()
+        size = 0
+
+    async def _reset_writer() -> None:
+        assert reset_writer is not None
+        maybe = reset_writer()
+        if asyncio.iscoroutine(maybe):
+            await maybe
+
+    for attempt in range(attempts):
+        current_url = url
+        from_github_release = False
+        redirect_count = 0
+        total_bytes: int | None = expected_size
         try:
-            request_kwargs: dict[str, Any] = {"allow_redirects": False}
-            if isinstance(session, aiohttp.ClientSession):
-                request_kwargs["timeout"] = _STREAM_DOWNLOAD_TIMEOUT
-            async with session.get(current_url, **request_kwargs) as resp:
-                status = int(resp.status)
-                if status in _REDIRECT_STATUSES:
-                    if redirect_count >= max_redirects:
-                        raise DownloadError(current_url, status, "Too many redirects")
-                    location = resp.headers.get("Location") or resp.headers.get("location")
-                    if not location:
-                        raise DownloadError(current_url, status, "Redirect missing Location")
-                    current_url = urljoin(current_url, str(location))
-                    from_github_release = validated.is_github_release_origin
-                    redirect_count += 1
-                    continue
-                if status != 200:
-                    raise DownloadError(current_url, status)
+            while True:
+                validated = validate_download_url(
+                    current_url,
+                    extra_allowed_hosts=extra_allowed_hosts,
+                    from_github_release=from_github_release,
+                )
+                try:
+                    request_kwargs: dict[str, Any] = {"allow_redirects": False}
+                    if isinstance(session, aiohttp.ClientSession):
+                        request_kwargs["timeout"] = _STREAM_DOWNLOAD_TIMEOUT
+                    if size > 0:
+                        request_kwargs["headers"] = {"Range": f"bytes={size}-"}
+                    try:
+                        response_cm = session.get(current_url, **request_kwargs)
+                    except TypeError:
+                        if "headers" not in request_kwargs:
+                            raise
+                        request_kwargs.pop("headers", None)
+                        response_cm = session.get(current_url, **request_kwargs)
+                    async with response_cm as resp:
+                        status = int(resp.status)
+                        if status in _REDIRECT_STATUSES:
+                            if redirect_count >= max_redirects:
+                                raise DownloadError(current_url, status, "Too many redirects")
+                            location = resp.headers.get("Location") or resp.headers.get(
+                                "location"
+                            )
+                            if not location:
+                                raise DownloadError(
+                                    current_url, status, "Redirect missing Location"
+                                )
+                            current_url = urljoin(current_url, str(location))
+                            from_github_release = validated.is_github_release_origin
+                            redirect_count += 1
+                            continue
+                        headers = getattr(resp, "headers", {}) or {}
+                        if status == 206 and size > 0:
+                            range_start, range_total = _parse_content_range(
+                                headers.get("Content-Range") or headers.get("content-range")
+                            )
+                            if range_start is not None and range_start != size:
+                                raise _RangeRestartDownloadError
+                            if range_total is not None:
+                                total_bytes = range_total
+                            elif total_bytes is None:
+                                raw_rem = headers.get("Content-Length")
+                                with contextlib.suppress(ValueError, TypeError):
+                                    total_bytes = size + int(raw_rem)  # type: ignore[arg-type]
+                        elif status == 416 and size > 0:
+                            if expected_size is not None and size == expected_size:
+                                pass
+                            else:
+                                raise _RangeRestartDownloadError
+                        elif status == 200:
+                            if size > 0:
+                                if not resume_enabled:
+                                    raise DownloadError(
+                                        current_url,
+                                        0,
+                                        "Server ignored the requested range",
+                                    )
+                                await _reset_writer()
+                                _reset_state()
+                            total_bytes = expected_size
+                            raw_cl = headers.get("Content-Length")
+                            if total_bytes is None and raw_cl is not None:
+                                with contextlib.suppress(ValueError, TypeError):
+                                    parsed_cl = int(raw_cl)
+                                    if parsed_cl > 0:
+                                        total_bytes = parsed_cl
+                        elif status == 206 and size == 0:
+                            total_bytes = expected_size
+                            raw_cl = headers.get("Content-Length")
+                            if total_bytes is None and raw_cl is not None:
+                                with contextlib.suppress(ValueError, TypeError):
+                                    parsed_cl = int(raw_cl)
+                                    if parsed_cl > 0:
+                                        total_bytes = parsed_cl
+                        else:
+                            raise DownloadError(current_url, status)
 
-                sha256 = hashlib.sha256()
-                sha512 = hashlib.sha512()
-                sha1 = hashlib.sha1()
-                size = 0
-                raw_cl = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
-                total_bytes: int | None = expected_size
-                if total_bytes is None and raw_cl is not None:
-                    with contextlib.suppress(ValueError, TypeError):
-                        parsed_cl = int(raw_cl)
-                        if parsed_cl > 0:
-                            total_bytes = parsed_cl
-                if deadline is not None and total_bytes is not None:
-                    deadline.reschedule(
-                        min(latest_deadline, started_at + _download_budget(total_bytes))
-                    )
-                last_progress_at = 0.0
-                if on_progress is not None:
-                    with contextlib.suppress(Exception):
-                        maybe = on_progress(0, total_bytes)
-                        if asyncio.iscoroutine(maybe):
-                            await maybe
-                    last_progress_at = asyncio.get_running_loop().time()
-                while True:
-                    async with asyncio.timeout(_READ_TIMEOUT):
-                        chunk = await resp.content.read(65536)
-                    if not chunk:
-                        break
-                    if not isinstance(chunk, (bytes, bytearray)):
-                        raise DownloadError(current_url, 0, "Invalid response body chunk")
-                    size += len(chunk)
-                    if size > effective_max:
-                        raise CorruptedDownloadError(
-                            current_url, "download exceeds the maximum allowed size"
+                        if (
+                            status != 416
+                            and deadline is not None
+                            and total_bytes is not None
+                        ):
+                            deadline.reschedule(
+                                min(
+                                    latest_deadline,
+                                    started_at + _download_budget(total_bytes),
+                                )
+                            )
+                        await _emit_progress(
+                            on_progress,
+                            size,
+                            total_bytes,
+                            status="downloading",
+                            retry_attempt=attempt,
                         )
-                    sha256.update(chunk)
-                    sha512.update(chunk)
-                    sha1.update(chunk)
-                    write_chunk(bytes(chunk))
-                    if on_progress is not None:
-                        now_mono = asyncio.get_running_loop().time()
-                        if now_mono - last_progress_at >= 0.4:
-                            last_progress_at = now_mono
-                            with contextlib.suppress(Exception):
-                                maybe = on_progress(size, total_bytes)
-                                if asyncio.iscoroutine(maybe):
-                                    await maybe
-                if on_progress is not None:
-                    with contextlib.suppress(Exception):
-                        maybe = on_progress(size, total_bytes or size)
-                        if asyncio.iscoroutine(maybe):
-                            await maybe
-        except (DownloadError, CorruptedDownloadError):
-            raise
-        except TimeoutError as exc:
-            raise DownloadError(current_url, 0, "Connection or response read timed out") from exc
-        except (aiohttp.ClientError, OSError) as exc:
-            raise DownloadError(current_url, 0, str(exc)[:200]) from exc
+                        loop = asyncio.get_running_loop()
+                        last_progress_at = loop.time()
+                        window_start_at = last_progress_at
+                        window_start_size = size
+                        while status != 416:
+                            try:
+                                async with asyncio.timeout(_READ_TIMEOUT):
+                                    chunk = await resp.content.read(65536)
+                            except TimeoutError as exc:
+                                raise _StalledDownloadError from exc
+                            if not chunk:
+                                break
+                            if not isinstance(chunk, (bytes, bytearray)):
+                                raise DownloadError(
+                                    current_url, 0, "Invalid response body chunk"
+                                )
+                            size += len(chunk)
+                            if size > effective_max:
+                                raise CorruptedDownloadError(
+                                    current_url,
+                                    "download exceeds the maximum allowed size",
+                                )
+                            sha256.update(chunk)
+                            sha512.update(chunk)
+                            sha1.update(chunk)
+                            write_chunk(bytes(chunk))
+                            now_mono = loop.time()
+                            if resume_enabled and now_mono - window_start_at >= stall_window:
+                                gained = size - window_start_size
+                                complete = total_bytes is not None and size >= total_bytes
+                                if gained < stall_min and not complete:
+                                    raise _StalledDownloadError
+                                window_start_at = now_mono
+                                window_start_size = size
+                            if now_mono - last_progress_at >= 0.4:
+                                last_progress_at = now_mono
+                                await _emit_progress(
+                                    on_progress,
+                                    size,
+                                    total_bytes,
+                                    status="downloading",
+                                    retry_attempt=attempt,
+                                )
+                        await _emit_progress(
+                            on_progress,
+                            size,
+                            total_bytes or size,
+                            status="downloading",
+                            retry_attempt=attempt,
+                        )
+                    break
+                except (DownloadError, CorruptedDownloadError, _RangeRestartDownloadError):
+                    raise
+                except _StalledDownloadError:
+                    raise
+                except TimeoutError as exc:
+                    if resume_enabled and not _deadline_expired(deadline):
+                        raise _StalledDownloadError from exc
+                    raise DownloadError(
+                        current_url, 0, "Connection or response read timed out"
+                    ) from exc
+                except (aiohttp.ClientError, OSError) as exc:
+                    if resume_enabled and not _deadline_expired(deadline):
+                        raise _StalledDownloadError from exc
+                    raise DownloadError(current_url, 0, str(exc)[:200]) from exc
+        except _StalledDownloadError as exc:
+            if attempt + 1 >= attempts or _deadline_expired(deadline):
+                raise DownloadError(
+                    current_url, 0, "Connection or response read timed out"
+                ) from exc
+            await _emit_progress(
+                on_progress,
+                size,
+                total_bytes,
+                status="stalled",
+                retry_attempt=attempt + 1,
+            )
+            await _emit_progress(
+                on_progress,
+                size,
+                total_bytes,
+                status="retrying",
+                retry_attempt=attempt + 1,
+            )
+            await asyncio.sleep(_RESUME_BACKOFF_BASE_SECONDS * (2**attempt))
+            continue
+        except _RangeRestartDownloadError as exc:
+            if attempt + 1 >= attempts or _deadline_expired(deadline):
+                raise DownloadError(
+                    current_url, 0, "Connection timed out while resuming download"
+                ) from exc
+            await _reset_writer()
+            _reset_state()
+            await _emit_progress(
+                on_progress,
+                size,
+                total_bytes,
+                status="retrying",
+                retry_attempt=attempt + 1,
+            )
+            await asyncio.sleep(_RESUME_BACKOFF_BASE_SECONDS * (2**attempt))
+            continue
 
         digest256 = sha256.hexdigest()
         digest512 = sha512.hexdigest()
@@ -349,6 +609,7 @@ async def _stream_download(
             final_url=current_url,
             redirect_count=redirect_count,
         )
+    raise DownloadError(url, 0, "Connection or response read timed out")  # pragma: no cover
 
 
 def _commit_download_to_cas(
@@ -488,6 +749,13 @@ async def download_modrinth_archive(
     try:
         async with asyncio.timeout_at(started_at + _download_budget(expected_size)) as deadline:
             with path.open("xb") as archive:
+
+                def _reset_archive() -> None:
+                    archive.flush()
+                    archive.seek(0)
+                    archive.truncate(0)
+                    archive.seek(0)
+
                 await _stream_download(
                     url,
                     write_chunk=archive.write,
@@ -502,6 +770,8 @@ async def download_modrinth_archive(
                     on_progress=on_progress,
                     deadline=deadline,
                     started_at=started_at,
+                    max_resume_retries=3,
+                    reset_writer=_reset_archive,
                 )
     except TimeoutError as exc:
         logger.warning("Archive download timed out for %s", url)
@@ -539,6 +809,8 @@ async def download_verified_bytes(
                 expected_sha1=expected_sha1,
                 expected_sha256=expected_sha256,
                 client=client,
+                max_resume_retries=3,
+                reset_writer=buffer.clear,
             )
     except TimeoutError as exc:
         raise DownloadError(url, 0, "Download timed out") from exc
@@ -554,6 +826,8 @@ __all__ = [
     "GITHUB_RELEASE_HOST",
     "MAX_FILE_DOWNLOAD_TIMEOUT",
     "MAX_REDIRECT_HOPS",
+    "ROLLING_SPEED_WINDOW_SECONDS",
+    "RollingSpeedTracker",
     "ValidatedDownloadUrl",
     "VerifiedDownloadResult",
     "download_modrinth_archive",

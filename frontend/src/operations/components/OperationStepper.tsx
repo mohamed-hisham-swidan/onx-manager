@@ -14,6 +14,7 @@ export interface OperationStepperProps {
   currentStepId?: string | null;
   nowMs?: number;
   operationStatus?: OperationStatus;
+  serverMode?: string | null;
 }
 
 function formatStepName(stepId: string): string {
@@ -21,6 +22,18 @@ function formatStepName(stepId: string): string {
     .split("_")
     .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
     .join(" ");
+}
+
+function resolveStepLabel(step: OperationStep, serverMode?: string | null): string {
+  if (step.step_id === "APPLY_AND_COMMIT") {
+    if (serverMode === "simple") return "Apply Files";
+    if (serverMode === "advanced") return "Apply & Commit";
+    if (step.message_key === "Apply Files" || step.message_key === "Apply & Commit") {
+      return step.message_key;
+    }
+    return "Apply & Commit";
+  }
+  return formatStepName(step.step_id);
 }
 
 function formatMb(bytes: number): string {
@@ -329,6 +342,7 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
   currentStepId,
   nowMs,
   operationStatus,
+  serverMode,
 }) => {
   const parentTerminal = isOperationTerminalStatus(operationStatus);
 
@@ -410,7 +424,7 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
             <div className="flex-1 min-w-0">
               <div className="flex items-center justify-between text-sm">
                 <span className="font-medium text-text-primary">
-                  {formatStepName(step.step_id)}
+                  {resolveStepLabel(step, serverMode)}
                 </span>
                 <span className="text-xs text-text-muted font-mono">
                   {effectiveStatus === "SKIPPED" ? (
@@ -433,7 +447,7 @@ export const OperationStepper: React.FC<OperationStepperProps> = ({
               {effectiveStatus === "IN_PROGRESS" && (isModDownload || step.progress !== null) && (
                 <div className="mt-2">
                   <TransferProgressBar
-                    label={formatStepName(step.step_id)}
+                    label={resolveStepLabel(step, serverMode)}
                     progress={isModDownload && !hasByteTotal ? null : step.progress}
                   />
                 </div>

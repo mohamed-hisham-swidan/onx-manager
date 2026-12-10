@@ -645,6 +645,33 @@ describe("ServerVersioningPage", () => {
     ).toBeInTheDocument();
   });
 
+  it("refreshes server list and detail queries after a successful merge", async () => {
+    const invalidateSpy = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+    try {
+      const user = userEvent.setup();
+      renderPage();
+
+      const mergeBtns = await screen.findAllByRole("button", { name: "Merge to main" });
+      await user.click(mergeBtns[0]);
+      const dialog = await screen.findByRole("dialog", { name: "Merge Branch" });
+      invalidateSpy.mockClear();
+
+      await user.click(within(dialog).getByRole("button", { name: "Merge Branch" }));
+      expect(
+        await within(dialog).findByRole("button", { name: "Deploy main to Live Now" }),
+      ).toBeInTheDocument();
+
+      await waitFor(() => {
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["servers"] });
+        expect(invalidateSpy).toHaveBeenCalledWith({
+          queryKey: ["servers", "detail", "srv-vers-1"],
+        });
+      });
+    } finally {
+      invalidateSpy.mockRestore();
+    }
+  });
+
   it("supports Delete Branch from branch overflow menu while blocking active sandboxes", async () => {
     const user = userEvent.setup();
     renderPage();

@@ -178,6 +178,9 @@ class ModpackArchiveProgressEvent(DomainEvent):
     bytes_done: int
     bytes_total: int | None
     speed_bps: float
+    status: str = "downloading"
+    retry_attempt: int = 0
+    max_retries: int = 3
 
 
 class ModpackInstalledEvent(DomainEvent):

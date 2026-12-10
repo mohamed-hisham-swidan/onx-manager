@@ -283,4 +283,66 @@ describe("OperationStepper — artifacts, 5-check health gate & terminal freeze"
       vi.useRealTimers();
     }
   });
+
+  const applyStep = (messageKey: string | null = null): OperationStep[] => [
+    {
+      id: "s-apply",
+      step_id: "APPLY_AND_COMMIT",
+      sequence: 5,
+      status: "IN_PROGRESS",
+      progress: 0.5,
+      elapsed_ms: 1000,
+      message_key: messageKey,
+      safe_to_retry: true,
+      context: {},
+      started_at: "2026-11-25T10:00:00Z",
+      completed_at: null,
+    },
+  ];
+
+  it("shows Apply Files in Simple Mode and never mentions Commit", () => {
+    render(
+      <OperationStepper
+        steps={applyStep()}
+        currentStepId="APPLY_AND_COMMIT"
+        operationStatus="RUNNING"
+        serverMode="simple"
+      />,
+    );
+    expect(screen.getByText("Apply Files")).toBeInTheDocument();
+    expect(screen.queryByText(/Commit/)).not.toBeInTheDocument();
+    expect(screen.queryByText("Apply And Commit")).not.toBeInTheDocument();
+  });
+
+  it("shows Apply & Commit in Advanced Mode", () => {
+    render(
+      <OperationStepper
+        steps={applyStep()}
+        currentStepId="APPLY_AND_COMMIT"
+        operationStatus="RUNNING"
+        serverMode="advanced"
+      />,
+    );
+    expect(screen.getByText("Apply & Commit")).toBeInTheDocument();
+    expect(screen.queryByText("Apply And Commit")).not.toBeInTheDocument();
+  });
+
+  it("honors the backend mode-aware label when no mode prop is given", () => {
+    const { rerender } = render(
+      <OperationStepper
+        steps={applyStep("Apply Files")}
+        currentStepId="APPLY_AND_COMMIT"
+        operationStatus="RUNNING"
+      />,
+    );
+    expect(screen.getByText("Apply Files")).toBeInTheDocument();
+    rerender(
+      <OperationStepper
+        steps={applyStep("Apply & Commit")}
+        currentStepId="APPLY_AND_COMMIT"
+        operationStatus="RUNNING"
+      />,
+    );
+    expect(screen.getByText("Apply & Commit")).toBeInTheDocument();
+  });
 });

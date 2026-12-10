@@ -151,6 +151,7 @@ from app.modules.versioning.infrastructure.download_allowlist import (
     ALL_NORMATIVE_DOWNLOAD_HOSTS,
     DEFAULT_MAX_DOWNLOAD_BYTES,
     MAX_FILE_DOWNLOAD_TIMEOUT,
+    RollingSpeedTracker,
     VerifiedDownloadResult,
     download_modrinth_archive,
 )
@@ -233,6 +234,17 @@ _MODPACK_INSTALL_STEPS = (
     ("APPLY_AND_COMMIT", "Apply files & commit"),
     ("FINALIZE", "Finalize metadata & reconcile plugins"),
 )
+
+
+def _modpack_install_steps(server_mode: str) -> tuple[tuple[str, str], ...]:
+    """Install steps with a mode-aware apply label (the step id never changes)."""
+    apply_label = (
+        "Apply & Commit" if str(server_mode or "").lower() == "advanced" else "Apply Files"
+    )
+    return tuple(
+        (step_id, apply_label if step_id == "APPLY_AND_COMMIT" else label)
+        for step_id, label in _MODPACK_INSTALL_STEPS
+    )
 
 
 def _operation_steps(*stages: tuple[str, str]) -> list[dict[str, Any]]:
@@ -3110,16 +3122,32 @@ async def inspect_modpack(
             staged_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             expected_size = target_file.size_bytes or None
             loop = asyncio.get_running_loop()
-            started_at = loop.time()
+            speed_tracker = RollingSpeedTracker()
 
-            async def _archive_progress(done: int, total: int | None) -> None:
+            async def _archive_progress(
+                done: int,
+                total: int | None,
+                *,
+                status: str = "downloading",
+                retry_attempt: int = 0,
+            ) -> None:
+                now = loop.time()
+                speed_tracker.record(now, done)
+                speed_bps = (
+                    0.0
+                    if status in ("stalled", "retrying")
+                    else speed_tracker.speed_bps(now)
+                )
                 await event_bus.publish(
                     ModpackArchiveProgressEvent(
                         server_id=server_id,
                         inspection_id=inspection_id.hex if inspection_id is not None else "",
                         bytes_done=done,
                         bytes_total=total,
-                        speed_bps=done / max(loop.time() - started_at, 0.001),
+                        speed_bps=speed_bps,
+                        status=status,
+                        retry_attempt=retry_attempt,
+                        max_retries=3,
                     )
                 )
 
@@ -3349,7 +3377,7 @@ async def install_modpack(
         metadata=op_metadata,
         timeout_seconds=body.timeout_seconds
         or (_UPGRADE_TIMEOUT_SECONDS + MAX_FILE_DOWNLOAD_TIMEOUT),
-        initial_steps=_operation_steps(*_MODPACK_INSTALL_STEPS),
+        initial_steps=_operation_steps(*_modpack_install_steps(server_mode)),
     )
 
     current_step = "PREPARE_PLAN"

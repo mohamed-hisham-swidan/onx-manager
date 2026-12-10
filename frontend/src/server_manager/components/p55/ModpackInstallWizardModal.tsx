@@ -247,6 +247,38 @@ function RemoteInspectionCard({ title, iconUrl, transfer, onCancel }: {
         </p>
       </div>
       <TransferProgressBar label="Modpack archive download" progress={progress} />
+      {transfer?.status === "retrying" && (
+        <p
+          role="status"
+          data-testid="modpack-download-retrying"
+          className="text-xs text-status-warning"
+        >
+          Connection stalled — retrying (attempt {transfer.retryAttempt ?? 1}/
+          {transfer.maxRetries ?? 3})…
+        </p>
+      )}
+      {transfer?.status === "stalled" && (
+        <p
+          role="status"
+          data-testid="modpack-download-stalled"
+          className="text-xs text-status-warning"
+        >
+          Connection stalled — waiting to retry…
+        </p>
+      )}
+      {transfer &&
+        (transfer.status === undefined || transfer.status === "downloading") &&
+        done > 0 &&
+        progress !== 1 &&
+        transfer.speedBps === 0 && (
+          <p
+            role="status"
+            data-testid="modpack-download-slow"
+            className="text-xs text-status-warning"
+          >
+            Connection slow — waiting for data…
+          </p>
+        )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <span className="font-mono text-sm tabular-nums text-text-muted">
           {progress !== null
@@ -1761,6 +1793,7 @@ function ModpackInstallWizardModalInner({
               }
               currentStepId={activeOperation?.current_step_id}
               operationStatus={activeOperation?.status ?? "QUEUED"}
+              serverMode={effectiveMode}
             />
           </div>
 

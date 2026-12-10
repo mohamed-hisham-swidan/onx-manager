@@ -259,6 +259,7 @@ async def advanced_http_env(
     root = tmp_path / "servers" / SERVER_ID
     root.mkdir(parents=True, exist_ok=True)
     (root / "server.properties").write_text("motd=Hello\n", encoding="utf-8")
+    (root / "world").mkdir(parents=True, exist_ok=True)
     (root / "config").mkdir(exist_ok=True)
     (root / "config" / "app.yml").write_text("enabled: true\n", encoding="utf-8")
     (root / "whitelist.json").write_text("[]\n", encoding="utf-8")
@@ -1736,3 +1737,106 @@ async def test_cv20_merge_conflicts_persisted_in_matrix_json_and_response() -> N
     assert resp.matrix is not None and resp.matrix["merge_conflicts"] == [conflict_item]
     # health_gate_skipped yields health_gate_passed=None
     assert resp.health_gate_passed is None
+
+
+# ---------------------------------------------------------------------------
+# 7. Post-merge live icon & identity sync (POSIX-only)
+# ---------------------------------------------------------------------------
+
+
+def _png_bytes(label: bytes) -> bytes:
+    return b"\x89PNG\r\n\x1a\n" + label
+
+
+async def _read_server_row(server_id: str) -> ServerModel:
+    assert database._session_factory is not None
+    async with database._session_factory() as session:
+        row = await session.get(ServerModel, server_id)
+        assert row is not None
+        session.expunge(row)
+        return row
+
+
+def _commit_feat_identity(
+    worktree: Path, *, icon: bytes, server_name: str, lockfile: bytes | None = None
+) -> None:
+    _commit_file(
+        worktree,
+        "server.properties",
+        f"motd=Hello\nserver-name={server_name}\n",
+        "feat identity",
+    )
+    (worktree / "server-icon.png").write_bytes(icon)
+    _wt_git(worktree, "add", "--", "server-icon.png")
+    _wt_git(worktree, "commit", "-m", "feat icon")
+    if lockfile is not None:
+        (worktree / "onx-jars.lock.json").write_bytes(lockfile)
+        _wt_git(worktree, "add", "--", "onx-jars.lock.json")
+        _wt_git(worktree, "commit", "-m", "feat lockfile")
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_merge_into_main_syncs_icon_and_server_identity(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+) -> None:
+    client, root, _worktree, header = advanced_http_env
+    layout = ensure_host_state_layout()
+    feat = GitBranchService(layout).get_branch(SERVER_ID, root, "feat")
+    assert feat is not None and feat.worktree_path is not None
+    icon = _png_bytes(b"merged-main-icon")
+    _commit_feat_identity(
+        feat.worktree_path,
+        icon=icon,
+        server_name="Merged Name",
+        lockfile=_lockfile_bytes(mc="1.20.5", version="500"),
+    )
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "feat",
+            "message": "merge feat identity",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+
+    assert (root / "server-icon.png").read_bytes() == icon
+    row = await _read_server_row(SERVER_ID)
+    assert row.name == "Merged Name"
+    assert row.minecraft_version == "1.20.5"
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_merge_into_non_main_does_not_sync_live_icon_or_identity(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+) -> None:
+    client, root, _worktree, header = advanced_http_env
+    layout = ensure_host_state_layout()
+    branch_svc = GitBranchService(layout)
+    release = branch_svc.create_branch(SERVER_ID, root, "release", "main")
+    feat = branch_svc.get_branch(SERVER_ID, root, "feat")
+    assert feat is not None and feat.worktree_path is not None
+    icon = _png_bytes(b"release-only-icon")
+    _commit_feat_identity(
+        feat.worktree_path, icon=icon, server_name="Release Name"
+    )
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "release",
+            "source_branch_name": "feat",
+            "message": "merge feat into release",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+
+    assert (release.worktree_path / "server-icon.png").read_bytes() == icon
+    assert not (root / "server-icon.png").exists()
+    row = await _read_server_row(SERVER_ID)
+    assert row.name == "Merge HTTP Server"

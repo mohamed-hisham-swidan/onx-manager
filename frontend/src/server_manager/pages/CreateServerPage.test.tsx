@@ -60,6 +60,19 @@ const inspectModpackMock = vi.fn().mockResolvedValue({
     has_unresolved_blockers: false,
   },
 });
+const installModpackMock = vi.fn().mockResolvedValue({
+  server_id: "srv-modpack-1",
+  upgrade_id: "staged-1",
+  status: "confirmed",
+  mc_version: "1.21.1",
+  loader_id: "fabric",
+  loader_version: "0.16.5",
+  lec_key: null,
+  files_installed: 0,
+  base_overrides_count: 0,
+  commit_sha: null,
+  operation_id: null,
+});
 const healthMock = vi.fn().mockResolvedValue({ docker: true });
 const getSetupStatusMock = vi.fn().mockResolvedValue({ advanced_mode_enabled: false });
 const mutateAsyncMock = vi.fn().mockResolvedValue({ server_id: "new-srv" });
@@ -80,6 +93,7 @@ vi.mock("@/services/api", async () => {
       searchMarketplaceGlobal: searchMarketplaceGlobalMock,
       getMarketplaceProjectVersions: getMarketplaceProjectVersionsMock,
       inspectModpack: inspectModpackMock,
+      installModpack: installModpackMock,
       installFromMarketplace: installFromMarketplaceMock,
       createServerBranch: createServerBranchMock,
       createServerCommit: createServerCommitMock,
@@ -830,6 +844,72 @@ describe("CreateServerPage mandatory Modpack creation flow", () => {
     expect(screen.getByPlaceholderText("1024")).toHaveValue(1536);
     expect(screen.getByPlaceholderText("2048")).toHaveValue(2048);
   });
+  async function driveAdvancedModpackToInstall(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(await screen.findByTestId("software-card-modpack"));
+    await user.click(await screen.findByTestId("modpack-card-pack-fo"));
+    await user.click(await screen.findByTestId("modpack-version-row-ver-fo-21"));
+    await user.click(screen.getByTestId("modpack-step-continue-btn"));
+
+    expect(await screen.findByText("Server Configuration")).toBeInTheDocument();
+    await user.click(await screen.findByTestId("server-mode-advanced"));
+    await user.click(screen.getByRole("button", { name: /^Next$/i }));
+    await user.click(await screen.findByRole("button", { name: /^Next$/i }));
+
+    expect(await screen.findByText("Review & Create")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Create Server" }));
+
+    await waitFor(() =>
+      expect(createServerBranchMock).toHaveBeenCalledWith("srv-modpack-1", {
+        name: "modpack-setup",
+      }),
+    );
+    await waitFor(() => expect(inspectModpackMock).toHaveBeenCalled());
+    await user.click(await screen.findByTestId("confirm-install-modpack-btn"));
+  }
+
+  it("auto-merges modpack-setup into main and deletes the temp branch after advanced install", async () => {
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: true });
+    const user = userEvent.setup();
+    renderPage();
+
+    await driveAdvancedModpackToInstall(user);
+
+    await waitFor(() => {
+      expect(installModpackMock).toHaveBeenCalled();
+      expect(mergeServerCommitsMock).toHaveBeenCalledWith(
+        "srv-modpack-1",
+        expect.objectContaining({
+          target_branch_name: "main",
+          source_branch_name: "modpack-setup",
+          force: true,
+          force_bypass_protection: true,
+        }),
+      );
+      expect(deleteServerBranchMock).toHaveBeenCalledWith("srv-modpack-1", "modpack-setup");
+    });
+    expect(await screen.findByText("Server & Modpack Ready")).toBeInTheDocument();
+  });
+
+  it("shows a recoverable finalize error with retry when the advanced auto-merge fails", async () => {
+    getSetupStatusMock.mockResolvedValue({ advanced_mode_enabled: true });
+    mergeServerCommitsMock.mockRejectedValueOnce(new Error("merge exploded"));
+    const user = userEvent.setup();
+    renderPage();
+
+    await driveAdvancedModpackToInstall(user);
+
+    expect(await screen.findByTestId("modpack-finalize-error")).toHaveTextContent(
+      /merge exploded/i,
+    );
+    await user.click(screen.getByTestId("retry-modpack-finalize-btn"));
+
+    await waitFor(() => {
+      expect(mergeServerCommitsMock).toHaveBeenCalledTimes(2);
+      expect(screen.queryByTestId("modpack-finalize-error")).not.toBeInTheDocument();
+    });
+    expect(await screen.findByText("Server & Modpack Ready")).toBeInTheDocument();
+  });
+
 });
 
 describe("CreateServerPage sequential naming, stepper, and optional add-ons step", () => {
@@ -1281,4 +1361,5 @@ describe("CreateServerPage sequential naming, stepper, and optional add-ons step
     expect(screen.getByTestId("skip-modpack-open-console-btn")).toBeInTheDocument();
     expect(inspectModpackMock).toHaveBeenCalledTimes(1);
   });
+
 });
