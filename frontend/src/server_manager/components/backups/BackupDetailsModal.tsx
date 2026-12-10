@@ -12,7 +12,7 @@ import {
 } from "./backupUtils";
 import type { BackupResponse, VerifyBackupResponse } from "@/types";
 
-export interface BackupDetailsDrawerProps {
+export interface BackupDetailsModalProps {
   backup: BackupResponse | null;
   serverMap: Map<string, string>;
   serversResolved: boolean;
@@ -26,7 +26,7 @@ export interface BackupDetailsDrawerProps {
   onDelete: (backup: BackupResponse) => void;
 }
 
-export function BackupDetailsDrawer({
+export function BackupDetailsModal({
   backup,
   serverMap,
   serversResolved,
@@ -38,7 +38,7 @@ export function BackupDetailsDrawer({
   onVerify,
   onRestore,
   onDelete,
-}: BackupDetailsDrawerProps) {
+}: BackupDetailsModalProps) {
   const [copiedChecksum, setCopiedChecksum] = useState(false);
   const { copy } = useClipboard();
 
@@ -66,7 +66,7 @@ export function BackupDetailsDrawer({
     <Modal
       open={true}
       onClose={onClose}
-      variant="drawer"
+      size="xl"
       title={
         <div className="flex flex-wrap items-center gap-2">
           <span className={server.deleted ? "text-text-muted italic" : "text-text-primary"}>

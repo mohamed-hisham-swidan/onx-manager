@@ -381,7 +381,7 @@ class UpgradeHealthGateEvaluator:
             _set_check(CHECK_STARTUP_LOG, "running", "Waiting for server ready signal...")
             await self._emit_checks(checks, 0.05)
             await self._emit_log(
-                "Health Gate 1/5: Waiting for container boot & Done (...)! signal..."
+                "Test Boot 1/5: Waiting for container boot & Done (...)! signal..."
             )
 
             fatal_stdout_error: str | None = None
@@ -424,7 +424,7 @@ class UpgradeHealthGateEvaluator:
                 )
                 _set_check(CHECK_STARTUP_LOG, "failed", reason)
                 await self._emit_checks(checks, 0.1)
-                await self._emit_log(f"Health Gate 1/5 failed: {reason}")
+                await self._emit_log(f"Test Boot 1/5 failed: {reason}")
                 return UpgradeHealthGateResult(
                     passed=False,
                     failed_step=STEP_1_STDOUT_DONE,
@@ -441,7 +441,7 @@ class UpgradeHealthGateEvaluator:
                 )
                 _set_check(CHECK_STARTUP_LOG, "failed", reason)
                 await self._emit_checks(checks, 0.1)
-                await self._emit_log(f"Health Gate 1/5 failed: {reason}")
+                await self._emit_log(f"Test Boot 1/5 failed: {reason}")
                 return UpgradeHealthGateResult(
                     passed=False,
                     failed_step=STEP_1_STDOUT_DONE,
@@ -462,7 +462,7 @@ class UpgradeHealthGateEvaluator:
                 )
                 _set_check(CHECK_STARTUP_LOG, "failed", reason)
                 await self._emit_checks(checks, 0.1)
-                await self._emit_log(f"Health Gate 1/5 failed: {reason}")
+                await self._emit_log(f"Test Boot 1/5 failed: {reason}")
                 return UpgradeHealthGateResult(
                     passed=False,
                     failed_step=STEP_1_STDOUT_DONE,
@@ -478,7 +478,7 @@ class UpgradeHealthGateEvaluator:
             )
             await self._emit_checks(checks, 0.2)
             await self._emit_log(
-                f"Health Gate 1/5 passed: Server booted in {boot_res.elapsed_seconds:.1f}s."
+                f"Test Boot 1/5 passed: Server booted in {boot_res.elapsed_seconds:.1f}s."
             )
 
             # Check 2: Local Server Ping (SLP) or injected TCP probe
@@ -490,7 +490,7 @@ class UpgradeHealthGateEvaluator:
             )
             await self._emit_checks(checks, 0.25)
             await self._emit_log(
-                f"Health Gate 2/5: Probing local server on {self._host}:{self._game_port}..."
+                f"Test Boot 2/5: Probing local server on {self._host}:{self._game_port}..."
             )
 
             remaining_budget = max(0.05, self._boot_timeout_seconds - (loop.time() - start_time))
@@ -534,7 +534,7 @@ class UpgradeHealthGateEvaluator:
                 reason = last_probe_error or "Game port TCP connectivity probe failed"
                 _set_check(CHECK_LOCAL_SLP, "failed", reason)
                 await self._emit_checks(checks, 0.3)
-                await self._emit_log(f"Health Gate 2/5 failed: {reason}")
+                await self._emit_log(f"Test Boot 2/5 failed: {reason}")
                 return UpgradeHealthGateResult(
                     passed=False,
                     failed_step=STEP_2_TCP_RCON_FLUSH,
@@ -554,7 +554,7 @@ class UpgradeHealthGateEvaluator:
                     )
                     _set_check(CHECK_LOCAL_SLP, "failed", reason)
                     await self._emit_checks(checks, 0.3)
-                    await self._emit_log(f"Health Gate 2/5 failed: {reason}")
+                    await self._emit_log(f"Test Boot 2/5 failed: {reason}")
                     return UpgradeHealthGateResult(
                         passed=False,
                         failed_step=STEP_2_TCP_RCON_FLUSH,
@@ -571,7 +571,7 @@ class UpgradeHealthGateEvaluator:
                 slp_detail = f"TCP {self._host}:{self._game_port} reachable"
             _set_check(CHECK_LOCAL_SLP, "passed", slp_detail)
             await self._emit_checks(checks, 0.4)
-            await self._emit_log(f"Health Gate 2/5 passed: {slp_detail}.")
+            await self._emit_log(f"Test Boot 2/5 passed: {slp_detail}.")
 
             # Check 3: RCON World Flush
             level_dat_path = self._server_root / self._world_name / "level.dat"
@@ -581,12 +581,12 @@ class UpgradeHealthGateEvaluator:
                 _set_check(CHECK_RCON_FLUSH, "skipped", "RCON disabled in server.properties")
                 await self._emit_checks(checks, 0.6)
                 await self._emit_log(
-                    "Health Gate 3/5 skipped: RCON disabled in server.properties."
+                    "Test Boot 3/5 skipped: RCON disabled in server.properties."
                 )
             else:
                 _set_check(CHECK_RCON_FLUSH, "running", "Sending save-all flush via RCON...")
                 await self._emit_checks(checks, 0.45)
-                await self._emit_log("Health Gate 3/5: Flushing world state via RCON...")
+                await self._emit_log("Test Boot 3/5: Flushing world state via RCON...")
                 try:
                     resp = await asyncio.wait_for(
                         self._rcon_client.send_command("save-all flush"),
@@ -604,7 +604,7 @@ class UpgradeHealthGateEvaluator:
                     reason = f"RCON save-all flush failed: {exc}"
                     _set_check(CHECK_RCON_FLUSH, "failed", reason)
                     await self._emit_checks(checks, 0.5)
-                    await self._emit_log(f"Health Gate 3/5 failed: {reason}")
+                    await self._emit_log(f"Test Boot 3/5 failed: {reason}")
                     return UpgradeHealthGateResult(
                         passed=False,
                         failed_step=STEP_2_TCP_RCON_FLUSH,
@@ -625,7 +625,7 @@ class UpgradeHealthGateEvaluator:
                     reason = f"RCON save-all flush returned error response: {resp!r}"
                     _set_check(CHECK_RCON_FLUSH, "failed", reason)
                     await self._emit_checks(checks, 0.5)
-                    await self._emit_log(f"Health Gate 3/5 failed: {reason}")
+                    await self._emit_log(f"Test Boot 3/5 failed: {reason}")
                     return UpgradeHealthGateResult(
                         passed=False,
                         failed_step=STEP_2_TCP_RCON_FLUSH,
@@ -654,7 +654,7 @@ class UpgradeHealthGateEvaluator:
                     reason = "level.dat mtime was not updated after RCON save-all flush"
                     _set_check(CHECK_RCON_FLUSH, "failed", reason)
                     await self._emit_checks(checks, 0.55)
-                    await self._emit_log(f"Health Gate 3/5 failed: {reason}")
+                    await self._emit_log(f"Test Boot 3/5 failed: {reason}")
                     return UpgradeHealthGateResult(
                         passed=False,
                         failed_step=STEP_2_TCP_RCON_FLUSH,
@@ -667,13 +667,13 @@ class UpgradeHealthGateEvaluator:
 
                 _set_check(CHECK_RCON_FLUSH, "passed", "World flushed via RCON")
                 await self._emit_checks(checks, 0.6)
-                await self._emit_log("Health Gate 3/5 passed: World flushed via RCON.")
+                await self._emit_log("Test Boot 3/5 passed: World flushed via RCON.")
 
             # Check 4: World Save Integrity (NBT) + optional dimension smoke
             current_step = STEP_3_NBT_DATA_VERSION
             _set_check(CHECK_WORLD_NBT, "running", "Inspecting world/level.dat NBT...")
             await self._emit_checks(checks, 0.65)
-            await self._emit_log("Health Gate 4/5: Verifying world/level.dat NBT integrity...")
+            await self._emit_log("Test Boot 4/5: Verifying world/level.dat NBT integrity...")
 
             if self._rcon_client is None:
                 wait_deadline = loop.time() + min(2.0, self._mtime_max_wait)
@@ -686,7 +686,7 @@ class UpgradeHealthGateEvaluator:
                 reason = str(exc)
                 _set_check(CHECK_WORLD_NBT, "failed", reason)
                 await self._emit_checks(checks, 0.7)
-                await self._emit_log(f"Health Gate 4/5 failed: {reason}")
+                await self._emit_log(f"Test Boot 4/5 failed: {reason}")
                 return UpgradeHealthGateResult(
                     passed=False,
                     failed_step=STEP_3_NBT_DATA_VERSION,
@@ -763,7 +763,7 @@ class UpgradeHealthGateEvaluator:
                         )
                     _set_check(CHECK_WORLD_NBT, "failed", reason)
                     await self._emit_checks(checks, 0.7)
-                    await self._emit_log(f"Health Gate 4/5 failed: {reason}")
+                    await self._emit_log(f"Test Boot 4/5 failed: {reason}")
                     return UpgradeHealthGateResult(
                         passed=False,
                         failed_step=STEP_3_NBT_DATA_VERSION,
@@ -786,7 +786,7 @@ class UpgradeHealthGateEvaluator:
                     reason = f"Dimension smoke check failed: {exc}"
                     _set_check(CHECK_WORLD_NBT, "failed", reason)
                     await self._emit_checks(checks, 0.75)
-                    await self._emit_log(f"Health Gate 4/5 failed: {reason}")
+                    await self._emit_log(f"Test Boot 4/5 failed: {reason}")
                     return UpgradeHealthGateResult(
                         passed=False,
                         failed_step=STEP_4_DIMENSION_SMOKE,
@@ -800,7 +800,7 @@ class UpgradeHealthGateEvaluator:
                     reason = "Dimension smoke check failed"
                     _set_check(CHECK_WORLD_NBT, "failed", reason)
                     await self._emit_checks(checks, 0.75)
-                    await self._emit_log(f"Health Gate 4/5 failed: {reason}")
+                    await self._emit_log(f"Test Boot 4/5 failed: {reason}")
                     return UpgradeHealthGateResult(
                         passed=False,
                         failed_step=STEP_4_DIMENSION_SMOKE,
@@ -813,13 +813,13 @@ class UpgradeHealthGateEvaluator:
 
             _set_check(CHECK_WORLD_NBT, "passed", nbt_detail)
             await self._emit_checks(checks, 0.8)
-            await self._emit_log(f"Health Gate 4/5 passed: {nbt_detail}.")
+            await self._emit_log(f"Test Boot 4/5 passed: {nbt_detail}.")
 
             # Check 5: Public Network / Tunnel Probe (non-destructive)
             if self._verify_public_network is False:
                 _set_check(CHECK_NETWORK_REACHABILITY, "skipped", "Skipped by operator")
                 await self._emit_checks(checks, 1.0)
-                await self._emit_log("Health Gate 5/5 skipped by operator.")
+                await self._emit_log("Test Boot 5/5 skipped by operator.")
             elif self._external_target is None:
                 _set_check(
                     CHECK_NETWORK_REACHABILITY,
@@ -828,7 +828,7 @@ class UpgradeHealthGateEvaluator:
                 )
                 await self._emit_checks(checks, 1.0)
                 await self._emit_log(
-                    "Health Gate 5/5 skipped: Local only — no active public tunnel."
+                    "Test Boot 5/5 skipped: Local only — no active public tunnel."
                 )
             else:
                 ext_host, ext_port, ext_provider = self._external_target
@@ -839,7 +839,7 @@ class UpgradeHealthGateEvaluator:
                 )
                 await self._emit_checks(checks, 0.85)
                 await self._emit_log(
-                    f"Health Gate 5/5: Probing public address via {ext_provider} "
+                    f"Test Boot 5/5: Probing public address via {ext_provider} "
                     f"({ext_host}:{ext_port})..."
                 )
                 ext_res: SlpProbeResult | None = None
@@ -876,7 +876,7 @@ class UpgradeHealthGateEvaluator:
                     )
                     _set_check(CHECK_NETWORK_REACHABILITY, "passed", detail)
                     await self._emit_checks(checks, 1.0)
-                    await self._emit_log(f"Health Gate 5/5 passed: {detail}.")
+                    await self._emit_log(f"Test Boot 5/5 passed: {detail}.")
                 else:
                     warn_detail = (
                         f"Local server {self._target_mc} is healthy, but public address "
@@ -886,7 +886,7 @@ class UpgradeHealthGateEvaluator:
                     warnings.append(warn_detail)
                     _set_check(CHECK_NETWORK_REACHABILITY, "warned", warn_detail)
                     await self._emit_checks(checks, 1.0)
-                    await self._emit_log(f"Health Gate 5/5 warning: {warn_detail}")
+                    await self._emit_log(f"Test Boot 5/5 warning: {warn_detail}")
 
             return UpgradeHealthGateResult(
                 passed=True,
@@ -915,7 +915,7 @@ class UpgradeHealthGateEvaluator:
                     c["status"] = "failed"
                     c["detail"] = reason
             await self._emit_checks(checks, 1.0)
-            await self._emit_log(f"Health Gate timed out: {reason}")
+            await self._emit_log(f"Test Boot timed out: {reason}")
             res = UpgradeHealthGateResult(
                 passed=False,
                 failed_step=current_step,

@@ -836,7 +836,7 @@ describe("ServerExposurePage", () => {
     expect(navLinks[0]).toHaveAttribute("href", "/servers/srv-123/network");
   });
 
-  it("renders Public Exposure status and Manage link in ServerDetailPage Runtime Info modal", async () => {
+  it("shows the inline Runtime Info panel on the console without duplicating Public Exposure", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -861,14 +861,13 @@ describe("ServerExposurePage", () => {
 
     renderServerExposurePage("/servers/srv-123/console");
 
-    // Open Runtime Info modal
+    // Runtime Info is an inline panel above the console, not a modal.
     const diagnosticsBtn = await screen.findByTestId("open-runtime-info-btn");
     fireEvent.click(diagnosticsBtn);
 
-    expect(await screen.findByText("Public Exposure")).toBeInTheDocument();
-    expect(screen.getAllByText("mc.survival.ply.gg:25565").length).toBeGreaterThanOrEqual(2);
-    const manageLink = screen.getByRole("link", { name: "Manage" });
-    expect(manageLink).toHaveAttribute("href", "/servers/srv-123/network");
+    const panel = await screen.findByTestId("server-runtime-info-panel");
+    expect(panel).not.toHaveTextContent("Public Exposure");
+    expect(screen.getAllByText("mc.survival.ply.gg:25565").length).toBeGreaterThanOrEqual(1);
   });
 
   it("leaves inputs editable after a non-blocking mutation error", async () => {

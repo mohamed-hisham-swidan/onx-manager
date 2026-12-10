@@ -97,7 +97,7 @@ describe("DashboardActivityPanel", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useActivityStore.getState().clear();
-    useOperationStore.setState({ operations: {}, activeDrawerId: null });
+    useOperationStore.setState({ operations: {}, activeDetailsId: null });
     useToastStore.getState().clear();
     mockApi.listOperations.mockResolvedValue([]);
     mockApi.getServerActivity.mockResolvedValue({ items: [], total: 0, limit: 5, offset: 0 });
@@ -112,7 +112,7 @@ describe("DashboardActivityPanel", () => {
     expect(screen.queryByText(/\[DOCKER\]/i)).not.toBeInTheDocument();
   });
 
-  it("renders persisted operations and opens OperationDrawer on click", async () => {
+  it("renders persisted operations and opens OperationDetailsModal on click", async () => {
     const ops: OperationSummary[] = [
       {
         id: "op-42",
@@ -153,7 +153,7 @@ describe("DashboardActivityPanel", () => {
 
     await waitFor(() => {
       expect(mockApi.getOperation).toHaveBeenCalledWith("op-42");
-      expect(useOperationStore.getState().activeDrawerId).toBe("op-42");
+      expect(useOperationStore.getState().activeDetailsId).toBe("op-42");
     });
   });
 

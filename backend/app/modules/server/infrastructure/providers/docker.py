@@ -11,6 +11,7 @@ import re
 import shlex
 import socket
 import sys
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -623,6 +624,112 @@ def _parse_pid_and_ip_inspect(
         return pid, ""
     tokens = rest.split()
     return pid, tokens[0] if tokens else ""
+
+
+def _java_version_from_inspect(
+    image: str | None,
+    env_entries: Any,
+) -> str | None:
+    """Derive the Java major version from container env or image tag."""
+    if isinstance(env_entries, list):
+        for entry in env_entries:
+            text = str(entry)
+            if text.startswith("JAVA_VERSION="):
+                raw = text.split("=", 1)[1].strip().strip('"')
+                match = re.match(r"1\.(\d+)", raw)
+                if match:
+                    return match.group(1)
+                match = re.match(r"(\d+)", raw)
+                if match:
+                    return match.group(1)
+    if image:
+        tag = str(image).rsplit(":", 1)[-1] if ":" in str(image) else ""
+        match = re.match(r"(\d+)", tag)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _parse_container_started_at(value: Any) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    match = re.match(
+        r"^(.*T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$",
+        text,
+    )
+    if match:
+        fraction = (match.group(2) or "")[:6]
+        if fraction:
+            text = f"{match.group(1)}.{fraction}{match.group(3)}"
+        else:
+            text = f"{match.group(1)}{match.group(3)}"
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.timestamp()
+
+
+def _host_port_from_bindings(ports: Any, container_port: int) -> int | None:
+    if not isinstance(ports, dict):
+        return None
+    bindings = ports.get(f"{container_port}/tcp")
+    if not isinstance(bindings, list):
+        return None
+    for binding in bindings:
+        if isinstance(binding, dict):
+            raw = str(binding.get("HostPort") or "").strip()
+            if raw.isdigit():
+                return int(raw)
+    return None
+
+
+def parse_container_runtime_inspect(
+    info: dict[str, Any] | None,
+    *,
+    preferred_network: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Extract display runtime facts from a full ``docker inspect`` payload."""
+    if not isinstance(info, dict):
+        return {}
+    state = info.get("State") if isinstance(info.get("State"), dict) else {}
+    config = info.get("Config") if isinstance(info.get("Config"), dict) else {}
+    net = info.get("NetworkSettings") if isinstance(info.get("NetworkSettings"), dict) else {}
+    running = bool(state.get("Running"))
+    raw_pid = state.get("Pid")
+    pid = int(raw_pid) if running and isinstance(raw_pid, int) and raw_pid > 0 else None
+    started_at = _parse_container_started_at(state.get("StartedAt"))
+    uptime = 0.0
+    if running and started_at is not None:
+        uptime = max(0.0, (time.time() if now is None else now) - started_at)
+    raw_restarts = info.get("RestartCount")
+    image = str(config.get("Image") or "") or None
+    container_name = str(info.get("Name") or "").lstrip("/") or None
+    return {
+        "pid": pid,
+        "internal_ip": (
+            _extract_container_ip_from_inspect(info, preferred_network=preferred_network)
+            if running
+            else ""
+        ),
+        "container_id": str(info.get("Id") or "") or None,
+        "container_name": container_name,
+        "running": running,
+        "state": str(state.get("Status") or "") or None,
+        "started_at": started_at,
+        "uptime_seconds": uptime,
+        "restart_count": (
+            int(raw_restarts) if isinstance(raw_restarts, int) and raw_restarts > 0 else 0
+        ),
+        "image": image,
+        "java_version": _java_version_from_inspect(image, config.get("Env")),
+        "game_port": _host_port_from_bindings(net.get("Ports"), 25565),
+        "rcon_port": _host_port_from_bindings(net.get("Ports"), 25575),
+    }
 
 
 def resolve_dood_rcon_endpoint(
@@ -2166,6 +2273,25 @@ class DockerProvider(ServerProvider):
         if returncode == 0 and stdout.strip().isdigit():
             return int(stdout.strip())
         return None
+
+    async def get_container_runtime_info(self, handle: ServerHandle) -> dict[str, Any]:
+        container_name = self._resolve_container_name(handle)
+        if not container_name:
+            return {}
+        returncode, stdout = await self._docker_command(
+            "inspect", container_name, log_failure=False
+        )
+        if returncode != 0 or not stdout.strip():
+            return {}
+        try:
+            parsed = json.loads(stdout.strip())
+        except (TypeError, ValueError):
+            return {}
+        if isinstance(parsed, list) and parsed:
+            parsed = parsed[0]
+        if not isinstance(parsed, dict):
+            return {}
+        return parse_container_runtime_inspect(parsed)
 
     async def collect_diagnostics(
         self,

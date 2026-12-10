@@ -707,7 +707,7 @@ def _build_rollback_diagnostic(upgrade: Any, res: LiveRefreshResult) -> tuple[st
         if src_label
         else " Automatically rolled back."
     )
-    diag = f"Health Gate ({step_label}) failed: {raw_reason}.{suffix}"
+    diag = f"Test Boot ({step_label}) failed: {raw_reason}.{suffix}"
     return step_label[:64], diag[:512]
 
 

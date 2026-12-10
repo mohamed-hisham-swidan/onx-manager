@@ -19,7 +19,7 @@ import { toast } from "@/stores/toastStore";
 import { formatBytes, formatDateTime, formatRelativeTime } from "@/server_manager/utils/format";
 import { BackupStatsStrip } from "@/server_manager/components/backups/BackupStatsStrip";
 import { CreateBackupModal } from "@/server_manager/components/backups/CreateBackupModal";
-import { BackupDetailsDrawer } from "@/server_manager/components/backups/BackupDetailsDrawer";
+import { BackupDetailsModal } from "@/server_manager/components/backups/BackupDetailsModal";
 import { SecretVaultBridgeModal } from "@/server_manager/components/backups/SecretVaultBridgeModal";
 import { BackupSchedulesTab } from "@/server_manager/components/backups/BackupSchedulesTab";
 import {
@@ -117,12 +117,12 @@ export function BackupListPage() {
   const [originFilter, setOriginFilter] = useState<"all" | "user" | "system">("all");
   const [deleteTarget, setDeleteTarget] = useState<BackupResponse | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<BackupResponse | null>(null);
-  const [drawerBackupId, setDrawerBackupId] = useState<string | null>(null);
-  const drawerBackup = useMemo(
-    () => (drawerBackupId ? (backups ?? []).find((b) => b.backup_id === drawerBackupId) ?? null : null),
-    [backups, drawerBackupId],
+  const [detailsBackupId, setDetailsBackupId] = useState<string | null>(null);
+  const detailsBackup = useMemo(
+    () => (detailsBackupId ? (backups ?? []).find((b) => b.backup_id === detailsBackupId) ?? null : null),
+    [backups, detailsBackupId],
   );
-  const setDrawerBackup = (b: BackupResponse | null) => setDrawerBackupId(b?.backup_id ?? null);
+  const setDetailsBackup = (b: BackupResponse | null) => setDetailsBackupId(b?.backup_id ?? null);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [verifyResults, setVerifyResults] = useState<Record<string, VerifyBackupResponse>>({});
 
@@ -332,8 +332,8 @@ export function BackupListPage() {
       {
         onSuccess: () => {
           toast("success", "Backup deleted", "The backup was removed.");
-          if (drawerBackup?.backup_id === deleteTarget.backup_id) {
-            setDrawerBackup(null);
+          if (detailsBackup?.backup_id === deleteTarget.backup_id) {
+            setDetailsBackup(null);
           }
         },
         onError: (err) => toast("error", "Delete failed", errorMessage(err)),
@@ -662,7 +662,7 @@ export function BackupListPage() {
                       return (
                         <tr
                           key={b.backup_id}
-                          onClick={() => setDrawerBackup(b)}
+                          onClick={() => setDetailsBackup(b)}
                           className="transition-colors hover:bg-surface-hover/50 cursor-pointer"
                         >
                           <td className="px-4 py-3">
@@ -778,7 +778,7 @@ export function BackupListPage() {
                                   type="button"
                                   onClick={() =>
                                     verification
-                                      ? setDrawerBackup(b)
+                                      ? setDetailsBackup(b)
                                       : handleVerify(b)
                                   }
                                   disabled={isRowVerifying}
@@ -823,7 +823,7 @@ export function BackupListPage() {
 
                               <button
                                 type="button"
-                                onClick={() => setDrawerBackup(b)}
+                                onClick={() => setDetailsBackup(b)}
                                 aria-label={`Details ${b.backup_id}`}
                                 title="Inspect backup details"
                                 className="rounded-md p-1.5 text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary cursor-pointer"
@@ -895,7 +895,7 @@ export function BackupListPage() {
                   return (
                     <div
                       key={b.backup_id}
-                      onClick={() => setDrawerBackup(b)}
+                      onClick={() => setDetailsBackup(b)}
                       className="rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 shadow-2xs cursor-pointer"
                     >
                       <div className="flex items-start justify-between gap-2">
@@ -977,7 +977,7 @@ export function BackupListPage() {
                           <button
                             type="button"
                             onClick={() =>
-                              verification ? setDrawerBackup(b) : handleVerify(b)
+                              verification ? setDetailsBackup(b) : handleVerify(b)
                             }
                             disabled={isRowVerifying}
                             className="inline-flex items-center gap-1 rounded-md border border-border-default bg-surface-elevated px-2.5 py-1 text-xs font-medium text-text-secondary cursor-pointer"
@@ -996,7 +996,7 @@ export function BackupListPage() {
                         )}
                         <button
                           type="button"
-                          onClick={() => setDrawerBackup(b)}
+                          onClick={() => setDetailsBackup(b)}
                           className="inline-flex items-center gap-1 rounded-md border border-border-subtle px-2.5 py-1 text-xs font-medium text-text-secondary cursor-pointer"
                         >
                           <Icon name="info" size={12} />
@@ -1052,16 +1052,16 @@ export function BackupListPage() {
         lockedServerId={routeServerId}
       />
 
-      {/* Slide-Over Details Drawer */}
-      <BackupDetailsDrawer
-        backup={drawerBackup}
+      {/* Backup details */}
+      <BackupDetailsModal
+        backup={detailsBackup}
         serverMap={serverMap}
         serversResolved={serversResolved}
-        verification={drawerBackup ? verifyResults[drawerBackup.backup_id] : null}
-        isVerifying={Boolean(drawerBackup && verifyingId === drawerBackup.backup_id)}
-        canRestore={drawerBackup ? canManageForServer(drawerBackup.server_id) : false}
-        canDelete={drawerBackup ? canManageForServer(drawerBackup.server_id) : false}
-        onClose={() => setDrawerBackup(null)}
+        verification={detailsBackup ? verifyResults[detailsBackup.backup_id] : null}
+        isVerifying={Boolean(detailsBackup && verifyingId === detailsBackup.backup_id)}
+        canRestore={detailsBackup ? canManageForServer(detailsBackup.server_id) : false}
+        canDelete={detailsBackup ? canManageForServer(detailsBackup.server_id) : false}
+        onClose={() => setDetailsBackup(null)}
         onVerify={handleVerify}
         onRestore={(b) => setRestoreTarget(b)}
         onDelete={(b) => setDeleteTarget(b)}

@@ -77,7 +77,7 @@ describe("AppShell", () => {
     useUIStore.setState({
       sidebarOpen: true,
     });
-    useOperationStore.setState({ activeDrawerId: null, operations: {} });
+    useOperationStore.setState({ activeDetailsId: null, operations: {} });
 
     renderShell();
     const main = document.getElementById("main-content");
@@ -86,12 +86,12 @@ describe("AppShell", () => {
     expect(main?.className).not.toContain("xl:pr-[568px]");
   });
 
-  it("does not self-reference --sidebar-width and keeps workspace unreflowed when OperationDrawer opens", () => {
+  it("does not self-reference --sidebar-width and keeps workspace unreflowed when OperationDetailsModal opens", () => {
     useUIStore.setState({
       sidebarOpen: true,
     });
     useOperationStore.setState({
-      activeDrawerId: null,
+      activeDetailsId: null,
       operations: {
         "op-1": {
           id: "op-1",
@@ -122,15 +122,16 @@ describe("AppShell", () => {
     expect(shellRoot.style.getPropertyValue("--sidebar-width")).toBe("");
 
     act(() => {
-      useOperationStore.getState().openDrawer("op-1");
+      useOperationStore.getState().openDetails("op-1");
     });
 
     expect(useUIStore.getState().sidebarOpen).toBe(true);
     expect(document.getElementById("main-content")?.className).not.toContain("lg:pr-[508px]");
-    expect(screen.getByTestId("operation-drawer")).toBeInTheDocument();
+    expect(screen.getByTestId("operation-details-modal")).toBeInTheDocument();
+    expect(screen.queryByTestId("operation-drawer")).not.toBeInTheDocument();
 
     act(() => {
-      useOperationStore.getState().closeDrawer();
+      useOperationStore.getState().closeDetails();
     });
   });
 });

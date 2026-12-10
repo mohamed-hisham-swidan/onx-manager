@@ -2088,7 +2088,7 @@ async def post_refresh(
         error = (
             getattr(getattr(result_data, "health", None), "reason", None)
             or getattr(journal, "error", None)
-            or "Health Gate failed; automatically rolled back to previous live version"
+            or "Test Boot failed; automatically rolled back to previous live version"
         )
     return RefreshServerResponse(
         server_id=server_id,
@@ -2967,6 +2967,13 @@ async def get_branch_runtime(
         data_template_id=status.get("data_template_id"),
         allow_public_test_join=bool(status.get("allow_public_test_join", False)),
         container_liveness=status.get("container_liveness"),
+        pid=status.get("pid"),
+        internal_ip=status.get("internal_ip"),
+        container_id=status.get("container_id"),
+        java_version=status.get("java_version"),
+        uptime_seconds=float(status.get("uptime_seconds") or 0.0),
+        restart_count=int(status.get("restart_count") or 0),
+        started_at=status.get("started_at"),
         port_set=PortSetSchema(**port_set) if port_set else None,
         worktree_locked=bool(status.get("worktree_locked")),
         worktree_lock_reason=status.get("worktree_lock_reason"),

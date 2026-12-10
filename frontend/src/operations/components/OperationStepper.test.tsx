@@ -4,7 +4,7 @@ import { OperationStepper } from "./OperationStepper";
 import type { OperationStep } from "../types";
 
 describe("OperationStepper — artifacts, 5-check health gate & terminal freeze", () => {
-  it("renders per-artifact download progress and 5-check Health Gate checklist", () => {
+  it("renders per-artifact download progress and 5-check Test Boot checklist", () => {
     const steps: OperationStep[] = [
       {
         id: "s1",
@@ -38,7 +38,7 @@ describe("OperationStepper — artifacts, 5-check health gate & terminal freeze"
         status: "IN_PROGRESS",
         progress: 0.8,
         elapsed_ms: 22100,
-        message_key: "Booting server & running 5-check Health Gate",
+        message_key: "Booting server & running 5-check Test Boot",
         safe_to_retry: false,
         context: {
           checks: [
@@ -363,7 +363,7 @@ describe("OperationStepper — artifacts, 5-check health gate & terminal freeze"
         status: "SKIPPED",
         progress: null,
         elapsed_ms: 0,
-        message_key: "Test Boot",
+        message_key: "Health Gate",
         safe_to_retry: false,
         context: {},
         started_at: null,

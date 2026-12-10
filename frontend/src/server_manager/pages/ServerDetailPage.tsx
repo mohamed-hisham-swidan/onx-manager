@@ -20,7 +20,7 @@ import { ServerConsole } from "@/server_manager/components/ServerConsole";
 import { StartingMonitorBanner } from "@/server_manager/components/StartingMonitorBanner";
 import { ProvisioningProgress } from "@/server_manager/components/ProvisioningProgress";
 import { ServerVitalsRail } from "@/server_manager/components/console/ServerVitalsRail";
-import { ServerRuntimeInfoModal } from "@/server_manager/components/console/ServerRuntimeInfoModal";
+import { ServerRuntimeInfoPanel } from "@/server_manager/components/console/ServerRuntimeInfoPanel";
 import { useServerMetrics } from "@/server_manager/hooks/useServerMetrics";
 import { ApiError, createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
@@ -93,7 +93,7 @@ export function ServerDetailPage() {
     effectiveServerId,
     activeBranch,
   );
-  const { data: runtime } = useServerRuntime(isBranchView ? "" : effectiveServerId);
+  const { data: runtime } = useServerRuntime(effectiveServerId, isBranchView ? activeBranch : undefined);
   const { data: metrics } = useServerMetrics(isBranchView ? "" : effectiveServerId);
   const { exposure } = useServerExposure(effectiveServerId, activeBranch, {
     includeAgentAndPorts: false,
@@ -163,7 +163,7 @@ export function ServerDetailPage() {
 
   const [selectedTemplateId, setSelectedTemplateId] = useState("");
   const [showDestroyConfirm, setShowDestroyConfirm] = useState(false);
-  const [isRuntimeInfoOpen, setIsRuntimeInfoOpen] = useState(false);
+  const [showRuntimeInfo, setShowRuntimeInfo] = useState(false);
   const [isModpackWizardOpen, setIsModpackWizardOpen] = useState(false);
   const [showVitalsDeck, setShowVitalsDeck] = useState<boolean>(readVitalsOpenPreference);
 
@@ -617,10 +617,11 @@ export function ServerDetailPage() {
             <button
               type="button"
               data-testid="open-runtime-info-btn"
+              aria-expanded={showRuntimeInfo}
+              aria-controls="server-runtime-info-panel"
               onClick={() => {
                 setIsModpackWizardOpen(false);
-                useOperationStore.getState().closeDrawer();
-                setIsRuntimeInfoOpen(true);
+                setShowRuntimeInfo((prev) => !prev);
               }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-muted px-2.5 py-1 text-xs font-medium text-text-primary transition-colors hover:border-border-hover hover:bg-surface-hover cursor-pointer"
             >
@@ -641,8 +642,8 @@ export function ServerDetailPage() {
                       : undefined
                 }
                 onClick={() => {
-                  setIsRuntimeInfoOpen(false);
-                  useOperationStore.getState().closeDrawer();
+                  setShowRuntimeInfo(false);
+                  useOperationStore.getState().closeDetails();
                   setIsModpackWizardOpen(true);
                 }}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-page px-2.5 py-1 text-xs font-medium text-text-primary transition-colors hover:border-border-hover hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
@@ -691,6 +692,16 @@ export function ServerDetailPage() {
             </button>
           </div>
         </div>
+
+        {showRuntimeInfo && (
+          <ServerRuntimeInfoPanel
+            server={server}
+            runtime={runtime}
+            isRunning={isRunning}
+            gamePort={isBranchView ? branchGamePort : undefined}
+            rconPort={isBranchView ? branchRuntime?.port_set?.rcon_port : undefined}
+          />
+        )}
 
         <div
           className={`grid min-w-0 grid-cols-1 items-start gap-3.5 ${
@@ -780,22 +791,13 @@ export function ServerDetailPage() {
                 canConsole={canConsole}
                 onOpenRuntimeInfo={() => {
                   setIsModpackWizardOpen(false);
-                  useOperationStore.getState().closeDrawer();
-                  setIsRuntimeInfoOpen(true);
+                  setShowRuntimeInfo(true);
                 }}
               />
             </section>
           )}
         </div>
       </div>
-
-      <ServerRuntimeInfoModal
-        open={isRuntimeInfoOpen}
-        onClose={() => setIsRuntimeInfoOpen(false)}
-        server={server}
-        runtime={runtime}
-        exposure={exposure}
-      />
 
       {supportsModpacks && (
         <ModpackInstallWizardModal

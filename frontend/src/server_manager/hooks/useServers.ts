@@ -96,11 +96,11 @@ export function useServerDetail(serverId: string, branch?: string) {
   });
 }
 
-export function useServerRuntime(serverId: string) {
+export function useServerRuntime(serverId: string, branch?: string) {
   const api = useApi();
   return useQuery({
-    queryKey: [...queryKeys.servers.detail(serverId), "runtime"],
-    queryFn: () => api.getServerRuntime(serverId),
+    queryKey: [...queryKeys.servers.detail(serverId), "runtime", branch ?? "main"],
+    queryFn: () => api.getServerRuntime(serverId, branch),
     enabled: !!serverId,
     refetchInterval: 10000,
   });

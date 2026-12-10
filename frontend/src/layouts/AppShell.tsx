@@ -6,15 +6,15 @@ import { LoadingBar } from "@/components/ui/LoadingBar";
 import { Toaster } from "@/components/ui/Toaster";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { RouteFallback } from "@/components/ui/RouteFallback";
-import { OperationDrawer } from "@/operations/components/OperationDrawer";
+import { OperationDetailsModal } from "@/operations/components/OperationDetailsModal";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { useUIStore } from "@/stores/uiStore";
 
 export function AppShell() {
   const sidebarOpen = useUIStore((s) => s.sidebarOpen);
   const setMobileSidebarOpen = useUIStore((s) => s.setMobileSidebarOpen);
-  const activeDrawerId = useOperationStore((s) => s.activeDrawerId);
-  const closeDrawer = useOperationStore((s) => s.closeDrawer);
+  const activeDetailsId = useOperationStore((s) => s.activeDetailsId);
+  const closeDetails = useOperationStore((s) => s.closeDetails);
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -26,7 +26,7 @@ export function AppShell() {
         typeof op.metadata?.branch === "string" && op.metadata.branch !== "main"
           ? op.metadata.branch
           : undefined;
-      closeDrawer();
+      closeDetails();
       if (op.type === "SERVER_UPGRADE") {
         const branchParam = opBranch ? `&branch=${encodeURIComponent(opBranch)}` : "";
         navigate(
@@ -37,7 +37,7 @@ export function AppShell() {
         navigate(`/servers/${op.target_id}/mods${branchParam}`);
       }
     },
-    [closeDrawer, navigate],
+    [closeDetails, navigate],
   );
 
   useEffect(() => {
@@ -74,10 +74,10 @@ export function AppShell() {
           </ErrorBoundary>
         </div>
       </main>
-      {activeDrawerId && (
-        <OperationDrawer
-          operationId={activeDrawerId}
-          onClose={closeDrawer}
+      {activeDetailsId && (
+        <OperationDetailsModal
+          operationId={activeDetailsId}
+          onClose={closeDetails}
           onRetry={handleRetryOperation}
         />
       )}

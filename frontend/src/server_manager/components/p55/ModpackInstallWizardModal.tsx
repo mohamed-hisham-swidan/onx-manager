@@ -457,7 +457,7 @@ function ModpackInstallWizardModalInner({
   const [isStartingAfterInstall, setIsStartingAfterInstall] = useState(false);
   const [postInstallError, setPostInstallError] = useState<string | null>(null);
 
-  const activeDrawerId = useOperationStore((s) => s.activeDrawerId);
+  const activeDetailsId = useOperationStore((s) => s.activeDetailsId);
   const setOperation = useOperationStore((s) => s.setOperation);
   const activeOperation = useOperationStore((s) =>
     activeOperationId ? s.operations[activeOperationId] : undefined,
@@ -465,21 +465,21 @@ function ModpackInstallWizardModalInner({
   const activeOperationLogs = useOperationStore((s) =>
     activeOperationId ? s.logs[activeOperationId] : undefined,
   );
-  const prevDrawerIdRef = useRef<string | null>(activeDrawerId);
-  const handedOffToDrawerRef = useRef(false);
+  const prevDetailsIdRef = useRef<string | null>(activeDetailsId);
+  const handedOffToDetailsRef = useRef(false);
 
-  // Close wizard if OperationDrawer opens externally from TopBar
+  // Close wizard if OperationDetailsModal opens externally from TopBar
   useEffect(() => {
-    const prev = prevDrawerIdRef.current;
-    prevDrawerIdRef.current = activeDrawerId;
-    if (!prev && activeDrawerId) {
-      if (handedOffToDrawerRef.current) {
-        handedOffToDrawerRef.current = false;
+    const prev = prevDetailsIdRef.current;
+    prevDetailsIdRef.current = activeDetailsId;
+    if (!prev && activeDetailsId) {
+      if (handedOffToDetailsRef.current) {
+        handedOffToDetailsRef.current = false;
         return;
       }
       onClose();
     }
-  }, [activeDrawerId, onClose]);
+  }, [activeDetailsId, onClose]);
 
   // Cleanup aborts on unmount
   useEffect(() => {

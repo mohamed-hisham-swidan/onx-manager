@@ -638,6 +638,13 @@ class BranchRuntimeStatusResponse(BaseResponse):
     data_template_id: str | None = None
     allow_public_test_join: bool = False
     container_liveness: bool | None = None
+    pid: int | None = None
+    internal_ip: str | None = None
+    container_id: str | None = None
+    java_version: str | None = None
+    uptime_seconds: float = 0.0
+    restart_count: int = 0
+    started_at: float | None = None
     port_set: PortSetSchema | None = None
     worktree_locked: bool = False
     worktree_lock_reason: str | None = None

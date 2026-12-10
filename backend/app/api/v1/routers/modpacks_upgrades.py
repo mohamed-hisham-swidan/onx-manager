@@ -4632,7 +4632,7 @@ async def apply_server_upgrade(
         "STAGE_FILES": "Staging server core, plugins & configs...",
         "SWAP_LIVE_TREE": "Swapping live directory atomically...",
         "HEALTH_GATE": (
-            "Booting container — Health Gate "
+            "Booting container — Test Boot "
             "(1/5 Startup, 2/5 Local SLP, 3/5 RCON, 4/5 World NBT, 5/5 Public Network)..."
         ),
         "FINALIZE": "Finalizing version change...",
@@ -4702,7 +4702,7 @@ async def apply_server_upgrade(
                     message=(
                         "Skipped by operator"
                         if not effective_run_health_gate
-                        else "Health Gate not run."
+                        else "Test Boot not run."
                     ),
                     context={"checks": skipped_health_checks} if skipped_health_checks else None,
                 )
@@ -4713,7 +4713,7 @@ async def apply_server_upgrade(
                 and not identity_updated
                 and targets_main
             ):
-                # Reflect target MC/loader right before Health Gate boot so Docker
+                # Reflect target MC/loader right before Test Boot boot so Docker
                 # selects the exact target Java runtime (e.g. Java 21 or Java 25).
                 await _set_server_runtime_identity(str(row.target_mc), str(row.target_loader_id))
                 identity_updated = True
@@ -4834,7 +4834,7 @@ async def apply_server_upgrade(
                             "detail": "Skipped by user",
                         }
                     ]
-                    await _emit_log(f"Branch '{target_branch}' Health Gate skipped by user.")
+                    await _emit_log(f"Branch '{target_branch}' Test Boot skipped by user.")
                 elif upgrade_service._branch_runtime_service is not None:
                     await _advance_stage("HEALTH_GATE")
                     branch_checks = [
@@ -4967,7 +4967,7 @@ async def apply_server_upgrade(
                             ),
                         )
                         await _emit_log(
-                            f"Branch '{target_branch}' Health Gate failed: {fail_msg}",
+                            f"Branch '{target_branch}' Test Boot failed: {fail_msg}",
                             level="error",
                         )
                         await op_service.fail_step(op.id, "HEALTH_GATE", error=fail_msg[:500])
@@ -5114,7 +5114,7 @@ async def apply_server_upgrade(
                 fail_msg = str(
                     getattr(updated, "error_message", None)
                     or res.health.reason
-                    or "Health Gate failed and server rolled back safely"
+                    or "Test Boot failed and server rolled back safely"
                 )
                 await _emit_log(f"Upgrade rolled back: {fail_msg}", level="error")
                 await event_bus.publish(
@@ -5329,7 +5329,7 @@ async def rollback_server_upgrade(
                 return
             await op_service.complete_step(op.id, current_step)
             if next_step == "FINALIZE" and current_step != "HEALTH_GATE":
-                await op_service.skip_step(op.id, "HEALTH_GATE", message="Health Gate not run.")
+                await op_service.skip_step(op.id, "HEALTH_GATE", message="Test Boot not run.")
             current_step = next_step
             await op_service.start_step(op.id, current_step)
 

@@ -3109,7 +3109,7 @@ class TestLecStoreAndBuilder:
 
 
 # ===========================================================================
-# 5. NBT Reader, MC SLP, 5-Check Health Gate v2 & Terminal Sync
+# 5. NBT Reader, MC SLP, 5-Check Test Boot v2 & Terminal Sync
 # ===========================================================================
 
 
@@ -5085,7 +5085,7 @@ class TestUpgradeOrchestration:
             servers_data_dir=upgrade_env.servers_root,
         )
 
-        # 1. Fail Health Gate -> triad rollback + main reset + mutated template deleted
+        # 1. Fail Test Boot -> triad rollback + main reset + mutated template deleted
         res_fail = await svc.apply_advanced_upgrade_to_live(
             str(upgrade.id),
             server_root=server_root,
@@ -5108,7 +5108,7 @@ class TestUpgradeOrchestration:
         assert events.index(backup_event) < stage_idx
         assert events.index("class_c_snapshot") < stage_idx
 
-        # 2. Pass Health Gate -> active_pinned until confirm_upgrade_and_unpin
+        # 2. Pass Test Boot -> active_pinned until confirm_upgrade_and_unpin
         res_pass = await svc.apply_advanced_upgrade_to_live(
             str(upgrade.id),
             server_root=server_root,
@@ -5250,7 +5250,7 @@ class TestUpgradeOrchestration:
         assert not server_root.with_name(f"{server_root.name}.staging").exists()
         assert runtime.running is True
 
-        # 2. Failed Health Gate rolls back root AND restores previous host lockfile
+        # 2. Failed Test Boot rolls back root AND restores previous host lockfile
         res_fail = await svc.execute_simple_upgrade(
             str(upgrade.id),
             server_root=server_root,
@@ -7672,7 +7672,7 @@ class TestModpackUpgradeApi:
             )
         ).json()["banner_active"] is False
 
-        # Simple mode: Health Gate fail -> automatic triad rollback
+        # Simple mode: Test Boot fail -> automatic triad rollback
         plan_fail = await api.client.post(
             f"/api/v1/servers/{SIMPLE_SERVER_ID}/upgrades/plan",
             json={
@@ -8450,7 +8450,7 @@ class TestModpackUpgradeApi:
         assert len(log_lines) >= 4
         assert any("Staging server core" in line for line in log_lines)
         assert any("Swapping live directory" in line for line in log_lines)
-        assert any("Health Gate" in line for line in log_lines)
+        assert any("Test Boot" in line for line in log_lines)
 
         assert (
             await p55_api.client.post(

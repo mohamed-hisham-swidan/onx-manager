@@ -222,7 +222,7 @@ function rolledBackOutcome(
     ...UPGRADE_BASE,
     id: "upg-rb-outcome",
     status: "rolled_back",
-    error_message: "Health Gate failed; automatically rolled back.",
+    error_message: "Test Boot failed; automatically rolled back.",
     created_at: now,
     updated_at: now,
     ...overrides,
@@ -845,7 +845,7 @@ describe("ModpackInstallWizardModal", () => {
     const user = userEvent.setup();
     useOperationStore.setState({
       operations: {},
-      activeDrawerId: null,
+      activeDetailsId: null,
       logs: {},
       gapDetectedOperations: {},
     });
@@ -926,8 +926,8 @@ describe("ModpackInstallWizardModal", () => {
       }),
     );
 
-    // Stays in the single wizard modal instead of stacking OperationDrawer on top
-    expect(useOperationStore.getState().activeDrawerId).toBeNull();
+    // Stays in the single wizard modal instead of stacking OperationDetailsModal on top
+    expect(useOperationStore.getState().activeDetailsId).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
 
     const progress = await screen.findByTestId("modpack-live-progress");
@@ -948,10 +948,10 @@ describe("ModpackInstallWizardModal", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("closes ModpackInstallWizardModal when OperationDrawer opens externally from TopBar", async () => {
+  it("closes ModpackInstallWizardModal when OperationDetailsModal opens externally from TopBar", async () => {
     useOperationStore.setState({
       operations: {},
-      activeDrawerId: null,
+      activeDetailsId: null,
       logs: {},
       gapDetectedOperations: {},
     });
@@ -961,7 +961,7 @@ describe("ModpackInstallWizardModal", () => {
     );
 
     expect(onClose).not.toHaveBeenCalled();
-    useOperationStore.getState().openDrawer("op-topbar-1");
+    useOperationStore.getState().openDetails("op-topbar-1");
 
     await waitFor(() => {
       expect(onClose).toHaveBeenCalledTimes(1);
@@ -1220,7 +1220,7 @@ describe("SafeUpgradeWizardModal", () => {
     );
     expect(
       await screen.findByText(
-        "Health Gate Passed — Rollback Backup Pinned",
+        "Test Boot Passed — Rollback Backup Pinned",
       ),
     ).toBeInTheDocument();
   });
@@ -1308,7 +1308,7 @@ describe("SafeUpgradeWizardModal", () => {
     );
     expect(
       await screen.findByText(
-        "Health Gate Passed — Rollback Backup Pinned",
+        "Test Boot Passed — Rollback Backup Pinned",
       ),
     ).toBeInTheDocument();
   });
@@ -1488,13 +1488,13 @@ describe("SafeUpgradeWizardModal", () => {
     const alert = await screen.findByTestId("upgrade-auto-rollback-alert");
     expect(alert).toBeInTheDocument();
     expect(alert).toHaveTextContent(
-      /Health Gate failed — server restored/i,
+      /Test Boot failed — server restored/i,
     );
     expect(alert).not.toHaveTextContent(/Triad/i);
     expect(screen.getByText(/HEALTH_GATE_FAILED/)).toBeInTheDocument();
   });
 
-  it("does not render Health Gate Failed banner for discarded or legacy operator-discarded plans", async () => {
+  it("does not render Test Boot Failed banner for discarded or legacy operator-discarded plans", async () => {
     window.localStorage.clear();
     const cases: Array<Partial<ServerUpgradeResponse>> = [
       {
@@ -1549,13 +1549,13 @@ describe("SafeUpgradeWizardModal", () => {
         screen.queryByTestId("upgrade-auto-rollback-alert"),
       ).not.toBeInTheDocument();
       expect(
-        screen.queryByText(/Health Gate Failed/i),
+        screen.queryByText(/Test Boot Failed/i),
       ).not.toBeInTheDocument();
       view.unmount();
     }
   });
 
-  it("persists Dismiss for a real Health Gate failure across drawer close/reopen but shows a newer failure", async () => {
+  it("persists Dismiss for a real Test Boot failure across details close/reopen but shows a newer failure", async () => {
     window.localStorage.clear();
     const user = userEvent.setup();
     const firstFailure: ServerUpgradeResponse = {
@@ -1588,7 +1588,7 @@ describe("SafeUpgradeWizardModal", () => {
 
     const alert = await screen.findByTestId("upgrade-auto-rollback-alert");
     expect(alert).toHaveTextContent(
-      /Health Gate failed — server restored/i,
+      /Test Boot failed — server restored/i,
     );
     expect(alert).not.toHaveTextContent(/Triad/i);
 
@@ -2083,7 +2083,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
   it("surfaces SERVER_UPGRADE active operation conflict with View Live Progress handoff", async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
-    useOperationStore.setState({ activeDrawerId: null, operations: {} });
+    useOperationStore.setState({ activeDetailsId: null, operations: {} });
 
     const currentPlan: ServerUpgradeResponse = {
       ...UPGRADE_BASE,
@@ -2136,14 +2136,14 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
 
     const viewBtn = await screen.findByTestId("view-conflict-operation-btn");
     await user.click(viewBtn);
-    expect(useOperationStore.getState().activeDrawerId).toBe("op-live-conflict-1");
+    expect(useOperationStore.getState().activeDetailsId).toBe("op-live-conflict-1");
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("prevents double-click during apply, renders live step progress, and hands off on View Live Logs", async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
-    useOperationStore.setState({ activeDrawerId: null, operations: {} });
+    useOperationStore.setState({ activeDetailsId: null, operations: {} });
 
     const currentPlan: ServerUpgradeResponse = {
       ...UPGRADE_BASE,
@@ -2253,8 +2253,8 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       );
     });
 
-    await user.click(await screen.findByTestId("open-operation-drawer-btn"));
-    expect(useOperationStore.getState().activeDrawerId).toBe("op-bg-123");
+    await user.click(await screen.findByTestId("open-operation-details-btn"));
+    expect(useOperationStore.getState().activeDetailsId).toBe("op-bg-123");
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
@@ -2270,7 +2270,7 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
       target_loader_id: "purpur",
       error_code: "nbt_data_version",
       error_message:
-        "Health Gate (nbt_data_version) failed: expected >= 4671 for MC 1.21.11. Automatically rolled back to purpur 1.21.4.",
+        "Test Boot (nbt_data_version) failed: expected >= 4671 for MC 1.21.11. Automatically rolled back to purpur 1.21.4.",
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };

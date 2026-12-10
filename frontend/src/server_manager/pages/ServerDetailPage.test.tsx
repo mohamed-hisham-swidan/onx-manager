@@ -211,39 +211,81 @@ describe("ServerDetailPage", () => {
     expect(screen.queryByText("Request failed with status 404")).not.toBeInTheDocument();
   });
 
-  it("opens Runtime Info as a centered modal with server configuration and no Zone ID placeholder", async () => {
+  it("toggles Runtime Info as a compact inline panel above the console with technical fields only", async () => {
     const user = userEvent.setup();
+    mockData = { ...mockServer, root_path: "/data/servers/srv-1" };
+    mockRuntimeData = {
+      server_id: "srv-1",
+      server_name: "Test Server",
+      status: "running",
+      alive: true,
+      pid: 4242,
+      provider: "docker",
+      uptime_seconds: 3661,
+      heartbeat_age_seconds: null,
+      startup_duration_seconds: null,
+      restart_count: 2,
+      failure_code: null,
+      failure_reason: null,
+      last_logs: null,
+      last_exception: null,
+      last_verification_timestamp: null,
+      supervised: false,
+      runtime_handle: "onx-srv-1",
+      provider_status: "running",
+      last_crash_time: null,
+      port: 25565,
+      port_owner: null,
+      tmux_session: null,
+      jvm_command: null,
+      internal_ip: "172.20.0.5",
+      container_id: "abcdef0123456789" + "0".repeat(48),
+      container_name: "onx-srv-1",
+      java_version: "21",
+      rcon_port: 25575,
+      started_at: null,
+      image: "eclipse-temurin:21-jre-jammy",
+      owner_conflicts: [],
+      validation_chain: [],
+    };
     renderPage();
-    await user.click(screen.getByTestId("open-runtime-info-btn"));
-    expect(
-      screen.getByRole("dialog", { name: "Runtime Info" }),
-    ).toBeInTheDocument();
-    const dialog = screen.getByRole("dialog", { name: "Runtime Info" });
-    expect(dialog).toHaveAttribute("aria-modal", "true");
-    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
-    const modal = screen.getByTestId("server-runtime-info-modal");
-    expect(modal).toBeInTheDocument();
-    expect(modal).toHaveTextContent("1.20.4");
-    expect(modal).toHaveTextContent("25565");
-    expect(modal).toHaveTextContent("Runtime & Process");
-    expect(modal).toHaveTextContent("Gameplay Snapshot");
-    expect(modal).not.toHaveTextContent("Zone ID");
-    expect(modal).not.toHaveTextContent("Coming Soon");
+    const toggle = screen.getByTestId("open-runtime-info-btn");
+    expect(screen.queryByTestId("server-runtime-info-panel")).not.toBeInTheDocument();
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.queryByRole("dialog", { name: "Runtime Info" })).not.toBeInTheDocument();
+    const panel = screen.getByTestId("server-runtime-info-panel");
+    expect(panel).toBeInTheDocument();
+    expect(panel).toHaveTextContent("PID");
+    expect(panel).toHaveTextContent("4242");
+    expect(panel).toHaveTextContent("Internal IP");
+    expect(panel).toHaveTextContent("172.20.0.5");
+    expect(panel).toHaveTextContent("Java 21 (OpenJDK)");
+    expect(panel).toHaveTextContent("Game 25565");
+    expect(panel).toHaveTextContent("RCON 25575");
+    expect(panel).toHaveTextContent("1024 MB – 2048 MB");
+    expect(panel).toHaveTextContent("/data/servers/srv-1");
+    expect(panel).not.toHaveTextContent("MOTD");
+    expect(panel).not.toHaveTextContent("Gamemode");
+    expect(panel).not.toHaveTextContent("Difficulty");
+    expect(panel).not.toHaveTextContent("Max Players");
+    expect(panel).not.toHaveTextContent("View / Sim Distance");
+    await user.click(toggle);
+    expect(screen.queryByTestId("server-runtime-info-panel")).not.toBeInTheDocument();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
   });
 
-  it("opens Install Modpack modal and switches cleanly with Runtime Info", async () => {
+  it("opens Install Modpack modal and switches cleanly with Runtime Info panel", async () => {
     const user = userEvent.setup();
     mockData = { ...mockServer, server_type: "fabric" };
     renderPage();
 
     await user.click(screen.getByTestId("open-runtime-info-btn"));
-    expect(
-      screen.getByRole("dialog", { name: "Runtime Info" }),
-    ).toBeInTheDocument();
+    expect(screen.getByTestId("server-runtime-info-panel")).toBeInTheDocument();
 
     await user.click(screen.getByTestId("detail-open-modpack-wizard-btn"));
     expect(
-      screen.queryByRole("dialog", { name: "Runtime Info" }),
+      screen.queryByTestId("server-runtime-info-panel"),
     ).not.toBeInTheDocument();
     expect(
       screen.getByRole("dialog", { name: "Install Modpack" }),
@@ -255,21 +297,16 @@ describe("ServerDetailPage", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("renders a cleaned MOTD inside Runtime Info modal", async () => {
+  it("does not render MOTD or gameplay settings inside the Runtime Info panel", async () => {
     const user = userEvent.setup();
     mockData = { ...mockServer, motd: "\u00a7bWelcome\u00a7r &6to &ethe server" };
     renderPage();
     await user.click(screen.getByTestId("open-runtime-info-btn"));
-    expect(screen.getByText("Welcome to the server")).toBeInTheDocument();
-  });
-
-  it("shows a placeholder MOTD when empty inside Runtime Info modal", async () => {
-    const user = userEvent.setup();
-    mockData = { ...mockServer, motd: "" };
-    renderPage();
-    await user.click(screen.getByTestId("open-runtime-info-btn"));
-    const motdRow = screen.getByText("MOTD").parentElement!;
-    expect(motdRow.querySelector("dd")!.textContent).toBe("—");
+    const panel = screen.getByTestId("server-runtime-info-panel");
+    expect(panel).not.toHaveTextContent("Welcome to the server");
+    expect(panel).not.toHaveTextContent("MOTD");
+    expect(panel).not.toHaveTextContent("survival");
+    expect(panel).not.toHaveTextContent("normal");
   });
 
   it("renders TPS Usage card with live metric value when running", () => {
@@ -492,7 +529,7 @@ describe("ServerDetailPage", () => {
     expect(subscribeChannelsMock).toHaveBeenCalledWith(["metrics:srv-2"]);
   });
 
-  it("filters Docker bridge IP from join address while showing Internal Container IP in Runtime Info modal", async () => {
+  it("filters Docker bridge IP from join address while showing the real Internal IP in the Runtime Info panel", async () => {
     const user = userEvent.setup();
     mockData = {
       ...mockServer,
@@ -501,26 +538,54 @@ describe("ServerDetailPage", () => {
       deployment_port: 25569,
       port: 25569,
     };
+    mockRuntimeData = {
+      server_id: "srv-1",
+      server_name: "Test Server",
+      status: "running",
+      alive: true,
+      pid: 777,
+      provider: "docker",
+      uptime_seconds: 90061,
+      heartbeat_age_seconds: null,
+      startup_duration_seconds: null,
+      restart_count: 0,
+      failure_code: null,
+      failure_reason: null,
+      last_logs: null,
+      last_exception: null,
+      last_verification_timestamp: null,
+      supervised: false,
+      runtime_handle: "onx-srv-1",
+      provider_status: "running",
+      last_crash_time: null,
+      port: 25569,
+      port_owner: null,
+      tmux_session: null,
+      jvm_command: null,
+      internal_ip: "172.20.0.9",
+      container_id: "abcdef0123456789" + "0".repeat(48),
+      java_version: "21",
+      owner_conflicts: [],
+      validation_chain: [],
+    };
     renderPage();
     expect(screen.getByTestId("vitals-join-address")).toHaveTextContent("localhost:25569");
     await user.click(screen.getByTestId("open-runtime-info-btn"));
-    expect(screen.getByText("Internal Container IP")).toBeInTheDocument();
-    expect(screen.getByText("172.17.0.3:25569")).toBeInTheDocument();
+    const panel = screen.getByTestId("server-runtime-info-panel");
+    expect(panel).toHaveTextContent("Internal IP");
+    expect(panel).toHaveTextContent("172.20.0.9");
+    expect(panel).not.toHaveTextContent("172.17.0.3");
   });
 
-  it("renders LAN Host in join address and Runtime Info modal for host process server", async () => {
+  it("shows Not running for live fields in the Runtime Info panel when the server is stopped", async () => {
     const user = userEvent.setup();
-    mockData = {
-      ...mockServer,
-      provider: "local",
-      deployment_host: "192.168.1.253",
-      deployment_port: 25565,
-      port: 25565,
-    };
+    mockData = { ...mockServer, status: "stopped" };
     renderPage();
-    expect(screen.getByTestId("vitals-join-address")).toHaveTextContent("192.168.1.253:25565");
     await user.click(screen.getByTestId("open-runtime-info-btn"));
-    expect(screen.getByText("Host")).toBeInTheDocument();
+    const panel = screen.getByTestId("server-runtime-info-panel");
+    expect(panel).toHaveTextContent("Stopped");
+    expect(panel).toHaveTextContent("Not running");
+    expect(panel).not.toHaveTextContent("PID—");
   });
 
   it("renders page root with flex-1 min-h-0 for full-height viewport stretching", () => {

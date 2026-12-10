@@ -259,7 +259,7 @@ async def run_tracked_refresh(
             STEP_STAGE_FILES: "Staging files from local CAS & LEC (no network)...",
             STEP_SWAP_LIVE_TREE: "Swapping live directory atomically...",
             STEP_HEALTH_GATE: (
-                "Booting container - Health Gate "
+                "Booting container - Test Boot "
                 "(process, boot log, readiness, stability)..."
             ),
             STEP_FINALIZE: "Finalizing restore...",
@@ -316,14 +316,14 @@ async def run_tracked_refresh(
                             "checks": [
                                 {
                                     "id": "startup_log",
-                                    "label": "Health Gate Boot Verification",
+                                    "label": "Test Boot Verification",
                                     "status": "skipped",
                                     "detail": "Skipped by user",
                                 }
                             ],
                         },
                     )
-                await _log("Health Gate skipped by user.")
+                await _log("Test Boot skipped by user.")
                 current = STEP_FINALIZE
                 with contextlib.suppress(Exception):
                     await op_service.start_step(op_id, STEP_FINALIZE)
@@ -338,9 +338,9 @@ async def run_tracked_refresh(
             reason = (
                 getattr(result.health, "reason", None)
                 or getattr(result.journal, "error", None)
-                or "Health Gate failed"
+                or "Test Boot failed"
             )
-            await _log(f"Health Gate failed: {reason}", "error")
+            await _log(f"Test Boot failed: {reason}", "error")
             await _log(ROLLED_BACK_NOTE, "warning")
             with contextlib.suppress(Exception):
                 await op_service.fail_step(
@@ -400,7 +400,7 @@ async def run_tracked_rollback(
         await op_service.complete_step(op_id, current)
         current = STEP_HEALTH_GATE
         await op_service.start_step(op_id, current)
-        await _log("Booting the restored server for Health Gate verification...")
+        await _log("Booting the restored server for Test Boot verification...")
 
     try:
         await op_service.start_step(op_id, STEP_SWAP_LIVE_TREE)
@@ -412,7 +412,7 @@ async def run_tracked_rollback(
             raise asyncio.CancelledError
         res = await rollback(_on_stage)
         if current == STEP_HEALTH_GATE:
-            await _log("Post-rollback Health Gate verification passed.")
+            await _log("Post-rollback Test Boot verification passed.")
         await op_service.complete_step(op_id, current)
         if current == STEP_SWAP_LIVE_TREE:
             with contextlib.suppress(Exception):
@@ -422,7 +422,7 @@ async def run_tracked_rollback(
                     message="Skipped by user",
                     context={"skipped": True, "reason": "Skipped by user"},
                 )
-            await _log("Post-rollback Health Gate skipped.")
+            await _log("Post-rollback Test Boot skipped.")
         current = STEP_FINALIZE
         await op_service.start_step(op_id, STEP_FINALIZE)
         await _log("Previous live version restored; metadata and refs synchronized.")

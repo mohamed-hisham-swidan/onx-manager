@@ -291,7 +291,7 @@ describe("DashboardPage", () => {
     useActivityStore.getState().clear();
     useAttentionAckStore.getState().clear();
     useToastStore.getState().clear();
-    useOperationStore.setState({ operations: {}, activeDrawerId: null });
+    useOperationStore.setState({ operations: {}, activeDetailsId: null });
 
     vi.mocked(useServersList).mockReturnValue({
       data: mockServers,

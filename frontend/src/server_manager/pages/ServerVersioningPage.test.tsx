@@ -976,7 +976,7 @@ describe("ServerVersioningPage", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("opens OperationDrawer on background Restore to Live and auto-navigates to live Console on HEALTH_GATE", async () => {
+  it("tracks background Restore to Live without auto-opening details and auto-navigates to live Console on HEALTH_GATE", async () => {
     const user = userEvent.setup();
     mockApi.refreshServer.mockResolvedValue({
       server_id: "srv-vers-1",
@@ -1013,7 +1013,10 @@ describe("ServerVersioningPage", () => {
     });
 
     await waitFor(() => {
-      expect(useOperationStore.getState().activeDrawerId).toBe("op-restore-1");
+      expect(
+        screen.queryByRole("dialog", { name: "Restore Snapshot to Live Server" }),
+      ).not.toBeInTheDocument();
+      expect(useOperationStore.getState().activeDetailsId).toBeNull();
     });
 
     // Simulate backend advancing operation to HEALTH_GATE
@@ -1044,7 +1047,7 @@ describe("ServerVersioningPage", () => {
           status: "IN_PROGRESS",
           progress: null,
           elapsed_ms: 1000,
-          message_key: "Health Gate",
+          message_key: "Test Boot",
           safe_to_retry: false,
           context: {},
           started_at: "2026-12-04T14:00:04Z",
@@ -1054,6 +1057,6 @@ describe("ServerVersioningPage", () => {
     });
 
     expect(await screen.findByTestId("console-route")).toBeInTheDocument();
-    expect(useOperationStore.getState().activeDrawerId).toBe("op-restore-1");
+    expect(useOperationStore.getState().activeDetailsId).toBeNull();
   });
 });

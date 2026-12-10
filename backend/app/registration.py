@@ -356,7 +356,7 @@ async def _build_live_refresh_service(
     provider = require_docker_provider(
         server.runtime.provider if server.runtime else None
     )
-    # Honor the configured Health Gate boot timeout (e.g. 300s) instead of
+    # Honor the configured Test Boot boot timeout (e.g. 300s) instead of
     # silently cutting at the 120s global default.
     startup_timeout = resolve_refresh_boot_timeout(
         gate_timeout_raw,

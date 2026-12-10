@@ -59,7 +59,7 @@ _DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
 
 
 # ---------------------------------------------------------------------------
-# 1. Chunk / Region / WorldUpdater corruption scanner & Health Gate Check 1
+# 1. Chunk / Region / WorldUpdater corruption scanner & Test Boot Check 1
 # ---------------------------------------------------------------------------
 
 

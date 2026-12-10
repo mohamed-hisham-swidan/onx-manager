@@ -31,19 +31,19 @@ const SUB_TABS: { id: EngineSubTab; label: string }[] = [
 
 const LOG_LEVELS = ["DEBUG", "INFO", "WARNING", "ERROR"] as const;
 
-export interface AdvancedEngineSettingsDrawerProps {
+export interface AdvancedEngineSettingsModalProps {
   open: boolean;
   onClose: () => void;
   settings: SettingsResponse;
   canWrite: boolean;
 }
 
-export function AdvancedEngineSettingsDrawer({
+export function AdvancedEngineSettingsModal({
   open,
   onClose,
   settings,
   canWrite,
-}: AdvancedEngineSettingsDrawerProps) {
+}: AdvancedEngineSettingsModalProps) {
   const updateSettings = useUpdateSettings();
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -283,7 +283,6 @@ export function AdvancedEngineSettingsDrawer({
     <Modal
       open={open}
       onClose={requestClose}
-      variant="drawer"
       size="xl"
       padded={false}
       showCloseButton={false}
@@ -291,7 +290,7 @@ export function AdvancedEngineSettingsDrawer({
       closeOnEscape={false}
       ariaLabel="Advanced Engine Settings"
       initialFocusRef={searchInputRef}
-      className="h-[92dvh] self-end md:self-stretch md:h-full rounded-t-2xl md:rounded-none border-t md:border-t-0 md:border-l overflow-hidden"
+      className="h-[92dvh] max-h-[calc(100dvh-2rem)] overflow-hidden"
     >
       {/* Header */}
         <div className="px-6 py-4 border-b border-border-subtle space-y-3 shrink-0">

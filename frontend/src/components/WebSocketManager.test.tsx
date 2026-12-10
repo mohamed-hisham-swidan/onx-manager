@@ -73,7 +73,7 @@ describe("WebSocketManager", () => {
 
   it("reloads active and tracked operations from REST on connection and wake", async () => {
     useAuthStore.setState({ isAuthenticated: true });
-    useOperationStore.getState().openDrawer("tracked");
+    useOperationStore.getState().openDetails("tracked");
     listOperations.mockClear().mockImplementation(async ({ status }) =>
       status === "RUNNING" ? [{ id: "discovered" }] : [],
     );

@@ -713,7 +713,7 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
       expect(screen.getByTestId("matrix-row-mods/custom-addon.jar")).toBeInTheDocument();
       await user.click(screen.getByTestId("matrix-filter-all"));
 
-      // Exclude blocker and configure Advanced Options (timeout + Health Gate off)
+      // Exclude blocker and configure Advanced Options (timeout + Test Boot off)
       await user.click(screen.getByTestId("exclude-entry-mods/broken-mod.jar"));
       await user.click(screen.getByTestId("upgrade-step2-advanced-options-toggle"));
       await user.click(screen.getByTestId("timeout-preset-30m"));
@@ -848,7 +848,7 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
       ).not.toBeInTheDocument();
       first.unmount();
 
-      // Now test Rollback transition (never stays stuck on "Health Gate Passed")
+      // Now test Rollback transition (never stays stuck on "Test Boot Passed")
       mockApi.rollbackServerUpgrade.mockResolvedValue({
         ...pinnedRun,
         status: "rolled_back",
@@ -880,7 +880,7 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
       );
       expect(await screen.findByText("Version rolled back")).toBeInTheDocument();
       expect(
-        screen.queryByText(/Health Gate Passed/i),
+        screen.queryByText(/Test Boot Passed/i),
       ).not.toBeInTheDocument();
     });
 

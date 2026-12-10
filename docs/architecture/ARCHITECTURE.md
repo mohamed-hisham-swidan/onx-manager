@@ -276,7 +276,7 @@ The `operations` module provides the shared long-running task model:
 
 - Tables: `operations` and `operation_steps`.
 - Services: `OperationService`, `OperationExecutor`, and a startup recovery reconciler.
-- WebSocket projection streams step/log state into the frontend `OperationDrawer` and `OperationStepper`.
+- WebSocket projection streams step/log state into the frontend the centered `OperationDetailsModal` and `OperationStepper`.
 - Tracked Refresh/Rollback operations verify local CAS/LEC state, expose ordered steps, and accept `run_health_gate` (default `true`).
 - Change Version and modpack installs run as tracked operations. Live Change Version exposes six stages, with `BACKUP_AND_MERGE` before file staging; branch-only upgrades use a shorter path.
 - The subsystem tracks cancellation requests, retry, idempotency, and startup reconciliation. A `202` or WebSocket progress message is not a terminal outcome; query operation details over REST.
@@ -315,7 +315,7 @@ The panel uses RS256 access tokens, opaque refresh tokens, and four-tier RBAC (`
 - **Realtime:** `websocket/client.ts`, `websocket/channels.ts`, and `websocket/handler.ts`. `WebSocketManager` derives `ws:` or `wss:` from `window.location.protocol`; the client connects to `/ws`.
 - **Shells:** `layouts/AppShell.tsx` and `layouts/ServerShell.tsx`.
 - **Feature area:** `server_manager/` contains dashboard, console, files, backups, versioning, settings, wizard, and upgrade components.
-- **Operations UI:** `operations/` contains `OperationDrawer`, `OperationStepper`, `OperationLogs`, and failure presentation.
+- **Operations UI:** `operations/` contains the centered `OperationDetailsModal`, `OperationStepper`, `OperationLogs`, and failure presentation.
 - **UI primitives:** `components/ui/` contains shared button, modal, side-panel, search, toast, loading, and pagination primitives; data tables are feature-local (`FilesTable`, `ServerListTable`).
 
 The semantic token system supports **six skins** (Graphite, Azure, Emerald, Amethyst, Amber, Crimson) in light and dark modes, plus rounded/sharp radius modes. Token correctness is guarded by contrast, skin-neutrality, palette-ratchet, overlay-ratchet, and token-class-existence tests under `src/tokens/`.

@@ -416,6 +416,13 @@ export interface RuntimeDiagnosticsResponse {
   port_owner: string | null;
   tmux_session: string | null;
   jvm_command: string | null;
+  internal_ip?: string | null;
+  container_id?: string | null;
+  container_name?: string | null;
+  java_version?: string | null;
+  rcon_port?: number | null;
+  started_at?: number | null;
+  image?: string | null;
   owner_conflicts: Record<string, unknown>[];
   validation_chain: string[];
 }
@@ -896,7 +903,7 @@ export interface RefreshServerRequest {
   health_timeout_seconds?: number;
   /** Run as a tracked Operation and return `operation_id` immediately. */
   background?: boolean;
-  /** Whether to boot the container and run Health Gate after swapping files. */
+  /** Whether to boot the container and run Test Boot after swapping files. */
   run_health_gate?: boolean;
 }
 
@@ -906,7 +913,7 @@ export interface RollbackRefreshRequest {
   stop_timeout_seconds?: number;
   health_timeout_seconds?: number;
   background?: boolean;
-  /** Whether to boot the restored server and run Health Gate afterwards. */
+  /** Whether to boot the restored server and run Test Boot afterwards. */
   run_health_gate?: boolean;
 }
 
@@ -1085,6 +1092,13 @@ export interface BranchRuntimeStatus {
   runtime_status: string;
   container_provisioned?: boolean;
   container_name?: string | null;
+  pid?: number | null;
+  internal_ip?: string | null;
+  container_id?: string | null;
+  java_version?: string | null;
+  uptime_seconds?: number;
+  restart_count?: number;
+  started_at?: number | null;
   runtime_id: string | null;
   active_commit_sha: string | null;
   data_template_id: string | null;

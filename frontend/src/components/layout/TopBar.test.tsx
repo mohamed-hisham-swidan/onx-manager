@@ -92,7 +92,7 @@ describe("TopBar", () => {
     expect(toast).toHaveBeenCalledWith("error", "Logout Failed", expect.stringContaining("not confirmed revoked"));
   });
 
-  it("opens Operation Inbox popover with readable task names and opens OperationDrawer on selection", () => {
+  it("opens Operation Inbox popover with readable task names and opens OperationDetailsModal on selection", () => {
     setAuth();
     useOperationStore.setState({
       operations: {
@@ -152,7 +152,7 @@ describe("TopBar", () => {
     expect(screen.getByRole("menuitem", { name: /^Create Backup/i })).toBeInTheDocument();
 
     fireEvent.click(modpackItem);
-    expect(useOperationStore.getState().activeDrawerId).toBe("op-1");
+    expect(useOperationStore.getState().activeDetailsId).toBe("op-1");
     expect(screen.queryByTestId("operation-inbox-popover")).not.toBeInTheDocument();
 
     const failed = useOperationStore.getState().operations["op-2"];

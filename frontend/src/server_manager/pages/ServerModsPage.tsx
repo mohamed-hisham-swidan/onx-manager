@@ -416,7 +416,7 @@ export function ServerModsPage() {
       return lower.endsWith(".mrpack") || lower.endsWith(".zip");
     });
     if (modpackFile && canDropModpack) {
-      useOperationStore.getState().closeDrawer();
+      useOperationStore.getState().closeDetails();
       setDroppedPackFile(modpackFile);
       setIsModpackWizardOpen(true);
       return;
@@ -589,7 +589,7 @@ export function ServerModsPage() {
                       : undefined
                   }
                   onClick={() => {
-                    useOperationStore.getState().closeDrawer();
+                    useOperationStore.getState().closeDetails();
                     setDroppedPackFile(null);
                     setIsModpackWizardOpen(true);
                   }}

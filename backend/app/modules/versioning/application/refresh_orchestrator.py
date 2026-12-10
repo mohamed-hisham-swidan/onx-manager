@@ -12,7 +12,7 @@ This module is the foundation of the seven-step live refresh:
   whose worker thread is always joined before cleanup (``H-6``);
 * previous-tree retention policy parsing and journaled cleanup
   (``D-P25-11``);
-* the 4-step Health Gate, automatic triad rollback (Class A+B fast rename or
+* the 4-step Test Boot, automatic triad rollback (Class A+B fast rename or
   re-export, Class C snapshot restore, Class E backup restore), the
   ``LiveRefreshService`` seven-step refresh, and explicit confirm/unpin.
 
@@ -1097,7 +1097,7 @@ class RefreshOrchestrator:
 
 
 # ----------------------------------------------------------------------
-# Health Gate (4 steps)
+# Test Boot (4 steps)
 # ----------------------------------------------------------------------
 
 
@@ -1258,7 +1258,7 @@ class ManualRuntimeOverride:
     def require_offline(self, run_health_gate: bool) -> None:
         if run_health_gate:
             raise ValidationError(
-                "Disable the Health Gate for emergency offline maintenance", field="run_health_gate"
+                "Disable the Test Boot for emergency offline maintenance", field="run_health_gate"
             )
 
 
@@ -2069,7 +2069,7 @@ def resolve_refresh_boot_timeout(
     *candidates: Any,
     default: float,
 ) -> float:
-    """Pick the Health Gate boot timeout: the largest configured positive value.
+    """Pick the Test Boot boot timeout: the largest configured positive value.
 
     A server may configure ``startup_timeout_seconds`` and/or
     ``health_gate_boot_timeout_seconds``; the live refresh must honor the most
@@ -2982,7 +2982,7 @@ class LiveRefreshService:
             if not health.passed:
                 await _restore_server_metadata_snapshot(repo_sf, segment, prev_server_metadata)
                 if on_log is not None:
-                    await on_log("Health Gate failed; restoring the previous live version...")
+                    await on_log("Test Boot failed; restoring the previous live version...")
                 rolled = await _finish_before_cancelling(
                     self._rollback.rollback(
                         segment,
@@ -3393,12 +3393,12 @@ class LiveRefreshService:
                     await asyncio.to_thread(runtime.stop)
                 reason_text = health.reason or health.failed_step or "unknown"
                 logger.warning(
-                    "Post-rollback Health Gate failed for %s: %s",
+                    "Post-rollback Test Boot failed for %s: %s",
                     segment,
                     reason_text,
                 )
                 raise ConflictError(
-                    f"Health Gate failed after rollback: {reason_text}. "
+                    f"Test Boot failed after rollback: {reason_text}. "
                     "The restored server was left stopped."
                 )
             return result

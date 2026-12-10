@@ -792,7 +792,7 @@ describe("ServerConsole Component", () => {
             status: "IN_PROGRESS",
             progress: 0.3,
             elapsed_ms: 1000,
-            message_key: "Booting server & running 5-check Health Gate",
+            message_key: "Booting server & running 5-check Test Boot",
             safe_to_retry: false,
             context: {},
             started_at: "2026-12-04T10:00:04Z",

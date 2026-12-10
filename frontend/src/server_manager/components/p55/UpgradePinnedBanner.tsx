@@ -39,7 +39,7 @@ const STEP_TITLES: Record<string, string> = {
   BACKUP_AND_MERGE: "Backing up & merging changes",
   STAGE_FILES: "Staging server core & plugins",
   SWAP_LIVE_TREE: "Swapping live tree safely",
-  HEALTH_GATE: "Health Gate",
+  HEALTH_GATE: "Test Boot",
   FINALIZE: "Finalizing",
 };
 
@@ -94,7 +94,7 @@ function describeNonPinnedStatus(
 ): string {
   switch (status) {
     case "applying":
-      return "Applying version change behind backup + Health Gate safeguards…";
+      return "Applying version change behind backup + Test Boot safeguards…";
     case "blocked":
       return "Action needed: compatibility blockers must be resolved before testing or applying.";
     case "awaiting_manual_uploads":
@@ -374,9 +374,6 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
           applied && typeof applied === "object" && "operation_id" in applied
             ? (applied.operation_id as string | null | undefined)
             : null;
-        if (opId) {
-          useOperationStore.getState().openDrawer(opId);
-        }
         await invalidateServerMutationQueries(queryClient, serverId, activeBranch);
         setShowApplyConfirm(false);
         toast(
@@ -589,15 +586,15 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
                 {active.status === "applying" && active.operation_id && (
                   <Button
                     type="button"
-                    data-testid="banner-view-progress-btn"
+                    data-testid="banner-view-details-btn"
                     size="sm"
                     variant="secondary"
                     icon="activity"
                     onClick={() =>
-                      useOperationStore.getState().openDrawer(active.operation_id!)
+                      useOperationStore.getState().openDetails(active.operation_id!)
                     }
                   >
-                    View Progress
+                    View Details
                   </Button>
                 )}
                 {active.upgrade_branch && branchCtx && (

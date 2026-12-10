@@ -179,8 +179,8 @@ export function WebSocketManager() {
     const api = createAuthenticatedApi();
     void (async () => {
       const ids = new Set(Object.keys(useOperationStore.getState().operations));
-      const drawer = useOperationStore.getState().activeDrawerId;
-      if (drawer) ids.add(drawer);
+      const detailsId = useOperationStore.getState().activeDetailsId;
+      if (detailsId) ids.add(detailsId);
       const lists = await Promise.allSettled(
         Array.from(ACTIVE_OPERATION_STATUSES, (status) => api.listOperations({ status }, signal)),
       );

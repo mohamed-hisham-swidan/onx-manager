@@ -447,7 +447,6 @@ function ServerVersioningPageInner() {
         setLocalBranch("main");
         branchCtx?.setBranch("main");
         invalidate();
-        useOperationStore.getState().openDrawer(op.id);
         navigate(`/servers/${serverId}/console`);
       }
 
@@ -609,7 +608,6 @@ function ServerVersioningPageInner() {
         label: shortSha,
         runHealthGate,
       });
-      useOperationStore.getState().openDrawer(res.operation_id);
       return;
     }
     setDeployModalTarget({ open: false, commit: null });
@@ -1261,7 +1259,6 @@ function ServerVersioningPageInner() {
                 kind: "rollback",
                 label: "previous deployment",
               });
-              useOperationStore.getState().openDrawer(res.operation_id);
               return;
             }
             setActionSuccess("Reverted live server to previous deployment.");

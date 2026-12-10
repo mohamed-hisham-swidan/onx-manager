@@ -75,8 +75,8 @@ export function TopBar() {
   const dismissedOperations = useOperationStore((s) => s.dismissedOperations);
   const dismissOperation = useOperationStore((s) => s.dismissOperation);
   const clearFinished = useOperationStore((s) => s.clearFinished);
-  const activeDrawerId = useOperationStore((s) => s.activeDrawerId);
-  const openDrawer = useOperationStore((s) => s.openDrawer);
+  const activeDetailsId = useOperationStore((s) => s.activeDetailsId);
+  const openDetails = useOperationStore((s) => s.openDetails);
 
   const navigate = useNavigate();
   const { isLocalZeroLogin } = useDeploymentProfile();
@@ -194,7 +194,7 @@ export function TopBar() {
 
   const handleSelectOperation = (opId: string) => {
     setInboxOpen(false);
-    openDrawer(opId);
+    openDetails(opId);
   };
 
   return (
@@ -308,7 +308,7 @@ export function TopBar() {
                             <div key={op.id} className="flex items-center gap-1">
                               <button type="button" role="menuitem" onClick={() => handleSelectOperation(op.id)}
                                 className={`flex min-w-0 flex-1 cursor-pointer items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-surface-hover ${
-                                  activeDrawerId === op.id ? "bg-accent-primary/10" : ""
+                                  activeDetailsId === op.id ? "bg-accent-primary/10" : ""
                                 }`}>
                                 <div className="min-w-0">
                                   <div className="truncate text-xs font-semibold text-text-primary">{title}</div>

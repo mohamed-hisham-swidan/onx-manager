@@ -24,7 +24,7 @@ function stopEntry(operationId: string, entry: PollerEntry) {
 /**
  * Reference-counted single poller per operation ID.
  * Ensures at most ONE 1.5s poll loop runs for a given operation even when
- * OperationDrawer, UpgradePinnedBanner, and a wizard are mounted together.
+ * OperationDetailsModal, UpgradePinnedBanner, and a wizard are mounted together.
  */
 export function useOperationPoller(
   operationId: string | null | undefined,

@@ -451,7 +451,7 @@ describe("BackupListPage", () => {
     expect(mockRefetchServers).toHaveBeenCalled();
   });
 
-  it("opens BackupDetailsDrawer showing error_message, checksum, and enabled Delete for stale pinned backups", async () => {
+  it("opens BackupDetailsModal showing error_message, checksum, and enabled Delete for stale pinned backups", async () => {
     const user = userEvent.setup();
     renderPage();
 

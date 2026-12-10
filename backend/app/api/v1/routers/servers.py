@@ -483,8 +483,11 @@ async def get_server_runtime_diagnostics(
     server_id: str,
     query_bus: QueryBus = Depends(get_query_bus),
     _current_user: dict = Depends(require_server_permission("server.{id}.view")),
+    branch: str | None = None,
 ) -> RuntimeDiagnosticsResponse:
-    result = await query_bus.ask(GetServerRuntimeDiagnosticsQuery(server_id=server_id))
+    result = await query_bus.ask(
+        GetServerRuntimeDiagnosticsQuery(server_id=server_id, branch=branch)
+    )
     return RuntimeDiagnosticsResponse(**result.data)
 
 

@@ -590,8 +590,11 @@ export function createApiClient(
       request<{ authorization: string; current: string; tag: string; revision: string; minimum_bytes: number }>(
         "/api/v1/update/preview", { method: "POST", body },
       ),
-    getServerRuntime: (serverId: string) =>
-      request<import("@/server_manager/types").RuntimeDiagnosticsResponse>(`/api/v1/servers/${serverId}/runtime`),
+    getServerRuntime: (serverId: string, branch?: string) =>
+      request<import("@/server_manager/types").RuntimeDiagnosticsResponse>(
+        `/api/v1/servers/${serverId}/runtime`,
+        branch ? { params: { branch } } : undefined,
+      ),
     startServer: (serverId: string) =>
       request<Record<string, unknown>>(`/api/v1/servers/${serverId}/start`, { method: "POST" }),
     stopServer: (serverId: string, reason?: string) =>

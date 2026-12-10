@@ -460,9 +460,9 @@ export function DashboardActivityPanel({
         useOperationStore.getState().setOperation(detail);
       }
     } catch {
-      // If fetch fails, drawer checks cached entry
+      // If fetch fails, the details modal checks the cached entry
     }
-    useOperationStore.getState().openDrawer(operationId);
+    useOperationStore.getState().openDetails(operationId);
   }
 
   const isWsHealthy = connectionState === "connected" && !serverChannelDegraded;

@@ -3010,10 +3010,35 @@ class BranchRuntimeService:
                 except Exception:
                     container_liveness = None
 
+        inspect_info: dict[str, Any] = {}
+        if container_name:
+            with contextlib.suppress(Exception):
+                import json as _json
+
+                from app.modules.server.infrastructure.providers.docker import (
+                    parse_container_runtime_inspect,
+                )
+
+                rc_insp, out_insp = await self.docker_runner(["inspect", container_name])
+                if rc_insp == 0 and out_insp:
+                    parsed_insp = _json.loads(str(out_insp).strip())
+                    if isinstance(parsed_insp, list) and parsed_insp:
+                        parsed_insp = parsed_insp[0]
+                    if isinstance(parsed_insp, dict):
+                        inspect_info = parse_container_runtime_inspect(parsed_insp)
+
         return {
             "server_id": server_id,
             "branch_name": branch_name,
             "runtime_status": status,
+            "pid": inspect_info.get("pid"),
+            "internal_ip": inspect_info.get("internal_ip") or None,
+            "container_id": inspect_info.get("container_id")
+            or getattr(runtime, "container_id", None),
+            "java_version": inspect_info.get("java_version"),
+            "uptime_seconds": float(inspect_info.get("uptime_seconds") or 0.0),
+            "restart_count": int(inspect_info.get("restart_count") or 0),
+            "started_at": inspect_info.get("started_at"),
             "container_provisioned": container_provisioned,
             "container_name": container_name,
             "runtime_id": (

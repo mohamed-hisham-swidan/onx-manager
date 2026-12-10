@@ -1,5 +1,5 @@
 /**
- * Shared topmost-layer registry for Modal, ConfirmDialog, and OperationDrawer.
+ * Shared topmost-layer registry for Modal, ConfirmDialog, and OperationDetailsModal.
  *
  * Ensures:
  * - Escape is handled ONLY by the topmost layer (if non-dismissible/pending,

@@ -2,7 +2,6 @@ import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Icon } from "@/components/ui/Icon";
 import { useAuthPermissions } from "@/hooks/useAuthPermissions";
-import { useOperationStore } from "@/operations/stores/operationStore";
 import { queryKeys } from "@/services/queryClient";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import {
@@ -64,16 +63,13 @@ export function LiveSyncBanner({ serverId, serverRunning = false }: LiveSyncBann
     targetCommitSha: string,
     runHealthGate: boolean,
   ) => {
-    const res = await mutations.refreshServer.mutateAsync({
+    await mutations.refreshServer.mutateAsync({
       edit_selection: selection,
       background: true,
       run_health_gate: runHealthGate,
       target_main_sha: targetCommitSha,
     });
     setDeployOpen(false);
-    if (res?.operation_id) {
-      useOperationStore.getState().openDrawer(res.operation_id);
-    }
     void queryClient.invalidateQueries({
       queryKey: queryKeys.versioning.refresh(serverId),
     });

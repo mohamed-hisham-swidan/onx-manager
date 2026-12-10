@@ -1,7 +1,7 @@
 # ruff: noqa: ARG002
 """Regression tests for transparent, accurate Rollback / Restore-to-Live.
 
-Covers: Health Gate boot-timeout resolution, cross-version cleanup, the last
+Covers: Test Boot boot-timeout resolution, cross-version cleanup, the last
 truly deployed journal / ``live_commit_sha``, tracked background Operation
 steps (local CAS/LEC verification, FAILED on rolled-back health gate), and the
 manual rollback metadata + ref synchronisation.
@@ -398,7 +398,7 @@ class TestTrackedRefreshPipeline:
         assert ops.skipped_steps == ["HEALTH_GATE"]
         assert "FINALIZE" in ops.completed_steps
         assert ops.op_status == "COMPLETED"
-        assert any("Health Gate skipped by user" in m for m in ops.logs)
+        assert any("Test Boot skipped by user" in m for m in ops.logs)
 
     async def test_tracked_rollback_steps(self) -> None:
         ops = _FakeOpService()
@@ -811,7 +811,7 @@ class TestRollbackFullSync:
         rolled = await service.rollback(SERVER_ID, done.journal.journal_id, reason="undo")
 
         assert rolled.journal.phase == "ROLLED_BACK"
-        # Default rollback leaves the restored server stopped; no Health Gate boot.
+        # Default rollback leaves the restored server stopped; no Test Boot boot.
         assert runtime.events == ["stop"]
         assert resets == [(SERVER_ID, old_sha)]
         head = _git("--git-dir", str(env.layout.repo_dir(SERVER_ID) / "repo.git"),

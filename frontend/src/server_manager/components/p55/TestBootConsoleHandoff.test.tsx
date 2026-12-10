@@ -115,7 +115,7 @@ function makeHealthGateOp(opId: string) {
         status: "IN_PROGRESS",
         progress: 0.4,
         elapsed_ms: 4000,
-        message_key: "Booting server & running 5-check Health Gate",
+        message_key: "Booting server & running 5-check Test Boot",
         safe_to_retry: false,
         context: {},
         started_at: "2026-12-04T10:00:05Z",
@@ -131,7 +131,7 @@ function LocationProbe() {
   return <div data-testid="location-probe">{`${loc.pathname}${loc.search}`}</div>;
 }
 
-describe("SafeUpgradeWizardModal — HEALTH_GATE auto-navigation & OperationDrawer dock", () => {
+describe("SafeUpgradeWizardModal — Test Boot auto-navigation without auto-opening details", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useOperationStore.getState().reset();
@@ -140,7 +140,7 @@ describe("SafeUpgradeWizardModal — HEALTH_GATE auto-navigation & OperationDraw
     mockApi.getServerBranches.mockResolvedValue([]);
   });
 
-  it("auto-opens OperationDrawer, closes wizard, and navigates to Console once per op in Simple mode", async () => {
+  it("closes wizard and navigates to Console once per op in Simple mode without auto-opening details", async () => {
     const onClose = vi.fn();
     const active = makeApplyingUpgrade("simple");
     mockApi.listServerUpgrades.mockResolvedValue({
@@ -182,7 +182,7 @@ describe("SafeUpgradeWizardModal — HEALTH_GATE auto-navigation & OperationDraw
     );
 
     await waitFor(() => {
-      expect(useOperationStore.getState().activeDrawerId).toBe("op-simple-hg");
+      expect(useOperationStore.getState().activeDetailsId).toBeNull();
       expect(onClose).toHaveBeenCalledTimes(1);
       expect(screen.getByTestId("location-probe")).toHaveTextContent(
         "/servers/srv-hg/console",
@@ -199,7 +199,7 @@ describe("SafeUpgradeWizardModal — HEALTH_GATE auto-navigation & OperationDraw
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("switches to main, opens OperationDrawer, closes wizard, and navigates to Console in Advanced main upgrade", async () => {
+  it("switches to main, closes wizard, and navigates to Console in Advanced main upgrade without auto-opening details", async () => {
     const onClose = vi.fn();
     const setBranch = vi.fn();
     const active = makeApplyingUpgrade("advanced");
@@ -252,7 +252,7 @@ describe("SafeUpgradeWizardModal — HEALTH_GATE auto-navigation & OperationDraw
 
     await waitFor(() => {
       expect(setBranch).toHaveBeenCalledWith("main");
-      expect(useOperationStore.getState().activeDrawerId).toBe("op-advanced-hg");
+      expect(useOperationStore.getState().activeDetailsId).toBeNull();
       expect(onClose).toHaveBeenCalledTimes(1);
       expect(screen.getByTestId("location-probe")).toHaveTextContent(
         "/servers/srv-hg/console",
@@ -260,7 +260,7 @@ describe("SafeUpgradeWizardModal — HEALTH_GATE auto-navigation & OperationDraw
     });
   });
 
-  it("switches to spawned staging branch and navigates to branch Console with OperationDrawer when HEALTH_GATE starts for online non-main upgrade", async () => {
+  it("switches to spawned staging branch and navigates to branch Console without auto-opening details when Test Boot starts for online non-main upgrade", async () => {
     const onClose = vi.fn();
     const setBranch = vi.fn();
     const active: ServerUpgradeResponse = {
@@ -331,7 +331,7 @@ describe("SafeUpgradeWizardModal — HEALTH_GATE auto-navigation & OperationDraw
 
     await waitFor(() => {
       expect(setBranch).toHaveBeenCalledWith("upgrade-1.21.4");
-      expect(useOperationStore.getState().activeDrawerId).toBe("op-online-branch-hg");
+      expect(useOperationStore.getState().activeDetailsId).toBeNull();
       expect(onClose).toHaveBeenCalledTimes(1);
       expect(screen.getByTestId("location-probe")).toHaveTextContent(
         "/servers/srv-hg/console?branch=upgrade-1.21.4",

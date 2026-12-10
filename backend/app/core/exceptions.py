@@ -1603,7 +1603,7 @@ class LecMissingError(ConflictError):
 
 
 class HealthGateFailedError(MCSError):
-    """The 4-step upgrade Health Gate failed."""
+    """The 4-step upgrade Test Boot failed."""
 
     code = "HEALTH_GATE_FAILED"
     http_status = 502

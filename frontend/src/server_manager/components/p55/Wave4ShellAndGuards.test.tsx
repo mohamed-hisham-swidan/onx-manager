@@ -338,9 +338,9 @@ describe("Wave 4 — RBAC, Operation Hydration, Server Lock, Full-Area Drop & Co
       const startBtn = screen.getByRole("button", { name: /^Start$/i });
       expect(startBtn).toBeDisabled();
 
-      // Clicking pill opens OperationDrawer for that op
+      // Clicking pill opens OperationDetailsModal for that op
       await user.click(pill);
-      expect(useOperationStore.getState().activeDrawerId).toBe("op-hydrate-1");
+      expect(useOperationStore.getState().activeDetailsId).toBe("op-hydrate-1");
     });
   });
 

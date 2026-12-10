@@ -21,7 +21,7 @@ import { LoaderBadge } from "@/components/ui/LoaderBadge";
 import { Chip } from "@/components/ui/Chip";
 import { Button } from "@/components/ui/Button";
 import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
-import { OperationDrawer } from "@/operations/components/OperationDrawer";
+import { OperationDetailsModal } from "@/operations/components/OperationDetailsModal";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import {
   isOperationActiveStatus,
@@ -276,9 +276,9 @@ export function ServerShell() {
   const navigate = useNavigate();
   const sidebarOpen = useUIStore((s) => s.sidebarOpen);
   const setMobileSidebarOpen = useUIStore((s) => s.setMobileSidebarOpen);
-  const activeDrawerId = useOperationStore((s) => s.activeDrawerId);
-  const closeDrawer = useOperationStore((s) => s.closeDrawer);
-  const openDrawer = useOperationStore((s) => s.openDrawer);
+  const activeDetailsId = useOperationStore((s) => s.activeDetailsId);
+  const closeDetails = useOperationStore((s) => s.closeDetails);
+  const openDetails = useOperationStore((s) => s.openDetails);
   const setOperation = useOperationStore((s) => s.setOperation);
   const location = useLocation();
   const { copy } = useClipboard();
@@ -342,7 +342,7 @@ export function ServerShell() {
     return () => unsubscribeChannels([channel]);
   }, [serverId]);
 
-  // Hydrate active server operations on mount / server switch so F5 reload restores TopBar, lock, and Drawer.
+  // Hydrate active server operations on mount / server switch so F5 reload restores TopBar, lock, and operation details.
   useEffect(() => {
     if (!serverId || typeof api.listOperations !== "function") return;
     let cancelled = false;
@@ -404,7 +404,7 @@ export function ServerShell() {
     lockLabel: activeLockLabel,
   } = useServerActiveOperation(serverId);
 
-  // Single shared poller keeps hydrated active lifecycle ops fresh even when drawer is closed.
+  // Single shared poller keeps hydrated active lifecycle ops fresh even when the details modal is closed.
   useOperationPoller(activeLifecycleOp?.id, Boolean(activeLifecycleOp));
 
   const branchStartMutation = useMutation({
@@ -710,7 +710,7 @@ export function ServerShell() {
             ? selectedBranch
             : undefined;
       const branchParam = opBranch ? `&branch=${encodeURIComponent(opBranch)}` : "";
-      closeDrawer();
+      closeDetails();
       if (op.type === "SERVER_UPGRADE") {
         navigate(
           `/servers/${op.target_id}/settings?tab=lifecycle&action=change-version${branchParam}`,
@@ -721,7 +721,7 @@ export function ServerShell() {
         );
       }
     },
-    [closeDrawer, isNonMainBranch, navigate, selectedBranch],
+    [closeDetails, isNonMainBranch, navigate, selectedBranch],
   );
 
   return (
@@ -985,7 +985,7 @@ export function ServerShell() {
                   <button
                     type="button"
                     data-testid="server-active-op-pill"
-                    onClick={() => openDrawer(activeLifecycleOp.id)}
+                    onClick={() => openDetails(activeLifecycleOp.id)}
                     title="View active operation progress"
                     className="inline-flex items-center gap-1.5 rounded-lg border border-accent-primary/40 bg-accent-primary/10 px-2.5 py-1.5 text-xs font-semibold text-accent-primary hover:bg-accent-primary/15 transition-colors cursor-pointer"
                   >
@@ -1163,10 +1163,10 @@ export function ServerShell() {
         </div>
       </main>
 
-      {activeDrawerId && (
-        <OperationDrawer
-          operationId={activeDrawerId}
-          onClose={closeDrawer}
+      {activeDetailsId && (
+        <OperationDetailsModal
+          operationId={activeDetailsId}
+          onClose={closeDetails}
           onRetry={canWriteServer ? handleRetryOperation : undefined}
         />
       )}

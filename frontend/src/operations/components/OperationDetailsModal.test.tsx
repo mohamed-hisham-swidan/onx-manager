@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
-import { OperationDrawer } from "./OperationDrawer";
+import { OperationDetailsModal } from "./OperationDetailsModal";
 import { useOperationStore } from "../stores/operationStore";
 import { queryClient } from "@/services/queryClient";
 import type { OperationDetail } from "../types";
@@ -15,9 +15,9 @@ vi.mock("@/services/api", () => ({
   createAuthenticatedApi: () => mockApi,
 }));
 
-describe("OperationDrawer", () => {
+describe("OperationDetailsModal", () => {
   const mockOp: OperationDetail = {
-    id: "op-drawer-1",
+    id: "op-1",
     type: "BACKUP_RESTORE",
     target_type: "server",
     target_id: "srv-alpha",
@@ -59,7 +59,7 @@ describe("OperationDrawer", () => {
     mockApi.cancelOperation.mockResolvedValue({ ...mockOp, status: "CANCEL_REQUESTED" });
     useOperationStore.setState({
       operations: { [mockOp.id]: mockOp },
-      activeDrawerId: mockOp.id,
+      activeDetailsId: mockOp.id,
       logs: {
         [mockOp.id]: [{ level: "info", line: "Unpacking archive...", timestamp: 1727438400 }],
       },
@@ -72,10 +72,14 @@ describe("OperationDrawer", () => {
     vi.useRealTimers();
   });
 
-  it("renders operation drawer with title, status badge, and target", () => {
-    render(<OperationDrawer operationId="op-drawer-1" />);
+  it("renders a centered details modal with title, status badge, and target", () => {
+    render(<OperationDetailsModal operationId="op-1" />);
 
-    expect(screen.getByTestId("operation-drawer")).toBeInTheDocument();
+    expect(screen.getByTestId("operation-details-modal")).toBeInTheDocument();
+    expect(screen.queryByTestId("operation-drawer")).not.toBeInTheDocument();
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.className).not.toContain("lg:right-4");
+    expect(dialog.className).not.toContain("w-[460px]");
     expect(screen.getByText("BACKUP_RESTORE")).toBeInTheDocument();
     expect(screen.getByTestId("operation-status-badge")).toHaveTextContent("RUNNING");
     expect(screen.getByText("server:srv-alpha")).toBeInTheDocument();
@@ -86,7 +90,7 @@ describe("OperationDrawer", () => {
   it.each([false, true])("reports a failed load and retries by GET with cached state=%s", async (known) => {
     if (!known) useOperationStore.getState().reset();
     mockApi.getOperation.mockRejectedValue(new Error("Offline"));
-    render(<OperationDrawer operationId={mockOp.id} />);
+    render(<OperationDetailsModal operationId={mockOp.id} />);
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
       known ? /showing last known operation state/i : /could not load operation state/i,
@@ -104,13 +108,13 @@ describe("OperationDrawer", () => {
 
   it("invokes onCancel when Cancel Operation button is clicked", async () => {
     const handleCancel = vi.fn().mockResolvedValue(undefined);
-    render(<OperationDrawer operationId="op-drawer-1" onCancel={handleCancel} />);
+    render(<OperationDetailsModal operationId="op-1" onCancel={handleCancel} />);
 
     const cancelBtn = screen.getByTestId("operation-cancel-button");
     expect(screen.queryByRole("button", { name: "Dismiss operation" })).not.toBeInTheDocument();
     expect(cancelBtn).toBeInTheDocument();
     fireEvent.click(cancelBtn);
-    expect(handleCancel).toHaveBeenCalledWith("op-drawer-1");
+    expect(handleCancel).toHaveBeenCalledWith("op-1");
   });
 
   it("retries the same staged pack with its saved options and supersedes the failed attempt", async () => {
@@ -123,29 +127,23 @@ describe("OperationDrawer", () => {
     };
     useOperationStore.getState().setOperation(failed);
     mockApi.installModpack.mockResolvedValue({ operation_id: "replacement" });
-    render(<OperationDrawer operationId={failed.id} onRetry={vi.fn()} />);
+    render(<OperationDetailsModal operationId={failed.id} onRetry={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Retry Operation" }));
-    await waitFor(() => expect(useOperationStore.getState().activeDrawerId).toBe("replacement"));
+    await waitFor(() => expect(useOperationStore.getState().activeDetailsId).toBe("replacement"));
     expect(mockApi.installModpack).toHaveBeenCalledWith("srv-alpha", {
       staged_pack_id: "pack-1", branch: "modpack", excluded_paths: ["mods/a.jar"], async_mode: true,
     });
     expect(useOperationStore.getState().dismissedOperations.has(failed.id)).toBe(true);
   });
 
-  it("invokes onClose and closes drawer on close button click", () => {
+  it("invokes onClose and closes the modal on close button click", () => {
     const handleClose = vi.fn();
-    render(<OperationDrawer operationId="op-drawer-1" onClose={handleClose} />);
+    render(<OperationDetailsModal operationId="op-1" onClose={handleClose} />);
 
-    const drawer = screen.getByTestId("operation-drawer");
-    expect(drawer.className).toContain("lg:w-[460px]");
-    expect(drawer.className).toContain("lg:right-4");
-    expect(drawer.className).toContain("lg:h-fit");
-
-    const closeBtn = screen.getByTestId("operation-drawer-close");
-    expect(closeBtn).toHaveTextContent("Hide");
+    const closeBtn = screen.getByRole("button", { name: "Close operation details" });
     fireEvent.click(closeBtn);
     expect(handleClose).toHaveBeenCalledTimes(1);
-    expect(useOperationStore.getState().activeDrawerId).toBeNull();
+    expect(useOperationStore.getState().activeDetailsId).toBeNull();
   });
 
   it("polls GET /operations/{id} every 1.5s while RUNNING, hydrates logs, and invalidates caches on completion", async () => {
@@ -196,12 +194,12 @@ describe("OperationDrawer", () => {
 
     useOperationStore.setState({
       operations: {},
-      activeDrawerId: "op-poll-1",
+      activeDetailsId: "op-poll-1",
       logs: {},
       gapDetectedOperations: {},
     });
 
-    render(<OperationDrawer operationId="op-poll-1" />);
+    render(<OperationDetailsModal operationId="op-poll-1" />);
 
     await act(async () => {
       await Promise.resolve();
@@ -223,40 +221,31 @@ describe("OperationDrawer", () => {
   });
 
   it("falls back to api.cancelOperation when onCancel prop is omitted", async () => {
-    render(<OperationDrawer operationId="op-drawer-1" />);
+    render(<OperationDetailsModal operationId="op-1" />);
     const cancelBtn = screen.getByTestId("operation-cancel-button");
     fireEvent.click(cancelBtn);
     await waitFor(() => {
-      expect(mockApi.cancelOperation).toHaveBeenCalledWith("op-drawer-1");
+      expect(mockApi.cancelOperation).toHaveBeenCalledWith("op-1");
     });
   });
 
-  it("traps and restores focus on mobile backdrop overlay and respects topmost Escape", () => {
-    const originalMatchMedia = window.matchMedia;
-    Object.defineProperty(window, "matchMedia", {
-      writable: true,
-      value: vi.fn().mockImplementation((query: string) => ({
-        matches: query === "(max-width: 1023px)",
-        media: query,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-      })),
-    });
-
+  it("traps and restores focus and respects Escape in the centered modal", async () => {
     const opener = document.createElement("button");
     opener.textContent = "Open Operations";
     document.body.appendChild(opener);
     opener.focus();
 
     const onClose = vi.fn();
-    const { unmount } = render(<OperationDrawer operationId="op-drawer-1" onClose={onClose} />);
+    const { unmount } = render(<OperationDetailsModal operationId="op-1" onClose={onClose} />);
 
-    const drawer = screen.getByRole("dialog", { name: "Operation Progress" });
-    expect(drawer).toHaveAttribute("aria-modal", "true");
-    expect(drawer.contains(document.activeElement)).toBe(true);
+    await waitFor(() => {
+      const dialog = screen.getByRole("dialog");
+      expect(dialog).toHaveAttribute("aria-modal", "true");
+      expect(dialog.contains(document.activeElement)).toBe(true);
+    });
     expect(document.body.style.overflow).toBe("hidden");
 
-    const closeBtn = screen.getByTestId("operation-drawer-close");
+    const closeBtn = screen.getByRole("button", { name: "Close operation details" });
     const cancelBtn = screen.getByTestId("operation-cancel-button");
     cancelBtn.focus();
     fireEvent.keyDown(window, { key: "Tab", shiftKey: false });
@@ -270,9 +259,5 @@ describe("OperationDrawer", () => {
     expect(document.body.style.overflow).toBe("");
 
     document.body.removeChild(opener);
-    Object.defineProperty(window, "matchMedia", {
-      writable: true,
-      value: originalMatchMedia,
-    });
   });
 });

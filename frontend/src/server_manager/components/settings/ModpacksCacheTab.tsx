@@ -370,9 +370,9 @@ function LoaderCacheCard({ canWrite }: { canWrite: boolean }) {
               size="xs"
               variant="outline"
               icon="activity"
-              onClick={() => useOperationStore.getState().openDrawer(lastPrewarmOpId)}
+              onClick={() => useOperationStore.getState().openDetails(lastPrewarmOpId)}
             >
-              Open Operation Drawer
+              View Details
             </Button>
           )}
         </div>

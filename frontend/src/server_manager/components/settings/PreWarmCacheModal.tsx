@@ -6,7 +6,6 @@ import { Banner } from "@/components/ui/Banner";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { toast } from "@/stores/toastStore";
-import { useOperationStore } from "@/operations/stores/operationStore";
 import type { LecPrewarmResponse, P55LoaderId } from "@/server_manager/types";
 
 const LOADERS: { id: P55LoaderId; label: string }[] = [
@@ -76,9 +75,6 @@ export function PreWarmCacheModal({ open, onClose, onSuccess }: PreWarmCacheModa
           ? `Queued background download for ${result.lec_key}.`
           : `Cached ${result.file_count} files for ${result.lec_key}.`,
       );
-      if (result.operation_id && asyncMode) {
-        useOperationStore.getState().openDrawer(result.operation_id);
-      }
       onSuccess?.(result);
       onClose();
     } catch (err) {

@@ -328,10 +328,10 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
       "/servers/srv-wave2/settings?tab=lifecycle",
     );
 
-    // Once HEALTH_GATE becomes active on next poll, auto-navigates to branch console + docks drawer
+    // Once HEALTH_GATE becomes active on next poll, auto-navigates to branch console without auto-opening details
     await waitFor(
       () => {
-        expect(useOperationStore.getState().activeDrawerId).toBe("op-branch-feat-1");
+        expect(useOperationStore.getState().activeDetailsId).toBeNull();
         expect(onClose).toHaveBeenCalledTimes(1);
         expect(screen.getByTestId("location-probe")).toHaveTextContent(
           "/servers/srv-wave2/console?branch=feat",
@@ -428,7 +428,7 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
     expect(mockApi.destroyBranchRun).not.toHaveBeenCalled();
   });
 
-  it("defaults non-main branch Health Gate checkbox to checked and sends run_health_gate: false when unchecked", async () => {
+  it("defaults non-main branch Test Boot checkbox to checked and sends run_health_gate: false when unchecked", async () => {
     const user = userEvent.setup();
     mockApi.planServerUpgrade.mockResolvedValue({
       ...UPGRADE_BASE,
@@ -479,7 +479,7 @@ describe("Track B — Branch-Aware Upgrade Policy UI", () => {
     await user.type(mcInput, "1.21.4");
     await user.click(screen.getByTestId("plan-upgrade-btn"));
 
-    // Open collapsed Advanced Options on Step 2 and disable Health Gate
+    // Open collapsed Advanced Options on Step 2 and disable Test Boot
     await user.click(await screen.findByTestId("upgrade-step2-advanced-options-toggle"));
     const checkbox = await screen.findByTestId("upgrade-run-health-gate-toggle");
     expect(checkbox).toBeChecked();

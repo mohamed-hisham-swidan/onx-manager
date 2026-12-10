@@ -16,6 +16,7 @@ from app.modules.shared.value_objects import ServerId
 
 class GetServerRuntimeDiagnosticsQuery(Query):
     server_id: str
+    branch: str | None = None
 
 
 class RuntimeDiagnosticsReadModel:
@@ -51,27 +52,123 @@ class GetServerRuntimeDiagnosticsHandler(QueryHandler[GetServerRuntimeDiagnostic
         if server.properties:
             port = server.properties.port.value if hasattr(server.properties, "port") else 25565
 
-        handle: ServerHandle | None = None
-        if external_id:
-            handle = ServerHandle(
-                provider=provider_type,
-                server_id=query.server_id,
-                external_id=external_id,
-            )
+        branch_rcon_port: int | None = None
+        branch_started_at: float | None = None
+        branch_pid: int | None = None
+        branch_name = (query.branch or "").strip()
+        if branch_name and branch_name != "main":
+            provider_type = "docker"
+            provider = provider_factory.get(provider_type)
+            with contextlib.suppress(Exception):
+                from sqlalchemy import select
+
+                from app.modules.versioning.infrastructure.branch_runtime_service import (
+                    build_branch_container_name,
+                )
+                from app.modules.versioning.infrastructure.models import (
+                    ServerBranchModel,
+                    ServerRuntimeModel,
+                )
+
+                async with database.session_factory() as branch_session:
+                    runtime_res = await branch_session.execute(
+                        select(ServerRuntimeModel)
+                        .where(
+                            ServerRuntimeModel.server_id == query.server_id,
+                            ServerRuntimeModel.branch_name == branch_name,
+                        )
+                        .order_by(ServerRuntimeModel.started_at.desc())
+                    )
+                    branch_runtime = None
+                    for candidate in runtime_res.scalars().all():
+                        if str(getattr(candidate, "status", "")).lower() in (
+                            "starting",
+                            "running",
+                        ):
+                            branch_runtime = candidate
+                            break
+                    if branch_runtime is None:
+                        branch_res = await branch_session.execute(
+                            select(ServerBranchModel).where(
+                                ServerBranchModel.server_id == query.server_id,
+                                ServerBranchModel.name == branch_name,
+                            )
+                        )
+                        branch_row = branch_res.scalars().first()
+                        if branch_row is not None and branch_row.active_runtime_id:
+                            branch_runtime = await branch_session.get(
+                                ServerRuntimeModel, branch_row.active_runtime_id
+                            )
+                    if branch_runtime is not None:
+                        external_id = build_branch_container_name(
+                            query.server_id, branch_name, str(branch_runtime.id)
+                        )
+                        runtime_handle = external_id
+                        branch_pid = getattr(branch_runtime, "pid", None)
+                        started = getattr(branch_runtime, "started_at", None)
+                        if started is not None:
+                            with contextlib.suppress(Exception):
+                                branch_started_at = float(started.timestamp())
+                        port_set = getattr(branch_runtime, "port_set_json", None)
+                        if isinstance(port_set, dict):
+                            if port_set.get("game_port"):
+                                port = int(port_set["game_port"])
+                            if port_set.get("rcon_port"):
+                                branch_rcon_port = int(port_set["rcon_port"])
+                    else:
+                        branch_res = await branch_session.execute(
+                            select(ServerBranchModel).where(
+                                ServerBranchModel.server_id == query.server_id,
+                                ServerBranchModel.name == branch_name,
+                            )
+                        )
+                        branch_row = branch_res.scalars().first()
+                        port_set = (
+                            getattr(branch_row, "port_set_json", None) if branch_row else None
+                        )
+                        if isinstance(port_set, dict):
+                            if port_set.get("game_port"):
+                                port = int(port_set["game_port"])
+                            if port_set.get("rcon_port"):
+                                branch_rcon_port = int(port_set["rcon_port"])
+
+        handle = ServerHandle(
+            provider=provider_type,
+            server_id=query.server_id,
+            external_id=external_id or f"onx-{query.server_id}",
+        )
 
         alive = False
-        pid = server.runtime.pid if server.runtime else None
+        pid = branch_pid or (server.runtime.pid if server.runtime else None)
         provider_status = None
+        container_info: dict = {}
 
-        if handle:
-            try:
-                provider_status = (await provider.status(handle)).value
-                alive = provider_status == "running"
-                if alive:
+        try:
+            provider_status = (await provider.status(handle)).value
+            alive = provider_status == "running"
+        except Exception:
+            provider_status = "error"
+
+        try:
+            container_info = await provider.get_container_runtime_info(handle) or {}
+        except Exception:
+            container_info = {}
+
+        if container_info:
+            if container_info.get("running"):
+                alive = True
+                provider_status = provider_status or "running"
+            if container_info.get("pid"):
+                pid = container_info["pid"]
+            elif alive:
+                try:
                     pid_obj = await provider.get_runtime_pid(handle)
                     pid = pid_obj or pid
-            except Exception:
-                provider_status = "error"
+                except Exception:
+                    pass
+            if not container_info.get("running"):
+                alive = False
+                pid = None
 
         jvm_command = None
         if pid and alive:
@@ -125,7 +222,11 @@ class GetServerRuntimeDiagnosticsHandler(QueryHandler[GetServerRuntimeDiagnostic
         except Exception:
             pass
 
-        if supervisor and supervisor.is_running:
+        if container_info.get("running") and container_info.get("uptime_seconds"):
+            uptime = float(container_info["uptime_seconds"])
+        elif alive and branch_started_at:
+            uptime = max(0.0, time.time() - branch_started_at)
+        elif supervisor and supervisor.is_running:
             uptime = supervisor.uptime
         elif (
             server.runtime
@@ -142,6 +243,17 @@ class GetServerRuntimeDiagnosticsHandler(QueryHandler[GetServerRuntimeDiagnostic
         else:
             uptime = 0.0
 
+        java_version = container_info.get("java_version")
+        if not java_version and provider_type == "docker":
+            with contextlib.suppress(Exception):
+                from app.modules.versioning.infrastructure.java_floor import (
+                    resolve_java_floor_from_mc_version,
+                )
+
+                java_version = str(
+                    resolve_java_floor_from_mc_version(str(server.minecraft_version))
+                )
+
         diag_data = {
             "server_id": query.server_id,
             "server_name": server_name,
@@ -156,7 +268,11 @@ class GetServerRuntimeDiagnosticsHandler(QueryHandler[GetServerRuntimeDiagnostic
             "startup_duration_seconds": supervisor.start_duration
             if (supervisor and supervisor.is_running)
             else None,
-            "restart_count": server.runtime.restart_count if server.runtime else 0,
+            "restart_count": (
+                int(container_info["restart_count"])
+                if container_info.get("restart_count") is not None
+                else (server.runtime.restart_count if server.runtime else 0)
+            ),
             "failure_code": None,
             "failure_reason": None,
             "last_logs": None,
@@ -170,6 +286,13 @@ class GetServerRuntimeDiagnosticsHandler(QueryHandler[GetServerRuntimeDiagnostic
             "port_owner": port_owner,
             "tmux_session": runtime_handle,
             "jvm_command": jvm_command,
+            "internal_ip": container_info.get("internal_ip") or None,
+            "container_id": container_info.get("container_id"),
+            "container_name": container_info.get("container_name") or runtime_handle,
+            "java_version": java_version,
+            "rcon_port": container_info.get("rcon_port") or branch_rcon_port,
+            "started_at": container_info.get("started_at") or branch_started_at,
+            "image": container_info.get("image"),
             "owner_conflicts": owner_conflicts,
             "validation_chain": validation_chain,
         }

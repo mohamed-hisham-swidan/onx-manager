@@ -168,6 +168,10 @@ class ServerProvider(ABC):
     async def get_runtime_pid(self, handle: ServerHandle) -> int | None:
         return None
 
+    async def get_container_runtime_info(self, handle: ServerHandle) -> dict[str, Any]:
+        _ = handle
+        return {}
+
     async def get_address(self, handle: ServerHandle) -> str | None:
         _ = handle
         return None

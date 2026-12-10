@@ -42,7 +42,7 @@ describe("operationStore", () => {
   beforeEach(() => {
     useOperationStore.setState({
       operations: {},
-      activeDrawerId: null,
+      activeDetailsId: null,
       logs: {},
       gapDetectedOperations: {},
     });
@@ -50,11 +50,11 @@ describe("operationStore", () => {
 
   it("opens and closes the active drawer", () => {
     const store = useOperationStore.getState();
-    store.openDrawer("op-123");
-    expect(useOperationStore.getState().activeDrawerId).toBe("op-123");
+    store.openDetails("op-123");
+    expect(useOperationStore.getState().activeDetailsId).toBe("op-123");
 
-    store.closeDrawer();
-    expect(useOperationStore.getState().activeDrawerId).toBeNull();
+    store.closeDetails();
+    expect(useOperationStore.getState().activeDetailsId).toBeNull();
   });
 
   it("stores and removes an operation", () => {

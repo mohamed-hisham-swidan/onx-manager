@@ -16,7 +16,6 @@ export interface ModalProps {
   children: React.ReactNode;
   footer?: React.ReactNode;
   size?: "sm" | "md" | "lg" | "xl" | "2xl" | "full";
-  variant?: "modal" | "drawer";
   padded?: boolean;
   showCloseButton?: boolean;
   closeOnBackdrop?: boolean;
@@ -46,7 +45,6 @@ export const Modal: React.FC<ModalProps> = ({
   children,
   footer,
   size = "md",
-  variant = "modal",
   padded = true,
   showCloseButton = true,
   closeOnBackdrop = true,
@@ -129,17 +127,10 @@ export const Modal: React.FC<ModalProps> = ({
     : undefined;
   const computedAriaLabelledBy = !computedAriaLabel && title ? titleId : undefined;
 
-  const isDrawer = variant === "drawer";
   const canDismissBackdrop = closeOnBackdrop && !disableClose;
 
   return (
-    <div
-      className={
-        isDrawer
-          ? "fixed inset-0 z-50 flex justify-end"
-          : "fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4"
-      }
-    >
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4">
       {/* Backdrop */}
       <div
         className="fixed inset-0 bg-surface-overlay backdrop-blur-xs transition-opacity"
@@ -155,11 +146,7 @@ export const Modal: React.FC<ModalProps> = ({
         aria-label={computedAriaLabel}
         aria-labelledby={computedAriaLabelledBy}
         tabIndex={-1}
-        className={
-          isDrawer
-            ? `relative z-10 flex h-full w-full ${sizeClasses[size]} flex-col overflow-hidden border-l border-border-subtle bg-surface-card text-text-primary shadow-2xl transition-all ${className}`
-            : `relative z-10 flex w-full ${sizeClasses[size]} max-h-[calc(100vh-2rem)] max-h-[calc(100dvh-2rem)] flex-col overflow-hidden rounded-xl border border-border-subtle bg-surface-card text-text-primary shadow-2xl transition-all ${className}`
-        }
+        className={`relative z-10 flex w-full ${sizeClasses[size]} max-h-[calc(100vh-2rem)] max-h-[calc(100dvh-2rem)] flex-col overflow-hidden rounded-xl border border-border-subtle bg-surface-card text-text-primary shadow-2xl transition-all ${className}`}
       >
         {(title || description || showCloseButton) && (
           <div
