@@ -335,7 +335,7 @@ describe("Upgrade & Modpack Settings Card", () => {
     renderWithProviders(<ServerP55SettingsCard serverId="srv-p55" />);
 
     const timeout = (await screen.findByLabelText(
-      "Health Gate Boot Timeout",
+      "Test Boot Timeout",
     )) as HTMLInputElement;
     expect(timeout.value).toBe("300");
     // Default hosts sit inside a collapsed disclosure by default

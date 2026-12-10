@@ -72,6 +72,7 @@ from app.core.exceptions import (
     InvalidJarError,
     LecMissingError,
     ManualDownloadRequiredError,
+    MCSError,
     ModpackFormatError,
     NotFoundError,
     ServerModeVersioningDisabledError,
@@ -372,6 +373,13 @@ async def _run_disk_step[T](work: Callable[[Callable[[], None]], T]) -> T:
         raise
 
 
+def _user_facing_failure_message(exc: BaseException) -> str:
+    """Message safe to show in the UI; unexpected errors stay in the logs."""
+    if isinstance(exc, MCSError):
+        return str(exc)[:512] or "The operation failed."
+    return "The operation failed unexpectedly. Check the server logs for details."
+
+
 async def _run_upgrade_worker[T](
     op_service: OperationService,
     op: Operation,
@@ -389,9 +397,16 @@ async def _run_upgrade_worker[T](
             await op_service.handle_cancelled_error(op.id)
             raise
         except Exception as exc:
+            logger.exception(
+                "Upgrade worker failed: operation_id=%s error_type=%s",
+                op.id,
+                type(exc).__name__,
+            )
             with contextlib.suppress(OperationTerminalConflictError):
                 await op_service.fail_operation(
-                    op.id, str(getattr(exc, "code", "INTERNAL_ERROR")), str(exc)[:500]
+                    op.id,
+                    str(getattr(exc, "code", "INTERNAL_ERROR")),
+                    _user_facing_failure_message(exc)[:500],
                 )
             raise
 
@@ -4374,14 +4389,14 @@ async def prepare_upgrade_test(
                         )
                         await op_service.emit_log(
                             op.id,
-                            f"world_rehearsal=failed: {str(exc)[:400]}",
+                            f"world_rehearsal=failed: {_user_facing_failure_message(exc)[:400]}",
                             step_id="START_TEST",
                         )
                 await upgrade_service._upgrade_repo.update_status(
                     upgrade_id,
                     str(prepared.status),
                     error_code=getattr(exc, "code", "TEST_START_FAILED"),
-                    error_message=str(exc)[:500],
+                    error_message=_user_facing_failure_message(exc)[:500],
                 )
                 raise
             if req.force_upgrade_world:
@@ -5189,7 +5204,7 @@ async def apply_server_upgrade(
             with contextlib.suppress(Exception):
                 await op_service.emit_log(
                     op.id,
-                    f"Upgrade failed: {str(exc)[:300]}",
+                    f"Upgrade failed: {_user_facing_failure_message(exc)[:300]}",
                     level="error",
                     step_id=current_step_id,
                 )
@@ -5198,7 +5213,7 @@ async def apply_server_upgrade(
                     upgrade_id,
                     "failed",
                     error_code=str(getattr(exc, "code", "INTERNAL_ERROR"))[:64],
-                    error_message=str(exc)[:512],
+                    error_message=_user_facing_failure_message(exc)[:512],
                 )
                 if test_branch is not None and upgrade_service._branch_runtime_service is not None:
                     await upgrade_service._branch_runtime_service.stop_branch_runtime(

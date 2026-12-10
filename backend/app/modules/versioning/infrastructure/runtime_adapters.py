@@ -29,7 +29,6 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
 
 from app.core.allowlist import CLASS_D_PANEL_KEYS
 from app.core.command_bus import CommandResult
@@ -43,6 +42,10 @@ from app.core.host_state import HostStateLayout
 from app.core.identity import IDENTITY
 from app.modules.server.application.commands.start_server import StartServerCommand
 from app.modules.server.application.commands.stop_server import PinnedDockerStop, StopServerCommand
+from app.modules.server.application.lifecycle_lock import (
+    get_lifecycle_lease_manager,
+    inherited_lifecycle_token,
+)
 from app.modules.server.domain.value_objects import default_provider_for_platform
 from app.modules.server.infrastructure.signal_detection import poll_boot_signals
 from app.modules.versioning.domain.lockfile import LockfileV21
@@ -213,7 +216,8 @@ class DockerServerRuntimeAdapter:
             )
         except BaseException as exc:
             self._cleanup_failed_start(
-                before.identity, timed_out=isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
+                before.identity,
+                timed_out=isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)),
             )
             raise
         if not result.success:
@@ -297,7 +301,19 @@ class DockerServerRuntimeAdapter:
         _assert_off_loop(self._loop_thread_id, "DockerServerRuntimeAdapter")
 
     def _dispatch(self, coro: Awaitable[CommandResult], *, timeout: float) -> CommandResult:
-        future = asyncio.run_coroutine_threadsafe(cast(Any, coro), self._loop)
+        async def _run() -> CommandResult:
+            # A refresh holds the lifecycle lease (then the repo lease) in the
+            # parent task and joins this worker before releasing either. The
+            # handler runs on a fresh task with a copied context, so bind the
+            # inherited lifecycle lease to this task; without the binding its
+            # acquire would look like a new, out-of-order acquisition.
+            token = inherited_lifecycle_token(self._server_id)
+            if token is None:
+                return await coro
+            async with get_lifecycle_lease_manager().adopt(token):
+                return await coro
+
+        future = asyncio.run_coroutine_threadsafe(_run(), self._loop)
         try:
             return future.result(timeout=timeout)
         except BaseException:
@@ -344,9 +360,13 @@ class DockerServerRuntimeAdapter:
             ):
                 continue
             if candidate is not None:
-                raise _DockerIdentityConflictError("Multiple managed Docker containers match server")
+                raise _DockerIdentityConflictError(
+                    "Multiple managed Docker containers match server"
+                )
             if len(listed_names) != 1:
-                raise _DockerIdentityConflictError("Docker did not report a unique container name")
+                raise _DockerIdentityConflictError(
+                    "Docker did not report a unique container name"
+                )
             candidate = (identity, listed_names[0])
 
         if candidate is not None:
@@ -356,9 +376,10 @@ class DockerServerRuntimeAdapter:
                 or (not handle and name not in self._container_candidates)
                 or (expected_identity is not None and identity != expected_identity)
             ):
+                expected = expected_identity or handle or self._default_container_name
                 raise _DockerIdentityConflictError(
                     f"Docker reports mismatched container '{name}' ({identity}); "
-                    f"expected runtime '{expected_identity or handle or self._default_container_name}'"
+                    f"expected runtime '{expected}'"
                 )
         return candidate
 

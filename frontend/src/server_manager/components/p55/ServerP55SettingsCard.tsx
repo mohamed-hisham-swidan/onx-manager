@@ -254,7 +254,7 @@ export function ServerP55SettingsCard({
       toast(
         "error",
         "Invalid boot timeout",
-        "Health Gate boot timeout must be between 300 and 900 seconds.",
+        "Test boot timeout must be between 300 and 900 seconds.",
       );
       return;
     }
@@ -348,7 +348,7 @@ export function ServerP55SettingsCard({
               htmlFor="p55-health-timeout"
               className="text-sm font-medium text-text-primary"
             >
-              Health Gate Boot Timeout
+              Test Boot Timeout
             </label>
             <p className="text-xs text-text-muted">
               Max boot wait before restoring the pre-upgrade server (300–900s).

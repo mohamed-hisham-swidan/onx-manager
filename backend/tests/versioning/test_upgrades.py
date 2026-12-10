@@ -10450,6 +10450,18 @@ async def test_plan_upgrade_branch_not_blocked_by_pinned_live_snapshot(tmp_path:
         )
 
 
+def test_user_facing_failure_message_hides_unexpected_errors() -> None:
+    from app.api.v1.routers.modpacks_upgrades import _user_facing_failure_message
+
+    assert _user_facing_failure_message(ConflictError("plain message")) == "plain message"
+    message = _user_facing_failure_message(
+        RuntimeError("Lock order violation: internal detail at /secret/path")
+    )
+    assert "Lock order" not in message
+    assert "/secret/path" not in message
+    assert message == "The operation failed unexpectedly. Check the server logs for details."
+
+
 @pytest.mark.asyncio
 async def test_cv13_execute_simple_upgrade_honors_run_health_gate_false(
     tmp_path: Path,

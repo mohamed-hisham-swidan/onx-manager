@@ -909,11 +909,11 @@ export const SERVER_SETTINGS_SEARCH_INDEX: ServerSettingsSearchEntry[] = [
   },
   {
     id: "p55-health-timeout",
-    label: "Health Gate Boot Timeout",
-    description: "Change Version health-gate boot wait window (300–900s).",
+    label: "Test Boot Timeout",
+    description: "Time allowed for the test boot after a version change (300–900s).",
     tabId: "lifecycle",
     tabLabel: "Upgrades & Mode",
-    keywords: ["health", "gate", "timeout", "upgrade", "modpack", "p55"],
+    keywords: ["test", "boot", "timeout", "upgrade", "modpack", "p55"],
     sectionType: "jump",
   },
   {

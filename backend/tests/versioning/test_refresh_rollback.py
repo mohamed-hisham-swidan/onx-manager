@@ -75,6 +75,7 @@ from app.modules.server.application.commands.start_server import (
     _is_live_tree_diverged_from_main,
 )
 from app.modules.server.application.commands.stop_server import StopServerCommand
+from app.modules.server.application.lifecycle_lock import ServerLifecycleLeaseManager
 from app.modules.server.application.services.filesystem_reconciliation import (
     FilesystemReconciliationService,
 )
@@ -3025,6 +3026,68 @@ class TestLiveRefreshAndRollback:
         result = await service.refresh(_live_request(env, retention="until_confirm"))
 
         assert result.journal.phase == "COMPLETED"
+        assert not previous.exists()
+        stored_prior = await env.repository.get(prior.journal_id)
+        assert stored_prior is not None
+        assert stored_prior.phase == "UPGRADE_CONFIRMED"
+        assert stored_prior.previous_tree_retained is False
+
+    async def test_refresh_real_leases_adapter_handlers_no_lock_order_violation(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        """Running server + retained snapshot, real lease managers end to end.
+
+        The runtime adapter dispatches stop/start from a worker thread onto a
+        fresh task; those handlers acquire the lifecycle lease. This must be
+        recognized as delegation under the refresh's already-held lifecycle
+        lease (acquired before the repo lease), never a lock-order violation.
+        """
+        from app.modules.versioning.application.refresh_orchestrator import HealthGateResult
+
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+        previous = previous_tree_path(live)
+        _write(previous, "server.properties", "old\n")
+        prior = await TestStageCarryAndSwap._retained_journal(env, policy="until_confirm")
+
+        lifecycle = ServerLifecycleLeaseManager(session_factory=env.async_factory)
+        container = f"onx-{SERVER_ID}"
+        docker = _FakeDockerCli({container: True})
+
+        async def stop_handler(command: StopServerCommand) -> CommandResult:
+            async with lifecycle.acquire(SERVER_ID, holder="stop-handler"):
+                pinned = command.pinned_docker_stop
+                assert pinned is not None
+                assert await pinned.stop() is True
+            return CommandResult(success=True, data={"stop_confirmed": True})
+
+        async def start_handler(_command: StartServerCommand) -> CommandResult:
+            async with lifecycle.acquire(SERVER_ID, holder="start-handler"):
+                docker.state[container] = True
+            return CommandResult(success=True)
+
+        class _PassingGate:
+            async def evaluate(self) -> HealthGateResult:
+                return HealthGateResult(passed=True)
+
+        adapter = _adapter_with_docker(
+            docker, start_handler=start_handler, stop_handler=stop_handler
+        )
+        service = _live_service(
+            env,
+            runtime=adapter,
+            backup=_FakeBackupService(),
+            exporter=_FakeExporter(),
+            lifecycle=lifecycle,
+        )
+
+        result = await service.refresh(
+            _live_request(env, retention="until_confirm"), health_gate=_PassingGate()
+        )
+
+        assert result.journal.phase == "COMPLETED"
+        assert docker.state[container] is True
         assert not previous.exists()
         stored_prior = await env.repository.get(prior.journal_id)
         assert stored_prior is not None
