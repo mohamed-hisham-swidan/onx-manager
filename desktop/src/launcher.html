@@ -480,6 +480,13 @@
             <label for="remote-url">Panel URL</label>
             <input id="remote-url" type="text" inputmode="url" placeholder="https://mc.example.com" required />
           </div>
+          <div id="local-running-notice" class="alert info" role="status" aria-live="polite" style="display:none; margin-bottom: 12px;">
+            <p style="margin:0 0 8px;">Connecting to a remote server will stop the local panel running on this machine.</p>
+            <label class="toggle-option" for="chk-keep-local-running" style="margin:0;">
+              <input id="chk-keep-local-running" type="checkbox" />
+              <span>Keep local panel running in background</span>
+            </label>
+          </div>
           <div id="remote-status" class="alert" role="status" aria-live="polite" style="display:none; margin-bottom: 12px;"></div>
           <div class="row">
             <button id="btn-test-remote" type="button">Test Connection</button>

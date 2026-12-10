@@ -610,9 +610,9 @@ async function stopLocalPanel() {
   return backendManager.getSnapshot();
 }
 
-async function connectRemote({ id, name, url }) {
+async function connectRemote({ id, name, url, keepLocalRunning }) {
   const result = await coordinator.connectRemote(
-    { id, name, url },
+    { id, name, url, keepLocalRunning: Boolean(keepLocalRunning) },
     {
       probeRemote: (targetUrl, opts) => probePanelEndpoint(targetUrl, opts),
       loadPanel: (opts) => loadCandidatePanelWindow(opts),

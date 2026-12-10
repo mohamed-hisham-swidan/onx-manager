@@ -376,6 +376,97 @@ test("launcher.js Linux Copy Command includes --mode=local while preserving Wind
   assert.doesNotMatch(launcherJs, /Backend crashed unexpectedly/i);
 });
 
+test("connectRemote keeps local panel running only when explicitly requested", async () => {
+  const makeDeps = (counter) => ({
+    probeRemote: async () => ({ ok: true, url: "https://vps.example.com" }),
+    loadPanel: async () => ({ ok: true }),
+    commitPanel: async () => {},
+    persistRemote: (p) => ({ store: {}, entry: p }),
+    stopLocalBackend: async () => {
+      counter.stops += 1;
+    },
+  });
+
+  const kept = { stops: 0 };
+  const coordKept = new ConnectionCoordinator();
+  const keptResult = await coordKept.connectRemote(
+    { name: "VPS", url: "https://vps.example.com", keepLocalRunning: true },
+    makeDeps(kept),
+  );
+  assert.equal(keptResult.committed, true);
+  assert.equal(keptResult.keptLocalRunning, true);
+  assert.equal(kept.stops, 0);
+  assert.equal(coordKept.getActiveTarget().mode, "remote");
+
+  const stopped = { stops: 0 };
+  const coordStopped = new ConnectionCoordinator();
+  const stoppedResult = await coordStopped.connectRemote(
+    { name: "VPS", url: "https://vps.example.com" },
+    makeDeps(stopped),
+  );
+  assert.equal(stoppedResult.committed, true);
+  assert.equal(stoppedResult.keptLocalRunning, false);
+  assert.equal(stopped.stops, 1);
+});
+
+test("failed remote connection preserves incumbent and chooser remains the recovery path", async () => {
+  const coord = new ConnectionCoordinator();
+  let persisted = 0;
+  let stops = 0;
+  await assert.rejects(
+    () =>
+      coord.connectRemote(
+        { name: "Down VPS", url: "https://down.example.com" },
+        {
+          probeRemote: async () => ({
+            ok: false,
+            error: "Could not reach https://down.example.com (ECONNREFUSED).",
+          }),
+          loadPanel: async () => ({ ok: true }),
+          commitPanel: async () => {},
+          persistRemote: (p) => {
+            persisted += 1;
+            return { store: {}, entry: p };
+          },
+          stopLocalBackend: async () => {
+            stops += 1;
+          },
+        },
+      ),
+    /ECONNREFUSED/,
+  );
+  assert.equal(persisted, 0);
+  assert.equal(stops, 0);
+  coord.openChooser({ remoteError: "Could not reach remote panel." });
+  assert.equal(coord.getActiveTarget().mode, "launcher");
+  assert.match(coord.lastRemoteError, /Could not reach remote panel/);
+});
+
+test("launcher warns before stopping local panel on remote switch and offers keep-running", () => {
+  const html = fs.readFileSync(path.join(SRC_DIR, "launcher.html"), "utf8");
+  const launcherJs = fs.readFileSync(path.join(SRC_DIR, "launcher.js"), "utf8");
+  const mainJs = fs.readFileSync(path.join(SRC_DIR, "main.js"), "utf8");
+  const coordinatorJs = fs.readFileSync(path.join(SRC_DIR, "connectionCoordinator.js"), "utf8");
+  assert.match(html, /Connecting to a remote server will stop the local panel running on this machine/);
+  assert.match(html, /id="chk-keep-local-running"/);
+  assert.match(html, /Keep local panel running in background/);
+  assert.match(launcherJs, /updateLocalRunningNotice/);
+  assert.match(launcherJs, /keepLocalRunning: shouldKeepLocalRunning\(\)/);
+  assert.match(launcherJs, /keepLocalRunning: shouldKeepLocalRunning\(\)/);
+  assert.match(mainJs, /keepLocalRunning: Boolean\(keepLocalRunning\)/);
+  assert.match(coordinatorJs, /if \(stopLocalBackend && !keptLocalRunning\)/);
+  // App quit must still stop a kept-running local backend (no leaked process).
+  assert.match(mainJs, /app\.on\("before-quit"[\s\S]*?await backendManager\.stop\(\)/);
+  assert.match(mainJs, /backendManager\.stop\(\)\.finally\(\(\) => app\.exit\(0\)\)/);
+});
+
+test("committed remote panel load failure surfaces the chooser with a remote error", () => {
+  const mainJs = fs.readFileSync(path.join(SRC_DIR, "main.js"), "utf8");
+  assert.match(mainJs, /Could not reach remote panel/);
+  assert.match(mainJs, /openChooser\(\{ remoteError \}\)/);
+  assert.match(mainJs, /"desktop:panel-switch-connection"/);
+});
+
 test("standalone packaged builds check /opt/onx-manager and respect autoStartLocal and --chooser", () => {
   const bmJs = fs.readFileSync(path.join(SRC_DIR, "backendManager.js"), "utf8");
   const mainJs = fs.readFileSync(path.join(SRC_DIR, "main.js"), "utf8");
