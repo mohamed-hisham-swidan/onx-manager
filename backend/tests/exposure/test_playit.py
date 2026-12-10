@@ -914,3 +914,33 @@ class TestServerPlayitCommands:
 
         async with UnitOfWork() as uow:
             assert await compute_desired_agent_running(uow.session) is False
+
+
+async def test_playit_monitor_stays_starting_until_socket_responds(tmp_path: Path) -> None:
+    """A running agent process alone must not flip the tunnel to ACTIVE."""
+    sup = PlayitAgentSupervisor(run_dir=tmp_path / "monitor", health_interval=0.01)
+    sup._process = _mock_subprocess(pid=424242)
+    sup._set_status(ExposureStatus.STARTING)
+    assert sup.is_running is True
+
+    task = asyncio.create_task(sup._monitor_loop())
+    try:
+        with patch(
+            "app.modules.exposure.infrastructure.playit_agent._probe_unix_socket",
+            new_callable=AsyncMock,
+            return_value=False,
+        ):
+            await asyncio.sleep(0.06)
+            assert sup.status == ExposureStatus.STARTING
+
+        with patch(
+            "app.modules.exposure.infrastructure.playit_agent._probe_unix_socket",
+            new_callable=AsyncMock,
+            return_value=True,
+        ):
+            await asyncio.sleep(0.06)
+            assert sup.status == ExposureStatus.ACTIVE
+    finally:
+        sup._stop_event.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

@@ -54,6 +54,12 @@ describe("ServerExposureMethodSelector modal behavior (FIX-3)", () => {
     );
   }
 
+  it("renders real brand marks for playit and Cloudflare method cards", () => {
+    const { container } = renderSelector();
+    expect(container.querySelector('svg[aria-label="playit"]')).not.toBeNull();
+    expect(container.querySelector('svg[aria-label="cloudflare"]')).not.toBeNull();
+  });
+
   it("renders dialog with accessible title, focuses inside, and supports Escape", async () => {
     renderSelector();
     const cfCard = screen.getByText("Cloudflare TCP");

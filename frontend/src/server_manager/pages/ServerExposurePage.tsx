@@ -6,7 +6,6 @@ import { useServerBranchContext } from "@/server_manager/context/ServerBranchCon
 import { useClipboard } from "@/hooks/useClipboard";
 import { ServerExposureMethodSelector } from "@/server_manager/components/ServerExposureMethodSelector";
 import { TargetListSection } from "@/server_manager/components/TargetListSection";
-import { GlobalExposureActionsCard } from "@/server_manager/components/GlobalExposureActionsCard";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { Modal } from "@/components/ui/Modal";
 import { ErrorState, ForbiddenState } from "@/components/ui/States";
@@ -263,6 +262,76 @@ export function ServerExposurePage() {
   const network = exposure?.network_observation;
   const canManageHostAgent = !auth.user || auth.isOwner || auth.isAdmin;
 
+  const serverStatusValue = (
+    exposure?.branch_runtime_status ??
+    server?.status ??
+    ""
+  ).toLowerCase();
+  const isServerOnline = ["running", "online"].includes(serverStatusValue);
+  const isServerStarting = serverStatusValue === "starting";
+  const isServerOfflineKnown =
+    serverStatusValue !== "" && !isServerOnline && !isServerStarting;
+  const serverStatusLabel = isServerOnline
+    ? "Online"
+    : isServerStarting
+      ? "Starting..."
+      : isServerOfflineKnown
+        ? "Offline"
+        : "Unknown";
+  const tunnelStatusLabel =
+    aggregateStatus === "ACTIVE"
+      ? "Active"
+      : aggregateStatus === "STARTING"
+        ? "Starting..."
+        : aggregateStatus === "ERROR"
+          ? "Error"
+          : aggregateStatus === "CLAIM_REQUIRED"
+            ? "Claim required"
+            : aggregateStatus === "RECLAIM_REQUIRED"
+              ? "Action required"
+              : aggregateStatus === "DEGRADED"
+                ? "Degraded"
+                : "Off";
+  const isTunnelStarting = aggregateStatus === "STARTING";
+  const probeDisabledReason = isTunnelStarting
+    ? "Tunnel is still starting — wait a moment and try again."
+    : isServerOfflineKnown
+      ? "Server is offline — start the server before testing reachability."
+      : null;
+  const publicJavaAddress = javaRoute?.public_address ?? null;
+  const connectionSummary = (() => {
+    if (isEnabled && aggregateStatus === "ACTIVE" && publicJavaAddress) {
+      return `Players can connect at ${publicJavaAddress}.`;
+    }
+    if (isTunnelStarting) {
+      return "Tunnel is still starting — the public address will appear here once it is assigned.";
+    }
+    if (!isEnabled) {
+      return "Public exposure is off. Players can still connect over LAN, VPN, or a manually forwarded port.";
+    }
+    if (isServerOfflineKnown) {
+      return publicJavaAddress
+        ? `The tunnel is on, but the Minecraft server is offline — start the server so players can join at ${publicJavaAddress}.`
+        : "The tunnel is on, but the Minecraft server is offline — start the server so players can join.";
+    }
+    return publicJavaAddress
+      ? `Players can connect at ${publicJavaAddress} once the server is running.`
+      : "Public exposure is on. The public address is still being assigned.";
+  })();
+  const probeState =
+    reachabilityResult?.state ??
+    (reachabilityResult?.reachable === true
+      ? "reachable"
+      : reachabilityResult?.reachable === false
+        ? "unreachable"
+        : null);
+  const probeTone =
+    probeState === "reachable"
+      ? "success"
+      : probeState === "unreachable"
+        ? "danger"
+        : "warning";
+
   return (
     <div className="@container mx-auto w-full max-w-6xl space-y-4">
       <header className="flex flex-col justify-between gap-3 rounded-xl border border-border-subtle bg-surface-card p-4 @3xl:flex-row @3xl:items-center sm:p-5">
@@ -289,6 +358,39 @@ export function ServerExposurePage() {
                 ? "Manage how players connect to this server over the internet."
                 : "Managed provider route is off. Direct, LAN, VPN, or router ingress may still exist."}
             </p>
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <span
+                data-testid="tunnel-status-pill"
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
+                  tunnelStatusLabel === "Active"
+                    ? "border-status-success-border bg-status-success-bg text-status-success"
+                    : tunnelStatusLabel === "Error"
+                      ? "border-status-danger-border bg-status-danger-bg text-status-danger"
+                      : isTunnelStarting ||
+                          ["Claim required", "Action required", "Degraded"].includes(
+                            tunnelStatusLabel,
+                          )
+                        ? "border-status-warning-border bg-status-warning-bg text-status-warning"
+                        : "border-border-default bg-surface-page text-text-secondary"
+                }`}
+              >
+                Tunnel: {tunnelStatusLabel}
+              </span>
+              <span
+                data-testid="server-status-pill"
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
+                  isServerOnline
+                    ? "border-status-success-border bg-status-success-bg text-status-success"
+                    : isServerStarting
+                      ? "border-status-warning-border bg-status-warning-bg text-status-warning"
+                      : isServerOfflineKnown
+                        ? "border-status-danger-border bg-status-danger-bg text-status-danger"
+                        : "border-border-default bg-surface-page text-text-secondary"
+                }`}
+              >
+                Minecraft Server: {serverStatusLabel}
+              </span>
+            </div>
           </div>
         </div>
 
@@ -296,7 +398,13 @@ export function ServerExposurePage() {
           <button
             type="button"
             data-testid="test-reachability-btn"
-            disabled={isProbingReachability}
+            disabled={isProbingReachability || probeDisabledReason !== null}
+            title={probeDisabledReason ?? undefined}
+            aria-label={
+              probeDisabledReason
+                ? `Test Reachability unavailable: ${probeDisabledReason}`
+                : "Test Reachability"
+            }
             onClick={() => void handleTestReachability()}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border-default bg-surface-card text-xs font-medium text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors cursor-pointer"
           >
@@ -404,36 +512,64 @@ export function ServerExposurePage() {
         </aside>
       )}
 
-      <section aria-label="Network observations" className="space-y-1 rounded-xl border border-border-subtle bg-surface-card p-4 text-xs">
-        <p>Service bind: Unknown (a configured port is not proof that Minecraft is listening).</p>
-        <p>Docker publish: {network?.docker_publish === "not_applicable" ? "Not applicable"
-          : network?.docker_publish === "observed" ? "Observed"
-          : network?.docker_publish === "configured" ? "Configured, runtime not running" : "Unknown"}.</p>
-        {network?.bindings.map(({ address, host_port, container_port, protocol }) => (
-          <p key={`${address}:${host_port}/${protocol}:${container_port}`} className="font-mono">
-            {address?.includes(":") ? `[${address}]` : address ?? "Unknown address"}:{host_port} → :{container_port}/{protocol}
-          </p>
-        ))}
-        <p>Provider route: {teardownPending ? "Removal unconfirmed" : isEnabled ? aggregateStatus : "Off"} (desired: {isEnabled ? "On" : "Off"}).</p>
-        <p>Public protocol verification: Unknown without a test from a separate network.</p>
-        <p>Java uses TCP; this panel-host status probe only tests one address. Bedrock and voice require separate UDP tests; maps require a separate HTTP(S) test.</p>
-        <p>UPnP reports router state only. IPv4 and IPv6 reachability differ; private/CGNAT WAN addresses do not establish a public IPv4 route.</p>
-        {network?.observed_at && <p>Checked: {new Date(network.observed_at).toLocaleString()}</p>}
+      <section
+        aria-label="Connection summary"
+        data-testid="connection-summary"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-subtle bg-surface-card p-4 text-xs"
+      >
+        <p className="min-w-0 text-text-secondary">
+          <span className="font-semibold text-text-primary">Connection: </span>
+          {connectionSummary}
+        </p>
+        {isEnabled && aggregateStatus === "ACTIVE" && publicJavaAddress && (
+          <button
+            type="button"
+            onClick={() => copy(publicJavaAddress, "Public address copied to clipboard")}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-border-default bg-surface-card px-2.5 py-1 text-xs font-medium text-text-primary hover:bg-surface-hover cursor-pointer"
+          >
+            <Icon name="copy" size={12} />
+            Copy address
+          </button>
+        )}
       </section>
 
       {reachabilityResult && (
         <div
           data-testid="reachability-result"
+          data-probe-state={probeState ?? undefined}
           role="status"
           className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3 text-xs ${
-            reachabilityResult.reachable
+            probeTone === "success"
               ? "border-status-success-border bg-status-success-bg text-status-success"
-              : "border-status-danger-border bg-status-danger-bg text-status-danger"
+              : probeTone === "danger"
+                ? "border-status-danger-border bg-status-danger-bg text-status-danger"
+                : "border-status-warning-border bg-status-warning-bg text-status-warning"
           }`}
         >
           <div className="flex flex-wrap items-center gap-2 font-medium">
-            <Icon name={reachabilityResult.reachable ? "check" : "alert"} size={15} />
-            {reachabilityResult.reachable ? (
+            <Icon
+              name={probeTone === "success" ? "check" : probeTone === "danger" ? "alert" : "info"}
+              size={15}
+            />
+            {reachabilityResult.summary ? (
+              <span>
+                {reachabilityResult.summary}
+                {reachabilityResult.reachable && reachabilityResult.latency_ms != null
+                  ? ` · ${reachabilityResult.latency_ms}ms`
+                  : ""}
+                {reachabilityResult.reachable && reachabilityResult.version_name
+                  ? ` · ${reachabilityResult.version_name}`
+                  : ""}
+                {reachabilityResult.reachable &&
+                reachabilityResult.players_online != null &&
+                reachabilityResult.players_max != null
+                  ? ` · ${reachabilityResult.players_online}/${reachabilityResult.players_max} players`
+                  : ""}
+                {reachabilityResult.detail && reachabilityResult.detail !== reachabilityResult.summary
+                  ? ` ${reachabilityResult.detail}`
+                  : ""}
+              </span>
+            ) : reachabilityResult.reachable ? (
               <span>
                 Java TCP Reachable from this panel host
                 {reachabilityResult.latency_ms != null ? ` · ${reachabilityResult.latency_ms}ms` : ""}
@@ -444,7 +580,9 @@ export function ServerExposurePage() {
               </span>
             ) : (
               <span>
-                {reachabilityResult.reachable === null ? "Java TCP Unknown" : "Java TCP did not respond from this panel host"}
+                {reachabilityResult.reachable === null
+                  ? "Reachability could not be tested"
+                  : "Java TCP did not respond from this panel host"}
                 {reachabilityResult.error ? ` — ${reachabilityResult.error}` : ""}
               </span>
             )}
@@ -691,8 +829,35 @@ export function ServerExposurePage() {
         isReadOnly={isReadOnly}
       />
 
-      {/* 3. Instance Owner Global Exposure Actions (Owner-Only, VPS or Expanded) */}
-      {showFullControls && <GlobalExposureActionsCard />}
+      <details
+        data-testid="technical-diagnostics"
+        className="group rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs"
+      >
+        <summary className="flex cursor-pointer items-center gap-2 rounded text-xs font-semibold text-text-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus">
+          <Icon
+            name="chevron-right"
+            size={14}
+            className="shrink-0 text-text-muted transition-transform group-open:rotate-90"
+          />
+          Technical Diagnostics
+        </summary>
+        <div className="mt-3 space-y-1 text-xs text-text-muted">
+          <p>Service bind: Unknown (a configured port is not proof that Minecraft is listening).</p>
+          <p>Docker publish: {network?.docker_publish === "not_applicable" ? "Not applicable"
+            : network?.docker_publish === "observed" ? "Observed"
+            : network?.docker_publish === "configured" ? "Configured, runtime not running" : "Unknown"}.</p>
+          {network?.bindings.map(({ address, host_port, container_port, protocol }) => (
+            <p key={`${address}:${host_port}/${protocol}:${container_port}`} className="font-mono">
+              {address?.includes(":") ? `[${address}]` : address ?? "Unknown address"}:{host_port} → :{container_port}/{protocol}
+            </p>
+          ))}
+          <p>Provider route: {teardownPending ? "Removal unconfirmed" : isEnabled ? aggregateStatus : "Off"} (desired: {isEnabled ? "On" : "Off"}).</p>
+          <p>Public protocol verification: Unknown without a test from a separate network.</p>
+          <p>Java uses TCP; this panel-host status probe only tests one address. Bedrock and voice require separate UDP tests; maps require a separate HTTP(S) test.</p>
+          <p>UPnP reports router state only. IPv4 and IPv6 reachability differ; private/CGNAT WAN addresses do not establish a public IPv4 route.</p>
+          {network?.observed_at && <p>Checked: {new Date(network.observed_at).toLocaleString()}</p>}
+        </div>
+      </details>
 
       {/* Disable Exposure Confirmation Modal */}
       <Modal

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from app.api.v1.routers.exposure import (
+    _classify_probe_prerequisite,
     _is_blocked_ssrf_probe_host,
     _parse_probe_host_port,
     delete_server_port,
@@ -1108,3 +1109,251 @@ class TestMultiTargetCompanionPorts:
                 )
             )
         assert res.data["aggregate_status"] == ExposureStatus.ERROR.value
+
+
+class TestReachabilityProbeStates:
+    """Probe prerequisites must be explicit instead of an opaque unknown result."""
+
+    def _ready_payload(self) -> dict:
+        return {
+            "method": "playit",
+            "desired_state": "ENABLED",
+            "aggregate_status": "ACTIVE",
+            "branch_runtime_status": "running",
+            "targets": [
+                {
+                    "service_type": "java",
+                    "protocol": "tcp",
+                    "status": "ACTIVE",
+                    "public_address": "mc.example.com:25565",
+                }
+            ],
+        }
+
+    def test_classify_tunnel_starting_when_aggregate_starting(self) -> None:
+        payload = self._ready_payload()
+        payload["aggregate_status"] = "STARTING"
+        payload["targets"][0]["status"] = "STARTING"
+        payload["targets"][0]["public_address"] = None
+        result = _classify_probe_prerequisite(payload)
+        assert result is not None
+        assert result[0] == "tunnel_starting"
+        assert result[2] == "Tunnel is still starting — wait a moment and try again."
+
+    def test_classify_server_offline_when_server_stopped(self) -> None:
+        payload = self._ready_payload()
+        payload["branch_runtime_status"] = "stopped"
+        result = _classify_probe_prerequisite(payload)
+        assert result is not None
+        assert result[0] == "server_offline"
+        assert "start the server" in result[2]
+
+    def test_classify_unsupported_for_cloudflare_tcp(self) -> None:
+        payload = self._ready_payload()
+        payload["method"] = "cloudflare_tcp"
+        result = _classify_probe_prerequisite(payload)
+        assert result is not None
+        assert result[0] == "unsupported_method"
+
+    def test_classify_not_configured_when_disabled(self) -> None:
+        payload = self._ready_payload()
+        payload["desired_state"] = "DISABLED"
+        result = _classify_probe_prerequisite(payload)
+        assert result is not None
+        assert result[0] == "not_configured"
+
+    def test_classify_none_when_tunnel_and_server_ready(self) -> None:
+        assert _classify_probe_prerequisite(self._ready_payload()) is None
+
+    async def _seed_probe_server(
+        self,
+        tmp_path: Path,
+        server_id: str,
+        *,
+        server_status: str,
+        method: ExposureMethod,
+        target_status: ExposureStatus,
+        public_address: str | None,
+    ) -> dict:
+        await seed_server(
+            server_id,
+            f"Probe {server_id}",
+            tmp_path / server_id,
+            port=25565,
+            owner_id="u-owner",
+            status=server_status,
+        )
+        exposure = ServerExposure(
+            server_id=server_id,
+            method=method,
+            id=f"exp-{server_id}",
+            desired_state=DesiredState.ENABLED,
+        )
+        exposure._targets.append(
+            ServerExposureTarget(
+                exposure_id=f"exp-{server_id}",
+                id=f"tgt-{server_id}",
+                local_port=25565,
+                public_address=public_address,
+                status=target_status,
+            )
+        )
+        async with database._session_factory() as session:
+            await SQLServerExposureRepository(session).save(exposure)
+            await session.commit()
+        return {"headers": await seed_api_key("u-owner", ["admin:full", "global:*"])}
+
+    async def test_probe_api_tunnel_starting_and_server_offline(
+        self, tmp_path: Path
+    ) -> None:
+        await seed_system_state()
+        await seed_user("u-owner", "owner", role="owner")
+
+        starting = await self._seed_probe_server(
+            tmp_path,
+            "srv-probe-starting",
+            server_status="running",
+            method=ExposureMethod.PLAYIT,
+            target_status=ExposureStatus.STARTING,
+            public_address=None,
+        )
+        offline = await self._seed_probe_server(
+            tmp_path,
+            "srv-probe-offline",
+            server_status="stopped",
+            method=ExposureMethod.PLAYIT,
+            target_status=ExposureStatus.ACTIVE,
+            public_address="mc.example.com:25565",
+        )
+
+        with patch(
+            "app.modules.versioning.infrastructure.mc_slp.probe_minecraft_slp",
+            new_callable=AsyncMock,
+        ) as mock_slp:
+            async with open_test_client() as ac:
+                resp = await ac.get(
+                    "/api/v1/servers/srv-probe-starting/exposure?probe=true",
+                    headers=starting["headers"],
+                )
+                assert resp.status_code == 200
+                reach = resp.json()["reachability"]
+                assert reach["state"] == "tunnel_starting"
+                assert reach["reachable"] is None
+                assert reach["summary"] == (
+                    "Tunnel is still starting — wait a moment and try again."
+                )
+
+                resp2 = await ac.get(
+                    "/api/v1/servers/srv-probe-offline/exposure?probe=true",
+                    headers=offline["headers"],
+                )
+                assert resp2.status_code == 200
+                reach2 = resp2.json()["reachability"]
+                assert reach2["state"] == "server_offline"
+                assert reach2["reachable"] is None
+                assert "start the server" in reach2["summary"]
+        mock_slp.assert_not_awaited()
+
+    async def test_probe_api_live_reachable_unreachable_and_ssrf_skip(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.versioning.infrastructure.mc_slp import SlpProbeResult
+
+        await seed_system_state()
+        await seed_user("u-owner", "owner", role="owner")
+        seeded = await self._seed_probe_server(
+            tmp_path,
+            "srv-probe-live",
+            server_status="running",
+            method=ExposureMethod.PLAYIT,
+            target_status=ExposureStatus.ACTIVE,
+            public_address="mc.example.com:25565",
+        )
+        headers = seeded["headers"]
+
+        with (
+            patch(
+                "app.api.v1.routers.exposure._resolve_public_probe_ip",
+                return_value="93.184.216.34",
+            ),
+            patch(
+                "app.modules.versioning.infrastructure.mc_slp.probe_minecraft_slp",
+                new_callable=AsyncMock,
+                return_value=SlpProbeResult(reachable=True, latency_ms=12),
+            ) as mock_slp,
+        ):
+            async with open_test_client() as ac:
+                resp = await ac.get(
+                    "/api/v1/servers/srv-probe-live/exposure?probe=true", headers=headers
+                )
+                assert resp.status_code == 200
+                reach = resp.json()["reachability"]
+                assert reach["state"] == "reachable"
+                assert reach["reachable"] is True
+                assert reach["latency_ms"] == 12
+            mock_slp.assert_awaited_once()
+
+        with (
+            patch(
+                "app.api.v1.routers.exposure._resolve_public_probe_ip",
+                return_value="93.184.216.34",
+            ),
+            patch(
+                "app.modules.versioning.infrastructure.mc_slp.probe_minecraft_slp",
+                new_callable=AsyncMock,
+                return_value=SlpProbeResult(reachable=False, error="timed out"),
+            ),
+        ):
+            async with open_test_client() as ac:
+                resp = await ac.get(
+                    "/api/v1/servers/srv-probe-live/exposure?probe=true", headers=headers
+                )
+                assert resp.json()["reachability"]["state"] == "unreachable"
+                assert resp.json()["reachability"]["reachable"] is False
+
+        with (
+            patch(
+                "app.api.v1.routers.exposure._resolve_public_probe_ip",
+                return_value=None,
+            ),
+            patch(
+                "app.modules.versioning.infrastructure.mc_slp.probe_minecraft_slp",
+                new_callable=AsyncMock,
+            ) as mock_slp_ssrf,
+        ):
+            async with open_test_client() as ac:
+                resp = await ac.get(
+                    "/api/v1/servers/srv-probe-live/exposure?probe=true", headers=headers
+                )
+                reach = resp.json()["reachability"]
+                assert reach["state"] == "unreachable"
+                assert reach["probe_reason"] == "address_not_public"
+                assert reach["reachable"] is None
+            mock_slp_ssrf.assert_not_awaited()
+
+    async def test_probe_api_cloudflare_tcp_is_unsupported(self, tmp_path: Path) -> None:
+        await seed_system_state()
+        await seed_user("u-owner", "owner", role="owner")
+        seeded = await self._seed_probe_server(
+            tmp_path,
+            "srv-probe-cf",
+            server_status="running",
+            method=ExposureMethod.CLOUDFLARE_TCP,
+            target_status=ExposureStatus.ACTIVE,
+            public_address="play.example.com",
+        )
+
+        with patch(
+            "app.modules.versioning.infrastructure.mc_slp.probe_minecraft_slp",
+            new_callable=AsyncMock,
+        ) as mock_slp:
+            async with open_test_client() as ac:
+                resp = await ac.get(
+                    "/api/v1/servers/srv-probe-cf/exposure?probe=true",
+                    headers=seeded["headers"],
+                )
+                assert resp.status_code == 200
+                reach = resp.json()["reachability"]
+                assert reach["state"] == "unsupported_method"
+                assert reach["reachable"] is None
+        mock_slp.assert_not_awaited()

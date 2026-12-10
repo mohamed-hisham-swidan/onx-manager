@@ -231,6 +231,75 @@ def _parse_probe_host_port(result: dict) -> tuple[str, int] | None:
     return None
 
 
+_RUNNING_SERVER_STATUSES = {"running", "online"}
+
+
+def _probe_server_running(result: dict) -> bool | None:
+    """Return True/False when runtime status is known, else None (unknown)."""
+    raw = result.get("branch_runtime_status")
+    if raw is None:
+        return None
+    return str(raw).strip().lower() in _RUNNING_SERVER_STATUSES
+
+
+def _classify_probe_prerequisite(result: dict) -> tuple[str, str, str, str] | None:
+    """Return (state, probe_reason, summary, detail) when a live probe must not run."""
+    method = str(result.get("method") or "none")
+    if method == "cloudflare_tcp":
+        return (
+            "unsupported_method",
+            "unsupported_method",
+            "Reachability testing is not available for Cloudflare TCP.",
+            "Players connect through Cloudflare TCP client software, so this panel "
+            "cannot test a public Java address directly.",
+        )
+    if result.get("desired_state") != "ENABLED":
+        return (
+            "not_configured",
+            "not_configured",
+            "Public exposure is not turned on.",
+            "Turn on a tunnel or port forwarding method, then test reachability.",
+        )
+    targets = result.get("targets") or []
+    java_target = next(
+        (
+            t
+            for t in targets
+            if t.get("service_type") == "java" and t.get("protocol") == "tcp"
+        ),
+        None,
+    )
+    if (
+        result.get("aggregate_status") == "STARTING"
+        or (java_target is not None and java_target.get("status") == "STARTING")
+        or (
+            java_target is not None
+            and not str(java_target.get("public_address") or "").strip()
+        )
+    ):
+        return (
+            "tunnel_starting",
+            "tunnel_starting",
+            "Tunnel is still starting — wait a moment and try again.",
+            "The public connection address has not been assigned yet.",
+        )
+    if _probe_server_running(result) is False:
+        return (
+            "server_offline",
+            "server_offline",
+            "Server is offline — start the server before testing reachability.",
+            "An active tunnel cannot reach a Minecraft server that is not running.",
+        )
+    if java_target is None:
+        return (
+            "not_configured",
+            "not_configured",
+            "No public Java address is configured yet.",
+            "Enable an exposure method so players have a public address to connect to.",
+        )
+    return None
+
+
 @router.get(
     "/servers/{server_id}/exposure",
     response_model=ServerExposureResponse,
@@ -248,13 +317,6 @@ async def get_server_exposure(
     if probe:
         from app.modules.versioning.infrastructure.mc_slp import probe_minecraft_slp
 
-        parsed = _parse_probe_host_port(result)
-        probe_ip = None
-        if parsed is not None:
-            with contextlib.suppress(TimeoutError):
-                probe_ip = await asyncio.wait_for(
-                    asyncio.to_thread(_resolve_public_probe_ip, parsed[0]), timeout=2
-                )
         observation = {
             "reachable": None,
             "target_address": "",
@@ -262,23 +324,86 @@ async def get_server_exposure(
             "protocol": "java_status_tcp",
             "observed_at": datetime.now(UTC),
         }
-        if parsed is None or probe_ip is None:
-            observation["error"] = "No eligible public Java/TCP endpoint could be tested."
-        else:
-            host, port = parsed
-            slp = await probe_minecraft_slp(probe_ip, port, timeout_seconds=4.0)
-            observation.update(
-                reachable=slp.reachable,
-                target_address=f"[{host}]:{port}" if ":" in host else f"{host}:{port}",
-                resolved_ip=probe_ip,
-                latency_ms=slp.latency_ms,
-                version_name=slp.version_name,
-                protocol_version=slp.protocol_version,
-                players_online=slp.players_online,
-                players_max=slp.players_max,
-                motd=slp.motd,
-                error=slp.error,
+        prerequisite = _classify_probe_prerequisite(result)
+        if prerequisite is not None:
+            state, probe_reason, summary, detail = prerequisite
+            java_target = next(
+                (
+                    t
+                    for t in (result.get("targets") or [])
+                    if t.get("service_type") == "java" and t.get("protocol") == "tcp"
+                ),
+                None,
             )
+            observation.update(
+                state=state,
+                probe_reason=probe_reason,
+                summary=summary,
+                detail=detail,
+                error=summary,
+                target_address=str(
+                    (java_target or {}).get("public_address") or ""
+                ).strip(),
+            )
+        else:
+            parsed = _parse_probe_host_port(result)
+            probe_ip = None
+            if parsed is not None:
+                with contextlib.suppress(TimeoutError):
+                    probe_ip = await asyncio.wait_for(
+                        asyncio.to_thread(_resolve_public_probe_ip, parsed[0]), timeout=2
+                    )
+            if parsed is None:
+                observation.update(
+                    state="not_configured",
+                    probe_reason="not_configured",
+                    summary="No eligible public Java address could be tested.",
+                    detail="No eligible public Java/TCP endpoint could be tested.",
+                    error="No eligible public Java/TCP endpoint could be tested.",
+                )
+            elif probe_ip is None:
+                host, port = parsed
+                observation.update(
+                    state="unreachable",
+                    probe_reason="address_not_public",
+                    summary=(
+                        "The tunnel address could not be verified as public, "
+                        "so no connection was made."
+                    ),
+                    detail=(
+                        "The address did not resolve to a public internet "
+                        "address. Testing was skipped for safety."
+                    ),
+                    error=(
+                        "The tunnel address could not be verified as a "
+                        "public internet address."
+                    ),
+                    target_address=f"[{host}]:{port}" if ":" in host else f"{host}:{port}",
+                )
+            else:
+                host, port = parsed
+                slp = await probe_minecraft_slp(probe_ip, port, timeout_seconds=4.0)
+                live_state = "reachable" if slp.reachable else "unreachable"
+                observation.update(
+                    reachable=slp.reachable,
+                    state=live_state,
+                    probe_reason=live_state,
+                    summary=(
+                        "Reachable — the Minecraft server responded."
+                        if slp.reachable
+                        else "Unreachable — the Minecraft server did not respond."
+                    ),
+                    detail=slp.error,
+                    target_address=f"[{host}]:{port}" if ":" in host else f"{host}:{port}",
+                    resolved_ip=probe_ip,
+                    latency_ms=slp.latency_ms,
+                    version_name=slp.version_name,
+                    protocol_version=slp.protocol_version,
+                    players_online=slp.players_online,
+                    players_max=slp.players_max,
+                    motd=slp.motd,
+                    error=slp.error,
+                )
         result = {**result, "reachability": observation}
     return ServerExposureResponse(**result)
 

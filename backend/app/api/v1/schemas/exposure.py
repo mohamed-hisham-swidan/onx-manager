@@ -101,6 +101,20 @@ class ReachabilityProbeResult(BaseModel):
     players_max: int | None = None
     motd: str | None = None
     error: str | None = None
+    state: (
+        Literal[
+            "tunnel_starting",
+            "server_offline",
+            "not_configured",
+            "unsupported_method",
+            "reachable",
+            "unreachable",
+        ]
+        | None
+    ) = None
+    probe_reason: str | None = None
+    summary: str | None = None
+    detail: str | None = None
 
 
 class ServerExposureResponse(BaseResponse):

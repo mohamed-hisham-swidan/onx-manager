@@ -5,6 +5,7 @@ import { Skeleton } from "@/components/Skeleton";
 import { Icon } from "@/components/ui/Icon";
 import { AccessModeCard } from "@/server_manager/components/AccessModeCard";
 import { PanelExposureSection } from "@/server_manager/components/PanelExposureSection";
+import { GlobalExposureActionsCard } from "@/server_manager/components/GlobalExposureActionsCard";
 
 export function AccessSection() {
   const api = useMemo(() => createAuthenticatedApi(), []);
@@ -50,6 +51,7 @@ export function AccessSection() {
         <div className="space-y-6">
           <PanelExposureSection />
           <AccessModeCard />
+          <GlobalExposureActionsCard />
         </div>
       )}
     </div>

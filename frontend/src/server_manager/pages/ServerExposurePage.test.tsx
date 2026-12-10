@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor, act, cleanup, within } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act, within } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerExposurePage } from "./ServerExposurePage";
@@ -649,83 +649,15 @@ describe("ServerExposurePage", () => {
     expect(screen.queryByText("Instance Exposure Controls (Owner-Only)")).not.toBeInTheDocument();
   });
 
-  it("shows instance exposure controls only to instance owners", async () => {
-    // 1. As owner -> visible
+  it("does not render instance-wide exposure controls on the per-server page", async () => {
     renderServerExposurePage();
-    expect(
-      await screen.findByText("Instance Exposure Controls (Owner-Only)")
-    ).toBeInTheDocument();
 
-    // Clean up DOM before re-rendering with different role
-    cleanup();
-
-    // 2. As manager (not owner) -> hidden
-    mockGetMe.mockResolvedValue({
-      user_id: "user-mgr",
-      email: "mgr@example.com",
-      display_name: "Manager",
-      is_active: true,
-      roles: ["member"],
-      created_at: new Date().toISOString(),
-      last_login_at: null,
-    });
-
-    renderServerExposurePage();
+    expect(await screen.findByText("Network & Public Exposure")).toBeInTheDocument();
     expect(
       screen.queryByText("Instance Exposure Controls (Owner-Only)")
     ).not.toBeInTheDocument();
-  });
-
-  it("requires typed confirmation before stopping all exposures", async () => {
-    renderServerExposurePage();
-
-    const stopAllBtn = await screen.findByRole("button", { name: /Stop All Exposures/i });
-    fireEvent.click(stopAllBtn);
-
-    expect(screen.getByText("Stop All Instance Exposures")).toBeInTheDocument();
-    const typedInput = screen.getByLabelText(/Type STOP ALL to confirm/i);
-    const confirmBtn = screen.getByRole("button", { name: "Stop All Exposures" });
-
-    // Blocked until exact match typed
-    expect(confirmBtn).toBeDisabled();
-
-    fireEvent.change(typedInput, { target: { value: "wrong text" } });
-    expect(confirmBtn).toBeDisabled();
-
-    fireEvent.change(typedInput, { target: { value: "STOP ALL" } });
-    expect(confirmBtn).toBeEnabled();
-
-    mockStopAllExposures.mockResolvedValueOnce({ disabled_count: 3 });
-    fireEvent.click(confirmBtn);
-
-    await waitFor(() => {
-      expect(mockStopAllExposures).toHaveBeenCalled();
-      expect(mockToast).toHaveBeenCalledWith("success", "All Exposures Stopped", "Successfully disabled 3 active exposure(s).");
-    });
-  });
-
-  it("requires typed confirmation before resetting playit agent credentials", async () => {
-    renderServerExposurePage();
-
-    const resetBtn = await screen.findByRole("button", { name: /Reset playit Agent/i });
-    fireEvent.click(resetBtn);
-
-    expect(screen.getByText("Reset playit.gg Host Agent")).toBeInTheDocument();
-    const typedInput = screen.getByLabelText(/Type RESET to confirm/i);
-    const confirmBtn = screen.getByRole("button", { name: "Reset Agent Credentials" });
-
-    expect(confirmBtn).toBeDisabled();
-
-    fireEvent.change(typedInput, { target: { value: "RESET" } });
-    expect(confirmBtn).toBeEnabled();
-
-    mockResetAgent.mockResolvedValueOnce({ claimed: false, process_status: "STOPPED" });
-    fireEvent.click(confirmBtn);
-
-    await waitFor(() => {
-      expect(mockResetAgent).toHaveBeenCalled();
-      expect(mockToast).toHaveBeenCalledWith("success", "Agent Credentials Reset", "Host playit agent credentials cleared and unclaimed.");
-    });
+    expect(screen.queryByRole("button", { name: /Stop All Exposures/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Reset playit Agent/i })).not.toBeInTheDocument();
   });
 
   it("requires typed confirmation when switching methods with active targets", async () => {
@@ -1238,6 +1170,157 @@ describe("ServerExposurePage", () => {
         "Tunnel error",
       );
       expect(screen.queryByText("Tunnel active")).not.toBeInTheDocument();
+    });
+
+    it("shows separate tunnel and Minecraft server status pills", async () => {
+      mockGetServerExposure.mockResolvedValue({
+        ...defaultExposureResponse,
+        method: "playit",
+        desired_state: "ENABLED",
+        aggregate_status: "ACTIVE",
+        targets: [
+          {
+            id: "tgt-1",
+            exposure_id: "exp-1",
+            protocol: "tcp",
+            service_type: "java",
+            local_port: 25565,
+            public_address: "survival.ply.gg:12345",
+            status: "ACTIVE",
+            error_code: null,
+            error_message: null,
+            dashboard_url: null,
+            setup_instructions: null,
+          },
+        ],
+      });
+
+      renderServerExposurePage();
+
+      expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent(
+        "Tunnel: Active"
+      );
+      expect(screen.getByTestId("server-status-pill")).toHaveTextContent(
+        "Minecraft Server: Online"
+      );
+      expect(screen.getByTestId("connection-summary")).toHaveTextContent(
+        "Players can connect at survival.ply.gg:12345"
+      );
+    });
+
+    it("shows the Minecraft server as Offline separately from an active tunnel", async () => {
+      mockGetServer.mockResolvedValue({ ...defaultServerDetail, status: "stopped" });
+      mockGetServerExposure.mockResolvedValue({
+        ...defaultExposureResponse,
+        method: "playit",
+        desired_state: "ENABLED",
+        aggregate_status: "ACTIVE",
+        branch_runtime_status: "stopped",
+        targets: [
+          {
+            id: "tgt-1",
+            exposure_id: "exp-1",
+            protocol: "tcp",
+            service_type: "java",
+            local_port: 25565,
+            public_address: "survival.ply.gg:12345",
+            status: "ACTIVE",
+            error_code: null,
+            error_message: null,
+            dashboard_url: null,
+            setup_instructions: null,
+          },
+        ],
+      });
+
+      renderServerExposurePage();
+
+      expect(await screen.findByTestId("server-status-pill")).toHaveTextContent(
+        "Minecraft Server: Offline"
+      );
+      expect(screen.getByTestId("tunnel-status-pill")).toHaveTextContent("Tunnel: Active");
+      const testBtn = screen.getByTestId("test-reachability-btn");
+      expect(testBtn).toBeDisabled();
+      expect(testBtn).toHaveAttribute("title", expect.stringContaining("Server is offline"));
+    });
+
+    it("disables Test Reachability with an explanation while the tunnel is starting", async () => {
+      mockGetServerExposure.mockResolvedValue({
+        ...defaultExposureResponse,
+        method: "playit",
+        desired_state: "ENABLED",
+        aggregate_status: "STARTING",
+      });
+
+      renderServerExposurePage();
+
+      const testBtn = await screen.findByTestId("test-reachability-btn");
+      expect(testBtn).toBeDisabled();
+      expect(testBtn).toHaveAttribute(
+        "title",
+        "Tunnel is still starting — wait a moment and try again."
+      );
+      expect(screen.getByTestId("tunnel-status-pill")).toHaveTextContent(
+        "Tunnel: Starting..."
+      );
+    });
+
+    it("renders tunnel-starting probe state in plain language instead of Java TCP Unknown", async () => {
+      mockGetServerExposure
+        .mockResolvedValueOnce({
+          ...defaultExposureResponse,
+          method: "playit",
+          desired_state: "ENABLED",
+          aggregate_status: "ACTIVE",
+        })
+        .mockResolvedValueOnce({
+          ...defaultExposureResponse,
+          method: "playit",
+          desired_state: "ENABLED",
+          aggregate_status: "ACTIVE",
+          reachability: {
+            reachable: null,
+            state: "tunnel_starting",
+            probe_reason: "tunnel_starting",
+            summary: "Tunnel is still starting — wait a moment and try again.",
+            detail: "The public connection address has not been assigned yet.",
+            target_address: "",
+            error: "Tunnel is still starting — wait a moment and try again.",
+          },
+        });
+
+      renderServerExposurePage();
+
+      fireEvent.click(await screen.findByTestId("test-reachability-btn"));
+
+      const banner = await screen.findByTestId("reachability-result");
+      expect(banner).toHaveAttribute("data-probe-state", "tunnel_starting");
+      expect(banner).toHaveTextContent(
+        "Tunnel is still starting — wait a moment and try again."
+      );
+      expect(banner).not.toHaveTextContent("Java TCP Unknown");
+    });
+
+    it("collapses technical diagnostics by default and expands on click", async () => {
+      renderServerExposurePage();
+
+      expect(await screen.findByText("Network & Public Exposure")).toBeInTheDocument();
+      const diagnostics = screen.getByTestId("technical-diagnostics") as HTMLDetailsElement;
+      expect(diagnostics.open).toBe(false);
+      expect(screen.getByText("Technical Diagnostics")).toBeInTheDocument();
+      // The plain summary is visible at the top; raw diagnostics stay collapsed.
+      expect(screen.getByTestId("connection-summary")).toBeInTheDocument();
+      fireEvent.click(screen.getByText("Technical Diagnostics"));
+      expect(diagnostics.open).toBe(true);
+      expect(screen.getByText(/Service bind:/)).toBeInTheDocument();
+    });
+
+    it("renders real brand marks for playit and Cloudflare method cards", async () => {
+      const { container } = renderServerExposurePage();
+
+      expect(await screen.findByText("Network & Public Exposure")).toBeInTheDocument();
+      expect(container.querySelector('svg[aria-label="playit"]')).not.toBeNull();
+      expect(container.querySelector('svg[aria-label="cloudflare"]')).not.toBeNull();
     });
   });
 });

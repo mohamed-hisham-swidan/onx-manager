@@ -49,6 +49,9 @@ vi.mock("@/services/api", () => {
     updateAccessMode: mockUpdateAccessMode,
     getPanelExposure: mockGetPanelExposure,
     getAgentStatus: mockGetAgentStatus,
+    stopAllExposures: () => Promise.resolve({ disabled_count: 0 }),
+    resetAgent: () => Promise.resolve({ claimed: false, process_status: "STOPPED" }),
+    removeCredentials: () => Promise.resolve({ success: true }),
   };
   return {
     createApiClient: () => client,
@@ -78,7 +81,7 @@ describe("AccessSection Component", () => {
   });
 
   it("1 & 3. Displays active access mode correctly for Owner", async () => {
-    mockGetMe.mockResolvedValueOnce({
+    mockGetMe.mockResolvedValue({
       user_id: "u-owner",
       roles: ["owner"],
       permissions: ["admin:full", "global.*"],
@@ -98,7 +101,7 @@ describe("AccessSection Component", () => {
   });
 
   it("2. Displays Owner Access Required for Non-Owner user", async () => {
-    mockGetMe.mockResolvedValueOnce({
+    mockGetMe.mockResolvedValue({
       user_id: "u-admin",
       roles: ["admin"],
       permissions: ["admin:full"],
@@ -119,7 +122,7 @@ describe("AccessSection Component", () => {
   });
 
   it("4 & 5 & 12. Selecting a different mode (LOCAL -> GLOBAL) opens confirmation modal with warning", async () => {
-    mockGetMe.mockResolvedValueOnce({
+    mockGetMe.mockResolvedValue({
       user_id: "u-owner",
       roles: ["owner"],
       permissions: ["admin:full", "global.*"],
@@ -145,7 +148,7 @@ describe("AccessSection Component", () => {
   });
 
   it("6. Clicking Cancel closes modal without performing mutation", async () => {
-    mockGetMe.mockResolvedValueOnce({
+    mockGetMe.mockResolvedValue({
       user_id: "u-owner",
       roles: ["owner"],
       permissions: ["admin:full", "global.*"],
@@ -170,7 +173,7 @@ describe("AccessSection Component", () => {
   });
 
   it("7 & 8. Confirming switch performs mutation and updates UI", async () => {
-    mockGetMe.mockResolvedValueOnce({
+    mockGetMe.mockResolvedValue({
       user_id: "u-owner",
       roles: ["owner"],
       permissions: ["admin:full", "global.*"],
@@ -203,7 +206,7 @@ describe("AccessSection Component", () => {
   });
 
   it("9 & 10. Handles mutation errors (403 / network failure) gracefully", async () => {
-    mockGetMe.mockResolvedValueOnce({
+    mockGetMe.mockResolvedValue({
       user_id: "u-owner",
       roles: ["owner"],
       permissions: ["admin:full", "global.*"],
@@ -229,7 +232,7 @@ describe("AccessSection Component", () => {
   });
 
   it("11. Displays correct confirmation warning for GLOBAL -> LOCAL switch", async () => {
-    mockGetMe.mockResolvedValueOnce({
+    mockGetMe.mockResolvedValue({
       user_id: "u-owner",
       roles: ["owner"],
       permissions: ["admin:full", "global.*"],
@@ -251,4 +254,50 @@ describe("AccessSection Component", () => {
       screen.getByText(/Open sign-ups will open immediately with default Viewer permissions/i)
     ).toBeInTheDocument();
   });
+  it("renders instance exposure controls for Owners at the bottom of Remote & Access", async () => {
+    mockGetMe.mockResolvedValue({
+      user_id: "u-owner",
+      roles: ["owner"],
+      permissions: ["admin:full", "global.*"],
+    });
+    mockGetSetupStatus.mockResolvedValue({
+      initialized: true,
+      access_mode: "LOCAL",
+      user_count: 1,
+      version: "0.1.0",
+    });
+
+    const { container } = renderAccessSection();
+
+    expect(
+      await screen.findByText("Instance Exposure Controls (Owner-Only)")
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Stop All Exposures/i })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /Cloudflare/i })).toBeInTheDocument();
+    // Unified panel method cards carry real brand marks.
+    expect(container.querySelector('svg[aria-label="cloudflare"]')).not.toBeNull();
+    expect(container.querySelector('svg[aria-label="playit"]')).not.toBeNull();
+  });
+
+  it("does not render instance exposure controls for non-Owners", async () => {
+    mockGetMe.mockResolvedValue({
+      user_id: "u-admin",
+      roles: ["admin"],
+      permissions: ["admin:full"],
+    });
+    mockGetSetupStatus.mockResolvedValue({
+      initialized: true,
+      access_mode: "LOCAL",
+      user_count: 2,
+      version: "0.1.0",
+    });
+
+    renderAccessSection();
+
+    expect(await screen.findByText("Owner Access Required")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Instance Exposure Controls (Owner-Only)")
+    ).not.toBeInTheDocument();
+  });
+
 });

@@ -1,7 +1,11 @@
 import { useState, useRef } from "react";
-import { Icon, type IconName } from "@/components/ui/Icon";
+import { Icon } from "@/components/ui/Icon";
 import { Modal } from "@/components/ui/Modal";
 import { PlayitClaimCard } from "@/server_manager/components/PlayitClaimCard";
+import {
+  ExposureMethodCards,
+  type ExposureMethodCardItem,
+} from "@/server_manager/components/exposure/ExposureMethodCards";
 import type {
   ExposureMethodType,
   ServerExposureResponse,
@@ -9,37 +13,31 @@ import type {
   ClaimResponse,
 } from "@/types";
 
-const EXPOSURE_METHODS: ReadonlyArray<{
-  id: ExposureMethodType;
-  icon: IconName;
-  title: string;
-  description: string;
-  badge?: { label: string; className: string };
-}> = [
+const EXPOSURE_METHODS: ReadonlyArray<ExposureMethodCardItem> = [
   {
     id: "none",
-    icon: "lock",
+    icon: { kind: "icon", name: "lock" },
     title: "Not Exposed",
-    description: "Managed provider route off. Direct, LAN, or manually forwarded ingress may still work.",
+    description: "Players connect on your local network only.",
   },
   {
     id: "playit",
-    icon: "globe",
+    icon: { kind: "brand", name: "playit" },
     title: "playit.gg",
-    description: "Shared tunnel for Java (TCP), Bedrock and voice (UDP), even behind CGNAT.",
+    description: "Works behind CGNAT with a public address.",
     badge: { label: "Recommended", className: "bg-accent-primary/12 text-text-accent" },
   },
   {
     id: "port_forward",
-    icon: "network",
+    icon: { kind: "icon", name: "network" },
     title: "Port Forward",
-    description: "UPnP router mapping for direct access via your public IP.",
+    description: "Direct access via your router's public IP.",
   },
   {
     id: "cloudflare_tcp",
-    icon: "shield",
+    icon: { kind: "brand", name: "cloudflare" },
     title: "Cloudflare TCP",
-    description: "Encrypted TCP tunnel. Requires Modflared or cloudflared on the player’s device.",
+    description: "Encrypted tunnel; players need extra software.",
     badge: { label: "Advanced", className: "bg-status-warning-bg text-status-warning" },
   },
 ];
@@ -251,43 +249,13 @@ export function ServerExposureMethodSelector({
           )}
         </div>
 
-        <div className="grid grid-cols-1 gap-3 @lg:grid-cols-2 @5xl:grid-cols-4">
-          {EXPOSURE_METHODS.map(({ id, icon, title, description, badge }) => {
-            const selected = draftMethod === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                disabled={isReadOnly}
-                aria-pressed={selected}
-                onClick={() => handleCardClick(id)}
-                className={`flex min-w-0 flex-col items-start gap-2 rounded-xl border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus ${
-                  selected
-                    ? "border-accent-primary bg-accent-primary/10 shadow-xs"
-                    : "border-border-subtle bg-surface-page enabled:hover:border-border-hover enabled:hover:bg-surface-hover"
-                } ${isReadOnly ? "cursor-default" : "cursor-pointer"}`}
-              >
-                <span className="flex w-full items-start justify-between gap-2">
-                  <span className={`flex size-8 shrink-0 items-center justify-center rounded-lg ${
-                    selected ? "bg-accent-primary/12 text-text-accent" : "bg-surface-muted text-text-secondary"
-                  }`}>
-                    <Icon name={icon} size={16} />
-                  </span>
-                  {selected && <Icon name="check" size={15} className="mt-0.5 shrink-0 text-text-accent" />}
-                </span>
-                <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <span className="text-sm font-semibold text-text-primary">{title}</span>
-                  {badge && (
-                    <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${badge.className}`}>
-                      {badge.label}
-                    </span>
-                  )}
-                </span>
-                <span className="text-xs leading-relaxed text-text-muted">{description}</span>
-              </button>
-            );
-          })}
-        </div>
+        <ExposureMethodCards
+          methods={EXPOSURE_METHODS}
+          selectedId={draftMethod}
+          disabled={isReadOnly}
+          onSelect={(id) => handleCardClick(id as ExposureMethodType)}
+          gridClassName="grid grid-cols-1 gap-3 @lg:grid-cols-2 @5xl:grid-cols-4"
+        />
       </div>
 
       {/* Configuration Panel for Selected Draft Method */}

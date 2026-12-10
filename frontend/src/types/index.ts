@@ -712,6 +712,14 @@ export interface TargetResponse {
   setup_instructions: string | null;
 }
 
+export type ReachabilityProbeState =
+  | "tunnel_starting"
+  | "server_offline"
+  | "not_configured"
+  | "unsupported_method"
+  | "reachable"
+  | "unreachable";
+
 export interface ReachabilityProbeResult {
   reachable: boolean | null;
   observed_at?: string | null;
@@ -726,6 +734,10 @@ export interface ReachabilityProbeResult {
   players_max?: number | null;
   motd?: string | null;
   error?: string | null;
+  state?: ReachabilityProbeState | null;
+  probe_reason?: string | null;
+  summary?: string | null;
+  detail?: string | null;
 }
 
 export interface ServerExposureResponse {

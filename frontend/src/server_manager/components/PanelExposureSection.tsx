@@ -1,6 +1,10 @@
 import { useState, useMemo, useRef, type KeyboardEvent } from "react";
 import { usePanelExposure } from "@/server_manager/hooks/usePanelExposure";
 import { PlayitClaimCard } from "@/server_manager/components/PlayitClaimCard";
+import {
+  ExposureMethodCards,
+  type ExposureMethodCardItem,
+} from "@/server_manager/components/exposure/ExposureMethodCards";
 import { useClipboard } from "@/hooks/useClipboard";
 import { Icon } from "@/components/ui/Icon";
 import { Modal } from "@/components/ui/Modal";
@@ -84,6 +88,34 @@ function EyeIcon({ open }: { open: boolean }) {
     </svg>
   );
 }
+
+const PANEL_EXPOSURE_METHODS: ReadonlyArray<ExposureMethodCardItem> = [
+  {
+    id: "none",
+    icon: { kind: "icon", name: "lock" },
+    title: "Local Only",
+    description: "Reachable on localhost and LAN only.",
+  },
+  {
+    id: "cloudflare_tunnel",
+    icon: { kind: "brand", name: "cloudflare" },
+    title: "Cloudflare",
+    description: "Encrypted HTTPS tunnel, works behind CGNAT.",
+    badge: { label: "Recommended", className: "bg-accent-primary/12 text-text-accent shrink-0" },
+  },
+  {
+    id: "playit_http",
+    icon: { kind: "brand", name: "playit" },
+    title: "playit.gg",
+    description: "Panel tunnel via the shared playit agent.",
+  },
+  {
+    id: "port_forward",
+    icon: { kind: "icon", name: "network" },
+    title: "Port Forward",
+    description: "Direct access via your router's public IP.",
+  },
+];
 
 export function PanelExposureSection() {
   const { isLocalZeroLogin } = useDeploymentProfile();
@@ -659,100 +691,12 @@ export function PanelExposureSection() {
         <span className="text-xs font-medium text-text-muted uppercase tracking-wider">
           Select Exposure Method
         </span>
-        <div className="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-4 gap-3">
-          {/* 1. None */}
-          <button
-            type="button"
-            aria-pressed={draftMethod === "none"}
-            onClick={() => handleSelectMethod("none")}
-            className={`min-w-0 overflow-hidden p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
-              draftMethod === "none"
-                ? "border-accent-primary bg-accent-primary/10 shadow-xs"
-                : "border-border-subtle hover:border-border-hover bg-surface-page"
-            }`}
-          >
-            <div className="flex items-start justify-between gap-2 mb-1 min-w-0">
-              <h4 className="text-sm font-semibold text-text-primary min-w-0">Local Only</h4>
-              {draftMethod === "none" && (
-                <Icon name="check" size={15} className="text-text-accent shrink-0 mt-0.5" />
-              )}
-            </div>
-            <p className="text-xs text-text-muted">
-              Reachable on localhost and LAN only.
-            </p>
-          </button>
-
-          {/* 2. Cloudflare */}
-          <button
-            type="button"
-            aria-pressed={draftMethod === "cloudflare_tunnel"}
-            onClick={() => handleSelectMethod("cloudflare_tunnel")}
-            className={`min-w-0 overflow-hidden p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
-              draftMethod === "cloudflare_tunnel"
-                ? "border-accent-primary bg-accent-primary/10 shadow-xs"
-                : "border-border-subtle hover:border-border-hover bg-surface-page"
-            }`}
-          >
-            <div className="flex items-start justify-between gap-2 mb-1 min-w-0">
-              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                <h4 className="text-sm font-semibold text-text-primary">Cloudflare</h4>
-                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-accent-primary/12 text-text-accent shrink-0">
-                  Recommended
-                </span>
-              </div>
-              {draftMethod === "cloudflare_tunnel" && (
-                <Icon name="check" size={15} className="text-text-accent shrink-0 mt-0.5" />
-              )}
-            </div>
-            <p className="text-xs text-text-muted">
-              Encrypted HTTPS tunnel behind CGNAT.
-            </p>
-          </button>
-
-          {/* 3. playit.gg */}
-          <button
-            type="button"
-            aria-pressed={draftMethod === "playit_http"}
-            onClick={() => handleSelectMethod("playit_http")}
-            className={`min-w-0 overflow-hidden p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
-              draftMethod === "playit_http"
-                ? "border-accent-primary bg-accent-primary/10 shadow-xs"
-                : "border-border-subtle hover:border-border-hover bg-surface-page"
-            }`}
-          >
-            <div className="flex items-start justify-between gap-2 mb-1 min-w-0">
-              <h4 className="text-sm font-semibold text-text-primary min-w-0">playit.gg</h4>
-              {draftMethod === "playit_http" && (
-                <Icon name="check" size={15} className="text-text-accent shrink-0 mt-0.5" />
-              )}
-            </div>
-            <p className="text-xs text-text-muted">
-              Edge tunnel via shared playit agent.
-            </p>
-          </button>
-
-          {/* 4. Port Forward */}
-          <button
-            type="button"
-            aria-pressed={draftMethod === "port_forward"}
-            onClick={() => handleSelectMethod("port_forward")}
-            className={`min-w-0 overflow-hidden p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
-              draftMethod === "port_forward"
-                ? "border-accent-primary bg-accent-primary/10 shadow-xs"
-                : "border-border-subtle hover:border-border-hover bg-surface-page"
-            }`}
-          >
-            <div className="flex items-start justify-between gap-2 mb-1 min-w-0">
-              <h4 className="text-sm font-semibold text-text-primary min-w-0">Port Forward</h4>
-              {draftMethod === "port_forward" && (
-                <Icon name="check" size={15} className="text-text-accent shrink-0 mt-0.5" />
-              )}
-            </div>
-            <p className="text-xs text-text-muted">
-              UPnP router mapping on public IP.
-            </p>
-          </button>
-        </div>
+        <ExposureMethodCards
+          methods={PANEL_EXPOSURE_METHODS}
+          selectedId={draftMethod}
+          onSelect={(id) => handleSelectMethod(id as PanelExposureMethodType)}
+          gridClassName="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-4 gap-3"
+        />
       </div>
 
       {/* Configuration Panel for Selected Method */}

@@ -662,7 +662,13 @@ class PlayitAgentSupervisor:
                 if self.is_running:
                     self._last_health_at = time.monotonic()
                     if self._status in (ExposureStatus.STARTING, ExposureStatus.DEGRADED):
-                        self._set_status(ExposureStatus.ACTIVE)
+                        # A running process alone does not prove the tunnel is
+                        # ready; stay STARTING until the agent socket responds.
+                        socket_alive = await _probe_unix_socket(
+                            self.socket_path, timeout=SOCKET_PROBE_TIMEOUT_SECONDS
+                        )
+                        if socket_alive:
+                            self._set_status(ExposureStatus.ACTIVE)
                     if self._on_reconcile:
                         try:
                             await self._on_reconcile()
