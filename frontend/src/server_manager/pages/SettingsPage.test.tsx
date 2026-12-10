@@ -84,6 +84,25 @@ vi.mock("@/services/api", () => ({
     revokeOtherBrowserSessions,
     getUpdate,
     listInvites: vi.fn().mockResolvedValue([]),
+    listUsers: vi.fn().mockResolvedValue([
+      {
+        user_id: "u1",
+        username: "boss",
+        email: "owner@example.com",
+        display_name: "Owner",
+        is_active: true,
+        roles: ["owner"],
+        global_role: "owner",
+        all_servers_access: true,
+        assigned_server_ids: [],
+        denied_permissions: [],
+        created_at: "2026-01-01T00:00:00Z",
+        last_login_at: null,
+      },
+    ]),
+    adminCreateUser: vi.fn(),
+    updateUserAccess: vi.fn(),
+    updateUser: vi.fn(),
     listServers: vi.fn().mockResolvedValue([]),
     createInvite: vi.fn(),
     revokeInvite: vi.fn(),
@@ -482,5 +501,43 @@ describe("SettingsPage", () => {
     // Navigating back to General still shows ForbiddenState cleanly inside SettingsShell
     renderPage("/settings");
     expect(screen.getByText("Settings Access Restricted")).toBeInTheDocument();
+  });
+
+  it("renders the Add User sub-page inside the Settings shell at /settings/users/new", async () => {
+    renderPage("/settings/users/new");
+    expect(await screen.findByRole("heading", { name: "Add User Account" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Settings" })).toBeInTheDocument();
+    expect(screen.getAllByRole("tab", { name: /Users & Invitations/i })[0]).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Back to Users & Invitations/i })).toBeInTheDocument();
+  });
+
+  it("renders the invitation sub-page at /settings/users/invite and returns to the Invitations sub-tab on back", async () => {
+    renderPage("/settings/users/invite");
+    expect(await screen.findByRole("heading", { name: "Create User Invitation" })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Back to Users & Invitations/i }));
+    expect(await screen.findByRole("heading", { name: "Invitations" })).toBeInTheDocument();
+  });
+
+  it("renders the edit sub-page at /settings/users/:userId/edit", async () => {
+    renderPage("/settings/users/u1/edit");
+    expect(await screen.findByRole("heading", { name: /Edit Access: Owner/i })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("shows User not found on the edit sub-page for an unknown id", async () => {
+    renderPage("/settings/users/missing-user/edit");
+    expect(await screen.findByText("User not found")).toBeInTheDocument();
+  });
+
+  it("keeps /settings?tab=users and /settings?tab=invitations working as list routes", async () => {
+    const { unmount } = renderPage("/settings?tab=users");
+    expect(await screen.findByRole("heading", { name: "Team Members" })).toBeInTheDocument();
+    unmount();
+
+    renderPage("/settings?tab=invitations");
+    expect(await screen.findByRole("heading", { name: "Invitations" })).toBeInTheDocument();
   });
 });

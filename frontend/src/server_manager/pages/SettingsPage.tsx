@@ -1,4 +1,4 @@
-import { useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useSettings } from "@/server_manager/hooks/useSettings";
 import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import { ApiError } from "@/services/api";
@@ -9,6 +9,11 @@ import { AppearanceSettingsSection } from "@/server_manager/components/Appearanc
 import { ModpacksCacheTab } from "@/server_manager/components/settings/ModpacksCacheTab";
 import { AccessSection } from "@/server_manager/components/AccessSection";
 import { UsersPermissionsSection } from "@/server_manager/components/UsersPermissionsSection";
+import {
+  AddUserPage,
+  EditUserPage,
+  InviteUserPage,
+} from "@/server_manager/components/users/UserAccountPages";
 import { SessionSettingsTab } from "@/server_manager/components/settings/SessionSettingsTab";
 import { UpdateSection } from "@/server_manager/components/settings/UpdateSection";
 import { ApiKeysPage } from "@/server_manager/pages/ApiKeysPage";
@@ -44,6 +49,20 @@ function resolveTab(rawTab: string | null): {
   return { tab: "general", initialSubTab: "users" };
 }
 
+type SettingsUserSubpage =
+  | { kind: "new" }
+  | { kind: "invite" }
+  | { kind: "edit"; userId: string }
+  | null;
+
+function resolveSettingsUserSubpage(pathname: string): SettingsUserSubpage {
+  if (pathname === "/settings/users/new") return { kind: "new" };
+  if (pathname === "/settings/users/invite") return { kind: "invite" };
+  const match = pathname.match(/^\/settings\/users\/([^/]+)\/edit$/);
+  if (match) return { kind: "edit", userId: decodeURIComponent(match[1]) };
+  return null;
+}
+
 function isForbiddenError(err: unknown): boolean {
   if (err instanceof ApiError && err.status === 403) return true;
   if (err instanceof Error && /\b403\b|forbidden|permission/i.test(err.message)) return true;
@@ -52,21 +71,29 @@ function isForbiddenError(err: unknown): boolean {
 
 export function SettingsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const { tab: activeTab, initialSubTab } = resolveTab(searchParams.get("tab"));
+  const location = useLocation();
+  const navigate = useNavigate();
+  const userSubpage = resolveSettingsUserSubpage(location.pathname);
+  const { tab: paramTab, initialSubTab } = resolveTab(searchParams.get("tab"));
+  const activeTab: SettingsTabId = userSubpage ? "users" : paramTab;
 
   const handleTabChange = (tabId: SettingsTabId) => {
-    setSearchParams(
-      (prev) => {
-        const next = new URLSearchParams(prev);
-        if (tabId === "general") {
-          next.delete("tab");
-        } else {
-          next.set("tab", tabId);
-        }
-        return next;
-      },
-      { replace: true },
-    );
+    const buildSearch = (prev: URLSearchParams) => {
+      const next = new URLSearchParams(prev);
+      if (tabId === "general") {
+        next.delete("tab");
+      } else {
+        next.set("tab", tabId);
+      }
+      return next;
+    };
+    if (userSubpage) {
+      const next = buildSearch(new URLSearchParams());
+      const search = next.toString();
+      navigate(search ? `/settings?${search}` : "/settings", { replace: true });
+      return;
+    }
+    setSearchParams(buildSearch, { replace: true });
   };
 
   const { data: settings, isLoading, error, refetch } = useSettings();
@@ -152,6 +179,12 @@ export function SettingsPage() {
         <ModpacksCacheTab />
       ) : activeTab === "access" ? (
         <AccessSection />
+      ) : userSubpage?.kind === "new" ? (
+        <AddUserPage />
+      ) : userSubpage?.kind === "invite" ? (
+        <InviteUserPage />
+      ) : userSubpage?.kind === "edit" ? (
+        <EditUserPage userId={userSubpage.userId} />
       ) : activeTab === "users" ? (
         <UsersPermissionsSection initialSubTab={initialSubTab} />
       ) : activeTab === "sessions" ? (

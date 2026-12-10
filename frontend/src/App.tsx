@@ -152,6 +152,9 @@ export default function App() {
                     }
                   />
                   <Route path="settings" element={<SettingsPage />} />
+                  <Route path="settings/users/new" element={<SettingsPage />} />
+                  <Route path="settings/users/invite" element={<SettingsPage />} />
+                  <Route path="settings/users/:userId/edit" element={<SettingsPage />} />
                   <Route path="settings/api-keys" element={<ApiKeysPage />} />
                   <Route path="update" element={<Navigate to="/settings?tab=update" replace />} />
                   <Route path="info" element={<InfoPage />} />

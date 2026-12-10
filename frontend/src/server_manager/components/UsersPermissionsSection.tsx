@@ -1,9 +1,8 @@
 import { useState, useMemo } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "react-router-dom";
 import { createAuthenticatedApi } from "@/services/api";
-import { queryKeys } from "@/services/queryClient";
 import { Icon } from "@/components/ui/Icon";
-import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { ErrorState, Skeleton } from "@/components/ui/States";
@@ -13,9 +12,9 @@ import {
   normalizeCanonicalRole,
   useAuthPermissions,
 } from "@/hooks/useAuthPermissions";
-import { RoleScopeSelector } from "@/server_manager/components/RoleScopeSelector";
 import { InvitationsSection } from "@/server_manager/components/InvitationsSection";
-import type { CanonicalRole, UserResponse } from "@/types";
+import { invalidateUserCaches } from "@/server_manager/components/users/accountAccessUtils";
+import type { UserResponse } from "@/types";
 import type { ServerResponse } from "@/server_manager/types";
 
 export interface UsersPermissionsSectionProps {
@@ -27,30 +26,16 @@ export function UsersPermissionsSection({
 }: UsersPermissionsSectionProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const auth = useAuthPermissions();
 
   const [subTab, setSubTab] = useState<"users" | "invitations">(initialSubTab);
-
-  // Add User modal state
-  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
-  const [newUsername, setNewUsername] = useState("");
-  const [newDisplayName, setNewDisplayName] = useState("");
-  const [newEmail, setNewEmail] = useState("");
-  const [newPassword, setNewPassword] = useState("");
-  const [newRole, setNewRole] = useState<CanonicalRole>("viewer");
-  const [newAllServers, setNewAllServers] = useState(false);
-  const [newServerIds, setNewServerIds] = useState<string[]>([]);
-  const [newDenied, setNewDenied] = useState<string[]>([]);
-  const [addError, setAddError] = useState<string | null>(null);
-
-  // Edit User Access modal state
-  const [editTarget, setEditTarget] = useState<UserResponse | null>(null);
-  const [editRole, setEditRole] = useState<CanonicalRole>("viewer");
-  const [editAllServers, setEditAllServers] = useState(false);
-  const [editServerIds, setEditServerIds] = useState<string[]>([]);
-  const [editDenied, setEditDenied] = useState<string[]>([]);
-  const [editIsActive, setEditIsActive] = useState(true);
-  const [editError, setEditError] = useState<string | null>(null);
+  const [prevInitialSubTab, setPrevInitialSubTab] =
+    useState<"users" | "invitations">(initialSubTab);
+  if (initialSubTab !== prevInitialSubTab) {
+    setPrevInitialSubTab(initialSubTab);
+    setSubTab(initialSubTab);
+  }
 
   // Delete User confirm state
   const [deleteTarget, setDeleteTarget] = useState<UserResponse | null>(null);
@@ -69,11 +54,7 @@ export function UsersPermissionsSection({
     enabled: canManage && typeof api.listUsers === "function",
   });
 
-  const {
-    data: servers = [],
-    isLoading: isLoadingServers,
-    isError: serversError,
-  } = useQuery({
+  const { data: servers = [] } = useQuery({
     queryKey: ["servers"],
     queryFn: () => api.listServers(),
     enabled: canManage && typeof api.listServers === "function",
@@ -84,71 +65,13 @@ export function UsersPermissionsSection({
     [servers],
   );
 
-  const invalidateUserCaches = () => {
-    queryClient.invalidateQueries({ queryKey: ["users"] });
-    queryClient.invalidateQueries({ queryKey: ["currentUser"] });
-    queryClient.invalidateQueries({ queryKey: queryKeys.auth.me });
-  };
-
-  const createUserMutation = useMutation({
-    mutationFn: () =>
-      api.adminCreateUser({
-        username: newUsername.trim(),
-        display_name: newDisplayName.trim() || undefined,
-        email: newEmail.trim() || undefined,
-        password: newPassword,
-        role: newRole,
-        all_servers_access: newRole === "owner" || newRole === "admin" ? true : newAllServers,
-        server_ids: newRole === "owner" || newRole === "admin" || newAllServers ? [] : newServerIds,
-        denied_permissions: newRole === "owner" || newRole === "admin" ? [] : newDenied,
-        is_active: true,
-      }),
-    onSuccess: (created) => {
-      setIsAddModalOpen(false);
-      invalidateUserCaches();
-      toast(
-        "success",
-        "User created",
-        `"${created.display_name || created.username}" added as ${ROLE_LABELS[normalizeCanonicalRole(created)]}.`,
-      );
-    },
-    onError: (err) => {
-      setAddError(err instanceof Error ? err.message : "Failed to create user");
-    },
-  });
-
-  const updateAccessMutation = useMutation({
-    mutationFn: () => {
-      if (!editTarget) throw new Error("No target user selected");
-      return api.updateUserAccess(editTarget.user_id, {
-        role: editRole,
-        all_servers_access: editRole === "owner" || editRole === "admin" ? true : editAllServers,
-        server_ids:
-          editRole === "owner" || editRole === "admin" || editAllServers ? [] : editServerIds,
-        denied_permissions:
-          editRole === "owner" || editRole === "admin" ? [] : editDenied,
-        is_active: editIsActive,
-      });
-    },
-    onSuccess: (updated) => {
-      setEditTarget(null);
-      invalidateUserCaches();
-      toast(
-        "success",
-        "Permissions updated",
-        `Updated access for "${updated.display_name || updated.username}".`,
-      );
-    },
-    onError: (err) => {
-      setEditError(err instanceof Error ? err.message : "Failed to update permissions");
-    },
-  });
+  const invalidateCaches = () => invalidateUserCaches(queryClient);
 
   const toggleActiveMutation = useMutation({
     mutationFn: ({ userId, isActive }: { userId: string; isActive: boolean }) =>
       api.updateUser(userId, { is_active: isActive }),
     onSuccess: (_res, vars) => {
-      invalidateUserCaches();
+      invalidateCaches();
       toast(
         "success",
         vars.isActive ? "User activated" : "User deactivated",
@@ -163,37 +86,13 @@ export function UsersPermissionsSection({
   const deleteUserMutation = useMutation({
     mutationFn: (userId: string) => api.deleteUser(userId),
     onSuccess: () => {
-      invalidateUserCaches();
+      invalidateCaches();
       toast("success", "User deleted", "User account has been removed.");
     },
     onError: (err) => {
       toast("error", "Delete failed", err instanceof Error ? err.message : "Unknown error");
     },
   });
-
-  const openAddModal = () => {
-    setNewUsername("");
-    setNewDisplayName("");
-    setNewEmail("");
-    setNewPassword("");
-    setNewRole("viewer");
-    setNewAllServers(false);
-    setNewServerIds([]);
-    setNewDenied([]);
-    setAddError(null);
-    setIsAddModalOpen(true);
-  };
-
-  const openEditModal = (u: UserResponse) => {
-    const resolved = normalizeCanonicalRole(u);
-    setEditTarget(u);
-    setEditRole(resolved);
-    setEditAllServers(Boolean(u.all_servers_access));
-    setEditServerIds(u.assigned_server_ids ?? []);
-    setEditDenied((u.denied_permissions ?? []).map((p) => String(p)));
-    setEditIsActive(u.is_active);
-    setEditError(null);
-  };
 
   if (auth.isLoading) {
     return (
@@ -249,7 +148,7 @@ export function UsersPermissionsSection({
         </div>
 
         {subTab === "users" && (
-          <Button onClick={openAddModal} icon="plus" size="md">
+          <Button onClick={() => navigate("/settings/users/new")} icon="plus" size="md">
             Add User
           </Button>
         )}
@@ -373,7 +272,7 @@ export function UsersPermissionsSection({
                                 ? "Edit role and server access"
                                 : "Only an Owner can edit an Owner account"
                             }
-                            onClick={() => openEditModal(u)}
+                            onClick={() => navigate(`/settings/users/${u.user_id}/edit`)}
                           >
                             Edit Access
                           </Button>
@@ -412,238 +311,6 @@ export function UsersPermissionsSection({
           </div>
         </div>
       )}
-
-      {/* Add User Modal */}
-      <Modal
-        open={isAddModalOpen}
-        onClose={() => {
-          if (!createUserMutation.isPending) setIsAddModalOpen(false);
-        }}
-        title="Add User Account"
-        description="Directly create an account with a scoped role, server access, and capability limits."
-        size="xl"
-        closeOnBackdrop={false}
-        closeOnEscape={!createUserMutation.isPending}
-        footer={
-          <div className="flex justify-end gap-3">
-            <Button
-              type="button"
-              variant="secondary"
-              size="md"
-              onClick={() => setIsAddModalOpen(false)}
-              disabled={createUserMutation.isPending}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="submit"
-              form="add-user-form"
-              variant="primary"
-              size="md"
-              disabled={createUserMutation.isPending}
-            >
-              {createUserMutation.isPending ? "Creating..." : "Create User"}
-            </Button>
-          </div>
-        }
-      >
-        <form
-          id="add-user-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            setAddError(null);
-            createUserMutation.mutate();
-          }}
-          className="space-y-3"
-        >
-          {addError && (
-            <div
-              role="alert"
-              className="rounded-lg bg-status-danger-bg border border-status-danger-border px-3 py-2 text-xs text-status-danger"
-            >
-              {addError}
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
-            <div>
-              <label
-                htmlFor="add-user-username"
-                className="mb-1 block text-xs font-medium text-text-secondary"
-              >
-                Username *
-              </label>
-              <input
-                id="add-user-username"
-                type="text"
-                required
-                value={newUsername}
-                onChange={(e) => setNewUsername(e.target.value)}
-                disabled={createUserMutation.isPending}
-                placeholder="alex"
-                className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-hidden focus:ring-2 focus:ring-border-focus"
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="add-user-display"
-                className="mb-1 block text-xs font-medium text-text-secondary"
-              >
-                Display Name
-              </label>
-              <input
-                id="add-user-display"
-                type="text"
-                value={newDisplayName}
-                onChange={(e) => setNewDisplayName(e.target.value)}
-                disabled={createUserMutation.isPending}
-                placeholder="Alex"
-                className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-hidden focus:ring-2 focus:ring-border-focus"
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="add-user-email"
-                className="mb-1 block text-xs font-medium text-text-secondary"
-              >
-                Email (optional)
-              </label>
-              <input
-                id="add-user-email"
-                type="email"
-                value={newEmail}
-                onChange={(e) => setNewEmail(e.target.value)}
-                disabled={createUserMutation.isPending}
-                placeholder="alex@example.com"
-                className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-hidden focus:ring-2 focus:ring-border-focus"
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="add-user-password"
-                className="mb-1 block text-xs font-medium text-text-secondary"
-              >
-                Temporary Password (min 8 chars) *
-              </label>
-              <input
-                id="add-user-password"
-                type="password"
-                required
-                minLength={8}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                disabled={createUserMutation.isPending}
-                placeholder="********"
-                className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-hidden focus:ring-2 focus:ring-border-focus"
-              />
-            </div>
-          </div>
-
-          <RoleScopeSelector
-            role={newRole}
-            onRoleChange={setNewRole}
-            allowOwner={auth.isOwner}
-            allServersAccess={newAllServers}
-            onAllServersAccessChange={setNewAllServers}
-            serverIds={newServerIds}
-            onServerIdsChange={setNewServerIds}
-            deniedPermissions={newDenied}
-            onDeniedPermissionsChange={setNewDenied}
-            servers={servers}
-            isLoadingServers={isLoadingServers}
-            serversError={serversError}
-            disabled={createUserMutation.isPending}
-          />
-        </form>
-      </Modal>
-
-      {/* Edit User Access Modal */}
-      <Modal
-        open={Boolean(editTarget)}
-        onClose={() => {
-          if (!updateAccessMutation.isPending) setEditTarget(null);
-        }}
-        title={
-          editTarget
-            ? `Edit Access: ${editTarget.display_name || editTarget.username}`
-            : "Edit User Access"
-        }
-        description="Update global role, server assignments, and capability overrides."
-        size="xl"
-        closeOnBackdrop={false}
-        closeOnEscape={!updateAccessMutation.isPending}
-        footer={
-          <div className="flex justify-end gap-3">
-            <Button
-              type="button"
-              variant="secondary"
-              size="md"
-              onClick={() => setEditTarget(null)}
-              disabled={updateAccessMutation.isPending}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="submit"
-              form="edit-user-access-form"
-              variant="primary"
-              size="md"
-              disabled={updateAccessMutation.isPending}
-            >
-              {updateAccessMutation.isPending ? "Saving..." : "Save Permissions"}
-            </Button>
-          </div>
-        }
-      >
-        <form
-          id="edit-user-access-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            setEditError(null);
-            updateAccessMutation.mutate();
-          }}
-          className="space-y-3"
-        >
-          {editError && (
-            <div
-              role="alert"
-              className="rounded-lg bg-status-danger-bg border border-status-danger-border px-3 py-2 text-xs text-status-danger"
-            >
-              {editError}
-            </div>
-          )}
-
-          <label className="flex items-center gap-2 text-sm text-text-primary cursor-pointer">
-            <input
-              type="checkbox"
-              checked={editIsActive}
-              disabled={updateAccessMutation.isPending}
-              onChange={(e) => setEditIsActive(e.target.checked)}
-              className="h-4 w-4 rounded border-border-default accent-accent-primary"
-            />
-            <span>Account Active</span>
-          </label>
-
-          <RoleScopeSelector
-            role={editRole}
-            onRoleChange={setEditRole}
-            allowOwner={auth.isOwner}
-            allServersAccess={editAllServers}
-            onAllServersAccessChange={setEditAllServers}
-            serverIds={editServerIds}
-            onServerIdsChange={setEditServerIds}
-            deniedPermissions={editDenied}
-            onDeniedPermissionsChange={setEditDenied}
-            servers={servers}
-            isLoadingServers={isLoadingServers}
-            serversError={serversError}
-            disabled={updateAccessMutation.isPending}
-          />
-        </form>
-      </Modal>
 
       {/* Delete User Confirm */}
       <ConfirmDialog

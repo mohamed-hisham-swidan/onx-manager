@@ -173,6 +173,9 @@ Forms use controlled React inputs and submit through the API client, often via T
 | `/servers/:serverId/{mods,plugins}/marketplace` | `ServerShell` → `PluginMarketplacePage` | Type-locked scoped catalog; requires add-on management |
 | `/servers/:serverId/{mods,plugins}/marketplace/:projectId` | `ServerShell` → `PluginDetailPage` | Scoped detail admits viewers; scoped recommendation APIs can still require management |
 | `/settings` | `AppShell` → `SettingsPage` | Global application settings, access mode, invitations |
+| `/settings/users/new` | `AppShell` → `SettingsPage` → `AddUserPage` | Add user account (two-column `AccountAccessForm` sub-page) |
+| `/settings/users/invite` | `AppShell` → `SettingsPage` → `InviteUserPage` | Create user invitation; one-time link/token reveal shown in place |
+| `/settings/users/:userId/edit` | `AppShell` → `SettingsPage` → `EditUserPage` | Edit user account access, profile fields, and active status |
 | `/settings/api-keys` | `AppShell` → `ApiKeysPage` | API key management |
 | `/settings?tab=update` | `SettingsPage` → `UpdateSection` | Native update status and preview for Owners and Administrators; `/update` redirects here |
 | `/info` | `AppShell` → `InfoPage` | Panel version, runtime profile, and links to community support, source code, and documentation |
