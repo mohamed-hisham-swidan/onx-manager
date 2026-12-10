@@ -340,6 +340,7 @@ export interface DeployLiveModalProps {
   targetCommit?: ServerCommit | null;
   mainHeadSha?: string | null;
   isPending?: boolean;
+  initialTestBoot?: boolean;
   onConfirm: (
     selection: EditSelection,
     targetCommitSha: string,
@@ -354,6 +355,7 @@ export function DeployLiveModal({
   targetCommit,
   mainHeadSha,
   isPending = false,
+  initialTestBoot = false,
   onConfirm,
   onClose,
 }: DeployLiveModalProps) {
@@ -367,7 +369,7 @@ export function DeployLiveModal({
     if (isOpen) {
       review.reset();
       setError(null);
-      setRunHealthGate(false);
+      setRunHealthGate(initialTestBoot);
     }
   }
 
@@ -446,8 +448,8 @@ export function DeployLiveModal({
             <li>Preserves your worlds, player data, and runtime exclusions intact.</li>
             <li>
               {runHealthGate
-                ? "Boots the container and automatically rolls back on startup failure."
-                : "Skips booting; swaps cached files and finalizes immediately."}
+                ? "Starts the server to check it boots cleanly; if it fails, the previous files are restored automatically."
+                : "Skips the test start; swaps cached files and finishes immediately."}
             </li>
           </ul>
           <p className="pt-1 text-text-secondary">
@@ -472,11 +474,12 @@ export function DeployLiveModal({
           />
           <span className="space-y-0.5 text-xs">
             <span className="block font-semibold text-text-primary">
-              Run Health Gate boot verification
+              Test-boot after applying
             </span>
             <span className="block text-[11px] text-text-muted">
-              Off: swaps cached files immediately without booting. On: boots
-              container and auto-rolls back if startup fails.
+              Off: swaps the files in without starting the server. On: starts
+              the server to check it boots cleanly, and automatically
+              restores the previous files if it fails.
             </span>
           </span>
         </label>
@@ -510,8 +513,11 @@ interface MergeBranchModalProps {
   branches: ServerBranch[];
   selectedBranch?: string;
   initialSourceBranch?: string | null;
+  serverRunning?: boolean;
   onMerged?: () => void;
   onDeployMain?: () => void;
+  onApplyAndRestart?: () => void;
+  onTestBootBranch?: (branch: string) => void;
   onClose: () => void;
 }
 
@@ -521,8 +527,11 @@ export function MergeBranchModal({
   branches,
   selectedBranch,
   initialSourceBranch,
+  serverRunning = false,
   onMerged,
   onDeployMain,
+  onApplyAndRestart,
+  onTestBootBranch,
   onClose,
 }: MergeBranchModalProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
@@ -547,6 +556,7 @@ export function MergeBranchModal({
   const [forceReason, setForceReason] = useState("");
   const [pending, setPending] = useState(false);
   const [mergeCompleted, setMergeCompleted] = useState(false);
+  const [liveSync, setLiveSync] = useState<"applied" | "pending" | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [conflicts, setConflicts] = useState<MergeConflictItem[]>([]);
   const [findings, setFindings] = useState<SecretFindingItem[]>([]);
@@ -578,6 +588,7 @@ export function MergeBranchModal({
       setForceBypass(false);
       setForceReason("");
       setMergeCompleted(false);
+      setLiveSync(null);
       setWarnings([]);
       setConflicts([]);
       setFindings([]);
@@ -711,6 +722,11 @@ export function MergeBranchModal({
       const nextWarnings = Array.isArray(res?.warnings)
         ? res.warnings.map((w) => String(w))
         : [];
+      const nextLiveSync =
+        res?.live_sync === "applied" || res?.live_sync === "pending"
+          ? res.live_sync
+          : null;
+      setLiveSync(nextLiveSync);
       setWarnings(nextWarnings);
       onMerged?.();
 
@@ -771,25 +787,65 @@ export function MergeBranchModal({
       footer={
         mergeCompleted ? (
           <div className="flex flex-wrap justify-end gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-lg border border-border-default bg-surface-page px-3.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
-            >
-              Done
-            </button>
-            {targetBranch === "main" && onDeployMain && (
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onDeployMain();
-                }}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer shadow-xs"
-              >
-                <Icon name="upload" size={13} />
-                Deploy main to Live Now
-              </button>
+            {targetBranch === "main" && liveSync === "pending" && serverRunning ? (
+              <>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="rounded-lg border border-border-default bg-surface-page px-3.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
+                >
+                  Apply Later
+                </button>
+                {(onApplyAndRestart || onDeployMain) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      (onApplyAndRestart ?? onDeployMain)?.();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer shadow-xs"
+                  >
+                    <Icon name="restart" size={13} />
+                    Apply &amp; Restart Now
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="rounded-lg border border-border-default bg-surface-page px-3.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
+                >
+                  Done
+                </button>
+                {targetBranch === "main" && liveSync === "pending" && !serverRunning && onDeployMain && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onDeployMain();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer shadow-xs"
+                  >
+                    <Icon name="upload" size={13} />
+                    Apply Changes
+                  </button>
+                )}
+                {targetBranch === "main" && liveSync === null && onDeployMain && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onDeployMain();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer shadow-xs"
+                  >
+                    <Icon name="upload" size={13} />
+                    Deploy main to Live Now
+                  </button>
+                )}
+              </>
             )}
           </div>
         ) : (
@@ -825,7 +881,25 @@ export function MergeBranchModal({
                 <code className="font-mono">{targetBranch}</code>
               </span>
             </div>
-            {targetBranch === "main" && (
+            {targetBranch === "main" && liveSync === "applied" && (
+              <p className="text-text-secondary">
+                These changes are now live on your server. The next time you press Start, the
+                merged plugins, mods and settings will be used — no extra steps needed.
+              </p>
+            )}
+            {targetBranch === "main" && liveSync === "pending" && serverRunning && (
+              <p className="text-text-secondary">
+                Changes merged to main. Restart the server now to apply them, or apply later?
+              </p>
+            )}
+            {targetBranch === "main" && liveSync === "pending" && !serverRunning && (
+              <p className="text-text-secondary">
+                Your changes are merged into <code className="font-mono">main</code>, but they are
+                not live on your server yet. Apply them before starting the server so the merged
+                plugins, mods and settings are used.
+              </p>
+            )}
+            {targetBranch === "main" && liveSync === null && (
               <p className="text-text-secondary">
                 Your changes are now committed on <code className="font-mono">main</code>. Deploy{" "}
                 <code className="font-mono">main</code> to apply them to the running live server.
@@ -896,6 +970,33 @@ export function MergeBranchModal({
               </select>
             </div>
           </div>
+
+          {targetBranch === "main" && sourceBranch && onTestBootBranch && (
+            <div
+              data-testid="merge-test-boot-row"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface-page p-3 text-xs"
+            >
+              <div className="min-w-0">
+                <p className="font-semibold text-text-primary">
+                  Want to check this branch boots cleanly first?
+                </p>
+                <p className="text-text-muted">
+                  Starts an isolated test copy of{" "}
+                  <code className="font-mono">{sourceBranch}</code>. Nothing on your live server
+                  changes.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={pending}
+                onClick={() => onTestBootBranch(sourceBranch)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50 cursor-pointer shrink-0"
+              >
+                <Icon name="play" size={12} />
+                Test-boot this branch first
+              </button>
+            </div>
+          )}
 
           {/* Pre-merge Diff Preview */}
           {sourceBranch && targetBranch && sourceBranch !== targetBranch && (

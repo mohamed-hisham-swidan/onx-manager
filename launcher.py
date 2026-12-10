@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: BLE001, DTZ005, EXE001, PLW1510, RUF012, S110, S112, SIM102
 """
 onx-manager — Development Environment Launcher
 =============================================
@@ -83,7 +84,7 @@ for _stream_name in ("stdout", "stderr"):
 # ═══════════════════════════════════════════════════════════════════════
 
 PROJECT_NAME = "onx-manager"
-PROJECT_VERSION = "0.1.0"
+PROJECT_VERSION = "0.1.1"
 ONX_DIR_NAME = ".onx"
 MCS_DIR_NAME = ONX_DIR_NAME  # alias for backward compat
 BACKEND_PORT = 8000

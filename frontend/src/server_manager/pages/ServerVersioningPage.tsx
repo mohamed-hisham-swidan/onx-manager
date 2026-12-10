@@ -286,6 +286,7 @@ function ServerVersioningPageInner() {
     open: boolean;
     commit: ServerCommit | null;
   }>({ open: false, commit: null });
+  const [deployTestBoot, setDeployTestBoot] = useState(false);
 
   const [showRollbackConfirm, setShowRollbackConfirm] = useState(false);
   const [runRollbackHealthGate, setRunRollbackHealthGate] = useState(false);
@@ -619,7 +620,7 @@ function ServerVersioningPageInner() {
     ) {
       setError(
         res?.error ||
-          "Health Gate failed; the live server was automatically rolled back to the previous version.",
+          "The test-boot failed, so the live server was automatically restored to the previous files.",
       );
       return;
     }
@@ -628,6 +629,24 @@ function ServerVersioningPageInner() {
         ? `Restored snapshot ${shortSha} to the live server.`
         : "Deployed main to the live server.",
     );
+  };
+
+  const handleApplyAndRestartNow = async () => {
+    if (!serverId || !canEdit) return;
+    setError(null);
+    setActionSuccess(null);
+    try {
+      await api.stopServer(serverId);
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Could not stop the server, so the merged changes were not applied.",
+      );
+      return;
+    }
+    setDeployTestBoot(true);
+    setDeployModalTarget({ open: true, commit: null });
   };
 
   const handleGitHubFetch = async () => {
@@ -1275,11 +1294,11 @@ function ServerVersioningPageInner() {
           />
           <span className="space-y-0.5 text-xs">
             <span className="block font-semibold text-text-primary">
-              Run Health Gate boot verification
+              Test-boot after undoing
             </span>
             <span className="block text-[11px] text-text-muted">
               Off: restores the previous files and leaves the server stopped. On:
-              boots the restored version and verifies startup.
+              starts the restored version to check it boots cleanly.
             </span>
           </span>
         </label>
@@ -1471,8 +1490,12 @@ function ServerVersioningPageInner() {
         targetCommit={deployModalTarget.commit}
         mainHeadSha={mainBranchObj?.head_commit_id}
         isPending={mutations.refreshServer.isPending}
+        initialTestBoot={deployTestBoot}
         onConfirm={handleDeployOrRestore}
-        onClose={() => setDeployModalTarget({ open: false, commit: null })}
+        onClose={() => {
+          setDeployModalTarget({ open: false, commit: null });
+          setDeployTestBoot(false);
+        }}
       />
 
       <MergeBranchModal
@@ -1481,8 +1504,22 @@ function ServerVersioningPageInner() {
         branches={branches}
         selectedBranch={selectedBranch}
         initialSourceBranch={mergeSourceBranch}
+        serverRunning={["running", "starting", "online"].includes(
+          (serverDetail?.status ?? "").toLowerCase(),
+        )}
         onMerged={refreshAll}
-        onDeployMain={() => setDeployModalTarget({ open: true, commit: null })}
+        onDeployMain={() => {
+          setDeployTestBoot(false);
+          setDeployModalTarget({ open: true, commit: null });
+        }}
+        onApplyAndRestart={() => void handleApplyAndRestartNow()}
+        onTestBootBranch={(branch) => {
+          setIsMergeBranchOpen(false);
+          setMergeSourceBranch(null);
+          selectBranch(branch);
+          setSandboxTargetBranch(branch);
+          setStartSandboxModal({ open: true, branchName: branch, commitSha: null });
+        }}
         onClose={() => {
           setIsMergeBranchOpen(false);
           setMergeSourceBranch(null);

@@ -3701,8 +3701,25 @@ class TestTrackBBranchIsolation:
 
     @pytest.mark.asyncio
     async def test_b2_b5_b6_branch_plugins_isolation_disable_pruning_and_simple_intact(
-        self, trackb_env: Any
+        self, trackb_env: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from types import SimpleNamespace
+
+        from app.api.v1.routers import plugins as plugins_router
+        from app.api.v1.routers import versioning as versioning_router
+
+        # Hermetic: branch listing enrichment and the post-merge live-sync
+        # dispatch must not reach the network or swap files in this test.
+        monkeypatch.setattr(
+            plugins_router,
+            "batch_enrich_modrinth_metadata",
+            AsyncMock(return_value={}),
+        )
+        monkeypatch.setattr(
+            versioning_router,
+            "post_refresh",
+            AsyncMock(return_value=SimpleNamespace(operation_id="op-test")),
+        )
         api = trackb_env
         jar = _make_jar_bytes("BranchSpark", "1.2.3")
 
@@ -3785,8 +3802,9 @@ class TestTrackBBranchIsolation:
             headers=api.header,
         )
         assert mg.status_code == 201, mg.text
-        # Merge defers live plugins/ pruning to Live Refresh, while
-        # main's Git lockfile immediately records the disabled plugin state.
+        # The post-merge live-sync dispatch is mocked above, so live
+        # plugins/ pruning does not run here; main's Git lockfile
+        # immediately records the disabled plugin state.
         assert (api.root / "plugins" / "BranchSpark-1.2.3.jar").is_file()
         main_items = (
             await api.client.get(

@@ -46,7 +46,7 @@ The [offline docs gate](testing.md#quality-gates) checks these values against so
 
 | Fact | Value |
 |---|---|
-| Development version | `0.1.0` |
+| Development version | `0.1.1` |
 | DB revision floor | `b1e2100000039` |
 | HTTP routes | `231` |
 | WebSocket routes | `1` |

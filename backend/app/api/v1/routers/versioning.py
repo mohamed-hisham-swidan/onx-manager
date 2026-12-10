@@ -160,7 +160,11 @@ from app.modules.versioning.application import (
     UpdateTestDefinitionCommand,
     WriteMaterializedFileCommand,
 )
-from app.modules.versioning.application.edit_preview import EditPreview, preview_server_edit
+from app.modules.versioning.application.edit_preview import (
+    EditPreview,
+    EditSelection,
+    preview_server_edit,
+)
 from app.modules.versioning.application.github_sync_service import (
     MAX_WEBHOOK_PAYLOAD_BYTES,
 )
@@ -928,12 +932,74 @@ async def create_commit(
     return check_command_result(res)
 
 
+async def _dispatch_live_sync_after_main_merge(
+    *,
+    server_id: str,
+    commit_id: str,
+    current_user: dict[str, Any],
+    command_bus: CommandBus,
+    event_bus: EventBus | None,
+) -> dict[str, Any]:
+    """Apply a just-merged ``main`` to the live directory when it is safe.
+
+    The live server directory is what actually boots, so a merge into
+    ``main`` must not leave it silently stale: when the server is stopped
+    the merged tree is deployed immediately through the same tracked,
+    rollback-safe refresh used by the manual deploy action. When the
+    server is running (or the saved/live comparison needs an operator
+    choice) the merge is reported as pending so the UI can offer to apply
+    it later instead of misleading the operator.
+    """
+    pending: dict[str, Any] = {"live_sync": "pending"}
+    try:
+        async with database.session_factory() as session:
+            row = await session.get(ServerModel, server_id)
+            status = str(getattr(row, "status", "") or "").upper()
+        if status not in ("STOPPED", "CREATED"):
+            return {**pending, "server_running": True}
+
+        from app.core.host_state import resolve_host_state_layout
+
+        preview = await preview_server_edit(
+            resolve_host_state_layout(), server_id, "deploy", commit_id
+        )
+        if any(entry.action == "conflict" for entry in preview.entries):
+            return {**pending, "server_running": False}
+
+        resp = await post_refresh(
+            server_id,
+            RefreshServerHttpRequest(
+                edit_selection=EditSelection(preview_id=preview.preview_id, choices={}),
+                target_main_sha=commit_id,
+                background=True,
+                run_health_gate=False,
+            ),
+            command_bus,
+            current_user,
+            None,  # type: ignore[arg-type]
+            event_bus,
+        )
+        return {
+            "live_sync": "applied",
+            "server_running": False,
+            "operation_id": resp.operation_id,
+        }
+    except Exception:  # noqa: BLE001 - the merge already succeeded; never fail it here
+        logger.warning(
+            "Automatic live sync after merge to main could not be dispatched for server %s",
+            server_id,
+            exc_info=True,
+        )
+        return pending
+
+
 @router.post("/commits/merge", response_model=dict[str, Any], status_code=201)
 async def merge_commits_endpoint(
     server_id: str,
     body: MergeCommitsRequest,
     command_bus: Annotated[CommandBus, Depends(get_command_bus)],
     _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:commit"))],
+    event_bus: Annotated[EventBus | None, Depends(get_event_bus)] = None,
 ) -> dict[str, Any]:
     author_id = body.author_id or _current_user.get("sub")
     cmd = MergeCommitsCommand(
@@ -949,7 +1015,20 @@ async def merge_commits_endpoint(
         on_dirty=body.on_dirty,
     )
     res = await command_bus.send(cmd)
-    return check_command_result(res)
+    data = check_command_result(res)
+    if body.target_branch_name == "main":
+        commit_id = str(data.get("commit_id") or res.entity_id or "")
+        if commit_id:
+            data.update(
+                await _dispatch_live_sync_after_main_merge(
+                    server_id=server_id,
+                    commit_id=commit_id,
+                    current_user=_current_user,
+                    command_bus=command_bus,
+                    event_bus=event_bus,
+                )
+            )
+    return data
 
 
 @router.post("/tags", response_model=dict[str, Any], status_code=201)

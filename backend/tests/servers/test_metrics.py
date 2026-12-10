@@ -832,6 +832,7 @@ class TestDatetimeTimezoneSerialization:
                     "name": "tz-backup-job",
                     "cron_expression": "0 2 * * *",
                     "task_name": "backup",
+                    "params": {"server_id": str(sid)},
                     "enabled": True,
                 },
                 headers=headers,

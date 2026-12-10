@@ -51,6 +51,7 @@ import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { ServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { UpgradePinnedBanner } from "@/server_manager/components/p55/UpgradePinnedBanner";
+import { LiveSyncBanner } from "@/server_manager/components/versioning/LiveSyncBanner";
 import { useServerExposure } from "@/server_manager/hooks/useServerExposure";
 import { toast } from "@/stores/toastStore";
 
@@ -1155,6 +1156,11 @@ export function ServerShell() {
 
           <ServerBranchContext.Provider value={branchContextValue}>
             <UpgradePinnedBanner key={effectiveServerId} serverId={effectiveServerId} />
+            {(currentSection === "Console" ||
+              currentSection === "Plugins" ||
+              currentSection === "Mods") &&
+              serverMode === "advanced" &&
+              !isNonMainBranch && <LiveSyncBanner serverId={effectiveServerId} />}
 
             <ErrorBoundary>
               <Suspense fallback={<RouteFallback />}>

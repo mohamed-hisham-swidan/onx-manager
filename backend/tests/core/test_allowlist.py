@@ -859,9 +859,9 @@ class TestRouteAndRepoContracts:
         try:
             assert version.get_app_version.cache_info().maxsize == 1
             assert version._pyproject_path().exists()
-            assert get_app_version() == importlib.metadata.version("onx-manager") == "0.1.0"
+            assert get_app_version() == importlib.metadata.version("onx-manager") == "0.1.1"
 
-            # No hardcoded "0.1.0" outside allowed fallback/floor files
+            # No hardcoded "0.1.1" outside allowed fallback/floor files
             excluded = {
                 "app/core/version.py",
                 "app/modules/plugin/infrastructure/manifest.py",
@@ -870,7 +870,7 @@ class TestRouteAndRepoContracts:
                 rel
                 for p in (BACKEND_DIR / "app").rglob("*.py")
                 if (rel := p.relative_to(BACKEND_DIR).as_posix()) not in excluded
-                and re.search(r'"0\.1\.0"', p.read_text(encoding="utf-8")) is not None
+                and re.search(r'"0\.1\.1"', p.read_text(encoding="utf-8")) is not None
             ]
             assert not offenders, f"Hardcoded version literal in: {offenders}"
 
@@ -888,7 +888,7 @@ class TestRouteAndRepoContracts:
 
             monkeypatch.setattr(version.importlib.metadata, "version", _not_found)
             version.get_app_version.cache_clear()
-            assert get_app_version() == "0.1.0"
+            assert get_app_version() == "0.1.1"
         finally:
             version.get_app_version.cache_clear()
 
@@ -906,11 +906,11 @@ class TestRouteAndRepoContracts:
 
         pyp = tmp_path / "pyproject.toml"
         pkg = tmp_path / "package.json"
-        pyp.write_text('[project]\nname = "onx-manager"\nversion = "0.1.0"\n', encoding="utf-8")
-        pkg.write_text(json.dumps({"name": "onx-frontend", "version": "0.1.0"}), encoding="utf-8")
+        pyp.write_text('[project]\nname = "onx-manager"\nversion = "0.1.1"\n', encoding="utf-8")
+        pkg.write_text(json.dumps({"name": "onx-frontend", "version": "0.1.1"}), encoding="utf-8")
         assert (
             prop.main(
-                ["--pyproject", str(pyp), "--package-json", str(pkg), "--runtime-version", "0.1.0"]
+                ["--pyproject", str(pyp), "--package-json", str(pkg), "--runtime-version", "0.1.1"]
             )
             == 0
         )

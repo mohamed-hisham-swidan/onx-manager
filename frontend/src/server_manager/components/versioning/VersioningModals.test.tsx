@@ -181,7 +181,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
     });
   });
 
-  describe("DeployLiveModal Health Gate", () => {
+  describe("DeployLiveModal test-boot", () => {
     it("defaults unchecked for restore, resets on reopen/target change, and forwards the toggle", async () => {
       const user = userEvent.setup();
       const onConfirm = vi.fn().mockResolvedValue(undefined);
@@ -203,7 +203,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
         name: "Restore Snapshot to Live Server",
       });
       const checkbox = within(dialog).getByLabelText(
-        /Run Health Gate boot verification/i
+        /Test-boot after applying/i
       );
       expect(checkbox).toBeVisible();
       expect(checkbox).not.toBeChecked();
@@ -238,7 +238,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
         name: "Restore Snapshot to Live Server",
       });
       expect(
-        within(reopened).getByLabelText(/Run Health Gate boot verification/i)
+        within(reopened).getByLabelText(/Test-boot after applying/i)
       ).not.toBeChecked();
 
       // Switching the restore target while open also resets it.
@@ -255,7 +255,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
         </QueryClientProvider>
       );
       expect(
-        within(reopened).getByLabelText(/Run Health Gate boot verification/i)
+        within(reopened).getByLabelText(/Test-boot after applying/i)
       ).not.toBeChecked();
 
       const restoreBtn = within(reopened).getByRole("button", { name: "Restore to Live" });
@@ -288,7 +288,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
         name: "Restore Snapshot to Live Server",
       });
       await user.click(
-        within(dialog).getByLabelText(/Run Health Gate boot verification/i)
+        within(dialog).getByLabelText(/Test-boot after applying/i)
       );
       const restoreBtn = within(dialog).getByRole("button", { name: "Restore to Live" });
       await waitFor(() => expect(restoreBtn).not.toBeDisabled());
@@ -413,6 +413,114 @@ describe("VersioningModals accessibility and migration contracts", () => {
       expect(dirtyPanel).toHaveTextContent("Automatic discard is disabled for main");
       expect(screen.queryByTestId("merge-save-and-continue-btn")).not.toBeInTheDocument();
       expect(screen.queryByTestId("merge-discard-and-continue-btn")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("MergeBranchModal live sync states", () => {
+    const branches: ServerBranch[] = [
+      {
+        id: "b-main",
+        server_id: "srv-1",
+        name: "main",
+        head_commit_id: "aaaa1111",
+        created_at: "2026-12-01T00:00:00Z",
+        status: "active",
+        is_protected: true,
+      },
+      {
+        id: "b-feat",
+        server_id: "srv-1",
+        name: "add_plugin",
+        head_commit_id: "bbbb2222",
+        created_at: "2026-12-02T00:00:00Z",
+        status: "active",
+        is_protected: false,
+      },
+    ];
+
+    it("shows an optional test-boot action before merging into main", async () => {
+      const user = userEvent.setup();
+      const onTestBootBranch = vi.fn();
+      render(
+        <MergeBranchModal
+          isOpen={true}
+          serverId="srv-1"
+          branches={branches}
+          initialSourceBranch="add_plugin"
+          onTestBootBranch={onTestBootBranch}
+          onClose={vi.fn()}
+        />,
+      );
+      expect(screen.getByTestId("merge-test-boot-row")).toHaveTextContent(
+        "check this branch boots cleanly",
+      );
+      await user.click(
+        screen.getByRole("button", { name: "Test-boot this branch first" }),
+      );
+      expect(onTestBootBranch).toHaveBeenCalledWith("add_plugin");
+    });
+
+    it("reports applied live sync without a deploy prompt when the server was stopped", async () => {
+      const user = userEvent.setup();
+      mockMergeServerCommits.mockResolvedValueOnce({
+        commit_id: "cccc3333",
+        warnings: [],
+        live_sync: "applied",
+      });
+      render(
+        <MergeBranchModal
+          isOpen={true}
+          serverId="srv-1"
+          branches={branches}
+          initialSourceBranch="add_plugin"
+          serverRunning={false}
+          onDeployMain={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+      await user.click(screen.getByRole("button", { name: "Merge Branch" }));
+      expect(
+        await screen.findByText(/These changes are now live on your server/),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Deploy main to Live Now" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Apply & Restart Now" }),
+      ).not.toBeInTheDocument();
+    });
+
+    it("offers Apply & Restart Now or Apply Later when the server is running", async () => {
+      const user = userEvent.setup();
+      const onApplyAndRestart = vi.fn();
+      const onClose = vi.fn();
+      mockMergeServerCommits.mockResolvedValueOnce({
+        commit_id: "cccc3333",
+        warnings: [],
+        live_sync: "pending",
+      });
+      render(
+        <MergeBranchModal
+          isOpen={true}
+          serverId="srv-1"
+          branches={branches}
+          initialSourceBranch="add_plugin"
+          serverRunning={true}
+          onApplyAndRestart={onApplyAndRestart}
+          onDeployMain={vi.fn()}
+          onClose={onClose}
+        />,
+      );
+      await user.click(screen.getByRole("button", { name: "Merge Branch" }));
+      expect(
+        await screen.findByText(
+          /Changes merged to main\. Restart the server now to apply them, or apply later\?/,
+        ),
+      ).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Apply & Restart Now" }));
+      expect(onApplyAndRestart).toHaveBeenCalledTimes(1);
+      expect(onClose).toHaveBeenCalled();
     });
   });
 

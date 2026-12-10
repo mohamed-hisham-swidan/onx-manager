@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Target GitHub Release tag (e.g. v0.1.0)"
+        description: "Target GitHub Release tag (e.g. v0.1.1)"
         required: true
-        default: "v0.1.0"
+        default: "v0.1.1"
         type: string
       build_ref:
         description: "Optional git ref/branch to build from (leave empty to use current branch on manual dispatch)"

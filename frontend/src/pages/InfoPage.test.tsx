@@ -20,7 +20,7 @@ function renderInfoPage(props?: { supportDonationUrl?: string | null }) {
 const STATUS = {
   initialized: true,
   user_count: 1,
-  version: "0.1.0",
+  version: "0.1.1",
   deployment_profile: "local",
   advanced_mode_enabled: true,
   access_mode: "GLOBAL",
@@ -38,7 +38,7 @@ describe("InfoPage", () => {
     renderInfoPage();
 
     const runtime = screen.getByRole("region", { name: "Panel Runtime" });
-    expect(await within(runtime).findByText("v0.1.0")).toBeInTheDocument();
+    expect(await within(runtime).findByText("v0.1.1")).toBeInTheDocument();
     expect(within(runtime).getByText("Local Panel")).toBeInTheDocument();
     expect(within(runtime).getByText("Simple and Advanced")).toBeInTheDocument();
     expect(within(runtime).getByText("Invitation only")).toBeInTheDocument();

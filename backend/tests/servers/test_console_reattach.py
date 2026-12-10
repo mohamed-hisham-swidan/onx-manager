@@ -197,12 +197,19 @@ async def test_start_server_handler_notifies_console_stream_manager_after_persis
     ok_provider = SimpleNamespace(
         name="docker",
         prepare_environment=AsyncMock(),
+        status=AsyncMock(
+            side_effect=[ServerRuntimeStatus.STOPPED, ServerRuntimeStatus.RUNNING]
+        ),
+        collect_diagnostics=AsyncMock(
+            return_value=SimpleNamespace(failure_reason=None, last_log_lines=[])
+        ),
         start=AsyncMock(
             return_value=DeploymentResult(
                 status=ServerRuntimeStatus.RUNNING,
                 address="127.0.0.1",
                 port=29775,
                 pid=4242,
+                start_time=1700000000,
                 metadata={"session_name": f"onx-{sid}", "rcon_port": 29785},
             )
         ),

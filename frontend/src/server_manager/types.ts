@@ -852,6 +852,10 @@ export interface MergeCommitsResponse {
   files?: string[];
   warnings?: unknown[];
   engine?: string;
+  /** Whether a merge into main was also applied to the live server directory. */
+  live_sync?: "applied" | "pending";
+  server_running?: boolean;
+  operation_id?: string | null;
 }
 
 export interface RefreshJournalSummary {

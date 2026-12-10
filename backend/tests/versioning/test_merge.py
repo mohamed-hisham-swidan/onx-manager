@@ -1810,6 +1810,117 @@ async def test_merge_into_main_syncs_icon_and_server_identity(
 
 @POSIX_ONLY
 @pytest.mark.asyncio
+async def test_merge_into_main_while_stopped_applies_live_sync(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.v1.routers import versioning as versioning_router
+
+    client, _root, _worktree, header = advanced_http_env
+    fake_refresh = AsyncMock(return_value=SimpleNamespace(operation_id="op-live-1"))
+    monkeypatch.setattr(versioning_router, "post_refresh", fake_refresh)
+    monkeypatch.setattr(
+        versioning_router,
+        "preview_server_edit",
+        AsyncMock(
+            return_value=SimpleNamespace(entries=(), preview_id="0" * 64)
+        ),
+    )
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "feat",
+            "message": "merge feat while stopped",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+    body = res.json()
+    assert body["live_sync"] == "applied"
+    assert body["server_running"] is False
+    assert body["operation_id"] == "op-live-1"
+
+    fake_refresh.assert_awaited_once()
+    dispatched_body = fake_refresh.await_args.args[1]
+    assert dispatched_body.background is True
+    assert dispatched_body.run_health_gate is False
+    assert dispatched_body.target_main_sha == body["commit_id"]
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_merge_into_main_while_running_defers_live_sync(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.v1.routers import versioning as versioning_router
+
+    client, _root, _worktree, header = advanced_http_env
+    await _set_server_fields(SERVER_ID, status="RUNNING")
+    fake_refresh = AsyncMock(return_value=SimpleNamespace(operation_id="op-live-1"))
+    fake_preview = AsyncMock(return_value=SimpleNamespace(entries=(), preview_id="0" * 64))
+    monkeypatch.setattr(versioning_router, "post_refresh", fake_refresh)
+    monkeypatch.setattr(versioning_router, "preview_server_edit", fake_preview)
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "feat",
+            "message": "merge feat while running",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+    body = res.json()
+    assert body["live_sync"] == "pending"
+    assert body["server_running"] is True
+    fake_refresh.assert_not_awaited()
+    fake_preview.assert_not_awaited()
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_merge_into_main_with_preview_conflict_defers_live_sync(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.v1.routers import versioning as versioning_router
+
+    client, _root, _worktree, header = advanced_http_env
+    fake_refresh = AsyncMock(return_value=SimpleNamespace(operation_id="op-live-1"))
+    monkeypatch.setattr(versioning_router, "post_refresh", fake_refresh)
+    monkeypatch.setattr(
+        versioning_router,
+        "preview_server_edit",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                entries=(SimpleNamespace(action="conflict"),),
+                preview_id="0" * 64,
+            )
+        ),
+    )
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "feat",
+            "message": "merge feat with conflict preview",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+    body = res.json()
+    assert body["live_sync"] == "pending"
+    assert body["server_running"] is False
+    fake_refresh.assert_not_awaited()
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
 async def test_merge_into_non_main_does_not_sync_live_icon_or_identity(
     advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
 ) -> None:

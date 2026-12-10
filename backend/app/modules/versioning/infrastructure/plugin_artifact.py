@@ -22,6 +22,7 @@ from urllib.parse import urljoin, urlparse
 
 import aiohttp
 
+from app.core.version import get_app_version
 from app.modules.server.application.services.jar_service import validate_jar
 
 logger = logging.getLogger(__name__)
@@ -118,7 +119,7 @@ async def fetch_release_metadata(
 
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "onx-manager/0.1.0",
+        "User-Agent": f"onx-manager/{get_app_version()}",
     }
     timeout = aiohttp.ClientTimeout(total=15.0)
 

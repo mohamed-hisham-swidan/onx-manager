@@ -533,7 +533,9 @@ def _download_name(url: str) -> str:
 
 class DownloadError(ProvisioningError):
     def __init__(self, url: str, status: int, detail: str = "") -> None:
-        if "timed out" in detail.lower():
+        if "not a valid" in detail.lower() and "domain" in detail.lower():
+            cause = "the host is not a valid Modrinth domain"
+        elif "timed out" in detail.lower():
             cause = "the connection timed out or stalled"
         elif status in (401, 403):
             cause = "the download provider denied access"

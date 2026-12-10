@@ -42,6 +42,9 @@ function translateConvertError(err: unknown): string {
     if (err.status === 404 && err.code === "NOT_FOUND") {
       return "Server not found.";
     }
+    if (err.status === 409) {
+      return "Server must be stopped before converting to Advanced mode.";
+    }
   }
   return err instanceof Error ? err.message : "Action failed";
 }
@@ -124,7 +127,7 @@ export function ServerModeConversionCard({
 
   async function handleConfirmConvertToSimple() {
     setError(null);
-    if (!review.selection || !validateSimpleForm()) return;
+    if (!validateSimpleForm() || !review.selection) return;
     const port = simplePort.trim() ? Number(simplePort) : undefined;
     try {
       const res = await convertToSimple.mutateAsync({

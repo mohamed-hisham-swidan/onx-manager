@@ -68,19 +68,22 @@ describe("DashboardKpiStrip", () => {
     expect(within(fleet).getByText("2 health warn")).toBeInTheDocument();
 
     const compute = screen.getByRole("region", { name: "CPU & TPS" });
-    expect(within(compute).getByText("CPU usage")).toBeInTheDocument();
-    expect(within(compute).getByText("Tickrate")).toBeInTheDocument();
+    expect(within(compute).getByText("Host System CPU")).toBeInTheDocument();
+    expect(within(compute).getByText("ONX Servers CPU")).toBeInTheDocument();
     expect(within(compute).getByText("41.2%")).toBeInTheDocument();
+    expect(within(compute).getByText("—")).toBeInTheDocument();
+    expect(within(compute).getByText("ONX Servers tickrate")).toBeInTheDocument();
     expect(within(compute).getByText("19.6 TPS")).toBeInTheDocument();
-    expect(within(compute).getByText("Server CPU (1 active)")).toBeInTheDocument();
     expect(within(compute).getByRole("img", { name: "Server CPU trend sparkline" })).toBeInTheDocument();
 
     const mem = screen.getByRole("region", { name: "Memory and Capacity" });
+    expect(within(mem).getByText("Host System RAM")).toBeInTheDocument();
+    expect(within(mem).getByText("Unavailable")).toBeInTheDocument();
+    expect(within(mem).getByText("ONX Servers allocation")).toBeInTheDocument();
     expect(within(mem).getByText("4.0 GB")).toBeInTheDocument();
-    expect(within(mem).getByText("/ 12.0 GB")).toBeInTheDocument();
-    expect(within(mem).getByText("33% allocated")).toBeInTheDocument();
-    expect(within(mem).getByText("Live RSS: 2.0 GB")).toBeInTheDocument();
-    expect(within(mem).getByText("8 GB free")).toBeInTheDocument();
+    expect(within(mem).getByText("/ 12.0 GB budget")).toBeInTheDocument();
+    expect(within(mem).getByText("ONX Servers RAM in use")).toBeInTheDocument();
+    expect(within(mem).getByText("2.0 GB")).toBeInTheDocument();
 
     const backups = screen.getByRole("region", { name: "Backups and Schedules" });
     expect(within(backups).getByText("2.0 GB")).toBeInTheDocument();
@@ -163,18 +166,20 @@ describe("DashboardKpiStrip", () => {
     );
 
     const compute = screen.getByRole("region", { name: "CPU & TPS" });
+    expect(within(compute).getByText("Host System CPU")).toBeInTheDocument();
     expect(within(compute).getByText("23.4%")).toBeInTheDocument();
-    expect(within(compute).getByText("Host CPU · 0 servers active")).toBeInTheDocument();
-    expect(within(compute).getByText("Live")).toBeInTheDocument();
-    expect(within(compute).queryByText("Server CPU (0 active)")).not.toBeInTheDocument();
-    expect(within(compute).getByRole("img", { name: "Host CPU utilisation" })).toBeInTheDocument();
+    expect(within(compute).getByText("ONX Servers CPU")).toBeInTheDocument();
+    expect(within(compute).getAllByText("Idle").length).toBeGreaterThan(0);
+    expect(within(compute).queryByRole("img", { name: "Server CPU trend sparkline" })).not.toBeInTheDocument();
 
     const mem = screen.getByRole("region", { name: "Memory and Capacity" });
-    expect(within(mem).getByText("6.0 GB")).toBeInTheDocument();
-    expect(within(mem).getByText("/ 16.0 GB")).toBeInTheDocument();
-    expect(within(mem).getByText("38% used")).toBeInTheDocument();
-    expect(within(mem).getByText("12.0 GB allocatable")).toBeInTheDocument();
-    expect(within(mem).getByText("8 GB free")).toBeInTheDocument();
+    expect(within(mem).getByText("Host System RAM")).toBeInTheDocument();
+    expect(within(mem).getByText("6.0 GB / 16.0 GB used")).toBeInTheDocument();
+    expect(within(mem).getByText("ONX Servers allocation")).toBeInTheDocument();
+    expect(within(mem).getByText("4.0 GB")).toBeInTheDocument();
+    expect(within(mem).getByText("/ 12.0 GB budget")).toBeInTheDocument();
+    expect(within(mem).getByText("ONX Servers RAM in use")).toBeInTheDocument();
+    expect(within(mem).getByText("2.0 GB")).toBeInTheDocument();
   });
 
   it("degrades gracefully without host budget data and never renders NaN", () => {
@@ -206,14 +211,16 @@ describe("DashboardKpiStrip", () => {
     );
 
     const compute = screen.getByRole("region", { name: "CPU & TPS" });
-    expect(within(compute).getByText("0.0%")).toBeInTheDocument();
-    expect(within(compute).getByText("Server CPU (0 active)")).toBeInTheDocument();
-    expect(within(compute).getByText("Standby")).toBeInTheDocument();
+    expect(within(compute).getByText("Host System CPU")).toBeInTheDocument();
+    expect(within(compute).getByText("—")).toBeInTheDocument();
+    expect(within(compute).getByText("ONX Servers CPU")).toBeInTheDocument();
+    expect(within(compute).getAllByText("Idle").length).toBeGreaterThan(0);
 
     const mem = screen.getByRole("region", { name: "Memory and Capacity" });
-    expect(within(mem).getByText("0.0 GB")).toBeInTheDocument();
+    expect(within(mem).getByText("Host System RAM")).toBeInTheDocument();
+    expect(within(mem).getByText("Unavailable")).toBeInTheDocument();
+    expect(within(mem).getAllByText("0.0 GB").length).toBeGreaterThan(0);
     expect(within(mem).getByText("allocated")).toBeInTheDocument();
-    expect(within(mem).getByText("Budget loading")).toBeInTheDocument();
     expect(screen.queryByText(/NaN/i)).not.toBeInTheDocument();
   });
 

@@ -478,7 +478,7 @@ describe("ServerVersioningPage", () => {
       name: "Deploy main to Live Server",
     });
     const hgCheckbox = within(deployDialog).getByLabelText(
-      /Run Health Gate boot verification/i,
+      /Test-boot after applying/i,
     );
     expect(hgCheckbox).not.toBeChecked();
     await user.click(within(deployDialog).getByRole("button", { name: "Deploy to Live" }));
@@ -497,7 +497,7 @@ describe("ServerVersioningPage", () => {
       name: "Undo Last Live Deployment?",
     });
     const undoHgCheckbox = within(undoDialog).getByLabelText(
-      /Run Health Gate boot verification/i,
+      /Test-boot after undoing/i,
     );
     expect(undoHgCheckbox).not.toBeChecked();
     await user.click(within(undoDialog).getByRole("button", { name: "Undo Last Deploy" }));
@@ -520,7 +520,7 @@ describe("ServerVersioningPage", () => {
       name: "Undo Last Live Deployment?",
     });
     const undoHgCheckbox = within(undoDialog).getByLabelText(
-      /Run Health Gate boot verification/i,
+      /Test-boot after undoing/i,
     );
     await user.click(undoHgCheckbox);
     expect(undoHgCheckbox).toBeChecked();
@@ -536,7 +536,7 @@ describe("ServerVersioningPage", () => {
     });
   });
 
-  it("shows all commits on a non-main 'test' branch and keeps the Restore Health Gate checkbox visible and unchecked", async () => {
+  it("shows all commits on a non-main 'test' branch and keeps the Restore test-boot checkbox visible and unchecked", async () => {
     const user = userEvent.setup();
     renderPage("/servers/srv-vers-1/versioning?tab=snapshots", {
       initialBranch: "test",
@@ -556,7 +556,7 @@ describe("ServerVersioningPage", () => {
       name: "Restore Snapshot to Live Server",
     });
     expect(
-      within(restoreDialog).getByLabelText(/Run Health Gate boot verification/i),
+      within(restoreDialog).getByLabelText(/Test-boot after applying/i),
     ).not.toBeChecked();
     const restoreBtn = within(restoreDialog).getByRole("button", { name: "Restore to Live" });
     await waitFor(() => expect(restoreBtn).not.toBeDisabled());
@@ -997,7 +997,7 @@ describe("ServerVersioningPage", () => {
       name: "Restore Snapshot to Live Server",
     });
     await user.click(
-      within(restoreDialog).getByLabelText(/Run Health Gate boot verification/i),
+      within(restoreDialog).getByLabelText(/Test-boot after applying/i),
     );
     const restoreBtn = within(restoreDialog).getByRole("button", { name: "Restore to Live" });
     await waitFor(() => expect(restoreBtn).not.toBeDisabled());

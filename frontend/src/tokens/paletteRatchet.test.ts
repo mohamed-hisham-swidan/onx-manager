@@ -44,6 +44,11 @@ const SRC_ROOT = path.resolve(process.cwd().endsWith("frontend") ? "src" : "fron
 // Explicit allowlist mapping relative paths to allowed bounds and justifications.
 const ALLOWLIST: Record<string, AllowlistEntry> = {
   // Brand Assets & Visual Identity
+  "components/ui/BrandIcon.tsx": {
+    maxHex: 5,
+    maxPalette: 0,
+    reason: "Official third-party brand-mark fills (Discord, GitHub, Cloudflare, playit.gg, Ko-fi)",
+  },
   "components/brand/VoxelBanner.tsx": {
     maxHex: 15,
     maxPalette: 0,
@@ -159,6 +164,8 @@ describe("Phase 5: Palette Ratchet & Semantic Token Compliance", () => {
       const rel = path.relative(SRC_ROOT, file).replace(/\\/g, "/");
       const isCore = coreDirs.some((dir) => rel.startsWith(dir));
       if (!isCore) continue;
+      // Explicit brand-mark exceptions stay capped by the allowlist bounds above.
+      if (ALLOWLIST[rel]) continue;
 
       const content = fs.readFileSync(file, "utf8");
       const hex = content.match(HEX_COLOR_REGEX) || [];
