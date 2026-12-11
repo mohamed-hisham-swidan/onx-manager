@@ -38,7 +38,7 @@ export function getOperationKindLabel(
   metadata: Record<string, unknown> | null | undefined,
 ): string | null {
   const kind = metadata?.kind;
-  if (kind === "live_refresh") return "Apply Changes";
+  if (kind === "live_refresh") return "Syncing main";
   if (kind === "live_rollback") return "Undo Last Deploy";
   if (kind === "merge_branch") return "Merge Branch";
   if (kind === "create_branch") return "Create Branch";
@@ -58,7 +58,7 @@ export function formatLifecycleLockLabel(
 ): string {
   const kind =
     typeof metadata === "string" ? metadata : metadata?.kind;
-  if (kind === "live_refresh") return "Applying Changes…";
+  if (kind === "live_refresh") return "Syncing main…";
   if (kind === "live_rollback") return "Undo Last Deploy…";
   if (kind === "merge_branch") return "Merging Branch…";
   if (kind === "create_branch") return "Creating Branch…";

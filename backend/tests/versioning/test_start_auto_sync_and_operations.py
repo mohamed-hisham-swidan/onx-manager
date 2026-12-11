@@ -273,7 +273,15 @@ async def test_start_fails_on_live_edit_conflict_without_overwriting(
 
     assert result.success is False
     assert result.error_code == "LIVE_SYNC_CONFLICT"
-    assert "Apply Changes" in (result.error or "")
+    assert "Live files conflict with main. Resolve conflicts before starting." in (
+        result.error or ""
+    )
+    assert "Apply Changes" not in (result.error or "")
+    assert result.details is not None
+    assert result.details["main_sha"] == _main_sha()
+    assert result.details["deployed_sha"] == initial_sha
+    assert "config/app.yml" in result.details["conflicting_files"]
+    assert result.details["preview_id"]
     assert fake_refresh.requests == []
     assert provider.start_calls == 0
     assert (root / "config" / "app.yml").read_text(encoding="utf-8") == "enabled: local\n"
@@ -284,6 +292,82 @@ async def test_start_fails_on_live_edit_conflict_without_overwriting(
         row = await session.get(ServerModel, SERVER_ID)
         assert row is not None
         assert str(row.status).lower() == "stopped"
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_start_fails_closed_when_forward_sync_errors_unexpectedly(
+    advanced_http_env: tuple[Any, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _client, root, _feat_wt, _header = advanced_http_env
+    initial_sha = _main_sha()
+    _write_marker(root, initial_sha)
+    _advance_main(root)
+    _patch_start_environment(monkeypatch, root)
+    provider = _FakeProvider()
+
+    async def _boom(**_kwargs: Any) -> None:
+        raise RuntimeError("sync exploded")
+
+    monkeypatch.setattr(
+        "app.modules.server.application.commands.start_server._run_main_forward_sync",
+        _boom,
+    )
+
+    result = await StartServerHandler(EventBus(), provider=provider).handle(
+        StartServerCommand(server_id=SERVER_ID)
+    )
+
+    assert result.success is False
+    assert result.error_code == "LIVE_SYNC_FAILED"
+    assert provider.start_calls == 0
+    assert result.details is not None
+    assert result.details["main_sha"] == _main_sha()
+    assert result.details["deployed_sha"] == initial_sha
+
+    async with database.session_factory() as session:
+        from app.modules.server.infrastructure.models import ServerModel
+
+        row = await session.get(ServerModel, SERVER_ID)
+        assert row is not None
+        assert str(row.status).lower() == "stopped"
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_refresh_state_reports_main_sync_state(
+    advanced_http_env: tuple[Any, Path, Path, dict[str, str]],
+) -> None:
+    client, root, _feat_wt, header = advanced_http_env
+    initial_sha = _main_sha()
+    _write_marker(root, initial_sha)
+
+    current = await client.get(
+        f"/api/v1/servers/{SERVER_ID}/versioning/refresh", headers=header
+    )
+    assert current.status_code == 200, current.text
+    assert current.json()["main_sync_state"] == "current"
+
+    _advance_main(root)
+    sync = await client.get(f"/api/v1/servers/{SERVER_ID}/versioning/refresh", headers=header)
+    assert sync.status_code == 200, sync.text
+    assert sync.json()["main_sync_state"] == "sync"
+
+    (root / "config" / "app.yml").write_text("enabled: local\n", encoding="utf-8")
+    conflict = await client.get(
+        f"/api/v1/servers/{SERVER_ID}/versioning/refresh", headers=header
+    )
+    assert conflict.status_code == 200, conflict.text
+    assert conflict.json()["main_sync_state"] == "conflict"
+
+    (root / "config" / "app.yml").write_text("enabled: true\n", encoding="utf-8")
+    _write_marker(root, "f" * 40)
+    diverged = await client.get(
+        f"/api/v1/servers/{SERVER_ID}/versioning/refresh", headers=header
+    )
+    assert diverged.status_code == 200, diverged.text
+    assert diverged.json()["main_sync_state"] == "diverged"
 
 
 @POSIX_ONLY

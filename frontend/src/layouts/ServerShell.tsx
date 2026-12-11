@@ -52,6 +52,9 @@ import { queryKeys } from "@/services/queryClient";
 import { ServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { UpgradePinnedBanner } from "@/server_manager/components/p55/UpgradePinnedBanner";
 import { LiveSyncBanner } from "@/server_manager/components/versioning/LiveSyncBanner";
+import { DeployLiveModal } from "@/server_manager/components/versioning/VersioningModals";
+import type { EditSelection } from "@/server_manager/types/editPreview";
+import { isLiveSyncConflictError } from "@/server_manager/utils/liveSync";
 import { useServerExposure } from "@/server_manager/hooks/useServerExposure";
 import { toast } from "@/stores/toastStore";
 import { useWSStore } from "@/stores/wsStore";
@@ -367,12 +370,17 @@ export function ServerShell() {
   const mainHasPendingChanges = Boolean(
     gitBacked && !mainIsProtected && (mainDirtyCount > 0 || mainHasUnapplied),
   );
+  const mainHasDirtyChanges = Boolean(
+    gitBacked && !mainIsProtected && mainDirtyCount > 0,
+  );
 
   const [pendingPowerKind, setPendingPowerKind] = useState<
     "start" | "restart" | null
   >(null);
   const [testBranchName, setTestBranchName] = useState("");
   const [pendingPowerBusy, setPendingPowerBusy] = useState(false);
+  const [conflictOpen, setConflictOpen] = useState(false);
+  const [conflictWasRestart, setConflictWasRestart] = useState(false);
 
   // Subscribe to per-server status channel so Viewer/Console roles get live state updates
   useEffect(() => {
@@ -768,6 +776,11 @@ export function ServerShell() {
   const doStartMain = useCallback(() => {
     startMutation.mutate(serverId!, {
       onError: (err) => {
+        if (isLiveSyncConflictError(err)) {
+          setConflictWasRestart(false);
+          setConflictOpen(true);
+          return;
+        }
         toast("error", "Server start failed", err.message);
         void queryClient.invalidateQueries({
           queryKey: queryKeys.console.history(serverId!),
@@ -777,12 +790,25 @@ export function ServerShell() {
   }, [queryClient, serverId, startMutation]);
 
   const doRestartMain = useCallback(() => {
-    restartMutation.mutate(serverId!);
+    restartMutation.mutate(serverId!, {
+      onError: (err) => {
+        if (isLiveSyncConflictError(err)) {
+          setConflictWasRestart(true);
+          setConflictOpen(true);
+          return;
+        }
+        toast(
+          "error",
+          "Server restart failed",
+          err instanceof Error ? err.message : "Restart failed.",
+        );
+      },
+    });
   }, [restartMutation, serverId]);
 
   const handleMainPower = useCallback(
     (kind: "start" | "restart") => {
-      if (!isNonMainBranch && mainHasPendingChanges) {
+      if (!isNonMainBranch && mainHasDirtyChanges) {
         setPendingPowerKind(kind);
         return;
       }
@@ -792,8 +818,35 @@ export function ServerShell() {
         doRestartMain();
       }
     },
-    [doRestartMain, doStartMain, isNonMainBranch, mainHasPendingChanges],
+    [doRestartMain, doStartMain, isNonMainBranch, mainHasDirtyChanges],
   );
+
+  const conflictResolveMutation = useMutation({
+    mutationFn: (body: {
+      edit_selection: EditSelection;
+      target_main_sha: string;
+      run_health_gate: boolean;
+    }) =>
+      api.refreshServer(serverId!, {
+        edit_selection: body.edit_selection,
+        target_main_sha: body.target_main_sha,
+        run_health_gate: body.run_health_gate,
+        background: true,
+        start_after_apply: true,
+      }),
+    onSuccess: () => {
+      setConflictOpen(false);
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.versioning.refresh(serverId ?? ""),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.versioning.branches(serverId ?? ""),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.servers.detail(serverId ?? ""),
+      });
+    },
+  });
 
   const handlePendingPowerConfirm = useCallback(async () => {
     if (!pendingPowerKind || !serverId) return;
@@ -1312,11 +1365,11 @@ export function ServerShell() {
                     type="button"
                     data-testid="pending-settings-restart-btn"
                     disabled={isTransitioning || isServerLocked}
-                    onClick={() => restartMutation.mutate(effectiveServerId)}
+                    onClick={() => doRestartMain()}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-accent-primary text-accent-contrast-text font-semibold hover:bg-accent-hover disabled:opacity-50 transition-colors cursor-pointer"
                   >
                     <Icon name="restart" size={12} />
-                    <span>Restart &amp; Apply</span>
+                    <span>Restart</span>
                   </button>
                 )}
               </div>
@@ -1350,6 +1403,25 @@ export function ServerShell() {
           operationId={activeDetailsId}
           onClose={closeDetails}
           onRetry={canWriteServer ? handleRetryOperation : undefined}
+        />
+      )}
+      {serverId && (
+        <DeployLiveModal
+          serverId={serverId}
+          isOpen={conflictOpen}
+          targetCommit={null}
+          mainHeadSha={mainHeadSha}
+          isPending={conflictResolveMutation.isPending}
+          serverRunning={conflictWasRestart}
+          conflictMode
+          onConfirm={async (selection, targetSha, runHealthGate) => {
+            await conflictResolveMutation.mutateAsync({
+              edit_selection: selection,
+              target_main_sha: targetSha,
+              run_health_gate: runHealthGate,
+            });
+          }}
+          onClose={() => setConflictOpen(false)}
         />
       )}
       <Toaster />

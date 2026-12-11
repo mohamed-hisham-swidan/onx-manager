@@ -74,7 +74,7 @@ describe("useServerActiveOperation", () => {
     });
     const { result } = renderHook(() => useServerActiveOperation("srv-1"));
     expect(result.current.isServerLocked).toBe(true);
-    expect(result.current.lockLabel).toBe("Applying Changes…");
+    expect(result.current.lockLabel).toBe("Syncing main…");
   });
 
   it("ignores completed operations and operations for other servers", () => {
@@ -91,7 +91,7 @@ describe("useServerActiveOperation", () => {
 
 describe("operation kind labels", () => {
   it("maps tracked kinds to human-readable labels", () => {
-    expect(getOperationKindLabel({ kind: "live_refresh" })).toBe("Apply Changes");
+    expect(getOperationKindLabel({ kind: "live_refresh" })).toBe("Syncing main");
     expect(getOperationKindLabel({ kind: "live_rollback" })).toBe("Undo Last Deploy");
     expect(getOperationKindLabel({ kind: "merge_branch" })).toBe("Merge Branch");
     expect(getOperationKindLabel({ kind: "create_branch" })).toBe("Create Branch");

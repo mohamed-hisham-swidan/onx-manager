@@ -29,6 +29,10 @@ export interface BranchCockpitTabProps {
   onBrowseFiles: (branchName: string) => void;
   onDeployMainToLive: () => void;
   onNewBranch: () => void;
+  mainSyncState?: "current" | "sync" | "conflict" | "dirty_main" | "diverged" | null;
+  serverRunning?: boolean;
+  onRestartMain?: () => void;
+  onResolveLiveConflict?: () => void;
   onOpenSnapshotModal: (branchName: string) => void;
   onOpenMergeModal: (sourceBranch: string) => void;
   onOpenDiffVsMain: (branchName: string) => void;
@@ -77,6 +81,10 @@ export function BranchCockpitTab({
   onBrowseFiles,
   onDeployMainToLive,
   onNewBranch,
+  mainSyncState = null,
+  serverRunning = false,
+  onRestartMain,
+  onResolveLiveConflict,
   onOpenSnapshotModal,
   onOpenMergeModal,
   onOpenDiffVsMain,
@@ -124,9 +132,9 @@ export function BranchCockpitTab({
   );
 
   const mainHeadSha = mainBranch?.head_commit_id || null;
-  const mainHasUndeployed = Boolean(
-    liveSha && mainHeadSha && liveSha !== mainHeadSha,
-  );
+  const syncState =
+    mainSyncState ??
+    (mainHeadSha && liveSha ? (mainHeadSha === liveSha ? "current" : "sync") : null);
 
   const findGitHubBranch = (name: string) =>
     githubStatus?.connected
@@ -201,32 +209,68 @@ export function BranchCockpitTab({
                 ) : (
                   <span>Not deployed</span>
                 )}
-                {mainHasUndeployed && (
-                  <span className="font-medium text-status-warning">Saved changes are ready to deploy.</span>
+                {syncState === "sync" && (
+                  <span className="font-medium text-status-warning">Pending changes on main.</span>
+                )}
+                {syncState === "conflict" && (
+                  <span className="font-medium text-status-warning">Live file conflict with main.</span>
+                )}
+                {syncState === "diverged" && (
+                  <span className="font-medium text-status-warning">Live diverged from main.</span>
+                )}
+                {syncState === "dirty_main" && (
+                  <span className="font-medium text-status-warning">Uncommitted changes on main.</span>
                 )}
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              {canEdit &&
-                (mainHeadSha && liveSha && mainHeadSha === liveSha ? (
-                  <button
-                    type="button"
-                    disabled
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-semibold text-text-muted opacity-60 cursor-not-allowed"
-                  >
-                    Up to date
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={onDeployMainToLive}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover shadow-xs transition-colors cursor-pointer"
-                  >
-                    <Icon name="upload" size={13} />
-                    Apply
-                  </button>
-                ))}
+              {canEdit && syncState === "current" && (
+                <button
+                  type="button"
+                  disabled
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-semibold text-text-muted opacity-60 cursor-not-allowed"
+                >
+                  Up to date
+                </button>
+              )}
+              {canEdit && syncState === "sync" && serverRunning && (
+                <button
+                  type="button"
+                  onClick={() => (onRestartMain ?? onDeployMainToLive)()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover shadow-xs transition-colors cursor-pointer"
+                >
+                  <Icon name="restart" size={13} />
+                  Restart
+                </button>
+              )}
+              {canEdit && syncState === "sync" && !serverRunning && (
+                <span
+                  data-testid="main-syncs-on-start"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-semibold text-text-muted"
+                >
+                  Syncs on Start
+                </span>
+              )}
+              {canEdit && syncState === "conflict" && (
+                <button
+                  type="button"
+                  onClick={onResolveLiveConflict}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover shadow-xs transition-colors cursor-pointer"
+                >
+                  Resolve
+                </button>
+              )}
+              {syncState === "diverged" && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-border-default bg-surface-page px-2.5 py-1 text-xs font-semibold text-text-muted">
+                  Diverged
+                </span>
+              )}
+              {syncState === "dirty_main" && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-status-warning-border bg-status-warning-bg px-2.5 py-1 text-xs font-semibold text-status-warning">
+                  Pending
+                </span>
+              )}
               {canEdit &&
                 mainBranch.is_protected !== true &&
                 selectedBranch === "main" &&
@@ -240,16 +284,6 @@ export function BranchCockpitTab({
                     Save Snapshot
                   </button>
                 )}
-              {canEdit && (
-                <button
-                  type="button"
-                  onClick={onNewBranch}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
-                >
-                  <Icon name="plus" size={13} />
-                  New Branch
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => onBrowseFiles("main")}

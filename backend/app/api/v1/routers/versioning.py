@@ -1538,10 +1538,19 @@ async def get_refresh_state(
     from app.modules.versioning.infrastructure.models import ServerRepoLeaseModel
     from app.modules.versioning.infrastructure.refresh_journal import RefreshJournalRepository
 
+    server_root_path: str | None = None
     async with database.session_factory() as session:
         server_repo = SQLServerRepository(session)
         try:
-            await server_repo.get(ServerId(server_id))
+            _server = await server_repo.get(ServerId(server_id))
+            _deployment = getattr(_server, "deployment", None)
+            if _deployment is not None:
+                with contextlib.suppress(Exception):
+                    server_root_path = str(_deployment.server_directory())
+            if not server_root_path:
+                _root_path = getattr(_server, "root_path", None)
+                if _root_path:
+                    server_root_path = str(_root_path)
         except Exception:
             raise HTTPException(status_code=404, detail="Server not found")  # noqa: B904
         from app.core.host_state import resolve_host_state_layout as _rhl
@@ -1604,6 +1613,16 @@ async def get_refresh_state(
         deployed = await journal_repo.get_latest_deployed_for_server(server_id)
         if deployed is not None and deployed.target_main_sha:
             live_commit_sha = deployed.target_main_sha
+    main_sync_state: str | None = None
+    if server_root_path and active is None:
+        with contextlib.suppress(Exception):
+            from app.modules.server.application.commands.start_server import (
+                _evaluate_main_forward_sync,
+            )
+
+            _decision = await _evaluate_main_forward_sync(server_id, Path(server_root_path))
+            if _decision.action in ("current", "sync", "conflict", "dirty_main", "diverged"):
+                main_sync_state = _decision.action
     return RefreshStateResponse(
         server_id=server_id,
         active_journal=active_s,
@@ -1612,6 +1631,7 @@ async def get_refresh_state(
         can_rollback=can_rollback,
         previous_tree_retention=retention,
         live_commit_sha=live_commit_sha,
+        main_sync_state=main_sync_state,  # type: ignore[arg-type]
     )
 
 

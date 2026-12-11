@@ -802,10 +802,11 @@ export interface RefreshStateResponse {
   previous_tree_retention: string;
   /** Commit actually deployed (COMPLETED/UPGRADE_CONFIRMED journals only). */
   live_commit_sha?: string | null;
+  main_sync_state?: "current" | "sync" | "conflict" | "dirty_main" | "diverged" | null;
 }
 
 export interface RefreshServerRequest {
-  edit_selection: EditSelection;
+  edit_selection?: EditSelection;
   target_main_sha?: string | null;
   /** Apply to the live tree now (default true). False records the restore without touching live files. */
   apply_to_live?: boolean;

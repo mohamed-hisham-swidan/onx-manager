@@ -309,12 +309,13 @@ class RefreshStateResponse(BaseModel):
     can_rollback: bool = False
     previous_tree_retention: str = "until_health_gate"
     live_commit_sha: str | None = None
+    main_sync_state: Literal["current", "sync", "conflict", "dirty_main", "diverged"] | None = None
 
 
 class RefreshServerHttpRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    edit_selection: EditSelection
+    edit_selection: EditSelection | None = None
     target_main_sha: str | None = Field(default=None, min_length=1, max_length=64)
     retention_policy: str | int | None = None
     stop_timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)

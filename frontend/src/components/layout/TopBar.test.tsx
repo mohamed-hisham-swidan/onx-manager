@@ -211,7 +211,7 @@ describe("TopBar", () => {
 
     expect(screen.getByRole("menuitem", { name: /Merge Branch/i })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /Create Branch/i })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: /Apply Changes/i })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /Syncing main/i })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /Start Server/i })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /GitHub Sync/i })).toBeInTheDocument();
   });

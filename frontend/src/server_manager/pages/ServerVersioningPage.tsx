@@ -16,6 +16,7 @@ import type { OperationDetail } from "@/operations/types";
 import { useAuthPermissions } from "@/hooks/useAuthPermissions";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import type { EditSelection } from "@/server_manager/types/editPreview";
+import { isLiveSyncConflictError } from "@/server_manager/utils/liveSync";
 import {
   invalidateVersioningScope,
   useBranchRuntimeQuery,
@@ -293,6 +294,8 @@ function ServerVersioningPageInner() {
   }>({ open: false, commit: null });
   const [deployBootCheck, setDeployBootCheck] = useState(false);
   const [serverStoppedConfirmed, setServerStoppedConfirmed] = useState(false);
+  const [liveConflictOpen, setLiveConflictOpen] = useState(false);
+  const [liveConflictWasRestart, setLiveConflictWasRestart] = useState(false);
 
   const serverDetailStatus = (serverDetail?.status ?? "").toLowerCase();
   const [prevServerDetailStatus, setPrevServerDetailStatus] =
@@ -623,6 +626,7 @@ function ServerVersioningPageInner() {
     const shortSha = targetCommitSha ? targetCommitSha.slice(0, 8) : "main";
     if (res?.operation_id) {
       setDeployModalTarget({ open: false, commit: null });
+      setLiveConflictOpen(false);
       setTrackedOp({
         id: res.operation_id,
         kind: "restore",
@@ -632,6 +636,7 @@ function ServerVersioningPageInner() {
       return;
     }
     setDeployModalTarget({ open: false, commit: null });
+    setLiveConflictOpen(false);
     const phase = res?.phase ?? null;
     if (
       res?.rolled_back ||
@@ -646,39 +651,81 @@ function ServerVersioningPageInner() {
     setActionSuccess(
       targetCommitSha
         ? `Restored snapshot ${shortSha} to the live server.`
-        : "Deployed main to the live server.",
+        : "Synced main to the live server.",
     );
   };
 
-  const handleApplyAndRestartNow = async () => {
+  const handleUnifiedRestart = async () => {
     if (!serverId || !canEdit) return;
     setError(null);
     setActionSuccess(null);
     try {
-      await api.stopServer(serverId);
+      await api.restartServer(serverId);
     } catch (err: unknown) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Could not stop the server, so the merged changes were not applied.",
-      );
+      if (isLiveSyncConflictError(err)) {
+        setLiveConflictWasRestart(true);
+        setLiveConflictOpen(true);
+        return;
+      }
+      setError(err instanceof Error ? err.message : "Restart failed.");
       return;
     }
-    setServerStoppedConfirmed(true);
-    startAfterApplyRef.current = true;
-    try {
-      await queryClient.invalidateQueries({
-        queryKey: queryKeys.servers.detail(serverId),
-      });
-      await queryClient.refetchQueries({
-        queryKey: queryKeys.servers.detail(serverId),
-      });
-    } catch {
-      // The confirmed stopped override below keeps the deploy action
-      // available even if the refetch lags behind the stop.
+    await queryClient.invalidateQueries({
+      queryKey: queryKeys.servers.detail(serverId),
+    });
+    await queryClient.invalidateQueries({
+      queryKey: queryKeys.versioning.refresh(serverId),
+    });
+  };
+
+  const handleRestoreConfirm = async (
+    targetCommitSha: string,
+    options: { restart: boolean; start: boolean },
+  ) => {
+    if (!serverId || !canEdit) return;
+    setError(null);
+    setActionSuccess(null);
+    await mutations.refreshServer.mutateAsync({
+      target_main_sha: targetCommitSha,
+      apply_to_live: false,
+    });
+    setDeployModalTarget({ open: false, commit: null });
+    const shortSha = targetCommitSha.slice(0, 8);
+    if (options.restart) {
+      try {
+        await api.restartServer(serverId);
+      } catch (err: unknown) {
+        if (isLiveSyncConflictError(err)) {
+          setLiveConflictWasRestart(true);
+          setLiveConflictOpen(true);
+          return;
+        }
+        throw err;
+      }
+      setActionSuccess(`Restored snapshot ${shortSha}. Restarted to sync it.`);
+      return;
     }
-    setDeployBootCheck(false);
-    setDeployModalTarget({ open: true, commit: null });
+    if (options.start) {
+      try {
+        await api.startServer(serverId);
+      } catch (err: unknown) {
+        if (isLiveSyncConflictError(err)) {
+          setLiveConflictWasRestart(false);
+          setLiveConflictOpen(true);
+          return;
+        }
+        throw err;
+      }
+      setActionSuccess(`Restored snapshot ${shortSha}. Started to sync it.`);
+      return;
+    }
+    setActionSuccess(`Restored snapshot ${shortSha} to main.`);
+    await queryClient.invalidateQueries({
+      queryKey: queryKeys.versioning.refresh(serverId),
+    });
+    await queryClient.invalidateQueries({
+      queryKey: queryKeys.versioning.branches(serverId),
+    });
   };
 
   const handleGitHubFetch = async () => {
@@ -1098,6 +1145,12 @@ function ServerVersioningPageInner() {
           onDeployMainToLive={() =>
             setDeployModalTarget({ open: true, commit: null })
           }
+          mainSyncState={refreshState?.main_sync_state ?? null}
+          serverRunning={["running", "starting", "online"].includes(
+            (serverDetail?.status ?? "").toLowerCase(),
+          )}
+          onRestartMain={() => void handleUnifiedRestart()}
+          onResolveLiveConflict={() => { setLiveConflictWasRestart(false); setLiveConflictOpen(true); }}
           onNewBranch={() => {
             setNewBranchSourceCommit(null);
             setIsNewBranchOpen(true);
@@ -1521,6 +1574,7 @@ function ServerVersioningPageInner() {
           )
         }
         initialBootCheck={deployBootCheck}
+        onRestoreConfirm={handleRestoreConfirm}
         onConfirm={handleDeployOrRestore}
         onClose={() => {
           startAfterApplyRef.current = false;
@@ -1528,6 +1582,18 @@ function ServerVersioningPageInner() {
           setDeployBootCheck(false);
           setServerStoppedConfirmed(false);
         }}
+      />
+
+      <DeployLiveModal
+        serverId={serverId}
+        isOpen={liveConflictOpen}
+        targetCommit={null}
+        mainHeadSha={mainBranchObj?.head_commit_id}
+        isPending={mutations.refreshServer.isPending}
+        serverRunning={liveConflictWasRestart}
+        conflictMode
+        onConfirm={handleDeployOrRestore}
+        onClose={() => setLiveConflictOpen(false)}
       />
 
       <MergeBranchModal
@@ -1550,12 +1616,7 @@ function ServerVersioningPageInner() {
           }
           refreshAll();
         }}
-        onDeployMain={() => {
-          startAfterApplyRef.current = false;
-          setDeployBootCheck(false);
-          setDeployModalTarget({ open: true, commit: null });
-        }}
-        onApplyAndRestart={() => void handleApplyAndRestartNow()}
+        onRestartMain={() => void handleUnifiedRestart()}
         onBootCheckBranch={(branch) => {
           setIsMergeBranchOpen(false);
           setMergeSourceBranch(null);

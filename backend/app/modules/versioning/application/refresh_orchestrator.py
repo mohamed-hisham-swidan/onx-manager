@@ -57,6 +57,7 @@ from app.core.exceptions import (
     FencingTokenMismatchError,
     InfrastructureError,
     InsufficientStorageError,
+    MCSError,
     NotFoundError,
     RefreshRecoveryRequiredError,
     ServerModeVersioningDisabledError,
@@ -2496,15 +2497,42 @@ class LiveRefreshService:
                 )
             runtime = self._require_runtime()
             observed = await asyncio.to_thread(runtime.runtime_liveness)
+            pre_stop_observed: RuntimeLiveness | None = None
             if request.edit_selection is not None:
+                stopped_for_edit_preview = False
                 if observed.state == RuntimeState.RUNNING:
-                    raise ConflictError(
-                        "Stop the server and review a fresh edit preview before deploying"
+                    if not request.start_after_apply:
+                        raise ConflictError(
+                            "Stop the server and review a fresh edit preview before deploying"
+                        )
+                    pre_stop_observed = observed
+                    observed = await _stop_and_verify(runtime, observed, operation="refresh")
+                    stopped_for_edit_preview = True
+                preview = None
+                try:
+                    preview = await preview_server_edit(
+                        self._layout, segment, "deploy", request.target_main_sha
                     )
-                preview = await preview_server_edit(
-                    self._layout, segment, "deploy", request.target_main_sha
-                )
-                preview.resolve(request.edit_selection)
+                    preview.resolve(request.edit_selection)
+                except MCSError as exc:
+                    if stopped_for_edit_preview:
+                        conflicting_files = (
+                            [entry.path for entry in preview.entries if entry.action == "conflict"]
+                            if preview is not None
+                            else []
+                        )
+                        raise MCSError(
+                            "Live files conflict with main. Resolve conflicts before starting.",
+                            code="LIVE_SYNC_CONFLICT",
+                            http_status=409,
+                            details={
+                                "preview_id": preview.preview_id if preview is not None else None,
+                                "main_sha": request.target_main_sha,
+                                "deployed_sha": request.previous_main_sha,
+                                "conflicting_files": conflicting_files,
+                            },
+                        ) from exc
+                    raise
             if runtime_override is None:
                 await _admit_unknown_runtime(
                     observed,
@@ -2536,6 +2564,9 @@ class LiveRefreshService:
                 runtime_liveness=observed,
             )
             attempt = _RefreshAttempt()
+            if pre_stop_observed is not None:
+                attempt.before_stop = pre_stop_observed
+                attempt.stop_confirmed = True
             try:
                 journal = await _finish_before_cancelling(
                     self._quiesce(journal, runtime, observed, attempt, guard, runtime_override)
@@ -2911,16 +2942,54 @@ class LiveRefreshService:
             preview = await preview_server_edit(
                 self._layout, segment, "deploy", effective_target_main_sha
             )
-            explicit = await run_thread_shielded(
-                partial(preview.overlay, live, staging, request.edit_selection)
-            )
+            try:
+                explicit = await run_thread_shielded(
+                    partial(preview.overlay, live, staging, request.edit_selection)
+                )
+            except ConflictError as exc:
+                if request.start_after_apply:
+                    raise MCSError(
+                        "Live files conflict with main. Resolve conflicts before starting.",
+                        code="LIVE_SYNC_CONFLICT",
+                        http_status=409,
+                        details={
+                            "preview_id": preview.preview_id,
+                            "main_sha": effective_target_main_sha,
+                            "deployed_sha": request.previous_main_sha,
+                            "conflicting_files": [
+                                entry.path
+                                for entry in preview.entries
+                                if entry.action == "conflict"
+                            ],
+                        },
+                    ) from exc
+                raise
             superseded_paths.update(explicit)
             await _recheck_offline(runtime, offline, operation="refresh")
             _assert_no_session_lock(live)
             latest = await preview_server_edit(
                 self._layout, segment, "deploy", effective_target_main_sha
             )
-            latest.resolve(request.edit_selection)
+            try:
+                latest.resolve(request.edit_selection)
+            except ConflictError as exc:
+                if request.start_after_apply:
+                    raise MCSError(
+                        "Live files conflict with main. Resolve conflicts before starting.",
+                        code="LIVE_SYNC_CONFLICT",
+                        http_status=409,
+                        details={
+                            "preview_id": latest.preview_id,
+                            "main_sha": effective_target_main_sha,
+                            "deployed_sha": request.previous_main_sha,
+                            "conflicting_files": [
+                                entry.path
+                                for entry in latest.entries
+                                if entry.action == "conflict"
+                            ],
+                        },
+                    ) from exc
+                raise
         if on_stage is not None:
             await on_stage("SWAP_LIVE_TREE")
         carried = await _finish_before_cancelling(

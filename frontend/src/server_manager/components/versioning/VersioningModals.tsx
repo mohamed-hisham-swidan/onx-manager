@@ -346,6 +346,11 @@ export interface DeployLiveModalProps {
   isPending?: boolean;
   serverRunning?: boolean;
   initialBootCheck?: boolean;
+  conflictMode?: boolean;
+  onRestoreConfirm?: (
+    targetCommitSha: string,
+    options: { restart: boolean; start: boolean },
+  ) => Promise<void> | void;
   onConfirm: (
     selection: EditSelection,
     targetCommitSha: string,
@@ -363,18 +368,22 @@ export function DeployLiveModal({
   isPending = false,
   serverRunning = false,
   initialBootCheck = false,
+  conflictMode = false,
+  onRestoreConfirm,
   onConfirm,
   onClose,
 }: DeployLiveModalProps) {
-  const review = useEditPreview(serverId, "deploy", isOpen, targetCommit?.id);
-  const isRestore = Boolean(targetCommit);
+  const isRestore = Boolean(targetCommit) && !conflictMode;
+  const cleanRestore = isRestore && Boolean(onRestoreConfirm);
+  const showPreview = conflictMode || !cleanRestore;
+  const review = useEditPreview(serverId, "deploy", isOpen && showPreview, targetCommit?.id);
   const [runHealthGate, setRunHealthGate] = useState(initialBootCheck);
   const [restartChecked, setRestartChecked] = useState(
     () => !isRestore && serverRunning,
   );
   const [startChecked, setStartChecked] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const openKey = `${serverId}:${isOpen ? "open" : "closed"}:${targetCommit?.id ?? "main"}`;
+  const openKey = `${serverId}:${isOpen ? "open" : "closed"}:${conflictMode ? "conflict" : targetCommit?.id ?? "main"}`;
   const [prevOpenKey, setPrevOpenKey] = useState(openKey);
   if (openKey !== prevOpenKey) {
     setPrevOpenKey(openKey);
@@ -391,20 +400,37 @@ export function DeployLiveModal({
   const unresolvedConflicts = (review.preview?.entries ?? []).filter(
     (entry) => entry.action === "conflict" && !review.choices[entry.path],
   );
-  const deployDisabledReason =
-    unresolvedConflicts.length > 0
+  const deployDisabledReason = !showPreview
+    ? null
+    : unresolvedConflicts.length > 0
       ? `Resolve ${unresolvedConflicts.length} file conflict${unresolvedConflicts.length === 1 ? "" : "s"} above (or click 'Use merged files for all') to continue.`
       : !review.preview && !review.error
         ? "Checking changes before deploying…"
         : null;
-  const confirmDisabled = isPending || !review.selection;
+  const confirmDisabled = cleanRestore
+    ? isPending
+    : isPending || !review.selection;
 
   const handleConfirm = async () => {
-    if (!review.selection || !review.preview?.saved_sha) return;
     setError(null);
+    if (cleanRestore && targetCommit) {
+      try {
+        await onRestoreConfirm?.(targetCommit.id, {
+          restart: serverRunning ? restartChecked : false,
+          start: !serverRunning ? startChecked : false,
+        });
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : "Restore failed.");
+      }
+      return;
+    }
+    if (!review.selection || !review.preview?.saved_sha) return;
     let applyToLive = true;
     let startAfterApply = false;
-    if (serverRunning) {
+    if (conflictMode) {
+      applyToLive = true;
+      startAfterApply = true;
+    } else if (serverRunning) {
       if (isRestore) {
         applyToLive = restartChecked;
         startAfterApply = restartChecked;
@@ -426,11 +452,30 @@ export function DeployLiveModal({
     }
   };
 
+  const confirmLabel = conflictMode
+    ? serverRunning
+      ? "Resolve & Restart"
+      : "Resolve & Start"
+    : isRestore
+      ? "Restore"
+      : "Sync";
+  const pendingLabel = conflictMode
+    ? "Resolving..."
+    : isRestore
+      ? "Restoring..."
+      : "Syncing...";
+
   return (
     <Modal
       open={isOpen}
       onClose={isPending ? () => undefined : onClose}
-      title={isRestore ? "Restore Snapshot to Live Server" : "Deploy main to Live Server"}
+      title={
+        conflictMode
+          ? "Resolve conflicts"
+          : isRestore
+            ? "Restore Snapshot to Live Server"
+            : "Sync main to Live Server"
+      }
       description={
         displaySha
           ? `Target snapshot: ${displaySha.slice(0, 8)}${targetCommit?.message ? ` — ${targetCommit.message}` : ""}`
@@ -461,14 +506,8 @@ export function DeployLiveModal({
               disabled={confirmDisabled}
               className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer disabled:opacity-50 shadow-xs"
             >
-              <Icon name={isRestore ? "restart" : "upload"} size={13} />
-              {isPending
-                ? isRestore
-                  ? "Restoring..."
-                  : "Applying..."
-                : isRestore
-                  ? "Restore"
-                  : "Apply"}
+              <Icon name={isRestore || conflictMode ? "restart" : "upload"} size={13} />
+              {isPending ? pendingLabel : confirmLabel}
             </button>
           </div>
         </div>
@@ -485,12 +524,15 @@ export function DeployLiveModal({
         )}
 
         <p className="text-xs text-text-secondary">
-          {isRestore
-            ? "Restores the selected snapshot to the live server with automatic backup protection. Worlds and player data are preserved."
-            : "Applies merged changes from main to the live server with automatic backup protection. Worlds and player data are preserved."}
+          {conflictMode
+            ? "Live files conflict with main. Choose which version to keep for each file."
+            : isRestore
+              ? "Restores the selected snapshot to main. Worlds and player data are preserved."
+              : "Syncs merged changes from main to the live server with automatic backup protection. Worlds and player data are preserved."}
         </p>
 
-        {serverRunning ? (
+        {!conflictMode &&
+          (serverRunning ? (
           <label
             htmlFor="deploy-restart"
             data-testid="deploy-restart-row"
@@ -524,8 +566,9 @@ export function DeployLiveModal({
             />
             <span className="text-xs font-medium text-text-primary">Start</span>
           </label>
-        )}
+        ))}
 
+        {!cleanRestore && (
         <label
           htmlFor="deploy-run-health-gate"
           data-testid="deploy-run-health-gate-row"
@@ -542,8 +585,11 @@ export function DeployLiveModal({
           />
           <span className="text-xs font-medium text-text-primary">Boot check</span>
         </label>
+        )}
 
-        <EditPreviewReview review={review} disabled={isPending} isRestore={isRestore} />
+        {showPreview && (
+          <EditPreviewReview review={review} disabled={isPending} isRestore={isRestore} />
+        )}
       </div>
     </Modal>
   );
@@ -576,6 +622,7 @@ interface MergeBranchModalProps {
   onSourceBranchDeleted?: (branchName: string) => void;
   onDeployMain?: () => void;
   onApplyAndRestart?: () => void;
+  onRestartMain?: () => void;
   onBootCheckBranch?: (branch: string) => void;
   onClose: () => void;
 }
@@ -589,8 +636,8 @@ export function MergeBranchModal({
   serverRunning = false,
   onMerged,
   onSourceBranchDeleted,
-  onDeployMain,
   onApplyAndRestart,
+  onRestartMain,
   onBootCheckBranch,
   onClose,
 }: MergeBranchModalProps) {
@@ -1054,65 +1101,37 @@ export function MergeBranchModal({
       footer={
         mergeCompleted ? (
           <div className="flex flex-wrap justify-end gap-2">
-            {completedTargetBranch === "main" && completedLiveSync === "pending" && serverRunning ? (
+            {completedTargetBranch === "main" && completedLiveSync !== "applied" && serverRunning ? (
               <>
                 <button
                   type="button"
                   onClick={onClose}
                   className="rounded-lg border border-border-default bg-surface-page px-3.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
                 >
-                  Apply Later
+                  Later
                 </button>
-                {(onApplyAndRestart || onDeployMain) && (
+                {(onRestartMain || onApplyAndRestart) && (
                   <button
                     type="button"
                     onClick={() => {
                       onClose();
-                      (onApplyAndRestart ?? onDeployMain)?.();
+                      (onRestartMain ?? onApplyAndRestart)?.();
                     }}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer shadow-xs"
                   >
                     <Icon name="restart" size={13} />
-                    Apply &amp; Restart Now
+                    Restart
                   </button>
                 )}
               </>
             ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="rounded-lg border border-border-default bg-surface-page px-3.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
-                >
-                  Done
-                </button>
-                {completedTargetBranch === "main" && completedLiveSync === "pending" && !serverRunning && onDeployMain && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onDeployMain();
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer shadow-xs"
-                  >
-                    <Icon name="upload" size={13} />
-                    Apply
-                  </button>
-                )}
-                {completedTargetBranch === "main" && completedLiveSync === null && onDeployMain && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onDeployMain();
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer shadow-xs"
-                  >
-                    <Icon name="upload" size={13} />
-                    Apply
-                  </button>
-                )}
-              </>
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-lg border border-border-default bg-surface-page px-3.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
+              >
+                Done
+              </button>
             )}
           </div>
         ) : (
@@ -1156,20 +1175,19 @@ export function MergeBranchModal({
             )}
             {completedTargetBranch === "main" && completedLiveSync === "pending" && serverRunning && (
               <p className="text-text-secondary">
-                Changes merged to main. Restart the server now to apply them, or apply later?
+                Changes merged to main. Restart to sync them now.
               </p>
             )}
             {completedTargetBranch === "main" && completedLiveSync === "pending" && !serverRunning && (
               <p className="text-text-secondary">
-                Your changes are merged into <code className="font-mono">main</code>, but they are
-                not live on your server yet. Apply them before starting the server so the merged
-                plugins, mods and settings are used.
+                Your changes are merged into <code className="font-mono">main</code>. They sync on
+                Start.
               </p>
             )}
             {completedTargetBranch === "main" && completedLiveSync === null && (
               <p className="text-text-secondary">
-                Your changes are now committed on <code className="font-mono">main</code>. Deploy{" "}
-                <code className="font-mono">main</code> to apply them to the running live server.
+                Your changes are now committed on <code className="font-mono">main</code>. Restart
+                to sync them to the live server.
               </p>
             )}
           </div>
@@ -1418,8 +1436,8 @@ export function MergeBranchModal({
                     {sourceBranch} is already merged into {targetBranch}.
                   </p>
                   <p>
-                    The live main server is still on {liveMainLabel} — deploy main
-                    to apply {sourceVersionLabel}.
+                    The live main server is still on {liveMainLabel} — Restart
+                    to sync {sourceVersionLabel}.
                   </p>
                 </div>
               ) : (
@@ -1428,18 +1446,18 @@ export function MergeBranchModal({
                 </p>
               )}
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {liveMainBehindSource && onDeployMain && (
+                {liveMainBehindSource && serverRunning && (onRestartMain || onApplyAndRestart) && (
                   <button
                     type="button"
                     disabled={pending}
                     onClick={() => {
                       onClose();
-                      onDeployMain();
+                      (onRestartMain ?? onApplyAndRestart)?.();
                     }}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer shrink-0"
                   >
-                    <Icon name="upload" size={12} />
-                    Deploy main to Live
+                    <Icon name="restart" size={12} />
+                    Restart
                   </button>
                 )}
                 {sourceBranch && sourceBranch !== "main" && (

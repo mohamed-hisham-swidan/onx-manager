@@ -687,7 +687,36 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                 from app.core.exceptions import ConflictError as _ConflictError
 
                 async def _fail_start_for_live_conflict(
-                    message: str, conflicting_files: list[str],
+                    message: str,
+                    conflicting_files: list[str],
+                    details: dict[str, object] | None = None,
+                ) -> CommandResult:
+                    async with UnitOfWork(self._event_bus) as _uow:
+                        _repo = SQLServerRepository(_uow.session)
+                        _srv = await _repo.get(server_id)
+                        _srv.mark_stopped()
+                        await _repo.save(_srv)
+                        for _event in _srv.collect_events():
+                            _uow.add_event(_event)
+                        await _uow.commit()
+                    merged_details: dict[str, object] = {
+                        "conflicting_files": conflicting_files,
+                    }
+                    if details:
+                        merged_details.update(details)
+                    return CommandResult(
+                        success=False,
+                        error=message,
+                        error_code="LIVE_SYNC_CONFLICT",
+                        details=merged_details,
+                        data={
+                            "server_id": sid,
+                            "conflicting_files": conflicting_files,
+                        },
+                    )
+
+                async def _fail_start_for_live_sync_failed(
+                    _decision: _MainForwardSyncDecision, _exc: Exception,
                 ) -> CommandResult:
                     async with UnitOfWork(self._event_bus) as _uow:
                         _repo = SQLServerRepository(_uow.session)
@@ -699,12 +728,17 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                         await _uow.commit()
                     return CommandResult(
                         success=False,
-                        error=message,
-                        error_code="LIVE_SYNC_CONFLICT",
-                        data={
-                            "server_id": sid,
-                            "conflicting_files": conflicting_files,
+                        error="Live sync failed. Check the logs and try starting again.",
+                        error_code="LIVE_SYNC_FAILED",
+                        details={
+                            "main_sha": _decision.main_sha,
+                            "deployed_sha": _decision.deployed_sha,
+                            "preview_id": str(
+                                getattr(_decision.preview, "preview_id", "") or ""
+                            )
+                            or None,
                         },
+                        data={"server_id": sid},
                     )
 
                 async def _fail_start_dirty_main(
@@ -772,10 +806,17 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                             else (f" {decision.reason}." if decision.reason else "")
                         )
                         return await _fail_start_for_live_conflict(
-                            "Live server files conflict with merged main changes; "
-                            "resolve the conflicts with Apply Changes before starting."
-                            + _detail,
+                            "Live files conflict with main. "
+                            "Resolve conflicts before starting." + _detail,
                             list(decision.conflicting_paths),
+                            details={
+                                "preview_id": str(
+                                    getattr(decision.preview, "preview_id", "") or ""
+                                )
+                                or None,
+                                "main_sha": decision.main_sha,
+                                "deployed_sha": decision.deployed_sha,
+                            },
                         )
                     if decision.action == "sync":
                         await _run_main_forward_sync(
@@ -809,11 +850,39 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                             force_prune=True,
                         )
                 except _ConflictError as exc:
+                    _conflict_decision = decision
+                    _conflicting_files = (
+                        list(_conflict_decision.conflicting_paths)
+                        if _conflict_decision is not None
+                        else []
+                    )
+                    _exc_details = getattr(exc, "details", None)
+                    if isinstance(_exc_details, dict):
+                        _maybe_files = _exc_details.get("conflicting_files")
+                        if isinstance(_maybe_files, list) and _maybe_files:
+                            _conflicting_files = [str(p) for p in _maybe_files]
                     return await _fail_start_for_live_conflict(
-                        "Live server files conflict with merged main changes; "
-                        "resolve the conflicts with Apply Changes before starting. "
-                        f"{exc}",
-                        [],
+                        "Live files conflict with main. "
+                        "Resolve conflicts before starting.",
+                        _conflicting_files,
+                        details={
+                            "preview_id": (
+                                str(getattr(_conflict_decision.preview, "preview_id", "") or "")
+                                or None
+                                if _conflict_decision is not None
+                                else None
+                            ),
+                            "main_sha": (
+                                _conflict_decision.main_sha
+                                if _conflict_decision is not None
+                                else None
+                            ),
+                            "deployed_sha": (
+                                _conflict_decision.deployed_sha
+                                if _conflict_decision is not None
+                                else None
+                            ),
+                        },
                     )
                 except Exception as exc:
                     logger.warning(
@@ -824,6 +893,30 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                         type(exc).__name__,
                         exc,
                     )
+                    if getattr(exc, "code", None) == "LIVE_SYNC_CONFLICT":
+                        _exc_details = getattr(exc, "details", None)
+                        _files_from_exc: list[str] = []
+                        _details_from_exc: dict[str, object] = {}
+                        if isinstance(_exc_details, dict):
+                            _maybe_files = _exc_details.get("conflicting_files")
+                            if isinstance(_maybe_files, list):
+                                _files_from_exc = [str(p) for p in _maybe_files]
+                            for _key in ("preview_id", "main_sha", "deployed_sha"):
+                                if _exc_details.get(_key) is not None:
+                                    _details_from_exc[_key] = _exc_details.get(_key)
+                        if decision is not None:
+                            _details_from_exc.setdefault("main_sha", decision.main_sha)
+                            _details_from_exc.setdefault("deployed_sha", decision.deployed_sha)
+                            if not _files_from_exc:
+                                _files_from_exc = list(decision.conflicting_paths)
+                        return await _fail_start_for_live_conflict(
+                            "Live files conflict with main. "
+                            "Resolve conflicts before starting.",
+                            _files_from_exc,
+                            details=_details_from_exc or None,
+                        )
+                    if decision is not None and decision.action == "sync":
+                        return await _fail_start_for_live_sync_failed(decision, exc)
 
         await manager.assert_current(lease)
         spawn_entered = False

@@ -431,6 +431,18 @@ def build_edit_preview(
         )
 
     live_sha = identity.hexdigest()
+
+    def _tree_of(sha: str | None) -> str | None:
+        if sha is None:
+            return None
+        try:
+            tree = _git(repo, "rev-parse", f"{sha}^{{tree}}").decode().strip()
+        except ConflictError:
+            return sha
+        if re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", tree):
+            return tree
+        return sha
+
     preview_id = hashlib.sha256(
         json.dumps(
             (
@@ -439,8 +451,8 @@ def build_edit_preview(
                 str(root),
                 root_stat.st_dev,
                 root_stat.st_ino,
-                saved_sha,
-                deployed_sha,
+                _tree_of(saved_sha),
+                _tree_of(deployed_sha),
                 lock_digest,
                 host_digest,
                 live_sha,

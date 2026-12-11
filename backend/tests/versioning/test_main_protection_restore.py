@@ -226,7 +226,6 @@ async def test_forward_restore_without_apply_then_start_syncs_restore(
     _write_marker(root, head_b)
 
     payload = {
-        "edit_selection": {"preview_id": "a" * 64, "choices": {}},
         "target_main_sha": ancestor_sha,
         "apply_to_live": False,
     }
@@ -311,6 +310,128 @@ async def test_forward_restore_dirty_main_and_missing_cache_fail_closed(
     )
     assert missing_res.status_code == 409, missing_res.text
     assert _main_sha() == head_d
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_refresh_state_reports_dirty_main(
+    advanced_http_env: tuple[Any, Path, Path, dict[str, str]],
+) -> None:
+    client, root, _feat_wt, header = advanced_http_env
+    await _seed_main_branch(is_protected=False)
+    _write_marker(root, _main_sha())
+    (_main_wt(root) / "config" / "app.yml").write_text("enabled: dirty\n", encoding="utf-8")
+
+    res = await client.get(f"/api/v1/servers/{SERVER_ID}/versioning/refresh", headers=header)
+    assert res.status_code == 200, res.text
+    assert res.json()["main_sync_state"] == "dirty_main"
+
+
+@POSIX_ONLY
+def test_edit_preview_binds_to_tree_so_forward_restore_commit_resolves(
+    advanced_http_env: tuple[Any, Path, Path, dict[str, str]],
+) -> None:
+    from app.modules.versioning.application.edit_preview import EditSelection, build_edit_preview
+
+    _client, root, _feat_wt, _header = advanced_http_env
+    layout = ensure_host_state_layout()
+    main_wt = _main_wt(root)
+    ancestor_sha = _main_sha()
+    head_b = _commit_file(main_wt, "config/app.yml", "enabled: false\n", "Main B")
+    (root / "config" / "app.yml").write_text("enabled: false\n", encoding="utf-8")
+    _write_marker(root, head_b)
+
+    restore_sha = _wt_git(
+        main_wt,
+        "commit-tree",
+        f"{ancestor_sha}^{{tree}}",
+        "-p",
+        head_b,
+        "-m",
+        "Restore main",
+    ).stdout.strip()
+    assert restore_sha not in (ancestor_sha, head_b)
+
+    common: dict[str, Any] = {
+        "server_id": SERVER_ID,
+        "operation": "deploy",
+        "root": root,
+        "repo": layout.repo_dir(SERVER_ID) / "repo.git",
+        "deployed_sha": head_b,
+        "host_lock": root / ".onx" / "missing-host-lock.json",
+    }
+    preview_a = build_edit_preview(saved_sha=ancestor_sha, **common)
+    preview_r = build_edit_preview(saved_sha=restore_sha, **common)
+    assert preview_a.preview_id == preview_r.preview_id
+
+    choices = {
+        entry.path: "saved" for entry in preview_r.entries if entry.action == "conflict"
+    }
+    resolved = preview_r.resolve(
+        EditSelection(preview_id=preview_a.preview_id, choices=choices)  # type: ignore[arg-type]
+    )
+    assert resolved == choices
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_refresh_quiesces_running_server_for_edit_selection_when_starting_after(
+    refresh_env: Any,
+) -> None:
+    from app.core.exceptions import MCSError
+    from app.modules.versioning.application.edit_preview import EditSelection
+
+    env = refresh_env
+    live = env.servers_root / "srv-refresh"
+    _populate_live_minimal(live)
+    runtime = _FakeRuntime(running=True)
+
+    request = dataclasses.replace(
+        _live_request(env),
+        edit_selection=EditSelection(preview_id="0" * 64, choices={}),
+        start_after_apply=True,
+    )
+    with pytest.raises(MCSError) as excinfo:
+        await _live_service(
+            env,
+            runtime=runtime,
+            backup=_FakeBackupService(),
+            exporter=_FakeExporter(),
+        ).refresh(request)
+
+    assert excinfo.value.code == "LIVE_SYNC_CONFLICT"
+    assert runtime.events == ["stop"]
+    assert runtime.running is False
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_refresh_rejects_edit_selection_on_running_server_without_start_after(
+    refresh_env: Any,
+) -> None:
+    from app.core.exceptions import ConflictError
+    from app.modules.versioning.application.edit_preview import EditSelection
+
+    env = refresh_env
+    live = env.servers_root / "srv-refresh"
+    _populate_live_minimal(live)
+    runtime = _FakeRuntime(running=True)
+
+    request = dataclasses.replace(
+        _live_request(env),
+        edit_selection=EditSelection(preview_id="0" * 64, choices={}),
+        start_after_apply=False,
+    )
+    with pytest.raises(ConflictError):
+        await _live_service(
+            env,
+            runtime=runtime,
+            backup=_FakeBackupService(),
+            exporter=_FakeExporter(),
+        ).refresh(request)
+
+    assert runtime.events == []
+    assert runtime.running is True
 
 
 @POSIX_ONLY

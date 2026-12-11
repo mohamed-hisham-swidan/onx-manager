@@ -12,6 +12,9 @@ const getLiveChangesMock = vi.fn();
 const createServerBranchMock = vi.fn();
 const createServerCommitMock = vi.fn();
 const mockRestartMutate = vi.fn();
+const mockStartMutate = vi.fn();
+const mockPreviewRefresh = vi.fn();
+const mockRefreshServer = vi.fn();
 
 vi.mock("@/services/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/services/api")>();
@@ -23,6 +26,8 @@ vi.mock("@/services/api", async (importOriginal) => {
       getLiveChanges: getLiveChangesMock,
       createServerBranch: createServerBranchMock,
       createServerCommit: createServerCommitMock,
+      previewVersioningRefresh: mockPreviewRefresh,
+      refreshServer: mockRefreshServer,
     }),
   };
 });
@@ -75,7 +80,7 @@ vi.mock("@/server_manager/hooks/useServers", () => ({
     error: null,
   })),
   useServersList: vi.fn(() => ({ data: [] })),
-  useStartServer: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
+  useStartServer: vi.fn(() => ({ mutate: mockStartMutate, isPending: false })),
   useStopServer: vi.fn(() => ({ mutate: mockStopMutate, isPending: false })),
   useRestartServer: vi.fn(() => ({ mutate: mockRestartMutate, isPending: false })),
   useDeleteServer: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
@@ -138,6 +143,18 @@ describe("ServerShell", () => {
     createServerCommitMock.mockReset();
     createServerCommitMock.mockResolvedValue({ id: "c-new" });
     mockRestartMutate.mockClear();
+    mockStartMutate.mockClear();
+    mockPreviewRefresh.mockReset();
+    mockPreviewRefresh.mockResolvedValue({
+      server_id: "srv-123",
+      operation: "deploy",
+      preview_id: "0".repeat(64),
+      saved_sha: "newsha1111",
+      deployed_sha: "oldsha2222",
+      entries: [],
+    });
+    mockRefreshServer.mockReset();
+    mockRefreshServer.mockResolvedValue({ status: "ok" });
     vi.mocked(useServerDetail).mockReturnValue({
       data: { ...mockServer, server_type: "fabric" },
       isLoading: false,
@@ -909,7 +926,11 @@ describe("ServerShell", () => {
 
     expect(await screen.findByTestId("main-pending-dot")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Restart" }));
+    await user.click(
+      within(screen.getByTestId("server-header-power-actions")).getByRole("button", {
+        name: "Restart",
+      }),
+    );
     const popover = await screen.findByTestId("main-pending-popover");
     expect(popover).toHaveTextContent("Unapplied changes on main");
     expect(mockRestartMutate).not.toHaveBeenCalled();
@@ -923,7 +944,9 @@ describe("ServerShell", () => {
         branch_name: "main",
       });
     });
-    await waitFor(() => expect(mockRestartMutate).toHaveBeenCalledWith("srv-123"));
+    await waitFor(() =>
+      expect(mockRestartMutate).toHaveBeenCalledWith("srv-123", expect.anything()),
+    );
   });
 
   it("creates a sandbox branch with move_dirty_from main from the popover", async () => {
@@ -931,7 +954,11 @@ describe("ServerShell", () => {
     mockDirtyUnprotectedMain();
     renderServerShell("/servers/srv-123/console");
 
-    await user.click(await screen.findByRole("button", { name: "Restart" }));
+    await user.click(
+      within(await screen.findByTestId("server-header-power-actions")).getByRole("button", {
+        name: "Restart",
+      }),
+    );
     const popover = await screen.findByTestId("main-pending-popover");
     await user.type(
       within(popover).getByLabelText("New branch name"),
@@ -947,5 +974,69 @@ describe("ServerShell", () => {
       });
     });
     expect(mockRestartMutate).not.toHaveBeenCalled();
+  });
+
+  function mockCleanUnappliedMain() {
+    vi.mocked(useServerDetail).mockReturnValue({
+      data: { ...mockServer, mode: "advanced" },
+      isLoading: false,
+      error: null,
+    } as unknown as ReturnType<typeof useServerDetail>);
+    getServerBranchesMock.mockResolvedValue([
+      {
+        id: "b-main",
+        server_id: "srv-123",
+        name: "main",
+        head_commit_id: "newsha1111",
+        is_protected: false,
+        worktree_path: "/wt/main",
+      },
+    ]);
+    getRefreshStateMock.mockResolvedValue({
+      live_commit_sha: "oldsha2222",
+      main_sync_state: "sync",
+    });
+    getLiveChangesMock.mockResolvedValue({ changes: [], auto_commit: null });
+  }
+
+  it("restarts immediately with no popover when main is clean but unapplied", async () => {
+    const user = userEvent.setup();
+    mockCleanUnappliedMain();
+    renderServerShell("/servers/srv-123/console");
+
+    await user.click(
+      within(await screen.findByTestId("server-header-power-actions")).getByRole("button", {
+        name: "Restart",
+      }),
+    );
+    await waitFor(() =>
+      expect(mockRestartMutate).toHaveBeenCalledWith("srv-123", expect.anything()),
+    );
+    expect(screen.queryByTestId("main-pending-popover")).not.toBeInTheDocument();
+  });
+
+  it("opens the conflict modal when Restart reports a live sync conflict", async () => {
+    const user = userEvent.setup();
+    mockCleanUnappliedMain();
+    mockRestartMutate.mockImplementationOnce(
+      (_id: string, opts?: { onError?: (err: unknown) => void }) => {
+        opts?.onError?.(
+          Object.assign(new Error("Live files conflict with main."), {
+            code: "LIVE_SYNC_CONFLICT",
+          }),
+        );
+      },
+    );
+    renderServerShell("/servers/srv-123/console");
+
+    await user.click(
+      within(await screen.findByTestId("server-header-power-actions")).getByRole("button", {
+        name: "Restart",
+      }),
+    );
+    expect(
+      await screen.findByRole("dialog", { name: "Resolve conflicts" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Resolve & Restart" })).toBeInTheDocument();
   });
 });

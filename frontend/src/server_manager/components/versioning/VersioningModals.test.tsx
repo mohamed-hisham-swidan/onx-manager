@@ -555,9 +555,9 @@ describe("VersioningModals accessibility and migration contracts", () => {
       ).not.toBeInTheDocument();
     });
 
-    it("offers Apply & Restart Now or Apply Later when the server is running", async () => {
+    it("offers Restart or Later when the server is running", async () => {
       const user = userEvent.setup();
-      const onApplyAndRestart = vi.fn();
+      const onRestartMain = vi.fn();
       const onClose = vi.fn();
       mockMergeServerCommits.mockResolvedValueOnce({
         commit_id: "cccc3333",
@@ -571,20 +571,17 @@ describe("VersioningModals accessibility and migration contracts", () => {
           branches={branches}
           initialSourceBranch="add_plugin"
           serverRunning={true}
-          onApplyAndRestart={onApplyAndRestart}
-          onDeployMain={vi.fn()}
+          onRestartMain={onRestartMain}
           onClose={onClose}
         />,
       );
       await user.click(screen.getByRole("button", { name: "Merge Branch" }));
       expect(
-        await screen.findByText(
-          /Changes merged to main\. Restart the server now to apply them, or apply later\?/,
-        ),
+        await screen.findByText(/Changes merged to main\. Restart to sync them now\./),
       ).toBeInTheDocument();
 
-      await user.click(screen.getByRole("button", { name: "Apply & Restart Now" }));
-      expect(onApplyAndRestart).toHaveBeenCalledTimes(1);
+      await user.click(screen.getByRole("button", { name: "Restart" }));
+      expect(onRestartMain).toHaveBeenCalledTimes(1);
       expect(onClose).toHaveBeenCalled();
     });
 
@@ -643,9 +640,8 @@ describe("VersioningModals accessibility and migration contracts", () => {
 
       expect(screen.getByText(/Merged/)).toHaveTextContent("add_plugin");
       expect(screen.getByText(/Merged/)).toHaveTextContent("main");
-      expect(
-        screen.getByRole("button", { name: "Apply" }),
-      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Done" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Apply" })).not.toBeInTheDocument();
     });
 
     it("waits for the branch list before defaulting the source branch", async () => {
@@ -791,11 +787,11 @@ describe("VersioningModals accessibility and migration contracts", () => {
         </QueryClientProvider>,
       );
 
-      const dialog = await screen.findByRole("dialog", { name: "Deploy main to Live Server" });
+      const dialog = await screen.findByRole("dialog", { name: "Sync main to Live Server" });
       expect(screen.queryByText(/Safe Live Update Guarantees/)).not.toBeInTheDocument();
       expect(screen.getByText(/automatic backup protection.*Worlds and player data are preserved/)).toBeInTheDocument();
 
-      const deployBtn = await screen.findByRole("button", { name: "Apply" });
+      const deployBtn = await screen.findByRole("button", { name: "Sync" });
       await waitFor(() => expect(deployBtn).toBeDisabled());
       expect(screen.getByText(/Resolve 1 file conflict above/)).toBeInTheDocument();
 
@@ -845,7 +841,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
       );
 
       expect(await screen.findByText(/Ready to apply — no conflicts/)).toBeInTheDocument();
-      const deployBtn = screen.getByRole("button", { name: "Apply" });
+      const deployBtn = screen.getByRole("button", { name: "Sync" });
       await waitFor(() => expect(deployBtn).not.toBeDisabled());
     });
 
@@ -868,13 +864,13 @@ describe("VersioningModals accessibility and migration contracts", () => {
         </QueryClientProvider>,
       );
 
-      const dialog = await screen.findByRole("dialog", { name: "Deploy main to Live Server" });
+      const dialog = await screen.findByRole("dialog", { name: "Sync main to Live Server" });
       expect(
         screen.queryByText("Stop the server first to apply changes."),
       ).not.toBeInTheDocument();
       const restart = within(dialog).getByLabelText("Restart");
       expect(restart).toBeChecked();
-      const applyBtn = within(dialog).getByRole("button", { name: "Apply" });
+      const applyBtn = within(dialog).getByRole("button", { name: "Sync" });
       await waitFor(() => expect(applyBtn).not.toBeDisabled());
       await user.click(applyBtn);
       await waitFor(() =>
@@ -887,9 +883,10 @@ describe("VersioningModals accessibility and migration contracts", () => {
       );
     });
 
-    it("restore while running sends apply_to_live false until Restart is checked", async () => {
+    it("clean restore sends target only and reports Restart choice without a preview", async () => {
       const user = userEvent.setup();
       const onConfirm = vi.fn().mockResolvedValue(undefined);
+      const onRestoreConfirm = vi.fn().mockResolvedValue(undefined);
       const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       render(
         <QueryClientProvider client={qc}>
@@ -898,41 +895,41 @@ describe("VersioningModals accessibility and migration contracts", () => {
             isOpen
             targetCommit={mockCommit}
             serverRunning
+            onRestoreConfirm={onRestoreConfirm}
             onConfirm={onConfirm}
             onClose={vi.fn()}
           />
         </QueryClientProvider>,
       );
 
-      const dialog = await screen.findByRole("dialog", {
+      const dialog = screen.getByRole("dialog", {
         name: "Restore Snapshot to Live Server",
       });
       const restart = within(dialog).getByLabelText("Restart");
       expect(restart).not.toBeChecked();
+      expect(within(dialog).queryByLabelText(/Boot check/i)).not.toBeInTheDocument();
       const restoreBtn = within(dialog).getByRole("button", { name: "Restore" });
       await waitFor(() => expect(restoreBtn).not.toBeDisabled());
       await user.click(restoreBtn);
       await waitFor(() =>
-        expect(onConfirm).toHaveBeenCalledWith(
-          { preview_id: "0".repeat(64), choices: {} },
-          mockCommit.id,
-          false,
-          { applyToLive: false, startAfterApply: false },
-        ),
+        expect(onRestoreConfirm).toHaveBeenCalledWith(mockCommit.id, {
+          restart: false,
+          start: false,
+        }),
       );
+      expect(onConfirm).not.toHaveBeenCalled();
 
-      onConfirm.mockClear();
+      onRestoreConfirm.mockClear();
       await user.click(restart);
       expect(restart).toBeChecked();
       await user.click(restoreBtn);
       await waitFor(() =>
-        expect(onConfirm).toHaveBeenCalledWith(
-          { preview_id: "0".repeat(64), choices: {} },
-          mockCommit.id,
-          false,
-          { applyToLive: true, startAfterApply: true },
-        ),
+        expect(onRestoreConfirm).toHaveBeenCalledWith(mockCommit.id, {
+          restart: true,
+          start: false,
+        }),
       );
+      expect(onConfirm).not.toHaveBeenCalled();
     });
   });
 
@@ -1147,9 +1144,9 @@ describe("VersioningModals accessibility and migration contracts", () => {
       expect(screen.getByRole("button", { name: "Merge Branch" })).toBeDisabled();
     });
 
-    it("offers deploy when the source is already merged but live main is behind", async () => {
+    it("offers Restart when the source is already merged but live main is behind", async () => {
       const user = userEvent.setup();
-      const onDeployMain = vi.fn();
+      const onRestartMain = vi.fn();
       const onClose = vi.fn();
       mockDiffCommits.mockResolvedValueOnce({
         from_commit_id: "main",
@@ -1186,7 +1183,8 @@ describe("VersioningModals accessibility and migration contracts", () => {
           serverId="srv-1"
           branches={versionedBranches}
           initialSourceBranch="test"
-          onDeployMain={onDeployMain}
+          serverRunning
+          onRestartMain={onRestartMain}
           onClose={onClose}
         />,
       );
@@ -1199,8 +1197,8 @@ describe("VersioningModals accessibility and migration contracts", () => {
       ).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Merge Branch" })).toBeDisabled();
 
-      await user.click(screen.getByRole("button", { name: "Deploy main to Live" }));
-      expect(onDeployMain).toHaveBeenCalledTimes(1);
+      await user.click(screen.getByRole("button", { name: "Restart" }));
+      expect(onRestartMain).toHaveBeenCalledTimes(1);
       expect(onClose).toHaveBeenCalledTimes(1);
     });
 
