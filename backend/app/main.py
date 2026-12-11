@@ -337,6 +337,25 @@ async def lifespan(_app: FastAPI):
             logger.exception("Startup orphan cleanup failed")
 
         try:
+            from app.modules.backup.application.services.orphan_artifact_cleanup import (
+                cleanup_unreferenced_backup_artifacts,
+            )
+
+            artifact_result = await cleanup_unreferenced_backup_artifacts(
+                session,
+                settings.backup_storage_path,
+            )
+            if artifact_result.deleted_files:
+                logger.info(
+                    "Cleaned %d unreferenced backup artifact(s) (%d bytes)",
+                    artifact_result.deleted_files,
+                    artifact_result.freed_bytes,
+                )
+        except Exception:
+            await session.rollback()
+            logger.exception("Startup unreferenced backup artifact cleanup failed")
+
+        try:
             from app.modules.health.infrastructure.repository import SQLHealthRepository
 
             pruned_health = await SQLHealthRepository(session).prune_orphaned()

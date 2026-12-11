@@ -179,6 +179,14 @@ def _sandbox_servers_data_dir(tmp_path: os.PathLike) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_backup_storage_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ONX_BACKUP_STORAGE_PATH", str(backup_dir))
+    monkeypatch.setenv("MCS_BACKUP_STORAGE_PATH", str(backup_dir))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_live_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Isolate settings_store to a per-test temporary YAML so tests never mutate host config."""
     from app.core import settings_store

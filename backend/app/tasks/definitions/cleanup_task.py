@@ -214,6 +214,28 @@ async def run_cleanup_task(params: dict[str, Any]) -> dict[str, Any]:
             else:
                 counts["operations_deleted"] = 0
 
+        if validated.get("cleanup_backup_artifacts", True):
+            try:
+                from app.core.config import ConfigFactory
+                from app.modules.backup.application.services.orphan_artifact_cleanup import (
+                    cleanup_unreferenced_backup_artifacts,
+                )
+
+                artifact_result = await cleanup_unreferenced_backup_artifacts(
+                    session,
+                    ConfigFactory.global_settings().backup_storage_path,
+                )
+                counts["backup_artifacts_deleted"] = artifact_result.deleted_files
+                counts["backup_artifacts_freed_bytes"] = artifact_result.freed_bytes
+                if artifact_result.deleted_files:
+                    logger.info(
+                        "Cleaned %d unreferenced backup artifact(s) (%d bytes)",
+                        artifact_result.deleted_files,
+                        artifact_result.freed_bytes,
+                    )
+            except Exception:
+                logger.warning("Unreferenced backup artifact cleanup failed", exc_info=True)
+
         await session.commit()
 
     logger.info("Cleanup task completed: %s", counts)
