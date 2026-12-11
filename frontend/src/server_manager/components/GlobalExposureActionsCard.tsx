@@ -33,7 +33,7 @@ const ACTION_CONFIGS: Record<string, ActionConfig> = {
     type: "RESET_AGENT",
     title: "Reset playit.gg Host Agent",
     description:
-      "This will clear stored host credentials and unclaim the playit agent. All active playit tunnels across all game servers and panel will be disconnected until re-authorized.",
+      "This resets the shared playit.gg agent for the panel and all servers. Stored host credentials will be cleared and the playit agent unclaimed. All active playit tunnels across all game servers and panel will be disconnected until re-authorized.",
     requiredText: "RESET",
     buttonLabel: "Reset Agent Credentials",
     inFlightLabel: "Resetting Agent...",

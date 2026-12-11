@@ -1,6 +1,5 @@
 import { useDeferredValue, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useServersList } from "@/server_manager/hooks/useServers";
 import {
   usePluginsList,
@@ -12,9 +11,8 @@ import {
 import { useFleetPermissions } from "@/server_manager/components/servers/serversUtils";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { getServerCapabilities } from "@/server_manager/utils/serverCapabilities";
-import { createAuthenticatedApi } from "@/services/api";
-import { queryKeys } from "@/services/queryClient";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
 import { FullAreaDropOverlay } from "@/components/ui/FullAreaDropOverlay";
 import { SearchInput } from "@/components/ui/SearchInput";
@@ -22,6 +20,9 @@ import { EmptyState, ErrorState } from "@/components/ui/States";
 import { TableSkeleton } from "@/components/Skeleton";
 import { ViewModeToggle } from "@/components/ui/ViewModeToggle";
 import { RescanInstalledAddonsButton } from "@/server_manager/components/addons/RescanInstalledAddonsButton";
+import { AddonBranchBanner } from "@/server_manager/components/addons/AddonBranchBanner";
+import { useAddonBranchActions } from "@/server_manager/components/addons/useAddonBranchActions";
+import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
 import {
   InstalledAddon,
   InstalledAddonToggle,
@@ -208,46 +209,20 @@ export function PluginListPage() {
   const isMainProtected = Boolean(gitBacked && activeBranch === "main");
   const isWorkingBranch = Boolean(gitBacked && activeBranch && activeBranch !== "main");
 
-  const api = useMemo(() => createAuthenticatedApi(), []);
-  const queryClient = useQueryClient();
-  const branchesQuery = useQuery({
-    queryKey: queryKeys.versioning.branches(effectiveServerId),
-    queryFn: () => api.getServerBranches(effectiveServerId),
-    enabled: Boolean(effectiveServerId && gitBacked),
+  const {
+    firstWorkingBranch,
+    quickBranchName,
+    setQuickBranchName,
+    createBranchMutation,
+    commitMutation: commitLockfileMutation,
+  } = useAddonBranchActions({
+    serverId: effectiveServerId,
+    activeBranch,
+    gitBacked,
+    kindLabel: "plugin",
+    commitMessage: "Update branch plugins lockfile",
   });
-  const firstWorkingBranch = useMemo(
-    () => (branchesQuery.data ?? []).find((b) => b.name !== "main")?.name ?? null,
-    [branchesQuery.data],
-  );
-
-  const [quickBranchName, setQuickBranchName] = useState("");
-  const createBranchMutation = useMutation({
-    mutationFn: (name: string) =>
-      api.createServerBranch(effectiveServerId, { name }),
-    onSuccess: (_created, branchName) => {
-      setQuickBranchName("");
-      queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branches(effectiveServerId) });
-      branchCtx?.setBranch(branchName);
-      toast("success", "Branch created", `Switched to working branch "${branchName}".`);
-    },
-    onError: (err) => toast("error", "Create branch failed", errorMessage(err)),
-  });
-
-  const commitLockfileMutation = useMutation({
-    mutationFn: () =>
-      api.createServerCommit(effectiveServerId, {
-        branch_name: activeBranch!,
-        message: "Update branch plugins lockfile",
-      }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.plugins.list(effectiveServerId, activeBranch),
-      });
-      queryClient.invalidateQueries({ queryKey: queryKeys.versioning.commits(effectiveServerId) });
-      toast("success", "Changes committed", `Committed plugin changes to "${activeBranch}".`);
-    },
-    onError: (err) => toast("error", "Commit failed", errorMessage(err)),
-  });
+  const { isServerLocked } = useServerActiveOperation(effectiveServerId);
 
   const { data: plugins, isLoading, error } = usePluginsList(
     isNonPluginServer ? "" : effectiveServerId,
@@ -447,27 +422,26 @@ export function PluginListPage() {
           effectiveServerId ? (
             <div className="flex flex-wrap items-center gap-2">
               {!isNonPluginServer && canManagePlugins && (
-                <button
+                <Button
                   type="button"
+                  variant="secondary"
+                  icon="upload"
                   data-testid="plugins-upload-jar-btn"
                   disabled={isUploadDisabled}
                   onClick={() => jarInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3.5 py-2 text-sm font-medium text-text-primary transition-colors hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shadow-xs"
                 >
-                  <Icon name="upload" size={16} />
-                  <span>Upload .jar</span>
-                </button>
+                  Upload .jar
+                </Button>
               )}
               {!isNonPluginServer && (
-                <button
+                <Button
                   type="button"
+                  icon="store"
                   disabled={isMainProtected || !canManagePlugins}
                   onClick={handleInstall}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-sm font-semibold text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shadow-xs"
                 >
-                  <Icon name="store" size={16} />
                   Browse Marketplace
-                </button>
+                </Button>
               )}
             </div>
           ) : undefined
@@ -502,76 +476,29 @@ export function PluginListPage() {
         </div>
       )}
 
-      {isMainProtected && effectiveServerId && (
-        <div
-          data-testid="plugins-main-protected-banner"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning-border bg-status-warning-bg px-4 py-3 text-xs text-text-primary"
-        >
-          <div className="space-y-0.5">
-            <p className="font-semibold text-status-warning">
-              Branch &ldquo;main&rdquo; is protected
-            </p>
-            <p className="text-text-secondary">
-              Plugin installs, toggles, and removals cannot mutate main directly. Switch to or create a working branch to edit plugins, then merge via Git &amp; Versioning.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {firstWorkingBranch && (
-              <button
-                type="button"
-                data-testid="plugins-switch-working-branch-btn"
-                onClick={() => branchCtx?.setBranch(firstWorkingBranch)}
-                className="inline-flex items-center gap-1 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer"
-              >
-                Switch to {firstWorkingBranch}
-              </button>
-            )}
-            <input
-              type="text"
-              value={quickBranchName}
-              onChange={(e) => setQuickBranchName(e.target.value)}
-              placeholder="plugin-test"
-              aria-label="New working branch name"
-              className="rounded-lg border border-border-default bg-surface-page px-2.5 py-1 text-xs text-text-primary focus:border-accent-primary focus:outline-none"
-            />
-            <button
-              type="button"
-              data-testid="plugins-create-working-branch-btn"
-              disabled={!quickBranchName.trim() || createBranchMutation.isPending}
-              onClick={() => createBranchMutation.mutate(quickBranchName.trim())}
-              className="inline-flex items-center gap-1 rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50 cursor-pointer"
-            >
-              {createBranchMutation.isPending ? "Creating..." : "Create Working Branch"}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {hasUncommitted && effectiveServerId && (
-        <div
-          data-testid="plugins-uncommitted-banner"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-info-border bg-status-info-bg px-4 py-3 text-xs text-text-primary"
-        >
-          <div>
-            <p className="font-semibold text-status-info">
-              Uncommitted changes on &ldquo;{activeBranch}&rdquo;
-            </p>
-            <p className="text-text-secondary">
-              Save &amp; commit your changes before testing or merging this branch.
-            </p>
-          </div>
-          <button
-            type="button"
-            data-testid="plugins-commit-btn"
-            disabled={commitLockfileMutation.isPending}
-            onClick={() => commitLockfileMutation.mutate()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
-          >
-            <Icon name="check" size={14} />
-            {commitLockfileMutation.isPending ? "Committing..." : "Save & Commit"}
-          </button>
-        </div>
-      )}
+      <AddonBranchBanner
+        testIds={{
+          protected: "plugins-main-protected-banner",
+          switchBranch: "plugins-switch-working-branch-btn",
+          createBranch: "plugins-create-working-branch-btn",
+          uncommitted: "plugins-uncommitted-banner",
+          commit: "plugins-commit-btn",
+        }}
+        isMainProtected={isMainProtected && Boolean(effectiveServerId)}
+        protectedDescription="Plugin installs, toggles, and removals cannot mutate main directly. Switch to or create a working branch to edit plugins, then merge via Git & Versioning."
+        firstWorkingBranch={firstWorkingBranch}
+        onSwitchToWorkingBranch={() => branchCtx?.setBranch(firstWorkingBranch!)}
+        showCreateBranchControls
+        quickBranchName={quickBranchName}
+        onQuickBranchNameChange={setQuickBranchName}
+        onCreateWorkingBranch={() => createBranchMutation.mutate(quickBranchName.trim())}
+        isCreatingBranch={createBranchMutation.isPending}
+        quickBranchPlaceholder="plugin-test"
+        hasUncommitted={hasUncommitted && Boolean(effectiveServerId)}
+        activeBranch={activeBranch}
+        onCommit={() => commitLockfileMutation.mutate()}
+        isCommitting={commitLockfileMutation.isPending}
+      />
 
       {!routeServerId && (
         <div className="max-w-xs">
@@ -611,8 +538,12 @@ export function PluginListPage() {
 
           {/* Controls: Search & ViewMode */}
           <div className="flex flex-wrap items-center gap-2">
-            {canManagePlugins && activeServer?.mode === "simple" && !gitBacked && (
-              <RescanInstalledAddonsButton key={effectiveServerId} serverId={effectiveServerId} />
+            {canManagePlugins && activeServer?.mode === "simple" && !gitBacked && !isServerLocked && (
+              <RescanInstalledAddonsButton
+                key={effectiveServerId}
+                serverId={effectiveServerId}
+                disabled={isMainProtected}
+              />
             )}
             {searchQuery.trim() && plugins && (
               <span

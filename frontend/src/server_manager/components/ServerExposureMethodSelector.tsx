@@ -6,6 +6,11 @@ import {
   ExposureMethodCards,
   type ExposureMethodCardItem,
 } from "@/server_manager/components/exposure/ExposureMethodCards";
+import {
+  PasswordVisibilityToggle,
+  SharedInstanceAgentNote,
+} from "@/server_manager/components/exposure/ExposurePrimitives";
+import { useSyncedDraft } from "@/server_manager/components/exposure/useSyncedDraft";
 import type {
   ExposureMethodType,
   ServerExposureResponse,
@@ -113,26 +118,26 @@ export function ServerExposureMethodSelector({
   const switchInputRef = useRef<HTMLInputElement>(null);
 
   // Sync draft state from server exposure only when user has not dirtied the form
-  const [syncedExposure, setSyncedExposure] = useState<ServerExposureResponse | null | undefined>(null);
-  if (exposure && !hasDirtyFields && syncedExposure !== exposure) {
-    setSyncedExposure(exposure);
-    if (exposure.cloudflare_mode && exposure.cloudflare_mode !== "quick") {
-      setCloudflareMode(exposure.cloudflare_mode);
+  useSyncedDraft(exposure, hasDirtyFields, (syncedExposure) => {
+    if (syncedExposure.cloudflare_mode && syncedExposure.cloudflare_mode !== "quick") {
+      setCloudflareMode(syncedExposure.cloudflare_mode);
     }
-    if (exposure.subdomain_prefix !== undefined) {
-      setSubdomainPrefix(exposure.subdomain_prefix ?? "");
+    if (syncedExposure.subdomain_prefix !== undefined) {
+      setSubdomainPrefix(syncedExposure.subdomain_prefix ?? "");
     }
-    if (exposure.base_domain !== undefined) {
-      setBaseDomain(exposure.base_domain ?? "");
+    if (syncedExposure.base_domain !== undefined) {
+      setBaseDomain(syncedExposure.base_domain ?? "");
     }
-    if (exposure.srv_record_enabled !== undefined) {
-      setSrvRecordEnabled(Boolean(exposure.srv_record_enabled));
+    if (syncedExposure.srv_record_enabled !== undefined) {
+      setSrvRecordEnabled(Boolean(syncedExposure.srv_record_enabled));
     }
-    if (exposure.targets && exposure.targets[0]?.public_address && !hostname) {
-      const cleanHost = exposure.targets[0].public_address.replace(/^https?:\/\//, "").split(":")[0];
+    if (syncedExposure.targets && syncedExposure.targets[0]?.public_address && !hostname) {
+      const cleanHost = syncedExposure.targets[0].public_address
+        .replace(/^https?:\/\//, "")
+        .split(":")[0];
       setHostname(cleanHost);
     }
-  }
+  });
 
   const isCurrentEnabled = exposure?.desired_state === "ENABLED";
   const hasActiveTargets = Boolean(
@@ -305,6 +310,7 @@ export function ServerExposureMethodSelector({
                         ? "The host playit.gg credentials must be re-authorized to restore public tunnels."
                         : "A playit claim authorizes this host to publish Minecraft game servers through encrypted edge tunnels."
                     }
+                    showSharedInstanceLabel
                   />
                 ) : (
                   <div className="rounded-lg border border-status-warning-border bg-status-warning-bg/50 p-4 text-xs text-text-secondary space-y-1">
@@ -330,6 +336,8 @@ export function ServerExposureMethodSelector({
                       Applying playit exposure will establish tunnels for your configured server targets.
                     </p>
                   </div>
+
+                  <SharedInstanceAgentNote />
 
                   <button
                     type="button"
@@ -563,14 +571,10 @@ export function ServerExposureMethodSelector({
                       }
                       className="w-full px-3 py-2 pr-10 rounded-lg border border-border-default bg-surface-card text-text-primary text-xs font-mono focus:ring-2 focus:ring-accent-primary focus:border-transparent outline-none transition-all"
                     />
-                    <button
-                      type="button"
-                      onClick={() => setShowToken(!showToken)}
-                      aria-label={showToken ? "Hide token" : "Show token"}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-text-muted hover:text-text-primary p-1"
-                    >
-                      <Icon name={showToken ? "eye-off" : "eye"} size={14} />
-                    </button>
+                    <PasswordVisibilityToggle
+                      visible={showToken}
+                      onToggle={() => setShowToken(!showToken)}
+                    />
                   </div>
                   <p className="text-[11px] text-text-muted">
                     Requires <code>Zone.DNS:Edit</code> and <code>Account.Cloudflare Tunnel:Edit</code> scopes.

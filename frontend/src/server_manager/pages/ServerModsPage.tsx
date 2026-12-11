@@ -1,12 +1,9 @@
 import { memo, useCallback, useDeferredValue, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useServersList } from "@/server_manager/hooks/useServers";
 import { useFleetPermissions } from "@/server_manager/components/servers/serversUtils";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { getServerCapabilities } from "@/server_manager/utils/serverCapabilities";
-import { createAuthenticatedApi } from "@/services/api";
-import { queryKeys } from "@/services/queryClient";
 import {
   isModpackSupportedLoader,
   isPluginLoader,
@@ -32,6 +29,8 @@ import { EmptyState, ErrorState } from "@/components/ui/States";
 import { ViewModeToggle, type ViewMode } from "@/components/ui/ViewModeToggle";
 import { TableSkeleton } from "@/components/Skeleton";
 import { RescanInstalledAddonsButton } from "@/server_manager/components/addons/RescanInstalledAddonsButton";
+import { AddonBranchBanner } from "@/server_manager/components/addons/AddonBranchBanner";
+import { useAddonBranchActions } from "@/server_manager/components/addons/useAddonBranchActions";
 import { toast } from "@/stores/toastStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { useLastUsedServerStore } from "@/stores/lastUsedServerStore";
@@ -283,6 +282,11 @@ export function ServerModsPage() {
   const [isModpackWizardOpen, setIsModpackWizardOpen] = useState(false);
   const [droppedPackFile, setDroppedPackFile] = useState<File | null>(null);
   const uploadInputRef = useRef<HTMLInputElement>(null);
+  const [uploadBatchState, setUploadBatchState] = useState<{
+    current: number;
+    total: number;
+    fileName: string;
+  } | null>(null);
   const [customIcons, setCustomIcons] = useState<Record<string, string>>(() =>
     loadCustomModIcons(),
   );
@@ -313,45 +317,18 @@ export function ServerModsPage() {
   const isMainProtected = Boolean(gitBacked && activeBranch === "main");
   const isWorkingBranch = Boolean(gitBacked && activeBranch && activeBranch !== "main");
 
-  const api = useMemo(() => createAuthenticatedApi(), []);
-  const queryClient = useQueryClient();
-  const branchesQuery = useQuery({
-    queryKey: queryKeys.versioning.branches(effectiveServerId),
-    queryFn: () => api.getServerBranches(effectiveServerId),
-    enabled: Boolean(effectiveServerId && gitBacked),
-  });
-  const firstWorkingBranch = useMemo(
-    () => (branchesQuery.data ?? []).find((b) => b.name !== "main")?.name ?? null,
-    [branchesQuery.data],
-  );
-
-  const [quickBranchName, setQuickBranchName] = useState("");
-  const createBranchMutation = useMutation({
-    mutationFn: (name: string) =>
-      api.createServerBranch(effectiveServerId, { name }),
-    onSuccess: (_created, branchName) => {
-      setQuickBranchName("");
-      queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branches(effectiveServerId) });
-      branchCtx?.setBranch(branchName);
-      toast("success", "Branch created", `Switched to working branch "${branchName}".`);
-    },
-    onError: (err) => toast("error", "Create branch failed", errorMessage(err)),
-  });
-
-  const commitLockfileMutation = useMutation({
-    mutationFn: () =>
-      api.createServerCommit(effectiveServerId, {
-        branch_name: activeBranch!,
-        message: "Update branch mods lockfile",
-      }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.plugins.list(effectiveServerId, activeBranch),
-      });
-      queryClient.invalidateQueries({ queryKey: queryKeys.versioning.commits(effectiveServerId) });
-      toast("success", "Changes committed", `Committed mod changes to "${activeBranch}".`);
-    },
-    onError: (err) => toast("error", "Commit failed", errorMessage(err)),
+  const {
+    firstWorkingBranch,
+    quickBranchName,
+    setQuickBranchName,
+    createBranchMutation,
+    commitMutation: commitLockfileMutation,
+  } = useAddonBranchActions({
+    serverId: effectiveServerId,
+    activeBranch,
+    gitBacked,
+    kindLabel: "mod",
+    commitMessage: "Update branch mods lockfile",
   });
 
   const { data: mods, isLoading, error } = usePluginsList(
@@ -393,20 +370,37 @@ export function ServerModsPage() {
     navigate(`/marketplace?server=${encodeURIComponent(effectiveServerId)}&type=mod${branchSuffix}`);
   }
 
-  function handleUpload(file: File) {
-    if (isMainProtected || !canManagePlugins || isServerLocked || uploadMod.isPending) return;
-    if (!file.name.toLowerCase().endsWith(".jar")) {
-      toast("error", "Invalid file", "Only .jar mod files are supported.");
-      return;
+  async function handleJarFiles(files: File[]) {
+    if (isMainProtected || !canManagePlugins || isServerLocked || uploadBatchState) return;
+
+    const jarFiles: File[] = [];
+    for (const file of files) {
+      if (file.name.toLowerCase().endsWith(".jar")) {
+        jarFiles.push(file);
+      } else {
+        toast("error", "Invalid file", "Only .jar mod files are supported.");
+      }
     }
-    uploadMod.mutate(file, {
-      onSuccess: () => {
-        toast("success", "Mod uploaded", `"${file.name}" uploaded successfully.`);
-      },
-      onError: (err) => {
-        toast("error", "Upload failed", errorMessage(err));
-      },
-    });
+    if (jarFiles.length === 0) return;
+
+    const failures: string[] = [];
+    try {
+      for (let i = 0; i < jarFiles.length; i++) {
+        const file = jarFiles[i];
+        setUploadBatchState({ current: i + 1, total: jarFiles.length, fileName: file.name });
+        try {
+          await uploadMod.mutateAsync(file);
+          toast("success", "Mod uploaded", `"${file.name}" uploaded successfully.`);
+        } catch (err) {
+          failures.push(`${file.name}: ${errorMessage(err)}`);
+        }
+      }
+      if (failures.length > 0) {
+        toast("error", "Upload failed", failures.join("; "));
+      }
+    } finally {
+      setUploadBatchState(null);
+    }
   }
 
   function handleFullAreaDrop(files: File[]) {
@@ -421,7 +415,7 @@ export function ServerModsPage() {
       setIsModpackWizardOpen(true);
       return;
     }
-    for (const file of files) handleUpload(file);
+    void handleJarFiles(files);
   }
 
   const { mutate: toggleModMutate } = toggleMod;
@@ -527,7 +521,8 @@ export function ServerModsPage() {
 
   const trimmedSearchQuery = searchQuery.trim();
   const isActionDisabled = isMainProtected || !canManagePlugins || isServerLocked;
-  const canUploadJar = !isActionDisabled && !isNonModdedServer && !uploadMod.isPending;
+  const canUploadJar =
+    !isActionDisabled && !isNonModdedServer && !uploadMod.isPending && !uploadBatchState;
   const canDropModpack = supportsModpacks && canWrite && !isMainProtected && !isNonModdedServer && !isServerLocked;
   const isDropDisabled = !effectiveServerId || isModpackWizardOpen || (!canUploadJar && !canDropModpack);
 
@@ -546,13 +541,14 @@ export function ServerModsPage() {
         ref={uploadInputRef}
         type="file"
         accept=".jar"
+        multiple
         aria-label="Choose custom mod jar file"
         disabled={!canUploadJar}
         className="hidden"
         data-testid="mod-file-input"
         onChange={(e) => {
-          const file = e.currentTarget.files?.[0];
-          if (file && canUploadJar) handleUpload(file);
+          const selected = e.currentTarget.files ? Array.from(e.currentTarget.files) : [];
+          if (selected.length > 0 && canUploadJar) void handleJarFiles(selected);
           e.currentTarget.value = "";
         }}
       />
@@ -575,12 +571,14 @@ export function ServerModsPage() {
                   disabled={!canUploadJar}
                   onClick={() => uploadInputRef.current?.click()}
                 >
-                  {uploadMod.isPending ? "Uploading..." : "Upload .jar"}
+                  {uploadBatchState || uploadMod.isPending ? "Uploading..." : "Upload .jar"}
                 </Button>
               )}
               {supportsModpacks && (
-                <button
+                <Button
                   type="button"
+                  variant="secondary"
+                  icon="package"
                   data-testid="open-modpack-wizard-btn"
                   disabled={isMainProtected || !canWrite || isServerLocked}
                   title={
@@ -593,27 +591,48 @@ export function ServerModsPage() {
                     setDroppedPackFile(null);
                     setIsModpackWizardOpen(true);
                   }}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 py-2 text-sm font-medium text-text-primary transition-colors hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                 >
-                  <Icon name="package" size={16} />
                   Install Modpack
-                </button>
+                </Button>
               )}
               {!isNonModdedServer && (
-                <button
+                <Button
                   type="button"
+                  icon="store"
                   disabled={isMainProtected || !canManagePlugins || isServerLocked}
                   onClick={handleBrowseMarketplace}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-sm font-medium text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shadow-xs"
                 >
-                  <Icon name="store" size={16} />
                   Browse Marketplace
-                </button>
+                </Button>
               )}
             </>
           ) : undefined
         }
       />
+
+      {uploadBatchState && (
+        <div
+          data-testid="mods-upload-progress"
+          className="flex flex-col gap-1.5 rounded-xl border border-border-subtle bg-surface-muted px-4 py-2.5 text-xs"
+        >
+          <div className="flex items-center justify-between gap-2 text-text-secondary">
+            <span className="truncate font-medium">
+              Uploading {uploadBatchState.current} of {uploadBatchState.total}: {uploadBatchState.fileName}
+            </span>
+            <span className="font-mono tabular-nums text-text-muted shrink-0">
+              {Math.round((uploadBatchState.current / uploadBatchState.total) * 100)}%
+            </span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-card">
+            <div
+              className="h-full rounded-full bg-accent-primary transition-all duration-200"
+              style={{
+                width: `${Math.min(100, Math.round((uploadBatchState.current / uploadBatchState.total) * 100))}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
 
       {!routeServerId && (
         <div className="max-w-xs">
@@ -672,78 +691,30 @@ export function ServerModsPage() {
             </div>
           )}
 
-          {isMainProtected && (
-            <div
-              data-testid="mods-main-protected-banner"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning-border bg-status-warning-bg px-4 py-3 text-xs text-text-primary"
-            >
-              <div className="space-y-0.5">
-                <p className="font-semibold text-status-warning">
-                  Branch &ldquo;main&rdquo; is protected
-                </p>
-                <p className="text-text-secondary">
-                  Mod uploads, toggles, and removals cannot mutate main directly. Switch to or create a working branch to edit mods.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {firstWorkingBranch && (
-                  <button
-                    type="button"
-                    onClick={() => branchCtx?.setBranch(firstWorkingBranch)}
-                    className="inline-flex items-center gap-1 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer"
-                  >
-                    Switch to {firstWorkingBranch}
-                  </button>
-                )}
-                {canManagePlugins && (
-                  <>
-                    <input
-                      type="text"
-                      value={quickBranchName}
-                      onChange={(e) => setQuickBranchName(e.target.value)}
-                      placeholder="mod-test"
-                      aria-label="New working branch name"
-                      className="rounded-lg border border-border-default bg-surface-page px-2.5 py-1 text-xs text-text-primary focus:border-accent-primary focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      disabled={!quickBranchName.trim() || createBranchMutation.isPending}
-                      onClick={() => createBranchMutation.mutate(quickBranchName.trim())}
-                      className="inline-flex items-center gap-1 rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50 cursor-pointer"
-                    >
-                      {createBranchMutation.isPending ? "Creating..." : "Create Working Branch"}
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
-          )}
-
-          {hasUncommitted && (
-            <div
-              data-testid="mods-uncommitted-banner"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-info-border bg-status-info-bg px-4 py-3 text-xs text-text-primary"
-            >
-              <div>
-                <p className="font-semibold text-status-info">
-                  Uncommitted changes on &ldquo;{activeBranch}&rdquo;
-                </p>
-                <p className="text-text-secondary">
-                  Save &amp; commit your changes before testing or merging this branch.
-                </p>
-              </div>
-              <button
-                type="button"
-                data-testid="mods-commit-btn"
-                disabled={!canManagePlugins || isServerLocked || commitLockfileMutation.isPending}
-                onClick={() => commitLockfileMutation.mutate()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
-              >
-                <Icon name="check" size={14} />
-                {commitLockfileMutation.isPending ? "Committing..." : "Save & Commit"}
-              </button>
-            </div>
-          )}
+          <AddonBranchBanner
+            testIds={{
+              protected: "mods-main-protected-banner",
+              switchBranch: "mods-switch-working-branch-btn",
+              createBranch: "mods-create-working-branch-btn",
+              uncommitted: "mods-uncommitted-banner",
+              commit: "mods-commit-btn",
+            }}
+            isMainProtected={isMainProtected}
+            protectedDescription="Mod uploads, toggles, and removals cannot mutate main directly. Switch to or create a working branch to edit mods."
+            firstWorkingBranch={firstWorkingBranch}
+            onSwitchToWorkingBranch={() => branchCtx?.setBranch(firstWorkingBranch!)}
+            showCreateBranchControls={canManagePlugins}
+            quickBranchName={quickBranchName}
+            onQuickBranchNameChange={setQuickBranchName}
+            onCreateWorkingBranch={() => createBranchMutation.mutate(quickBranchName.trim())}
+            isCreatingBranch={createBranchMutation.isPending}
+            quickBranchPlaceholder="mod-test"
+            hasUncommitted={hasUncommitted}
+            activeBranch={activeBranch}
+            onCommit={() => commitLockfileMutation.mutate()}
+            isCommitting={commitLockfileMutation.isPending}
+            commitDisabled={!canManagePlugins || isServerLocked}
+          />
 
           {!isDropDisabled && (
             <p className="text-xs text-text-muted">
@@ -756,7 +727,11 @@ export function ServerModsPage() {
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex flex-wrap items-center gap-3 flex-1">
               {canManagePlugins && activeServer?.mode === "simple" && !gitBacked && !isServerLocked && (
-                <RescanInstalledAddonsButton key={effectiveServerId} serverId={effectiveServerId} />
+                <RescanInstalledAddonsButton
+                  key={effectiveServerId}
+                  serverId={effectiveServerId}
+                  disabled={isMainProtected}
+                />
               )}
               <SearchInput
                 value={searchQuery}

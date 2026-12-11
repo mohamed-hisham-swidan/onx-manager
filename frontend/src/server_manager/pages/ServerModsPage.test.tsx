@@ -83,6 +83,7 @@ let mockServersData: Array<{ server_id: string; name: string; server_type?: stri
 let mockIsLoading = false;
 let mockError: Error | null = null;
 const mockUploadMutate = vi.fn();
+const mockUploadMutateAsync = vi.fn();
 const mockToggleMutate = vi.fn();
 const mockUninstallMutate = vi.fn();
 
@@ -100,6 +101,7 @@ vi.mock("@/server_manager/hooks/usePlugins", () => ({
   })),
   useUploadPluginOrMod: vi.fn(() => ({
     mutate: mockUploadMutate,
+    mutateAsync: mockUploadMutateAsync,
     isPending: false,
   })),
   useToggleModState: vi.fn(() => ({
@@ -145,6 +147,7 @@ function renderServerModsPage(initialEntry = "/servers/srv-mc-100/mods") {
 describe("ServerModsPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockUploadMutateAsync.mockResolvedValue({ name: "uploaded" });
     localStorage.clear();
     mockModsData = mockMods;
     mockServersData = [{ server_id: "srv-mc-100", name: "Modded Server" }];
@@ -171,7 +174,7 @@ describe("ServerModsPage", () => {
     expect(screen.queryByTestId(overlay)).not.toBeInTheDocument();
     fireEvent.dragEnter(document.body, drag);
     fireEvent.drop(document.body, drag);
-    expect(mockUploadMutate).toHaveBeenCalledWith(file, expect.any(Object));
+    expect(mockUploadMutateAsync).toHaveBeenCalledWith(file);
     expect(screen.queryByTestId(overlay)).not.toBeInTheDocument();
   });
 
@@ -259,7 +262,7 @@ describe("ServerModsPage", () => {
     const testFile = new File(["dummy content"], "iris-1.7.0.jar", { type: "application/java-archive" });
 
     fireEvent.change(fileInput, { target: { files: [testFile] } });
-    expect(mockUploadMutate).toHaveBeenCalledWith(testFile, expect.any(Object));
+    expect(mockUploadMutateAsync).toHaveBeenCalledWith(testFile);
   });
 
   it("rejects non-jar files on upload with toast error", () => {
@@ -268,8 +271,74 @@ describe("ServerModsPage", () => {
     const invalidFile = new File(["not a jar"], "malicious.exe", { type: "application/octet-stream" });
 
     fireEvent.change(fileInput, { target: { files: [invalidFile] } });
-    expect(mockUploadMutate).not.toHaveBeenCalled();
+    expect(mockUploadMutateAsync).not.toHaveBeenCalled();
     expect(toast).toHaveBeenCalledWith("error", "Invalid file", "Only .jar mod files are supported.");
+  });
+
+  it("uploads multiple jar files sequentially with progress feedback", async () => {
+    let resolveFirst: (value: { name: string }) => void = () => {};
+    const firstUpload = new Promise<{ name: string }>((resolve) => {
+      resolveFirst = resolve;
+    });
+    mockUploadMutateAsync
+      .mockImplementationOnce(() => firstUpload)
+      .mockResolvedValueOnce({ name: "second" });
+
+    renderServerModsPage();
+    const fileInput = screen.getByTestId("mod-file-input");
+    const firstFile = new File(["a"], "alpha.jar");
+    const secondFile = new File(["b"], "beta.jar");
+
+    fireEvent.change(fileInput, { target: { files: [firstFile, secondFile] } });
+
+    expect(mockUploadMutateAsync).toHaveBeenCalledTimes(1);
+    expect(mockUploadMutateAsync).toHaveBeenCalledWith(firstFile);
+    expect(screen.getByTestId("mods-upload-progress")).toHaveTextContent("Uploading 1 of 2");
+    expect(screen.getByTestId("mods-upload-progress")).toHaveTextContent("alpha.jar");
+
+    resolveFirst({ name: "first" });
+
+    await waitFor(() => {
+      expect(mockUploadMutateAsync).toHaveBeenCalledTimes(2);
+    });
+    expect(mockUploadMutateAsync).toHaveBeenLastCalledWith(secondFile);
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("mods-upload-progress")).not.toBeInTheDocument();
+    });
+    expect(toast).toHaveBeenCalledWith("success", "Mod uploaded", '"alpha.jar" uploaded successfully.');
+    expect(toast).toHaveBeenCalledWith("success", "Mod uploaded", '"beta.jar" uploaded successfully.');
+  });
+
+  it("reports aggregated failures after a multi-file upload", async () => {
+    mockUploadMutateAsync
+      .mockRejectedValueOnce(new Error("bad jar"))
+      .mockResolvedValueOnce({ name: "ok" });
+
+    renderServerModsPage();
+    const fileInput = screen.getByTestId("mod-file-input");
+    fireEvent.change(fileInput, {
+      target: {
+        files: [new File(["a"], "broken.jar"), new File(["b"], "fine.jar")],
+      },
+    });
+
+    await waitFor(() => {
+      expect(toast).toHaveBeenCalledWith("error", "Upload failed", "broken.jar: bad jar");
+    });
+    expect(mockUploadMutateAsync).toHaveBeenCalledTimes(2);
+  });
+
+  it("hands mrpack drops to the modpack wizard instead of jar upload", async () => {
+    renderServerModsPage();
+    const packFile = new File(["pack"], "example-pack.mrpack");
+    const drag = { dataTransfer: { types: ["Files"], files: [packFile] } };
+    fireEvent.dragEnter(document.body, drag);
+    fireEvent.drop(document.body, drag);
+
+    expect(mockUploadMutateAsync).not.toHaveBeenCalled();
+    expect(await screen.findByTestId("modpack-install-modal")).toBeInTheDocument();
+    expect(screen.getByText("example-pack.mrpack")).toBeInTheDocument();
   });
 
   it("filters mods by search query", () => {
@@ -408,11 +477,14 @@ describe("ServerModsPage", () => {
     );
 
     expect(screen.getByRole("button", { name: "Upload .jar" })).toBeDisabled();
+    expect(screen.getByTestId("mods-main-protected-banner")).toHaveTextContent(
+      "Branch \u201Cmain\u201D is protected",
+    );
     const drag = { dataTransfer: { types: ["Files"], files: [new File(["mod"], "mod.jar")] } };
     fireEvent.dragEnter(document.body, drag);
     expect(screen.queryByTestId("mods-full-area-drop-overlay")).not.toBeInTheDocument();
     fireEvent.drop(document.body, drag);
-    expect(mockUploadMutate).not.toHaveBeenCalled();
+    expect(mockUploadMutateAsync).not.toHaveBeenCalled();
   });
 
   it("renders mod icon_url (https and data URI) and resets error state when icon_url updates", () => {

@@ -157,6 +157,22 @@ describe("PanelExposureSection Component", () => {
     expect(mockSetPanelExposure).not.toHaveBeenCalled(); // No auto-save on card switch
   });
 
+  it("toggles Cloudflare token visibility with the shared eye toggle", async () => {
+    renderPanelExposureSection();
+
+    expect(await screen.findByText("Local Only")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Cloudflare/i }));
+
+    const tokenInput = await screen.findByLabelText(/Tunnel Token/i);
+    expect(tokenInput).toHaveAttribute("type", "password");
+
+    fireEvent.click(screen.getByRole("button", { name: "Show token" }));
+    expect(tokenInput).toHaveAttribute("type", "text");
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide token" }));
+    expect(tokenInput).toHaveAttribute("type", "password");
+  });
+
   it("T-74-03: cloudflare token form disables save button on empty or invalid token", async () => {
     renderPanelExposureSection();
 

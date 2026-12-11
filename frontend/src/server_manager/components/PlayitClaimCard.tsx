@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo, useCallback } from "react";
 import { useClipboard } from "@/hooks/useClipboard";
 import { Icon } from "@/components/ui/Icon";
+import { SharedInstanceAgentNote } from "@/server_manager/components/exposure/ExposurePrimitives";
 import { parseServerDate } from "@/server_manager/utils/format";
 
 export interface PlayitClaimCardProps {
@@ -26,6 +27,8 @@ export interface PlayitClaimCardProps {
   title?: string;
   /** Optional custom description */
   description?: string;
+  /** Labels the agent as instance-wide when shown from a single server */
+  showSharedInstanceLabel?: boolean;
 }
 
 export function PlayitClaimCard({
@@ -40,8 +43,12 @@ export function PlayitClaimCard({
   isResetting = false,
   title = "playit.gg Account Authorization",
   description = "A one-time claim code authorizes this host with your playit.gg account to create secure public tunnels.",
+  showSharedInstanceLabel = false,
 }: PlayitClaimCardProps) {
   const { copy } = useClipboard();
+  const [isResetConfirmOpen, setIsResetConfirmOpen] = useState(false);
+  const [resetConfirmationInput, setResetConfirmationInput] = useState("");
+  const resetMatches = resetConfirmationInput.trim() === "RESET";
 
   const calculateRemaining = useCallback(() => {
     if (!claimExpiresAt) return 0;
@@ -113,7 +120,10 @@ export function PlayitClaimCard({
             {onResetAgent && (
               <button
                 type="button"
-                onClick={onResetAgent}
+                onClick={() => {
+                  setResetConfirmationInput("");
+                  setIsResetConfirmOpen(true);
+                }}
                 disabled={isResetting || isGenerating}
                 className="text-xs text-status-danger hover:opacity-90 font-medium disabled:opacity-50 px-2 py-1"
               >
@@ -125,12 +135,71 @@ export function PlayitClaimCard({
         <p className="text-xs text-text-secondary">
           This host is authorized and connected to your playit.gg account. Tunnels will automatically be established.
         </p>
+        {showSharedInstanceLabel && <SharedInstanceAgentNote />}
+        {onResetAgent && isResetConfirmOpen && (
+          <div
+            role="alert"
+            className="space-y-3 rounded-lg border border-status-danger-border bg-status-danger-bg p-4"
+          >
+            <p className="text-xs font-semibold text-status-danger">
+              This resets the shared playit.gg agent for the panel and all servers.
+            </p>
+            <p className="text-xs text-text-secondary">
+              All active playit tunnels across the panel and every game server will disconnect
+              until the agent is claimed again.
+            </p>
+            <div className="space-y-2">
+              <label
+                htmlFor="playit-reset-confirm-input"
+                className="block text-xs font-semibold text-text-primary"
+              >
+                Type <span className="font-mono underline">RESET</span> to confirm:
+              </label>
+              <input
+                id="playit-reset-confirm-input"
+                type="text"
+                value={resetConfirmationInput}
+                onChange={(e) => setResetConfirmationInput(e.target.value)}
+                placeholder='Type "RESET"'
+                autoFocus
+                className="w-full px-3 py-2 rounded-lg border border-status-danger-border bg-surface-card text-text-primary text-xs font-mono focus:ring-2 focus:ring-status-danger focus:border-transparent outline-none transition-all"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsResetConfirmOpen(false);
+                  setResetConfirmationInput("");
+                }}
+                disabled={isResetting}
+                className="px-3 py-1.5 rounded-lg border border-border-default bg-surface-card text-xs font-medium text-text-secondary hover:bg-surface-hover transition-colors disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!resetMatches || isResetting) return;
+                  setIsResetConfirmOpen(false);
+                  setResetConfirmationInput("");
+                  void onResetAgent();
+                }}
+                disabled={!resetMatches || isResetting}
+                className="px-3 py-1.5 rounded-lg bg-status-danger hover:opacity-90 text-white text-xs font-medium transition-colors disabled:opacity-40"
+              >
+                {isResetting ? "Resetting..." : "Confirm Reset"}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
 
   return (
     <div className="rounded-xl border border-border-default bg-surface-card p-5 space-y-4">
+      {showSharedInstanceLabel && <SharedInstanceAgentNote />}
       {/* Screen Reader Milestone Announcer (F-74-06) */}
       <div aria-live="polite" className="sr-only">
         {milestoneAnnounce}

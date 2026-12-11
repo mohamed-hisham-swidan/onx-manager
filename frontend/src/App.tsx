@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, type ReactNode } from "react";
 import { BrowserRouter, Navigate, Routes, Route } from "react-router-dom";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { queryClient } from "@/services/queryClient";
@@ -10,6 +10,7 @@ import { ServerShell } from "@/layouts/ServerShell";
 import { SplashScreen } from "@/components/brand/SplashScreen";
 import { WebSocketManager } from "@/components/WebSocketManager";
 import { lazyWithReload } from "@/utils/chunkReload";
+import type { AuthPermissionsState } from "@/hooks/useAuthPermissions";
 
 // Route-level code-splitting: load page chunks on demand (auto-reload once if chunk hash rotated)
 const LoginPage = lazyWithReload(() => import("@/pages/LoginPage").then((m) => ({ default: m.LoginPage })));
@@ -58,6 +59,23 @@ const ReactQueryDevtools = showDevtools
     )
   : null;
 
+type PermissionCheck = (
+  perms: AuthPermissionsState,
+  serverId?: string,
+) => boolean;
+
+/** Wraps a route element in its permission guard without repeating boilerplate. */
+function guarded(check: PermissionCheck, element: ReactNode, redirectTo?: string) {
+  return (
+    <RequirePermission check={check} redirectTo={redirectTo}>
+      {element}
+    </RequirePermission>
+  );
+}
+
+const canViewPluginsGlobal: PermissionCheck = (p) =>
+  p.isAdmin || (!p.isViewer && p.canViewPlugins());
+
 export default function App() {
   return (
     <BrowserRouter>
@@ -81,75 +99,32 @@ export default function App() {
                   <Route path="servers" element={<ServersPage />} />
                   <Route
                     path="servers/create"
-                    element={
-                      <RequirePermission check={(p) => p.canCreateServer} redirectTo="/servers">
-                        <CreateServerPage />
-                      </RequirePermission>
-                    }
+                    element={guarded((p) => p.canCreateServer, <CreateServerPage />, "/servers")}
                   />
                   <Route
                     path="servers/import"
-                    element={
-                      <RequirePermission check={(p) => p.canImportServer} redirectTo="/servers">
-                        <ImportServerPage />
-                      </RequirePermission>
-                    }
+                    element={guarded((p) => p.canImportServer, <ImportServerPage />, "/servers")}
                   />
                   <Route path="backups" element={<BackupListPage />} />
                   <Route
                     path="plugins"
-                    element={
-                      <RequirePermission
-                        check={(p) => p.isAdmin || (!p.isViewer && p.canViewPlugins())}
-                        redirectTo="/"
-                      >
-                        <PluginListPage />
-                      </RequirePermission>
-                    }
+                    element={guarded(canViewPluginsGlobal, <PluginListPage />, "/")}
                   />
                   <Route
                     path="plugins/marketplace"
-                    element={
-                      <RequirePermission
-                        check={(p) => p.isAdmin || (!p.isViewer && p.canViewPlugins())}
-                        redirectTo="/"
-                      >
-                        <PluginMarketplacePage />
-                      </RequirePermission>
-                    }
+                    element={guarded(canViewPluginsGlobal, <PluginMarketplacePage />, "/")}
                   />
                   <Route
                     path="plugins/marketplace/:projectId"
-                    element={
-                      <RequirePermission
-                        check={(p) => p.isAdmin || (!p.isViewer && p.canViewPlugins())}
-                        redirectTo="/"
-                      >
-                        <PluginDetailPage />
-                      </RequirePermission>
-                    }
+                    element={guarded(canViewPluginsGlobal, <PluginDetailPage />, "/")}
                   />
                   <Route
                     path="marketplace"
-                    element={
-                      <RequirePermission
-                        check={(p) => p.isAdmin || (!p.isViewer && p.canViewPlugins())}
-                        redirectTo="/"
-                      >
-                        <PluginMarketplacePage />
-                      </RequirePermission>
-                    }
+                    element={guarded(canViewPluginsGlobal, <PluginMarketplacePage />, "/")}
                   />
                   <Route
                     path="marketplace/:projectId"
-                    element={
-                      <RequirePermission
-                        check={(p) => p.isAdmin || (!p.isViewer && p.canViewPlugins())}
-                        redirectTo="/"
-                      >
-                        <PluginDetailPage />
-                      </RequirePermission>
-                    }
+                    element={guarded(canViewPluginsGlobal, <PluginDetailPage />, "/")}
                   />
                   <Route path="settings" element={<SettingsPage />} />
                   <Route path="settings/users/new" element={<SettingsPage />} />
@@ -163,100 +138,67 @@ export default function App() {
                   <Route index element={<ServerDetailPage />} />
                   <Route
                     path="console"
-                    element={
-                      <RequirePermission check={(p, sid) => p.canConsoleView(sid)}>
-                        <ServerDetailPage />
-                      </RequirePermission>
-                    }
+                    element={guarded((p, sid) => p.canConsoleView(sid), <ServerDetailPage />)}
                   />
                   <Route
                     path="files"
-                    element={
-                      <RequirePermission check={(p, sid) => p.canFiles(sid) || p.canViewLogs(sid)}>
-                        <ServerFilesPage />
-                      </RequirePermission>
-                    }
+                    element={guarded(
+                      (p, sid) => p.canFiles(sid) || p.canViewLogs(sid),
+                      <ServerFilesPage />,
+                    )}
                   />
                   <Route
                     path="network"
-                    element={
-                      <RequirePermission check={(p, sid) => p.canViewExposure(sid)}>
-                        <ServerExposurePage />
-                      </RequirePermission>
-                    }
+                    element={guarded((p, sid) => p.canViewExposure(sid), <ServerExposurePage />)}
                   />
                   <Route
                     path="backups"
-                    element={
-                      <RequirePermission check={(p, sid) => p.canViewBackups(sid)}>
-                        <BackupListPage />
-                      </RequirePermission>
-                    }
+                    element={guarded((p, sid) => p.canViewBackups(sid), <BackupListPage />)}
                   />
                   <Route
                     path="mods"
-                    element={
-                      <RequirePermission check={(p, sid) => p.canViewPlugins(sid)}>
-                        <ServerModsPage />
-                      </RequirePermission>
-                    }
+                    element={guarded((p, sid) => p.canViewPlugins(sid), <ServerModsPage />)}
                   />
                   <Route
                     path="mods/marketplace"
-                    element={
-                      <RequirePermission check={(p, sid) => p.canManagePlugins(sid)}>
-                        <PluginMarketplacePage lockedProjectType="mod" />
-                      </RequirePermission>
-                    }
+                    element={guarded(
+                      (p, sid) => p.canManagePlugins(sid),
+                      <PluginMarketplacePage lockedProjectType="mod" />,
+                    )}
                   />
                   <Route
                     path="mods/marketplace/:projectId"
-                    element={
-                      <RequirePermission check={(p, sid) => p.canViewPlugins(sid)}>
-                        <PluginDetailPage lockedProjectType="mod" />
-                      </RequirePermission>
-                    }
+                    element={guarded(
+                      (p, sid) => p.canViewPlugins(sid),
+                      <PluginDetailPage lockedProjectType="mod" />,
+                    )}
                   />
                   <Route
                     path="plugins"
-                    element={
-                      <RequirePermission check={(p, sid) => p.canViewPlugins(sid)}>
-                        <PluginListPage />
-                      </RequirePermission>
-                    }
+                    element={guarded((p, sid) => p.canViewPlugins(sid), <PluginListPage />)}
                   />
                   <Route
                     path="plugins/marketplace"
-                    element={
-                      <RequirePermission check={(p, sid) => p.canManagePlugins(sid)}>
-                        <PluginMarketplacePage lockedProjectType="plugin" />
-                      </RequirePermission>
-                    }
+                    element={guarded(
+                      (p, sid) => p.canManagePlugins(sid),
+                      <PluginMarketplacePage lockedProjectType="plugin" />,
+                    )}
                   />
                   <Route
                     path="plugins/marketplace/:projectId"
-                    element={
-                      <RequirePermission check={(p, sid) => p.canViewPlugins(sid)}>
-                        <PluginDetailPage lockedProjectType="plugin" />
-                      </RequirePermission>
-                    }
+                    element={guarded(
+                      (p, sid) => p.canViewPlugins(sid),
+                      <PluginDetailPage lockedProjectType="plugin" />,
+                    )}
                   />
                   <Route
                     path="versioning"
-                    element={
-                      <RequirePermission check={(p, sid) => p.canViewVersioning(sid)}>
-                        <ServerVersioningPage />
-                      </RequirePermission>
-                    }
+                    element={guarded((p, sid) => p.canViewVersioning(sid), <ServerVersioningPage />)}
                   />
                   <Route path="activity" element={<ServerActivityPage />} />
                   <Route
                     path="settings"
-                    element={
-                      <RequirePermission check={(p, sid) => p.canSettings(sid)}>
-                        <ServerSettingsPage />
-                      </RequirePermission>
-                    }
+                    element={guarded((p, sid) => p.canSettings(sid), <ServerSettingsPage />)}
                   />
                 </Route>
                 <Route element={<AppShell />}>

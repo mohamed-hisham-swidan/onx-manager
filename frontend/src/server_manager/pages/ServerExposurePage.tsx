@@ -5,6 +5,7 @@ import { useServerExposure } from "@/server_manager/hooks/useServerExposure";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { useClipboard } from "@/hooks/useClipboard";
 import { ServerExposureMethodSelector } from "@/server_manager/components/ServerExposureMethodSelector";
+import { useSyncedDraft } from "@/server_manager/components/exposure/useSyncedDraft";
 import { TargetListSection } from "@/server_manager/components/TargetListSection";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { Modal } from "@/components/ui/Modal";
@@ -94,16 +95,15 @@ export function ServerExposurePage() {
   const modalCancelButtonRef = useRef<HTMLButtonElement>(null);
 
   // Render-phase state synchronization: preserve dirty user draft across background polls
-  const [syncedExposureKey, setSyncedExposureKey] = useState<string | null>(null);
   const incomingExposureKey = exposure
     ? `${scopeKey}::${exposure.method}::${exposure.desired_state}`
     : null;
-  if (exposure && !isMethodDirty && syncedExposureKey !== incomingExposureKey) {
-    setSyncedExposureKey(incomingExposureKey);
+  useSyncedDraft(incomingExposureKey, isMethodDirty, () => {
+    if (!exposure) return;
     const effectiveMethod: ExposureMethodType =
       exposure.desired_state === "DISABLED" ? "none" : exposure.method;
     setDraftMethod(effectiveMethod);
-  }
+  });
   if (agent?.claimed && claimData) {
     setClaimData(null);
   }

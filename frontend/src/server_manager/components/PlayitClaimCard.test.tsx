@@ -112,7 +112,7 @@ describe("PlayitClaimCard Component", () => {
     expect(onGenerateClaim).toHaveBeenCalledTimes(1);
   });
 
-  it("T-74-17: clicking reset agent triggers reset callback", () => {
+  it("resetting the agent requires typing RESET and confirms the instance-wide impact", () => {
     const onResetAgent = vi.fn();
     render(
       <PlayitClaimCard
@@ -124,10 +124,64 @@ describe("PlayitClaimCard Component", () => {
     );
 
     expect(screen.getByText("playit.gg Host Agent Claimed")).toBeInTheDocument();
-    const resetBtn = screen.getByRole("button", { name: /Reset Agent/i });
-    fireEvent.click(resetBtn);
+    fireEvent.click(screen.getByRole("button", { name: "Reset Agent" }));
+
+    // A single click must never reset the shared agent.
+    expect(onResetAgent).not.toHaveBeenCalled();
+    expect(
+      screen.getByText("This resets the shared playit.gg agent for the panel and all servers."),
+    ).toBeInTheDocument();
+
+    const confirmBtn = screen.getByRole("button", { name: "Confirm Reset" });
+    expect(confirmBtn).toBeDisabled();
+    fireEvent.click(confirmBtn);
+    expect(onResetAgent).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByPlaceholderText('Type "RESET"'), {
+      target: { value: "RESET" },
+    });
+    expect(confirmBtn).toBeEnabled();
+    fireEvent.click(confirmBtn);
 
     expect(onResetAgent).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancelling the reset confirmation does not reset the agent", () => {
+    const onResetAgent = vi.fn();
+    render(
+      <PlayitClaimCard
+        claimed={true}
+        claimActive={false}
+        onGenerateClaim={vi.fn()}
+        onResetAgent={onResetAgent}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset Agent" }));
+    fireEvent.change(screen.getByPlaceholderText('Type "RESET"'), {
+      target: { value: "RESET" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    expect(onResetAgent).not.toHaveBeenCalled();
+    expect(screen.queryByText(/shared playit\.gg agent for the panel/i)).not.toBeInTheDocument();
+  });
+
+  it("labels the agent as shared instance-wide when shown from a server", () => {
+    render(
+      <PlayitClaimCard
+        claimed={true}
+        claimActive={false}
+        onGenerateClaim={vi.fn()}
+        onResetAgent={vi.fn()}
+        showSharedInstanceLabel
+      />
+    );
+
+    expect(screen.getByText("Shared Instance Agent")).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: /Manage in Settings/i }),
+    ).toHaveAttribute("href", "/settings?tab=integrations");
   });
 
   it("T-74-18: clicking restart claiming triggers onGenerateClaim from claimed and active states", () => {

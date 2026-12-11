@@ -5,6 +5,8 @@ import {
   ExposureMethodCards,
   type ExposureMethodCardItem,
 } from "@/server_manager/components/exposure/ExposureMethodCards";
+import { PasswordVisibilityToggle } from "@/server_manager/components/exposure/ExposurePrimitives";
+import { useSyncedDraft } from "@/server_manager/components/exposure/useSyncedDraft";
 import { useClipboard } from "@/hooks/useClipboard";
 import { Icon } from "@/components/ui/Icon";
 import { Modal } from "@/components/ui/Modal";
@@ -14,7 +16,7 @@ import { Skeleton } from "@/components/Skeleton";
 import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import { createAuthenticatedApi } from "@/services/api";
 import { toast } from "@/stores/toastStore";
-import type { CloudflareModeType, PanelExposureMethodType, PanelExposureResponse } from "@/types";
+import type { CloudflareModeType, PanelExposureMethodType } from "@/types";
 
 const RESERVED_PANEL_PORTS = new Set([25575, 3306, 5432, 6379, 27017, 9090, 9100]);
 const BLOCKED_PORT_KEYS = new Set(["e", "E", "+", "-", "."]);
@@ -49,44 +51,6 @@ function validateTunnelTokenInput(raw: string): string | null {
     return "Tunnel token appears too short. Paste the full token from Cloudflare Zero Trust.";
   }
   return null;
-}
-
-function EyeIcon({ open }: { open: boolean }) {
-  if (open) {
-    return (
-      <svg
-        width="15"
-        height="15"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
-        <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
-        <line x1="1" y1="1" x2="23" y2="23" />
-      </svg>
-    );
-  }
-  return (
-    <svg
-      width="15"
-      height="15"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
-      <circle cx="12" cy="12" r="3" />
-    </svg>
-  );
 }
 
 const PANEL_EXPOSURE_METHODS: ReadonlyArray<ExposureMethodCardItem> = [
@@ -151,21 +115,23 @@ export function PanelExposureSection() {
   const activeAddressRef = useRef<HTMLAnchorElement>(null);
 
   // Sync draft state during rendering when panel query data arrives
-  const [syncedPanel, setSyncedPanel] = useState<PanelExposureResponse | null | undefined>(null);
-  if (panel && syncedPanel !== panel) {
-    setSyncedPanel(panel);
-    setDraftMethod(panel.method);
-    if (panel.method === "cloudflare_tunnel") {
-      if (panel.cloudflare_mode === "quick" || panel.ephemeral || panel.cloudflare_tunnel_id === "quick") {
+  useSyncedDraft(panel, false, (syncedPanel) => {
+    setDraftMethod(syncedPanel.method);
+    if (syncedPanel.method === "cloudflare_tunnel") {
+      if (
+        syncedPanel.cloudflare_mode === "quick" ||
+        syncedPanel.ephemeral ||
+        syncedPanel.cloudflare_tunnel_id === "quick"
+      ) {
         setCloudflareMode("quick");
       } else {
         setCloudflareMode("token");
       }
     }
-    if (panel.external_port && !portInput) {
-      setPortInput(String(panel.external_port));
+    if (syncedPanel.external_port && !portInput) {
+      setPortInput(String(syncedPanel.external_port));
     }
-  }
+  });
   if (agent?.claimed && claimData) {
     setClaimData(null);
   }
@@ -819,14 +785,10 @@ export function PanelExposureSection() {
                         : "border-border-default"
                     }`}
                   />
-                  <button
-                    type="button"
-                    onClick={() => setShowToken(!showToken)}
-                    aria-label={showToken ? "Hide token" : "Show token"}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-text-muted hover:text-text-primary p-1"
-                  >
-                    <EyeIcon open={showToken} />
-                  </button>
+                  <PasswordVisibilityToggle
+                    visible={showToken}
+                    onToggle={() => setShowToken(!showToken)}
+                  />
                 </div>
 
                 {tokenInputError && (
