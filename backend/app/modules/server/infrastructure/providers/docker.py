@@ -657,6 +657,63 @@ def _parse_pid_and_ip_inspect(
     return pid, tokens[0] if tokens else ""
 
 
+def _parse_post_start_inspect(
+    inspect_output: str,
+    *,
+    preferred_network: str | None = None,
+) -> tuple[int | None, str, dict[str, Any]]:
+    """Parse the expanded post-start inspect used for liveness proof.
+
+    Returns ``(pid, container_ip, state)`` where ``state`` carries ``status``,
+    ``running``, ``exit_code``, ``oom_killed``, and ``verified``. Output
+    without the state fields (legacy inspect formats) is parsed for pid/IP
+    only and reported as unverified.
+    """
+    raw = (inspect_output or "").strip()
+    if "|" in raw:
+        parts = raw.split("|", 5)
+        if len(parts) == 6:
+            pid_text, status_text, running_text, exit_text, oom_text, net_json = (
+                part.strip() for part in parts
+            )
+            pid = int(pid_text) if pid_text.isdigit() else None
+            status = status_text.lower() or None
+            running_map = {"true": True, "false": False}
+            running = running_map.get(running_text.lower())
+            if running is None and status is not None:
+                running = status == "running"
+            try:
+                exit_code = int(exit_text)
+            except ValueError:
+                exit_code = None
+            oom_killed = running_map.get(oom_text.lower())
+            container_ip = ""
+            try:
+                net_settings = json.loads(net_json)
+            except json.JSONDecodeError:
+                net_settings = None
+            if isinstance(net_settings, dict):
+                container_ip = _extract_container_ip_from_inspect(
+                    {"NetworkSettings": net_settings},
+                    preferred_network=preferred_network,
+                )
+            return pid, container_ip, {
+                "status": status,
+                "running": running,
+                "exit_code": exit_code,
+                "oom_killed": oom_killed,
+                "verified": True,
+            }
+    pid, container_ip = _parse_pid_and_ip_inspect(raw, preferred_network=preferred_network)
+    return pid, container_ip, {
+        "status": "running" if pid else None,
+        "running": True if pid else None,
+        "exit_code": None,
+        "oom_killed": None,
+        "verified": False,
+    }
+
+
 def _java_version_from_inspect(
     image: str | None,
     env_entries: Any,
@@ -1006,6 +1063,10 @@ class DockerProvider(ServerProvider):
         launch_config: LaunchConfiguration | None = None,
     ) -> DeploymentResult:
         cfg = config or {}
+        # Set by prepare_environment after ownership preparation completed
+        # outside the bounded spawn; consumed here so it never leaks into
+        # container configuration.
+        ownership_prepared = bool(cfg.pop("_ownership_prepared", False))
         image = resolve_docker_image(
             config=cfg, minecraft_version=cfg.get("minecraft_version")
         )
@@ -1554,8 +1615,10 @@ class DockerProvider(ServerProvider):
                     )
 
         # Prepare the /data ownership before the non-root container starts.
-        # A failed chown (or root-helper fallback) fails closed.
-        if server_dir:
+        # A failed chown (or root-helper fallback) fails closed. Callers
+        # that already prepared ownership via prepare_environment (the
+        # normal start flow, outside the spawn timeout) skip the repeat.
+        if server_dir and not ownership_prepared:
             await prepare_data_ownership(
                 server_dir,
                 uid=container_uid,
@@ -1641,11 +1704,36 @@ class DockerProvider(ServerProvider):
             "inspect",
             container_name,
             "--format",
-            "{{.State.Pid}} {{json .NetworkSettings}}",
+            "{{.State.Pid}}|{{.State.Status}}|{{.State.Running}}"
+            "|{{.State.ExitCode}}|{{.State.OOMKilled}}|{{json .NetworkSettings}}",
         )
-        pid, container_ip = _parse_pid_and_ip_inspect(
+        pid, container_ip, container_state = _parse_post_start_inspect(
             inspect_output, preferred_network=network
         )
+        # Liveness proof: a container that already exited must never be
+        # reported as running. Keep the exited container for diagnostics.
+        state_running = container_state.get("running")
+        liveness_unproven = container_state.get("verified") and state_running is not True
+        if state_running is False or liveness_unproven:
+            container_logs: list[str] = []
+            rc_logs, log_out = await self._docker_command(
+                "logs", "--tail", "100", container_name, log_failure=False
+            )
+            if rc_logs == 0 and log_out.strip():
+                container_logs = [ln for ln in log_out.splitlines() if ln.strip()]
+            raise ProviderError(
+                "docker",
+                "start",
+                "Container exited immediately after start "
+                f"(status={container_state.get('status')}, "
+                f"exit_code={container_state.get('exit_code')})",
+                details={
+                    "container_state": container_state.get("status"),
+                    "exit_code": container_state.get("exit_code"),
+                    "oom_killed": container_state.get("oom_killed"),
+                    "container_logs": container_logs,
+                },
+            )
         address = container_ip or get_dynamic_local_ip()
 
         handle = ServerHandle(
@@ -2398,10 +2486,34 @@ class DockerProvider(ServerProvider):
         deployment: ServerDeployment | None = None,
         launch_config: LaunchConfiguration | None = None,
     ) -> None:
-        _ = (server_id, deployment, launch_config)
+        _ = (server_id, launch_config)
         cfg = config or {}
         image = resolve_docker_image(config=cfg)
         await self.ensure_image(image)
+        # Ownership preparation runs here, before the bounded container
+        # spawn, so a slow recursive chown (or its root-helper fallback,
+        # which is time-limited by the hardening budget) can never race
+        # the caller's spawn timeout and leave a container starting
+        # behind a recovery fence.
+        raw_server_dir = ""
+        if deployment and deployment.root_path:
+            raw_server_dir = deployment.server_directory()
+        elif cfg.get("server_dir"):
+            raw_server_dir = str(cfg["server_dir"])
+        elif cfg.get("world_dir"):
+            raw_server_dir = str(cfg["world_dir"])
+        if raw_server_dir:
+            server_dir = normalize_host_path(raw_server_dir)
+            container_uid, container_gid = resolve_non_root_user()
+            await prepare_data_ownership(
+                server_dir,
+                uid=container_uid,
+                gid=container_gid,
+                image=image,
+                mount_source=resolve_host_mount_path(server_dir),
+                run_docker=self._ownership_docker_runner,
+            )
+            cfg["_ownership_prepared"] = True
 
     async def ensure_image(self, image: str, timeout: float = 300.0) -> None:
         """Ensure the Docker image exists locally; pull it if missing under a dedicated timeout."""
@@ -2543,7 +2655,16 @@ class DockerProvider(ServerProvider):
             target_path.parent.mkdir(parents=True, exist_ok=True)
             target_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         except OSError as exc:
-            logger.warning("Could not write user_jvm_args.txt at %s: %s", target_path, exc)
+            raise ProviderError(
+                "docker",
+                "start",
+                f"Failed to write user_jvm_args.txt at {target_path}: {exc}",
+                details={
+                    "path": str(target_path),
+                    "os_error": str(exc),
+                    "errno": exc.errno,
+                },
+            ) from exc
 
     async def get_container_ip(
         self, container_name: str, preferred_network: str | None = None

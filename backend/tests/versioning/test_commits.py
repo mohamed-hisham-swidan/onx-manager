@@ -4652,6 +4652,70 @@ class TestCleanExport:
         cls._write_marker(class_c, file_count=2)
         return template, class_c
 
+    @POSIX_ONLY
+    def test_export_without_lec_stages_live_argfile_libraries(
+        self, export_repo: tuple[HostStateLayout, Path, str], tmp_path: Path
+    ) -> None:
+        layout, root, sha = export_repo
+        args_rel = "libraries/net/minecraftforge/forge/1.20.1-47.2.0/unix_args.txt"
+        _write_file(root, args_rel, "-cp libraries/forge.jar net.minecraftforge.Main\n")
+        _write_file(
+            root,
+            "libraries/net/minecraftforge/forge/1.20.1-47.2.0/forge.jar",
+            b"forge-runtime",
+        )
+        lockfile = _make_lockfile(
+            loader=LoaderRef(id="forge", version="47.2.0"), mc="1.20.1", lec=None
+        )
+        destination = tmp_path / "export-live-libs"
+        result = CleanExportService(layout).export(
+            self._request(root, sha, destination=destination, lockfile=lockfile)
+        )
+        assert (result.root / args_rel).read_text() == (
+            "-cp libraries/forge.jar net.minecraftforge.Main\n"
+        )
+        forge_jar = result.root / "libraries/net/minecraftforge/forge/1.20.1-47.2.0/forge.jar"
+        assert forge_jar.read_bytes() == b"forge-runtime"
+        assert result.marker_path.is_file()
+
+    @POSIX_ONLY
+    def test_export_without_lec_uses_synthesized_store_entry(
+        self, export_repo: tuple[HostStateLayout, Path, str], tmp_path: Path
+    ) -> None:
+        layout, root, sha = export_repo
+        store_entry = layout.lec / "forge" / "1.20.1" / "47.2.0"
+        _write_file(store_entry, self.FORGE_ARGS_RELPATH, "-p libraries/forge.jar\n")
+        _write_file(
+            store_entry,
+            "libraries/net/minecraftforge/forge/1.20.1-47.2.0/forge.jar",
+            b"store-runtime",
+        )
+        lockfile = _make_lockfile(
+            loader=LoaderRef(id="forge", version="47.2.0"), mc="1.20.1", lec=None
+        )
+        destination = tmp_path / "export-store-libs"
+        result = CleanExportService(layout).export(
+            self._request(root, sha, destination=destination, lockfile=lockfile)
+        )
+        assert (result.root / self.FORGE_ARGS_RELPATH).read_text() == "-p libraries/forge.jar\n"
+
+    @POSIX_ONLY
+    def test_export_without_lec_or_live_libraries_fails_clearly(
+        self, export_repo: tuple[HostStateLayout, Path, str], tmp_path: Path
+    ) -> None:
+        layout, root, sha = export_repo
+        lockfile = _make_lockfile(
+            loader=LoaderRef(id="forge", version="47.2.0"), mc="1.20.1", lec=None
+        )
+        destination = tmp_path / "export-missing-libs"
+        with pytest.raises(LecMissingError) as exc_info:
+            CleanExportService(layout).export(
+                self._request(root, sha, destination=destination, lockfile=lockfile)
+            )
+        assert exc_info.value.code == "LEC_MISSING"
+        assert "unix_args.txt" in str(exc_info.value)
+        assert not destination.exists()
+
     def test_export_non_posix_fails_closed_with_versioning_disabled(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

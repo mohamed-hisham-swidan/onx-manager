@@ -667,3 +667,74 @@ class TestIntegrityRecoveryAndMonitoringHealth:
         assert isinstance(_check_disk_space(), float) and _check_disk_space() >= 0
         assert isinstance(_check_memory(), float)
         assert isinstance(_get_load_average(), float) and _get_load_average() >= 0
+
+
+class TestGuardEventLoopHygiene:
+    async def test_environment_scan_runs_probe_off_event_loop(self, monkeypatch) -> None:
+        import threading
+
+        from app.modules.health.infrastructure import environment as environment_module
+
+        main_ident = threading.get_ident()
+        seen: dict[str, int] = {}
+
+        def fake_detect() -> list[str]:
+            seen["ident"] = threading.get_ident()
+            return ["java=21"]
+
+        monkeypatch.setattr(environment_module, "_detect_java_versions", fake_detect)
+        report = await HostEnvironmentScanner().scan("srv-guard")
+        assert report.java_versions == ["java=21"]
+        assert seen["ident"] != main_ident
+
+    def test_java_version_probe_result_is_cached(self, monkeypatch) -> None:
+        from types import SimpleNamespace
+
+        from app.modules.health.infrastructure import environment as environment_module
+
+        environment_module._clear_java_versions_cache()
+        calls = {"count": 0}
+
+        def fake_run(*_args: object, **_kwargs: object) -> object:
+            calls["count"] += 1
+            return SimpleNamespace(stderr='openjdk version "21.0.3" 2024', stdout="")
+
+        monkeypatch.setattr(environment_module.subprocess, "run", fake_run)
+        try:
+            first = environment_module._detect_java_versions()
+            second = environment_module._detect_java_versions()
+        finally:
+            environment_module._clear_java_versions_cache()
+        assert first == second
+        assert calls["count"] == 4
+
+    async def test_integrity_check_runs_scan_off_event_loop(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        import threading
+
+        from app.modules.health.infrastructure import integrity as integrity_module
+
+        main_ident = threading.get_ident()
+        seen: dict[str, int] = {}
+        original_check_jar = integrity_module._check_jar
+
+        def spy_check_jar(srvd: Path, checks: list) -> None:
+            seen["ident"] = threading.get_ident()
+            original_check_jar(srvd, checks)
+
+        monkeypatch.setattr(integrity_module, "_check_jar", spy_check_jar)
+
+        srv_dir = tmp_path / "srv-integrity"
+        srv_dir.mkdir()
+        (srv_dir / "server.properties").write_text(
+            "server-port=25565\nlevel-name=world\ngamemode=survival\n", encoding="utf-8"
+        )
+        (srv_dir / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+        (srv_dir / "server.jar").write_bytes(b"fake-jar")
+
+        report = await FilesystemIntegrityChecker().check(
+            "srv-integrity", scope="quick", root_path=str(srv_dir)
+        )
+        assert seen["ident"] != main_ident
+        assert report.overall_status == "pass"

@@ -111,6 +111,13 @@ _LEC_TREES: dict[str, tuple[str, ...]] = {
 _DENIED_ARCHIVE_FILES = frozenset({".git", "run.sh", "run.bat", "user_jvm_args.txt"})
 _DENIED_ARCHIVE_PREFIXES = (".git/", "libraries/", ".fabric/")
 
+_ARGFILE_LOADERS = frozenset({"forge", "neoforge", "quilt"})
+_ARGFILE_UNIX_ARGS_PATTERNS = (
+    "libraries/net/neoforged/neoforge/*/unix_args.txt",
+    "libraries/net/minecraftforge/forge/*/unix_args.txt",
+    "libraries/org/quiltmc/quilt-loader/*/unix_args.txt",
+)
+
 
 @dataclass(frozen=True)
 class CleanExportRequest:
@@ -735,9 +742,98 @@ class CleanExportService:
     # Step 3: LEC attach
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _discover_unix_args_relpath(root: Path) -> str | None:
+        for pattern in _ARGFILE_UNIX_ARGS_PATTERNS:
+            for match in sorted(root.glob(pattern)):
+                try:
+                    if (
+                        match.is_file()
+                        and not match.is_symlink()
+                        and match.stat().st_size > 0
+                    ):
+                        return match.relative_to(root).as_posix()
+                except OSError:
+                    continue
+        return None
+
+    def _synthesized_lec_root(
+        self, request: CleanExportRequest, synthesized_key: str
+    ) -> Path | None:
+        try:
+            parse_lec_key(synthesized_key)
+        except Exception:
+            return None
+        bases: list[Path] = []
+        if request.lec_root is not None:
+            bases.append(Path(os.path.abspath(os.fspath(request.lec_root))))
+        bases.append(self._layout.lec)
+        for base in bases:
+            for candidate in (base / synthesized_key, base):
+                if candidate.is_symlink():
+                    continue
+                libraries = candidate / "libraries"
+                if candidate.is_dir() and libraries.is_dir() and not libraries.is_symlink():
+                    return candidate
+        return None
+
+    def _attach_argfile_libraries_without_lec(
+        self, destination: Path, request: CleanExportRequest
+    ) -> None:
+        loader_id = str(getattr(request.lockfile.loader, "id", "") or "").lower()
+        if loader_id not in _ARGFILE_LOADERS:
+            return
+        lockfile = request.lockfile
+        synthesized_key = f"{loader_id}/{lockfile.mc}/{lockfile.loader.version}"
+        lec_root = self._synthesized_lec_root(request, synthesized_key)
+        if lec_root is not None:
+            self._copy_tree(
+                lec_root / "libraries",
+                destination,
+                overwrite=False,
+                label="LEC libraries",
+                dest_prefix="libraries",
+            )
+            if self._discover_unix_args_relpath(destination) is None:
+                raise ValidationError(
+                    "LEC export has no non-empty unix_args.txt",
+                    field="lec",
+                    details={"key": synthesized_key[:128]},
+                )
+            return
+        live_libraries = Path(request.server_root) / "libraries"
+        if live_libraries.is_dir() and not live_libraries.is_symlink():
+            self._copy_tree(
+                live_libraries,
+                destination,
+                overwrite=False,
+                label="live libraries",
+                dest_prefix="libraries",
+            )
+            if self._discover_unix_args_relpath(destination) is None:
+                raise LecMissingError(
+                    lec_key=synthesized_key,
+                    message=(
+                        f"Live libraries/ for argfile loader '{loader_id}' contains no "
+                        "non-empty unix_args.txt; the server cannot boot from an "
+                        "argfile launch without its loader libraries"
+                    ),
+                )
+            return
+        raise LecMissingError(
+            lec_key=synthesized_key,
+            message=(
+                f"Argfile loader '{loader_id}' has no LEC entry and no live "
+                "libraries/ tree with unix_args.txt; stage the loader "
+                "libraries (run the loader installer or pre-warm the LEC "
+                "cache) before starting a branch runtime"
+            ),
+        )
+
     def _attach_lec(self, destination: Path, request: CleanExportRequest) -> None:
         lec = request.lockfile.lec
         if lec is None:
+            self._attach_argfile_libraries_without_lec(destination, request)
             return
         parts = parse_lec_key(lec.key)
         if request.lec_root is not None:

@@ -6240,6 +6240,79 @@ def test_mp14_non_root_tmp_env_applied_across_containers(tmp_path: Path) -> None
     assert "XDG_CONFIG_HOME=/tmp/.config" in args
 
 
+def test_branch_args_without_lec_discover_export_unix_args(tmp_path: Path) -> None:
+    export_root = tmp_path / "export"
+    args_file = (
+        export_root / "libraries/net/minecraftforge/forge/1.20.1-47.2.0/unix_args.txt"
+    )
+    args_file.parent.mkdir(parents=True)
+    args_file.write_text("-cp libraries/forge.jar net.minecraftforge.Main\n", encoding="utf-8")
+    (export_root / "user_jvm_args.txt").write_text("-Xmx2G\n", encoding="utf-8")
+    lockfile = LockfileV21(
+        format=2,
+        mc="1.20.1",
+        loader=LoaderRef(id="forge", version="9.9.9"),
+        base_overrides={},
+        files=(),
+        lec=None,
+    )
+    args = build_branch_docker_create_args(
+        container_name="onx-br-forge",
+        image="eclipse-temurin:17-jre-jammy",
+        network="bridge",
+        memory_min_mb=1024,
+        memory_max_mb=2048,
+        cpu_cores=2,
+        export_root=export_root,
+        host_mount=str(export_root),
+        uid=1000,
+        gid=1000,
+        server_id="srv1",
+        branch_name="dev",
+        runtime_id="rt1",
+        commit_sha="a" * 40,
+        lockfile=lockfile,
+    )
+    assert "@/data/libraries/net/minecraftforge/forge/1.20.1-47.2.0/unix_args.txt" in args
+    image_idx = args.index("eclipse-temurin:17-jre-jammy")
+    assert "-jar" not in args[image_idx + 1 :]
+
+
+def test_argfile_launch_cmd_requires_present_bootstrap(tmp_path: Path) -> None:
+    from app.core.exceptions import ValidationError
+    from app.modules.versioning.infrastructure.branch_runtime_service import (
+        _argfile_launch_cmd,
+    )
+
+    forge_lockfile = LockfileV21(
+        format=2,
+        mc="1.20.1",
+        loader=LoaderRef(id="forge", version="47.2.0"),
+        base_overrides={},
+        files=(),
+        lec=None,
+    )
+    empty = tmp_path / "empty-export"
+    empty.mkdir()
+    with pytest.raises(ValidationError, match="unix_args"):
+        _argfile_launch_cmd(forge_lockfile, export_root=empty, require_present=True)
+    synthesized = _argfile_launch_cmd(forge_lockfile)
+    assert synthesized is not None
+    assert synthesized[2] == "@/data/libraries/net/minecraftforge/forge/1.20.1-47.2.0/unix_args.txt"
+
+    neoforge_lockfile = LockfileV21(
+        format=2,
+        mc="1.21.1",
+        loader=LoaderRef(id="neoforge", version="21.1.0"),
+        base_overrides={},
+        files=(),
+        lec=None,
+    )
+    neoforge_cmd = _argfile_launch_cmd(neoforge_lockfile)
+    assert neoforge_cmd is not None
+    assert neoforge_cmd[2] == "@/data/libraries/net/neoforged/neoforge/21.1.0/unix_args.txt"
+
+
 @_POSIX_ONLY
 @pytest.mark.asyncio
 async def test_mp15_get_branch_runtime_status_no_stale_fallback_when_runtime_none(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shutil
 import sys
 from abc import ABC, abstractmethod
@@ -58,6 +59,24 @@ INSTALL_TIMEOUT_SECONDS: float = 1800.0
 MIN_FREE_DISK_MB: int = 4096
 JVM_ARGS_FILENAME: str = "user_jvm_args.txt"
 MAX_PROVISION_RETRIES: int = 3
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_INSTALLER_OUTPUT_TAIL_LINES = 40
+_INSTALLER_OUTPUT_TAIL_CHARS = 2000
+
+
+def _bounded_output_tail(output: str) -> str:
+    """Return a bounded, sanitized tail of captured installer output."""
+    if not output:
+        return ""
+    tail = "\n".join(output.splitlines()[-_INSTALLER_OUTPUT_TAIL_LINES:])
+    if len(tail) > _INSTALLER_OUTPUT_TAIL_CHARS:
+        tail = tail[-_INSTALLER_OUTPUT_TAIL_CHARS:]
+    tail = _ANSI_ESCAPE_RE.sub("", tail)
+    tail = "".join(
+        char if (char in ("\n", "\t") or ord(char) >= 32) else " " for char in tail
+    )
+    return tail.strip()
 
 
 class FailureClass(Enum):
@@ -426,7 +445,7 @@ class InstallerProvisioner(ABC):
         active_tracker = get_active_provisioning_tracker() or await self._init_tracker(
             server, minecraft_version
         )
-        self._check_disk_space(str(sid), server_dir)
+        await asyncio.to_thread(self._check_disk_space, str(sid), server_dir)
 
         await active_tracker.start_step(
             "download_core",
@@ -480,7 +499,9 @@ class InstallerProvisioner(ABC):
         )
 
         expected_unix_args_rel = self._unix_args_relpath(minecraft_version, full_version)
-        self._cleanup_stale_loader_dirs(server_dir, expected_unix_args_rel)
+        await asyncio.to_thread(
+            self._cleanup_stale_loader_dirs, server_dir, expected_unix_args_rel
+        )
 
         result: InstallerResult | None = None
         installer_stream = cast(
@@ -513,18 +534,22 @@ class InstallerProvisioner(ABC):
                 server_id=str(sid),
                 detail=f"installer timed out after {self._install_timeout}s",
                 timed_out=True,
+                output_tail=_bounded_output_tail(result.output or ""),
             )
         if result.exit_code != 0:
             raise InstallerExecutionError(
                 server_id=str(sid),
                 detail=f"installer exited with code {result.exit_code}",
                 exit_code=result.exit_code,
+                output_tail=_bounded_output_tail(result.output or ""),
             )
 
         script_name = ""
         startup_command: list[str] = []
         if AppSettings().allow_legacy_run_sh:
-            script_name, startup_command = self._detect_launch_script(server_dir)
+            script_name, startup_command = await asyncio.to_thread(
+                self._detect_launch_script, server_dir
+            )
             if not script_name:
                 raise InstallerExecutionError(
                     server_id=str(sid),
@@ -541,7 +566,7 @@ class InstallerProvisioner(ABC):
                     server_id=str(sid),
                     detail=f"installer finished but {unix_args_rel} was not produced",
                 )
-            self._cleanup_stale_loader_dirs(server_dir, unix_args_rel)
+            await asyncio.to_thread(self._cleanup_stale_loader_dirs, server_dir, unix_args_rel)
             startup_command = [
                 "java",
                 "@user_jvm_args.txt",

@@ -383,10 +383,19 @@ def _helper_name_from_args(args: Sequence[str]) -> str:
 
 
 def _chown_tree(root: Path, uid: int, gid: int) -> None:
-    os.lchown(root, uid, gid)
+    def _chown_if_mismatched(path: str | os.PathLike[str]) -> None:
+        try:
+            stat_result = os.lstat(path)
+        except OSError:
+            os.lchown(path, uid, gid)
+            return
+        if stat_result.st_uid != uid or stat_result.st_gid != gid:
+            os.lchown(path, uid, gid)
+
+    _chown_if_mismatched(root)
     for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
         for name in (*dirnames, *filenames):
-            os.lchown(os.path.join(dirpath, name), uid, gid)
+            _chown_if_mismatched(os.path.join(dirpath, name))
 
 
 def _is_permission_error(exc: OSError) -> bool:

@@ -1586,3 +1586,162 @@ class TestLocalToDockerAndProviderConformance:
                 ServerHandle(provider="docker", server_id="s1", external_id="onx-s1")
             )
         assert isinstance(exc_info.value, ProviderError)
+
+
+class TestSpawnOwnershipAndLiveness:
+    def test_write_user_jvm_args_oserror_propagates(self, tmp_path: Path, monkeypatch) -> None:
+        provider = DockerProvider()
+        srv_dir = tmp_path / "srv-jvm"
+        srv_dir.mkdir()
+
+        def _denied_write(
+            _self: object, _data: object, *_args: object, **_kwargs: object
+        ) -> None:
+            raise OSError(13, "Permission denied")
+
+        monkeypatch.setattr(Path, "write_text", _denied_write)
+        with pytest.raises(ProviderError) as exc_info:
+            provider._write_user_jvm_args(str(srv_dir), 1024, 2048, 0)
+        assert "user_jvm_args.txt" in str(exc_info.value)
+        assert "Permission denied" in str(exc_info.value)
+        assert exc_info.value.details.get("path", "").endswith("user_jvm_args.txt")
+
+    def test_parse_post_start_inspect_expanded_and_legacy(self) -> None:
+        from app.modules.server.infrastructure.providers.docker import (
+            _parse_post_start_inspect,
+        )
+
+        pid, _ip, state = _parse_post_start_inspect("4567|running|true|0|false|{}")
+        assert pid == 4567
+        assert state["verified"] is True and state["running"] is True
+
+        pid, _ip, state = _parse_post_start_inspect("0|exited|false|1|false|{}")
+        assert pid is None or pid == 0
+        assert state["verified"] is True and state["running"] is False
+        assert state["exit_code"] == 1 and state["status"] == "exited"
+
+        pid, ip, state = _parse_post_start_inspect("1234 172.17.0.2")
+        assert pid == 1234 and ip == "172.17.0.2"
+        assert state["verified"] is False
+
+    async def _start_with_post_inspect(
+        self, tmp_path: Path, post_inspect: str
+    ) -> tuple[object, AsyncMock]:
+        provider = DockerProvider()
+        srv_dir = tmp_path / "test_servers" / "srv-live"
+        srv_dir.mkdir(parents=True, exist_ok=True)
+
+        async def _cmd(*args: object, **_kwargs: object) -> tuple[int, str]:
+            if args and args[0] == "inspect" and "{{json .}}" in args:
+                return (1, "No such container")
+            if args and args[0] == "create":
+                return (0, "created-container-id")
+            if args and args[0] == "start":
+                return (0, "")
+            if args and args[0] == "inspect" and any("State.Pid" in str(a) for a in args):
+                return (0, post_inspect)
+            if args and args[0] == "logs":
+                return (0, "crash boom\nsecond line\n")
+            return (0, "2026-01-01T00:00:00Z\n")
+
+        with (
+            _fast_sleep(),
+            patch.object(provider, "_ensure_image", AsyncMock()),
+            patch.object(
+                provider, "_docker_command", AsyncMock(side_effect=_cmd)
+            ) as mock_docker,
+            patch(
+                "app.modules.server.infrastructure.providers.docker.prepare_data_ownership",
+                AsyncMock(),
+            ),
+        ):
+            result = await provider.start(
+                server_id="srv-live",
+                config={"image": "eclipse-temurin:21-jre-jammy", "port": 25565},
+                deployment=ServerDeployment(
+                    location_type=LocationType.DOCKER, root_path=str(srv_dir)
+                ),
+            )
+        return result, mock_docker
+
+    async def test_start_exited_immediately_never_reports_running(self, tmp_path: Path) -> None:
+        with pytest.raises(ProviderError) as exc_info:
+            await self._start_with_post_inspect(tmp_path, "0|exited|false|1|false|{}")
+        assert "exited immediately" in str(exc_info.value)
+        assert exc_info.value.details.get("exit_code") == 1
+        assert "crash boom" in exc_info.value.details.get("container_logs", [])
+
+    async def test_start_running_post_inspect_reports_running(self, tmp_path: Path) -> None:
+        result, _mock = await self._start_with_post_inspect(
+            tmp_path, "4567|running|true|0|false|{}"
+        )
+        assert result.status == ServerRuntimeStatus.RUNNING  # type: ignore[attr-defined]
+        assert result.pid == 4567  # type: ignore[attr-defined]
+
+    async def test_prepare_environment_owns_ownership_and_start_skips_repeat(
+        self, tmp_path: Path
+    ) -> None:
+        provider = DockerProvider()
+        srv_dir = tmp_path / "test_servers" / "srv-prep"
+        srv_dir.mkdir(parents=True)
+        config: dict[str, Any] = {"image": "eclipse-temurin:21-jre-jammy", "port": 25565}
+        deployment = ServerDeployment(
+            location_type=LocationType.DOCKER, root_path=str(srv_dir)
+        )
+
+        async def _cmd(*args: object, **_kwargs: object) -> tuple[int, str]:
+            if args and args[0] == "inspect" and "{{json .}}" in args:
+                return (1, "No such container")
+            if args and args[0] == "inspect" and any("State.Pid" in str(a) for a in args):
+                return (0, "4567|running|true|0|false|{}")
+            if args and args[0] == "create":
+                return (0, "created-container-id")
+            return (0, "2026-01-01T00:00:00Z\n")
+
+        with (
+            _fast_sleep(),
+            patch.object(provider, "ensure_image", AsyncMock()),
+            patch.object(provider, "_ensure_image", AsyncMock()),
+            patch.object(
+                provider, "_docker_command", AsyncMock(side_effect=_cmd)
+            ),
+            patch(
+                "app.modules.server.infrastructure.providers.docker.prepare_data_ownership",
+                AsyncMock(),
+            ) as mock_own,
+        ):
+            await provider.prepare_environment(
+                server_id="srv-prep", config=config, deployment=deployment
+            )
+            assert mock_own.await_count == 1
+            assert config.get("_ownership_prepared") is True
+            result = await provider.start(
+                server_id="srv-prep", config=config, deployment=deployment
+            )
+            # Ownership was prepared before the bounded spawn; start must
+            # not repeat it inside the spawn window.
+            assert mock_own.await_count == 1
+            assert "_ownership_prepared" not in config
+        assert result.status == ServerRuntimeStatus.RUNNING
+
+    @_SKIP_POSIX_ONLY
+    def test_chown_tree_skips_matching_entries(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.core.container_hardening import _chown_tree
+
+        root = tmp_path / "data"
+        root.mkdir()
+        (root / "file.txt").write_text("x", encoding="utf-8")
+        sub = root / "sub"
+        sub.mkdir()
+        (sub / "nested.txt").write_text("y", encoding="utf-8")
+        current = os.lstat(root)
+        calls: list[tuple[str, int, int]] = []
+        monkeypatch.setattr(
+            os, "lchown", lambda path, uid, gid: calls.append((str(path), uid, gid))
+        )
+        _chown_tree(root, current.st_uid, current.st_gid)
+        assert calls == []
+        _chown_tree(root, current.st_uid + 1, current.st_gid)
+        assert len(calls) == 4

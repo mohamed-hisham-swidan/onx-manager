@@ -1925,6 +1925,140 @@ class TestIsolatedTestRunnerCore:
         mock_run.assert_called_once()
         assert dst_ok.read_bytes() == b"fake-jar-content"
 
+    def test_stage_configs_argfile_loader_without_bootstrap_fails_clearly(
+        self, tmp_path: Path
+    ) -> None:
+        runner = DockerTestExecutionRunner()
+        live = tmp_path / "live"
+        live.mkdir()
+        test_root = tmp_path / "test"
+        test_root.mkdir()
+        spec = TestSpec(
+            test_id="t-missing-libs",
+            server_id="srv-missing",
+            commit=ServerCommit(
+                id="c-miss",
+                server_id="srv-missing",
+                message="missing bootstrap",
+                manifest=CommitManifest(server_type="quilt", minecraft_version="1.21.1"),
+            ),
+            server_dir=str(live),
+            bot_config=BotVerificationConfig(
+                bot_count=0, duration_minutes=1, bot_tech=BotTech.AUTO
+            ),
+        )
+        with pytest.raises(RuntimeError, match="unix_args.txt"):
+            runner._stage_test_configs_and_executable(spec, test_root, spec.commit.manifest)
+
+    async def test_run_test_stages_argfile_libraries_off_event_loop(self, tmp_path: Path) -> None:
+        import threading
+
+        from app.modules.versioning.infrastructure.bot_drivers import BotVerificationResult
+        from app.modules.versioning.infrastructure.btrfs_zfs_driver import (
+            BtrfsZfsSnapshotDriver,
+        )
+
+        srv_id = "srv-argfile-1"
+        test_id = "tr-argfile-100"
+        srv_dir = tmp_path / "server"
+        args_rel = "libraries/net/minecraftforge/forge/1.20.1-47.2.0/unix_args.txt"
+        args_path = srv_dir / args_rel
+        args_path.parent.mkdir(parents=True)
+        args_path.write_text("-cp libraries/forge.jar net.minecraftforge.Main\n", encoding="utf-8")
+        (args_path.parent / "forge.jar").write_bytes(b"forge-runtime")
+        (srv_dir / "user_jvm_args.txt").write_text("-Xmx2G\n", encoding="utf-8")
+        (srv_dir / "aaa-other.jar").write_bytes(b"stray-jar")
+        (srv_dir / "server.properties").write_text(
+            "motd=Prod\nonline-mode=true\n", encoding="utf-8"
+        )
+
+        await seed_server(srv_id, "ArgfileServer", srv_dir, server_type="forge", status="STOPPED")
+        async with database.session_factory() as session:
+            await SQLVersioningRepository(session).save_test_run(
+                ServerTestRun(
+                    id=test_id,
+                    server_id=srv_id,
+                    commit_id="c-argfile-1",
+                    status=TestRunStatus.RUNNING,
+                )
+            )
+            await session.commit()
+
+        runner = DockerTestExecutionRunner(event_bus=EventBus())
+        spec = TestSpec(
+            test_id=test_id,
+            server_id=srv_id,
+            commit=ServerCommit(
+                id="c-argfile-1",
+                server_id=srv_id,
+                message="argfile staging test",
+                manifest=CommitManifest(
+                    server_type="forge",
+                    minecraft_version="1.20.1",
+                    configs={"server.properties": "motd=Test\nonline-mode=true\n"},
+                ),
+            ),
+            server_dir=str(srv_dir),
+            bot_config=BotVerificationConfig(
+                bot_count=0, duration_minutes=1, bot_tech=BotTech.AUTO
+            ),
+        )
+
+        main_ident = threading.get_ident()
+        clone_threads: list[int] = []
+
+        def _clone_recorder(
+            _src: object, _dst: object, *_args: object, **_kwargs: object
+        ) -> None:
+            clone_threads.append(threading.get_ident())
+
+        captured_cmds: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: Any) -> MagicMock:
+            if isinstance(cmd, list):
+                captured_cmds.append(cmd)
+            return MagicMock(returncode=0, stdout="container-id\n", stderr="")
+
+        async def _fake_verify(
+            _spec: object,
+            handle_: TestHandle,
+            _deployment: object,
+            strategy: object = None,
+            rcon_password: object = None,
+        ) -> None:
+            _ = (strategy, rcon_password)
+            handle_.set_result(
+                BotVerificationResult(
+                    passed=True, connected_bots=0, total_bots=0, disconnects=0, logs=["Done"]
+                )
+            )
+
+        with (
+            patch.object(ResourcePreflightProbe, "assert_sufficient_resources", return_value=None),
+            patch.object(BtrfsZfsSnapshotDriver, "clone_world", _clone_recorder),
+            patch("subprocess.run", side_effect=fake_run),
+            patch.object(runner, "_execute_verification", _fake_verify),
+        ):
+            handle = await runner.run_test(spec)
+            res = await handle.wait_for_completion()
+
+        assert res.passed is True
+        docker_runs = [c for c in captured_cmds if c[:2] == ["docker", "run"]]
+        assert docker_runs
+        run_cmd = docker_runs[0]
+        assert f"@/data/{args_rel}" in run_cmd
+        assert "@/data/user_jvm_args.txt" in run_cmd
+        assert "-jar" not in run_cmd
+        assert "/data/aaa-other.jar" not in run_cmd
+
+        test_root = Path(handle.test_dir)
+        assert (test_root / args_rel).read_text(encoding="utf-8").startswith("-cp libraries/")
+        forge_jar = test_root / "libraries/net/minecraftforge/forge/1.20.1-47.2.0/forge.jar"
+        assert forge_jar.read_bytes() == b"forge-runtime"
+        assert (test_root / "user_jvm_args.txt").read_text(encoding="utf-8") == "-Xmx2G\n"
+        assert not (test_root / "aaa-other.jar").exists()
+        assert clone_threads and all(ident != main_ident for ident in clone_threads)
+
     async def test_docker_test_runner_smoke_pipeline_and_evidence_persistence(
         self, tmp_path: Path
     ) -> None:
@@ -2071,6 +2205,10 @@ class TestIsolatedTestRunnerCore:
         runner = DockerTestExecutionRunner()
         srv_dir = tmp_path / "server"
         srv_dir.mkdir()
+        forge_args = srv_dir / "libraries/net/minecraftforge/forge/1.21.1-52.0.0/unix_args.txt"
+        forge_args.parent.mkdir(parents=True)
+        forge_args.write_text("-cp libraries/forge.jar net.minecraftforge.Main\n", encoding="utf-8")
+        (srv_dir / "user_jvm_args.txt").write_text("-Xmx2G\n", encoding="utf-8")
         spec = TestSpec(
             test_id="t-crash99",
             server_id="srv-crash",
@@ -2228,6 +2366,10 @@ class TestIsolatedTestRunnerCore:
         srv_dir = tmp_path / "server"
         srv_dir.mkdir()
         (srv_dir / "server.properties").write_text("online-mode=true\n", encoding="utf-8")
+        forge_args = srv_dir / "libraries/net/minecraftforge/forge/1.20.1-47.2.0/unix_args.txt"
+        forge_args.parent.mkdir(parents=True)
+        forge_args.write_text("-cp libraries/forge.jar net.minecraftforge.Main\n", encoding="utf-8")
+        (srv_dir / "user_jvm_args.txt").write_text("-Xmx2G\n", encoding="utf-8")
 
         spec = TestSpec(
             test_id="t-cleanup",

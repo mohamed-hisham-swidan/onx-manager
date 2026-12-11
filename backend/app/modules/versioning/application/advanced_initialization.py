@@ -26,7 +26,13 @@ from app.modules.server.domain.aggregate import Server, ServerMode
 from app.modules.versioning.application.baseline_adoption import stage_and_ingest
 from app.modules.versioning.application.loader_ref import derive_loader_ref
 from app.modules.versioning.application.lockfile_service import LockfileService
-from app.modules.versioning.domain.lockfile import LockfileFile, LockfileV21
+from app.modules.versioning.domain.lockfile import (
+    LecRef,
+    LoaderRef,
+    LockfileFile,
+    LockfileV21,
+    parse_lec_key,
+)
 from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
 from app.modules.versioning.infrastructure.git_repository import (
     GitRepositoryService,
@@ -34,6 +40,27 @@ from app.modules.versioning.infrastructure.git_repository import (
     validate_server_root,
 )
 from app.modules.versioning.infrastructure.server_tree_scanner import scan_server_tree
+
+
+def _resolvable_lec_ref(
+    layout: HostStateLayout, loader: LoaderRef, mc_version: str
+) -> LecRef | None:
+    """Attach a LEC reference only when its cache entry already exists.
+
+    Fabric keys carry an installer segment that cannot be derived from the
+    loader reference alone, so Fabric intentionally stays unresolved here.
+    """
+    if loader.id not in ("forge", "neoforge", "quilt", "paper", "purpur"):
+        return None
+    key = f"{loader.id}/{mc_version}/{loader.version}"
+    try:
+        parse_lec_key(key)
+    except Exception:
+        return None
+    entry = layout.lec / key
+    if entry.is_dir() and not entry.is_symlink():
+        return LecRef(key=key)
+    return None
 
 
 @dataclass(frozen=True)
@@ -139,13 +166,14 @@ def initialize_advanced_server(server: Server) -> AdvancedInitializationResult:
         ingested.append(stage_and_ingest(server_root, scanned.path, server_meta_dir, cas))
 
     mc_version = str(server.minecraft_version) if server.minecraft_version else "1.0"
+    loader_ref = derive_loader_ref(server)
     lockfile = LockfileV21(
         format=2,
         mc=mc_version,
-        loader=derive_loader_ref(server),
+        loader=loader_ref,
         base_overrides={},
         files=tuple(sorted(ingested, key=lambda item: item.path)),
-        lec=None,
+        lec=_resolvable_lec_ref(layout, loader_ref, mc_version),
         modpack=None,
     )
     lockfile_path = lockfile_service.write(server_id, lockfile)

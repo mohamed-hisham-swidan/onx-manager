@@ -409,13 +409,18 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                             sync_main_lockfile_addons_to_server_root,
                         )
 
-                        sync_main_lockfile_addons_to_server_root(server, force_prune=True)
+                        await asyncio.to_thread(
+                            sync_main_lockfile_addons_to_server_root,
+                            server,
+                            force_prune=True,
+                        )
                 except Exception as exc:
                     logger.warning(
                         'Main branch plugin sync failed during start — server="%s" '
-                        "server_id=%s error=%s",
+                        "server_id=%s error_type=%s error=%s",
                         server_name,
                         sid,
+                        type(exc).__name__,
                         exc,
                     )
 

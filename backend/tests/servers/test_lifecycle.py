@@ -1239,6 +1239,159 @@ class TestProvisioningAndJarResolution:
         ):
             assert dp._classify_failure(tr_exc).classification == FailureClass.TRANSIENT
 
+    async def test_installer_failure_surfaces_bounded_output_tail(self, tmp_path: Path) -> None:
+        import threading
+
+        from app.modules.server.application.services.installer_provisioner import (
+            _bounded_output_tail,
+        )
+        from app.modules.server.domain.runtime_exceptions import InstallerExecutionError
+
+        srv = Server.create(
+            server_id=ServerId("forge-fail"),
+            name="ForgeFail",
+            server_type=ServerType.FORGE,
+            minecraft_version=MinecraftVersion.parse("1.20.1"),
+            memory=MemoryAllocation(1024, 2048),
+            java_args=JavaArguments(),
+            properties=ServerProperties(port=PortNumber(25565)),
+            deployment=ServerDeployment(
+                location_type=LocationType.DOCKER,
+                root_path="/data/forge-fail",
+                working_directory=".",
+            ),
+        )
+        srv.collect_events()
+        srv.begin_provisioning()
+        srv_dir = tmp_path / "forge-fail"
+        srv_dir.mkdir()
+
+        noisy_output = "\x1b[31m" + "\n".join(f"installer line {i}" for i in range(80))
+        noisy_output += "\nfatal boom: missing library"
+
+        async def _run_fail(
+            cmd: str, *, timeout: float, cwd: str | None = None
+        ) -> AsyncGenerator[Any, None]:
+            _ = (cmd, timeout, cwd)
+            yield InstallerResult(exit_code=7, output=noisy_output)
+
+        fs = MagicMock(
+            exists=MagicMock(return_value=True),
+            write_text=MagicMock(),
+            delete_dir=MagicMock(),
+            write_binary_atomic=MagicMock(),
+            delete=MagicMock(),
+        )
+        prov = ForgeProvisioner(
+            runner=cast(InstallerRunner, SimpleNamespace(run=_run_fail)), fs=fs
+        )
+        tracker = MagicMock()
+        tracker.start_step = AsyncMock()
+        tracker.complete_step = AsyncMock()
+        tracker.update_installer_progress = AsyncMock()
+
+        main_ident = threading.get_ident()
+        idents: dict[str, int] = {}
+
+        def _disk_recorder(_server_id: str, _server_dir: str) -> None:
+            idents["disk"] = threading.get_ident()
+
+        def _cleanup_recorder(_server_dir: str, _rel: str) -> None:
+            idents["cleanup"] = threading.get_ident()
+
+        prov._check_disk_space = _disk_recorder  # type: ignore[method-assign]
+        prov._cleanup_stale_loader_dirs = _cleanup_recorder  # type: ignore[method-assign]
+
+        with (
+            patch.object(prov, "_init_tracker", AsyncMock(return_value=tracker)),
+            patch(
+                "app.modules.server.application.services.forge_provisioner.resolve_forge_build",
+                AsyncMock(return_value="1.20.1-47.4.23"),
+            ),
+            patch(
+                "app.modules.server.application.services.installer_provisioner."
+                "download_installer_jar",
+                AsyncMock(return_value=str(srv_dir / "forge-installer.jar")),
+            ),
+            pytest.raises(InstallerExecutionError) as exc_info,
+        ):
+            await prov._install(ServerId("forge-fail"), srv, "1.20.1", str(srv_dir))
+
+        exc = exc_info.value
+        assert exc.exit_code == 7
+        assert "fatal boom" in str(exc)
+        tail = exc.diagnostics.get("output_tail", "")
+        assert tail == _bounded_output_tail(noisy_output)
+        assert "fatal boom" in tail
+        assert "\x1b" not in tail
+        assert len(tail) <= 2000
+        assert tail.count("\n") < 40
+        assert idents["disk"] != main_ident
+        assert idents["cleanup"] != main_ident
+
+    async def test_installer_exit_zero_with_stderr_warnings_succeeds(self) -> None:
+        srv = Server.create(
+            server_id=ServerId("forge-warn"),
+            name="ForgeWarn",
+            server_type=ServerType.FORGE,
+            minecraft_version=MinecraftVersion.parse("1.20.1"),
+            memory=MemoryAllocation(1024, 2048),
+            java_args=JavaArguments(),
+            properties=ServerProperties(port=PortNumber(25565)),
+            deployment=ServerDeployment(
+                location_type=LocationType.DOCKER,
+                root_path="/data/forge-warn",
+                working_directory=".",
+            ),
+        )
+        srv.collect_events()
+        srv.begin_provisioning()
+
+        async def _run_warn(
+            cmd: str, *, timeout: float, cwd: str | None = None
+        ) -> AsyncGenerator[Any, None]:
+            _ = (cmd, timeout, cwd)
+            yield InstallerResult(
+                exit_code=0,
+                output="WARNING: remapping refmap is deprecated\nINFO: done",
+            )
+
+        fs = MagicMock(
+            exists=MagicMock(return_value=True),
+            write_text=MagicMock(),
+            delete_dir=MagicMock(),
+            write_binary_atomic=MagicMock(),
+            delete=MagicMock(),
+        )
+        with (
+            patch(
+                "app.modules.server.application.services.installer_provisioner._load_server",
+                AsyncMock(return_value=srv),
+            ),
+            patch(
+                "app.modules.server.application.services.installer_provisioner._save_server",
+                AsyncMock(),
+            ),
+            patch(
+                "app.modules.server.application.services.forge_provisioner.resolve_forge_build",
+                AsyncMock(return_value="1.20.1-47.4.23"),
+            ),
+            patch(
+                "app.modules.server.application.services.installer_provisioner."
+                "download_installer_jar",
+                AsyncMock(return_value="/data/forge-warn/forge-installer.jar"),
+            ),
+            patch(
+                "app.modules.server.application.services.installer_provisioner.shutil.disk_usage",
+                return_value=SimpleNamespace(free=64 * 1024**3),
+            ),
+        ):
+            prov = ForgeProvisioner(
+                runner=cast(InstallerRunner, SimpleNamespace(run=_run_warn)), fs=fs
+            )
+            await prov.provision("forge-warn", "1.20.1")
+        assert srv.status == ServerStatus.CREATED
+
     async def test_subprocess_installer_runner_capture_timeout_and_cancel(self) -> None:
         runner = SubprocessInstallerRunner()
 

@@ -502,7 +502,9 @@ async def reconcile_stale_branch_runtimes(
                     resolved_branch_service = GitBranchService(
                         ensure_host_state_layout(ConfigFactory.global_settings())
                     )
-                resolved_branch_service.unlock_worktree(sid, root_path, bname)
+                await asyncio.to_thread(
+                    resolved_branch_service.unlock_worktree, sid, root_path, bname
+                )
 
     return [*healed_ids, *promoted_ids]
 
@@ -523,6 +525,92 @@ def build_branch_container_name(server_id: str, branch_name: str, runtime_id: st
         f"{sanitize_branch_slug(branch_name)}-"
         f"{str(runtime_id)[:8]}"
     )
+
+
+_ARGFILE_LOADERS = frozenset({"forge", "neoforge", "quilt"})
+_ARGFILE_UNIX_ARGS_PATTERNS = (
+    "libraries/net/neoforged/neoforge/*/unix_args.txt",
+    "libraries/net/minecraftforge/forge/*/unix_args.txt",
+    "libraries/org/quiltmc/quilt-loader/*/unix_args.txt",
+)
+
+
+def _find_export_unix_args_relpath(export_root: Path) -> str | None:
+    for pattern in _ARGFILE_UNIX_ARGS_PATTERNS:
+        for match in sorted(export_root.glob(pattern)):
+            try:
+                if match.is_file() and not match.is_symlink() and match.stat().st_size > 0:
+                    return match.relative_to(export_root).as_posix()
+            except OSError:
+                continue
+    return None
+
+
+def _lockfile_argfile_relpath(lockfile: Any, *, export_root: Any = None) -> str | None:
+    """Resolve the argfile relpath for argfile loaders, with or without a LEC key."""
+    if lockfile is None:
+        return None
+    lec = getattr(lockfile, "lec", None)
+    if lec is not None:
+        try:
+            from app.modules.versioning.domain.lockfile import parse_lec_key
+            from app.modules.versioning.infrastructure.clean_export import _unix_args_relpath
+
+            parts = parse_lec_key(lec.key)
+        except Exception:
+            return None
+        if parts.loader in _ARGFILE_LOADERS:
+            return _unix_args_relpath(parts)
+        return None
+    loader = getattr(lockfile, "loader", None)
+    loader_id = str(getattr(loader, "id", "") or "").lower()
+    if loader_id not in _ARGFILE_LOADERS:
+        return None
+    if export_root is not None:
+        discovered = _find_export_unix_args_relpath(Path(export_root))
+        if discovered is not None:
+            return discovered
+    try:
+        from app.modules.versioning.domain.lockfile import LecKeyParts
+        from app.modules.versioning.infrastructure.clean_export import _unix_args_relpath
+
+        parts = LecKeyParts(
+            loader=loader_id,
+            mc=str(getattr(lockfile, "mc", "") or ""),
+            version=str(getattr(loader, "version", "") or ""),
+        )
+        return _unix_args_relpath(parts)
+    except Exception:
+        return None
+
+
+def _argfile_launch_cmd(
+    lockfile: Any,
+    *,
+    export_root: Any = None,
+    require_present: bool = False,
+) -> list[str] | None:
+    relpath = _lockfile_argfile_relpath(lockfile, export_root=export_root)
+    if relpath is None:
+        return None
+    if require_present and export_root is not None:
+        candidate = Path(export_root) / relpath
+        try:
+            present = (
+                candidate.is_file()
+                and not candidate.is_symlink()
+                and candidate.stat().st_size > 0
+            )
+        except OSError:
+            present = False
+        if not present:
+            raise ValidationError(
+                f"Argfile loader bootstrap '{relpath}' is missing from the "
+                "branch export; the loader libraries were not staged",
+                field="unix_args",
+                details={"path": relpath[:256]},
+            )
+    return ["java", "@/data/user_jvm_args.txt", f"@/data/{relpath}", "nogui"]
 
 
 def build_branch_docker_create_args(*args: Any, **kwargs: Any) -> list[str]:
@@ -573,28 +661,10 @@ def build_branch_docker_create_args(*args: Any, **kwargs: Any) -> list[str]:
         host_mount = resolve_host_mount_path(str(export_root))
 
     # Determine cmd (argfile launch for forge/neoforge/quilt).
-    loader = None
-    unix_args_relpath = None
-    if lockfile is not None and getattr(lockfile, "lec", None) is not None:
-        try:
-            from app.modules.versioning.domain.lockfile import parse_lec_key
-
-            parts = parse_lec_key(lockfile.lec.key)
-            loader = parts.loader
-            if loader in {"forge", "neoforge", "quilt"}:
-                from app.modules.versioning.infrastructure.clean_export import _unix_args_relpath
-
-                unix_args_relpath = _unix_args_relpath(parts)
-        except Exception:
-            loader = None
     if cmd is None:
-        if unix_args_relpath is not None:
-            cmd = [
-                "java",
-                "@/data/user_jvm_args.txt",
-                f"@/data/{unix_args_relpath}",
-                "nogui",
-            ]
+        argfile_cmd = _argfile_launch_cmd(lockfile, export_root=export_root)
+        if argfile_cmd is not None:
+            cmd = argfile_cmd
         else:
             parsed_jvm_flags = (
                 list(jvm_flags)
@@ -756,29 +826,19 @@ def build_force_upgrade_cmd(
     memory_max_mb: int = 4096,
     cpu_cores: int = 2,
     image: str = "",
+    export_root: Any = None,
 ) -> list[str]:
     """Build the one-shot converter server command with ``--forceUpgrade`` strictly after ``nogui``.
 
     Never places ``--forceUpgrade`` in ``user_jvm_args.txt`` or JVM flags.
     """
-    unix_args_relpath: str | None = None
-    if lockfile is not None and getattr(lockfile, "lec", None) is not None:
-        with contextlib.suppress(Exception):
-            from app.modules.versioning.domain.lockfile import parse_lec_key
-            from app.modules.versioning.infrastructure.clean_export import _unix_args_relpath
-
-            parts = parse_lec_key(lockfile.lec.key)
-            if parts.loader in {"forge", "neoforge", "quilt"}:
-                unix_args_relpath = _unix_args_relpath(parts)
-
-    if unix_args_relpath is not None:
-        return [
-            "java",
-            "@/data/user_jvm_args.txt",
-            f"@/data/{unix_args_relpath}",
-            "nogui",
-            "--forceUpgrade",
-        ]
+    argfile_cmd = _argfile_launch_cmd(
+        lockfile,
+        export_root=export_root,
+        require_present=export_root is not None,
+    )
+    if argfile_cmd is not None:
+        return [*argfile_cmd, "--forceUpgrade"]
 
     parsed_jvm_flags = (
         list(jvm_flags)
@@ -1381,6 +1441,7 @@ class BranchRuntimeService:
             memory_max_mb=memory_max_mb,
             cpu_cores=cpu_cores,
             image=image,
+            export_root=export_root,
         )
         converter_create_args = build_force_upgrade_docker_create_args(
             container_name=converter_name,
@@ -1558,8 +1619,11 @@ class BranchRuntimeService:
             async with self.session_factory() as _s:
                 await ensure_versioning_allowed(request.server_id, session=_s)
 
-        git_branch = self.branch_service.get_branch(
-            request.server_id, request.server_root, request.branch_name
+        git_branch = await asyncio.to_thread(
+            self.branch_service.get_branch,
+            request.server_id,
+            request.server_root,
+            request.branch_name,
         )
         if git_branch is None:
             raise NotFoundError(f"Branch '{request.branch_name}' not found")
@@ -1798,8 +1862,11 @@ class BranchRuntimeService:
         )
 
         try:
-            uncommitted_changes_warning = self.branch_service.has_uncommitted_changes(
-                request.server_id, request.server_root, request.branch_name
+            uncommitted_changes_warning = await asyncio.to_thread(
+                self.branch_service.has_uncommitted_changes,
+                request.server_id,
+                request.server_root,
+                request.branch_name,
             )
         except Exception:
             uncommitted_changes_warning = False
@@ -1807,7 +1874,8 @@ class BranchRuntimeService:
         locked = False
         newly_allocated = allocate
         try:
-            self.branch_service.lock_worktree(
+            await asyncio.to_thread(
+                self.branch_service.lock_worktree,
                 request.server_id,
                 request.server_root,
                 request.branch_name,
@@ -1859,24 +1927,9 @@ class BranchRuntimeService:
             uid, gid = resolve_non_root_user(request.uid, request.gid)
             host_mount = resolve_host_mount_path(str(export_root))
 
-            cmd = None
-            if lockfile is not None and getattr(lockfile, "lec", None) is not None:
-                try:
-                    from app.modules.versioning.domain.lockfile import parse_lec_key
-                    from app.modules.versioning.infrastructure.clean_export import (
-                        _unix_args_relpath,
-                    )
-
-                    parts = parse_lec_key(lockfile.lec.key)
-                    if parts.loader in {"forge", "neoforge", "quilt"}:
-                        cmd = [
-                            "java",
-                            "@/data/user_jvm_args.txt",
-                            f"@/data/{_unix_args_relpath(parts)}",
-                            "nogui",
-                        ]
-                except Exception:
-                    cmd = None
+            cmd = _argfile_launch_cmd(
+                lockfile, export_root=export_root, require_present=True
+            )
             if cmd is None:
                 cmd = build_docker_server_cmd(
                     startup_jar=request.startup_jar,
@@ -2011,7 +2064,8 @@ class BranchRuntimeService:
                 _destroy_export_root(request.server_root, export_root)
             if locked:
                 with contextlib.suppress(Exception):
-                    self.branch_service.unlock_worktree(
+                    await asyncio.to_thread(
+                        self.branch_service.unlock_worktree,
                         request.server_id,
                         request.server_root,
                         request.branch_name,
@@ -2129,8 +2183,11 @@ class BranchRuntimeService:
             request.server_id, request.branch_name, runtime_id
         )
         try:
-            uncommitted_changes_warning = self.branch_service.has_uncommitted_changes(
-                request.server_id, request.server_root, request.branch_name
+            uncommitted_changes_warning = await asyncio.to_thread(
+                self.branch_service.has_uncommitted_changes,
+                request.server_id,
+                request.server_root,
+                request.branch_name,
             )
         except Exception:
             uncommitted_changes_warning = False
@@ -2138,7 +2195,8 @@ class BranchRuntimeService:
         # Re-lock worktree while container is running.
         locked = False
         try:
-            self.branch_service.lock_worktree(
+            await asyncio.to_thread(
+                self.branch_service.lock_worktree,
                 request.server_id,
                 request.server_root,
                 request.branch_name,
@@ -2353,24 +2411,9 @@ class BranchRuntimeService:
                 image = target_image
                 uid, gid = resolve_non_root_user(request.uid, request.gid)
                 host_mount = resolve_host_mount_path(str(export_root))
-                cmd = None
-                if lockfile is not None and getattr(lockfile, "lec", None) is not None:
-                    try:
-                        from app.modules.versioning.domain.lockfile import parse_lec_key
-                        from app.modules.versioning.infrastructure.clean_export import (
-                            _unix_args_relpath,
-                        )
-
-                        parts = parse_lec_key(lockfile.lec.key)
-                        if parts.loader in {"forge", "neoforge", "quilt"}:
-                            cmd = [
-                                "java",
-                                "@/data/user_jvm_args.txt",
-                                f"@/data/{_unix_args_relpath(parts)}",
-                                "nogui",
-                            ]
-                    except Exception:
-                        cmd = None
+                cmd = _argfile_launch_cmd(
+                    lockfile, export_root=export_root, require_present=True
+                )
                 if cmd is None:
                     cmd = build_docker_server_cmd(
                         startup_jar=request.startup_jar,
@@ -2480,7 +2523,8 @@ class BranchRuntimeService:
         except BaseException:
             if locked:
                 with contextlib.suppress(Exception):
-                    self.branch_service.unlock_worktree(
+                    await asyncio.to_thread(
+                        self.branch_service.unlock_worktree,
                         request.server_id,
                         request.server_root,
                         request.branch_name,
@@ -2577,7 +2621,8 @@ class BranchRuntimeService:
         finally:
             await _teardown_branch_exposure_best_effort(server_id, branch_name)
             with contextlib.suppress(Exception):
-                self.branch_service.unlock_worktree(
+                await asyncio.to_thread(
+                    self.branch_service.unlock_worktree,
                     server_id,
                     server_root,
                     branch_name,
@@ -2699,7 +2744,8 @@ class BranchRuntimeService:
             with contextlib.suppress(Exception):
                 _destroy_export_root(server_root, export_path)
             with contextlib.suppress(Exception):
-                self.branch_service.unlock_worktree(
+                await asyncio.to_thread(
+                    self.branch_service.unlock_worktree,
                     server_id,
                     server_root,
                     branch_name,
@@ -3079,7 +3125,9 @@ class BranchRuntimeService:
         worktree_lock_reason = None
         if resolved_root:
             try:
-                info = self.branch_service.get_branch(server_id, resolved_root, branch_name)
+                info = await asyncio.to_thread(
+                    self.branch_service.get_branch, server_id, resolved_root, branch_name
+                )
                 if info is not None:
                     worktree_locked = bool(info.worktree_locked)
                     worktree_lock_reason = info.worktree_lock_reason

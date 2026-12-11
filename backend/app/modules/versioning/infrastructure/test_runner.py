@@ -91,6 +91,38 @@ def stage_file_reflink_or_copy(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+_TEST_ARGFILE_LOADERS = frozenset({"forge", "neoforge", "quilt"})
+_TEST_UNIX_ARGS_PATTERNS = (
+    "libraries/net/neoforged/neoforge/*/unix_args.txt",
+    "libraries/net/minecraftforge/forge/*/unix_args.txt",
+    "libraries/org/quiltmc/quilt-loader/*/unix_args.txt",
+)
+
+
+def _find_live_unix_args_relpath(server_dir: Path) -> str | None:
+    for pattern in _TEST_UNIX_ARGS_PATTERNS:
+        for match in sorted(server_dir.glob(pattern)):
+            try:
+                if match.is_file() and not match.is_symlink() and match.stat().st_size > 0:
+                    return match.relative_to(server_dir).as_posix()
+            except OSError:
+                continue
+    return None
+
+
+def _stage_live_libraries(server_dir: Path, test_root: Path) -> None:
+    live_libraries = server_dir / "libraries"
+    for dirpath, dirnames, filenames in os.walk(live_libraries, followlinks=False):
+        dirnames[:] = [
+            dirname for dirname in dirnames if not (Path(dirpath) / dirname).is_symlink()
+        ]
+        for filename in filenames:
+            source = Path(dirpath) / filename
+            if source.is_symlink() or not source.is_file():
+                continue
+            stage_file_reflink_or_copy(source, test_root / source.relative_to(server_dir))
+
+
 class _PrelaunchFatalError(Exception):
     def __init__(self, step_name: str, original_exc: Exception) -> None:
         super().__init__(f"pre-launch failed: {step_name}: {type(original_exc).__name__}")
@@ -450,6 +482,69 @@ class DockerTestExecutionRunner(TestExecutionRunner):
 
         return handle
 
+    def _stage_test_configs_and_executable(
+        self, spec: TestSpec, test_root: Path, manifest: Any
+    ) -> tuple[str | None, list[str] | None, str | None]:
+        """Stage configs, mods, and the server executable into ``test_root`` (sync)."""
+        staged_startup_jar: str | None = None
+        server_startup_cmd: list[str] | None = None
+        staged_unix_args_relpath: str | None = None
+
+        for rel_path, content in manifest.configs.items():
+            if rel_path != "server.properties":
+                tgt = test_root / rel_path
+                tgt.parent.mkdir(parents=True, exist_ok=True)
+                tgt.write_text(content, encoding="utf-8")
+
+        live_mods = Path(spec.server_dir) / "mods"
+        test_mods = test_root / "mods"
+        if live_mods.is_dir():
+            test_mods.mkdir(parents=True, exist_ok=True)
+            for mod_ref in manifest.mods:
+                src_mod = Path(spec.server_dir) / mod_ref["filename"]
+                if src_mod.is_file():
+                    dst_mod = test_root / mod_ref["filename"]
+                    stage_file_reflink_or_copy(src_mod, dst_mod)
+
+        live_root = Path(spec.server_dir)
+        discovered_unix_args = _find_live_unix_args_relpath(live_root)
+        if discovered_unix_args is not None:
+            _stage_live_libraries(live_root, test_root)
+            jvm_args_src = live_root / "user_jvm_args.txt"
+            if jvm_args_src.is_file() and not jvm_args_src.is_symlink():
+                stage_file_reflink_or_copy(jvm_args_src, test_root / "user_jvm_args.txt")
+            staged_unix_args_relpath = discovered_unix_args
+        else:
+            run_sh_src = live_root / "run.sh"
+            if run_sh_src.is_file():
+                run_sh_dst = test_root / "run.sh"
+                stage_file_reflink_or_copy(run_sh_src, run_sh_dst)
+                run_sh_dst.chmod(0o755)
+                jvm_args_src = live_root / "user_jvm_args.txt"
+                if jvm_args_src.is_file():
+                    stage_file_reflink_or_copy(jvm_args_src, test_root / "user_jvm_args.txt")
+                server_startup_cmd = ["bash", "run.sh", "nogui"]
+            elif str(manifest.server_type or "").lower() in _TEST_ARGFILE_LOADERS:
+                raise RuntimeError(
+                    "Argfile loader "
+                    f"'{manifest.server_type}' requires libraries/.../unix_args.txt "
+                    f"in {live_root}; no loader libraries were found to stage for "
+                    "the isolated test run"
+                )
+            else:
+                candidate_jar: Path | None = None
+                default_jar = live_root / "server.jar"
+                if default_jar.is_file():
+                    candidate_jar = default_jar
+                else:
+                    jars = sorted(live_root.glob("*.jar"))
+                    if jars:
+                        candidate_jar = jars[0]
+                if candidate_jar is not None:
+                    staged_startup_jar = candidate_jar.name
+                    stage_file_reflink_or_copy(candidate_jar, test_root / candidate_jar.name)
+        return staged_startup_jar, server_startup_cmd, staged_unix_args_relpath
+
     async def run_test(self, spec: TestSpec) -> TestHandle:
         # Stage D: concurrency is governed by the global admission gate
         # (RunIsolatedTestHandler → admit()), not by a per-server lock.
@@ -487,11 +582,12 @@ class DockerTestExecutionRunner(TestExecutionRunner):
 
             # 3. Materialize test directory under .onx/tests/<test_id> (Class B)
             with _class_b_step("test dir creation/materialization"):
-                test_root.mkdir(parents=True, exist_ok=True)
+                await asyncio.to_thread(test_root.mkdir, parents=True, exist_ok=True)
 
             # 4. World clone (reflink when supported, copy fallback on ext4)
             with _class_b_step("world clone"):
-                BtrfsZfsSnapshotDriver.clone_world(
+                await asyncio.to_thread(
+                    BtrfsZfsSnapshotDriver.clone_world,
                     spec.server_dir,
                     test_dir_str,
                     allow_copy_fallback=not reflink_supported,
@@ -506,46 +602,13 @@ class DockerTestExecutionRunner(TestExecutionRunner):
             # 5. Write manifest configs & mod jars into test directory (Class B)
             staged_startup_jar: str | None = None
             server_startup_cmd: list[str] | None = None
+            staged_unix_args_relpath: str | None = None
             with _class_b_step("config/mod staging"):
-                for rel_path, content in manifest.configs.items():
-                    if rel_path != "server.properties":
-                        tgt = test_root / rel_path
-                        tgt.parent.mkdir(parents=True, exist_ok=True)
-                        tgt.write_text(content, encoding="utf-8")
-
-                # Copy mods
-                live_mods = Path(spec.server_dir) / "mods"
-                test_mods = test_root / "mods"
-                if live_mods.is_dir():
-                    test_mods.mkdir(parents=True, exist_ok=True)
-                    for mod_ref in manifest.mods:
-                        src_mod = Path(spec.server_dir) / mod_ref["filename"]
-                        if src_mod.is_file():
-                            dst_mod = test_root / mod_ref["filename"]
-                            stage_file_reflink_or_copy(src_mod, dst_mod)
-
-                # 5b. Stage server executable (jar or run.sh / user_jvm_args.txt)
-                run_sh_src = Path(spec.server_dir) / "run.sh"
-                if run_sh_src.is_file():
-                    run_sh_dst = test_root / "run.sh"
-                    stage_file_reflink_or_copy(run_sh_src, run_sh_dst)
-                    run_sh_dst.chmod(0o755)
-                    jvm_args_src = Path(spec.server_dir) / "user_jvm_args.txt"
-                    if jvm_args_src.is_file():
-                        stage_file_reflink_or_copy(jvm_args_src, test_root / "user_jvm_args.txt")
-                    server_startup_cmd = ["bash", "run.sh", "nogui"]
-                else:
-                    candidate_jar: Path | None = None
-                    default_jar = Path(spec.server_dir) / "server.jar"
-                    if default_jar.is_file():
-                        candidate_jar = default_jar
-                    else:
-                        jars = sorted(Path(spec.server_dir).glob("*.jar"))
-                        if jars:
-                            candidate_jar = jars[0]
-                    if candidate_jar is not None:
-                        staged_startup_jar = candidate_jar.name
-                        stage_file_reflink_or_copy(candidate_jar, test_root / candidate_jar.name)
+                staged_startup_jar, server_startup_cmd, staged_unix_args_relpath = (
+                    await asyncio.to_thread(
+                        self._stage_test_configs_and_executable, spec, test_root, manifest
+                    )
+                )
             await self._report_progress(
                 spec.operation_id,
                 "MATERIALIZE_STAGING",
@@ -706,6 +769,7 @@ class DockerTestExecutionRunner(TestExecutionRunner):
                 startup_jar=staged_startup_jar,
                 image=image,
                 force_itzg_entrypoint=(server_startup_cmd is None),
+                unix_args_relpath=staged_unix_args_relpath,
             )
 
             if spec.operation_id:
