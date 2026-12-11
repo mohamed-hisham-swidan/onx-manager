@@ -192,7 +192,7 @@ class TestPlayitApiClient:
         assert len(rundata.tunnels) == 2
         assert rundata.tunnels[0].display_address == "onx-panel.at.ply.gg:12345"
 
-    async def test_create_and_delete_tunnel_and_404_graceful_false(self) -> None:
+    async def test_create_and_delete_tunnel_and_404_treated_as_deleted(self) -> None:
         create_http = self._mock_http(
             200,
             {
@@ -233,7 +233,229 @@ class TestPlayitApiClient:
             "app.modules.exposure.infrastructure.playit_api.get_http_client",
             return_value=missing_del,
         ):
-            assert await PlayitApiClient().delete_tunnel(SECRET_HEX, "tun-missing") is False
+            # 404 means the tunnel is already gone: idempotent success.
+            assert await PlayitApiClient().delete_tunnel(SECRET_HEX, "tun-missing") is True
+
+    async def test_get_rundata_parses_pending_tunnels(self) -> None:
+        http = self._mock_http(
+            200,
+            {
+                "status": "success",
+                "data": {
+                    "agent_id": "agent-9",
+                    "agent_type": "self-managed",
+                    "account_status": "ready",
+                    "tunnels": [
+                        {
+                            "id": "tun-live",
+                            "name": "onx-route-aaa",
+                            "assigned_domain": "live.tun.ply.gg",
+                            "proto": "tcp",
+                            "tunnel_type": "minecraft-java",
+                            "local_ip": "127.0.0.1",
+                            "local_port": 25565,
+                            "agent_config": {
+                                "fields": [
+                                    {"name": "local_ip", "value": "127.0.0.1"},
+                                    {"name": "local_port", "value": "25565"},
+                                ]
+                            },
+                        }
+                    ],
+                    "pending": [
+                        {
+                            "id": "tun-pend",
+                            "name": "onx-route-bbb",
+                            "proto": "udp",
+                            "port_count": 1,
+                            "tunnel_type": "MinecraftBedrock",
+                            "is_disabled": False,
+                            "region_num": 0,
+                        }
+                    ],
+                },
+            },
+        )
+        with patch(
+            "app.modules.exposure.infrastructure.playit_api.get_http_client", return_value=http
+        ):
+            rundata = await PlayitApiClient().get_rundata(SECRET_HEX)
+
+        assert rundata.agent_id == "agent-9"
+        assert len(rundata.tunnels) == 1
+        assert rundata.tunnels[0].alloc_status == "allocated"
+        assert rundata.tunnels[0].agent_id == "agent-9"
+        assert len(rundata.pending) == 1
+        pending = rundata.pending[0]
+        assert pending.id == "tun-pend"
+        assert pending.is_pending is True
+        assert pending.port_type == "udp"
+        assert pending.port_count == 1
+        assert pending.alloc_status == "pending"
+
+    async def test_list_parses_nested_alloc_origin_and_counters(self) -> None:
+        http = self._mock_http(
+            200,
+            {
+                "status": "success",
+                "data": {
+                    "tcp_alloc": {"allowed": 4, "claimed": 4, "desired": 7},
+                    "udp_alloc": {"allowed": 4, "claimed": 1, "desired": 1},
+                    "tunnels": [
+                        {
+                            "id": "tun-listed",
+                            "name": "onx-c11a55-java",
+                            "tunnel_type": "minecraft-java",
+                            "port_type": "tcp",
+                            "port_count": 1,
+                            "created_at": "2026-11-26T13:58:03.160923Z",
+                            "active": True,
+                            "disabled_reason": None,
+                            "alloc": {
+                                "status": "allocated",
+                                "data": {
+                                    "assigned_domain": "stallion.tun.ply.gg",
+                                    "port_start": 12982,
+                                    "port_end": 12983,
+                                },
+                            },
+                            "origin": {
+                                "type": "agent",
+                                "data": {
+                                    "agent_id": "agent-9",
+                                    "local_ip": "127.0.0.1",
+                                    "local_port": 25567,
+                                },
+                            },
+                        },
+                        {
+                            "id": "tun-over",
+                            "name": "onx-route-ccc",
+                            "tunnel_type": "minecraft-java",
+                            "port_type": "tcp",
+                            "port_count": 1,
+                            "active": True,
+                            "disabled_reason": "over-port-limit",
+                            "alloc": {"status": "disabled", "data": {"reason": "over-port-limit"}},
+                            "origin": {
+                                "type": "agent",
+                                "data": {
+                                    "agent_id": "agent-9",
+                                    "local_ip": "127.0.0.1",
+                                    "local_port": 25565,
+                                },
+                            },
+                        },
+                    ],
+                },
+            },
+        )
+        with patch(
+            "app.modules.exposure.infrastructure.playit_api.get_http_client", return_value=http
+        ):
+            listed = await PlayitApiClient().get_tunnel_list(SECRET_HEX)
+
+        assert listed.tcp_alloc.allowed == 4
+        assert listed.tcp_alloc.claimed == 4
+        assert listed.tcp_alloc.desired == 7
+        assert listed.udp_alloc.claimed == 1
+        assert len(listed.tunnels) == 2
+        first = listed.tunnels[0]
+        assert first.display_address == "stallion.tun.ply.gg"
+        assert first.local_port == 25567
+        assert first.agent_id == "agent-9"
+        assert first.alloc_status == "allocated"
+        assert first.created_at.startswith("2026-11-26")
+        over = listed.tunnels[1]
+        assert over.alloc_status == "disabled"
+        assert over.disabled_reason == "over-port-limit"
+        assert over.is_disabled is True
+
+    async def test_agent_inventory_unions_and_filters_by_agent(self) -> None:
+        client = PlayitApiClient()
+        rundata_res = {
+            "status": "success",
+            "data": {
+                "agent_id": "agent-1",
+                "agent_type": "self-managed",
+                "account_status": "ready",
+                "tunnels": [
+                    {
+                        "id": "tun-a",
+                        "name": "onx-route-a",
+                        "assigned_domain": "a.tun.ply.gg",
+                        "proto": "tcp",
+                        "local_ip": "127.0.0.1",
+                        "local_port": 25565,
+                    }
+                ],
+                "pending": [
+                    {
+                        "id": "tun-b",
+                        "name": "onx-route-b",
+                        "proto": "tcp",
+                        "port_count": 1,
+                        "tunnel_type": "MinecraftJava",
+                        "is_disabled": False,
+                        "region_num": 0,
+                    }
+                ],
+            },
+        }
+        list_res = {
+            "status": "success",
+            "data": {
+                "tcp_alloc": {"allowed": 4, "claimed": 1, "desired": 2},
+                "udp_alloc": {"allowed": 4, "claimed": 0, "desired": 0},
+                "tunnels": [
+                    {
+                        "id": "tun-b",
+                        "name": "onx-route-b",
+                        "port_type": "tcp",
+                        "port_count": 1,
+                        "disabled_reason": "over-port-limit",
+                        "alloc": {"status": "disabled", "data": {"reason": "over-port-limit"}},
+                        "origin": {
+                            "type": "agent",
+                            "data": {
+                                "agent_id": "agent-1",
+                                "local_ip": "127.0.0.1",
+                                "local_port": 25566,
+                            },
+                        },
+                    },
+                    {
+                        "id": "tun-other",
+                        "name": "onx-route-other",
+                        "port_type": "tcp",
+                        "port_count": 1,
+                        "alloc": {
+                            "status": "allocated",
+                            "data": {"assigned_domain": "other.tun.ply.gg"},
+                        },
+                        "origin": {
+                            "type": "agent",
+                            "data": {
+                                "agent_id": "other-agent",
+                                "local_ip": "127.0.0.1",
+                                "local_port": 25567,
+                            },
+                        },
+                    },
+                ],
+            },
+        }
+        client._request = AsyncMock(side_effect=[rundata_res, list_res])  # type: ignore[method-assign]
+        inventory = await client.list_agent_inventory(SECRET_HEX)
+
+        assert inventory.agent_id == "agent-1"
+        assert inventory.tcp_alloc is not None and inventory.tcp_alloc.desired == 2
+        ids = {t.id for t in inventory.tunnels}
+        assert ids == {"tun-a", "tun-b"}
+        merged_b = next(t for t in inventory.tunnels if t.id == "tun-b")
+        assert merged_b.is_pending is True
+        assert merged_b.local_port == 25566
+        assert merged_b.disabled_reason == "over-port-limit"
 
     async def test_error_mapping_allocation_full_auth_and_rate_limit(self) -> None:
         over_limit = self._mock_http(
@@ -758,6 +980,10 @@ class TestServerPlayitCommands:
             created_tunnels.append(dto)
             return dto
 
+        async def _fake_delete(_secret: str, tunnel_id: str) -> bool:
+            created_tunnels[:] = [t for t in created_tunnels if t.id != tunnel_id]
+            return True
+
         with (
             patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
             patch(
@@ -772,7 +998,7 @@ class TestServerPlayitCommands:
             ),
             patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
-                AsyncMock(return_value=True),
+                AsyncMock(side_effect=_fake_delete),
             ) as mock_del,
         ):
             r_en = await en.handle(EnableServerExposureCommand(server_id="srv-mc"))
@@ -882,6 +1108,10 @@ class TestServerPlayitCommands:
             created_list.append(dto)
             return dto
 
+        async def _fake_delete_clear(_secret: str, tunnel_id: str) -> bool:
+            created_list[:] = [t for t in created_list if t.id != tunnel_id]
+            return True
+
         sup = get_playit_supervisor()
         sup.start = AsyncMock()  # type: ignore[method-assign]
         sup.stop = AsyncMock()  # type: ignore[method-assign]
@@ -899,7 +1129,7 @@ class TestServerPlayitCommands:
             ),
             patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
-                AsyncMock(return_value=True),
+                AsyncMock(side_effect=_fake_delete_clear),
             ) as mock_delete,
         ):
             en = await EnableServerExposureHandler(bus).handle(
@@ -924,6 +1154,580 @@ class TestServerPlayitCommands:
                 assert exp_after.targets[0].status == ExposureStatus.DISABLED
                 assert exp_after.targets[0].public_address is None
                 assert exp_after.targets[0].playit_tunnel_id is None
+
+    async def test_sync_existing_pending_tunnel_does_not_create_duplicate(
+        self, tmp_path: Path
+    ) -> None:
+        await _seed_claimed_agent()
+        await seed_server("srv-pend", "Pend", tmp_path / "pend", port=25565, status="running")
+        bus = EventBus()
+        en = EnableServerExposureHandler(bus)
+
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(return_value=PlayitRundataDto("a", "s", "r", [])),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
+                AsyncMock(side_effect=RuntimeError("offline")),
+            ),
+        ):
+            first = await en.handle(EnableServerExposureCommand(server_id="srv-pend"))
+            assert first.data["targets"][0]["error_code"] == "PLAYIT_TUNNEL_CREATION_PENDING"
+        target_id = first.data["targets"][0]["id"]
+
+        pending_dto = PlayitRundataDto(
+            "a",
+            "s",
+            "r",
+            [],
+            pending=[
+                PlayitTunnelDto(
+                    id="tun-pending-1",
+                    name=f"onx-route-{target_id}",
+                    display_address="",
+                    port_type="tcp",
+                    local_ip="127.0.0.1",
+                    local_port=0,
+                    is_disabled=True,
+                    alloc_status="disabled",
+                    disabled_reason="over-port-limit",
+                    is_pending=True,
+                )
+            ],
+        )
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(return_value=pending_dto),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
+                AsyncMock(side_effect=RuntimeError("must not create")),
+            ) as mock_create,
+        ):
+            second = await en.handle(EnableServerExposureCommand(server_id="srv-pend"))
+            assert second.success is True
+            mock_create.assert_not_called()
+
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-pend")
+            assert exp is not None
+            assert exp.targets[0].playit_tunnel_id == "tun-pending-1"
+            assert exp.targets[0].error_code == "PLAYIT_ALLOCATION_FULL"
+
+    async def test_sync_collapses_duplicate_tunnels_to_one(self, tmp_path: Path) -> None:
+        await _seed_claimed_agent()
+        await seed_server("srv-dupe", "Dupe", tmp_path / "dupe", port=25565, status="running")
+        bus = EventBus()
+        en = EnableServerExposureHandler(bus)
+
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(return_value=PlayitRundataDto("a", "s", "r", [])),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
+                AsyncMock(side_effect=RuntimeError("offline")),
+            ),
+        ):
+            first = await en.handle(EnableServerExposureCommand(server_id="srv-dupe"))
+        target_id = first.data["targets"][0]["id"]
+
+        keep = PlayitTunnelDto(
+            id="tun-keep",
+            name=f"onx-route-{target_id}",
+            display_address="keep.tun.ply.gg",
+            port_type="tcp",
+            local_ip="127.0.0.1",
+            local_port=25565,
+        )
+        extra = PlayitTunnelDto(
+            id="tun-extra",
+            name=f"onx-route-{target_id}",
+            display_address="",
+            port_type="tcp",
+            local_ip="127.0.0.1",
+            local_port=0,
+            is_pending=True,
+        )
+        deleted: list[str] = []
+
+        async def _fake_delete(_secret: str, tunnel_id: str) -> bool:
+            deleted.append(tunnel_id)
+            return True
+
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(
+                    return_value=PlayitRundataDto("a", "s", "r", [keep], pending=[extra])
+                ),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
+                AsyncMock(side_effect=RuntimeError("must not create")),
+            ) as mock_create,
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(side_effect=_fake_delete),
+            ),
+        ):
+            second = await en.handle(EnableServerExposureCommand(server_id="srv-dupe"))
+            assert second.success is True
+            mock_create.assert_not_called()
+
+        assert deleted == ["tun-extra"]
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-dupe")
+            assert exp is not None
+            assert exp.targets[0].status == ExposureStatus.ACTIVE
+            assert exp.targets[0].playit_tunnel_id == "tun-keep"
+            assert exp.targets[0].public_address == "keep.tun.ply.gg"
+
+    async def test_stale_java_target_purge_detaches_remote_tunnel(self, tmp_path: Path) -> None:
+        from app.modules.exposure.application.commands import (
+            SetServerExposureCommand,
+            SetServerExposureHandler,
+        )
+        from app.modules.exposure.domain.aggregate import (
+            ServerExposure,
+            ServerExposureTarget,
+        )
+        from app.modules.exposure.domain.value_objects import (
+            DesiredState,
+            ExposureMethod,
+            ServiceType,
+            TargetProtocol,
+        )
+
+        await _seed_claimed_agent()
+        await seed_server(
+            "srv-stale-purge", "StalePurge", tmp_path / "stale", port=25565, status="stopped"
+        )
+        async with UnitOfWork() as uow:
+            await SQLServerExposureRepository(uow.session).save(
+                ServerExposure(
+                    server_id="srv-stale-purge",
+                    method=ExposureMethod.PORT_FORWARD,
+                    id="exp-stale-purge",
+                    desired_state=DesiredState.DISABLED,
+                    targets=[
+                        ServerExposureTarget(
+                            id="stale-tid",
+                            exposure_id="exp-stale-purge",
+                            local_port=25566,
+                            service_type=ServiceType.JAVA,
+                            protocol=TargetProtocol.TCP,
+                            status=ExposureStatus.ACTIVE,
+                            playit_tunnel_id="tun-stale",
+                        )
+                    ],
+                )
+            )
+            await uow.commit()
+
+        live = [
+            PlayitTunnelDto(
+                id="tun-stale",
+                name="onx-route-stale-tid",
+                display_address="stale.tun.ply.gg",
+                port_type="tcp",
+                local_ip="127.0.0.1",
+                local_port=25566,
+            )
+        ]
+        deleted: list[str] = []
+
+        async def _rundata(_secret: str) -> PlayitRundataDto:
+            return PlayitRundataDto("a", "s", "r", list(live))
+
+        async def _delete(_secret: str, tunnel_id: str) -> bool:
+            deleted.append(tunnel_id)
+            live[:] = [t for t in live if t.id != tunnel_id]
+            return True
+
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=_rundata),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(side_effect=_delete),
+            ),
+        ):
+            res = await SetServerExposureHandler(EventBus()).handle(
+                SetServerExposureCommand(
+                    server_id="srv-stale-purge", method="playit", desired_state="ENABLED"
+                )
+            )
+            assert res.success is True
+
+        assert deleted == ["tun-stale"]
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-stale-purge")
+            assert exp is not None
+            assert [t.local_port for t in exp.targets] == [25565]
+
+    async def test_companion_target_removal_detaches_even_when_disabled(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.exposure.application.commands import (
+            DeleteServerPortCommand,
+            DeleteServerPortHandler,
+        )
+        from app.modules.exposure.domain.aggregate import (
+            ServerExposure,
+            ServerExposureTarget,
+        )
+        from app.modules.exposure.domain.value_objects import (
+            DesiredState,
+            ExposureMethod,
+            ServiceType,
+            TargetProtocol,
+        )
+
+        await _seed_claimed_agent()
+        await seed_server(
+            "srv-companion", "Companion", tmp_path / "comp", port=25565, status="running"
+        )
+        async with UnitOfWork() as uow:
+            await SQLServerExposureRepository(uow.session).save(
+                ServerExposure(
+                    server_id="srv-companion",
+                    method=ExposureMethod.PLAYIT,
+                    id="exp-companion",
+                    desired_state=DesiredState.DISABLED,
+                    targets=[
+                        ServerExposureTarget(
+                            id="tid-java",
+                            exposure_id="exp-companion",
+                            local_port=25565,
+                            service_type=ServiceType.JAVA,
+                            protocol=TargetProtocol.TCP,
+                            status=ExposureStatus.DISABLED,
+                            playit_tunnel_id="tun-java",
+                        ),
+                        ServerExposureTarget(
+                            id="tid-companion",
+                            exposure_id="exp-companion",
+                            local_port=19132,
+                            service_type=ServiceType.BEDROCK,
+                            protocol=TargetProtocol.UDP,
+                            status=ExposureStatus.ACTIVE,
+                            public_address="comp.tun.ply.gg",
+                            playit_tunnel_id="tun-companion",
+                        ),
+                    ],
+                )
+            )
+            await uow.commit()
+
+        live = [
+            PlayitTunnelDto(
+                id="tun-companion",
+                name="onx-route-tid-companion",
+                display_address="comp.tun.ply.gg",
+                port_type="udp",
+                local_ip="127.0.0.1",
+                local_port=19132,
+            )
+        ]
+        deleted: list[str] = []
+
+        async def _rundata(_secret: str) -> PlayitRundataDto:
+            return PlayitRundataDto("a", "s", "r", list(live))
+
+        async def _delete(_secret: str, tunnel_id: str) -> bool:
+            deleted.append(tunnel_id)
+            live[:] = [t for t in live if t.id != tunnel_id]
+            return True
+
+        with (
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=_rundata),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(side_effect=_delete),
+            ),
+        ):
+            res = await DeleteServerPortHandler(EventBus()).handle(
+                DeleteServerPortCommand(server_id="srv-companion", port_id="tid-companion")
+            )
+            assert res.success is True
+
+        assert deleted == ["tun-companion"]
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-companion")
+            assert exp is not None
+            assert [t.id for t in exp.targets] == ["tid-java"]
+
+    async def _seed_reset_fixture(self, tmp_path: Path) -> tuple[str, str, list[str]]:
+        from app.modules.exposure.domain.aggregate import (
+            ServerExposure,
+            ServerExposureTarget,
+        )
+        from app.modules.exposure.domain.value_objects import (
+            DesiredState,
+            ExposureMethod,
+            ServiceType,
+            TargetProtocol,
+        )
+
+        await _seed_claimed_agent()
+        await seed_server("srv-reset", "Reset", tmp_path / "reset", port=25565, status="running")
+        async with UnitOfWork() as uow:
+            await SQLServerExposureRepository(uow.session).save(
+                ServerExposure(
+                    server_id="srv-reset",
+                    method=ExposureMethod.PLAYIT,
+                    id="exp-reset",
+                    desired_state=DesiredState.ENABLED,
+                    targets=[
+                        ServerExposureTarget(
+                            id="tid-reset",
+                            exposure_id="exp-reset",
+                            local_port=25565,
+                            service_type=ServiceType.JAVA,
+                            protocol=TargetProtocol.TCP,
+                            status=ExposureStatus.ACTIVE,
+                            public_address="live.tun.ply.gg",
+                            playit_tunnel_id="tun-reset",
+                        )
+                    ],
+                )
+            )
+            await uow.commit()
+        return "srv-reset", "tid-reset", []
+
+    def _reset_fakes(self, live: list[PlayitTunnelDto], deleted: list[str]):
+        async def _rundata(_secret: str) -> PlayitRundataDto:
+            return PlayitRundataDto("a", "s", "r", list(live))
+
+        async def _delete(_secret: str, tunnel_id: str) -> bool:
+            deleted.append(tunnel_id)
+            live[:] = [t for t in live if t.id != tunnel_id]
+            return True
+
+        return _rundata, _delete
+
+    async def test_reset_agent_deletes_tunnels_before_clearing_secret(
+        self, tmp_path: Path
+    ) -> None:
+        _sid, _tid, _ = await self._seed_reset_fixture(tmp_path)
+        live = [
+            PlayitTunnelDto(
+                id="tun-reset",
+                name="onx-route-tid-reset",
+                display_address="live.tun.ply.gg",
+                port_type="tcp",
+                local_ip="127.0.0.1",
+                local_port=25565,
+                agent_id="a",
+            ),
+            PlayitTunnelDto(
+                id="tun-panel-x",
+                name="onx-panel-default",
+                display_address="panel.tun.ply.gg",
+                port_type="tcp",
+                local_ip="127.0.0.1",
+                local_port=8000,
+                agent_id="a",
+            ),
+        ]
+        deleted: list[str] = []
+        rundata_fn, delete_fn = self._reset_fakes(live, deleted)
+        sup = get_playit_supervisor()
+        sup.stop = AsyncMock()  # type: ignore[method-assign]
+
+        with (
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=rundata_fn),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(side_effect=delete_fn),
+            ),
+        ):
+            res = await ResetAgentHandler(EventBus()).handle(ResetAgentCommand())
+            assert res.success is True
+
+        assert sorted(deleted) == ["tun-panel-x", "tun-reset"]
+        async with UnitOfWork() as uow:
+            agent = await SQLHostAgentRepository(uow.session).get()
+            assert agent.is_claimed is False
+            exp = await SQLServerExposureRepository(uow.session).get("srv-reset")
+            assert exp is not None
+            assert exp.targets[0].playit_tunnel_id is None
+            assert exp.targets[0].public_address is None
+            assert exp.targets[0].status == ExposureStatus.CLAIM_REQUIRED
+
+    async def test_reset_agent_keeps_secret_when_remote_delete_fails(self, tmp_path: Path) -> None:
+        from app.core.exceptions import ConflictError
+
+        await self._seed_reset_fixture(tmp_path)
+        live = [
+            PlayitTunnelDto(
+                id="tun-reset",
+                name="onx-route-tid-reset",
+                display_address="live.tun.ply.gg",
+                port_type="tcp",
+                local_ip="127.0.0.1",
+                local_port=25565,
+                agent_id="a",
+            )
+        ]
+
+        async def _rundata(_secret: str) -> PlayitRundataDto:
+            return PlayitRundataDto("a", "s", "r", list(live))
+
+        with (
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=_rundata),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(return_value=False),
+            ),
+            pytest.raises(ConflictError),
+        ):
+            await ResetAgentHandler(EventBus()).handle(ResetAgentCommand())
+
+        async with UnitOfWork() as uow:
+            agent = await SQLHostAgentRepository(uow.session).get()
+            assert agent.is_claimed is True
+
+    async def test_remove_credentials_deletes_tunnels_before_wipe(self, tmp_path: Path) -> None:
+        await self._seed_reset_fixture(tmp_path)
+        live = [
+            PlayitTunnelDto(
+                id="tun-reset",
+                name="onx-route-tid-reset",
+                display_address="live.tun.ply.gg",
+                port_type="tcp",
+                local_ip="127.0.0.1",
+                local_port=25565,
+                agent_id="a",
+            )
+        ]
+        deleted: list[str] = []
+        rundata_fn, delete_fn = self._reset_fakes(live, deleted)
+        sup = get_playit_supervisor()
+        sup.stop = AsyncMock()  # type: ignore[method-assign]
+
+        with (
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=rundata_fn),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(side_effect=delete_fn),
+            ),
+        ):
+            res = await RemoveCredentialsHandler(EventBus()).handle(RemoveCredentialsCommand())
+            assert res.success is True
+
+        assert deleted == ["tun-reset"]
+        async with UnitOfWork() as uow:
+            agent = await SQLHostAgentRepository(uow.session).get()
+            assert agent.is_claimed is False
+            exp = await SQLServerExposureRepository(uow.session).get("srv-reset")
+            assert exp is not None
+            assert exp.targets[0].playit_tunnel_id is None
+            assert exp.targets[0].public_address is None
+
+    async def test_generate_claim_reclaim_deletes_tunnels_first(self) -> None:
+        await _seed_claimed_agent()
+        live = [
+            PlayitTunnelDto(
+                id="tun-old",
+                name="onx-route-old-target",
+                display_address="old.tun.ply.gg",
+                port_type="tcp",
+                local_ip="127.0.0.1",
+                local_port=25565,
+                agent_id="a",
+            )
+        ]
+        deleted: list[str] = []
+        rundata_fn, delete_fn = self._reset_fakes(live, deleted)
+
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch(
+                "app.modules.exposure.application.commands.generate_playit_claim_code",
+                new_callable=AsyncMock,
+                return_value=("code9999aa", "https://playit.gg/claim/code9999aa"),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=rundata_fn),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(side_effect=delete_fn),
+            ),
+        ):
+            res = await GenerateClaimHandler(EventBus()).handle(GenerateClaimCommand())
+            assert res.success is True
+
+        assert deleted == ["tun-old"]
+        async with UnitOfWork() as uow:
+            agent = await SQLHostAgentRepository(uow.session).get()
+            assert agent.claim_code == "code9999aa"
+            assert agent.is_claimed is False
+
+        await get_playit_supervisor().stop()
+
+    async def test_generate_claim_keeps_secret_when_remote_delete_fails(self) -> None:
+        from app.core.exceptions import ConflictError
+
+        await _seed_claimed_agent()
+        live = [
+            PlayitTunnelDto(
+                id="tun-old",
+                name="onx-route-old-target",
+                display_address="old.tun.ply.gg",
+                port_type="tcp",
+                local_ip="127.0.0.1",
+                local_port=25565,
+                agent_id="a",
+            )
+        ]
+
+        async def _rundata(_secret: str) -> PlayitRundataDto:
+            return PlayitRundataDto("a", "s", "r", list(live))
+
+        with (
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=_rundata),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(return_value=False),
+            ),
+            pytest.raises(ConflictError),
+        ):
+            await GenerateClaimHandler(EventBus()).handle(GenerateClaimCommand())
+
+        async with UnitOfWork() as uow:
+            agent = await SQLHostAgentRepository(uow.session).get()
+            assert agent.is_claimed is True
+            assert agent.claim_code is None
 
     async def test_compute_desired_agent_running_ignores_orphaned_deleted_server_exposures(
         self,
@@ -1696,8 +2500,11 @@ class TestPlayitRecoveryClaimAndOrphans:
             secret_hex="valid-agent-secret", api_client=_FakeApiClient()  # type: ignore[arg-type]
         )
 
-        assert counts == {"exposure_rows_deleted": 1, "remote_tunnels_deleted": 1}
-        assert deleted_ids == ["tun-orphan"]
+        # The orphan route and the stale panel tunnel (panel exposure is not
+        # playit_http ENABLED) are swept; the live route and the foreign
+        # custom tunnel are preserved.
+        assert counts == {"exposure_rows_deleted": 1, "remote_tunnels_deleted": 2}
+        assert deleted_ids == ["tun-orphan", "tun-panel"]
         async with UnitOfWork() as uow:
             repo = SQLServerExposureRepository(uow.session)
             assert await repo.get("deleted-server-orphan-999") is None

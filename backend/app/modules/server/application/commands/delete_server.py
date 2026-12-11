@@ -429,7 +429,6 @@ async def _teardown_server_exposures(server_id: str) -> None:
         from app.modules.exposure.application.commands import (
             _exposure_supervisor_key,
             _extract_target_external_port,
-            _panel_encryption,
         )
         from app.modules.exposure.domain.value_objects import ExposureMethod
         from app.modules.exposure.infrastructure.cloudflared import (
@@ -440,7 +439,6 @@ async def _teardown_server_exposures(server_id: str) -> None:
             ServerExposureModel,
             ServerExposureTargetModel,
         )
-        from app.modules.exposure.infrastructure.playit_api import PlayitApiClient
         from app.modules.exposure.infrastructure.repository import SQLHostAgentRepository
         from app.modules.exposure.infrastructure.upnp import AsyncUPnPService
 
@@ -523,48 +521,52 @@ async def _teardown_server_exposures(server_id: str) -> None:
                                 exc,
                             )
 
-            if (
-                method == ExposureMethod.PLAYIT.value
-                and agent.is_claimed
-                and agent.secret_ciphertext
-            ):
-                try:
-                    secret_bytes = _panel_encryption().decrypt(agent.secret_ciphertext)
-                    secret_hex = secret_bytes.decode("utf-8")
-                    api_client = PlayitApiClient()
-                    for target in exp_targets:
-                        tid = getattr(target, "playit_tunnel_id", None)
-                        if not tid:
-                            continue
-                        try:
-                            deleted = await asyncio.wait_for(
-                                api_client.delete_tunnel(secret_hex, str(tid)),
-                                timeout=PLAYIT_TEARDOWN_TIMEOUT_SECONDS,
-                            )
-                        except Exception as exc:
-                            # Continue with remaining targets; any tunnel
-                            # left behind is swept by orphan reconciliation.
-                            logger.warning(
-                                "Playit tunnel %s cleanup timed out/failed during "
-                                "server %s delete: %s",
-                                tid,
-                                server_id,
-                                exc,
-                            )
-                            continue
-                        if not deleted:
-                            logger.warning(
-                                "Playit tunnel %s was not deleted during server %s "
-                                "delete; orphan reconciliation will retry it",
-                                tid,
-                                server_id,
-                            )
-                except Exception as exc:
-                    logger.warning(
-                        "Playit tunnel cleanup failed during server %s delete: %s",
-                        server_id,
-                        exc,
-                    )
+            if agent.is_claimed and agent.secret_ciphertext:
+                # Delete by owner name across allocated + pending inventory
+                # (not only by stored tunnel id), for every method: a tunnel
+                # leaked by an earlier method switch must not outlive the
+                # server either. Failures fall back to the orphan sweep.
+                from app.modules.exposure.application.commands import (
+                    _delete_owned_playit_route,
+                    _panel_encryption,
+                )
+                from app.modules.exposure.infrastructure.playit_api import PlayitApiClient
+
+                secret_hex = _panel_encryption().decrypt(agent.secret_ciphertext).decode("utf-8")
+                api_client = PlayitApiClient()
+                for target in exp_targets:
+                    target_id_value = getattr(target, "id", None)
+                    if not target_id_value:
+                        continue
+                    owner_name = f"{IDENTITY.temp_prefix_new}route-{target_id_value}"
+                    tid = getattr(target, "playit_tunnel_id", None)
+                    try:
+                        deleted = await asyncio.wait_for(
+                            _delete_owned_playit_route(
+                                agent,
+                                owner=owner_name,
+                                tunnel_id=str(tid) if tid else None,
+                                client=api_client,
+                                secret=secret_hex,
+                            ),
+                            timeout=PLAYIT_TEARDOWN_TIMEOUT_SECONDS,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Playit tunnel cleanup for target %s timed out/failed during "
+                            "server %s delete: %s",
+                            target_id_value,
+                            server_id,
+                            exc,
+                        )
+                        continue
+                    if not deleted:
+                        logger.warning(
+                            "Playit tunnel for target %s was not deleted during server %s "
+                            "delete; orphan reconciliation will retry it",
+                            target_id_value,
+                            server_id,
+                        )
 
         logger.debug("Finished exposure teardown pass for server %s", server_id)
     except Exception as exc:

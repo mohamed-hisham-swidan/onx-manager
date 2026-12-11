@@ -156,6 +156,14 @@ class DeleteBranchHandler(CommandHandler[DeleteBranchCommand]):
                 },
             )
 
+        # Detach this branch's remote exposure routes before any rows are
+        # removed, whether or not a branch runtime is currently active.
+        # An unconfirmed remote removal aborts the delete (retryable) so
+        # the exposure row is never discarded with a live tunnel behind it.
+        from app.modules.exposure.application.commands import teardown_branch_exposure
+
+        await teardown_branch_exposure(command.server_id, command.name)
+
         if (
             branch is not None
             and branch.active_runtime_id
@@ -208,6 +216,24 @@ class DeleteBranchHandler(CommandHandler[DeleteBranchCommand]):
                 )
             )
         )
+        # Remove the branch-scoped exposure row (routes already detached
+        # above) before the branch row itself is deleted.
+        from app.core.persistence.unit_of_work import UnitOfWork as _ExposureUnitOfWork
+        from app.modules.exposure.infrastructure.repository import (
+            SQLServerExposureRepository as _ExposureRepository,
+        )
+
+        async with _ExposureUnitOfWork() as _exp_uow:
+            _branch_exposure = await _ExposureRepository(_exp_uow.session).get(
+                command.server_id, branch_name=command.name
+            )
+            if _branch_exposure is not None:
+                _branch_exposure.mark_deleted()
+                await _ExposureRepository(_exp_uow.session).delete(_branch_exposure)
+                for _event in _branch_exposure.collect_events():
+                    _exp_uow.add_event(_event)
+                await _exp_uow.commit()
+
         if branch is not None:
             deleted = await versioning_repo.delete_branch(branch.id)
             if not deleted and git_info is None:

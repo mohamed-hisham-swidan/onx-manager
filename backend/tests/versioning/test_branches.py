@@ -2734,6 +2734,115 @@ class TestGitBranchCommandsAndActiveGuards:
         await cb.send(CreateBranchCommand(server_id=sid, name="dev-wt2"))
         assert (await cb.send(DeleteBranchCommand(server_id=sid, name="dev-wt2"))).success is True
 
+    @POSIX_ONLY
+    @pytest.mark.asyncio
+    async def test_delete_stopped_branch_tears_down_exposure_and_removes_row(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from app.core.persistence.unit_of_work import UnitOfWork
+        from app.modules.exposure.application.commands import _panel_encryption
+        from app.modules.exposure.domain.aggregate import (
+            ServerExposure,
+            ServerExposureTarget,
+        )
+        from app.modules.exposure.domain.value_objects import (
+            DesiredState as ExposureDesiredState,
+        )
+        from app.modules.exposure.domain.value_objects import (
+            ExposureMethod,
+            ExposureStatus,
+        )
+        from app.modules.exposure.infrastructure.playit_api import (
+            PlayitRundataDto,
+            PlayitTunnelDto,
+        )
+        from app.modules.exposure.infrastructure.repository import (
+            SQLHostAgentRepository,
+            SQLServerExposureRepository,
+        )
+
+        _configure_host_env(tmp_path, monkeypatch)
+        cb, _, _ = _fresh_buses()
+        sid = "srv-branch-exp"
+        root = tmp_path / "servers" / sid
+        await self._seed_git_server(sid, root)
+        assert (await cb.send(CreateBranchCommand(server_id=sid, name="dev-exp"))).success is True
+
+        async with UnitOfWork() as uow:
+            agent_repo = SQLHostAgentRepository(uow.session)
+            agent = await agent_repo.get()
+            agent.store_secret(_panel_encryption().encrypt(b"valid-agent-secret"))
+            await agent_repo.save(agent)
+            await SQLServerExposureRepository(uow.session).save(
+                ServerExposure(
+                    server_id=sid,
+                    method=ExposureMethod.PLAYIT,
+                    id="exp-branch",
+                    branch_name="dev-exp",
+                    desired_state=ExposureDesiredState.ENABLED,
+                    targets=[
+                        ServerExposureTarget(
+                            id="tid-branch",
+                            exposure_id="exp-branch",
+                            local_port=25565,
+                            status=ExposureStatus.ACTIVE,
+                            public_address="branch.tun.ply.gg",
+                            playit_tunnel_id="tun-branch",
+                        )
+                    ],
+                )
+            )
+            await uow.commit()
+
+        live = [
+            PlayitTunnelDto(
+                id="tun-branch",
+                name="onx-route-tid-branch",
+                display_address="branch.tun.ply.gg",
+                port_type="tcp",
+                local_ip="127.0.0.1",
+                local_port=25565,
+                agent_id="a",
+            )
+        ]
+        deleted: list[str] = []
+
+        async def _rundata(_secret: str) -> PlayitRundataDto:
+            return PlayitRundataDto("a", "s", "ready", list(live))
+
+        async def _delete(_secret: str, tunnel_id: str) -> bool:
+            deleted.append(tunnel_id)
+            live[:] = [t for t in live if t.id != tunnel_id]
+            return True
+
+        with (
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=_rundata),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(side_effect=_delete),
+            ),
+        ):
+            res = await DeleteBranchHandler().handle(
+                DeleteBranchCommand(server_id=sid, name="dev-exp")
+            )
+
+        assert res.success is True
+        assert deleted == ["tun-branch"]
+        async with UnitOfWork() as uow:
+            assert (
+                await SQLServerExposureRepository(uow.session).get(sid, branch_name="dev-exp")
+                is None
+            )
+        async with database.session_factory() as session:
+            assert (
+                await SQLVersioningRepository(session).get_branch_by_name(sid, "dev-exp") is None
+            )
+
 
 class TestVersionControlCommandsQueriesAndProtection:
     @pytest.mark.asyncio

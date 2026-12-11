@@ -172,3 +172,147 @@ async def test_orphan_reconciliation_releases_db_before_network(tmp_path: Path, 
         live = await repo.get("srv-live")
         assert live is not None
         assert live.targets[0].playit_tunnel_id == "tun-live"
+
+
+class _BroadSweepApiClient:
+    """Fake playit API serving allocated + pending tunnels for one agent."""
+
+    def __init__(self) -> None:
+        self.deleted_ids: list[str] = []
+
+    async def get_rundata(self, _secret: str) -> PlayitRundataDto:
+        def _tun(tid: str, name: str, port: int, proto: str = "tcp", agent: str = "agent-1"):
+            return PlayitTunnelDto(
+                id=tid,
+                name=name,
+                display_address=f"{tid}.tun.ply.gg",
+                port_type=proto,
+                local_ip="127.0.0.1",
+                local_port=port,
+                agent_id=agent,
+            )
+
+        return PlayitRundataDto(
+            agent_id="agent-1",
+            agent_type="self-managed",
+            account_status="ready",
+            tunnels=[
+                _tun("tun-live", "onx-route-live-target-1", 25565),
+                _tun("tun-dis", "onx-route-dis-target", 25566),
+                _tun("tun-sw", "onx-route-sw-target", 25567),
+                _tun("tun-legacy1", "onx-c11a55-java", 25568),
+                _tun("tun-mcs-java", "mcs-minecraft-java", 25569),
+                _tun("tun-mcs-bedrock", "mcs-minecraft-bedrock", 19132, proto="udp"),
+                _tun("tun-custom", "my-custom-tunnel", 25570),
+                _tun("tun-other", "onx-route-foreign-target", 25571, agent="other-agent"),
+            ],
+            pending=[
+                PlayitTunnelDto(
+                    id="tun-pend1",
+                    name="onx-route-gone-target",
+                    display_address="",
+                    port_type="tcp",
+                    local_ip="127.0.0.1",
+                    local_port=0,
+                    agent_id="agent-1",
+                    is_pending=True,
+                ),
+                PlayitTunnelDto(
+                    id="tun-pend2",
+                    name="onx-6e0102-java",
+                    display_address="",
+                    port_type="tcp",
+                    local_ip="127.0.0.1",
+                    local_port=0,
+                    agent_id="agent-1",
+                    is_pending=True,
+                ),
+            ],
+        )
+
+    async def delete_tunnel(self, _secret: str, tunnel_id: str) -> bool:
+        self.deleted_ids.append(tunnel_id)
+        return True
+
+
+async def test_orphan_sweep_broadened_inventory_and_live_set(tmp_path: Path, caplog) -> None:
+    await seed_server("srv-live", "Live", tmp_path / "live", port=25565, status="running")
+    await seed_server("srv-disabled", "Off", tmp_path / "off", port=25566, status="stopped")
+    await seed_server("srv-switched", "Sw", tmp_path / "sw", port=25567, status="stopped")
+
+    async with UnitOfWork() as uow:
+        repo = SQLServerExposureRepository(uow.session)
+        await repo.save(
+            ServerExposure(
+                server_id="srv-live",
+                method=ExposureMethod.PLAYIT,
+                id="exp-live",
+                desired_state=DesiredState.ENABLED,
+                targets=[
+                    ServerExposureTarget(
+                        id="live-target-1",
+                        exposure_id="exp-live",
+                        local_port=25565,
+                        status=ExposureStatus.ACTIVE,
+                        playit_tunnel_id="tun-live",
+                    )
+                ],
+            )
+        )
+        await repo.save(
+            ServerExposure(
+                server_id="srv-disabled",
+                method=ExposureMethod.PLAYIT,
+                id="exp-disabled",
+                desired_state=DesiredState.DISABLED,
+                targets=[
+                    ServerExposureTarget(
+                        id="dis-target",
+                        exposure_id="exp-disabled",
+                        local_port=25566,
+                        status=ExposureStatus.DISABLED,
+                        playit_tunnel_id="tun-dis",
+                    )
+                ],
+            )
+        )
+        await repo.save(
+            ServerExposure(
+                server_id="srv-switched",
+                method=ExposureMethod.PORT_FORWARD,
+                id="exp-switched",
+                desired_state=DesiredState.ENABLED,
+                targets=[
+                    ServerExposureTarget(
+                        id="sw-target",
+                        exposure_id="exp-switched",
+                        local_port=25567,
+                        status=ExposureStatus.ACTIVE,
+                        playit_tunnel_id="tun-sw",
+                    )
+                ],
+            )
+        )
+        await uow.commit()
+
+    client = _BroadSweepApiClient()
+    with caplog.at_level(logging.WARNING):
+        counts = await reconcile_orphan_playit_tunnels(
+            secret_hex="valid-agent-secret", api_client=client  # type: ignore[arg-type]
+        )
+
+    assert "database is locked" not in caplog.text
+    assert counts["remote_tunnels_deleted"] == 7
+    assert counts["exposure_rows_deleted"] == 0
+    # Disabled-exposure, switched-method, legacy, MCS and pending orphans are
+    # swept; the live ENABLED tunnel, the custom tunnel, and the other
+    # agent's tunnel are preserved.
+    assert client.deleted_ids == [
+        "tun-dis",
+        "tun-sw",
+        "tun-legacy1",
+        "tun-mcs-java",
+        "tun-mcs-bedrock",
+        "tun-pend1",
+        "tun-pend2",
+    ]

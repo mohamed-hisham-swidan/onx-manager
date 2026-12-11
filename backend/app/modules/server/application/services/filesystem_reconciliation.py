@@ -1040,6 +1040,23 @@ class FilesystemReconciliationService:
                         e,
                     )
 
+                # Remove remote exposure routes before any exposure rows are
+                # deleted, so vanishing servers cannot leak provider tunnels.
+                # Failures are logged and swallowed: local deletion proceeds
+                # and the orphan sweep retries the remote cleanup.
+                try:
+                    from app.modules.exposure.application.commands import (
+                        teardown_server_routes,
+                    )
+
+                    await teardown_server_routes(sid)
+                except Exception as exc:
+                    logger.warning(
+                        "Exposure teardown for vanished server %s incomplete (continuing): %s",
+                        sid,
+                        exc,
+                    )
+
                 server.mark_deleted()
                 with contextlib.suppress(Exception):
                     from app.modules.server.application.commands.delete_server import (

@@ -1129,6 +1129,36 @@ class TestReconciliationAndAdoptHeal:
         assert os.path.isabs(s_adv.deployment.root_path)
         assert s_adv.deployment.location_type == LocationType.DOCKER
 
+    async def test_handle_delete_tears_down_exposures_before_repo_delete(
+        self, tmp_path: Path
+    ) -> None:
+        sid = "c6666666666666666666666666666666"
+        gone = _make_server(
+            sid, ServerStatus.STOPPED, name="gone-teardown", root_path=tmp_path / "gone-teardown"
+        )
+        order: list[str] = []
+
+        async def _fake_delete(server_id) -> None:  # type: ignore[no-untyped-def]
+            order.append(f"repo-delete:{server_id}")
+
+        repo = MagicMock(delete=AsyncMock(side_effect=_fake_delete))
+        res = ReconciliationResult()
+        with patch(
+            "app.modules.exposure.application.commands.teardown_server_routes",
+            new_callable=AsyncMock,
+        ) as mock_teardown:
+
+            async def _record_teardown(server_id: str) -> None:
+                order.append(f"teardown:{server_id}")
+
+            mock_teardown.side_effect = _record_teardown
+            await FilesystemReconciliationService(repo=repo)._handle_delete(
+                PlanAction(action=ActionType.DELETE, db_server=gone), res
+            )
+
+        mock_teardown.assert_awaited_once_with(sid)
+        assert order == [f"teardown:{sid}", f"repo-delete:{gone.id}"]
+
 
 # ---------------------------------------------------------------------------
 # Runtime reconciliation, orphan cleanup scoping & grace window

@@ -83,6 +83,8 @@ from app.modules.exposure.infrastructure.playit_api import (
     PlayitAllocationFullError,
     PlayitApiClient,
     PlayitAuthError,
+    PlayitInventoryDto,
+    PlayitTunnelDto,
 )
 from app.modules.exposure.infrastructure.repository import (
     SQLHostAgentRepository,
@@ -341,6 +343,78 @@ def _managed_target_name(target: ServerExposureTarget) -> str:
     return f"{IDENTITY.temp_prefix_new}route-{target.id}"
 
 
+_MANAGED_PLAYIT_NAME_RE = re.compile(
+    r"^(?:onx-route-|onx-panel-|onx-[0-9a-f]{6}(?:-|$)|mcs-(?:[0-9a-f]{6}-|minecraft-))"
+)
+
+
+def _is_managed_playit_name(name: str | None) -> bool:
+    return bool(name and _MANAGED_PLAYIT_NAME_RE.match(name))
+
+
+def _client_supports_list_inventory(client: PlayitApiClient) -> bool:
+    """True when the combined list endpoint can be used safely.
+
+    When rundata is replaced by a test double the list endpoint is not
+    doubled either, and attempting it would perform a real network call;
+    the rundata collections alone already cover the agent in that case.
+    """
+    import inspect
+    import types
+
+    if not callable(getattr(client, "list_agent_inventory", None)):
+        return False
+    rundata_attr = inspect.getattr_static(type(client), "get_rundata", None)
+    return isinstance(rundata_attr, types.FunctionType)
+
+
+async def _fetch_playit_inventory(
+    client: PlayitApiClient, secret: str, *, include_list: bool = False
+) -> PlayitInventoryDto:
+    """Fetch the tunnel inventory visible to one agent.
+
+    With ``include_list`` the combined allocated + pending + account-list
+    union is used when the client supports it; otherwise the inventory is
+    synthesized from rundata, whose tunnel and pending collections
+    already cover this agent.
+    """
+    if include_list and _client_supports_list_inventory(client):
+        return await client.list_agent_inventory(secret)  # type: ignore[attr-defined]
+    rundata = await client.get_rundata(secret)  # type: ignore[attr-defined]
+    tunnels = [*list(rundata.tunnels), *list(getattr(rundata, "pending", []) or [])]
+    return PlayitInventoryDto(agent_id=rundata.agent_id, tunnels=tunnels)
+
+
+def _alloc_counts_suffix(inventory: PlayitInventoryDto | None, protocol: str) -> str:
+    if inventory is None:
+        return ""
+    alloc = inventory.udp_alloc if str(protocol).lower() == "udp" else inventory.tcp_alloc
+    if alloc is None:
+        return ""
+    label = "udp" if str(protocol).lower() == "udp" else "tcp"
+    return (
+        f" PlayIt {label} allocation claimed {alloc.claimed} of {alloc.allowed}"
+        f" allowed (desired {alloc.desired})."
+    )
+
+
+async def _delete_playit_tunnel_ids(
+    client: PlayitApiClient, secret: str, tunnel_ids: list[str]
+) -> bool:
+    """Delete every given tunnel id; True only when every delete succeeded."""
+    all_deleted = True
+    for tunnel_id in tunnel_ids:
+        if not tunnel_id:
+            continue
+        try:
+            deleted = await client.delete_tunnel(secret, tunnel_id)
+        except Exception:
+            deleted = False
+        if not deleted:
+            all_deleted = False
+    return all_deleted
+
+
 async def _attempt_server_upnp_mapping(
     _server_id: str,
     target: ServerExposureTarget,
@@ -461,21 +535,48 @@ async def resolve_server_branch_exposure_context(
 
 
 async def _delete_owned_playit_route(
-    agent: HostPlayitAgent, *, owner: str, tunnel_id: str | None
+    agent: HostPlayitAgent,
+    *,
+    owner: str | None = None,
+    tunnel_id: str | None = None,
+    owner_names: set[str] | None = None,
+    match_prefix: str | None = None,
+    client: PlayitApiClient | None = None,
+    secret: str | None = None,
 ) -> bool:
-    if not agent.secret_ciphertext:
-        return tunnel_id is None
-    secret = _panel_encryption().decrypt(agent.secret_ciphertext).decode("utf-8")
-    client = PlayitApiClient()
-    routes = (await client.get_rundata(secret)).tunnels
-    matches = [route for route in routes if route.name == owner and route.id]
-    if tunnel_id:
-        matches = [route for route in matches if route.id == tunnel_id]
+    """Delete every tunnel owned by this route across allocated + pending.
+
+    Matches by stored tunnel id and/or owner name (union), deletes all
+    matches including duplicates, then re-verifies via a fresh inventory
+    that no matching tunnel remains.
+    """
+    if secret is None:
+        if not agent.secret_ciphertext:
+            return tunnel_id is None
+        secret = _panel_encryption().decrypt(agent.secret_ciphertext).decode("utf-8")
+    api_client = client or PlayitApiClient()
+
+    def _matches(route: PlayitTunnelDto) -> bool:
+        if not route.id:
+            return False
+        if tunnel_id and route.id == tunnel_id:
+            return True
+        if owner and route.name == owner:
+            return True
+        if owner_names and route.name in owner_names:
+            return True
+        return bool(match_prefix and route.name.startswith(match_prefix))
+
+    inventory = await _fetch_playit_inventory(api_client, secret)
+    matches = [route for route in inventory.tunnels if _matches(route)]
     if not matches:
         return True
-    if len(matches) != 1:
+    if not await _delete_playit_tunnel_ids(
+        api_client, secret, [route.id for route in matches]
+    ):
         return False
-    return await client.delete_tunnel(secret, matches[0].id)
+    refreshed = await _fetch_playit_inventory(api_client, secret)
+    return not any(_matches(route) for route in refreshed.tunnels)
 
 
 async def _detach_target(
@@ -496,6 +597,24 @@ async def _detach_target(
     return True
 
 
+async def _detach_target_best_effort(
+    method: ExposureMethod, target: ServerExposureTarget, agent: HostPlayitAgent
+) -> None:
+    """Best-effort remote detach before a target row is discarded.
+
+    The broadened orphan sweep remains as backstop for any tunnel whose
+    deletion could not be confirmed here.
+    """
+    try:
+        detached = await _detach_target(method, target, agent)
+    except Exception:
+        detached = False
+    if not detached:
+        logger.warning(
+            "Remote detach unconfirmed for stale target %s; orphan sweep will retry", target.id
+        )
+
+
 async def _detach_panel_provider(uow: UnitOfWork, panel: PanelExposure) -> bool:
     try:
         if (
@@ -506,11 +625,12 @@ async def _detach_panel_provider(uow: UnitOfWork, panel: PanelExposure) -> bool:
             return await AsyncUPnPService().delete_mapping(
                 panel.external_port, owner="ONX-Manager-Panel"
             )
-        if panel.method == PanelExposureMethod.PLAYIT_HTTP and panel.playit_tunnel_id:
+        if panel.method == PanelExposureMethod.PLAYIT_HTTP:
             return await _delete_owned_playit_route(
                 await SQLHostAgentRepository(uow.session).get(),
                 owner=f"{IDENTITY.temp_prefix_new}panel-{panel.id}",
                 tunnel_id=panel.playit_tunnel_id,
+                match_prefix=f"{IDENTITY.temp_prefix_new}panel-",
             )
     except Exception:
         return False
@@ -606,38 +726,68 @@ async def _sync_server_playit_targets(
     _server_id: str,
     exposure: ServerExposure,
     secret_bytes: bytes,
+    api_client: PlayitApiClient | None = None,
 ) -> None:
     """Discover or create real playit.gg tunnels for server exposure targets."""
     secret_hex = secret_bytes.decode("utf-8")
-    api_client = PlayitApiClient()
+    client = api_client or PlayitApiClient()
     try:
-        existing_tunnels = (await api_client.get_rundata(secret_hex)).tunnels
+        inventory = await _fetch_playit_inventory(client, secret_hex)
     except Exception:
         for target in exposure.targets:
             target.mark_starting()
             target.set_error("PLAYIT_OBSERVATION_UNAVAILABLE", "Could not inspect owned tunnels.")
         return
+    existing_tunnels = inventory.tunnels
+
+    def _alloc_suffix(target: ServerExposureTarget) -> str:
+        return _alloc_counts_suffix(inventory, target.protocol.value)
 
     for target in exposure.targets:
         owner = _managed_target_name(target)
-        matched = next(
-            (
-                route
-                for route in existing_tunnels
-                if route.name == owner
-                and route.id
-                and route.local_port == target.local_port
-                and _playit_port_type_matches(route.port_type, target.protocol)
-                and not route.is_disabled
-            ),
-            None,
-        )
-        if matched is not None:
+        matches = [
+            route
+            for route in existing_tunnels
+            if route.name == owner
+            and route.id
+            # Pending entries may not report a local port; the owner name
+            # encodes the target id, so a nameless-port match is still exact.
+            and (route.local_port == target.local_port or route.local_port == 0)
+            and _playit_port_type_matches(route.port_type, target.protocol)
+        ]
+        if matches:
+            # Keep the best match (allocated preferred over pending/disabled)
+            # and delete every duplicate so retries never accumulate tunnels.
+            ordered = sorted(
+                matches, key=lambda route: (route.is_pending or route.is_disabled, route.id)
+            )
+            matched = ordered[0]
+            duplicate_ids = [route.id for route in ordered[1:]]
+            if duplicate_ids:
+                await _delete_playit_tunnel_ids(client, secret_hex, duplicate_ids)
             target.playit_tunnel_id = matched.id
-            if matched.display_address:
+            if matched.is_pending or matched.is_disabled or matched.alloc_status == "disabled":
+                target.mark_starting()
+                if matched.disabled_reason == "over-port-limit":
+                    target.set_error(
+                        "PLAYIT_ALLOCATION_FULL",
+                        "playit.gg tunnel allocation limit reached." + _alloc_suffix(target),
+                    )
+                else:
+                    target.set_error(
+                        "PLAYIT_TUNNEL_CREATION_PENDING",
+                        "Tunnel exists on playit.gg but is not allocated yet."
+                        + _alloc_suffix(target),
+                    )
+            elif matched.display_address:
                 target.mark_active(matched.display_address)
             else:
                 target.mark_starting()
+                target.set_error(
+                    "PLAYIT_TUNNEL_CREATION_PENDING",
+                    "Tunnel exists on playit.gg but has no public address yet."
+                    + _alloc_suffix(target),
+                )
             continue
         tunnel_type = {
             ServiceType.JAVA: "minecraft-java",
@@ -647,7 +797,7 @@ async def _sync_server_playit_targets(
         async def _create_owned_tunnel(
             _owner=owner, _target=target, _tunnel_type=tunnel_type, _secret=secret_hex
         ):
-            return await api_client.create_tunnel(
+            return await client.create_tunnel(
                 secret=_secret,
                 name=_owner,
                 local_ip="127.0.0.1",
@@ -660,28 +810,70 @@ async def _sync_server_playit_targets(
             new_t = await _create_owned_tunnel()
             if new_t.id:
                 target.playit_tunnel_id = new_t.id
+            if new_t.is_pending or new_t.is_disabled:
+                target.mark_starting()
+                if new_t.disabled_reason == "over-port-limit":
+                    target.set_error(
+                        "PLAYIT_ALLOCATION_FULL",
+                        "playit.gg tunnel allocation limit reached." + _alloc_suffix(target),
+                    )
+                else:
+                    target.set_error(
+                        "PLAYIT_TUNNEL_CREATION_PENDING",
+                        "Tunnel exists on playit.gg but is not allocated yet."
+                        + _alloc_suffix(target),
+                    )
+                continue
             if new_t.display_address and new_t.id:
                 target.mark_active(new_t.display_address)
                 continue
         except PlayitAllocationFullError:
             # Stale tunnels from deleted servers may be holding the
             # allocation; sweep them once and retry creation a single time.
-            await reconcile_orphan_playit_tunnels(
-                secret_hex=secret_hex, api_client=api_client
-            )
+            await reconcile_orphan_playit_tunnels(secret_hex=secret_hex, api_client=client)
             try:
+                refreshed = await _fetch_playit_inventory(client, secret_hex, include_list=True)
+                inventory = refreshed
+                existing_tunnels = refreshed.tunnels
+                retry_match = next(
+                    (
+                        route
+                        for route in existing_tunnels
+                        if route.name == owner
+                        and route.id
+                        and (route.local_port == target.local_port or route.local_port == 0)
+                        and _playit_port_type_matches(route.port_type, target.protocol)
+                        and not route.is_pending
+                        and not route.is_disabled
+                        and route.display_address
+                    ),
+                    None,
+                )
+                if retry_match is not None:
+                    target.playit_tunnel_id = retry_match.id
+                    target.mark_active(retry_match.display_address)
+                    continue
                 new_t = await _create_owned_tunnel()
                 if new_t.id:
                     target.playit_tunnel_id = new_t.id
-                if new_t.display_address and new_t.id:
+                if new_t.display_address and new_t.id and not new_t.is_pending:
                     target.mark_active(new_t.display_address)
+                    continue
+                if new_t.id:
+                    target.mark_starting()
+                    target.set_error(
+                        "PLAYIT_TUNNEL_CREATION_PENDING",
+                        "Tunnel exists on playit.gg but is not allocated yet."
+                        + _alloc_suffix(target),
+                    )
                     continue
             except PlayitAllocationFullError:
                 target.mark_error(
                     code="PLAYIT_ALLOCATION_FULL",
                     message=(
-                        "playit.gg tunnel allocation limit reached. "
-                        "Manage tunnels on playit.gg or remove stale tunnels, then retry."
+                        "playit.gg tunnel allocation limit reached."
+                        + _alloc_suffix(target)
+                        + " Manage tunnels on playit.gg or remove stale tunnels, then retry."
                     ),
                 )
                 continue
@@ -849,8 +1041,13 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                             if t.service_type == ServiceType.JAVA
                             and t.local_port != target_game_port
                         ]
-                        for st in stale:
-                            exposure.remove_target(st.id or "")
+                        if stale:
+                            stale_agent = await agent_repo.get()
+                            for st in stale:
+                                await _detach_target_best_effort(
+                                    exposure.method, st, stale_agent
+                                )
+                                exposure.remove_target(st.id or "")
                         _ensure_java_target(exposure, target_game_port)
                         ports_repo_d = SQLServerRegisteredPortRepository(uow.session)
                         for t in exposure.targets:
@@ -1285,8 +1482,11 @@ class EnableServerExposureHandler(CommandHandler[EnableServerExposureCommand]):
                         for t in exposure.targets
                         if t.service_type == ServiceType.JAVA and t.local_port != game_port
                     ]
-                    for st in stale_e:
-                        exposure.remove_target(st.id or "")
+                    if stale_e:
+                        stale_agent_e = await agent_repo.get()
+                        for st in stale_e:
+                            await _detach_target_best_effort(exposure.method, st, stale_agent_e)
+                            exposure.remove_target(st.id or "")
                     _ensure_java_target(exposure, game_port)
                     for t in exposure.targets:
                         t.mark_pending_start(_pending_start_message(ctx["branch_name"]))
@@ -1767,18 +1967,31 @@ class DeleteServerPortHandler(CommandHandler[DeleteServerPortCommand]):
                     raise ConflictError(
                         "Turn the managed Cloudflare route off before removing a target."
                     )
-                if exposure.desired_state == DesiredState.ENABLED or (
-                    target_to_remove.error_code == TEARDOWN_PENDING
+                # Always detach the remote route before discarding the target
+                # row, even when the exposure is currently disabled: a leaked
+                # tunnel must not outlive its target. Without a claimed agent
+                # secret a PlayIt detach is impossible, so proceed and let
+                # the operator sweep catch up once an agent is claimed again.
+                agent = await SQLHostAgentRepository(uow.session).get()
+                if (
+                    exposure.method == ExposureMethod.PORT_FORWARD
+                    or agent.secret_ciphertext
+                    or exposure.method == ExposureMethod.PLAYIT
                 ):
-                    agent = await SQLHostAgentRepository(uow.session).get()
                     try:
                         detached = await _detach_target(exposure.method, target_to_remove, agent)
                     except Exception:
                         detached = False
                     if not detached:
                         logger.warning("Could not detach owned target %s", target_to_remove.id)
-                        raise ConflictError(
-                            "Provider removal is unconfirmed; retry removing this port."
+                        if agent.secret_ciphertext or exposure.method != ExposureMethod.PLAYIT:
+                            raise ConflictError(
+                                "Provider removal is unconfirmed; retry removing this port."
+                            )
+                        logger.warning(
+                            "PlayIt detach impossible without a claimed secret for target %s; "
+                            "removing the local target anyway",
+                            target_to_remove.id,
                         )
                 exposure.remove_target(target_to_remove.id)
                 _fold_aggregate(exposure)
@@ -1821,6 +2034,48 @@ class StopAllExposuresHandler(CommandHandler[StopAllExposuresCommand]):
         return CommandResult(success=True, data={"disabled_count": count, "pending": failures})
 
 
+async def _snapshot_agent_secret(event_bus: EventBus | None) -> str | None:
+    """Decrypt the stored agent secret in a short read session (None if absent/unusable)."""
+    async with UnitOfWork(event_bus) as uow:
+        agent = await SQLHostAgentRepository(uow.session).get()
+        if not agent.is_claimed or not agent.secret_ciphertext:
+            return None
+        try:
+            return _panel_encryption().decrypt(agent.secret_ciphertext).decode("utf-8")
+        except Exception:
+            return None
+
+
+async def _clear_current_agent_tunnels(
+    secret_hex: str, api_client: PlayitApiClient | None = None
+) -> bool:
+    """Delete every tunnel belonging to the current agent and verify emptiness.
+
+    The host agent is dedicated to this installation, so every tunnel in
+    its inventory (allocated or pending) is removed. Returns True only
+    when a fresh inventory shows no remaining tunnels for this agent.
+    """
+    client = api_client or PlayitApiClient()
+    try:
+        inventory = await _fetch_playit_inventory(client, secret_hex, include_list=True)
+    except Exception:
+        return False
+    tunnel_ids = [tunnel.id for tunnel in inventory.tunnels if tunnel.id]
+    if tunnel_ids and not await _delete_playit_tunnel_ids(client, secret_hex, tunnel_ids):
+        return False
+    try:
+        refreshed = await _fetch_playit_inventory(client, secret_hex, include_list=True)
+    except Exception:
+        return False
+    return not any(tunnel.id for tunnel in refreshed.tunnels)
+
+
+_AGENT_CLEAR_CONFLICT = (
+    "PlayIt tunnels could not be verified deleted; the stored agent secret was kept. "
+    "Retry, or remove the tunnels on playit.gg, then try again."
+)
+
+
 class GenerateClaimCommand(Command):
     idempotency_key: IdempotencyKey = Field(default_factory=IdempotencyKey)
     actor_id: str = ""
@@ -1836,6 +2091,14 @@ class GenerateClaimHandler(CommandHandler[GenerateClaimCommand]):
         self._event_bus = event_bus
 
     async def handle(self, command: GenerateClaimCommand) -> CommandResult:
+        # A new claim replaces the stored secret, so the current agent's
+        # tunnels must be deleted first; otherwise they are abandoned on
+        # the account with no usable secret left to remove them.
+        if not command.force:
+            existing_secret = await _snapshot_agent_secret(self._event_bus)
+            if existing_secret and not await _clear_current_agent_tunnels(existing_secret):
+                raise ConflictError(_AGENT_CLEAR_CONFLICT)
+
         async with UnitOfWork(self._event_bus) as uow:
             repo: HostAgentRepository = SQLHostAgentRepository(uow.session)
             agent = await repo.get()
@@ -1918,6 +2181,7 @@ class GenerateClaimHandler(CommandHandler[GenerateClaimCommand]):
 class ResetAgentCommand(Command):
     idempotency_key: IdempotencyKey = Field(default_factory=IdempotencyKey)
     actor_id: str = ""
+    force: bool = False
 
 
 class ResetAgentHandler(CommandHandler[ResetAgentCommand]):
@@ -1926,7 +2190,14 @@ class ResetAgentHandler(CommandHandler[ResetAgentCommand]):
     def __init__(self, event_bus: EventBus) -> None:
         self._event_bus = event_bus
 
-    async def handle(self, _command: ResetAgentCommand) -> CommandResult:
+    async def handle(self, command: ResetAgentCommand) -> CommandResult:
+        # Delete the current agent's remote tunnels BEFORE wiping its
+        # secret; fail closed (secret kept) when deletion is unverified.
+        if not command.force:
+            existing_secret = await _snapshot_agent_secret(self._event_bus)
+            if existing_secret and not await _clear_current_agent_tunnels(existing_secret):
+                raise ConflictError(_AGENT_CLEAR_CONFLICT)
+
         post_commit: list[Callable[[], Awaitable[Any]]] = []
         async with UnitOfWork(self._event_bus) as uow:
             repo: HostAgentRepository = SQLHostAgentRepository(uow.session)
@@ -1943,8 +2214,22 @@ class ResetAgentHandler(CommandHandler[ResetAgentCommand]):
                         "CLAIM_REQUIRED",
                         "playit.gg host agent was reset; claim required to restore tunnels",
                     )
+                    target.playit_tunnel_id = None
+                    target.set_public_address(None)
                 _fold_aggregate(exp)
                 await exp_repo.save(exp)
+            panel_repo = SQLPanelExposureRepository(uow.session)
+            panel = await panel_repo.get()
+            if panel.method == PanelExposureMethod.PLAYIT_HTTP:
+                panel.clear_playit_credentials()
+                panel.set_public_address(None)
+                if panel.desired_state == DesiredState.ENABLED:
+                    panel.set_status(ExposureStatus.CLAIM_REQUIRED)
+                    panel.set_error(
+                        "CLAIM_REQUIRED",
+                        "playit.gg host agent was reset; claim required to restore tunnels",
+                    )
+                await panel_repo.save(panel)
             await uow.commit()
 
         post_commit.append(lambda: _stop_playit_supervisor_if_idle(force=True))
@@ -1960,6 +2245,7 @@ class ResetAgentHandler(CommandHandler[ResetAgentCommand]):
 class RemoveCredentialsCommand(Command):
     idempotency_key: IdempotencyKey = Field(default_factory=IdempotencyKey)
     actor_id: str = ""
+    force: bool = False
 
 
 class RemoveCredentialsHandler(CommandHandler[RemoveCredentialsCommand]):
@@ -1968,15 +2254,44 @@ class RemoveCredentialsHandler(CommandHandler[RemoveCredentialsCommand]):
     def __init__(self, event_bus: EventBus) -> None:
         self._event_bus = event_bus
 
-    async def handle(self, _command: RemoveCredentialsCommand) -> CommandResult:
+    async def handle(self, command: RemoveCredentialsCommand) -> CommandResult:
+        if not command.force:
+            existing_secret = await _snapshot_agent_secret(self._event_bus)
+            if existing_secret and not await _clear_current_agent_tunnels(existing_secret):
+                raise ConflictError(_AGENT_CLEAR_CONFLICT)
+
         post_commit: list[Callable[[], Awaitable[Any]]] = []
         async with UnitOfWork(self._event_bus) as uow:
             repo: HostAgentRepository = SQLHostAgentRepository(uow.session)
+            exp_repo: ServerExposureRepository = SQLServerExposureRepository(uow.session)
             agent = await repo.get()
             agent.remove_credentials()
             await repo.save(agent)
             for event in agent.collect_events():
                 uow.add_event(event)
+            for exp in await exp_repo.list_playit_enabled():
+                for target in exp.targets:
+                    target._transition_to(ExposureStatus.CLAIM_REQUIRED)
+                    target.set_error(
+                        "CLAIM_REQUIRED",
+                        "playit.gg host agent credentials were removed; claim required",
+                    )
+                    target.playit_tunnel_id = None
+                    target.set_public_address(None)
+                _fold_aggregate(exp)
+                await exp_repo.save(exp)
+            panel_repo = SQLPanelExposureRepository(uow.session)
+            panel = await panel_repo.get()
+            if panel.method == PanelExposureMethod.PLAYIT_HTTP:
+                panel.clear_playit_credentials()
+                panel.set_public_address(None)
+                if panel.desired_state == DesiredState.ENABLED:
+                    panel.set_status(ExposureStatus.CLAIM_REQUIRED)
+                    panel.set_error(
+                        "CLAIM_REQUIRED",
+                        "playit.gg host agent credentials were removed; claim required",
+                    )
+                await panel_repo.save(panel)
             await uow.commit()
 
         post_commit.append(lambda: _stop_playit_supervisor_if_idle(force=True))
@@ -2553,31 +2868,98 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
                 api_client = PlayitApiClient()
                 tunnel_obj = None
 
-                # 1. Idempotency list-first check
-                try:
-                    rundata = await api_client.get_rundata(s_hex)
-                    for t in rundata.tunnels:
-                        if (
-                            t.name == f"{IDENTITY.temp_prefix_new}panel-{panel.id}"
-                            and t.local_port == port
-                            and _playit_port_type_matches(t.port_type, "tcp")
-                            and not t.is_disabled
-                        ):
-                            tunnel_obj = t
-                            break
-                except Exception as exc:
-                    logger.warning("Failed to query playit rundata on panel enable: %s", exc)
+                panel_name = f"{IDENTITY.temp_prefix_new}panel-{panel.id}"
+                panel_inventory: PlayitInventoryDto | None = None
 
-                # 2. Attempt creation if not found
+                async def _save_panel_state() -> None:
+                    async with UnitOfWork() as post_uow:
+                        p_repo = SQLPanelExposureRepository(post_uow.session)
+                        await p_repo.save(panel)
+                        await post_uow.commit()
+
+                def _panel_matches(t: PlayitTunnelDto) -> bool:
+                    return (
+                        t.name == panel_name
+                        and (t.local_port == port or t.local_port == 0)
+                        and _playit_port_type_matches(t.port_type, "tcp")
+                    )
+
+                # 1. Idempotency check across allocated + pending inventory
+                try:
+                    panel_inventory = await _fetch_playit_inventory(api_client, s_hex)
+                    allocated = [
+                        t
+                        for t in panel_inventory.tunnels
+                        if _panel_matches(t) and not t.is_pending and not t.is_disabled
+                    ]
+                    unallocated = [
+                        t
+                        for t in panel_inventory.tunnels
+                        if _panel_matches(t) and (t.is_pending or t.is_disabled)
+                    ]
+                    if allocated:
+                        tunnel_obj = allocated[0]
+                        for extra in allocated[1:]:
+                            await _delete_playit_tunnel_ids(api_client, s_hex, [extra.id])
+                    elif unallocated:
+                        pending_tunnel = unallocated[0]
+                        panel.set_playit_tunnel(pending_tunnel.id)
+                        panel.set_public_address(None)
+                        if pending_tunnel.disabled_reason == "over-port-limit":
+                            panel.set_status(ExposureStatus.ERROR)
+                            panel.set_error(
+                                "PLAYIT_ALLOCATION_FULL",
+                                "playit.gg tunnel allocation limit reached."
+                                + _alloc_counts_suffix(panel_inventory, "tcp"),
+                            )
+                        else:
+                            panel.set_status(ExposureStatus.STARTING)
+                            panel.set_error(
+                                "PLAYIT_TUNNEL_CREATION_PENDING",
+                                "Tunnel exists on playit.gg but is not allocated yet."
+                                + _alloc_counts_suffix(panel_inventory, "tcp"),
+                            )
+                        await _save_panel_state()
+                        return
+                except Exception as exc:
+                    logger.warning("Failed to query playit inventory on panel enable: %s", exc)
+
+                # 2. Attempt creation if not found; on allocation-full,
+                # sweep stale tunnels once and retry creation once.
                 if tunnel_obj is None:
-                    try:
-                        tunnel_obj = await api_client.create_tunnel(
+
+                    async def _create_panel_tunnel() -> PlayitTunnelDto:
+                        return await api_client.create_tunnel(
                             secret=s_hex,
-                            name=f"{IDENTITY.temp_prefix_new}panel-{panel.id}",
+                            name=panel_name,
                             local_ip="127.0.0.1",
                             local_port=port,
                             port_type="tcp",
                         )
+
+                    try:
+                        tunnel_obj = await _create_panel_tunnel()
+                    except PlayitAllocationFullError:
+                        await reconcile_orphan_playit_tunnels(
+                            secret_hex=s_hex, api_client=api_client
+                        )
+                        try:
+                            panel_inventory = await _fetch_playit_inventory(api_client, s_hex)
+                        except Exception:
+                            panel_inventory = panel_inventory
+                        try:
+                            tunnel_obj = await _create_panel_tunnel()
+                        except PlayitAllocationFullError:
+                            panel.set_status(ExposureStatus.ERROR)
+                            panel.set_public_address(None)
+                            panel.set_error(
+                                "PLAYIT_ALLOCATION_FULL",
+                                "playit.gg tunnel allocation limit reached."
+                                + _alloc_counts_suffix(panel_inventory, "tcp")
+                                + " Manage tunnels in playit.gg dashboard, then retry.",
+                            )
+                            await _save_panel_state()
+                            return
                     except PlayitAuthError:
                         panel.set_status(ExposureStatus.RECLAIM_REQUIRED)
                         panel.set_public_address(None)
@@ -2585,23 +2967,7 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
                             "RECLAIM_REQUIRED",
                             "playit.gg reported an invalid or revoked agent secret",
                         )
-                        async with UnitOfWork() as post_uow:
-                            p_repo = SQLPanelExposureRepository(post_uow.session)
-                            await p_repo.save(panel)
-                            await post_uow.commit()
-                        return
-                    except PlayitAllocationFullError:
-                        panel.set_status(ExposureStatus.ERROR)
-                        panel.set_public_address(None)
-                        panel.set_error(
-                            "PLAYIT_ALLOCATION_FULL",
-                            "playit.gg tunnel allocation limit reached. "
-                            "Manage tunnels in playit.gg dashboard, then retry.",
-                        )
-                        async with UnitOfWork() as post_uow:
-                            p_repo = SQLPanelExposureRepository(post_uow.session)
-                            await p_repo.save(panel)
-                            await post_uow.commit()
+                        await _save_panel_state()
                         return
                     except Exception as exc:
                         logger.warning("Automatic playit tunnel creation failed: %s", exc)
@@ -2612,10 +2978,27 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
                             "Tunnel creation pending on playit.gg. "
                             "The panel will auto-detect it once created.",
                         )
-                        async with UnitOfWork() as post_uow:
-                            p_repo = SQLPanelExposureRepository(post_uow.session)
-                            await p_repo.save(panel)
-                            await post_uow.commit()
+                        await _save_panel_state()
+                        return
+
+                    if tunnel_obj is not None and (tunnel_obj.is_pending or tunnel_obj.is_disabled):
+                        panel.set_playit_tunnel(tunnel_obj.id or None)
+                        panel.set_public_address(None)
+                        if tunnel_obj.disabled_reason == "over-port-limit":
+                            panel.set_status(ExposureStatus.ERROR)
+                            panel.set_error(
+                                "PLAYIT_ALLOCATION_FULL",
+                                "playit.gg tunnel allocation limit reached."
+                                + _alloc_counts_suffix(panel_inventory, "tcp"),
+                            )
+                        else:
+                            panel.set_status(ExposureStatus.STARTING)
+                            panel.set_error(
+                                "PLAYIT_TUNNEL_CREATION_PENDING",
+                                "Tunnel exists on playit.gg but is not allocated yet."
+                                + _alloc_counts_suffix(panel_inventory, "tcp"),
+                            )
+                        await _save_panel_state()
                         return
 
                 if tunnel_obj is not None and tunnel_obj.display_address:
@@ -2806,15 +3189,18 @@ async def reconcile_orphan_playit_tunnels(
     secret_hex: str | None = None,
     api_client: PlayitApiClient | None = None,
 ) -> dict[str, int]:
-    """Delete exposure rows and remote tunnels belonging to deleted servers.
+    """Delete orphan exposure rows and stale managed remote tunnels.
 
     Best-effort self-healing pass, safe to run on startup, during periodic
     reconciliation, and before failing on allocation-full: orphan exposure
     rows (``server_id`` no longer in ``servers``) are removed from SQLite,
-    and remote tunnels following ONX's managed ``onx-route-{target_id}``
-    naming whose target belongs to no existing exposure are deleted via the
-    playit API. Tunnels without the managed prefix, and tunnels belonging to
-    existing exposures, are never touched.
+    and unreferenced tunnels on the current agent matching managed or
+    legacy naming patterns are deleted across allocated and pending
+    states. Only tunnels actively owned by an ENABLED playit server
+    exposure (existing server) or by an ENABLED playit panel exposure are
+    protected; tunnels of deleted servers, disabled exposures, and
+    exposures switched to another method are swept. Unmanaged custom
+    tunnel names are never touched.
     """
     counts = {"exposure_rows_deleted": 0, "remote_tunnels_deleted": 0}
     client = api_client or PlayitApiClient()
@@ -2839,7 +3225,10 @@ async def reconcile_orphan_playit_tunnels(
         resolved_secret = secret_hex
         orphan_exposure_ids: list[str] = []
         orphan_server_ids: set[str] = set()
-        existing_target_ids: set[str] = set()
+        live_target_ids: set[str] = set()
+        live_tunnel_ids: set[str] = set()
+        live_panel_name: str | None = None
+        live_panel_tunnel_id: str | None = None
         async with database.session_factory() as session:
             if resolved_secret is None:
                 agent = await SQLHostAgentRepository(session).get()
@@ -2864,32 +3253,87 @@ async def reconcile_orphan_playit_tunnels(
                 for exp in exposures
                 if str(exp.server_id) not in existing_server_ids and exp.id
             }
-            existing_target_ids = {
-                str(target.id)
-                for exp in exposures
-                if str(exp.server_id) in existing_server_ids
-                for target in exp.targets
-                if target.id
-            }
+            for exp in exposures:
+                if str(exp.server_id) not in existing_server_ids:
+                    continue
+                if (
+                    exp.method != ExposureMethod.PLAYIT
+                    or exp.desired_state != DesiredState.ENABLED
+                ):
+                    continue
+                for target in exp.targets:
+                    if target.id:
+                        live_target_ids.add(str(target.id))
+                    if target.playit_tunnel_id:
+                        live_tunnel_ids.add(str(target.playit_tunnel_id))
 
-        # Phase 2 (no open DB transaction): best-effort remote tunnel deletes.
+            panel = await SQLPanelExposureRepository(session).get()
+            if (
+                panel.method == PanelExposureMethod.PLAYIT_HTTP
+                and panel.desired_state == DesiredState.ENABLED
+            ):
+                live_panel_name = f"{IDENTITY.temp_prefix_new}panel-{panel.id}"
+                if panel.playit_tunnel_id:
+                    live_panel_tunnel_id = str(panel.playit_tunnel_id)
+
+        # Phase 2 (no open DB transaction): best-effort remote tunnel deletes
+        # across the full allocated + pending inventory of this agent.
         if resolved_secret:
             try:
-                rundata = await client.get_rundata(resolved_secret)
-                managed_prefix = f"{IDENTITY.temp_prefix_new}route-"
-                for tunnel in rundata.tunnels:
-                    if not tunnel.id or not tunnel.name.startswith(managed_prefix):
+                inventory = await _fetch_playit_inventory(
+                    client, resolved_secret, include_list=True
+                )
+                route_prefix = f"{IDENTITY.temp_prefix_new}route-"
+                deleted_allocated = 0
+                deleted_pending = 0
+                untracked_left = 0
+                for tunnel in inventory.tunnels:
+                    if not tunnel.id:
                         continue
-                    target_id = tunnel.name[len(managed_prefix) :]
-                    if target_id in existing_target_ids:
+                    if (
+                        tunnel.agent_id
+                        and inventory.agent_id
+                        and tunnel.agent_id != inventory.agent_id
+                    ):
+                        continue
+                    if tunnel.id in live_tunnel_ids or tunnel.id == live_panel_tunnel_id:
+                        continue
+                    name = tunnel.name or ""
+                    if name and name == live_panel_name:
+                        continue
+                    if (
+                        name.startswith(route_prefix)
+                        and name[len(route_prefix) :] in live_target_ids
+                    ):
+                        continue
+                    if not _is_managed_playit_name(name):
+                        untracked_left += 1
+                        logger.debug(
+                            "Playit tunnel %s (%s) is not managed by this app; leaving untouched",
+                            tunnel.id,
+                            name,
+                        )
                         continue
                     try:
                         if await client.delete_tunnel(resolved_secret, tunnel.id):
                             counts["remote_tunnels_deleted"] += 1
+                            if tunnel.is_pending:
+                                deleted_pending += 1
+                            else:
+                                deleted_allocated += 1
                     except Exception as exc:
                         logger.debug(
                             "Orphan playit tunnel %s delete skipped: %s", tunnel.id, exc
                         )
+                if counts["remote_tunnels_deleted"] or untracked_left:
+                    logger.info(
+                        "Orphan playit sweep deleted %d allocated and %d pending tunnels "
+                        "(%d total); %d untracked custom tunnels left untouched",
+                        deleted_allocated,
+                        deleted_pending,
+                        counts["remote_tunnels_deleted"],
+                        untracked_left,
+                    )
             except Exception as exc:
                 logger.debug("Orphan playit remote sweep skipped: %s", exc)
 

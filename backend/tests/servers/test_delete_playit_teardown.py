@@ -12,6 +12,7 @@ from app.modules.exposure.domain.value_objects import (
     ServiceType,
     TargetProtocol,
 )
+from app.modules.exposure.infrastructure.playit_api import PlayitRundataDto, PlayitTunnelDto
 from app.modules.exposure.infrastructure.repository import (
     SQLHostAgentRepository,
     SQLServerExposureRepository,
@@ -77,10 +78,34 @@ async def test_teardown_continues_past_failed_tunnel_delete(tmp_path, monkeypatc
     deleted: list[str] = []
 
     class _FakePlayitApiClient:
+        def __init__(self) -> None:
+            self.tunnels = [
+                PlayitTunnelDto(
+                    id="tun-one",
+                    name="onx-route-target-one",
+                    display_address="one.at.ply.gg",
+                    port_type="tcp",
+                    local_ip="127.0.0.1",
+                    local_port=25565,
+                ),
+                PlayitTunnelDto(
+                    id="tun-two",
+                    name="onx-route-target-two",
+                    display_address="two.at.ply.gg",
+                    port_type="udp",
+                    local_ip="127.0.0.1",
+                    local_port=25566,
+                ),
+            ]
+
+        async def get_rundata(self, _secret: str) -> PlayitRundataDto:
+            return PlayitRundataDto("a", "s", "r", list(self.tunnels))
+
         async def delete_tunnel(self, _secret: str, tunnel_id: str) -> bool:
             deleted.append(tunnel_id)
             if tunnel_id == "tun-one":
                 raise TimeoutError("slow playit API")
+            self.tunnels = [t for t in self.tunnels if t.id != tunnel_id]
             return True
 
     monkeypatch.setattr(
@@ -124,8 +149,24 @@ async def test_teardown_removes_tunnels_within_bounded_timeout(tmp_path, monkeyp
     deleted: list[str] = []
 
     class _FakePlayitApiClient:
+        def __init__(self) -> None:
+            self.tunnels = [
+                PlayitTunnelDto(
+                    id="tun-ok",
+                    name="onx-route-target-ok",
+                    display_address="ok.at.ply.gg",
+                    port_type="tcp",
+                    local_ip="127.0.0.1",
+                    local_port=25567,
+                )
+            ]
+
+        async def get_rundata(self, _secret: str) -> PlayitRundataDto:
+            return PlayitRundataDto("a", "s", "r", list(self.tunnels))
+
         async def delete_tunnel(self, _secret: str, tunnel_id: str) -> bool:
             deleted.append(tunnel_id)
+            self.tunnels = [t for t in self.tunnels if t.id != tunnel_id]
             return True
 
     monkeypatch.setattr(

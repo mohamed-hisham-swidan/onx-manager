@@ -908,25 +908,36 @@ class TestPanelPlayitHttpCommands:
             local_port=8000,
         )
         handler = SetPanelExposureHandler(EventBus())
+        state = {"created": False, "deleted": False}
+
+        async def _fake_rundata(_secret: str) -> PlayitRundataDto:
+            if state["deleted"]:
+                return PlayitRundataDto("a", "s", "ready", [])
+            if state["created"]:
+                return PlayitRundataDto("a", "s", "ready", [created])
+            return PlayitRundataDto("a", "s", "ready", [])
+
+        async def _fake_create(**_kwargs: object) -> PlayitTunnelDto:
+            state["created"] = True
+            return created
+
+        async def _fake_delete(_secret: str, _tunnel_id: str) -> bool:
+            state["deleted"] = True
+            return True
 
         with (
             patch("asyncio.create_subprocess_exec", return_value=proc),
             patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
-                AsyncMock(
-                    side_effect=[
-                        PlayitRundataDto("a", "s", "ready", []),
-                        PlayitRundataDto("a", "s", "ready", [created]),
-                    ]
-                ),
+                AsyncMock(side_effect=_fake_rundata),
             ),
             patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
-                AsyncMock(return_value=created),
+                AsyncMock(side_effect=_fake_create),
             ) as mock_create,
             patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
-                AsyncMock(return_value=True),
+                AsyncMock(side_effect=_fake_delete),
             ) as mock_delete,
         ):
             en = await handler.handle(
