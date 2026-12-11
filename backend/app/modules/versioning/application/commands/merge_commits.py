@@ -36,7 +36,7 @@ from app.modules.versioning.domain.value_objects import (
     normalize_server_type_str,
 )
 from app.modules.versioning.infrastructure.dynamic_class_c import DynamicClassCService
-from app.modules.versioning.infrastructure.git_merge import GitMergeService
+from app.modules.versioning.infrastructure.git_merge import GitMergeResult, GitMergeService
 
 _logger = logging.getLogger(__name__)
 _SERVER_ICON_RELPATH = "server-icon.png"
@@ -265,13 +265,23 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
         if len(command.parent_commit_ids) != len(set(command.parent_commit_ids)):
             raise ValueError("Duplicate parent commit references are not allowed")
 
+        resolved_parent_ids: list[str] = []
         parent_commits: list[ServerCommit] = []
         for pid in command.parent_commit_ids:
             parent = await versioning_repo.get_commit(pid)
+            resolved_pid = pid
+            if parent is None:
+                parent_branch = await versioning_repo.get_branch_by_name(
+                    command.server_id, pid
+                )
+                if parent_branch is not None and parent_branch.head_commit_id:
+                    resolved_pid = parent_branch.head_commit_id
+                    parent = await versioning_repo.get_commit(resolved_pid)
             if parent is None:
                 raise NotFoundError(
                     f"Parent commit '{pid}' not found on server '{command.server_id}'"
                 )
+            resolved_parent_ids.append(resolved_pid)
             if parent.server_id != command.server_id:
                 raise ValueError(
                     f"Cross-server parent rejected: parent server '{parent.server_id}' "
@@ -283,7 +293,7 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
 
         # 4. Cycle check
         has_cycle = await check_cycle(
-            new_commit_id, command.parent_commit_ids, versioning_repo.get_commit_parents
+            new_commit_id, resolved_parent_ids, versioning_repo.get_commit_parents
         )
         if has_cycle:
             raise ValueError("Merge rejected: introduces a cycle in the commit DAG")
@@ -307,7 +317,7 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
             message=command.message,
             manifest=resolved_manifest,
             branch_id=branch.id,
-            parent_commit_ids=list(command.parent_commit_ids),
+            parent_commit_ids=list(resolved_parent_ids),
             author_id=command.author_id,
             world_snapshot_id=parent_commits[0].world_snapshot_id,
         )
@@ -332,7 +342,7 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
         merge_event = MergeCommitCreatedEvent(
             server_id=command.server_id,
             commit_id=commit.id,
-            parent_commit_ids=list(command.parent_commit_ids),
+            parent_commit_ids=list(resolved_parent_ids),
             branch_name=branch.name,
         )
 
@@ -350,7 +360,7 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
                 "commit_id": commit.id,
                 "server_id": command.server_id,
                 "branch_name": branch.name,
-                "parent_commit_ids": command.parent_commit_ids,
+                "parent_commit_ids": resolved_parent_ids,
             },
         )
 
@@ -416,10 +426,12 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
 
         dynamic_class_c = await asyncio.to_thread(_load_dynamic_class_c)
 
-        # Optional pre-merge dirty worktree resolution (strictly unlocked non-main source branch).
+        # Optional pre-merge dirty worktree resolution for the target or the
+        # source branch. Runs before parent SHAs are pinned so a save on
+        # either branch is reflected in the pinned heads.
         on_dirty = (command.on_dirty or "reject").strip().lower()
         if on_dirty in ("commit", "discard"):
-            await self._resolve_dirty_source_worktree(
+            await self._resolve_dirty_worktrees(
                 command=command,
                 server=server,
                 git_context=git_context,
@@ -429,17 +441,46 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
             )
 
         git_merge = GitMergeService(git_context.layout)
-        merge_result = await run_thread_shielded(
-            partial(
-                git_merge.merge,
-                server_id=command.server_id,
-                server_root=git_context.server_root,
-                target_branch_name=command.target_branch_name,
-                parent_commit_ids=command.parent_commit_ids,
-                message=command.message,
-                dynamic_class_c=dynamic_class_c,
+
+        def _pin_parent_shas() -> list[str]:
+            pinned: list[str] = []
+            for ref in command.parent_commit_ids:
+                resolved = None
+                resolve = getattr(git_merge, "resolve_commit_ref", None)
+                if callable(resolve):
+                    try:
+                        resolved = resolve(command.server_id, ref)
+                    except Exception:  # noqa: BLE001
+                        resolved = None
+                pinned.append(resolved if isinstance(resolved, str) and resolved else ref)
+            return pinned
+
+        pinned_parent_ids = await asyncio.to_thread(_pin_parent_shas)
+
+        merge_result = None
+        if len(pinned_parent_ids) >= 2:
+            existing = await asyncio.to_thread(
+                git_merge.existing_merge_result,
+                command.server_id,
+                command.target_branch_name,
+                pinned_parent_ids[0],
+                pinned_parent_ids[1],
             )
-        )
+            if isinstance(existing, GitMergeResult):
+                merge_result = existing
+
+        if merge_result is None:
+            merge_result = await run_thread_shielded(
+                partial(
+                    git_merge.merge,
+                    server_id=command.server_id,
+                    server_root=git_context.server_root,
+                    target_branch_name=command.target_branch_name,
+                    parent_commit_ids=pinned_parent_ids,
+                    message=command.message,
+                    dynamic_class_c=dynamic_class_c,
+                )
+            )
 
         if _bypass and activity_repo is not None:
             audit_branch = branch.name if branch is not None else command.target_branch_name
@@ -454,30 +495,50 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
             )
             await activity_repo.save(audit_log)
 
-        # D-7 projection
+        # D-7 projection. The Git ref has already advanced, so any DB
+        # failure here must roll the ref back to the pre-merge head.
         if branch is not None:
-            if await versioning_repo.get_commit(merge_result.commit_id) is None:
-                commit = ServerCommit(
-                    id=merge_result.commit_id,
-                    server_id=command.server_id,
-                    message=command.message,
-                    manifest=CommitManifest(
-                        server_type=normalize_server_type_str(server.server_type),
-                        minecraft_version=str(server.minecraft_version),
-                    ),
-                    branch_id=branch.id,
-                    parent_commit_ids=list(merge_result.parent_commit_ids),
-                    author_id=command.author_id,
-                )
-                await versioning_repo.save_commit(commit)
-            updated = await versioning_repo.advance_branch_head_optimistic(
-                branch.id, merge_result.commit_id, branch.head_commit_id
-            )
-            if not updated:
-                raise ConflictError(
-                    f"Concurrent merge detected for branch id '{branch.id}': head moved "
-                    f"from {branch.head_commit_id!r} while the merge was being created."
-                )
+            try:
+                if await versioning_repo.get_commit(merge_result.commit_id) is None:
+                    commit = ServerCommit(
+                        id=merge_result.commit_id,
+                        server_id=command.server_id,
+                        message=command.message,
+                        manifest=CommitManifest(
+                            server_type=normalize_server_type_str(server.server_type),
+                            minecraft_version=str(server.minecraft_version),
+                        ),
+                        branch_id=branch.id,
+                        parent_commit_ids=list(merge_result.parent_commit_ids),
+                        author_id=command.author_id,
+                    )
+                    await versioning_repo.save_commit(commit)
+                if branch.head_commit_id != merge_result.commit_id:
+                    updated = await versioning_repo.advance_branch_head_optimistic(
+                        branch.id, merge_result.commit_id, branch.head_commit_id
+                    )
+                    if not updated:
+                        raise ConflictError(
+                            f"Concurrent merge detected for branch id '{branch.id}': head moved "
+                            f"from {branch.head_commit_id!r} while the merge was being created."
+                        )
+            except Exception:
+                parent_ids = list(merge_result.parent_commit_ids or ())
+                if len(parent_ids) >= 2 and isinstance(merge_result.commit_id, str):
+                    try:
+                        await asyncio.to_thread(
+                            git_merge.rollback_ref,
+                            command.server_id,
+                            command.target_branch_name,
+                            from_sha=merge_result.commit_id,
+                            to_sha=parent_ids[0],
+                        )
+                    except Exception:  # noqa: BLE001
+                        _logger.warning(
+                            "Failed to roll back Git ref after DB merge projection failure",
+                            exc_info=True,
+                        )
+                raise
 
         await self._sync_main_identity_after_merge(
             command=command,
@@ -680,7 +741,7 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
             with contextlib.suppress(Exception):
                 await server_repo.save(server)
 
-    async def _resolve_dirty_source_worktree(
+    async def _resolve_dirty_worktrees(
         self,
         *,
         command: MergeCommitsCommand,
@@ -690,154 +751,247 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
         dynamic_class_c: set[str],
         mode: str,
     ) -> None:
-        """Commit or discard uncommitted changes on an unlocked non-main source branch."""
+        """Commit or discard uncommitted changes on the target or source branch.
+
+        Saving is allowed on any involved branch, including ``main`` when it
+        is the target. Discarding is refused on ``main``.
+        """
         import contextlib
         import os
 
         from app.core.allowlist import classify, validate_canonical_relpath
+        from app.core.exceptions import DirtyWorktreeError
         from app.modules.versioning.infrastructure.git_repository import MAIN_BRANCH
         from app.modules.versioning.infrastructure.git_save_commit import GitSaveCommitService
 
         if len(command.parent_commit_ids) < 2:
             return
         source_ref = (command.parent_commit_ids[1] or "").strip()
-        if not source_ref or source_ref == MAIN_BRANCH:
-            return
+        branch_names: list[str] = []
+        for candidate in (command.target_branch_name, source_ref):
+            if candidate and candidate not in branch_names:
+                branch_names.append(candidate)
 
         runner = await asyncio.to_thread(
             git_context.service.open_runner, command.server_id, git_context.server_root
         )
-        ref_check = await asyncio.to_thread(
-            runner.run, "rev-parse", "--verify", "--quiet", f"refs/heads/{source_ref}", check=False
-        )
-        if ref_check.returncode != 0:
-            return
 
-        source_info = await asyncio.to_thread(
-            git_context.service.get_branch, command.server_id, git_context.server_root, source_ref
-        )
-        if source_info is None or source_info.worktree_path is None:
-            return
-        source_wt: Path = source_info.worktree_path
-        if not source_wt.is_dir() or source_wt.is_symlink():
-            return
-
-        status_res = await asyncio.to_thread(
-            runner.run,
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-            cwd=source_wt,
-            check=False,
-        )
-        if status_res.returncode != 0 or not status_res.stdout:
-            return
-
-        tracked_dirty: list[str] = []
-        untracked_cleanable: list[str] = []
-        dyn_frozen = frozenset(dynamic_class_c)
-        for entry in status_res.stdout.split("\x00"):
-            if not entry or len(entry) < 4:
-                continue
-            xy = entry[:2]
-            relpath = entry[3:]
-            cls = classify(relpath, dynamic_class_c=dyn_frozen)
-            if xy.strip() != "" and xy != "??":
-                tracked_dirty.append(relpath)
-            elif xy == "??":
-                if cls in ("C", "E"):
-                    continue
-                untracked_cleanable.append(relpath)
-
-        if not tracked_dirty and not untracked_cleanable:
-            return
-
-        if source_info.worktree_locked:
-            lock_reason = source_info.worktree_lock_reason or "locked"
-            raise BranchRuntimeActiveError(
-                f"Cannot {mode} uncommitted changes while branch '{source_ref}' runtime is active "
-                f"({lock_reason}). Stop the branch container first.",
-                details={
-                    "branch": source_ref,
-                    "worktree_lock_reason": source_info.worktree_lock_reason,
-                },
+        for branch_name in branch_names:
+            ref_check = await asyncio.to_thread(
+                runner.run,
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                f"refs/heads/{branch_name}",
+                check=False,
             )
+            if ref_check.returncode != 0:
+                continue
 
-        if mode == "commit":
-            save_msg = f"chore(merge): save uncommitted changes on {source_ref}"
-            try:
-                save_res = await run_thread_shielded(
-                    partial(
-                        GitSaveCommitService(git_context.layout).save,
-                        command.server_id,
-                        git_context.server_root,
-                        source_ref,
-                        save_msg,
-                    )
-                )
-            except ConflictError as exc:
-                if "no changes to commit" in str(exc).lower():
-                    return
-                raise
-            source_db = await versioning_repo.get_branch_by_name(command.server_id, source_ref)
-            if source_db is not None and save_res.commit_id:
-                if await versioning_repo.get_commit(save_res.commit_id) is None:
-                    commit = ServerCommit(
-                        id=save_res.commit_id,
-                        server_id=command.server_id,
-                        branch_id=source_db.id,
-                        message=save_msg,
-                        author_id=command.author_id,
-                        parent_commit_id=save_res.parent_commit_id,
-                        parent_commit_ids=[save_res.parent_commit_id]
-                        if save_res.parent_commit_id
-                        else [],
-                        manifest=CommitManifest(
-                            server_type=normalize_server_type_str(server.server_type),
-                            minecraft_version=str(server.minecraft_version),
-                        ),
-                    )
-                    await versioning_repo.save_commit(commit)
-                source_db.head_commit_id = save_res.commit_id
-                await versioning_repo.save_branch(source_db)
-            return
+            branch_info = await asyncio.to_thread(
+                git_context.service.get_branch,
+                command.server_id,
+                git_context.server_root,
+                branch_name,
+            )
+            if branch_info is None or branch_info.worktree_path is None:
+                continue
+            wt: Path = branch_info.worktree_path
+            if not wt.is_dir() or wt.is_symlink():
+                continue
 
-        def _discard_changes() -> None:
-            if tracked_dirty:
-                runner.run("reset", "--hard", "HEAD", cwd=source_wt)
-            wt_real = os.path.realpath(source_wt)
-            for relpath in untracked_cleanable:
-                try:
-                    canonical = validate_canonical_relpath(relpath)
-                except ValueError:
+            status_res = await asyncio.to_thread(
+                runner.run,
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+                cwd=wt,
+                check=False,
+            )
+            if status_res.returncode != 0 or not status_res.stdout:
+                continue
+
+            tracked_dirty: list[str] = []
+            tracked_deleted: list[str] = []
+            untracked_cleanable: list[str] = []
+            dyn_frozen = frozenset(dynamic_class_c)
+            for entry in status_res.stdout.split("\x00"):
+                if not entry or len(entry) < 4:
                     continue
-                target = source_wt / canonical
-                if target.is_symlink():
-                    continue
-                if not target.exists():
-                    continue
-                target_real = os.path.realpath(target)
-                try:
-                    outside_wt = (
-                        os.path.commonpath([wt_real, target_real]) != wt_real
-                        or target_real == wt_real
-                    )
-                    if outside_wt:
+                xy = entry[:2]
+                relpath = entry[3:]
+                cls = classify(relpath, dynamic_class_c=dyn_frozen)
+                if xy.strip() != "" and xy != "??":
+                    tracked_dirty.append(relpath)
+                    if "D" in xy:
+                        tracked_deleted.append(relpath)
+                elif xy == "??":
+                    if cls in ("C", "E"):
                         continue
-                except ValueError:
-                    continue
-                if target.is_file():
-                    with contextlib.suppress(OSError):
-                        target.unlink(missing_ok=True)
-                    # Prune empty intermediate directories inside the worktree
-                    parent = target.parent
-                    while parent != source_wt:
-                        try:
-                            os.rmdir(parent)
-                        except OSError:
-                            break
-                        parent = parent.parent
+                    untracked_cleanable.append(relpath)
 
-        await run_thread_shielded(_discard_changes)
+            if not tracked_dirty and not untracked_cleanable:
+                continue
+
+            if branch_info.worktree_locked:
+                lock_reason = branch_info.worktree_lock_reason or "locked"
+                raise BranchRuntimeActiveError(
+                    f"Cannot {mode} uncommitted changes while branch '{branch_name}' "
+                    "runtime is active "
+                    f"({lock_reason}). Stop the branch container first.",
+                    details={
+                        "branch": branch_name,
+                        "worktree_lock_reason": branch_info.worktree_lock_reason,
+                    },
+                )
+
+            dirty_paths = [*tracked_dirty, *untracked_cleanable]
+            if mode == "discard" and branch_name == MAIN_BRANCH:
+                raise DirtyWorktreeError(
+                    branch=branch_name,
+                    details={"branch": branch_name, "dirty_paths": dirty_paths[:20]},
+                )
+
+            if mode == "commit":
+                save_msg = f"chore(merge): save uncommitted changes on {branch_name}"
+                save_commit_id: str | None = None
+                save_parent_id: str | None = None
+                if branch_name == MAIN_BRANCH:
+                    # The save service refuses direct commits to main, so an
+                    # explicitly requested save on the target worktree lands
+                    # here with the same class filtering and secret scan.
+                    if "onx-jars.lock.json" in tracked_deleted:
+                        raise DirtyWorktreeError(
+                            branch=branch_name,
+                            details={
+                                "branch": branch_name,
+                                "dirty_paths": dirty_paths[:20],
+                            },
+                        )
+
+                    def _save_main_worktree(
+                        _wt: Path = wt,
+                        _tracked: list[str] = tracked_dirty,
+                        _untracked: list[str] = untracked_cleanable,
+                        _deleted: list[str] = tracked_deleted,
+                        _dyn: frozenset[str] = dyn_frozen,
+                        _msg: str = save_msg,
+                    ) -> tuple[str | None, str | None]:
+                        from app.modules.versioning.infrastructure.secret_scanner import (
+                            assert_no_secrets,
+                        )
+
+                        stage_paths: list[str] = []
+                        for relpath in [*_tracked, *_untracked]:
+                            path_cls = classify(relpath, dynamic_class_c=_dyn)
+                            if path_cls in ("C", "E", "QUARANTINE", "REJECT-PATH"):
+                                continue
+                            stage_paths.append(relpath)
+                            if path_cls == "B" and relpath not in _deleted:
+                                data = _read_worktree_bytes(
+                                    _wt, relpath, max_bytes=16 * 1024 * 1024
+                                )
+                                if data is not None:
+                                    assert_no_secrets(relpath, data)
+                        if not stage_paths:
+                            return None, None
+                        runner.run("add", "--", *stage_paths, cwd=_wt, check=True)
+                        runner.run("commit", "-m", _msg, cwd=_wt, check=True)
+                        head_res = runner.run("rev-parse", "HEAD", cwd=_wt, check=False)
+                        parent_res = runner.run("rev-parse", "HEAD^", cwd=_wt, check=False)
+                        head = head_res.stdout.strip() or None
+                        parent = (
+                            parent_res.stdout.strip()
+                            if parent_res.returncode == 0 and parent_res.stdout.strip()
+                            else None
+                        )
+                        return head, parent
+
+                    save_commit_id, save_parent_id = await run_thread_shielded(
+                        _save_main_worktree
+                    )
+                    if not save_commit_id:
+                        continue
+                else:
+                    try:
+                        save_res = await run_thread_shielded(
+                            partial(
+                                GitSaveCommitService(git_context.layout).save,
+                                command.server_id,
+                                git_context.server_root,
+                                branch_name,
+                                save_msg,
+                            )
+                        )
+                    except ConflictError as exc:
+                        if "no changes to commit" in str(exc).lower():
+                            continue
+                        raise
+                    save_commit_id = save_res.commit_id
+                    save_parent_id = save_res.parent_commit_id
+                branch_db = await versioning_repo.get_branch_by_name(command.server_id, branch_name)
+                if branch_db is not None and save_commit_id:
+                    if await versioning_repo.get_commit(save_commit_id) is None:
+                        commit = ServerCommit(
+                            id=save_commit_id,
+                            server_id=command.server_id,
+                            branch_id=branch_db.id,
+                            message=save_msg,
+                            author_id=command.author_id,
+                            parent_commit_id=save_parent_id,
+                            parent_commit_ids=[save_parent_id] if save_parent_id else [],
+                            manifest=CommitManifest(
+                                server_type=normalize_server_type_str(server.server_type),
+                                minecraft_version=str(server.minecraft_version),
+                            ),
+                        )
+                        await versioning_repo.save_commit(commit)
+                    branch_db.head_commit_id = save_commit_id
+                    await versioning_repo.save_branch(branch_db)
+                continue
+
+            def _discard_changes(
+                _wt: Path = wt,
+                _tracked: list[str] = tracked_dirty,
+                _untracked: list[str] = untracked_cleanable,
+            ) -> None:
+                if _tracked:
+                    runner.run("reset", "--hard", "HEAD", cwd=_wt)
+                wt_real = os.path.realpath(_wt)
+                for relpath in _untracked:
+                    try:
+                        canonical = validate_canonical_relpath(relpath)
+                    except ValueError:
+                        continue
+                    target = _wt / canonical
+                    if target.is_symlink():
+                        continue
+                    if not target.exists():
+                        continue
+                    target_real = os.path.realpath(target)
+                    try:
+                        outside_wt = (
+                            os.path.commonpath([wt_real, target_real]) != wt_real
+                            or target_real == wt_real
+                        )
+                        if outside_wt:
+                            continue
+                    except ValueError:
+                        continue
+                    if target.is_file():
+                        with contextlib.suppress(OSError):
+                            target.unlink(missing_ok=True)
+                        parent = target.parent
+                        while parent != _wt:
+                            try:
+                                os.rmdir(parent)
+                            except OSError:
+                                break
+                            parent = parent.parent
+
+            await run_thread_shielded(_discard_changes)
+
+    async def _resolve_dirty_source_worktree(self, **kwargs: Any) -> None:
+        await self._resolve_dirty_worktrees(**kwargs)

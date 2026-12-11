@@ -677,7 +677,28 @@ def merge_structured_config(relpath, base_bytes, ours_bytes, theirs_bytes, *, se
 
 
 def merge_lockfile_bytes(relpath, base_bytes, ours_bytes, theirs_bytes):
-    _WARN = f"'{relpath}': structured parse failed during merge; kept target ('ours') bytes untouched"  # noqa: E501,N806
+    def _fail_closed(reason: str):
+        def _label(data):
+            if data is None:
+                return None
+            return redact_conflict_value(relpath, "", bytes(data).decode("utf-8", "replace"))
+
+        return FileMergeOutcome(
+            path=relpath,
+            content=None,
+            conflicts=(
+                MergeConflictItem(
+                    path=relpath,
+                    key_path="",
+                    reason=reason,
+                    base=_label(base_bytes),
+                    ours=_label(ours_bytes),
+                    theirs=_label(theirs_bytes),
+                ),
+            ),
+            warnings=(),
+            used_strategy="lockfile",
+        )
 
     def _validate(bs):
         if bs is None:
@@ -693,17 +714,17 @@ def merge_lockfile_bytes(relpath, base_bytes, ours_bytes, theirs_bytes):
         v = _validate(ours_bytes)
         if v is not None:
             return FileMergeOutcome(path=relpath, content=v, conflicts=(), warnings=(), used_strategy="lockfile")  # noqa: E501
-        return FileMergeOutcome(path=relpath, content=ours_bytes, conflicts=(), warnings=(_WARN,), used_strategy="ours-fallback")  # noqa: E501
+        return _fail_closed("lockfile-parse-failed")
     if base_bytes is not None and ours_bytes == base_bytes:
         v = _validate(theirs_bytes)
         if v is not None:
             return FileMergeOutcome(path=relpath, content=v, conflicts=(), warnings=(), used_strategy="lockfile")  # noqa: E501
-        return FileMergeOutcome(path=relpath, content=theirs_bytes if theirs_bytes is not None else None, conflicts=(), warnings=(_WARN,), used_strategy="ours-fallback")  # noqa: E501
+        return _fail_closed("lockfile-parse-failed")
     if base_bytes is not None and theirs_bytes == base_bytes:
         v = _validate(ours_bytes)
         if v is not None:
             return FileMergeOutcome(path=relpath, content=v, conflicts=(), warnings=(), used_strategy="lockfile")  # noqa: E501
-        return FileMergeOutcome(path=relpath, content=ours_bytes, conflicts=(), warnings=(_WARN,), used_strategy="ours-fallback")  # noqa: E501
+        return _fail_closed("lockfile-parse-failed")
 
     def _parse(b):
         if b is None:
@@ -723,12 +744,12 @@ def merge_lockfile_bytes(relpath, base_bytes, ours_bytes, theirs_bytes):
         v = _validate(theirs_bytes)
         if v is not None:
             return FileMergeOutcome(path=relpath, content=v, conflicts=(), warnings=(), used_strategy="fast-forward")  # noqa: E501
-        return FileMergeOutcome(path=relpath, content=theirs_bytes, conflicts=(), warnings=(_WARN,), used_strategy="ours-fallback")  # noqa: E501
+        return _fail_closed("lockfile-parse-failed")
     if base_bytes is None and theirs_bytes is None and ours_bytes is not None:
         v = _validate(ours_bytes)
         if v is not None:
             return FileMergeOutcome(path=relpath, content=v, conflicts=(), warnings=(), used_strategy="fast-forward")  # noqa: E501
-        return FileMergeOutcome(path=relpath, content=ours_bytes, conflicts=(), warnings=(_WARN,), used_strategy="ours-fallback")  # noqa: E501
+        return _fail_closed("lockfile-parse-failed")
     if ours_bytes is None and theirs_bytes is not None:
         if base_bytes is not None and theirs_bytes == base_bytes:
             return FileMergeOutcome(path=relpath, content=None, conflicts=(), warnings=(), used_strategy="lockfile")  # noqa: E501
@@ -749,8 +770,7 @@ def merge_lockfile_bytes(relpath, base_bytes, ours_bytes, theirs_bytes):
         return FileMergeOutcome(path=relpath, content=None, conflicts=(), warnings=(), used_strategy="lockfile")  # noqa: E501
 
     if base_lf is None or ours_lf is None or theirs_lf is None:
-        warnings = [f"'{relpath}': structured parse failed during merge; kept target ('ours') bytes untouched"]  # noqa: E501
-        return FileMergeOutcome(path=relpath, content=ours_bytes, conflicts=(), warnings=tuple(warnings), used_strategy="ours-fallback")  # noqa: E501
+        return _fail_closed("lockfile-parse-failed")
 
     # merge top-level scalar fields
     _CONFLICT = object()  # noqa: N806
@@ -920,12 +940,12 @@ def merge_lockfile_bytes(relpath, base_bytes, ours_bytes, theirs_bytes):
             files=tuple(merged_files_list),
         )
     except Exception:
-        return FileMergeOutcome(path=relpath, content=ours_bytes, conflicts=(), warnings=(_WARN,), used_strategy="ours-fallback")  # noqa: E501
+        return _fail_closed("lockfile-serialization-failed")
 
     try:
         out = dump_lockfile(merged_lf)
     except Exception:
-        return FileMergeOutcome(path=relpath, content=ours_bytes, conflicts=(), warnings=(_WARN,), used_strategy="ours-fallback")  # noqa: E501
+        return _fail_closed("lockfile-serialization-failed")
     return FileMergeOutcome(path=relpath, content=out, conflicts=(), warnings=(), used_strategy="lockfile")  # noqa: E501
 
 

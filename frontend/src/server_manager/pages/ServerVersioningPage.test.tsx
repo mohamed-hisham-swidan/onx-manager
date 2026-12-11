@@ -63,6 +63,7 @@ const mockApi = {
   extractSecret: vi.fn(),
   deleteSecret: vi.fn(),
   mergeServerCommits: vi.fn(),
+  stopServer: vi.fn(),
   listDataTemplates: vi.fn(),
   createDataTemplate: vi.fn(),
   deleteDataTemplate: vi.fn(),
@@ -324,6 +325,7 @@ describe("ServerVersioningPage", () => {
       status: "ok",
     });
     mockApi.deleteServerBranch.mockResolvedValue({ deleted: true });
+    mockApi.stopServer.mockResolvedValue({ status: "stopped" });
     mockApi.mergeServerCommits.mockResolvedValue({
       commit_id: "m1",
       server_id: "srv-vers-1",
@@ -670,6 +672,46 @@ describe("ServerVersioningPage", () => {
     } finally {
       invalidateSpy.mockRestore();
     }
+  });
+
+  it("Apply & Restart Now stops the server and opens an actionable Deploy modal", async () => {
+    const user = userEvent.setup();
+    mockApi.getServer.mockResolvedValue({
+      server_id: "srv-vers-1",
+      name: "Purpur Main",
+      server_type: "purpur",
+      minecraft_version: "1.21.1",
+      mode: "advanced",
+      status: "RUNNING",
+    });
+    mockApi.mergeServerCommits.mockResolvedValue({
+      commit_id: "m1",
+      server_id: "srv-vers-1",
+      branch_name: "main",
+      parent_commit_ids: ["c-111222333", "c-444555666"],
+      warnings: [],
+      live_sync: "pending",
+      live_sync_reason: "Server is running; stop it before applying merged changes.",
+    });
+    renderPage();
+
+    const mergeBtns = await screen.findAllByRole("button", { name: "Merge to main" });
+    await user.click(mergeBtns[0]);
+    const dialog = await screen.findByRole("dialog", { name: "Merge Branch" });
+    await user.click(within(dialog).getByRole("button", { name: "Merge Branch" }));
+    await user.click(
+      await within(dialog).findByRole("button", { name: "Apply & Restart Now" }),
+    );
+
+    await waitFor(() => {
+      expect(mockApi.stopServer).toHaveBeenCalledWith("srv-vers-1");
+    });
+    const deployDialog = await screen.findByRole("dialog", {
+      name: "Deploy main to Live Server",
+    });
+    expect(
+      within(deployDialog).queryByText("Stop the server first to apply changes."),
+    ).not.toBeInTheDocument();
   });
 
   it("supports Delete Branch from branch overflow menu while blocking active sandboxes", async () => {

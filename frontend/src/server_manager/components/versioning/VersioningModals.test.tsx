@@ -431,7 +431,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
       });
     });
 
-    it("hides auto-discard buttons when main itself is dirty", async () => {
+    it("offers Save Changes & Retry Merge without discard when main itself is dirty", async () => {
       const user = userEvent.setup();
       const mainDirtyErr = Object.assign(
         new Error("Branch 'main' has uncommitted changes in its worktree"),
@@ -461,6 +461,9 @@ describe("VersioningModals accessibility and migration contracts", () => {
       const dirtyPanel = await screen.findByTestId("merge-dirty-worktree-panel");
       expect(dirtyPanel).toHaveTextContent("server.properties");
       expect(dirtyPanel).toHaveTextContent("Automatic discard is disabled for main");
+      expect(screen.getByTestId("merge-save-target-btn")).toHaveTextContent(
+        "Save Changes & Retry Merge",
+      );
       expect(screen.queryByTestId("merge-save-and-continue-btn")).not.toBeInTheDocument();
       expect(screen.queryByTestId("merge-discard-and-continue-btn")).not.toBeInTheDocument();
     });
@@ -571,6 +574,84 @@ describe("VersioningModals accessibility and migration contracts", () => {
       await user.click(screen.getByRole("button", { name: "Apply & Restart Now" }));
       expect(onApplyAndRestart).toHaveBeenCalledTimes(1);
       expect(onClose).toHaveBeenCalled();
+    });
+
+    it("keeps Merge disabled while the preview loads and offers retry on failure", async () => {
+      let rejectPreview: (err: Error) => void = () => undefined;
+      mockDiffCommits.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectPreview = reject;
+          }),
+      );
+      render(
+        <MergeBranchModal
+          isOpen={true}
+          serverId="srv-1"
+          branches={branches}
+          initialSourceBranch="add_plugin"
+          onClose={vi.fn()}
+        />,
+      );
+
+      expect(await screen.findByTestId("merge-preview-loading")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Merge Branch" })).toBeDisabled();
+
+      rejectPreview(new Error("preview unavailable"));
+      expect(await screen.findByTestId("merge-preview-error")).toHaveTextContent(
+        "Could not load the change preview.",
+      );
+      expect(screen.getByRole("button", { name: "Retry Preview" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Merge Branch" })).toBeDisabled();
+    });
+
+    it("keeps the completed merge summary intact after source deletion and refresh", async () => {
+      const user = userEvent.setup();
+      mockMergeServerCommits.mockResolvedValueOnce({
+        commit_id: "cccc3333",
+        warnings: [],
+        live_sync: "pending",
+        live_sync_reason: "Server is running; stop it before applying merged changes.",
+      });
+      const props = {
+        isOpen: true,
+        serverId: "srv-1",
+        initialSourceBranch: "add_plugin",
+        serverRunning: false,
+        onDeployMain: vi.fn(),
+        onSourceBranchDeleted: vi.fn(),
+        onClose: vi.fn(),
+      };
+      const { rerender } = render(<MergeBranchModal {...props} branches={branches} />);
+
+      await user.click(screen.getByRole("button", { name: "Merge Branch" }));
+      expect(await screen.findByText(/Merged/)).toBeInTheDocument();
+
+      rerender(<MergeBranchModal {...props} branches={[branches[0]]} />);
+
+      expect(screen.getByText(/Merged/)).toHaveTextContent("add_plugin");
+      expect(screen.getByText(/Merged/)).toHaveTextContent("main");
+      expect(
+        screen.getByRole("button", { name: "Apply Changes" }),
+      ).toBeInTheDocument();
+    });
+
+    it("waits for the branch list before defaulting the source branch", async () => {
+      const props = {
+        isOpen: true,
+        serverId: "srv-1",
+        onClose: vi.fn(),
+      };
+      const { rerender } = render(<MergeBranchModal {...props} branches={[]} />);
+
+      const sourceSelect = screen.getByLabelText(/Source Branch/);
+      expect(sourceSelect).toHaveValue("");
+
+      rerender(<MergeBranchModal {...props} branches={branches} />);
+
+      await waitFor(() => {
+        expect(sourceSelect).toHaveValue("add_plugin");
+      });
     });
   });
 

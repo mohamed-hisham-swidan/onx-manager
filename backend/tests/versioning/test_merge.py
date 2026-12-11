@@ -839,13 +839,10 @@ def test_lockfile_three_way_merge_conflict_and_corrupt_fallback() -> None:
 
     corrupt = b"not-a-lockfile\n"
     corrupt_outcome = merge_lockfile_bytes("onx-jars.lock.json", base, corrupt, base)
-    assert corrupt_outcome.conflicts == ()
-    assert corrupt_outcome.content == corrupt
-    assert corrupt_outcome.used_strategy == "ours-fallback"
-    assert corrupt_outcome.warnings == (
-        "'onx-jars.lock.json': structured parse failed during merge; "
-        "kept target ('ours') bytes untouched",
-    )
+    assert corrupt_outcome.content is None
+    assert len(corrupt_outcome.conflicts) == 1
+    assert corrupt_outcome.conflicts[0].reason == "lockfile-parse-failed"
+    assert corrupt_outcome.used_strategy == "lockfile"
 
     clean = merge_lockfile_bytes(
         "onx-jars.lock.json",
@@ -1396,6 +1393,250 @@ def test_git_merge_skips_dynamic_class_c_paths_with_warning(
         "'plugins/dyn/config.yml' is classified as Class C and was excluded "
         "from the merged Git tree"
     ) in result.warnings
+
+
+def _commit_bytes(worktree: Path, relpath: str, content: bytes, message: str) -> str:
+    path = worktree / relpath
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    _wt_git(worktree, "add", "--", relpath)
+    _wt_git(worktree, "commit", "-m", message)
+    return _wt_git(worktree, "rev-parse", "HEAD").stdout.strip()
+
+
+@POSIX_ONLY
+def test_git_merge_jar_changed_on_one_side_uses_oid_fast_path_and_keeps_bytes(
+    git_env: tuple[HostStateLayout, Path, Path, str, str, Path],
+) -> None:
+    layout, root, repo_git, _main_sha, _feature_sha, _feature_wt = git_env
+    main_wt = root / ".onx" / "worktrees" / "main"
+    jar_v1 = b"PK\x03\x04sample-jar-v1\x00\xff"
+    jar_v2 = b"PK\x03\x04sample-jar-v2\x00\xfe"
+    main_head = _commit_bytes(main_wt, "plugins/sample.jar", jar_v1, "add jar v1")
+    jar_branch = GitBranchService(layout).create_branch(
+        "srv-1", root, "jarfeat", start_point="main"
+    )
+    feature_head = _commit_bytes(jar_branch.worktree_path, "plugins/sample.jar", jar_v2, "jar v2")
+
+    jar_v1_oid = _git(repo_git, "rev-parse", f"{main_head}:plugins/sample.jar").stdout.strip()
+    jar_v2_oid = _git(repo_git, "rev-parse", f"{feature_head}:plugins/sample.jar").stdout.strip()
+    config_oid = _git(repo_git, "rev-parse", f"{main_head}:config/app.yml").stdout.strip()
+
+    svc = GitMergeService(layout)
+    cat_blob_oids: list[str] = []
+    original_run_git = svc._run_git
+
+    def _spy_run_git(args, **kwargs):  # type: ignore[no-untyped-def]
+        if "cat-file" in args and "blob" in args:
+            cat_blob_oids.append(str(args[-1]))
+        return original_run_git(args, **kwargs)
+
+    svc._run_git = _spy_run_git  # type: ignore[method-assign]
+    result = svc.merge(
+        server_id="srv-1",
+        server_root=root,
+        target_branch_name="main",
+        parent_commit_ids=[main_head, feature_head],
+        message="merge one-sided jar",
+    )
+    assert (main_wt / "plugins" / "sample.jar").read_bytes() == jar_v2
+    assert jar_v1_oid not in cat_blob_oids
+    assert jar_v2_oid not in cat_blob_oids
+    assert config_oid not in cat_blob_oids
+    assert "plugins/sample.jar" in result.changed_files
+
+
+@POSIX_ONLY
+def test_git_merge_jar_changed_on_both_sides_conflicts_without_corruption(
+    git_env: tuple[HostStateLayout, Path, Path, str, str, Path],
+) -> None:
+    layout, root, repo_git, _main_sha, _feature_sha, _feature_wt = git_env
+    main_wt = root / ".onx" / "worktrees" / "main"
+    jar_v1 = b"PK\x03\x04v1\x00"
+    jar_v2 = b"PK\x03\x04v2-main\x00"
+    jar_v3 = b"PK\x03\x04v3-feature\x00"
+    _commit_bytes(main_wt, "plugins/sample.jar", jar_v1, "add jar v1")
+    jar_branch = GitBranchService(layout).create_branch(
+        "srv-1", root, "jarboth", start_point="main"
+    )
+    main_head = _commit_bytes(main_wt, "plugins/sample.jar", jar_v2, "jar v2 on main")
+    feature_head = _commit_bytes(jar_branch.worktree_path, "plugins/sample.jar", jar_v3, "jar v3")
+    before_refs = _refs(repo_git)
+
+    with pytest.raises(MergeConflictError) as excinfo:
+        GitMergeService(layout).merge(
+            server_id="srv-1",
+            server_root=root,
+            target_branch_name="main",
+            parent_commit_ids=[main_head, feature_head],
+            message="conflicting jar merge",
+        )
+    conflict_paths = {c["path"]: c["reason"] for c in excinfo.value.details["conflicts"]}
+    assert conflict_paths.get("plugins/sample.jar") == "binary-conflict"
+    assert _refs(repo_git) == before_refs
+    assert (main_wt / "plugins" / "sample.jar").read_bytes() == jar_v2
+
+
+@POSIX_ONLY
+def test_git_merge_jar_delete_modify_conflicts(
+    git_env: tuple[HostStateLayout, Path, Path, str, str, Path],
+) -> None:
+    layout, root, repo_git, _main_sha, _feature_sha, _feature_wt = git_env
+    main_wt = root / ".onx" / "worktrees" / "main"
+    _commit_bytes(main_wt, "plugins/sample.jar", b"PK\x03\x04v1\x00", "add jar v1")
+    jar_branch = GitBranchService(layout).create_branch(
+        "srv-1", root, "jardel", start_point="main"
+    )
+    _wt_git(main_wt, "rm", "plugins/sample.jar")
+    _wt_git(main_wt, "commit", "-m", "delete jar on main")
+    main_head = _wt_git(main_wt, "rev-parse", "HEAD").stdout.strip()
+    feature_head = _commit_bytes(
+        jar_branch.worktree_path, "plugins/sample.jar", b"PK\x03\x04v2\x00", "modify jar"
+    )
+
+    with pytest.raises(MergeConflictError) as excinfo:
+        GitMergeService(layout).merge(
+            server_id="srv-1",
+            server_root=root,
+            target_branch_name="main",
+            parent_commit_ids=[main_head, feature_head],
+            message="delete modify jar",
+        )
+    conflict_paths = {c["path"]: c["reason"] for c in excinfo.value.details["conflicts"]}
+    assert conflict_paths.get("plugins/sample.jar") == "binary-conflict"
+
+
+@POSIX_ONLY
+def test_git_merge_retry_returns_existing_commit_without_duplicate(
+    git_env: tuple[HostStateLayout, Path, Path, str, str, Path],
+) -> None:
+    layout, root, repo_git, _main_sha, _feature_sha, feature_wt = git_env
+    main_wt = root / ".onx" / "worktrees" / "main"
+    main_head = _commit_file(main_wt, "config/app.yml", "a: 5\nb: 2\n", "main edit")
+    feature_head = _commit_file(feature_wt, "config/app.yml", "a: 1\nb: 20\n", "feature edit")
+    svc = GitMergeService(layout)
+    first = svc.merge(
+        server_id="srv-1",
+        server_root=root,
+        target_branch_name="main",
+        parent_commit_ids=[main_head, feature_head],
+        message="clean merge",
+    )
+    retried = svc.merge(
+        server_id="srv-1",
+        server_root=root,
+        target_branch_name="main",
+        parent_commit_ids=[main_head, feature_head],
+        message="clean merge",
+    )
+    assert retried.commit_id == first.commit_id
+    assert _git(repo_git, "rev-parse", "refs/heads/main").stdout.strip() == first.commit_id
+
+
+def test_lockfile_serialization_failure_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.modules.versioning.infrastructure import merge_engine as merge_engine_mod
+
+    def _boom(_lf):  # type: ignore[no-untyped-def]
+        raise ValueError("cannot serialize")
+
+    monkeypatch.setattr(merge_engine_mod, "dump_lockfile", _boom)
+    outcome = merge_lockfile_bytes(
+        "onx-jars.lock.json",
+        _lockfile_bytes(),
+        _lockfile_bytes(mc="1.20.5"),
+        _lockfile_bytes(version="500"),
+    )
+    assert outcome.content is None
+    assert len(outcome.conflicts) == 1
+    assert outcome.conflicts[0].reason == "lockfile-serialization-failed"
+
+
+@pytest.mark.asyncio
+async def test_native_merge_db_cas_failure_rolls_back_git_ref() -> None:
+    branch = ServerBranch(
+        id="branch-1",
+        server_id="srv-1",
+        name="release",
+        head_commit_id="a" * 40,
+        status=BranchStatus.ACTIVE,
+        is_protected=True,
+        protection_policy=BranchProtectionPolicy(
+            allow_direct_commit=False, allow_force_bypass=True
+        ),
+    )
+    handler, command, server, context, versioning_repo = _native_handler_context(
+        target_branch_name="release",
+        protected_branch=branch,
+    )
+    versioning_repo.advance_branch_head_optimistic.return_value = False
+    with (
+        patch.object(merge_commits_mod, "DynamicClassCService") as dyn_cls,
+        patch.object(merge_commits_mod, "GitMergeService") as merge_cls,
+    ):
+        dyn_cls.return_value.list_paths.return_value = frozenset()
+        merge_cls.return_value.merge.return_value = _fake_merge_result("release")
+        merge_cls.return_value.resolve_commit_ref.return_value = None
+        merge_cls.return_value.existing_merge_result.return_value = None
+        with pytest.raises(ConflictError, match="Concurrent merge detected"):
+            await handler._execute_native_git(
+                command, server, context, versioning_repo, AsyncMock(), []
+            )
+    rollback_call = merge_cls.return_value.rollback_ref.call_args
+    assert rollback_call is not None
+    assert rollback_call.kwargs["from_sha"] == "c" * 40
+    assert rollback_call.kwargs["to_sha"] == "a" * 40
+
+
+@pytest.mark.asyncio
+async def test_db_only_merge_accepts_branch_name_parents() -> None:
+    from app.modules.versioning.domain.value_objects import CommitManifest
+
+    manifest = CommitManifest(server_type="paper", minecraft_version="1.20.4")
+    main_commit = SimpleNamespace(
+        id="head-main", server_id="srv-1", manifest=manifest, world_snapshot_id=None
+    )
+    feat_commit = SimpleNamespace(
+        id="head-feat", server_id="srv-1", manifest=manifest, world_snapshot_id=None
+    )
+    commits = {"head-main": main_commit, "head-feat": feat_commit}
+    branches = {
+        "main": SimpleNamespace(
+            id="br-main",
+            name="main",
+            status=BranchStatus.ACTIVE,
+            is_protected=False,
+            protection_policy=BranchProtectionPolicy(),
+            head_commit_id="head-main",
+        ),
+        "feat": SimpleNamespace(
+            id="br-feat",
+            name="feat",
+            status=BranchStatus.ACTIVE,
+            is_protected=False,
+            protection_policy=BranchProtectionPolicy(),
+            head_commit_id="head-feat",
+        ),
+    }
+    versioning_repo = AsyncMock()
+    versioning_repo.get_branch_by_name.side_effect = lambda _sid, name: branches.get(name)
+    versioning_repo.get_commit.side_effect = lambda cid: commits.get(cid)
+    versioning_repo.get_commit_parents.return_value = []
+    versioning_repo.advance_branch_head_optimistic.return_value = True
+    server_repo = AsyncMock()
+    server_repo.get.return_value = SimpleNamespace(server_type="paper", minecraft_version="1.20.4")
+    command = MergeCommitsCommand(
+        server_id="srv-1",
+        target_branch_name="main",
+        parent_commit_ids=["main", "feat"],
+        message="merge by branch names",
+    )
+    handler = MergeCommitsHandler()
+    with patch.object(merge_commits_mod, "git_branch_context", return_value=None):
+        result = await handler._execute(command, server_repo, versioning_repo, AsyncMock(), [])
+    assert result.success is True
+    assert result.details["parent_commit_ids"] == ["head-main", "head-feat"]
+    saved_commit = versioning_repo.save_commit.await_args.args[0]
+    assert saved_commit.parent_commit_ids == ["head-main", "head-feat"]
 
 
 # ---------------------------------------------------------------------------
@@ -2480,6 +2721,35 @@ async def test_merge_into_main_with_conflicts_reports_live_sync_reason(
     assert "conflict" in body["live_sync_reason"]
     assert body["conflicting_files"] == ["config/a.yml", "config/b.yml"]
     fake_refresh.assert_not_awaited()
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_live_sync_exception_surfaces_structured_reason(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.v1.routers import versioning as versioning_router
+
+    _client, _root, _worktree, _header = advanced_http_env
+    cache_error = RuntimeError("Required artifacts are missing from the local cache: server.jar")
+    cache_error.code = "CACHE_MISSING"  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        versioning_router,
+        "preview_server_edit",
+        AsyncMock(side_effect=cache_error),
+    )
+    result = await versioning_router._dispatch_live_sync_after_main_merge(
+        server_id=SERVER_ID,
+        commit_id="0" * 40,
+        current_user={},
+        command_bus=AsyncMock(),  # type: ignore[arg-type]
+        event_bus=None,
+    )
+    assert result["live_sync"] == "pending"
+    assert result["live_sync_error_code"] == "CACHE_MISSING"
+    assert "CACHE_MISSING" in result["live_sync_reason"]
+    assert "Required artifacts are missing" in result["live_sync_reason"]
 
 
 @POSIX_ONLY

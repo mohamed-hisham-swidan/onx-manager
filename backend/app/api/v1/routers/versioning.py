@@ -1007,18 +1007,35 @@ async def _dispatch_live_sync_after_main_merge(
             "server_running": False,
             "operation_id": resp.operation_id,
         }
-    except Exception:  # noqa: BLE001 - the merge already succeeded; never fail it here
+    except Exception as exc:  # noqa: BLE001 - the merge already succeeded; never fail it here
         logger.warning(
             "Automatic live sync after merge to main could not be dispatched for server %s",
             server_id,
             exc_info=True,
         )
+        error_code = getattr(exc, "code", None)
+        if not isinstance(error_code, str) or not error_code:
+            details = getattr(exc, "details", None)
+            if isinstance(details, dict):
+                code_value = details.get("code")
+                error_code = code_value if isinstance(code_value, str) and code_value else None
+            else:
+                error_code = None
+        detail_text = " ".join(str(exc).split())[:200]
+        reason = (
+            "Merged changes could not be applied to the live server automatically; "
+            "apply them manually before starting the server."
+        )
+        if error_code and detail_text:
+            reason = f"{reason} ({error_code}: {detail_text})"
+        elif error_code:
+            reason = f"{reason} ({error_code})"
+        elif detail_text:
+            reason = f"{reason} ({detail_text})"
         return {
             **pending,
-            "live_sync_reason": (
-                "Merged changes could not be applied to the live server "
-                "automatically; apply them manually before starting the server."
-            ),
+            "live_sync_reason": reason,
+            "live_sync_error_code": error_code,
         }
 
 

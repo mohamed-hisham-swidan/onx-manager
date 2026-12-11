@@ -97,13 +97,13 @@ export const Modal: React.FC<ModalProps> = ({
     // Handle initial focus
     const timer = setTimeout(() => {
       if (initialFocusRef?.current) {
-        initialFocusRef.current.focus();
+        initialFocusRef.current.focus({ preventScroll: true });
       } else if (dialogRef.current) {
         const focusable = getFocusableElements(dialogRef.current);
         if (focusable.length > 0) {
-          focusable[0].focus();
+          focusable[0].focus({ preventScroll: true });
         } else {
-          dialogRef.current.focus();
+          dialogRef.current.focus({ preventScroll: true });
         }
       }
     }, 10);

@@ -237,6 +237,29 @@ describe("Modal Primitive", () => {
   });
 
   describe("focus management and stacking hardening", () => {
+    it("focuses the first focusable element without scrolling the page on open", async () => {
+      const focusSpy = vi.spyOn(HTMLElement.prototype, "focus");
+      try {
+        render(
+          <Modal open={true} onClose={() => {}} title="Scroll Safe Modal">
+            <button>Inside Action</button>
+          </Modal>,
+        );
+        await waitFor(() => {
+          expect(document.activeElement).not.toBe(document.body);
+        });
+        const calls = focusSpy.mock.calls.filter(
+          ([options]) => options && typeof options === "object",
+        );
+        expect(calls.length).toBeGreaterThan(0);
+        for (const [options] of calls) {
+          expect(options).toEqual(expect.objectContaining({ preventScroll: true }));
+        }
+      } finally {
+        focusSpy.mockRestore();
+      }
+    });
+
     it("returns focus to the opener element when closed", () => {
       const opener = document.createElement("button");
       opener.textContent = "Open Modal";

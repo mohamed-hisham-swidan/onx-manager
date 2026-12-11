@@ -39,6 +39,50 @@ from app.modules.versioning.infrastructure.secret_scanner import (
     redact_conflict_value,
 )
 
+BINARY_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".jar",
+        ".png",
+        ".jpeg",
+        ".jpg",
+        ".gif",
+        ".ico",
+        ".zip",
+        ".bin",
+        ".ogg",
+        ".webp",
+        ".ttf",
+        ".otf",
+        ".nbt",
+        ".schem",
+        ".schematic",
+        ".litematic",
+        ".class",
+        ".war",
+        ".so",
+        ".dll",
+        ".dylib",
+        ".gz",
+        ".tar",
+        ".mca",
+        ".mcr",
+        ".mp3",
+        ".wav",
+    }
+)
+
+
+def _is_binary_path(relpath: str, cls: str) -> bool:
+    if cls == "A-JAR":
+        return True
+    lowered = relpath.lower()
+    ext = "." + lowered.rsplit(".", 1)[-1] if "." in lowered.rsplit("/", 1)[-1] else ""
+    return ext in BINARY_EXTENSIONS
+
+
+def _contains_nul(*blobs: bytes | None) -> bool:
+    return any(blob is not None and b"\x00" in blob for blob in blobs)
+
 
 @dataclass(frozen=True)
 class GitMergeResult:
@@ -113,6 +157,90 @@ class GitMergeService:
                 stderr=stderr_text,
             ) from exc
 
+    def resolve_commit_ref(self, server_id: str, ref: str) -> str | None:
+        runner = self._open_runner(server_id)
+        for candidate in (f"refs/heads/{ref}", ref):
+            r = runner.run(
+                "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}", check=False
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        return None
+
+    def commit_parents(self, server_id: str, sha: str) -> tuple[str, ...]:
+        runner = self._open_runner(server_id)
+        r = runner.run("cat-file", "-p", sha, check=False)
+        if r.returncode != 0:
+            return ()
+        parents = []
+        for line in r.stdout.splitlines():
+            if line.startswith("parent "):
+                parents.append(line[len("parent "):].strip())
+            elif not line:
+                break
+        return tuple(parents)
+
+    def existing_merge_result(
+        self, server_id: str, target_branch_name: str, ours_sha: str, theirs_sha: str
+    ) -> GitMergeResult | None:
+        runner = self._open_runner(server_id)
+        head = self.resolve_commit_ref(server_id, f"refs/heads/{target_branch_name}")
+        if head is None or head == ours_sha:
+            return None
+        if self.commit_parents(server_id, head) != (ours_sha, theirs_sha):
+            return None
+        diff = runner.run("diff", "--name-only", ours_sha, head, check=False)
+        changed = (
+            tuple(line for line in diff.stdout.splitlines() if line)
+            if diff.returncode == 0
+            else ()
+        )
+        base_res = runner.run("merge-base", ours_sha, theirs_sha, check=False)
+        base_sha = base_res.stdout.strip() if base_res.returncode == 0 else None
+        return GitMergeResult(
+            commit_id=head,
+            target_branch_name=target_branch_name,
+            parent_commit_ids=(ours_sha, theirs_sha),
+            base_commit_id=base_sha,
+            changed_files=tuple(sorted(set(changed))),
+            warnings=(),
+        )
+
+    def rollback_ref(
+        self,
+        server_id: str,
+        target_branch_name: str,
+        *,
+        from_sha: str,
+        to_sha: str,
+        target_worktree: Path | None = None,
+    ) -> bool:
+        repo_git = self._layout.repo_dir(server_id) / "repo.git"
+        env = self._open_runner(server_id)._build_env()
+        proc = self._run_git(
+            [
+                self._git_executable,
+                "update-ref",
+                f"refs/heads/{target_branch_name}",
+                to_sha,
+                from_sha,
+            ],
+            cwd=repo_git,
+            env=env,
+        )
+        if proc.returncode != 0:
+            return False
+        if target_worktree is not None and Path(target_worktree).exists():
+            try:
+                self._run_git(
+                    [self._git_executable, "reset", "--hard", to_sha],
+                    cwd=Path(target_worktree),
+                    env=env,
+                )
+            except Exception:  # noqa: BLE001
+                return False
+        return True
+
     def merge(
         self,
         server_id,
@@ -182,12 +310,11 @@ class GitMergeService:
                 p0_sha = resolve_ref(p0)
         if p0_sha is None:
             raise NotFoundError(f"Parent commit '{p0}' not found on server '{server_id}'")
-        if p0_sha != ours_sha:  # noqa: SIM102
-            # maybe p0 is prefix
-            if not ours_sha.startswith(p0_sha) and p0_sha != ours_sha:
-                raise ConflictError(
-                    f"Target branch '{target_branch_name}' head moved from '{p0}' to '{ours_sha}'"
-                )
+        p0_mismatch = p0_sha != ours_sha
+        if p0_mismatch and not ours_sha.startswith(p0_sha):
+            # Deferred until theirs is resolved: a retry of an already-landed
+            # merge is recognized by its exact parent pair below.
+            pass
 
         p1 = parent_commit_ids[1]
         theirs_sha = None
@@ -201,17 +328,61 @@ class GitMergeService:
         if theirs_sha is None:
             raise NotFoundError(f"Parent commit '{p1}' not found on server '{server_id}'")
 
+        # Idempotent retry: the exact merge already landed on the target ref.
+        if p0_mismatch:
+            if self.commit_parents(server_id, ours_sha) == (p0_sha, theirs_sha):
+                diff = runner.run("diff", "--name-only", p0_sha, ours_sha, check=False)
+                changed_existing = (
+                    tuple(sorted({line for line in diff.stdout.splitlines() if line}))
+                    if diff.returncode == 0
+                    else ()
+                )
+                mb_existing = runner.run("merge-base", p0_sha, theirs_sha, check=False)
+                return GitMergeResult(
+                    commit_id=ours_sha,
+                    target_branch_name=target_branch_name,
+                    parent_commit_ids=(p0_sha, theirs_sha),
+                    base_commit_id=(
+                        mb_existing.stdout.strip() if mb_existing.returncode == 0 else None
+                    ),
+                    changed_files=changed_existing,
+                    warnings=(),
+                )
+            raise ConflictError(
+                f"Target branch '{target_branch_name}' head moved from '{p0}' to '{ours_sha}'"
+            )
+
         # source worktree if branch with worktree
         source_wt = None
-        # check if p1 is a branch name
-        if (  # noqa: SIM102
+        source_branch_name = None
+        if (
             runner.run(
                 "rev-parse", "--verify", "--quiet", f"refs/heads/{p1}", check=False
             ).returncode
             == 0
+            and p1 in worktrees_by_branch
         ):
-            if p1 in worktrees_by_branch and worktrees_by_branch[p1].worktree_path:
-                source_wt = worktrees_by_branch[p1].worktree_path
+            source_branch_name = p1
+        else:
+            # Pinned parent SHAs carry no branch name: match the source head
+            # back to the branch whose worktree must stay clean.
+            for candidate, info in worktrees_by_branch.items():
+                if not info.worktree_path:
+                    continue
+                head_res = runner.run(
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    f"refs/heads/{candidate}^{{commit}}",
+                    check=False,
+                )
+                if head_res.returncode == 0 and head_res.stdout.strip() == theirs_sha:
+                    source_branch_name = candidate
+                    break
+        if source_branch_name is not None:
+            source_info = worktrees_by_branch.get(source_branch_name)
+            if source_info is not None:
+                source_wt = source_info.worktree_path
 
         # clean worktree gate
         def dirty_paths_in(wt):
@@ -252,7 +423,7 @@ class GitMergeService:
 
         for branch_name, wt in [
             (target_branch_name, target_wt),
-            (p1 if source_wt else None, source_wt),
+            ((source_branch_name or p1) if source_wt else None, source_wt),
         ]:
             if wt is None:
                 continue
@@ -317,6 +488,7 @@ class GitMergeService:
         conflicts = []
         warnings = []
         merged_blobs = {}  # path -> bytes or None
+        merged_oids = {}  # path -> existing blob OID resolved without reading bytes
         # classify dynamic
         # We need dynamic_class_c set passed; also could load? no session. Use passed.
 
@@ -338,6 +510,21 @@ class GitMergeService:
             base_oid = oid_of(base_tree, relpath)
             ours_oid = oid_of(ours_tree, relpath)
             theirs_oid = oid_of(theirs_tree, relpath)
+
+            is_lockfile = relpath == "onx-jars.lock.json"
+            if not is_lockfile and ours_oid == theirs_oid:
+                if ours_oid is not None:
+                    merged_oids[relpath] = ours_oid
+                continue
+            if not is_lockfile and cls != "B":
+                if base_oid == ours_oid and ours_oid != theirs_oid:
+                    if theirs_oid is not None:
+                        merged_oids[relpath] = theirs_oid
+                    continue
+                if base_oid == theirs_oid and theirs_oid != ours_oid:
+                    if ours_oid is not None:
+                        merged_oids[relpath] = ours_oid
+                    continue
             base_bytes = cat_blob(base_oid) if base_oid else (b"" if base_oid is not None else None)
             # if path absent, oid None -> None bytes
             if base_oid is None and relpath in base_tree:
@@ -354,6 +541,32 @@ class GitMergeService:
             )
             if theirs_oid is None and relpath not in theirs_tree:
                 theirs_bytes = None
+
+            diverged = (
+                base_oid != ours_oid and base_oid != theirs_oid and ours_oid != theirs_oid
+            )
+            if (
+                not is_lockfile
+                and diverged
+                and (
+                    _is_binary_path(relpath, cls)
+                    or _contains_nul(base_bytes, ours_bytes, theirs_bytes)
+                )
+            ):
+                def _binary_label(data: bytes | None) -> str | None:
+                    return f"<binary:{len(data)} bytes>" if data is not None else None
+
+                conflicts.append(
+                    {
+                        "path": relpath,
+                        "key_path": "",
+                        "reason": "binary-conflict",
+                        "base": _binary_label(base_bytes),
+                        "ours": _binary_label(ours_bytes),
+                        "theirs": _binary_label(theirs_bytes),
+                    }
+                )
+                continue
 
             if relpath == "onx-jars.lock.json":
                 outcome = merge_lockfile_bytes(relpath, base_bytes, ours_bytes, theirs_bytes)
@@ -480,7 +693,8 @@ class GitMergeService:
             raise MergeConflictError(conflicts=conflicts, warnings=warnings)
 
         # case collision gate
-        _assert_no_case_collisions(set(merged_blobs.keys()), set(merged_blobs.keys()))  # noqa: E501
+        final_paths = set(merged_blobs) | set(merged_oids)
+        _assert_no_case_collisions(final_paths, final_paths)  # noqa: E501
 
         # stage into temp index
         repo_git = self._layout.repo_dir(server_id) / "repo.git"
@@ -496,8 +710,9 @@ class GitMergeService:
                 check=True,
             )
             # Remove paths deleted in the merged tree.
+            hashed_oids: dict[str, str] = {}
             for path in list(ours_tree.keys()):
-                if path not in merged_blobs and path != ".gitattributes":
+                if path not in final_paths and path != ".gitattributes":
                     self._run_git(
                         [self._git_executable, "rm", "--cached", "--ignore-unmatch", "--", path],
                         cwd=repo_git,
@@ -518,12 +733,34 @@ class GitMergeService:
                         stderr=p.stderr.decode("utf-8", "replace"),
                     )
                 oid = p.stdout.decode().strip()
+                hashed_oids[path] = oid
                 if path in ours_tree:
                     mode = ours_tree[path][0]
                 elif path in theirs_tree:
                     mode = theirs_tree[path][0]
                 else:
                     mode = "100644"
+                self._run_git(
+                    [
+                        self._git_executable,
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        f"{mode},{oid},{path}",
+                    ],
+                    cwd=repo_git,
+                    env=env,
+                    check=True,
+                )
+            for path, oid in merged_oids.items():
+                if path in ours_tree and ours_tree[path][1] == oid:
+                    continue
+                mode = "100644"
+                for tree in (ours_tree, theirs_tree, base_tree):
+                    entry = tree.get(path)
+                    if entry is not None and entry[1] == oid:
+                        mode = entry[0]
+                        break
                 self._run_git(
                     [
                         self._git_executable,
@@ -587,33 +824,39 @@ class GitMergeService:
 
             # sync worktree
             if target_wt is not None and target_wt.exists():
-                self._run_git(
-                    [self._git_executable, "reset", "--hard", new_commit],
-                    cwd=target_wt,
-                    env=runner._build_env(),
-                    check=True,
-                )
-                # verify HEAD
-                hv = self._run_git(
-                    [self._git_executable, "rev-parse", "HEAD"],
-                    cwd=target_wt,
-                    env=runner._build_env(),
-                )
-                if hv.stdout.decode().strip() != new_commit:
-                    raise ConflictError("Worktree sync failed")
+                try:
+                    self._run_git(
+                        [self._git_executable, "reset", "--hard", new_commit],
+                        cwd=target_wt,
+                        env=runner._build_env(),
+                        check=True,
+                    )
+                    hv = self._run_git(
+                        [self._git_executable, "rev-parse", "HEAD"],
+                        cwd=target_wt,
+                        env=runner._build_env(),
+                    )
+                    if hv.stdout.decode().strip() != new_commit:
+                        raise ConflictError("Worktree sync failed")
+                except Exception:
+                    self.rollback_ref(
+                        server_id,
+                        target_branch_name,
+                        from_sha=new_commit,
+                        to_sha=ours_sha,
+                        target_worktree=target_wt,
+                    )
+                    raise
 
             changed_paths = []
-            for pth, content in merged_blobs.items():
-                if pth not in ours_tree:
+            for pth, oid in hashed_oids.items():
+                if pth not in ours_tree or ours_tree[pth][1] != oid:
                     changed_paths.append(pth)
-                else:
-                    old_oid = ours_tree[pth][1]
-                    old_bytes = cat_blob(old_oid) if old_oid else None
-                    if old_bytes != content:
-                        changed_paths.append(pth)
-            # deletions
+            for pth, oid in merged_oids.items():
+                if pth not in ours_tree or ours_tree[pth][1] != oid:
+                    changed_paths.append(pth)
             for pth in ours_tree:
-                if pth not in merged_blobs and pth != ".gitattributes":
+                if pth not in final_paths and pth != ".gitattributes":
                     changed_paths.append(pth)
             return GitMergeResult(
                 commit_id=new_commit,

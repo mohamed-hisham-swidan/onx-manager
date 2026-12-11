@@ -287,6 +287,17 @@ function ServerVersioningPageInner() {
     commit: ServerCommit | null;
   }>({ open: false, commit: null });
   const [deployTestBoot, setDeployTestBoot] = useState(false);
+  const [serverStoppedConfirmed, setServerStoppedConfirmed] = useState(false);
+
+  const serverDetailStatus = (serverDetail?.status ?? "").toLowerCase();
+  const [prevServerDetailStatus, setPrevServerDetailStatus] =
+    useState(serverDetailStatus);
+  if (serverDetailStatus !== prevServerDetailStatus) {
+    setPrevServerDetailStatus(serverDetailStatus);
+    if (["running", "starting", "online"].includes(serverDetailStatus)) {
+      setServerStoppedConfirmed(false);
+    }
+  }
 
   const [showRollbackConfirm, setShowRollbackConfirm] = useState(false);
   const [runRollbackHealthGate, setRunRollbackHealthGate] = useState(false);
@@ -642,6 +653,18 @@ function ServerVersioningPageInner() {
           : "Could not stop the server, so the merged changes were not applied.",
       );
       return;
+    }
+    setServerStoppedConfirmed(true);
+    try {
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.servers.detail(serverId),
+      });
+      await queryClient.refetchQueries({
+        queryKey: queryKeys.servers.detail(serverId),
+      });
+    } catch {
+      // The confirmed stopped override below keeps the deploy action
+      // available even if the refetch lags behind the stop.
     }
     setDeployTestBoot(false);
     setDeployModalTarget({ open: true, commit: null });
@@ -1487,14 +1510,18 @@ function ServerVersioningPageInner() {
         targetCommit={deployModalTarget.commit}
         mainHeadSha={mainBranchObj?.head_commit_id}
         isPending={mutations.refreshServer.isPending}
-        serverRunning={["running", "starting", "online"].includes(
-          (serverDetail?.status ?? "").toLowerCase(),
-        )}
+        serverRunning={
+          !serverStoppedConfirmed &&
+          ["running", "starting", "online"].includes(
+            (serverDetail?.status ?? "").toLowerCase(),
+          )
+        }
         initialTestBoot={deployTestBoot}
         onConfirm={handleDeployOrRestore}
         onClose={() => {
           setDeployModalTarget({ open: false, commit: null });
           setDeployTestBoot(false);
+          setServerStoppedConfirmed(false);
         }}
       />
 

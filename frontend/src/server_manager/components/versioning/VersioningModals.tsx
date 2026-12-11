@@ -570,8 +570,18 @@ export function MergeBranchModal({
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [completedSnapshot, setCompletedSnapshot] = useState<{
+    sourceBranch: string;
+    targetBranch: string;
+    liveSync: "applied" | "pending" | null;
+    liveSyncReason: string | null;
+    deleted: boolean;
+  } | null>(null);
+  const [sourceSelectionTouched, setSourceSelectionTouched] = useState(false);
+
   const [rawPreviewDiff, setRawPreviewDiff] = useState<DiffResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewNonce, setPreviewNonce] = useState(0);
 
   const [prevIsOpen, setPrevIsOpen] = useState(isOpen);
@@ -602,6 +612,24 @@ export function MergeBranchModal({
       setConfirmDiscardOpen(false);
       setError(null);
       setRawPreviewDiff(null);
+      setPreviewError(null);
+      setCompletedSnapshot(null);
+      setSourceSelectionTouched(false);
+    }
+  }
+
+  // Wait for the branch list before settling on a default source branch so
+  // an initially empty list cannot latch an empty selection.
+  if (
+    isOpen &&
+    !mergeCompleted &&
+    !sourceSelectionTouched &&
+    !sourceBranch &&
+    nonArchived.length > 0
+  ) {
+    const preferredSource = resolvePreferredSource(targetBranch);
+    if (preferredSource) {
+      setSourceBranch(preferredSource);
     }
   }
 
@@ -620,15 +648,24 @@ export function MergeBranchModal({
     }
     let alive = true;
     void Promise.resolve().then(() => {
-      if (alive) setPreviewLoading(true);
+      if (alive) {
+        setPreviewLoading(true);
+        setPreviewError(null);
+      }
     });
     api
       .diffCommits(serverId, targetBranch, sourceBranch)
       .then((res) => {
-        if (alive) setRawPreviewDiff(res);
+        if (alive) {
+          setRawPreviewDiff(res);
+          setPreviewError(null);
+        }
       })
       .catch(() => {
-        if (alive) setRawPreviewDiff(null);
+        if (alive) {
+          setRawPreviewDiff(null);
+          setPreviewError("Could not load the change preview.");
+        }
       })
       .finally(() => {
         if (alive) setPreviewLoading(false);
@@ -638,41 +675,60 @@ export function MergeBranchModal({
     };
   }, [canPreviewDiff, serverId, sourceBranch, targetBranch, api, previewNonce]);
 
-  // Proactive non-blocking check for uncommitted changes on the selected source branch
+  // Proactive non-blocking check for uncommitted changes on the selected
+  // source or target branch worktrees, so recovery actions can be offered
+  // before a merge attempt fails.
   useEffect(() => {
-    if (!isOpen || !serverId || !sourceBranch || sourceBranch === "main") {
+    if (!isOpen || !serverId) {
       return;
     }
     if (typeof api.getLiveChanges !== "function") {
       return;
     }
+    const branchesToScan = [sourceBranch, targetBranch].filter(
+      (branch, index, all): branch is string =>
+        Boolean(branch) && all.indexOf(branch) === index,
+    );
+    if (branchesToScan.length === 0) {
+      return;
+    }
     let alive = true;
-    api
-      .getLiveChanges(serverId, sourceBranch)
-      .then((res) => {
+    void (async () => {
+      for (const branch of branchesToScan) {
         if (!alive) return;
-        const paths = Array.isArray(res?.changes)
-          ? res.changes
-              .map((c) => (typeof c?.path === "string" ? c.path : ""))
-              .filter(Boolean)
-          : [];
-        if (paths.length > 0) {
-          setDirtyState({ branch: sourceBranch, paths, fromError: false });
-        } else {
-          setDirtyState((prev) =>
-            prev && !prev.fromError ? null : prev,
-          );
+        try {
+          const res = await api.getLiveChanges(serverId, branch);
+          if (!alive) return;
+          const paths = Array.isArray(res?.changes)
+            ? res.changes
+                .map((c) => (typeof c?.path === "string" ? c.path : ""))
+                .filter(Boolean)
+            : [];
+          if (paths.length > 0) {
+            setDirtyState({ branch, paths, fromError: false });
+            return;
+          }
+        } catch {
+          // Non-blocking best-effort scan
         }
-      })
-      .catch(() => {
-        // Non-blocking best-effort scan
-      });
+      }
+      if (alive) {
+        setDirtyState((prev) => (prev && !prev.fromError ? null : prev));
+      }
+    })();
     return () => {
       alive = false;
     };
-  }, [isOpen, serverId, sourceBranch, api]);
+  }, [isOpen, serverId, sourceBranch, targetBranch, api]);
 
   if (!isOpen) return null;
+
+  const completedSourceBranch = completedSnapshot?.sourceBranch ?? sourceBranch;
+  const completedTargetBranch = completedSnapshot?.targetBranch ?? targetBranch;
+  const completedLiveSync = completedSnapshot ? completedSnapshot.liveSync : liveSync;
+  const completedLiveSyncReason = completedSnapshot
+    ? completedSnapshot.liveSyncReason
+    : liveSyncReason;
 
   const sources = nonArchived.filter((b) => b.name !== targetBranch);
   const targetBranchObj = nonArchived.find((b) => b.name === targetBranch) ?? null;
@@ -765,6 +821,8 @@ export function MergeBranchModal({
   const canSubmit =
     !pending &&
     !isUpToDate &&
+    !previewLoading &&
+    !previewError &&
     Boolean(sourceBranch) &&
     Boolean(targetBranch) &&
     sourceBranch !== targetBranch;
@@ -797,11 +855,12 @@ export function MergeBranchModal({
       // Dirty-panel actions must run even when the committed preview looks
       // up to date: the pending changes are not in either branch head yet,
       // so the preview alone would block (and silently swallow) the save.
+      // They apply whether the dirty worktree is the source or the target.
       !sourceBranch ||
       !targetBranch ||
       sourceBranch === targetBranch ||
       !dirtyState ||
-      dirtyState.branch !== sourceBranch
+      (dirtyState.branch !== sourceBranch && dirtyState.branch !== targetBranch)
     ) {
       return;
     }
@@ -861,6 +920,18 @@ export function MergeBranchModal({
           );
         }
       }
+      setCompletedSnapshot({
+        sourceBranch,
+        targetBranch,
+        liveSync: nextLiveSync,
+        liveSyncReason:
+          typeof res?.live_sync_reason === "string" && res.live_sync_reason.trim()
+            ? res.live_sync_reason
+            : null,
+        deleted: Boolean(
+          deleteAfterMerge && sourceBranch && sourceBranch !== "main" && !deleteFailed,
+        ),
+      });
       onMerged?.();
 
       if (targetBranch === "main" || nextWarnings.length > 0 || deleteFailed) {
@@ -922,7 +993,7 @@ export function MergeBranchModal({
       footer={
         mergeCompleted ? (
           <div className="flex flex-wrap justify-end gap-2">
-            {targetBranch === "main" && liveSync === "pending" && serverRunning ? (
+            {completedTargetBranch === "main" && completedLiveSync === "pending" && serverRunning ? (
               <>
                 <button
                   type="button"
@@ -954,7 +1025,7 @@ export function MergeBranchModal({
                 >
                   Done
                 </button>
-                {targetBranch === "main" && liveSync === "pending" && !serverRunning && onDeployMain && (
+                {completedTargetBranch === "main" && completedLiveSync === "pending" && !serverRunning && onDeployMain && (
                   <button
                     type="button"
                     onClick={() => {
@@ -967,7 +1038,7 @@ export function MergeBranchModal({
                     Apply Changes
                   </button>
                 )}
-                {targetBranch === "main" && liveSync === null && onDeployMain && (
+                {completedTargetBranch === "main" && completedLiveSync === null && onDeployMain && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1012,29 +1083,29 @@ export function MergeBranchModal({
             <div className="font-semibold flex items-center gap-1.5">
               <Icon name="check" size={14} />
               <span>
-                Merged <code className="font-mono">{sourceBranch}</code> into{" "}
-                <code className="font-mono">{targetBranch}</code>
+                Merged <code className="font-mono">{completedSourceBranch}</code> into{" "}
+                <code className="font-mono">{completedTargetBranch}</code>
               </span>
             </div>
-            {targetBranch === "main" && liveSync === "applied" && (
+            {completedTargetBranch === "main" && completedLiveSync === "applied" && (
               <p className="text-text-secondary">
                 These changes are now live on your server. The next time you press Start, the
                 merged plugins, mods and settings will be used — no extra steps needed.
               </p>
             )}
-            {targetBranch === "main" && liveSync === "pending" && serverRunning && (
+            {completedTargetBranch === "main" && completedLiveSync === "pending" && serverRunning && (
               <p className="text-text-secondary">
                 Changes merged to main. Restart the server now to apply them, or apply later?
               </p>
             )}
-            {targetBranch === "main" && liveSync === "pending" && !serverRunning && (
+            {completedTargetBranch === "main" && completedLiveSync === "pending" && !serverRunning && (
               <p className="text-text-secondary">
                 Your changes are merged into <code className="font-mono">main</code>, but they are
                 not live on your server yet. Apply them before starting the server so the merged
                 plugins, mods and settings are used.
               </p>
             )}
-            {targetBranch === "main" && liveSync === null && (
+            {completedTargetBranch === "main" && completedLiveSync === null && (
               <p className="text-text-secondary">
                 Your changes are now committed on <code className="font-mono">main</code>. Deploy{" "}
                 <code className="font-mono">main</code> to apply them to the running live server.
@@ -1042,9 +1113,9 @@ export function MergeBranchModal({
             )}
           </div>
 
-          {liveSyncReason && liveSync === "pending" && (
+          {completedLiveSyncReason && completedLiveSync === "pending" && (
             <p className="rounded-lg border border-status-warning-border bg-status-warning-bg p-3 text-xs text-status-warning">
-              {liveSyncReason}
+              {completedLiveSyncReason}
             </p>
           )}
 
@@ -1082,9 +1153,13 @@ export function MergeBranchModal({
                 id="merge-source-select"
                 value={sourceBranch}
                 onChange={(e) => {
+                  setSourceSelectionTouched(true);
                   setSourceBranch(e.target.value);
                   setDirtyState(null);
                   setConfirmDiscardOpen(false);
+                  if (e.target.value === "main") {
+                    setDeleteAfterMerge(false);
+                  }
                 }}
                 disabled={pending}
                 className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-primary"
@@ -1110,7 +1185,6 @@ export function MergeBranchModal({
                 value={targetBranch}
                 onChange={(e) => {
                   setTargetBranch(e.target.value);
-                  setDeleteAfterMerge(e.target.value === "main");
                 }}
                 disabled={pending}
                 className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-primary"
@@ -1153,7 +1227,7 @@ export function MergeBranchModal({
 
           {/* Pre-merge Diff Preview */}
           {sourceBranch && targetBranch && sourceBranch !== targetBranch && (
-            <div className="rounded-lg border border-border-subtle bg-surface-page p-3 text-xs space-y-1.5">
+            <div className="min-h-[72px] rounded-lg border border-border-subtle bg-surface-page p-3 text-xs space-y-1.5">
               <div className="font-semibold text-text-secondary flex items-center justify-between">
                 <span>
                   Preview: <code className="font-mono">{targetBranch}</code> ←{" "}
@@ -1165,6 +1239,31 @@ export function MergeBranchModal({
                   </span>
                 )}
               </div>
+              {!previewLoading && previewError && (
+                <div
+                  role="alert"
+                  data-testid="merge-preview-error"
+                  className="flex flex-wrap items-center justify-between gap-2 text-status-danger"
+                >
+                  <span>{previewError}</span>
+                  <button
+                    type="button"
+                    disabled={pending}
+                    onClick={() => {
+                      setPreviewError(null);
+                      setPreviewNonce((n) => n + 1);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-2.5 py-1 text-[11px] font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50 cursor-pointer shrink-0"
+                  >
+                    Retry Preview
+                  </button>
+                </div>
+              )}
+              {previewLoading && (
+                <p data-testid="merge-preview-loading" className="text-[11px] text-text-muted">
+                  Loading changes…
+                </p>
+              )}
               {!previewLoading && previewDiff && (
                 <div className="flex flex-wrap items-center gap-3 text-[11px] text-text-muted">
                   <span>
@@ -1473,12 +1572,26 @@ export function MergeBranchModal({
               )}
 
               {dirtyState.branch === "main" ? (
-                <p className="text-text-secondary">
-                  Production branch <code className="font-mono">main</code> has uncommitted
-                  changes in its worktree that must be resolved before merging. Automatic discard
-                  is disabled for <code className="font-mono">main</code>.
-                </p>
-              ) : dirtyState.branch === sourceBranch ? (
+                <div className="space-y-2 pt-1">
+                  <p className="text-text-secondary">
+                    Production branch <code className="font-mono">main</code> has uncommitted
+                    changes in its worktree that must be resolved before merging. Automatic
+                    discard is disabled for <code className="font-mono">main</code>.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="merge-save-target-btn"
+                      disabled={pending}
+                      onClick={() => void submit("commit")}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
+                    >
+                      <Icon name="check" size={12} />
+                      {pending ? "Saving & Merging..." : "Save Changes & Retry Merge"}
+                    </button>
+                  </div>
+                </div>
+              ) : dirtyState.branch === sourceBranch || dirtyState.branch === targetBranch ? (
                 <div className="space-y-2 pt-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <button
