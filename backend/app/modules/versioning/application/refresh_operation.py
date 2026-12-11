@@ -51,7 +51,7 @@ REFRESH_STEPS: list[dict[str, Any]] = [
     {
         "step_id": STEP_HEALTH_GATE,
         "sequence": 4,
-        "message_key": "Test Boot",
+        "message_key": "Boot Check",
     },
     {
         "step_id": STEP_FINALIZE,
@@ -69,7 +69,7 @@ ROLLBACK_STEPS: list[dict[str, Any]] = [
     {
         "step_id": STEP_HEALTH_GATE,
         "sequence": 2,
-        "message_key": "Test Boot",
+        "message_key": "Boot Check",
     },
     {
         "step_id": STEP_FINALIZE,
@@ -259,7 +259,7 @@ async def run_tracked_refresh(
             STEP_STAGE_FILES: "Staging files from local CAS & LEC (no network)...",
             STEP_SWAP_LIVE_TREE: "Swapping live directory atomically...",
             STEP_HEALTH_GATE: (
-                "Booting container - Test Boot "
+                "Booting container - Boot Check "
                 "(process, boot log, readiness, stability)..."
             ),
             STEP_FINALIZE: "Finalizing restore...",
@@ -316,14 +316,14 @@ async def run_tracked_refresh(
                             "checks": [
                                 {
                                     "id": "startup_log",
-                                    "label": "Test Boot Verification",
+                                    "label": "Boot Check Verification",
                                     "status": "skipped",
                                     "detail": "Skipped by user",
                                 }
                             ],
                         },
                     )
-                await _log("Test Boot skipped by user.")
+                await _log("Boot Check skipped by user.")
                 if request.start_after_apply:
                     await _log("Starting server with applied changes...")
                 current = STEP_FINALIZE
@@ -340,9 +340,9 @@ async def run_tracked_refresh(
             reason = (
                 getattr(result.health, "reason", None)
                 or getattr(result.journal, "error", None)
-                or "Test Boot failed"
+                or "Boot Check failed"
             )
-            await _log(f"Test Boot failed: {reason}", "error")
+            await _log(f"Boot Check failed: {reason}", "error")
             await _log(ROLLED_BACK_NOTE, "warning")
             with contextlib.suppress(Exception):
                 await op_service.fail_step(
@@ -402,7 +402,7 @@ async def run_tracked_rollback(
         await op_service.complete_step(op_id, current)
         current = STEP_HEALTH_GATE
         await op_service.start_step(op_id, current)
-        await _log("Booting the restored server for Test Boot verification...")
+        await _log("Booting the restored server for Boot Check verification...")
 
     try:
         await op_service.start_step(op_id, STEP_SWAP_LIVE_TREE)
@@ -414,7 +414,7 @@ async def run_tracked_rollback(
             raise asyncio.CancelledError
         res = await rollback(_on_stage)
         if current == STEP_HEALTH_GATE:
-            await _log("Post-rollback Test Boot verification passed.")
+            await _log("Post-rollback Boot Check verification passed.")
         await op_service.complete_step(op_id, current)
         if current == STEP_SWAP_LIVE_TREE:
             with contextlib.suppress(Exception):
@@ -424,7 +424,7 @@ async def run_tracked_rollback(
                     message="Skipped by user",
                     context={"skipped": True, "reason": "Skipped by user"},
                 )
-            await _log("Post-rollback Test Boot skipped.")
+            await _log("Post-rollback Boot Check skipped.")
         current = STEP_FINALIZE
         await op_service.start_step(op_id, STEP_FINALIZE)
         await _log("Previous live version restored; metadata and refs synchronized.")

@@ -922,10 +922,14 @@ class TestBranchProtectionDomain:
         assert main.can_commit_directly() is True
 
         main.protect(BranchProtectionPolicy(prevent_deletion=False))
-        assert main.can_archive() is False
-        with pytest.raises(ValueError, match="system-protected and cannot be unprotected"):
-            main.unprotect()
         assert main.is_protected is True
+        assert main.can_archive() is False
+        assert main.can_commit_directly() is False
+
+        main.unprotect()
+        assert main.is_protected is False
+        assert main.can_commit_directly() is True
+        assert main.can_archive() is False
 
         with pytest.raises(ValueError, match="system-protected and cannot be archived"):
             main.archive()
@@ -1140,7 +1144,7 @@ class TestAdvancedModeFlagAndCreation:
 
     @POSIX_ONLY
     @pytest.mark.asyncio
-    async def test_create_explicit_advanced_bootstraps_git_and_protected_main(
+    async def test_create_explicit_advanced_bootstraps_git_and_unprotected_main(
         self, tmp_path: Path
     ) -> None:
         srv_dir = tmp_path / "srv-advanced-mode"
@@ -1182,7 +1186,7 @@ class TestAdvancedModeFlagAndCreation:
             branch = await SQLVersioningRepository(session).get_branch_by_name(server_id, "main")
         assert loaded.mode is ServerMode.ADVANCED
         assert (
-            branch is not None and branch.is_protected is True and branch.status.value == "active"
+            branch is not None and branch.is_protected is False and branch.status.value == "active"
         )
 
 
@@ -2995,7 +2999,7 @@ class TestVersionControlCommandsQueriesAndProtection:
             sid, tmp_path / sid, mode="advanced", server_type="vanilla", minecraft_version="1.21.1"
         )
 
-        # Set/get protection on main; remove protection on main rejected
+        # Set/get protection on main; removing main protection is allowed
         await cb.send(CreateBranchCommand(server_id=sid, name="main"))
         assert (await qb.ask(GetBranchProtectionQuery(server_id=sid, branch_name="main")))[
             "is_protected"
@@ -3013,7 +3017,7 @@ class TestVersionControlCommandsQueriesAndProtection:
         r_unprot_main = await cb.send(
             RemoveBranchProtectionCommand(server_id=sid, branch_name="main")
         )
-        assert r_unprot_main.success is False and r_unprot_main.error_code == "CONFLICT"
+        assert r_unprot_main.success is True and r_unprot_main.details["is_protected"] is False
 
         # Merge into main allowed without force
         async with database.session_factory() as session:

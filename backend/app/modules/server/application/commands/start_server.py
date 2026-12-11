@@ -112,16 +112,6 @@ async def _resolve_main_and_deployed_shas(
     return main_sha, deployed_sha
 
 
-async def _is_live_tree_diverged_from_main(server_id: str, server_root: Path) -> bool:
-    """Return True when the live deployed commit SHA differs from ``refs/heads/main``.
-
-    Prevents ``StartServerHandler`` from silently overwriting a historically
-    restored commit or an auto-rolled-back live tree with ``refs/heads/main``.
-    """
-    main_sha, deployed_sha = await _resolve_main_and_deployed_shas(server_id, server_root)
-    return bool(deployed_sha and main_sha and deployed_sha != main_sha)
-
-
 class _MainForwardSyncDecision:
     """Outcome of checking whether merged ``main`` should sync before start."""
 
@@ -143,6 +133,85 @@ class _MainForwardSyncDecision:
         self.reason = reason
 
 
+async def _unprotected_main_dirty_paths(
+    server_id: str, server_root: Path
+) -> list[str] | None:
+    """Dirty worktree paths for an unprotected ``main``; None skips the guard.
+
+    Returns None when the stored ``main`` row is missing or protected, the
+    worktree is absent, or the check cannot run. Returns an empty list when
+    ``main`` is unprotected and clean.
+    """
+    try:
+        from sqlalchemy import select
+
+        from app.modules.versioning.infrastructure.models import ServerBranchModel
+
+        async with database.session_factory() as session:
+            row = (
+                await session.execute(
+                    select(ServerBranchModel).where(
+                        ServerBranchModel.server_id == server_id,
+                        ServerBranchModel.name == "main",
+                    )
+                )
+            ).scalars().first()
+        if row is None or bool(getattr(row, "is_protected", False)):
+            return None
+    except Exception:  # noqa: BLE001 - unknown state skips the guard
+        logger.warning(
+            'Main protection lookup failed during start sync check — server_id=%s',
+            server_id,
+            exc_info=True,
+        )
+        return None
+
+    try:
+        from app.core.host_state import resolve_host_state_layout
+        from app.modules.versioning.infrastructure.git_branches import GitBranchService
+
+        layout = resolve_host_state_layout()
+        svc = GitBranchService(layout)
+        info = await asyncio.to_thread(svc.get_branch, server_id, server_root, "main")
+        if info is None or info.worktree_path is None:
+            return None
+        if not await asyncio.to_thread(
+            svc.has_uncommitted_changes, server_id, server_root, "main"
+        ):
+            return []
+        runner = await asyncio.to_thread(svc.open_runner, server_id, server_root)
+        result = await asyncio.to_thread(
+            runner.run,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--no-renames",
+            cwd=info.worktree_path,
+            check=False,
+        )
+        if result.returncode != 0:
+            return []
+        paths: list[str] = []
+        for raw_line in result.stdout.splitlines():
+            if len(raw_line) < 4:
+                continue
+            relpath = raw_line[3:].strip()
+            if " -> " in relpath:
+                relpath = relpath.split(" -> ", 1)[1].strip()
+            if len(relpath) >= 2 and relpath.startswith('"') and relpath.endswith('"'):
+                relpath = relpath[1:-1]
+            if relpath:
+                paths.append(relpath)
+        return paths
+    except Exception:  # noqa: BLE001 - unknown state skips the guard
+        logger.warning(
+            'Main dirty-worktree check failed during start sync check — server_id=%s',
+            server_id,
+            exc_info=True,
+        )
+        return None
+
+
 async def _evaluate_main_forward_sync(
     server_id: str, server_root: Path
 ) -> _MainForwardSyncDecision:
@@ -156,6 +225,15 @@ async def _evaluate_main_forward_sync(
     from app.core.exceptions import ConflictError
 
     main_sha, deployed_sha = await _resolve_main_and_deployed_shas(server_id, server_root)
+    dirty_main_paths = await _unprotected_main_dirty_paths(server_id, Path(server_root))
+    if dirty_main_paths:
+        return _MainForwardSyncDecision(
+            "dirty_main",
+            deployed_sha=deployed_sha,
+            main_sha=main_sha,
+            conflicting_paths=tuple(dirty_main_paths),
+            reason="main worktree has uncommitted changes",
+        )
     if not main_sha or not deployed_sha or deployed_sha == main_sha:
         return _MainForwardSyncDecision(
             "current", deployed_sha=deployed_sha, main_sha=main_sha
@@ -629,10 +707,63 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                         },
                     )
 
+                async def _fail_start_dirty_main(
+                    _decision: _MainForwardSyncDecision,
+                ) -> CommandResult:
+                    async with UnitOfWork(self._event_bus) as _uow:
+                        _repo = SQLServerRepository(_uow.session)
+                        _srv = await _repo.get(server_id)
+                        _srv.mark_stopped()
+                        await _repo.save(_srv)
+                        for _event in _srv.collect_events():
+                            _uow.add_event(_event)
+                        await _uow.commit()
+                    return CommandResult(
+                        success=False,
+                        error=(
+                            "Uncommitted changes on unprotected 'main' must be "
+                            "committed or moved to a branch before starting."
+                        ),
+                        error_code="LIVE_SYNC_DIRTY_MAIN",
+                        details={
+                            "branch": "main",
+                            "dirty_paths": list(_decision.conflicting_paths),
+                        },
+                    )
+
                 decision: _MainForwardSyncDecision | None = None
                 try:
                     live_root = Path(server.deployment.server_directory())
                     decision = await _evaluate_main_forward_sync(sid, live_root)
+                    if decision.action == "dirty_main":
+                        return await _fail_start_dirty_main(decision)
+                    try:
+                        from app.core.exceptions import MergeConflictError
+                        from app.modules.server.application.branch_settings import (
+                            auto_merge_pending_settings_on_restart,
+                        )
+
+                        _applied_settings = await auto_merge_pending_settings_on_restart(
+                            sid, event_bus=self._event_bus
+                        )
+                    except MergeConflictError as _settings_exc:
+                        async with UnitOfWork(self._event_bus) as _uow:
+                            _repo = SQLServerRepository(_uow.session)
+                            _srv = await _repo.get(server_id)
+                            _srv.mark_stopped()
+                            await _repo.save(_srv)
+                            for _event in _srv.collect_events():
+                                _uow.add_event(_event)
+                            await _uow.commit()
+                        return CommandResult(
+                            success=False,
+                            error=f"Pending settings auto-merge conflict: {_settings_exc}",
+                            error_code="MERGE_CONFLICT",
+                        )
+                    if _applied_settings:
+                        decision = await _evaluate_main_forward_sync(sid, live_root)
+                        if decision.action == "dirty_main":
+                            return await _fail_start_dirty_main(decision)
                     if decision.action == "conflict":
                         _files = ", ".join(decision.conflicting_paths[:5])
                         _detail = (

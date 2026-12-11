@@ -496,10 +496,7 @@ class CreateServerHandler(CommandHandler[CreateServerCommand]):
                     from app.modules.versioning.application.advanced_initialization import (
                         initialize_advanced_server,
                     )
-                    from app.modules.versioning.domain.entities import (
-                        BranchProtectionPolicy,
-                        ServerBranch,
-                    )
+                    from app.modules.versioning.domain.entities import ServerBranch
                     from app.modules.versioning.domain.value_objects import BranchStatus
                     from app.modules.versioning.infrastructure.repository import (
                         SQLVersioningRepository,
@@ -520,8 +517,7 @@ class CreateServerHandler(CommandHandler[CreateServerCommand]):
                                     server_id=str(server_id),
                                     name="main",
                                     status=BranchStatus.ACTIVE,
-                                    is_protected=True,
-                                    protection_policy=BranchProtectionPolicy(),
+                                    is_protected=False,
                                 )
                             )
                         await branch_uow.commit()

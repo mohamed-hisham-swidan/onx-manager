@@ -16,6 +16,7 @@ class CreateBranchRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     head_commit_id: str | None = None
     from_commit: str | None = Field(default=None, max_length=64)
+    move_dirty_from: str | None = Field(default=None, max_length=100)
 
     @field_validator("from_commit")
     @classmethod
@@ -80,6 +81,8 @@ class CommitResponse(BaseResponse):
     changes_summary: dict[str, Any] | None = None
     warnings: list[Any] = Field(default_factory=list)
     noop: bool = False
+    source_branch: str | None = None
+    restored_from_sha: str | None = None
 
 
 class CreateTagRequest(BaseModel):
@@ -319,6 +322,7 @@ class RefreshServerHttpRequest(BaseModel):
     background: bool = False
     run_health_gate: bool = False
     start_after_apply: bool = False
+    apply_to_live: bool = True
     allow_unknown_runtime_override: bool = Field(default=False, strict=True)
     runtime_override_reason: str | None = Field(default=None, min_length=1, max_length=500)
 
@@ -331,6 +335,9 @@ class RefreshServerResponse(BaseModel):
     operation_id: str | None = None
     rolled_back: bool = False
     error: str | None = None
+    commit_sha: str | None = None
+    target_main_sha: str | None = None
+    applied_to_live: bool = True
 
 
 class RollbackRefreshHttpRequest(BaseModel):

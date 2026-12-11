@@ -12,7 +12,7 @@ This module is the foundation of the seven-step live refresh:
   whose worker thread is always joined before cleanup (``H-6``);
 * previous-tree retention policy parsing and journaled cleanup
   (``D-P25-11``);
-* the 4-step Test Boot, automatic triad rollback (Class A+B fast rename or
+* the 4-step Boot Check, automatic triad rollback (Class A+B fast rename or
   re-export, Class C snapshot restore, Class E backup restore), the
   ``LiveRefreshService`` seven-step refresh, and explicit confirm/unpin.
 
@@ -1097,7 +1097,7 @@ class RefreshOrchestrator:
 
 
 # ----------------------------------------------------------------------
-# Test Boot (4 steps)
+# Boot Check (4 steps)
 # ----------------------------------------------------------------------
 
 
@@ -1258,7 +1258,7 @@ class ManualRuntimeOverride:
     def require_offline(self, run_health_gate: bool) -> None:
         if run_health_gate:
             raise ValidationError(
-                "Disable the Test Boot for emergency offline maintenance", field="run_health_gate"
+                "Disable the Boot Check for emergency offline maintenance", field="run_health_gate"
             )
 
 
@@ -1980,6 +1980,7 @@ class LiveRefreshRequest:
     run_health_gate: bool = True
     start_after_apply: bool = False
     edit_selection: EditSelection | None = None
+    reset_main_ref_to: str | None = None
 
     @property
     def is_full_upgrade(self) -> bool:
@@ -2069,7 +2070,7 @@ def resolve_refresh_boot_timeout(
     *candidates: Any,
     default: float,
 ) -> float:
-    """Pick the Test Boot boot timeout: the largest configured positive value.
+    """Pick the Boot Check boot timeout: the largest configured positive value.
 
     A server may configure ``startup_timeout_seconds`` and/or
     ``health_gate_boot_timeout_seconds``; the live refresh must honor the most
@@ -2997,7 +2998,7 @@ class LiveRefreshService:
             if not health.passed:
                 await _restore_server_metadata_snapshot(repo_sf, segment, prev_server_metadata)
                 if on_log is not None:
-                    await on_log("Test Boot failed; restoring the previous live version...")
+                    await on_log("Boot Check failed; restoring the previous live version...")
                 rolled = await _finish_before_cancelling(
                     self._rollback.rollback(
                         segment,
@@ -3006,6 +3007,19 @@ class LiveRefreshService:
                         fencing_token=token,
                     )
                 )
+                if request.reset_main_ref_to and self._reset_main_ref is not None:
+                    await run_thread_shielded(
+                        partial(
+                            self._reset_main_ref,
+                            segment,
+                            request.reset_main_ref_to,
+                        )
+                    )
+                    await _sync_main_branch_head(
+                        getattr(self._repository, "_session_factory", None),
+                        segment,
+                        request.reset_main_ref_to,
+                    )
                 return LiveRefreshResult(
                     journal=rolled.journal,
                     health=health,
@@ -3408,12 +3422,12 @@ class LiveRefreshService:
                     await asyncio.to_thread(runtime.stop)
                 reason_text = health.reason or health.failed_step or "unknown"
                 logger.warning(
-                    "Post-rollback Test Boot failed for %s: %s",
+                    "Post-rollback Boot Check failed for %s: %s",
                     segment,
                     reason_text,
                 )
                 raise ConflictError(
-                    f"Test Boot failed after rollback: {reason_text}. "
+                    f"Boot Check failed after rollback: {reason_text}. "
                     "The restored server was left stopped."
                 )
             return result
@@ -3448,6 +3462,7 @@ class RefreshServerCommand(Command):
     request: LiveRefreshRequest
     actor_id: str | None = None
     runtime_override: ManualRuntimeOverride | None = None
+    reset_main_on_rollback: bool = False
 
 
 class ConfirmUpgradeCommand(Command):
@@ -3480,12 +3495,22 @@ RefreshServiceFactory = (
 
 
 async def _resolve_refresh_service(
-    service: RefreshServiceFactory, server_id: str
+    service: RefreshServiceFactory,
+    server_id: str,
+    *,
+    reset_main_on_rollback: bool = False,
 ) -> LiveRefreshService:
     """Resolve a per-request service, awaiting an async factory when supplied."""
     if isinstance(service, LiveRefreshService):
         return service
-    result = service(server_id)
+    try:
+        params = inspect.signature(service).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "reset_main_on_rollback" in params:
+        result = service(server_id, reset_main_on_rollback=reset_main_on_rollback)  # type: ignore[operator]
+    else:
+        result = service(server_id)  # type: ignore[operator]
     if inspect.isawaitable(result):
         return await cast(Awaitable[LiveRefreshService], result)
     return cast(LiveRefreshService, result)
@@ -3504,7 +3529,13 @@ class RefreshServerCommandHandler(CommandHandler[RefreshServerCommand]):
                 "command server_id does not match the refresh request",
                 field="server_id",
             )
-        service = await _resolve_refresh_service(self._service, command.server_id)
+        service = await _resolve_refresh_service(
+            self._service,
+            command.server_id,
+            reset_main_on_rollback=bool(
+                getattr(command, "reset_main_on_rollback", False)
+            ),
+        )
         if command.runtime_override is not None:
             return await service.refresh(command.request, runtime_override=command.runtime_override)
         return await service.refresh(command.request)

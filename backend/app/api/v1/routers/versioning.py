@@ -820,6 +820,7 @@ async def create_branch(
         name=body.name,
         head_commit_id=body.head_commit_id,
         from_commit=body.from_commit,
+        move_dirty_from=body.move_dirty_from,
     )
     try:
         res = await command_bus.send(cmd)
@@ -1140,6 +1141,7 @@ async def merge_commits_endpoint(
         force_reason=body.force_reason,
         caller_permissions=_effective_commit_permissions(_current_user),
         on_dirty=body.on_dirty,
+        source_branch_name=body.source_branch_name,
     )
     try:
         res = await command_bus.send(cmd)
@@ -1602,25 +1604,6 @@ async def get_refresh_state(
         deployed = await journal_repo.get_latest_deployed_for_server(server_id)
         if deployed is not None and deployed.target_main_sha:
             live_commit_sha = deployed.target_main_sha
-    if live_commit_sha is None and latest is None:
-        # Before the first deployment, only the initial snapshot represents the live tree.
-        with contextlib.suppress(Exception):
-            import subprocess as _sp
-
-            repo_git = _rhl().repo_dir(server_id) / "repo.git"
-            if repo_git.is_dir():
-                baseline = await asyncio.to_thread(
-                    _sp.run,
-                    [
-                        "git", "--git-dir", str(repo_git), "rev-list", "--first-parent",
-                        "--max-parents=0", "refs/heads/main",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
-                if baseline.returncode == 0 and baseline.stdout.strip():
-                    live_commit_sha = baseline.stdout.strip()
     return RefreshStateResponse(
         server_id=server_id,
         active_journal=active_s,
@@ -1875,6 +1858,134 @@ async def post_refresh(
                     LockfileService(layout).read, server_id
                 )
 
+    # Forward restore: restoring a historical ancestor of main creates a new
+    # forward commit on main carrying the target tree, instead of rewinding
+    # the main ref. The live tree only changes when apply_to_live is true.
+    reset_main_ref_to: str | None = None
+    restore_commit_sha: str | None = None
+    if body.target_main_sha and target_main_sha and repo_dir.is_dir():
+        _main_head_res = await asyncio.to_thread(
+            _sp.run,
+            [
+                "git",
+                "--git-dir",
+                str(repo_dir),
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/main^{commit}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        _main_head_sha = (
+            _main_head_res.stdout.strip()
+            if _main_head_res.returncode == 0 and _main_head_res.stdout.strip()
+            else None
+        )
+        if _main_head_sha and target_main_sha != _main_head_sha:
+            _anc_res = await asyncio.to_thread(
+                _sp.run,
+                [
+                    "git",
+                    "--git-dir",
+                    str(repo_dir),
+                    "merge-base",
+                    "--is-ancestor",
+                    target_main_sha,
+                    _main_head_sha,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if _anc_res.returncode == 0:
+                from app.modules.versioning.application.refresh_operation import (
+                    cas_search_roots,
+                    missing_required,
+                    verify_local_cache,
+                )
+
+                _artifacts = await asyncio.to_thread(
+                    verify_local_cache,
+                    layout,
+                    target_lockfile,
+                    cas_search_roots(live_dir),
+                )
+                _missing = missing_required(_artifacts)
+                if _missing:
+                    _names = ", ".join(str(a.get("name")) for a in _missing[:6])
+                    raise HTTPException(  # noqa: B904
+                        status_code=409,
+                        detail=(
+                            "Required artifacts for the restore target are missing "
+                            f"from the local cache: {_names}"
+                        ),
+                    )
+                from app.modules.versioning.infrastructure.git_merge import (
+                    GitMergeService,
+                )
+
+                _restore_result = await asyncio.to_thread(
+                    GitMergeService(layout).create_forward_restore_commit,
+                    server_id,
+                    live_dir,
+                    target_main_sha,
+                    f"Restore main to {target_main_sha[:8]}",
+                )
+                restore_commit_sha = _restore_result.commit_id
+                if restore_commit_sha != _main_head_sha:
+                    from sqlalchemy import select as _sa_select
+
+                    from app.modules.versioning.infrastructure.git_commit_identity import (
+                        ensure_server_commit,
+                        manifest_dict,
+                    )
+                    from app.modules.versioning.infrastructure.models import (
+                        ServerBranchModel as _BranchModel,
+                    )
+
+                    _loader_id = str(
+                        getattr(getattr(target_lockfile, "loader", None), "id", "") or ""
+                    )
+                    _mc_version = str(getattr(target_lockfile, "mc", "") or "")
+                    async with database.session_factory() as _restore_session:
+                        _main_row = (
+                            await _restore_session.execute(
+                                _sa_select(_BranchModel).where(
+                                    _BranchModel.server_id == server_id,
+                                    _BranchModel.name == "main",
+                                )
+                            )
+                        ).scalars().first()
+                        await ensure_server_commit(
+                            _restore_session,
+                            server_id=server_id,
+                            commit_id=restore_commit_sha,
+                            message=f"Restore main to {target_main_sha[:8]}",
+                            manifest=manifest_dict(
+                                _loader_id,
+                                _mc_version,
+                                extras={"restored_from_sha": target_main_sha},
+                            ),
+                            branch_id=_main_row.id if _main_row is not None else None,
+                            parent_commit_id=_main_head_sha,
+                        )
+                        if _main_row is not None:
+                            _main_row.head_commit_id = restore_commit_sha
+                        await _restore_session.commit()
+                if not body.apply_to_live:
+                    return RefreshServerResponse(
+                        server_id=server_id,
+                        status="ok",
+                        commit_sha=restore_commit_sha,
+                        target_main_sha=restore_commit_sha,
+                        applied_to_live=False,
+                    )
+                reset_main_ref_to = _main_head_sha
+                target_main_sha = restore_commit_sha
+
     # Cross-version restore (MC version or loader changed): force the full
     # upgrade path so stale cache/, versions/, libraries/, .fabric/server,
     # plugins/.paper-remapped and old root jars are not carried into the new tree.
@@ -1902,6 +2013,7 @@ async def post_refresh(
         run_health_gate=body.run_health_gate,
         start_after_apply=body.start_after_apply,
         edit_selection=body.edit_selection,
+        reset_main_ref_to=reset_main_ref_to,
     )
     actor_id = str(_current_user.get("user_id") or _current_user.get("id") or "")
 
@@ -1918,7 +2030,11 @@ async def post_refresh(
         from app.registration import _build_live_refresh_service
 
         eff_bus = event_bus or get_event_bus()
-        service = await _build_live_refresh_service(server_id, event_bus=eff_bus)
+        service = await _build_live_refresh_service(
+            server_id,
+            event_bus=eff_bus,
+            reset_main_on_rollback=reset_main_ref_to is not None,
+        )
         loader_id = str(getattr(getattr(target_lockfile, "loader", None), "id", "") or "")
         target_mc = str(getattr(target_lockfile, "mc", "") or "")
         target_label = (
@@ -1970,7 +2086,12 @@ async def post_refresh(
         if response is not None:
             response.status_code = 202
         return RefreshServerResponse(
-            server_id=server_id, status="accepted", operation_id=op.id
+            server_id=server_id,
+            status="accepted",
+            operation_id=op.id,
+            commit_sha=restore_commit_sha,
+            target_main_sha=target_main_sha,
+            applied_to_live=True,
         )
 
     cmd = RefreshServerCommand(
@@ -1978,6 +2099,7 @@ async def post_refresh(
         request=req,
         actor_id=actor_id,
         runtime_override=runtime_override,
+        reset_main_on_rollback=reset_main_ref_to is not None,
     )
     res = await command_bus.send(cmd)
     check_command_result(res)
@@ -1995,7 +2117,7 @@ async def post_refresh(
         error = (
             getattr(getattr(result_data, "health", None), "reason", None)
             or getattr(journal, "error", None)
-            or "Test Boot failed; automatically rolled back to previous live version"
+            or "Boot Check failed; automatically rolled back to previous live version"
         )
     return RefreshServerResponse(
         server_id=server_id,
@@ -2004,6 +2126,9 @@ async def post_refresh(
         status="rolled_back" if rolled_back else "ok",
         rolled_back=rolled_back,
         error=str(error) if error else None,
+        commit_sha=restore_commit_sha,
+        target_main_sha=target_main_sha,
+        applied_to_live=True,
     )
 
 
@@ -2263,19 +2388,56 @@ async def delete_class_c_snapshot(
     server_id: str,
     snapshot_id: str,
     _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:commit"))],
+    unpin_only: bool = Query(default=False),
+    force: bool = Query(default=False),
 ) -> ClassCSnapshotDeleteResponse:
     from app.core.host_state import resolve_host_state_layout
     from app.modules.versioning.application.repo_lease import RepoLeaseManager
     from app.modules.versioning.infrastructure.class_c_snapshot import ClassCSnapshotService
+
     layout = resolve_host_state_layout()
+
+    async def _locked_by_active_journal() -> bool:
+        with contextlib.suppress(Exception):
+            from app.modules.versioning.infrastructure.refresh_journal import (
+                RefreshJournalRepository,
+            )
+
+            active = await RefreshJournalRepository(layout).get_active_for_server(server_id)
+            return bool(
+                active is not None
+                and getattr(active, "class_c_snapshot_id", None) == snapshot_id
+            )
+        return False
+
     async with RepoLeaseManager(locks_dir=layout.locks).acquire(server_id, holder="class-c-snapshot-delete"):  # noqa: E501
         svc = ClassCSnapshotService(layout)
         try:
+            if unpin_only:
+                if await _locked_by_active_journal():
+                    raise HTTPException(  # noqa: B904
+                        status_code=409,
+                        detail="BACKUP_PINNED",
+                    )
+                svc.unpin_snapshot(server_id, snapshot_id)
+                return ClassCSnapshotDeleteResponse(
+                    status="unpinned", server_id=server_id, snapshot_id=snapshot_id
+                )
+            if force:
+                if await _locked_by_active_journal():
+                    raise HTTPException(  # noqa: B904
+                        status_code=409,
+                        detail="BACKUP_PINNED",
+                    )
+                with contextlib.suppress(Exception):
+                    svc.unpin_snapshot(server_id, snapshot_id)
             svc.delete_snapshot(server_id, snapshot_id)
+        except HTTPException:
+            raise
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Snapshot not found")  # noqa: B904
         except Exception as exc:
-            if "PINNED" in str(exc).upper():
+            if "PINNED" in str(exc).upper() or "pinned" in str(exc).lower():
                 raise HTTPException(status_code=409, detail="BACKUP_PINNED")  # noqa: B904
             raise
         return ClassCSnapshotDeleteResponse(server_id=server_id, snapshot_id=snapshot_id)
@@ -2383,7 +2545,32 @@ async def extract_secret(
     from app.modules.versioning.infrastructure.server_secret_vault import ServerSecretVault
 
     if body.branch == "main":
-        raise HTTPException(status_code=403, detail="Direct writes to 'main' are forbidden")  # noqa: B904
+        from sqlalchemy import select as _sa_select_main
+
+        from app.core.persistence.db import database as _extract_db
+        from app.modules.versioning.infrastructure.models import (
+            ServerBranchModel as _ExtractBranchModel,
+        )
+
+        async with _extract_db.session_factory() as _extract_session:
+            _main_row = (
+                await _extract_session.execute(
+                    _sa_select_main(_ExtractBranchModel).where(
+                        _ExtractBranchModel.server_id == server_id,
+                        _ExtractBranchModel.name == "main",
+                    )
+                )
+            ).scalars().first()
+        _main_policy = getattr(_main_row, "protection_policy", None) if _main_row else None
+        _main_allow_direct = (
+            bool(_main_policy.get("allow_direct_commit", False))
+            if isinstance(_main_policy, dict)
+            else False
+        )
+        if _main_row is None or (
+            bool(getattr(_main_row, "is_protected", False)) and not _main_allow_direct
+        ):
+            raise HTTPException(status_code=403, detail="Direct writes to 'main' are forbidden")  # noqa: B904
     if "/" in body.branch or "\\" in body.branch or ".." in body.branch or "\x00" in body.branch:
         raise HTTPException(status_code=422, detail="Invalid branch name")  # noqa: B904
     try:

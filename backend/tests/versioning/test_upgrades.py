@@ -8456,7 +8456,7 @@ class TestModpackUpgradeApi:
         assert len(log_lines) >= 4
         assert any("Staging server core" in line for line in log_lines)
         assert any("Swapping live directory" in line for line in log_lines)
-        assert any("Test Boot" in line for line in log_lines)
+        assert any("Boot Check" in line for line in log_lines)
 
         assert (
             await p55_api.client.post(

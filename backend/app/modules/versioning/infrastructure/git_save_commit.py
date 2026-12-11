@@ -390,12 +390,21 @@ class GitSaveCommitService:
         message: str,
         *,
         strict_config_parse: bool = True,
+        main_direct_commit_allowed: bool | None = None,
     ) -> GitSaveCommitResult:
         if branch_name == MAIN_BRANCH:
-            raise BranchProtectedError(
-                "Direct commits to branch 'main' are forbidden; "
-                "commit to a working branch and merge instead"
-            )
+            allowed = main_direct_commit_allowed
+            if allowed is None:
+                from app.modules.versioning.infrastructure.git_commit_identity import (
+                    branch_blocks_direct_commit_sync,
+                )
+
+                allowed = not branch_blocks_direct_commit_sync(server_id, branch_name)
+            if not allowed:
+                raise BranchProtectedError(
+                    "Direct commits to branch 'main' are forbidden; "
+                    "commit to a working branch and merge instead"
+                )
         if not isinstance(message, str) or not message.strip():
             raise ValidationError("Commit message must not be empty", field="message")
         if len(message) > MAX_MESSAGE_LENGTH:

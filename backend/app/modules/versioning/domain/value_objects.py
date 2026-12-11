@@ -84,6 +84,8 @@ class CommitManifest:
     mods: list[dict[str, Any]] = field(default_factory=list)  # list of ModReference dicts
     env_vars: dict[str, str] = field(default_factory=dict)
     java_args: str = ""
+    source_branch: str | None = None
+    restored_from_sha: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -98,6 +100,10 @@ class CommitManifest:
         minecraft_version = str(self.minecraft_version or "").strip()
         if minecraft_version:
             result["minecraft_version"] = minecraft_version
+        if self.source_branch:
+            result["source_branch"] = self.source_branch
+        if self.restored_from_sha:
+            result["restored_from_sha"] = self.restored_from_sha
         return result
 
     @classmethod
@@ -112,6 +118,10 @@ class CommitManifest:
             mods=raw.get("mods", []),
             env_vars=raw.get("env_vars", {}),
             java_args=raw.get("java_args", ""),
+            source_branch=str(raw["source_branch"]) if raw.get("source_branch") else None,
+            restored_from_sha=(
+                str(raw["restored_from_sha"]) if raw.get("restored_from_sha") else None
+            ),
         )
 
 
@@ -128,6 +138,8 @@ class Tree:
     mods: list[dict[str, Any]] = field(default_factory=list)
     env_vars: dict[str, str] = field(default_factory=dict)
     java_args: str = ""
+    source_branch: str | None = None
+    restored_from_sha: str | None = None
 
     @classmethod
     def from_manifest(cls, manifest: CommitManifest) -> Tree:
@@ -142,6 +154,8 @@ class Tree:
             mods=list(manifest.mods),
             env_vars=dict(manifest.env_vars),
             java_args=manifest.java_args,
+            source_branch=manifest.source_branch,
+            restored_from_sha=manifest.restored_from_sha,
         )
 
     def to_manifest(self) -> CommitManifest:
@@ -152,6 +166,8 @@ class Tree:
             mods=list(self.mods),
             env_vars=dict(self.env_vars),
             java_args=self.java_args,
+            source_branch=self.source_branch,
+            restored_from_sha=self.restored_from_sha,
         )
 
 

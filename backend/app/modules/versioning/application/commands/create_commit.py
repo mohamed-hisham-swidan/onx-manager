@@ -169,16 +169,9 @@ class CreateCommitHandler(CommandHandler[CreateCommitCommand]):
         """Run the native Git Save & Commit path for an Advanced repository."""
         from app.modules.versioning.domain.events import CommitCreatedEvent
         from app.modules.versioning.domain.value_objects import BranchStatus
-        from app.modules.versioning.infrastructure.git_repository import MAIN_BRANCH
         from app.modules.versioning.infrastructure.git_save_commit import (
             GitSaveCommitService,
         )
-
-        if command.branch_name == MAIN_BRANCH:
-            raise BranchProtectedError(
-                "Direct commits to branch 'main' are forbidden; "
-                "commit to a working branch and merge instead"
-            )
 
         branch = await versioning_repo.get_branch_by_name(command.server_id, command.branch_name)
         if branch is None:
@@ -200,6 +193,7 @@ class CreateCommitHandler(CommandHandler[CreateCommitCommand]):
             context.server_root,
             command.branch_name,
             command.message,
+            main_direct_commit_allowed=branch.can_commit_directly() or command.force,
         )
 
         from app.modules.versioning.domain.value_objects import (

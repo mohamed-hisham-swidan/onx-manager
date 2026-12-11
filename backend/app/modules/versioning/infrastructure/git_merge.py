@@ -241,6 +241,190 @@ class GitMergeService:
                 return False
         return True
 
+    def create_forward_restore_commit(
+        self,
+        server_id: str,
+        server_root: str | os.PathLike[str],
+        target_sha: str,
+        message: str,
+    ) -> GitMergeResult:
+        """Create a forward restore commit on ``main`` carrying ``target_sha``'s tree.
+
+        The new commit ``R`` has ``target_sha``'s tree with the current
+        ``main`` head as its single parent, so history only moves forward.
+        Returns the existing ``main`` head unchanged when both trees already
+        match. Raises before moving any ref when the ``main`` worktree is
+        dirty or ``target_sha`` is not an ancestor of ``main``.
+        """
+        runner = self._open_runner(server_id)
+        env = runner._build_env()
+        repo_git = self._layout.repo_dir(server_id) / "repo.git"
+        root = Path(server_root)
+
+        def _resolve(ref: str) -> str | None:
+            res = self._run_git(
+                [self._git_executable, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                cwd=repo_git,
+                env=env,
+            )
+            return res.stdout.decode().strip() or None if res.returncode == 0 else None
+
+        main_head = _resolve("refs/heads/main")
+        if main_head is None:
+            raise NotFoundError("Branch 'main' not found")
+        target_full = _resolve(target_sha)
+        if target_full is None:
+            raise NotFoundError(f"Commit '{target_sha}' not found")
+
+        ancestor = self._run_git(
+            [
+                self._git_executable,
+                "merge-base",
+                "--is-ancestor",
+                target_full,
+                main_head,
+            ],
+            cwd=repo_git,
+            env=env,
+        )
+        if ancestor.returncode != 0:
+            raise ConflictError(
+                "Forward restore target must be an ancestor of 'main'"
+            )
+
+        branches = GitBranchService(self._layout)
+        main_info = branches.get_branch(server_id, root, "main")
+        main_wt = (
+            main_info.worktree_path
+            if main_info is not None and main_info.worktree_path is not None
+            else None
+        )
+        if main_wt is not None and main_info is not None and main_info.worktree_locked:
+            from app.core.exceptions import BranchRuntimeActiveError
+
+            raise BranchRuntimeActiveError(
+                "Cannot forward-restore while the 'main' worktree runtime is active "
+                f"({main_info.worktree_lock_reason or 'locked'}). Stop the server first."
+            )
+        if main_wt is not None:
+            status = self._run_git(
+                [
+                    self._git_executable,
+                    "status",
+                    "--porcelain=v1",
+                    "--untracked-files=all",
+                    "--no-renames",
+                ],
+                cwd=main_wt,
+                env=env,
+            )
+            if status.returncode == 0 and status.stdout.decode(errors="replace").strip():
+                dirty = [
+                    line[3:].strip()
+                    for line in status.stdout.decode(errors="replace").splitlines()
+                    if len(line) >= 4 and line[3:].strip()
+                ]
+                raise DirtyWorktreeError(
+                    "main",
+                    details={"branch": "main", "dirty_paths": dirty[:20]},
+                )
+
+        def _tree(ref: str) -> str:
+            res = self._run_git(
+                [self._git_executable, "rev-parse", f"{ref}^{{tree}}"],
+                cwd=repo_git,
+                env=env,
+                check=True,
+            )
+            return res.stdout.decode().strip()
+
+        target_tree = _tree(target_full)
+        if target_tree == _tree(main_head):
+            return GitMergeResult(
+                commit_id=main_head,
+                target_branch_name="main",
+                parent_commit_ids=(main_head, target_full),
+                base_commit_id=None,
+                changed_files=(),
+                warnings=("noop",),
+            )
+
+        ct = self._run_git(
+            [
+                self._git_executable,
+                "commit-tree",
+                target_tree,
+                "-p",
+                main_head,
+                "-m",
+                message,
+            ],
+            cwd=repo_git,
+            env={
+                **env,
+                "GIT_AUTHOR_NAME": "ONX Manager",
+                "GIT_AUTHOR_EMAIL": "onx-manager@localhost",
+                "GIT_COMMITTER_NAME": "ONX Manager",
+                "GIT_COMMITTER_EMAIL": "onx-manager@localhost",
+            },
+            check=True,
+        )
+        new_commit = ct.stdout.decode().strip()
+
+        ur = self._run_git(
+            [
+                self._git_executable,
+                "update-ref",
+                "refs/heads/main",
+                new_commit,
+                main_head,
+            ],
+            cwd=repo_git,
+            env=env,
+        )
+        if ur.returncode != 0:
+            raise ConflictError("Branch 'main' head moved concurrently during restore")
+
+        if main_wt is not None:
+            try:
+                self._run_git(
+                    [self._git_executable, "reset", "--hard", new_commit],
+                    cwd=main_wt,
+                    env=runner._build_env(),
+                    check=True,
+                )
+                hv = self._run_git(
+                    [self._git_executable, "rev-parse", "HEAD"],
+                    cwd=main_wt,
+                    env=runner._build_env(),
+                )
+                if hv.stdout.decode().strip() != new_commit:
+                    raise ConflictError("Worktree sync failed")
+            except Exception:
+                self.rollback_ref(
+                    server_id,
+                    "main",
+                    from_sha=new_commit,
+                    to_sha=main_head,
+                    target_worktree=main_wt,
+                )
+                raise
+
+        diff = runner.run("diff", "--name-only", main_head, new_commit, check=False)
+        changed = (
+            tuple(line for line in diff.stdout.splitlines() if line)
+            if diff.returncode == 0
+            else ()
+        )
+        return GitMergeResult(
+            commit_id=new_commit,
+            target_branch_name="main",
+            parent_commit_ids=(main_head, target_full),
+            base_commit_id=None,
+            changed_files=changed,
+            warnings=(),
+        )
+
     def merge(
         self,
         server_id,

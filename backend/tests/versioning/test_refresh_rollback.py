@@ -72,7 +72,7 @@ from app.modules.server.application.commands.restart_server import (
 from app.modules.server.application.commands.start_server import (
     StartServerCommand,
     StartServerHandler,
-    _is_live_tree_diverged_from_main,
+    _resolve_main_and_deployed_shas,
 )
 from app.modules.server.application.commands.stop_server import StopServerCommand
 from app.modules.server.application.lifecycle_lock import ServerLifecycleLeaseManager
@@ -4901,14 +4901,16 @@ async def test_cv06_start_server_detects_diverged_live_tree(tmp_path: Path) -> N
             json.dumps({"target_main_sha": sha_v1}),
             encoding="utf-8",
         )
-        assert await _is_live_tree_diverged_from_main(server_id, server_root) is True
+        main_sha, deployed_sha = await _resolve_main_and_deployed_shas(server_id, server_root)
+        assert main_sha == sha_v2 and deployed_sha == sha_v1 and main_sha != deployed_sha
 
         # Live tree deployed at sha_v2 matching refs/heads/main -> NOT diverged!
         (server_root / EXPORT_MARKER_NAME).write_text(
             json.dumps({"target_main_sha": sha_v2}),
             encoding="utf-8",
         )
-        assert await _is_live_tree_diverged_from_main(server_id, server_root) is False
+        main_sha, deployed_sha = await _resolve_main_and_deployed_shas(server_id, server_root)
+        assert main_sha == deployed_sha == sha_v2
 
 
 def test_cv07_neoforge_1_20_1_unix_args_unified_across_clean_export_and_loader_ref(

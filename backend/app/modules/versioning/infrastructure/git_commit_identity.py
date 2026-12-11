@@ -168,6 +168,55 @@ async def ensure_server_commit(
     return True
 
 
+def branch_blocks_direct_commit_sync(server_id: str, branch_name: str) -> bool:
+    """Return True when the stored branch row blocks direct commits.
+
+    Synchronous best-effort lookup for disk-step helpers that run outside an
+    async session. A missing row blocks ``main`` (fail closed, matching the
+    historical default) and allows working branches.
+    """
+    try:
+        from sqlalchemy import create_engine, select
+        from sqlalchemy.orm import sessionmaker
+
+        from app.core.persistence.db import database
+        from app.modules.versioning.infrastructure.models import ServerBranchModel
+
+        engine = getattr(database, "_engine", None)
+        if engine is None:
+            return branch_name == "main"
+        sync_url = str(engine.url).replace("+aiosqlite", "").replace("+asyncpg", "")
+        sync_engine = create_engine(sync_url, connect_args={"check_same_thread": False})
+        try:
+            factory = sessionmaker(bind=sync_engine, expire_on_commit=False)
+            with factory() as session:
+                row = session.execute(
+                    select(ServerBranchModel).where(
+                        ServerBranchModel.server_id == server_id,
+                        ServerBranchModel.name == branch_name,
+                    )
+                ).scalars().first()
+                if row is None:
+                    return branch_name == "main"
+                if not bool(getattr(row, "is_protected", False)):
+                    return False
+                policy = getattr(row, "protection_policy", None)
+                return not (
+                    isinstance(policy, dict)
+                    and bool(policy.get("allow_direct_commit", False))
+                )
+        finally:
+            sync_engine.dispose()
+    except Exception:  # noqa: BLE001 - unknown protection state fails closed for main
+        logger.warning(
+            "Branch protection lookup failed for server %s branch %s",
+            server_id,
+            branch_name,
+            exc_info=True,
+        )
+        return branch_name == "main"
+
+
 def ensure_server_commit_sync(
     *,
     server_id: str,

@@ -132,8 +132,6 @@ class ServerBranch:
         self.protection_policy = policy or BranchProtectionPolicy()
 
     def unprotect(self) -> None:
-        if self.name == "main":
-            raise ValueError("Branch 'main' is system-protected and cannot be unprotected")
         if self.status == BranchStatus.ARCHIVED:
             raise ValueError(f"Cannot unprotect archived branch '{self.name}'")
         self.is_protected = False

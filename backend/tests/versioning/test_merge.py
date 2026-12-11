@@ -2953,6 +2953,13 @@ async def test_initial_addons_branch_commit_merge_applies_live_sync_with_jars(
 
     main_lock = LockfileService(layout).read(SERVER_ID)
     assert main_lock is not None
+    _lock_deadline = _time.monotonic() + 30.0
+    while _time.monotonic() < _lock_deadline and not any(
+        f.path == "plugins/InitialPlugin.jar" and f.sha256 == digest for f in main_lock.files
+    ):
+        await asyncio.sleep(0.05)
+        main_lock = LockfileService(layout).read(SERVER_ID)
+        assert main_lock is not None
     assert any(
         f.path == "plugins/InitialPlugin.jar" and f.sha256 == digest for f in main_lock.files
     )

@@ -44,6 +44,21 @@ _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _RUNTIME_SETTINGS_RELPATH = "config/onx-runtime.json"
 
 
+def _merge_target_blocks_direct(branch: Any, target_branch_name: str) -> bool:
+    """Whether a merge into the target needs force-bypass permission.
+
+    Merging into ``main`` is the promotion path, so ``main`` never blocks a
+    merge; every other protected branch blocks unless its policy allows
+    direct commits.
+    """
+    if branch is None or target_branch_name == "main":
+        return False
+    if not bool(getattr(branch, "is_protected", False)):
+        return False
+    can_direct = getattr(branch, "can_commit_directly", None)
+    return not bool(can_direct()) if callable(can_direct) else True
+
+
 def _read_worktree_bytes(worktree: Path, relpath: str, *, max_bytes: int) -> bytes | None:
     """Read one regular file from a worktree without following symlinks."""
     from app.core.allowlist import open_safe_path_fd
@@ -143,6 +158,7 @@ class MergeCommitsCommand(Command):
     force_reason: str | None = None
     caller_permissions: list[str] | None = None
     on_dirty: str = "reject"
+    source_branch_name: str | None = None
 
 
 class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
@@ -253,12 +269,9 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
         if branch.status == BranchStatus.ARCHIVED:
             raise ConflictError(f"Cannot commit to archived branch '{branch.name}'")
 
-        # Merging a working branch into 'main' is the intended promotion path;
-        # branch protection on custom non-main branches still gates merges when
-        # allow_direct_commit is disabled.
-        effective_protected = branch.is_protected and branch.name != "main"
+        effective_protected = _merge_target_blocks_direct(branch, branch.name)
         policy = branch.protection_policy or BranchProtectionPolicy()
-        if effective_protected and not branch.can_commit_directly():
+        if effective_protected:
             if not command.force:
                 raise BranchProtectedError(
                     f"Direct merge commit into protected branch '{branch.name}' is forbidden."
@@ -327,6 +340,19 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
                 raise ConflictError(
                     "Merge conflict: manifests differ and no resolved manifest was provided"
                 )
+
+        source_branch_name = command.source_branch_name
+        if not source_branch_name and len(parent_commits) >= 2:
+            src_branch_id = getattr(parent_commits[1], "branch_id", None)
+            if src_branch_id:
+                with contextlib.suppress(Exception):
+                    src_branch = await versioning_repo.get_branch(src_branch_id)
+                    if src_branch is not None:
+                        source_branch_name = src_branch.name
+        if source_branch_name and not getattr(resolved_manifest, "source_branch", None):
+            from dataclasses import replace as _dc_replace
+
+            resolved_manifest = _dc_replace(resolved_manifest, source_branch=source_branch_name)
 
         # 6. Create merge commit
         commit = ServerCommit(
@@ -406,17 +432,12 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
         if branch is not None and branch.status == BranchStatus.ARCHIVED:
             raise ConflictError(f"Cannot commit to archived branch '{branch.name}'")
 
-        # Merging into 'main' is the normal workflow (direct commits to main are blocked).
-        # Custom non-main protected branches still enforce allow_direct_commit / force bypass.
-        effective_protected = (
-            branch.is_protected if branch is not None else False
-        ) and command.target_branch_name != "main"
+        effective_protected = _merge_target_blocks_direct(branch, command.target_branch_name)
         policy = (
             branch.protection_policy if branch is not None else None
         ) or BranchProtectionPolicy()
-        can_direct = branch.can_commit_directly() if branch is not None else False
         _bypass = False
-        if effective_protected and not can_direct:
+        if effective_protected:
             if not command.force:
                 raise BranchProtectedError(
                     f"Direct merge commit into protected branch '{command.target_branch_name}' is forbidden."  # noqa: E501
@@ -538,6 +559,23 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
                             manifest_mc = merged_mc
                         if merged_loader:
                             manifest_type = normalize_server_type_str(merged_loader)
+                source_branch_name = command.source_branch_name
+                if not source_branch_name:
+                    _src_heads = {
+                        str(p)
+                        for p in (merge_result.parent_commit_ids or ())
+                        if p
+                    }
+                    with contextlib.suppress(Exception):
+                        for _cand in await versioning_repo.list_branches(
+                            server_id=command.server_id
+                        ):
+                            if (
+                                _cand.name != command.target_branch_name
+                                and _cand.head_commit_id in _src_heads
+                            ):
+                                source_branch_name = _cand.name
+                                break
                 commit = ServerCommit(
                     id=merge_result.commit_id,
                     server_id=command.server_id,
@@ -545,6 +583,7 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
                     manifest=CommitManifest(
                         server_type=manifest_type,
                         minecraft_version=manifest_mc,
+                        source_branch=source_branch_name,
                     ),
                     branch_id=branch.id if branch is not None else None,
                     parent_commit_ids=list(merge_result.parent_commit_ids),

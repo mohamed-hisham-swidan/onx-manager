@@ -140,8 +140,6 @@ def _with_git_metadata(server: Any, rows: list[dict[str, Any]]) -> list[dict[str
     seen: set[str] = set()
 
     for row in rows:
-        if row.get("name") == "main":
-            row["is_protected"] = True
         info = git_by_name.get(row["name"])
         if info is None:
             # Git is authoritative for ref existence.
@@ -180,7 +178,7 @@ def _with_git_metadata(server: Any, rows: list[dict[str, Any]]) -> list[dict[str
                 "head_commit_id": info.sha,
                 "created_at": "",
                 "status": "active" if info.worktree_path is not None else "created",
-                "is_protected": info.name == "main",
+                "is_protected": False,
                 "protection_policy": None,
                 "worktree_path": str(info.worktree_path) if info.worktree_path else None,
                 "worktree_locked": info.worktree_locked,

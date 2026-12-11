@@ -160,6 +160,12 @@ class GetCommitHistoryHandler(QueryHandler[GetCommitHistoryQuery]):
                             "changes_summary": None,
                             "warnings": [],
                             "noop": False,
+                            "source_branch": (
+                                db_commit.manifest.source_branch if db_commit else None
+                            ),
+                            "restored_from_sha": (
+                                db_commit.manifest.restored_from_sha if db_commit else None
+                            ),
                         }
                     )
                 return out
@@ -185,6 +191,8 @@ class GetCommitHistoryHandler(QueryHandler[GetCommitHistoryQuery]):
                 "created_at": c.created_at.isoformat()
                 if hasattr(c.created_at, "isoformat")
                 else str(c.created_at),
+                "source_branch": c.manifest.source_branch,
+                "restored_from_sha": c.manifest.restored_from_sha,
             }
             for c in commits
         ]

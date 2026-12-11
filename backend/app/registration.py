@@ -642,8 +642,14 @@ def _register_command_handlers(command_bus: CommandBus, event_bus: EventBus) -> 
         RemoveBranchProtectionHandler(),
     )
 
-    async def build_refresh_service(server_id: str) -> LiveRefreshService:
-        return await _build_live_refresh_service(server_id, event_bus=event_bus)
+    async def build_refresh_service(
+        server_id: str, *, reset_main_on_rollback: bool = False
+    ) -> LiveRefreshService:
+        return await _build_live_refresh_service(
+            server_id,
+            event_bus=event_bus,
+            reset_main_on_rollback=reset_main_on_rollback,
+        )
 
     async def build_rollback_service(server_id: str) -> LiveRefreshService:
         return await _build_live_refresh_service(

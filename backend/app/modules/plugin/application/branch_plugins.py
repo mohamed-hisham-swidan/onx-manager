@@ -1,7 +1,8 @@
 """Branch-scoped plugin and mod management via host CAS and branch ``onx-jars.lock.json``.
 
 In Advanced mode:
-- ``main`` is strictly read-only for plugins/mods (fails closed with ``BranchProtectedError``).
+- A protected ``main`` is read-only for plugins/mods (fails closed with
+  ``BranchProtectedError``); an unprotected ``main`` is writable like any branch.
 - Working branches (``branch != "main"``) read from and write to
   ``<server_root>/.onx/worktrees/<branch>/onx-jars.lock.json`` and ingest JAR
   bytes into the host SHA-256 ``ArtifactCas``. They NEVER read or mutate
@@ -383,10 +384,15 @@ def _resolve_worktree_and_lockfile(
 
     if require_writable:
         if branch_name == MAIN_BRANCH:
-            raise BranchProtectedError(
-                "Branch 'main' is protected in Advanced Mode. Switch to or create a working "
-                "branch to install, toggle, or remove plugins."
+            from app.modules.versioning.infrastructure.git_commit_identity import (
+                branch_blocks_direct_commit_sync,
             )
+
+            if branch_blocks_direct_commit_sync(str(server.id), branch_name):
+                raise BranchProtectedError(
+                    "Branch 'main' is protected in Advanced Mode. Switch to or create a working "
+                    "branch to install, toggle, or remove plugins."
+                )
         if git_info.worktree_locked:
             raise BranchRuntimeActiveError(
                 f"Cannot modify plugins while branch '{branch_name}' runtime is active "

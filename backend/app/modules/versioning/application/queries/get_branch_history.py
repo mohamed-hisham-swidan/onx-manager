@@ -142,6 +142,12 @@ class GetBranchHistoryHandler(QueryHandler[GetBranchHistoryQuery]):
                             "changes_summary": None,
                             "warnings": [],
                             "noop": False,
+                            "source_branch": (
+                                db_commit.manifest.source_branch if db_commit else None
+                            ),
+                            "restored_from_sha": (
+                                db_commit.manifest.restored_from_sha if db_commit else None
+                            ),
                         }
                     )
                 return out
@@ -174,6 +180,8 @@ class GetBranchHistoryHandler(QueryHandler[GetBranchHistoryQuery]):
                 "world_snapshot_id": c.world_snapshot_id,
                 "created_at": c.created_at.isoformat(),
                 "manifest": c.manifest.to_dict(),
+                "source_branch": c.manifest.source_branch,
+                "restored_from_sha": c.manifest.restored_from_sha,
             }
             for c in commits
         ]

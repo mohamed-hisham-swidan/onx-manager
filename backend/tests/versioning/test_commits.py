@@ -1269,6 +1269,25 @@ class TestGitSaveCommit:
         ):
             GitSaveCommitService(layout).save(self.SERVER_ID, root, "main", "Save main")
 
+    def test_main_branch_commits_when_direct_commit_allowed(
+        self, save_repo: tuple[HostStateLayout, Path, Path, str]
+    ) -> None:
+        layout, root, _, _ = save_repo
+        main_wt = root / ".onx" / "worktrees" / "main"
+        _write_file(main_wt, "config/app.yml", "enabled: main-local\n")
+
+        result = GitSaveCommitService(layout).save(
+            self.SERVER_ID,
+            root,
+            "main",
+            "Save main directly",
+            main_direct_commit_allowed=True,
+        )
+
+        assert result.branch_name == "main"
+        assert "config/app.yml" in result.files
+        assert _git_head(main_wt) == result.commit_id
+
     def test_deleted_lockfile_is_rejected(
         self, save_repo: tuple[HostStateLayout, Path, Path, str]
     ) -> None:

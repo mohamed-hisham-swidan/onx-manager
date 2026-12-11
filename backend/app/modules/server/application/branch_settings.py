@@ -4,11 +4,14 @@ Contract (OD-v8.8-3):
 - Working branches (``branch != "main"``): updates normalized ``server.properties``
   (and optional ``config/onx-runtime.json`` JVM/CPU overrides) inside the branch
   worktree and creates a native Git commit automatically on that branch.
-- ``main`` branch: NEVER mutates ``main`` or live ``<server_root>/server.properties``
-  directly. Automatically creates or reuses a pending settings branch
-  (``settings/main-<timestamp>``) with ``pending_merge_on_restart=True``, commits
-  the staged settings there, and auto-merges into ``main`` cleanly when the
-  ``main`` server restarts (aborting safely if a merge conflict occurs).
+- ``main`` branch while unprotected: updates the ``main`` worktree directly and
+  commits there, like any working branch.
+- ``main`` branch while protected: NEVER mutates ``main`` or live
+  ``<server_root>/server.properties`` directly. Automatically creates or reuses
+  a pending settings branch (``settings/main-<timestamp>``) with
+  ``pending_merge_on_restart=True``, commits the staged settings there, and
+  auto-merges into ``main`` cleanly when the ``main`` server restarts
+  (aborting safely if a merge conflict occurs).
 """
 
 from __future__ import annotations
@@ -446,8 +449,28 @@ async def save_branch_scoped_settings(
         }
 
     events_to_emit: list[Any] = []
+    main_direct_allowed = False
     if effective_branch == MAIN_BRANCH:
-        # Auto-branch for main: never mutate main worktree or live directory directly!
+        _main_res = await session.execute(
+            select(ServerBranchModel).where(
+                ServerBranchModel.server_id == str(server.id),
+                ServerBranchModel.name == MAIN_BRANCH,
+            )
+        )
+        _main_row = _main_res.scalars().first()
+        if _main_row is not None:
+            _main_policy = getattr(_main_row, "protection_policy", None)
+            _main_allow_direct = (
+                bool(_main_policy.get("allow_direct_commit", False))
+                if isinstance(_main_policy, dict)
+                else False
+            )
+            main_direct_allowed = not bool(getattr(_main_row, "is_protected", False)) or (
+                _main_allow_direct
+            )
+    if effective_branch == MAIN_BRANCH and not main_direct_allowed:
+        # Protected main: stage settings on a pending branch instead of
+        # mutating the main worktree or live directory directly.
         pending_row = await get_active_pending_settings_branch(session, str(server.id))
         target_branch: str | None = pending_row.name if pending_row is not None else None
         target_git = (
@@ -600,7 +623,7 @@ async def save_branch_scoped_settings(
 
     commit_msg = (
         f"chore(settings): stage main settings update on {target_branch}"
-        if effective_branch == MAIN_BRANCH
+        if effective_branch == MAIN_BRANCH and not main_direct_allowed
         else f"chore(settings): update server settings on {target_branch}"
     )
     save_svc = GitSaveCommitService(eff_layout)
@@ -609,6 +632,9 @@ async def save_branch_scoped_settings(
         server_root,
         target_branch,
         commit_msg,
+        main_direct_commit_allowed=main_direct_allowed
+        if target_branch == MAIN_BRANCH
+        else None,
     )
 
     projection_branch_id: str | None = None

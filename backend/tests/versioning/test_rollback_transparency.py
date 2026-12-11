@@ -398,7 +398,7 @@ class TestTrackedRefreshPipeline:
         assert ops.skipped_steps == ["HEALTH_GATE"]
         assert "FINALIZE" in ops.completed_steps
         assert ops.op_status == "COMPLETED"
-        assert any("Test Boot skipped by user" in m for m in ops.logs)
+        assert any("Boot Check skipped by user" in m for m in ops.logs)
 
     async def test_tracked_rollback_steps(self) -> None:
         ops = _FakeOpService()
@@ -539,6 +539,18 @@ class TestRefreshRouter:
         await self._deployed(env, new_sha, "COMPLETED", 1)
         await self._deployed(env, old_sha, "ROLLED_BACK", 2)
 
+        # Seed the local cache so the forward-restore preflight passes: the
+        # old target's server.jar blob and its loader environment cache.
+        from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
+
+        _cas = ArtifactCas(env.layout.cas)
+        _blob = _cas.blob_path("f" * 64)
+        _blob.parent.mkdir(parents=True, exist_ok=True)
+        _blob.write_bytes(b"x")
+        (env.layout.lec / "purpur" / "1.21.4" / "latest" / "cache").mkdir(
+            parents=True, exist_ok=True
+        )
+
         bus = _CapturingBus()
         resp = SimpleNamespace(status_code=200)
         out = await versioning_router.post_refresh(
@@ -554,7 +566,11 @@ class TestRefreshRouter:
 
         req = bus.commands[0].request
         assert req.previous_main_sha == new_sha  # NOT the ROLLED_BACK journal's target
-        assert req.target_main_sha == old_sha
+        # Restoring an ancestor deploys a new forward commit on main instead
+        # of rewinding the ref to the ancestor itself.
+        assert req.target_main_sha != old_sha
+        assert out.commit_sha == req.target_main_sha
+        assert req.reset_main_ref_to == new_sha
         assert req.force_full_upgrade_path is True
         assert req.is_full_upgrade is True
         assert out.status == "ok" and out.rolled_back is False
@@ -575,16 +591,16 @@ class TestRefreshRouter:
         assert state.latest_journal.target_main_sha == new_sha
         assert state.live_commit_sha == old_sha
 
-    async def test_get_refresh_live_commit_falls_back_to_main_without_journal(
+    async def test_get_refresh_live_commit_is_none_without_journal(
         self, env: RefreshTestEnv, tmp_path: Path
     ) -> None:
         old_lock = _lock("1.21.4", sha="f" * 64, size=1)
-        (sha,) = _make_repo(env.layout, tmp_path, [old_lock])
+        _make_repo(env.layout, tmp_path, [old_lock])
 
         state = await versioning_router.get_refresh_state(SERVER_ID, {"user_id": "u1"})
 
         assert state.latest_journal is None
-        assert state.live_commit_sha == sha
+        assert state.live_commit_sha is None
 
     async def test_sync_rolled_back_response_is_reported_not_ok(
         self, env: RefreshTestEnv, tmp_path: Path

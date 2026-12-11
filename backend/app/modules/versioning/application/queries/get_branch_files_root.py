@@ -40,6 +40,29 @@ class GetBranchFilesRootHandler(QueryHandler[GetBranchFilesRootQuery]):
 
         async with database.session_factory() as session:
             server = await SQLServerRepository(session).get(ServerId(query.server_id))
+            main_protected = True
+            if server is not None:
+                from sqlalchemy import select
+
+                from app.modules.versioning.infrastructure.models import ServerBranchModel
+
+                _res = await session.execute(
+                    select(ServerBranchModel).where(
+                        ServerBranchModel.server_id == query.server_id,
+                        ServerBranchModel.name == MAIN_BRANCH,
+                    )
+                )
+                _main_row = _res.scalars().first()
+                if _main_row is not None:
+                    _policy = getattr(_main_row, "protection_policy", None)
+                    _allow_direct = (
+                        bool(_policy.get("allow_direct_commit", False))
+                        if isinstance(_policy, dict)
+                        else False
+                    )
+                    main_protected = bool(getattr(_main_row, "is_protected", False)) and (
+                        not _allow_direct
+                    )
 
         if server is None:
             raise NotFoundError(f"Server '{query.server_id}' not found")
@@ -65,7 +88,7 @@ class GetBranchFilesRootHandler(QueryHandler[GetBranchFilesRootQuery]):
         return BranchFilesRoot(
             branch=branch.name,
             root_path=branch.worktree_path,
-            read_only=branch.name == MAIN_BRANCH,
+            read_only=branch.name == MAIN_BRANCH and main_protected,
         )
 
 

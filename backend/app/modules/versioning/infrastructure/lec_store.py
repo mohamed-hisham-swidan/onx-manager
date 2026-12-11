@@ -908,6 +908,7 @@ class LecStore:
             history_keys: set[str] = set()
             for raw in self._git_lockfiles(repo, history=True):
                 self._accumulate_refs(parse_lockfile(raw), history_keys, cas_digests)
+            lec_keys.update(history_keys)
         return lec_keys, cas_digests
 
     def _live_server_references(

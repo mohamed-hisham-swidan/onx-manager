@@ -7,7 +7,13 @@ from contextlib import suppress
 
 from app.core.command_bus import Command, CommandHandler, CommandResult
 from app.core.event_bus import DomainEvent, EventBus
-from app.core.exceptions import ConflictError, NotFoundError, ValidationError
+from app.core.exceptions import (
+    BranchProtectedError,
+    BranchRuntimeActiveError,
+    ConflictError,
+    NotFoundError,
+    ValidationError,
+)
 from app.modules.server.domain.repository import ServerRepository
 from app.modules.versioning.application.git_branch_adapter import git_branch_context
 from app.modules.versioning.domain.entities import ServerBranch
@@ -23,6 +29,7 @@ class CreateBranchCommand(Command):
     name: str
     head_commit_id: str | None = None
     from_commit: str | None = None
+    move_dirty_from: str | None = None
 
 
 class CreateBranchHandler(CommandHandler[CreateBranchCommand]):
@@ -74,6 +81,82 @@ class CreateBranchHandler(CommandHandler[CreateBranchCommand]):
 
         return res
 
+    @staticmethod
+    def _transfer_main_dirty(git_context: object, server_id: str, main_wt: object, new_wt: object) -> list[str]:  # noqa: E501
+        """Copy uncommitted Class-A/B changes from main worktree to a new branch worktree.
+
+        The caller holds the repo lease. ``main`` is reset to clean HEAD and
+        transferred untracked files are removed from it afterwards.
+        """
+        import contextlib
+        import shutil
+        from pathlib import Path
+
+        from app.core.allowlist import classify, validate_canonical_relpath
+
+        main_path = Path(main_wt)  # type: ignore[arg-type]
+        new_path = Path(new_wt)  # type: ignore[arg-type]
+        runner = git_context.service.open_runner(server_id, git_context.server_root)  # type: ignore[attr-defined]
+        result = runner.run(
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+            cwd=main_path,
+            check=False,
+        )
+        if result.returncode != 0:
+            return []
+
+        moved: list[str] = []
+        untracked_moved: list[str] = []
+        for entry in result.stdout.split("\x00"):
+            if not entry or len(entry) < 4:
+                continue
+            xy = entry[:2]
+            relpath = entry[3:]
+            cls = classify(relpath)
+            if cls in ("C", "E", "QUARANTINE", "REJECT-PATH"):
+                continue
+            try:
+                canonical = validate_canonical_relpath(relpath)
+            except ValueError:
+                continue
+            src = main_path / canonical
+            dst = new_path / canonical
+            if xy == "??":
+                if src.is_symlink() or not src.is_file():
+                    continue
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+                moved.append(canonical)
+                untracked_moved.append(canonical)
+            elif "D" in xy:
+                with contextlib.suppress(OSError):
+                    dst.unlink(missing_ok=True)
+                moved.append(canonical)
+            else:
+                if src.is_symlink() or not src.is_file():
+                    continue
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+                moved.append(canonical)
+
+        runner.run("reset", "--hard", "HEAD", cwd=main_path, check=False)
+        for relpath in untracked_moved:
+            target = main_path / relpath
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)
+            parent = target.parent
+            while parent != main_path:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+        return moved
+
     async def _execute(
         self,
         command: CreateBranchCommand,
@@ -119,8 +202,21 @@ class CreateBranchHandler(CommandHandler[CreateBranchCommand]):
                 field="from_commit",
             )
 
+        move_from = command.move_dirty_from.strip() if command.move_dirty_from else None
+        if move_from is not None and move_from != "main":
+            raise ValidationError(
+                "move_dirty_from must be 'main'",
+                field="move_dirty_from",
+            )
+        if move_from == "main" and (command.head_commit_id or from_commit is not None):
+            raise ValidationError(
+                "move_dirty_from cannot be combined with head_commit_id or from_commit",
+                field="move_dirty_from",
+            )
+
         git_context = git_branch_context(server)
         resolved_head_sha: str | None = None
+        moved_dirty_paths: list[str] = []
         if git_context is not None:
             if command.head_commit_id:
                 raise ValidationError(
@@ -128,12 +224,49 @@ class CreateBranchHandler(CommandHandler[CreateBranchCommand]):
                     "use from_commit to start from a specific commit SHA",
                     field="head_commit_id",
                 )
-            branch_info = git_context.service.create_branch(
-                command.server_id,
-                git_context.server_root,
-                command.name,
-                from_commit=from_commit,
-            )
+            if move_from == "main":
+                main_db = await versioning_repo.get_branch_by_name(command.server_id, "main")
+                if main_db is None or main_db.is_protected:
+                    raise BranchProtectedError(
+                        "Branch 'main' must be unprotected before its uncommitted "
+                        "changes can be moved to a new branch"
+                    )
+                main_info = git_context.service.get_branch(
+                    command.server_id, git_context.server_root, "main"
+                )
+                if main_info is None or main_info.worktree_path is None:
+                    raise NotFoundError("Branch 'main' worktree not found")
+                if main_info.worktree_locked:
+                    raise BranchRuntimeActiveError(
+                        "Cannot move uncommitted changes while the 'main' worktree "
+                        "runtime is active. Stop the server first."
+                    )
+                from app.modules.versioning.application.repo_lease import RepoLeaseManager
+
+                async with RepoLeaseManager(
+                    locks_dir=git_context.layout.locks
+                ).acquire(command.server_id, holder="branch-move-dirty"):
+                    branch_info = git_context.service.create_branch(
+                        command.server_id,
+                        git_context.server_root,
+                        command.name,
+                        from_commit=None,
+                    )
+                    if branch_info.worktree_path is not None:
+                        moved_dirty_paths = await asyncio.to_thread(
+                            self._transfer_main_dirty,
+                            git_context,
+                            command.server_id,
+                            main_info.worktree_path,
+                            branch_info.worktree_path,
+                        )
+            else:
+                branch_info = git_context.service.create_branch(
+                    command.server_id,
+                    git_context.server_root,
+                    command.name,
+                    from_commit=from_commit,
+                )
             resolved_head_sha = branch_info.sha
             branch = ServerBranch(
                 id=str(uuid.uuid4()),
@@ -154,6 +287,11 @@ class CreateBranchHandler(CommandHandler[CreateBranchCommand]):
                     )
                 raise
         else:
+            if move_from == "main":
+                raise ValidationError(
+                    "move_dirty_from requires a Git-backed repository",
+                    field="move_dirty_from",
+                )
             effective_head = command.head_commit_id
             if from_commit is not None:
                 found_commit = await versioning_repo.get_commit(from_commit)
@@ -181,13 +319,15 @@ class CreateBranchHandler(CommandHandler[CreateBranchCommand]):
         elif self._event_bus is not None:
             await self._event_bus.publish(event)
 
-        details: dict[str, str] = {
+        details: dict[str, object] = {
             "branch_id": branch.id,
             "name": branch.name,
             "server_id": command.server_id,
         }
         if resolved_head_sha is not None:
             details["head_commit_sha"] = resolved_head_sha
+        if moved_dirty_paths:
+            details["moved_dirty_paths"] = moved_dirty_paths
         return CommandResult(
             success=True,
             entity_id=branch.id,
