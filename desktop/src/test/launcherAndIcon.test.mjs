@@ -238,6 +238,56 @@ test("launcher.html uses Obsidian Graphite tokens, inline X-and-ring SVG, and si
   assert.match(html, /Not an official Minecraft product/i);
 });
 
+test("launcher.html carries every skin, mode, and corner token set with a strict CSP", () => {
+  const html = fs.readFileSync(path.join(desktopRoot, "src", "launcher.html"), "utf8");
+
+  assert.match(html, /<html[^>]*data-mode="dark"[^>]*data-skin="graphite"[^>]*data-corners="rounded"/);
+  for (const skin of ["graphite", "azure", "emerald", "amethyst", "amber", "crimson"]) {
+    assert.match(html, new RegExp(`\\[data-skin="${skin}"\\]\\[data-mode="dark"\\]`), skin);
+    assert.match(html, new RegExp(`\\[data-skin="${skin}"\\]\\[data-mode="light"\\]`), skin);
+  }
+  assert.match(html, /\[data-skin="azure"\]\[data-mode="dark"\][\s\S]*?--accent-primary:\s*#7faad1/);
+  assert.match(html, /\[data-skin="graphite"\]\[data-mode="light"\][\s\S]*?--surface-page:\s*#f4f4f5/);
+  assert.match(html, /\[data-skin="crimson"\]\[data-mode="light"\][\s\S]*?--accent-primary:\s*#a83e50/);
+  assert.match(html, /\[data-corners="rounded"\][\s\S]*?--radius-card:\s*14px/);
+  assert.match(html, /\[data-corners="sharp"\][\s\S]*?--radius-card:\s*3px/);
+  assert.match(html, /\.card\s*\{[^}]*border-radius:\s*var\(--radius-card\)/s);
+
+  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>/i, "no inline script blocks");
+  assert.doesNotMatch(html, /\sonclick\s*=/i, "no inline click handlers");
+});
+
+test("launcher applyAppearance validates values and sets document attributes", () => {
+  const { applyAppearance, normalizeAppearance } = require("../launcher.js");
+  const attrs = new Map();
+  const toggled = [];
+  const fakeDoc = {
+    documentElement: {
+      setAttribute: (name, value) => attrs.set(name, value),
+      dataset: {},
+      classList: {
+        toggle: (name, force) => toggled.push([name, force]),
+      },
+    },
+  };
+
+  assert.deepEqual(normalizeAppearance({ mode: "light", skin: "amber", corners: "sharp" }), {
+    mode: "light",
+    skin: "amber",
+    corners: "sharp",
+  });
+  const applied = applyAppearance({ mode: "light", skin: "amber", corners: "sharp" }, fakeDoc);
+  assert.deepEqual(applied, { mode: "light", skin: "amber", corners: "sharp" });
+  assert.equal(attrs.get("data-mode"), "light");
+  assert.equal(attrs.get("data-skin"), "amber");
+  assert.equal(attrs.get("data-corners"), "sharp");
+  assert.deepEqual(toggled, [["dark", false]]);
+
+  const fallback = applyAppearance({ mode: "x", skin: "y", corners: "z" }, fakeDoc);
+  assert.deepEqual(fallback, { mode: "dark", skin: "graphite", corners: "rounded" });
+  assert.equal(attrs.get("data-skin"), "graphite");
+});
+
 test("launcher.html uses a balanced two-card grid with saved remotes above the collapsible form", () => {
   const html = fs.readFileSync(path.join(desktopRoot, "src", "launcher.html"), "utf8");
   const launcherJs = fs.readFileSync(path.join(desktopRoot, "src", "launcher.js"), "utf8");

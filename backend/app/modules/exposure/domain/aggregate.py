@@ -287,10 +287,20 @@ class ServerExposureTarget(AggregateRoot):
             self._transition_to(ExposureStatus.STARTING)
 
     def mark_active(self, public_address: str | None = None) -> None:
+        effective = public_address
+        if effective is None or not str(effective).strip():
+            effective = self._public_address
+        if effective is None or not str(effective).strip():
+            # No resolved public address yet: stay in starting observation
+            # instead of reporting ACTIVE with an empty address.
+            if self._status != ExposureStatus.STARTING:
+                self._transition_to(ExposureStatus.STARTING)
+            self._public_address = None
+            self._updated_at = datetime.now(UTC)
+            return
         if self._status != ExposureStatus.ACTIVE:
             self._transition_to(ExposureStatus.ACTIVE)
-        if public_address is not None:
-            self._public_address = public_address
+        self._public_address = effective
         self._error_code = None
         self._error_message = None
         self._updated_at = datetime.now(UTC)

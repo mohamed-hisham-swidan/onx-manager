@@ -276,6 +276,34 @@ def _classify_probe_prerequisite(result: dict) -> tuple[str, str, str, str] | No
             "Tunnel will activate when the server starts.",
             "The exposure is saved and will activate automatically when this server starts.",
         )
+    java_status = str((java_target or {}).get("status") or "").upper()
+    aggregate_status = str(result.get("aggregate_status") or "").upper()
+    resolvable_endpoint = bool(
+        java_target is not None
+        and java_status == "ACTIVE"
+        and str(java_target.get("public_address") or "").strip()
+    )
+    if aggregate_status == "CLAIM_REQUIRED" or java_status == "CLAIM_REQUIRED":
+        return (
+            "claim_required",
+            "claim_required",
+            "Tunnel claim required before reachability can be tested.",
+            "Claim the playit.gg host agent before testing a public address.",
+        )
+    if (aggregate_status == "ERROR" or java_status == "ERROR") and not resolvable_endpoint:
+        detail_parts = [
+            str(result.get("error_message") or "").strip(),
+            str((java_target or {}).get("error_message") or "").strip(),
+        ]
+        detail = " ".join(part for part in detail_parts if part) or (
+            "The tunnel is in an error state and has no resolvable public address."
+        )
+        return (
+            "error",
+            "error",
+            "Tunnel is in error state — fix the tunnel before testing reachability.",
+            detail,
+        )
     if (
         result.get("aggregate_status") == "STARTING"
         or (java_target is not None and java_target.get("status") == "STARTING")

@@ -33,7 +33,11 @@ from app.modules.exposure.application.commands import (
     _handle_playit_claimed_secret,
     _panel_encryption,
     _persist_playit_status,
+    _playit_port_type_matches,
+    _playit_supervisor_lock,
     _reconcile_playit_tunnels,
+    _start_playit_supervisor_shared,
+    _stop_playit_supervisor_if_idle,
     reconcile_orphan_playit_tunnels,
 )
 from app.modules.exposure.domain.value_objects import (
@@ -1362,6 +1366,236 @@ class TestPlayitRecoveryClaimAndOrphans:
             assert exp.targets[0].status == ExposureStatus.STOPPED
             agent = await SQLHostAgentRepository(uow.session).get()
             assert agent.process_status == AgentProcessStatus.STOPPED
+
+    async def test_persist_playit_active_without_address_stays_starting(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.exposure.domain.aggregate import (
+            ServerExposure,
+            ServerExposureTarget,
+        )
+        from app.modules.exposure.domain.value_objects import (
+            DesiredState,
+            ExposureMethod,
+            PanelExposureMethod,
+            ServiceType,
+            TargetProtocol,
+        )
+        from app.modules.exposure.infrastructure.repository import SQLPanelExposureRepository
+
+        # Aggregate guard: an empty address never reports ACTIVE.
+        bare = ServerExposureTarget(
+            exposure_id="exp-bare",
+            local_port=25565,
+            protocol=TargetProtocol.TCP,
+            service_type=ServiceType.JAVA,
+            status=ExposureStatus.STARTING,
+        )
+        bare.mark_active("")
+        assert bare.status == ExposureStatus.STARTING
+        assert not bare.public_address
+        bare.mark_active("mc.example.com:25565")
+        assert bare.status == ExposureStatus.ACTIVE
+
+        # Remote port type matching tolerates case and combined tunnels.
+        assert _playit_port_type_matches("TCP", "tcp")
+        assert _playit_port_type_matches("both", "udp")
+        assert _playit_port_type_matches("both", TargetProtocol.TCP)
+        assert not _playit_port_type_matches("udp", "tcp")
+
+        await _seed_claimed_agent()
+        await seed_server(
+            "srv-persist-empty", "PersistEmpty", tmp_path / "pe", port=25565, status="running"
+        )
+        async with UnitOfWork() as uow:
+            exp = ServerExposure(
+                server_id="srv-persist-empty",
+                method=ExposureMethod.PLAYIT,
+                id="exp-persist-empty",
+                desired_state=DesiredState.ENABLED,
+                targets=[
+                    ServerExposureTarget(
+                        id="tgt-empty",
+                        exposure_id="exp-persist-empty",
+                        local_port=25565,
+                        protocol=TargetProtocol.TCP,
+                        service_type=ServiceType.JAVA,
+                        status=ExposureStatus.STARTING,
+                        error_code="STALE",
+                        error_message="stale target error",
+                    )
+                ],
+            )
+            await SQLServerExposureRepository(uow.session).save(exp)
+            panel_repo = SQLPanelExposureRepository(uow.session)
+            panel = await panel_repo.get()
+            panel.update(PanelExposureMethod.PLAYIT_HTTP, DesiredState.ENABLED)
+            panel.set_status(ExposureStatus.ACTIVE)
+            panel.set_public_address("http://panel.example.com:8000")
+            panel.set_error("STALE_PANEL", "stale panel error")
+            await panel_repo.save(panel)
+            await uow.commit()
+
+        await _persist_playit_status(ExposureStatus.ACTIVE)
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-persist-empty")
+            assert exp is not None
+            assert exp.targets[0].status == ExposureStatus.STARTING
+            assert not exp.targets[0].public_address
+            panel = await SQLPanelExposureRepository(uow.session).get()
+            assert panel.status == ExposureStatus.ACTIVE
+            assert panel.error_code is None
+            assert panel.error_message is None
+
+        # A stale STARTING callback must not downgrade the addressed panel tunnel.
+        async with UnitOfWork() as uow:
+            panel_repo = SQLPanelExposureRepository(uow.session)
+            panel = await panel_repo.get()
+            panel.set_error("STALE_PANEL", "stale panel error")
+            await panel_repo.save(panel)
+            await uow.commit()
+        await _persist_playit_status(ExposureStatus.STARTING)
+        async with UnitOfWork() as uow:
+            panel = await SQLPanelExposureRepository(uow.session).get()
+            assert panel.status == ExposureStatus.ACTIVE
+            assert panel.public_address == "http://panel.example.com:8000"
+
+        await _persist_playit_status(ExposureStatus.ACTIVE)
+        async with UnitOfWork() as uow:
+            panel = await SQLPanelExposureRepository(uow.session).get()
+            assert panel.status == ExposureStatus.ACTIVE
+            assert panel.error_code is None
+            assert panel.error_message is None
+
+    async def test_shared_supervisor_stop_if_idle_waits_for_lock_and_rechecks(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.exposure.domain.aggregate import (
+            ServerExposure,
+            ServerExposureTarget,
+        )
+        from app.modules.exposure.domain.value_objects import (
+            DesiredState,
+            ExposureMethod,
+            ServiceType,
+            TargetProtocol,
+        )
+
+        await _seed_claimed_agent()
+        await seed_server("srv-lock-a", "LockA", tmp_path / "la", port=25565, status="running")
+        await seed_server("srv-lock-b", "LockB", tmp_path / "lb", port=25566, status="running")
+
+        async def _save_exposure(server_id: str, exp_id: str, port: int, enabled: bool) -> None:
+            async with UnitOfWork() as uow:
+                exp = ServerExposure(
+                    server_id=server_id,
+                    method=ExposureMethod.PLAYIT,
+                    id=exp_id,
+                    desired_state=DesiredState.ENABLED
+                    if enabled
+                    else DesiredState.DISABLED,
+                    targets=[
+                        ServerExposureTarget(
+                            id=f"tgt-{server_id}",
+                            exposure_id=exp_id,
+                            local_port=port,
+                            protocol=TargetProtocol.TCP,
+                            service_type=ServiceType.JAVA,
+                            status=ExposureStatus.STARTING,
+                        )
+                    ],
+                )
+                await SQLServerExposureRepository(uow.session).save(exp)
+                await uow.commit()
+
+        await _save_exposure("srv-lock-a", "exp-lock-a", 25565, True)
+        await _save_exposure("srv-lock-b", "exp-lock-b", 25566, True)
+
+        with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()):
+            await _start_playit_supervisor_shared(b"valid-agent-secret")
+        sup = get_playit_supervisor()
+        assert sup.is_running is True
+
+        # Server A goes away while server B still needs the shared agent.
+        await _save_exposure("srv-lock-a", "exp-lock-a", 25565, False)
+        assert await _stop_playit_supervisor_if_idle() is False
+        assert sup.is_running is True
+
+        # The stop must wait for the shared lock, then re-check and stand down.
+        lock = _playit_supervisor_lock()
+        await lock.acquire()
+        stop_task = asyncio.create_task(_stop_playit_supervisor_if_idle())
+        await asyncio.sleep(0.05)
+        assert not stop_task.done()
+        lock.release()
+        assert await stop_task is False
+        assert sup.is_running is True
+
+        # Once no playit target remains enabled, the guarded stop proceeds.
+        await _save_exposure("srv-lock-b", "exp-lock-b", 25566, False)
+        assert await _stop_playit_supervisor_if_idle() is True
+        assert sup.is_running is False
+
+    async def test_post_commit_sync_failure_is_persisted_not_swallowed(
+        self, tmp_path: Path
+    ) -> None:
+        import app.modules.exposure.application.commands as exposure_commands
+
+        await _seed_claimed_agent()
+        await seed_server(
+            "srv-postfail", "PostFail", tmp_path / "pf", port=25565, status="running"
+        )
+        await seed_server(
+            "srv-postslow", "PostSlow", tmp_path / "ps", port=25566, status="running"
+        )
+
+        async def _boom(*_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("remote sync exploded")
+
+        with patch.object(
+            exposure_commands,
+            "_sync_server_playit_targets",
+            AsyncMock(side_effect=_boom),
+        ):
+            res = await EnableServerExposureHandler(EventBus()).handle(
+                EnableServerExposureCommand(server_id="srv-postfail")
+            )
+        assert res.data["targets"][0]["status"] == "ERROR"
+        assert res.data["targets"][0]["error_code"] == "EXPOSURE_SYNC_FAILED"
+        assert "remote sync exploded" in (res.data["targets"][0]["error_message"] or "")
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-postfail")
+            assert exp is not None
+            assert exp.targets[0].status == ExposureStatus.ERROR
+            assert "remote sync exploded" in (exp.targets[0].error_message or "")
+
+        async def _slow_boom(*_args: object, **_kwargs: object) -> None:
+            await asyncio.sleep(0.6)
+            raise RuntimeError("slow sync exploded")
+
+        with (
+            patch.object(exposure_commands, "_POST_COMMIT_INLINE_TIMEOUT_SECONDS", 0.2),
+            patch.object(
+                exposure_commands,
+                "_sync_server_playit_targets",
+                AsyncMock(side_effect=_slow_boom),
+            ),
+        ):
+            slow_res = await EnableServerExposureHandler(EventBus()).handle(
+                EnableServerExposureCommand(server_id="srv-postslow")
+            )
+        assert slow_res.data["targets"][0]["status"] == "STARTING"
+
+        persisted = None
+        for _ in range(60):
+            async with UnitOfWork() as uow:
+                persisted = await SQLServerExposureRepository(uow.session).get("srv-postslow")
+            if persisted is not None and persisted.targets[0].status == ExposureStatus.ERROR:
+                break
+            await asyncio.sleep(0.05)
+        assert persisted is not None
+        assert persisted.targets[0].status == ExposureStatus.ERROR
+        assert "slow sync exploded" in (persisted.targets[0].error_message or "")
 
     async def test_orphan_reconciler_removes_rows_and_only_managed_remote_tunnels(
         self, tmp_path: Path

@@ -13,8 +13,45 @@ function cleanErrorMessage(message) {
   return cleaned;
 }
 
+const APPEARANCE_MODES = ["dark", "light"];
+const APPEARANCE_SKINS = ["graphite", "azure", "emerald", "amethyst", "amber", "crimson"];
+const APPEARANCE_CORNERS = ["rounded", "sharp"];
+const DEFAULT_APPEARANCE = { mode: "dark", skin: "graphite", corners: "rounded" };
+
+function normalizeAppearance(raw) {
+  const source = raw && typeof raw === "object" ? raw : {};
+  return {
+    mode: APPEARANCE_MODES.includes(source.mode) ? source.mode : DEFAULT_APPEARANCE.mode,
+    skin: APPEARANCE_SKINS.includes(source.skin) ? source.skin : DEFAULT_APPEARANCE.skin,
+    corners: APPEARANCE_CORNERS.includes(source.corners)
+      ? source.corners
+      : DEFAULT_APPEARANCE.corners,
+  };
+}
+
+function applyAppearance(appearance, doc) {
+  const normalized = normalizeAppearance(appearance);
+  const target = doc || (typeof document !== "undefined" ? document : null);
+  const root = target && target.documentElement ? target.documentElement : null;
+  if (!root) return normalized;
+  if (typeof root.setAttribute === "function") {
+    root.setAttribute("data-mode", normalized.mode);
+    root.setAttribute("data-skin", normalized.skin);
+    root.setAttribute("data-corners", normalized.corners);
+  }
+  if (root.dataset) {
+    root.dataset.mode = normalized.mode;
+    root.dataset.skin = normalized.skin;
+    root.dataset.corners = normalized.corners;
+  }
+  if (root.classList && typeof root.classList.toggle === "function") {
+    root.classList.toggle("dark", normalized.mode === "dark");
+  }
+  return normalized;
+}
+
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { cleanErrorMessage };
+  module.exports = { cleanErrorMessage, normalizeAppearance, applyAppearance, DEFAULT_APPEARANCE };
 }
 
 (function initLauncher() {
@@ -398,6 +435,11 @@ if (typeof module !== "undefined" && module.exports) {
 
   function applyStatePayload(payload) {
     if (!payload) return;
+    if (payload.appearance) {
+      applyAppearance(payload.appearance);
+    } else if (payload.store?.appearance) {
+      applyAppearance(payload.store.appearance);
+    }
     if (typeof payload.hasLocalInstall === "boolean") {
       hasLocalInstall = payload.hasLocalInstall;
     }

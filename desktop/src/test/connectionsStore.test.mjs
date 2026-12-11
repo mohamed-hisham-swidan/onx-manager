@@ -9,11 +9,14 @@ const require = createRequire(import.meta.url);
 const {
   LOCAL_PARTITION,
   LAUNCHER_PARTITION,
+  DEFAULT_APPEARANCE,
   getRemotePartitionName,
   loadStore,
+  normalizeAppearance,
   normalizePanelUrl,
   removeRemote,
   setActiveTarget,
+  setAppearance,
   setAutoStartLocal,
   upsertRemote,
 } = require("../connectionsStore");
@@ -177,6 +180,66 @@ test("connections store persists autoStartLocal preference (defaults to true, su
     const reEnabled = setAutoStartLocal(storeFile, true);
     assert.equal(reEnabled.autoStartLocal, true);
     assert.equal(loadStore(storeFile).autoStartLocal, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("connections store validates and persists appearance, rejecting invalid values", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "onx-desktop-appearance-"));
+  const storeFile = path.join(tmpDir, "connections.json");
+
+  try {
+    assert.deepEqual(DEFAULT_APPEARANCE, { mode: "dark", skin: "graphite", corners: "rounded" });
+    assert.deepEqual(loadStore(storeFile).appearance, DEFAULT_APPEARANCE);
+    assert.deepEqual(normalizeAppearance(null), DEFAULT_APPEARANCE);
+    assert.deepEqual(normalizeAppearance({ skin: "emerald" }), {
+      mode: "dark",
+      skin: "emerald",
+      corners: "rounded",
+    });
+    assert.deepEqual(
+      normalizeAppearance({ mode: "evil", skin: "azure;alert(1)", corners: "round" }),
+      DEFAULT_APPEARANCE,
+    );
+
+    const saved = setAppearance(storeFile, { mode: "light", skin: "azure", corners: "sharp" });
+    assert.deepEqual(saved.appearance, { mode: "light", skin: "azure", corners: "sharp" });
+    assert.deepEqual(loadStore(storeFile).appearance, {
+      mode: "light",
+      skin: "azure",
+      corners: "sharp",
+    });
+
+    const rejected = setAppearance(storeFile, {
+      mode: "system",
+      skin: "../evil",
+      corners: "round",
+    });
+    assert.deepEqual(rejected.appearance, DEFAULT_APPEARANCE);
+
+    // Other store operations preserve the validated appearance.
+    setAppearance(storeFile, { mode: "light", skin: "crimson", corners: "sharp" });
+    upsertRemote(storeFile, { name: "VPS", url: "https://vps.example.com" });
+    assert.deepEqual(loadStore(storeFile).appearance, {
+      mode: "light",
+      skin: "crimson",
+      corners: "sharp",
+    });
+
+    // Invalid persisted appearance falls back to defaults on load.
+    fs.writeFileSync(
+      storeFile,
+      JSON.stringify({
+        lastMode: "local",
+        lastRemoteId: null,
+        autoStartLocal: true,
+        appearance: { mode: "blue", skin: "neon", corners: "round" },
+        remotes: [],
+      }),
+      "utf8",
+    );
+    assert.deepEqual(loadStore(storeFile).appearance, DEFAULT_APPEARANCE);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

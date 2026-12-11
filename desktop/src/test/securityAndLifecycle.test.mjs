@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
 import backendManagerModule from "../backendManager.js";
 import coordinatorModule from "../connectionCoordinator.js";
@@ -460,6 +463,104 @@ test("committed remote panel load failure surfaces the chooser with a remote err
   assert.match(mainJs, /Could not reach remote panel/);
   assert.match(mainJs, /openChooser\(\{ remoteError \}\)/);
   assert.match(mainJs, /"desktop:panel-switch-connection"/);
+});
+
+test("panel session fallback headers add CSP only when an HTML response lacks one", () => {
+  const noop = () => {};
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "onx-main-headers-"));
+  try {
+    const fakeElectron = {
+      app: Object.assign(new EventEmitter(), {
+        setName: noop,
+        setDesktopName: noop,
+        getName: () => "ONX Manager",
+        getPath: () => dataDir,
+        getVersion: () => "0.1.1",
+        commandLine: { appendSwitch: noop },
+        requestSingleInstanceLock: () => true,
+        whenReady: () => ({ then: noop }),
+        quit: noop,
+        exit: noop,
+      }),
+      BrowserWindow: class {},
+      ipcMain: { handle: noop },
+      Menu: { setApplicationMenu: noop, buildFromTemplate: noop },
+      Tray: class {},
+      nativeImage: { createFromPath: () => ({ isEmpty: () => true }) },
+      session: { fromPartition: () => ({}) },
+      shell: { openExternal: noop },
+    };
+    const mainPath = path.join(SRC_DIR, "main.js");
+    const requireMain = createRequire(mainPath);
+    const mod = { exports: {} };
+    vm.runInNewContext(
+      fs.readFileSync(mainPath, "utf8"),
+      {
+        __dirname: SRC_DIR,
+        process: { platform: "linux", argv: [], on: noop },
+        setTimeout,
+        clearTimeout,
+        URL,
+        module: mod,
+        require: (id) => (id === "electron" ? fakeElectron : requireMain(id)),
+      },
+      { filename: mainPath },
+    );
+    const helpers = mod.exports;
+    assert.equal(typeof helpers.withPanelFallbackSecurityHeaders, "function");
+    assert.equal(typeof helpers.onPanelHeadersReceived, "function");
+
+    const added = helpers.withPanelFallbackSecurityHeaders({
+      url: "https://panel.example.com/",
+      responseHeaders: { "Content-Type": ["text/html; charset=utf-8"] },
+    });
+    const fallbackCsp = added["Content-Security-Policy"][0];
+    assert.match(fallbackCsp, /default-src 'self'/);
+    assert.match(fallbackCsp, /object-src 'none'/);
+    assert.match(fallbackCsp, /frame-ancestors 'none'/);
+    assert.match(fallbackCsp, /connect-src 'self' ws: wss:/);
+    assert.match(fallbackCsp, /img-src 'self' data: blob:/);
+    assert.equal([...added["X-Content-Type-Options"]].join(","), "nosniff");
+
+    const existing = {
+      "content-security-policy": ["default-src 'none'"],
+      "Content-Type": ["text/html; charset=utf-8"],
+    };
+    const preserved = helpers.withPanelFallbackSecurityHeaders({
+      url: "https://panel.example.com/",
+      responseHeaders: existing,
+    });
+    assert.equal([...preserved["content-security-policy"]].join(","), "default-src 'none'");
+    assert.equal(preserved["X-Content-Type-Options"], undefined);
+
+    const json = helpers.withPanelFallbackSecurityHeaders({
+      url: "https://panel.example.com/api/v1/status",
+      responseHeaders: { "Content-Type": ["application/json"] },
+    });
+    assert.equal(json["Content-Security-Policy"], undefined);
+
+    let callbackHeaders = null;
+    helpers.onPanelHeadersReceived(
+      {
+        url: "https://panel.example.com/servers",
+        responseHeaders: { "content-type": "text/html" },
+      },
+      ({ responseHeaders }) => {
+        callbackHeaders = responseHeaders;
+      },
+    );
+    assert.match(callbackHeaders["Content-Security-Policy"][0], /default-src 'self'/);
+
+    const mainJs = fs.readFileSync(mainPath, "utf8");
+    assert.match(mainJs, /onHeadersReceived/);
+    assert.match(mainJs, /configureSessionSecurity\(panelSession, true\)/);
+    assert.match(mainJs, /localStorage\.getItem\('onx_theme'\)/);
+    assert.match(mainJs, /localStorage\.getItem\('onx_skin'\)/);
+    assert.match(mainJs, /localStorage\.getItem\('onx_corner_style'\)/);
+    assert.match(mainJs, /appearance: normalizeAppearance\(store\.appearance\)/);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
 });
 
 test("standalone packaged builds check /opt/onx-manager and respect autoStartLocal and --chooser", () => {

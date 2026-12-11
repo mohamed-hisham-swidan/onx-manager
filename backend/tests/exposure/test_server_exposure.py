@@ -1179,6 +1179,26 @@ class TestReachabilityProbeStates:
     def test_classify_none_when_tunnel_and_server_ready(self) -> None:
         assert _classify_probe_prerequisite(self._ready_payload()) is None
 
+    def test_classify_claim_required_without_address(self) -> None:
+        payload = self._ready_payload()
+        payload["aggregate_status"] = "CLAIM_REQUIRED"
+        payload["targets"][0]["status"] = "CLAIM_REQUIRED"
+        payload["targets"][0]["public_address"] = None
+        result = _classify_probe_prerequisite(payload)
+        assert result is not None
+        assert result[0] == "claim_required"
+        assert result[1] == "claim_required"
+
+    def test_classify_error_without_resolvable_endpoint(self) -> None:
+        payload = self._ready_payload()
+        payload["aggregate_status"] = "ERROR"
+        payload["targets"][0]["status"] = "ERROR"
+        payload["targets"][0]["public_address"] = None
+        result = _classify_probe_prerequisite(payload)
+        assert result is not None
+        assert result[0] == "error"
+        assert result[1] == "error"
+
     async def _seed_probe_server(
         self,
         tmp_path: Path,
@@ -1368,6 +1388,52 @@ class TestReachabilityProbeStates:
                 assert reach["reachable"] is None
         mock_slp.assert_not_awaited()
 
+    async def test_probe_api_claim_required_and_error_skip_socket_probe(
+        self, tmp_path: Path
+    ) -> None:
+        await seed_system_state()
+        await seed_user("u-owner", "owner", role="owner")
+        claim = await self._seed_probe_server(
+            tmp_path,
+            "srv-probe-claim",
+            server_status="running",
+            method=ExposureMethod.PLAYIT,
+            target_status=ExposureStatus.CLAIM_REQUIRED,
+            public_address=None,
+        )
+        errored = await self._seed_probe_server(
+            tmp_path,
+            "srv-probe-error",
+            server_status="running",
+            method=ExposureMethod.PLAYIT,
+            target_status=ExposureStatus.ERROR,
+            public_address=None,
+        )
+
+        with patch(
+            "app.modules.versioning.infrastructure.mc_slp.probe_minecraft_slp",
+            new_callable=AsyncMock,
+        ) as mock_slp:
+            async with open_test_client() as ac:
+                resp = await ac.get(
+                    "/api/v1/servers/srv-probe-claim/exposure?probe=true",
+                    headers=claim["headers"],
+                )
+                assert resp.status_code == 200
+                reach = resp.json()["reachability"]
+                assert reach["state"] == "claim_required"
+                assert reach["reachable"] is None
+
+                resp2 = await ac.get(
+                    "/api/v1/servers/srv-probe-error/exposure?probe=true",
+                    headers=errored["headers"],
+                )
+                assert resp2.status_code == 200
+                reach2 = resp2.json()["reachability"]
+                assert reach2["state"] == "error"
+                assert reach2["reachable"] is None
+        mock_slp.assert_not_awaited()
+
 
 class TestDeferredExposureActivation:
     """Saving exposure while stopped/unprovisioned persists as pending-start."""
@@ -1501,6 +1567,175 @@ class TestDeferredExposureActivation:
             assert exp is not None
             assert exp.aggregate_status != ExposureStatus.PENDING_START
             assert exp.targets[0].local_port == 25600
+
+    async def test_deferred_enable_without_game_port_preserves_companion_targets(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.versioning.infrastructure.models import (
+            ServerBranchModel,
+            ServerCommitModel,
+            ServerRuntimeModel,
+        )
+
+        await seed_server(
+            "srv-branch-companion",
+            "BranchCompanion",
+            tmp_path / "bc",
+            port=25565,
+            mode="advanced",
+        )
+        async with database.session_factory() as session:
+            session.add(
+                ServerBranchModel(
+                    id="br-companion-1",
+                    server_id="srv-branch-companion",
+                    name="test",
+                )
+            )
+            await session.commit()
+
+        bus = EventBus()
+        await RegisterServerPortHandler(bus).handle(
+            RegisterServerPortCommand(
+                server_id="srv-branch-companion",
+                service_type="bedrock",
+                protocol="udp",
+                port=19132,
+                name="Bedrock Edition",
+            )
+        )
+        async with UnitOfWork() as uow:
+            exposure = ServerExposure(
+                server_id="srv-branch-companion",
+                branch_name="test",
+                method=ExposureMethod.PLAYIT,
+                id="exp-branch-companion",
+                targets=[
+                    ServerExposureTarget(
+                        id="tgt-companion-java",
+                        exposure_id="exp-branch-companion",
+                        local_port=25565,
+                        protocol=TargetProtocol.TCP,
+                        service_type=ServiceType.JAVA,
+                        status=ExposureStatus.DISABLED,
+                    ),
+                    ServerExposureTarget(
+                        id="tgt-companion-bedrock",
+                        exposure_id="exp-branch-companion",
+                        local_port=19132,
+                        protocol=TargetProtocol.UDP,
+                        service_type=ServiceType.BEDROCK,
+                        status=ExposureStatus.DISABLED,
+                    ),
+                ],
+            )
+            await SQLServerExposureRepository(uow.session).save(exposure)
+            await uow.commit()
+
+        # No runtime port set yet: deferred saves must keep every target.
+        set_res = await SetServerExposureHandler(bus).handle(
+            SetServerExposureCommand(
+                server_id="srv-branch-companion",
+                branch_name="test",
+                method="playit",
+                desired_state="ENABLED",
+            )
+        )
+        assert {t["service_type"] for t in set_res.data["targets"]} == {"java", "bedrock"}
+        assert all(t["status"] == "PENDING_START" for t in set_res.data["targets"])
+
+        enable_res = await EnableServerExposureHandler(bus).handle(
+            EnableServerExposureCommand(server_id="srv-branch-companion", branch_name="test")
+        )
+        assert {t["service_type"] for t in enable_res.data["targets"]} == {"java", "bedrock"}
+
+        # Provision and start the branch: activation keeps java plus companions.
+        async with database.session_factory() as session:
+            session.add(
+                ServerCommitModel(
+                    id="d" * 40,
+                    server_id="srv-branch-companion",
+                    message="branch head",
+                    manifest_json={},
+                )
+            )
+            session.add(
+                ServerRuntimeModel(
+                    id="rt-companion-1",
+                    server_id="srv-branch-companion",
+                    commit_id="d" * 40,
+                    branch_name="test",
+                    status="running",
+                    port_set_json={"game_port": 25600, "rcon_port": 25700},
+                )
+            )
+            await session.commit()
+
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess_dup()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(side_effect=RuntimeError("offline")),
+            ),
+        ):
+            assert (
+                await exposure_commands.reconcile_pending_exposure_on_start(
+                    "srv-branch-companion", "test", event_bus=bus
+                )
+                is True
+            )
+
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get(
+                "srv-branch-companion", branch_name="test"
+            )
+            assert exp is not None
+            by_service = {t.service_type: t for t in exp.targets}
+            assert set(by_service) == {ServiceType.JAVA, ServiceType.BEDROCK}
+            assert by_service[ServiceType.JAVA].local_port == 25600
+            assert by_service[ServiceType.BEDROCK].local_port == 19132
+
+    async def test_put_reenable_while_teardown_pending_is_guarded(self, tmp_path: Path) -> None:
+        from app.core.exceptions import ConflictError
+
+        await seed_server(
+            "srv-teardown-put", "TeardownPut", tmp_path / "tp", port=25565, status="running"
+        )
+        async with UnitOfWork() as uow:
+            exposure = ServerExposure(
+                server_id="srv-teardown-put",
+                method=ExposureMethod.PLAYIT,
+                id="exp-teardown-put",
+                desired_state=DesiredState.ENABLED,
+                targets=[
+                    ServerExposureTarget(
+                        id="tgt-teardown-put",
+                        exposure_id="exp-teardown-put",
+                        local_port=25565,
+                        protocol=TargetProtocol.TCP,
+                        service_type=ServiceType.JAVA,
+                        status=ExposureStatus.ACTIVE,
+                        public_address="mc.example.com:25565",
+                        error_code="EXPOSURE_TEARDOWN_PENDING",
+                        error_message="Managed route removal is not yet confirmed.",
+                    )
+                ],
+            )
+            await SQLServerExposureRepository(uow.session).save(exposure)
+            await uow.commit()
+
+        with pytest.raises(ConflictError):
+            await SetServerExposureHandler(EventBus()).handle(
+                SetServerExposureCommand(
+                    server_id="srv-teardown-put", method="playit", desired_state="ENABLED"
+                )
+            )
+
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-teardown-put")
+            assert exp is not None
+            assert exp.targets[0].error_code == "EXPOSURE_TEARDOWN_PENDING"
+            assert exp.targets[0].status == ExposureStatus.ACTIVE
 
     async def test_reconcile_activation_failure_records_readable_last_error(
         self, tmp_path: Path

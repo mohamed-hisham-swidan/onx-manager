@@ -22,8 +22,10 @@ const {
   LOCAL_PARTITION,
   getRemotePartitionName,
   loadStore,
+  normalizeAppearance,
   removeRemote,
   setActiveTarget,
+  setAppearance,
   setAutoStartLocal,
   upsertRemote,
 } = require("./connectionsStore");
@@ -92,7 +94,80 @@ function applyWindowIcon(win, icon) {
   }
 }
 
-function configureSessionSecurity(ses) {
+const PANEL_FALLBACK_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+  "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; " +
+  "object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+function headerValue(headers, lowerName) {
+  if (!headers || typeof headers !== "object") return undefined;
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lowerName) {
+      const value = headers[key];
+      return Array.isArray(value) ? value.join(", ") : String(value);
+    }
+  }
+  return undefined;
+}
+
+function hasResponseHeader(headers, lowerName) {
+  return headerValue(headers, lowerName) !== undefined;
+}
+
+function isPanelHtmlResponse(details) {
+  const contentType = headerValue(details && details.responseHeaders, "content-type");
+  if (contentType !== undefined) {
+    return contentType.toLowerCase().includes("text/html");
+  }
+  try {
+    const pathname = new URL(details.url).pathname;
+    return pathname === "/" || /\.html?$/i.test(pathname);
+  } catch {
+    return false;
+  }
+}
+
+function withPanelFallbackSecurityHeaders(details) {
+  const responseHeaders = { ...((details && details.responseHeaders) || {}) };
+  if (hasResponseHeader(responseHeaders, "content-security-policy")) {
+    return responseHeaders;
+  }
+  if (!details || !isPanelHtmlResponse(details)) {
+    return responseHeaders;
+  }
+  responseHeaders["Content-Security-Policy"] = [PANEL_FALLBACK_CSP];
+  if (!hasResponseHeader(responseHeaders, "x-content-type-options")) {
+    responseHeaders["X-Content-Type-Options"] = ["nosniff"];
+  }
+  return responseHeaders;
+}
+
+function onPanelHeadersReceived(details, callback) {
+  try {
+    callback({ responseHeaders: withPanelFallbackSecurityHeaders(details) });
+  } catch {
+    callback({ responseHeaders: (details && details.responseHeaders) || {} });
+  }
+}
+
+async function capturePanelAppearance(win) {
+  try {
+    if (!win || win.isDestroyed() || !win.webContents) return null;
+    if (typeof win.webContents.executeJavaScript !== "function") return null;
+    const raw = await win.webContents.executeJavaScript(
+      "(function(){try{return {mode:localStorage.getItem('onx_theme')," +
+        "skin:localStorage.getItem('onx_skin')," +
+        "corners:localStorage.getItem('onx_corner_style')}}catch(e){return null}})()",
+    );
+    if (!raw || typeof raw !== "object") return null;
+    if (raw.mode == null && raw.skin == null && raw.corners == null) return null;
+    return setAppearance(getStorePath(), normalizeAppearance(raw));
+  } catch {
+    return null;
+  }
+}
+
+function configureSessionSecurity(ses, panelSession = false) {
   if (!ses || configuredSessions.has(ses)) return;
   configuredSessions.add(ses);
 
@@ -102,6 +177,9 @@ function configureSessionSecurity(ses) {
   ses.setPermissionCheckHandler((_webContents, permission) => {
     return isAllowedPermission(permission);
   });
+  if (panelSession && ses.webRequest && typeof ses.webRequest.onHeadersReceived === "function") {
+    ses.webRequest.onHeadersReceived(onPanelHeadersReceived);
+  }
 }
 
 function configureLocalCapabilityMediation(ses) {
@@ -248,7 +326,7 @@ function loadCandidatePanelWindow({ mode, url, label, partition, signal, gen }) 
     }
 
     const panelSession = session.fromPartition(partition);
-    configureSessionSecurity(panelSession);
+    configureSessionSecurity(panelSession, true);
     if (partition === LOCAL_PARTITION) {
       configureLocalCapabilityMediation(panelSession);
       activeLocalOrigin = new URL(url).origin;
@@ -445,9 +523,17 @@ async function commitPanelWindow(candidate, target) {
     },
   );
 
+  committedWin.webContents.on("did-finish-load", () => {
+    capturePanelAppearance(committedWin)
+      .then(() => broadcastStatus())
+      .catch(() => {});
+  });
+  capturePanelAppearance(committedWin).catch(() => {});
+
   committedWin.on("close", (event) => {
     if (!isQuitting && tray) {
       event.preventDefault();
+      capturePanelAppearance(committedWin).catch(() => {});
       committedWin.hide();
     }
   });
@@ -555,6 +641,7 @@ function broadcastStatus() {
       target: coordinator.getActiveTarget(),
       hasLocalInstall,
       autoStartLocal: store.autoStartLocal !== false,
+      appearance: normalizeAppearance(store.appearance),
       installDir: backendManager ? backendManager.installDir : null,
       platform: process.platform,
       remoteError: coordinator.lastRemoteError,
@@ -564,6 +651,7 @@ function broadcastStatus() {
 }
 
 async function openChooser({ remoteError } = {}) {
+  await capturePanelAppearance(panelWindow);
   coordinator.openChooser({ remoteError });
   const win = createLauncherWindow();
   if (panelWindow && !panelWindow.isDestroyed()) {
@@ -685,6 +773,7 @@ function registerIpc() {
     const store = loadStore(getStorePath());
     return {
       store,
+      appearance: normalizeAppearance(store.appearance),
       backend: backendManager.getSnapshot(),
       target: coordinator.getActiveTarget(),
       version: app.getVersion(),
@@ -825,4 +914,14 @@ if (!gotSingleInstanceLock) {
       app.quit();
     }
   });
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    PANEL_FALLBACK_CSP,
+    configureSessionSecurity,
+    capturePanelAppearance,
+    onPanelHeadersReceived,
+    withPanelFallbackSecurityHeaders,
+  };
 }

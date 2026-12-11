@@ -87,13 +87,50 @@ function getRemotePartitionName(profileId) {
   return `persist:remote-${safeId}`;
 }
 
+const APPEARANCE_MODES = Object.freeze(["dark", "light"]);
+const APPEARANCE_SKINS = Object.freeze([
+  "graphite",
+  "azure",
+  "emerald",
+  "amethyst",
+  "amber",
+  "crimson",
+]);
+const APPEARANCE_CORNERS = Object.freeze(["rounded", "sharp"]);
+const DEFAULT_APPEARANCE = Object.freeze({
+  mode: "dark",
+  skin: "graphite",
+  corners: "rounded",
+});
+
+function normalizeAppearance(raw) {
+  const source = raw && typeof raw === "object" ? raw : {};
+  return {
+    mode: APPEARANCE_MODES.includes(source.mode) ? source.mode : DEFAULT_APPEARANCE.mode,
+    skin: APPEARANCE_SKINS.includes(source.skin) ? source.skin : DEFAULT_APPEARANCE.skin,
+    corners: APPEARANCE_CORNERS.includes(source.corners)
+      ? source.corners
+      : DEFAULT_APPEARANCE.corners,
+  };
+}
+
 const DEFAULT_STATE = Object.freeze({
   lastMode: "local",
   lastRemoteId: null,
   autoStartLocal: true,
+  appearance: Object.freeze({ ...DEFAULT_APPEARANCE }),
   remotes: [],
   migrationErrors: [],
 });
+
+function defaultStore() {
+  return {
+    ...DEFAULT_STATE,
+    appearance: { ...DEFAULT_APPEARANCE },
+    remotes: [],
+    migrationErrors: [],
+  };
+}
 
 /**
  * Validate and normalize an ONX Manager HTTP/HTTPS connection URL.
@@ -154,11 +191,11 @@ function normalizePanelUrl(rawUrl) {
 function loadStore(filePath) {
   try {
     if (!fs.existsSync(filePath)) {
-      return { ...DEFAULT_STATE, remotes: [], migrationErrors: [] };
+      return defaultStore();
     }
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
     if (!raw || typeof raw !== "object") {
-      return { ...DEFAULT_STATE, remotes: [], migrationErrors: [] };
+      return defaultStore();
     }
     const remotes = [];
     const migrationErrors = [];
@@ -194,11 +231,12 @@ function loadStore(filePath) {
       lastMode,
       lastRemoteId,
       autoStartLocal: raw.autoStartLocal !== false,
+      appearance: normalizeAppearance(raw.appearance),
       remotes,
       migrationErrors,
     };
   } catch {
-    return { ...DEFAULT_STATE, remotes: [], migrationErrors: [] };
+    return defaultStore();
   }
 }
 
@@ -209,6 +247,7 @@ function saveStore(filePath, state) {
     lastMode: state.lastMode === "remote" ? "remote" : "local",
     lastRemoteId: state.lastRemoteId || null,
     autoStartLocal: state.autoStartLocal !== false,
+    appearance: normalizeAppearance(state.appearance),
     remotes: Array.isArray(state.remotes) ? state.remotes : [],
   };
   const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
@@ -278,9 +317,20 @@ function setAutoStartLocal(filePath, enabled) {
   return saveStore(filePath, store);
 }
 
+function setAppearance(filePath, appearance) {
+  const store = loadStore(filePath);
+  store.appearance = normalizeAppearance(appearance);
+  return saveStore(filePath, store);
+}
+
 module.exports = {
   LOCAL_PARTITION,
   LAUNCHER_PARTITION,
+  APPEARANCE_MODES,
+  APPEARANCE_SKINS,
+  APPEARANCE_CORNERS,
+  DEFAULT_APPEARANCE,
+  normalizeAppearance,
   getRemotePartitionName,
   isLoopbackHost,
   normalizePanelUrl,
@@ -290,4 +340,5 @@ module.exports = {
   removeRemote,
   setActiveTarget,
   setAutoStartLocal,
+  setAppearance,
 };

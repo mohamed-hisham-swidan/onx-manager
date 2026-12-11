@@ -110,6 +110,8 @@ class ReachabilityProbeResult(BaseModel):
             "unsupported_method",
             "reachable",
             "unreachable",
+            "claim_required",
+            "error",
         ]
         | None
     ) = None
