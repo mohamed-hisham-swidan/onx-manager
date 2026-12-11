@@ -2822,31 +2822,48 @@ async def reconcile_orphan_playit_tunnels(
         from sqlalchemy import delete as _sa_delete
         from sqlalchemy import select as _sa_select
 
+        from app.core.persistence.db import database
         from app.modules.exposure.infrastructure.models import (
             ServerExposureGrantModel,
+            ServerExposureModel,
             ServerExposureTargetModel,
             ServerRegisteredPortModel,
         )
         from app.modules.server.infrastructure.models import ServerModel
 
-        async with UnitOfWork() as uow:
-            session = uow.session
-            agent = await SQLHostAgentRepository(session).get()
-            resolved_secret = secret_hex
-            if resolved_secret is None and agent.is_claimed and agent.secret_ciphertext:
-                try:
-                    resolved_secret = _panel_encryption().decrypt(
-                        agent.secret_ciphertext
-                    ).decode("utf-8")
-                except Exception:
-                    resolved_secret = None
+        # Phase 1 (read-only, short session): resolve credentials and snapshot
+        # orphan/live identifiers, then CLOSE the session before any network
+        # call. Holding a transaction across playit HTTP calls keeps SQLite
+        # locks alive for the whole round-trip and, at startup, collides with
+        # the caller's own session.
+        resolved_secret = secret_hex
+        orphan_exposure_ids: list[str] = []
+        orphan_server_ids: set[str] = set()
+        existing_target_ids: set[str] = set()
+        async with database.session_factory() as session:
+            if resolved_secret is None:
+                agent = await SQLHostAgentRepository(session).get()
+                if agent.is_claimed and agent.secret_ciphertext:
+                    try:
+                        resolved_secret = _panel_encryption().decrypt(
+                            agent.secret_ciphertext
+                        ).decode("utf-8")
+                    except Exception:
+                        resolved_secret = None
 
             exposures = await SQLServerExposureRepository(session).list()
             existing_server_rows = await session.execute(_sa_select(ServerModel.id))
             existing_server_ids = {str(v) for v in existing_server_rows.scalars().all()}
-            orphan_exposures = [
-                exp for exp in exposures if str(exp.server_id) not in existing_server_ids
+            orphan_exposure_ids = [
+                str(exp.id)
+                for exp in exposures
+                if str(exp.server_id) not in existing_server_ids and exp.id
             ]
+            orphan_server_ids = {
+                str(exp.server_id)
+                for exp in exposures
+                if str(exp.server_id) not in existing_server_ids and exp.id
+            }
             existing_target_ids = {
                 str(target.id)
                 for exp in exposures
@@ -2855,50 +2872,68 @@ async def reconcile_orphan_playit_tunnels(
                 if target.id
             }
 
-            if resolved_secret:
-                try:
-                    rundata = await client.get_rundata(resolved_secret)
-                    managed_prefix = f"{IDENTITY.temp_prefix_new}route-"
-                    for tunnel in rundata.tunnels:
-                        if not tunnel.id or not tunnel.name.startswith(managed_prefix):
-                            continue
-                        target_id = tunnel.name[len(managed_prefix) :]
-                        if target_id in existing_target_ids:
-                            continue
-                        try:
-                            if await client.delete_tunnel(resolved_secret, tunnel.id):
-                                counts["remote_tunnels_deleted"] += 1
-                        except Exception as exc:
-                            logger.debug(
-                                "Orphan playit tunnel %s delete skipped: %s", tunnel.id, exc
-                            )
-                except Exception as exc:
-                    logger.debug("Orphan playit remote sweep skipped: %s", exc)
+        # Phase 2 (no open DB transaction): best-effort remote tunnel deletes.
+        if resolved_secret:
+            try:
+                rundata = await client.get_rundata(resolved_secret)
+                managed_prefix = f"{IDENTITY.temp_prefix_new}route-"
+                for tunnel in rundata.tunnels:
+                    if not tunnel.id or not tunnel.name.startswith(managed_prefix):
+                        continue
+                    target_id = tunnel.name[len(managed_prefix) :]
+                    if target_id in existing_target_ids:
+                        continue
+                    try:
+                        if await client.delete_tunnel(resolved_secret, tunnel.id):
+                            counts["remote_tunnels_deleted"] += 1
+                    except Exception as exc:
+                        logger.debug(
+                            "Orphan playit tunnel %s delete skipped: %s", tunnel.id, exc
+                        )
+            except Exception as exc:
+                logger.debug("Orphan playit remote sweep skipped: %s", exc)
 
-            if orphan_exposures:
-                orphan_server_ids = {str(exp.server_id) for exp in orphan_exposures}
-                orphan_exposure_ids = [str(exp.id) for exp in orphan_exposures if exp.id]
-                if orphan_exposure_ids:
-                    await session.execute(
-                        _sa_delete(ServerExposureTargetModel).where(
-                            ServerExposureTargetModel.exposure_id.in_(orphan_exposure_ids)
+        # Phase 3 (single short write transaction): re-verify orphans still
+        # have no server row, delete their rows, and commit once.
+        if orphan_exposure_ids:
+            async with database.session_factory() as session:
+                still_existing_rows = await session.execute(
+                    _sa_select(ServerModel.id).where(ServerModel.id.in_(orphan_server_ids))
+                )
+                still_existing_ids = {
+                    str(v) for v in still_existing_rows.scalars().all()
+                }
+                live_orphan_ids = orphan_server_ids - still_existing_ids
+                if live_orphan_ids:
+                    ids_result = await session.execute(
+                        _sa_select(ServerExposureModel.id).where(
+                            ServerExposureModel.server_id.in_(live_orphan_ids)
                         )
                     )
-                for exp in orphan_exposures:
-                    await SQLServerExposureRepository(session).delete(exp)
-                    counts["exposure_rows_deleted"] += 1
-                await session.execute(
-                    _sa_delete(ServerExposureGrantModel).where(
-                        ServerExposureGrantModel.server_id.in_(orphan_server_ids)
-                    )
-                )
-                await session.execute(
-                    _sa_delete(ServerRegisteredPortModel).where(
-                        ServerRegisteredPortModel.server_id.in_(orphan_server_ids)
-                    )
-                )
-
-            await uow.commit()
+                    live_exposure_ids = [str(v) for v in ids_result.scalars().all()]
+                    if live_exposure_ids:
+                        await session.execute(
+                            _sa_delete(ServerExposureTargetModel).where(
+                                ServerExposureTargetModel.exposure_id.in_(live_exposure_ids)
+                            )
+                        )
+                        deleted = await session.execute(
+                            _sa_delete(ServerExposureModel).where(
+                                ServerExposureModel.id.in_(live_exposure_ids)
+                            )
+                        )
+                        await session.execute(
+                            _sa_delete(ServerExposureGrantModel).where(
+                                ServerExposureGrantModel.server_id.in_(live_orphan_ids)
+                            )
+                        )
+                        await session.execute(
+                            _sa_delete(ServerRegisteredPortModel).where(
+                                ServerRegisteredPortModel.server_id.in_(live_orphan_ids)
+                            )
+                        )
+                        await session.commit()
+                        counts["exposure_rows_deleted"] = int(deleted.rowcount or 0)
     except Exception:
         logger.warning("Orphan playit reconciliation failed", exc_info=True)
     if counts["exposure_rows_deleted"] or counts["remote_tunnels_deleted"]:

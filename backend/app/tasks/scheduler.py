@@ -318,7 +318,50 @@ class Scheduler:
         self.schedule_job(model)
         return True
 
+    @staticmethod
+    def _job_server_id(model: CronJobModel) -> str | None:
+        """Return the server a backup job targets (column, else legacy params)."""
+        if model.server_id:
+            return str(model.server_id)
+        if model.task_name != "run_backup_task":
+            return None
+        try:
+            params = json.loads(model.params_json or "{}")
+        except (TypeError, ValueError):
+            return None
+        value = params.get("server_id") if isinstance(params, dict) else None
+        return str(value) if value else None
+
     async def _load_jobs(self) -> list[CronJobModel]:
+        # Retire backup schedules whose server was deleted while the
+        # scheduler was down, in one short transaction, so a doomed daily
+        # backup is never loaded and fired forever.
+        async with await self._session_factory() as session:
+            stmt = select(CronJobModel).where(
+                CronJobModel.enabled == 1,
+                CronJobModel.task_name == "run_backup_task",
+            )
+            result = await session.execute(stmt)
+            backup_jobs = list(result.scalars().all())
+            if backup_jobs:
+                server_rows = await session.execute(select(ServerModel.id))
+                live_server_ids = {str(v) for v in server_rows.scalars().all()}
+                orphan_ids = [
+                    job.id
+                    for job in backup_jobs
+                    if (target := self._job_server_id(job)) is not None
+                    and target not in live_server_ids
+                ]
+                for job_id in orphan_ids:
+                    await retire_schedules(session, schedule_id=job_id)
+                if orphan_ids:
+                    await session.commit()
+                    logger.info(
+                        "Retired %d scheduled backup job(s) for deleted server(s): %s",
+                        len(orphan_ids),
+                        ", ".join(sorted(orphan_ids)),
+                    )
+
         async with await self._session_factory() as session:
             stmt = select(CronJobModel).where(CronJobModel.enabled == 1)
             result = await session.execute(stmt)

@@ -20,6 +20,7 @@ must not traverse symlinks.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -50,6 +51,7 @@ from app.modules.versioning.infrastructure.refresh_journal import (
     TERMINAL_PHASES,
     RefreshJournalRecord,
     RefreshJournalRepository,
+    clear_server_recovery_fence,
     list_fenced_servers,
     write_server_recovery_fence,
 )
@@ -657,6 +659,81 @@ class RefreshStartupReconciler:
                     f"{disk.journal_id}: disk-only journal could not be restored: {exc}"
                 )
 
+    async def _server_exists(self, server_id: str) -> bool | None:
+        """Return whether ``server_id`` still has a ``servers`` row.
+
+        ``None`` means the lookup itself failed; callers must fail closed
+        and keep the existing unresolved/fenced disposition.
+        """
+        from sqlalchemy import select as _sa_select
+
+        from app.modules.server.infrastructure.models import ServerModel
+
+        factory = getattr(self._repository, "_session_factory", None)
+        if factory is None:
+            from app.core.persistence.db import database
+
+            factory = database.session_factory
+        try:
+            async with factory() as session:
+                row = (
+                    await session.execute(
+                        _sa_select(ServerModel.id).where(ServerModel.id == server_id)
+                    )
+                ).first()
+        except Exception as exc:  # noqa: BLE001 - fail closed on lookup errors
+            logger.warning(
+                "Could not verify server %s existence during refresh recovery: %s",
+                server_id,
+                exc,
+            )
+            return None
+        return row is not None
+
+    async def _discard_deleted_server_stop_intent(
+        self,
+        record: RefreshJournalRecord,
+        errors: list[str],
+        transitioned: list[str],
+        fenced: set[str],
+    ) -> bool:
+        """Close a leftover stop intent whose server no longer exists.
+
+        Only applies when the server row is gone AND the live tree is gone:
+        there is nothing left to fence or roll back. Existing servers keep
+        the fail-closed error/fence behavior untouched.
+        """
+        if record.live_path and os.path.lexists(record.live_path):
+            return False
+        if await self._server_exists(record.server_id) is not False:
+            return False
+        try:
+            await self._repository.transition(
+                record.journal_id,
+                fencing_token=record.fencing_token,
+                phase="FAILED_CLEAN",
+                error=(
+                    "startup recovery discarded unresolved runtime stop intent "
+                    "for a deleted server"
+                ),
+            )
+        except Exception as exc:
+            logger.exception(
+                "Failed to discard deleted-server stop intent %s", record.journal_id
+            )
+            errors.append(f"{record.journal_id}: transition failed: {exc}")
+            return False
+        fenced.discard(record.server_id)
+        with contextlib.suppress(OSError):
+            clear_server_recovery_fence(self._layout, record.server_id)
+        logger.info(
+            "Discarded unresolved runtime stop intent %s for deleted server %s",
+            record.journal_id,
+            record.server_id,
+        )
+        transitioned.append(record.journal_id)
+        return True
+
     async def _advance_refresh_phases(
         self,
         records: list[RefreshJournalRecord],
@@ -668,6 +745,10 @@ class RefreshStartupReconciler:
         transitioned: list[str] = []
         for record in records:
             if record.server_id in fenced_set:
+                if await self._discard_deleted_server_stop_intent(
+                    record, errors, transitioned, fenced_set
+                ):
+                    continue
                 if record.phase != "RECOVERY_REQUIRED":
                     try:
                         await self._repository.transition(
@@ -744,6 +825,10 @@ class RefreshStartupReconciler:
             if record.phase == "RECOVERY_REQUIRED":
                 continue
             if record.phase == "QUIESCING":
+                if await self._discard_deleted_server_stop_intent(
+                    record, errors, transitioned, fenced_set
+                ):
+                    continue
                 errors.append(
                     f"{record.server_id}: unresolved runtime stop intent {record.journal_id}"
                 )

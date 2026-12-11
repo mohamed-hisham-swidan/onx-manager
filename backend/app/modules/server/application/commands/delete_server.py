@@ -261,11 +261,18 @@ class DeleteServerHandler(CommandHandler[DeleteServerCommand]):
 
             server_name = server.name
             server.mark_deleted()
-            await _cleanup_server_scoped_records(uow.session, sid)
+            retired_schedule_ids = await _cleanup_server_scoped_records(uow.session, sid)
             await repo.delete(server_id)
             for event in server.collect_events():
                 uow.add_event(event)
             await uow.commit()
+
+        if retired_schedule_ids:
+            from app.tasks.scheduler import get_scheduler
+
+            scheduler = get_scheduler()
+            if scheduler is not None:
+                scheduler.forget_jobs(retired_schedule_ids)
 
         await _stop_playit_if_unused()
 
@@ -584,11 +591,14 @@ async def _stop_playit_if_unused() -> None:
         logger.debug("Post-delete playit idle check skipped/failed: %s", exc)
 
 
-async def _cleanup_server_scoped_records(session: Any, server_id: str) -> None:
+async def _cleanup_server_scoped_records(session: Any, server_id: str) -> list[str]:
     """Clean up server-scoped health, metrics, alerts, exposure, and pending-restore rows.
 
     Historical backups (``backup_jobs`` / ``class_c_snapshots``) are intentionally
     preserved so backup retention continues to expose ``server_deleted=True``.
+
+    Returns the ids of schedule rows retired for this server so the caller
+    can forget them from the in-memory scheduler after commit.
     """
     from sqlalchemy import delete, select, update
     from sqlalchemy.exc import OperationalError
@@ -623,6 +633,37 @@ async def _cleanup_server_scoped_records(session: Any, server_id: str) -> None:
                 raise
 
     await _run_nested(lambda: SQLHealthRepository(session).delete_by_server(server_id))
+
+    retired_schedule_ids: list[str] = []
+
+    async def _retire_server_schedules() -> None:
+        import json as _json
+
+        from app.tasks.scheduler import CronJobModel, retire_schedules
+
+        retired_schedule_ids.extend(
+            await retire_schedules(session, server_id=server_id)
+        )
+        # Legacy rows may carry the target only in params_json.
+        legacy_rows = (
+            await session.execute(
+                select(CronJobModel).where(
+                    CronJobModel.task_name == "run_backup_task",
+                    CronJobModel.server_id.is_(None),
+                )
+            )
+        ).scalars().all()
+        for job in legacy_rows:
+            try:
+                params = _json.loads(job.params_json or "{}")
+            except (TypeError, ValueError):
+                continue
+            if isinstance(params, dict) and params.get("server_id") == server_id:
+                retired_schedule_ids.extend(
+                    await retire_schedules(session, schedule_id=job.id)
+                )
+
+    await _run_nested(_retire_server_schedules)
 
     # Release any in-process allocated ports and remove orphan branch containers
     async def _release_versioning_ports() -> None:
@@ -686,3 +727,5 @@ async def _cleanup_server_scoped_records(session: Any, server_id: str) -> None:
         delete(ServerBranchModel).where(ServerBranchModel.server_id == server_id),
     ):
         await _run_nested(lambda s=stmt: session.execute(s))
+
+    return retired_schedule_ids

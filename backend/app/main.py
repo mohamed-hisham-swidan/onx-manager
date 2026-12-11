@@ -235,6 +235,10 @@ async def lifespan(_app: FastAPI):
             journal_repository = RefreshJournalRepository(
                 layout, session_factory=database.session_factory
             )
+            # Release any transaction flushed by earlier startup steps on the
+            # shared session so the reconciler's own sessions cannot collide
+            # with it on SQLite's single-writer lock.
+            await session.commit()
             recovery = await RefreshStartupReconciler(
                 layout,
                 repository=journal_repository,
@@ -428,6 +432,11 @@ async def lifespan(_app: FastAPI):
             from app.modules.exposure.infrastructure.playit_agent import get_playit_supervisor
             from app.modules.exposure.infrastructure.repository import SQLHostAgentRepository
 
+            # End the shared startup session's transaction first: earlier
+            # steps flush writes without committing, and holding SQLite's
+            # write lock here makes the reconciler's own writer fail with
+            # "database is locked".
+            await session.commit()
             orphan_result = await reconcile_orphan_playit_tunnels()
             if orphan_result["exposure_rows_deleted"] or orphan_result[
                 "remote_tunnels_deleted"

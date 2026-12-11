@@ -3478,6 +3478,45 @@ class TestLiveRefreshAndRollback:
                 await assert_no_unresolved_refresh("another-server", repository=env.repository)
                 assert (previous / "server.properties").read_text() == "motd=fallback\n"
 
+    async def test_startup_discards_stop_intent_for_deleted_server_only(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        deleted_id = "srv-deleted-stop"
+        deleted_live = env.servers_root / deleted_id
+        deleted = await env.repository.create(
+            server_id=deleted_id,
+            fencing_token=1,
+            live_path=deleted_live,
+            staging_path=env.servers_root / f"{deleted_id}.staging",
+            phase="QUIESCING",
+        )
+        assert not deleted_live.exists()
+
+        recovery = await _reconciler(env).reconcile()
+        assert not any("unresolved runtime stop intent" in e for e in recovery.errors)
+        assert deleted.journal_id in recovery.transitioned_journals
+        closed = await env.repository.get(deleted.journal_id)
+        assert closed is not None and closed.phase == "FAILED_CLEAN" and closed.terminal
+
+        again = await _reconciler(env).reconcile()
+        assert not any("unresolved runtime stop intent" in e for e in again.errors)
+
+        _populate_live_minimal(env.servers_root / SERVER_ID)
+        await seed_server(SERVER_ID, "Refresh", env.servers_root / SERVER_ID)
+        live_journal = await env.repository.create(
+            server_id=SERVER_ID,
+            fencing_token=1,
+            live_path=env.servers_root / SERVER_ID,
+            staging_path=env.servers_root / STAGING_NAME,
+            previous_path=previous_tree_path(env.servers_root / SERVER_ID),
+            phase="QUIESCING",
+        )
+        recovery2 = await _reconciler(env).reconcile()
+        assert any("unresolved runtime stop intent" in e for e in recovery2.errors)
+        still = await env.repository.get(live_journal.journal_id)
+        assert still is not None and still.phase == "QUIESCING" and not still.terminal
+
     async def test_skipped_health_gate_retains_previous_live_tree(
         self, refresh_env: RefreshTestEnv,
     ) -> None:
