@@ -74,6 +74,47 @@ class ListServersHandler(QueryHandler[ListServersQuery]):
             advanced_ids = [m.server_id for m in models if m.mode == "advanced"]
             active_branches: dict[str, str] = {}
             if advanced_ids:
+                # Converge branch runtime rows against live Docker state before
+                # reading them, instead of trusting potentially stale columns.
+                # Only rows with a concrete container_id are probed, so
+                # synthetic DB-only rows are left untouched.
+                with contextlib.suppress(Exception):
+                    from app.modules.versioning.infrastructure.branch_runtime_service import (
+                        reconcile_stale_branch_runtimes,
+                    )
+                    from app.modules.versioning.infrastructure.models import (
+                        ServerRuntimeModel,
+                    )
+
+                    rt_stmt = (
+                        select(ServerRuntimeModel.server_id)
+                        .where(
+                            ServerRuntimeModel.server_id.in_(advanced_ids),
+                            ServerRuntimeModel.branch_name.is_not(None),
+                            ServerRuntimeModel.branch_name != "main",
+                            ServerRuntimeModel.status.in_(
+                                ("starting", "running", "stopping")
+                            ),
+                            ServerRuntimeModel.container_id.is_not(None),
+                            ServerRuntimeModel.container_id != "",
+                        )
+                        .distinct()
+                    )
+                    probe_ids = [
+                        str(sid)
+                        for sid in (await session.execute(rt_stmt)).scalars().all()
+                        if sid is not None
+                    ]
+                    healed_any = False
+                    for probe_sid in probe_ids:
+                        healed = await reconcile_stale_branch_runtimes(
+                            session,
+                            server_id=probe_sid,
+                            require_container_id=True,
+                        )
+                        healed_any = healed_any or bool(healed)
+                    if healed_any:
+                        await session.commit()
                 with contextlib.suppress(Exception):
                     from app.modules.versioning.infrastructure.models import ServerBranchModel
 

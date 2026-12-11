@@ -4001,8 +4001,14 @@ class TestUpgradeMatrixAndMerge:
             by_path["plugins/custom-spigot.jar"].status == MatrixStatus.WARNING_UNRESOLVED_CARRIED
         )
         assert not by_path["plugins/custom-spigot.jar"].is_blocker
-        assert by_path["mods/a.jar#optional:opt-proj"].status == MatrixStatus.WARNING
-        assert not by_path["mods/a.jar#optional:opt-proj"].is_blocker
+        # Uninstalled optional dependencies emit no phantom matrix rows.
+        assert "mods/a.jar#optional:opt-proj" not in by_path
+        assert not any("#optional:" in path for path in by_path)
+        assert not any(
+            entry.status == MatrixStatus.WARNING
+            and "Optional dependency" in (entry.detail or "")
+            for entry in matrix.entries
+        )
         with pytest.raises(UpgradeBlockerError):
             matrix.assert_no_blockers()
 

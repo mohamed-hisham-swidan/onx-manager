@@ -51,6 +51,8 @@ type TerminalOutcomeUpgrade = {
   updated_at?: string | null;
   completed_at?: string | null;
   created_at?: string | null;
+  rolled_back_at?: string | null;
+  confirmed_at?: string | null;
 };
 
 function isOperatorDiscardedOutcome(upgrade: {
@@ -71,17 +73,28 @@ function isOperatorDiscardedOutcome(upgrade: {
   return OPERATOR_DISCARD_RE.test(reason);
 }
 
+function parseTerminalOutcomeTimestamp(upgrade: TerminalOutcomeUpgrade): number | null {
+  const raw =
+    upgrade.updated_at ??
+    upgrade.completed_at ??
+    upgrade.rolled_back_at ??
+    upgrade.created_at ??
+    null;
+  if (!raw) {
+    return null;
+  }
+  const timestamp = Date.parse(raw);
+  return Number.isFinite(timestamp) ? timestamp : null;
+}
+
 function isTerminalOutcomeExpired(
   upgrade: TerminalOutcomeUpgrade,
   now: number = Date.now(),
 ): boolean {
-  const raw = upgrade.updated_at ?? upgrade.completed_at ?? upgrade.created_at ?? null;
-  if (!raw) {
-    return false;
-  }
-  const timestamp = Date.parse(raw);
-  if (!Number.isFinite(timestamp)) {
-    return false;
+  const timestamp = parseTerminalOutcomeTimestamp(upgrade);
+  if (timestamp === null) {
+    // Fail closed: an outcome without a usable timestamp never persists.
+    return true;
   }
   return now - timestamp > TERMINAL_OUTCOME_MAX_AGE_MS;
 }
@@ -247,15 +260,41 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
     void invalidateServerMutationQueries(queryClient, serverId, activeBranch);
   }, [applyingOpId, liveOpStatus, queryClient, serverId, activeBranch]);
 
+  const operations = useOperationStore((s) => s.operations);
+
   const latestItem =
     data?.items?.find((item) => item.kind !== "modpack_install") ?? null;
   const isTerminalOutcome =
     latestItem !== null &&
     (latestItem.status === "rolled_back" || latestItem.status === "failed");
+
+  // A newer successful upgrade (or completed live deploy/refresh operation)
+  // supersedes an older failed outcome: the server has since moved on.
+  const outcomeTimestamp = latestItem ? parseTerminalOutcomeTimestamp(latestItem) : null;
+  const hasNewerSuccessfulDeploy =
+    Boolean(latestItem && outcomeTimestamp !== null) &&
+    ((data?.items ?? []).some((item) => {
+      if (item.id === latestItem!.id || item.kind === "modpack_install") return false;
+      if (item.status !== "confirmed") return false;
+      const ts = parseTerminalOutcomeTimestamp(item);
+      return ts !== null && ts > outcomeTimestamp!;
+    }) ||
+      Object.values(operations).some((op) => {
+        if (op.target_id !== serverId || op.status !== "COMPLETED") return false;
+        if (!["LIVE_REFRESH", "SERVER_UPGRADE", "REFRESH", "DEPLOY", "BRANCH_DEPLOY"].includes(op.type)) {
+          return false;
+        }
+        const rawFinished = op.finished_at ?? op.created_at ?? null;
+        if (!rawFinished) return false;
+        const ts = Date.parse(rawFinished);
+        return Number.isFinite(ts) && ts > outcomeTimestamp!;
+      }));
+
   const recentOutcome =
     !active &&
     latestItem &&
     isTerminalOutcome &&
+    !hasNewerSuccessfulDeploy &&
     !isUpgradeOutcomeDismissed(dismissedOutcomeIds, latestItem) &&
     !isOperatorDiscardedOutcome(latestItem) &&
     !isTerminalOutcomeExpired(latestItem)

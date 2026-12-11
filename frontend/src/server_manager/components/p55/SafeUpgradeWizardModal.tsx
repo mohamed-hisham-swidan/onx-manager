@@ -391,19 +391,38 @@ function resolveActionBadge(entry: MatrixEntryItem): {
   };
 }
 
+function isPhantomOptionalEntry(entry: MatrixEntryItem): boolean {
+  if (entry.path.includes("#optional:")) return true;
+  return Boolean(
+    entry.status === "warning" &&
+      !entry.is_blocker &&
+      !entry.source_version_id &&
+      !entry.target_version_id &&
+      entry.detail &&
+      /^Optional dependency .+ is not installed$/i.test(entry.detail.trim()),
+  );
+}
+
+function filterPhantomOptionalEntries(
+  entries: MatrixEntryItem[],
+): MatrixEntryItem[] {
+  return entries.filter((entry) => !isPhantomOptionalEntry(entry));
+}
+
 function recomputeMatrix(
   matrix: CompatibilityMatrixPayload,
   entries: MatrixEntryItem[],
 ): CompatibilityMatrixPayload {
-  const blockersCount = entries.filter((entry) => entry.is_blocker).length;
-  const warningsCount = entries.filter(
+  const filteredEntries = filterPhantomOptionalEntries(entries);
+  const blockersCount = filteredEntries.filter((entry) => entry.is_blocker).length;
+  const warningsCount = filteredEntries.filter(
     (entry) =>
       entry.status === "warning" ||
       entry.status === "warning: unresolved_carried",
   ).length;
   return {
     ...matrix,
-    entries,
+    entries: filteredEntries,
     blockers_count: blockersCount,
     warnings_count: warningsCount,
     has_blockers: blockersCount > 0,
@@ -436,6 +455,33 @@ function isOperatorDiscardedOutcome(upgrade: {
     .filter(Boolean)
     .join(" ");
   return OPERATOR_DISCARD_RE.test(reason);
+}
+
+const TERMINAL_OUTCOME_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+type TerminalOutcomeRecord = {
+  updated_at?: string | null;
+  completed_at?: string | null;
+  created_at?: string | null;
+  rolled_back_at?: string | null;
+  confirmed_at?: string | null;
+};
+
+function parseTerminalOutcomeTimestamp(item: TerminalOutcomeRecord): number | null {
+  const raw =
+    item.updated_at ?? item.completed_at ?? item.rolled_back_at ?? item.created_at ?? null;
+  if (!raw) return null;
+  const timestamp = Date.parse(raw);
+  return Number.isFinite(timestamp) ? timestamp : null;
+}
+
+function isTerminalOutcomeFresh(item: TerminalOutcomeRecord): boolean {
+  const timestamp = parseTerminalOutcomeTimestamp(item);
+  if (timestamp === null) {
+    // Fail closed: an outcome without a usable timestamp never resumes.
+    return false;
+  }
+  return Date.now() - timestamp <= TERMINAL_OUTCOME_MAX_AGE_MS;
 }
 
 interface NormalizedConflict {
@@ -915,26 +961,10 @@ function SafeUpgradeWizardModalInner({
 
   const matrix = upgrade?.matrix ?? null;
   const entries = useMemo(
-    () =>
-      (matrix?.entries ?? []).filter((entry) => {
-        if (entry.path.includes("#optional:")) return false;
-        if (
-          entry.status === "warning" &&
-          !entry.is_blocker &&
-          !entry.source_version_id &&
-          !entry.target_version_id &&
-          Boolean(
-            entry.detail &&
-              /^Optional dependency .+ is not installed$/i.test(entry.detail.trim()),
-          )
-        ) {
-          return false;
-        }
-        return true;
-      }),
+    () => filterPhantomOptionalEntries(matrix?.entries ?? []),
     [matrix?.entries],
   );
-  const hasBlockers = Boolean(matrix?.has_blockers);
+  const hasBlockers = entries.some((entry) => entry.is_blocker);
   const needsResolution = upgrade?.status === "needs_resolution";
   const showDowngradeAdvisory =
     isMcDowngrade(currentMc, targetMc) ||
@@ -1696,14 +1726,16 @@ function SafeUpgradeWizardModalInner({
     latestItem &&
     (latestItem.status === "rolled_back" || latestItem.status === "failed") &&
     !isOperatorDiscardedOutcome(latestItem) &&
-    !isUpgradeOutcomeDismissed(dismissedOutcomeKeys, latestItem)
+    !isUpgradeOutcomeDismissed(dismissedOutcomeKeys, latestItem) &&
+    isTerminalOutcomeFresh(latestItem)
       ? latestItem
       : null;
 
   const rawOutcomeRecord =
     applyResult?.status === "rolled_back" || applyResult?.status === "failed"
       ? applyResult
-      : upgrade?.status === "rolled_back" || upgrade?.status === "failed"
+      : (upgrade?.status === "rolled_back" || upgrade?.status === "failed") &&
+          isTerminalOutcomeFresh(upgrade)
         ? upgrade
         : recentTerminalOutcome;
 
@@ -1769,6 +1801,11 @@ function SafeUpgradeWizardModalInner({
     ((trackedOperation?.steps?.find((s) => s.step_id === "HEALTH_GATE")
       ?.context?.checks as OperationHealthCheckItem[] | undefined) ??
       []);
+
+  const outcomeFailureCode =
+    applyError?.code ?? outcomeRecord?.error_code ?? trackedOperation?.failure_code ?? null;
+  const outcomeFailureMessage =
+    applyError?.message ?? outcomeRecord?.error_message ?? trackedOperation?.error_message ?? null;
 
   const persistentWarnings = (
     <>
@@ -3192,21 +3229,12 @@ function SafeUpgradeWizardModalInner({
                     ? "No unverified changes remain active."
                     : `Restored to ${outcomeRecord?.source_mc || currentMc || "the previous version"} safely.`}
               </p>
-              {!rollbackWasManual &&
-                (applyError?.message ||
-                  outcomeRecord?.error_message ||
-                  trackedOperation?.error_message) && (
-                  <p className="font-mono text-[11px] text-status-danger break-words">
-                    {applyError?.code ??
-                      outcomeRecord?.error_code ??
-                      trackedOperation?.failure_code ??
-                      "HEALTH_GATE_FAILED"}
-                    {" — "}
-                    {applyError?.message ??
-                      outcomeRecord?.error_message ??
-                      trackedOperation?.error_message}
-                  </p>
-                )}
+              {!rollbackWasManual && outcomeFailureMessage && (
+                <p className="font-mono text-[11px] text-status-danger break-words">
+                  {outcomeFailureCode ? `${outcomeFailureCode} — ` : ""}
+                  {outcomeFailureMessage}
+                </p>
+              )}
               {outcomeChecks.length > 0 && !rollbackWasManual && (
                 <div className="space-y-1.5 pt-1">
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">

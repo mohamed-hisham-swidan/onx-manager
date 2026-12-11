@@ -1564,7 +1564,7 @@ describe("SafeUpgradeWizardModal", () => {
       status: "rolled_back",
       error_code: "HEALTH_GATE_FAILED",
       error_message: "Health check timed out on port 25565",
-      updated_at: "2026-12-02T10:00:00Z",
+      updated_at: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
     };
 
     mockApi.listServerUpgrades.mockResolvedValue({
@@ -1622,7 +1622,7 @@ describe("SafeUpgradeWizardModal", () => {
       ...firstFailure,
       id: "upg-real-fail-2",
       error_message: "Server crashed on startup",
-      updated_at: "2026-12-02T11:00:00Z",
+      updated_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
     };
     mockApi.listServerUpgrades.mockResolvedValue({
       server_id: "srv-p55",
@@ -2404,6 +2404,132 @@ describe("SafeUpgradeWizardModal — Purpur default & inline error surfacing", (
     expect(await screen.findByTestId("upgrade-outcome-banner")).toHaveTextContent(
       "Rolled Back Automatically",
     );
+  });
+
+  it("hides terminal outcome banners with missing or unparseable timestamps", async () => {
+    mockApi.listServerUpgrades.mockResolvedValue(
+      outcomeList(
+        rolledBackOutcome({
+          id: "upg-no-timestamp-outcome",
+          updated_at: "",
+          created_at: "",
+        }),
+      ),
+    );
+
+    const view = renderWithProviders(<UpgradePinnedBanner serverId="srv-p55" />);
+    await waitFor(() =>
+      expect(mockApi.listServerUpgrades).toHaveBeenCalledWith("srv-p55"),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("upgrade-outcome-banner"),
+      ).not.toBeInTheDocument();
+    });
+    view.unmount();
+
+    mockApi.listServerUpgrades.mockResolvedValue(
+      outcomeList(
+        rolledBackOutcome({
+          id: "upg-bad-timestamp-outcome",
+          updated_at: "not-a-date",
+          created_at: "also-not-a-date",
+        }),
+      ),
+    );
+    renderWithProviders(<UpgradePinnedBanner serverId="srv-p55" />);
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("upgrade-outcome-banner"),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("suppresses a stale rolled-back banner after a newer confirmed upgrade", async () => {
+    const failedOutcome = rolledBackOutcome({
+      id: "upg-failed-before-deploy",
+      updated_at: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+    });
+    const confirmedUpgrade: ServerUpgradeResponse = {
+      ...UPGRADE_BASE,
+      id: "upg-confirmed-after-deploy",
+      status: "confirmed",
+      error_code: null,
+      error_message: null,
+      updated_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+    };
+    mockApi.listServerUpgrades.mockResolvedValue({
+      server_id: "srv-p55",
+      items: [failedOutcome, confirmedUpgrade],
+      active_upgrade: null,
+      banner_active: false,
+      reminder_72h_overdue: false,
+    });
+
+    renderWithProviders(<UpgradePinnedBanner serverId="srv-p55" />);
+    await waitFor(() =>
+      expect(mockApi.listServerUpgrades).toHaveBeenCalledWith("srv-p55"),
+    );
+    expect(screen.queryByTestId("upgrade-outcome-banner")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Rolled Back Automatically/)).not.toBeInTheDocument();
+  });
+
+  it("does not resume a stale rolled-back outcome in the wizard step 4", async () => {
+    window.localStorage.clear();
+    mockApi.listServerUpgrades.mockResolvedValue(
+      outcomeList(
+        rolledBackOutcome({
+          id: "upg-stale-wizard-outcome",
+          updated_at: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString(),
+        }),
+      ),
+    );
+
+    renderWithProviders(
+      <SafeUpgradeWizardModal
+        serverId="srv-p55"
+        isOpen
+        onClose={vi.fn()}
+        serverMode="simple"
+        serverType="purpur"
+        currentMc="1.21.4"
+      />,
+    );
+
+    await waitFor(() =>
+      expect(mockApi.listServerUpgrades).toHaveBeenCalledWith("srv-p55"),
+    );
+    expect(
+      screen.queryByTestId("upgrade-auto-rollback-alert"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders the rollback message without inventing a failure code", async () => {
+    window.localStorage.clear();
+    mockApi.listServerUpgrades.mockResolvedValue(
+      outcomeList(
+        rolledBackOutcome({
+          id: "upg-no-code-outcome",
+          error_code: null,
+          error_message: "Custom boot failure detail for players",
+        }),
+      ),
+    );
+
+    renderWithProviders(
+      <SafeUpgradeWizardModal
+        serverId="srv-p55"
+        isOpen
+        onClose={vi.fn()}
+        serverMode="simple"
+        serverType="purpur"
+        currentMc="1.21.4"
+      />,
+    );
+
+    const alert = await screen.findByTestId("upgrade-auto-rollback-alert");
+    expect(alert).toHaveTextContent("Custom boot failure detail for players");
+    expect(alert).not.toHaveTextContent(/HEALTH_GATE_FAILED/);
   });
 
   it("invalidates upgrades, server detail, and branches when applying operation finishes in UpgradePinnedBanner", async () => {

@@ -76,6 +76,7 @@ _SERVER_TRANSITIONS: dict[ServerStatus, set[ServerStatus]] = {
         ServerStatus.STOPPING,
         ServerStatus.CRASHED,
         ServerStatus.STOPPED,
+        ServerStatus.STARTING,
     },
     ServerStatus.STOPPING: {
         ServerStatus.STOPPED,

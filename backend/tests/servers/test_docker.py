@@ -89,6 +89,7 @@ from app.modules.server.infrastructure.providers.base import (
 from app.modules.server.infrastructure.providers.docker import (
     DockerProvider,
     _compute_config_fingerprint,
+    _compute_jvm_args_digest,
     _extract_container_ip_from_inspect,
     _inspect_hardening_compliance,
     build_docker_server_cmd,
@@ -758,6 +759,47 @@ class TestDockerProviderContract:
 
 
 # ── Container adoption, fingerprint & DooD path / compose policy ─────────────
+
+
+def _fp_kwargs(**overrides: object) -> dict:
+    kwargs: dict = {
+        "image": "eclipse-temurin:21-jre-jammy",
+        "memory_min": 1024,
+        "memory_max": 2048,
+        "cpu_cores": 0,
+        "cpu_affinity": "",
+        "ports": ["25565:25565"],
+        "mounts": ["/data"],
+        "env": {},
+        "cmd": ["java", "@/data/user_jvm_args.txt", "nogui"],
+        "user": "1000:1000",
+        "cap_drop": ["ALL"],
+        "security_opt": ["no-new-privileges:true"],
+        "pids_limit": 2048,
+    }
+    kwargs.update(overrides)
+    return kwargs
+
+
+def test_jvm_args_digest_changes_fingerprint(tmp_path) -> None:
+    srv_dir = tmp_path / "srv-jvm-fp"
+    srv_dir.mkdir(parents=True)
+    (srv_dir / "user_jvm_args.txt").write_text("-Xms1024M\n-Xmx2048M\n-XX:+UseG1GC\n")
+
+    digest_a = _compute_jvm_args_digest(
+        server_dir=str(srv_dir), jvm_flags=["-XX:+UseG1GC"]
+    )
+    digest_b = _compute_jvm_args_digest(
+        server_dir=str(srv_dir), jvm_flags=["-XX:+UseZGC"]
+    )
+    assert digest_a and digest_b and digest_a != digest_b
+    assert _compute_jvm_args_digest(server_dir=str(srv_dir), jvm_flags=["-XX:+UseG1GC"]) == digest_a
+    assert _compute_jvm_args_digest(server_dir=None, jvm_flags=None) == ""
+
+    fp_plain = _compute_config_fingerprint(**_fp_kwargs())
+    fp_a = _compute_config_fingerprint(**_fp_kwargs(jvm_digest=digest_a))
+    fp_b = _compute_config_fingerprint(**_fp_kwargs(jvm_digest=digest_b))
+    assert len({fp_plain, fp_a, fp_b}) == 3
 
 
 class TestDockerAdoptionAndDooD:

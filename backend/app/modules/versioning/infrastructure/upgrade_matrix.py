@@ -634,7 +634,6 @@ async def build_compatibility_matrix(
     extra_hosts = tuple(extra_allowed_hosts)
 
     entries_by_path: dict[str, MatrixEntry] = {}
-    warning_entries: list[MatrixEntry] = []
     excluded_project_ids: set[str] = set()
     installed_project_ids: set[str] = set()
     active_root_records: list[tuple[str, ModrinthVersionRecord]] = []
@@ -1110,7 +1109,6 @@ async def build_compatibility_matrix(
     # Transitive Required Dependency BFS (depth <= 8, <= 500 projects)
     # ------------------------------------------------------------------
     bfs_queue: deque[tuple[str, ModrinthDependency, int]] = deque()
-    emitted_optional: set[tuple[str, str]] = set()
     added_dep_paths_by_project: dict[str, str] = {}
 
     for root_path, root_rec in active_root_records:
@@ -1124,20 +1122,10 @@ async def build_compatibility_matrix(
                         detail=f"Incompatible with installed project {dep.project_id}",
                     )
             elif dep.dependency_type == "optional":
-                if dep.project_id and dep.project_id not in installed_project_ids:
-                    opt_key = (root_path, dep.project_id)
-                    if opt_key not in emitted_optional:
-                        emitted_optional.add(opt_key)
-                        warning_entries.append(
-                            MatrixEntry(
-                                path=f"{root_path}#optional:{dep.project_id}",
-                                status=MatrixStatus.WARNING,
-                                origin=Origin.MODRINTH.value,
-                                target_project_id=dep.project_id,
-                                required_by=(root_path,),
-                                detail=f"Optional dependency {dep.project_id} is not installed",
-                            )
-                        )
+                # Uninstalled optional dependencies are not compatibility
+                # findings: emit no row so counts and persisted plans only
+                # reflect real installed items and missing required deps.
+                continue
             elif dep.dependency_type == "required":
                 bfs_queue.append((root_path, dep, 1))
 
@@ -1314,7 +1302,7 @@ async def build_compatibility_matrix(
 
     ordered_entries = tuple(
         sorted(
-            [*entries_by_path.values(), *warning_entries],
+            entries_by_path.values(),
             key=lambda item: (item.path, str(item.status)),
         )
     )

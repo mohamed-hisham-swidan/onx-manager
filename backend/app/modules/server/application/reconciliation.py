@@ -23,6 +23,26 @@ from app.modules.shared.value_objects import ServerId
 logger = logging.getLogger(f"{IDENTITY.logger_prefix_new}.reconciliation")
 
 
+async def _provider_reports_ready(provider: object, sid: str, handle: object) -> bool:
+    """Return True only when ``wait_ready`` definitively reports readiness.
+
+    Non-boolean results (for example from lightweight test doubles) and
+    provider errors are inconclusive and never count as ready evidence.
+    """
+    import inspect
+
+    wait_ready = getattr(provider, "wait_ready", None)
+    if not callable(wait_ready):
+        return False
+    try:
+        res = wait_ready(server_id=sid, handle=handle, timeout=2.0)
+        if inspect.isawaitable(res):
+            res = await res
+    except Exception:
+        return False
+    return res is True
+
+
 def _servers_data_dir() -> str:
     from app.core.config import AppSettings
 
@@ -293,15 +313,84 @@ async def reconcile_servers(repo: ServerRepository) -> list[dict]:
 
             elif server.status == ServerStatus.RUNNING:
                 if status == ServerRuntimeStatus.RUNNING:
-                    logger.info("Server %s confirmed RUNNING during reconciliation", label)
-                    results.append(
-                        {
-                            "server_id": sid,
-                            "old_status": old_status,
-                            "new_status": "running",
-                            "action": "confirmed",
-                        }
-                    )
+                    has_handle = bool(server.runtime and server.runtime.external_id)
+                    boot_ready = True
+                    if has_handle:
+                        from app.modules.server.infrastructure.signal_detection import (
+                            check_runtime_boot_readiness,
+                            resolve_boot_cutoff,
+                        )
+
+                        probe_host = (server.runtime.host if server.runtime else "") or "127.0.0.1"
+                        probe_port = (
+                            server.runtime.port
+                            if (server.runtime and server.runtime.port)
+                            else server.properties.port.value
+                        )
+                        boot_ready = await check_runtime_boot_readiness(
+                            provider=provider,
+                            handle=handle,
+                            server_dir=server_dir,
+                            host=probe_host,
+                            port=probe_port,
+                            since=resolve_boot_cutoff(server),
+                        )
+                        if not boot_ready:
+                            boot_ready = await _provider_reports_ready(
+                                provider, sid, handle
+                            )
+                    if boot_ready:
+                        logger.info("Server %s confirmed RUNNING during reconciliation", label)
+                        results.append(
+                            {
+                                "server_id": sid,
+                                "old_status": old_status,
+                                "new_status": "running",
+                                "action": "confirmed",
+                            }
+                        )
+                    else:
+                        logger.info(
+                            "Server %s was RUNNING but runtime is alive without boot "
+                            "readiness — demoting to STARTING",
+                            label,
+                        )
+                        server.revert_to_starting()
+                        await repo.save(server)
+                        from app.core.settings_store import get_live_settings
+                        from app.modules.server.application.supervisor import RuntimeSupervisor
+
+                        active_sup = RuntimeSupervisor.get_for(sid)
+                        if not active_sup or not active_sup.is_running:
+                            try:
+                                startup_timeout = float(
+                                    server.startup_timeout_seconds
+                                    or get_live_settings().server_startup_timeout_seconds
+                                )
+                                RuntimeSupervisor.start_for(
+                                    server=server,
+                                    provider=provider,
+                                    handle=handle,
+                                    repo_get=lambda s_id: sql_get_server(s_id),
+                                    repo_save=lambda s: sql_save_server(s),
+                                    startup_timeout=startup_timeout,
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "Failed to attach supervisor for demoted STARTING server %s "
+                                    "in reconciliation: %s",
+                                    sid,
+                                    exc,
+                                )
+                        results.append(
+                            {
+                                "server_id": sid,
+                                "old_status": old_status,
+                                "new_status": "starting",
+                                "action": "demoted_starting",
+                                "reason": "runtime alive but not boot-ready",
+                            }
+                        )
                 else:
                     logger.info(
                         "Server %s was RUNNING but no runtime — marking CRASHED",

@@ -104,9 +104,13 @@ export function ServerSettingsPage() {
     "danger",
   ]);
   const urlTabParam = searchParams.get("tab") as ServerSettingsTabId | null;
-  const initialTabFromUrl: ServerSettingsTabId =
-    urlTabParam && validTabIds.has(urlTabParam) ? urlTabParam : "general";
   const urlActionParam = searchParams.get("action");
+  const initialTabFromUrl: ServerSettingsTabId =
+    urlTabParam && validTabIds.has(urlTabParam)
+      ? urlTabParam
+      : urlActionParam === "change-version"
+        ? "lifecycle"
+        : "general";
 
   const [activeTab, setActiveTab] = useState<ServerSettingsTabId>(initialTabFromUrl);
   const [syncedUrlKey, setSyncedUrlKey] = useState(
@@ -117,6 +121,8 @@ export function ServerSettingsPage() {
     setSyncedUrlKey(curUrlKey);
     if (urlTabParam && validTabIds.has(urlTabParam)) {
       setActiveTab(urlTabParam);
+    } else if (urlActionParam === "change-version") {
+      setActiveTab("lifecycle");
     }
   }
   const handleTabChange = useCallback(

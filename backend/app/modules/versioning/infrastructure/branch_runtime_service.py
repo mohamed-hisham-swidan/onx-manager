@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as _dt
+import hashlib
 import inspect
 import json
 import logging
@@ -141,6 +142,90 @@ def _parse_docker_inspect_liveness(
     return False, None, None, False
 
 
+def _jvm_args_digest(content: str) -> str:
+    """Deterministic digest of JVM argument lines; empty when no content."""
+    cleaned = str(content or "").strip()
+    if not cleaned:
+        return ""
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+
+
+def _desired_branch_jvm_lines(
+    *,
+    eff_jvm_str: Any,
+    memory_min_mb: int,
+    memory_max_mb: int,
+    cpu_cores: int,
+) -> list[str]:
+    """Build the exact ``user_jvm_args.txt`` lines for a branch resume/create."""
+    jvm_lines: list[str] = []
+    raw_jvm = str(eff_jvm_str or "").strip()
+    if "-Xms" not in raw_jvm:
+        jvm_lines.append(f"-Xms{memory_min_mb}M")
+    if "-Xmx" not in raw_jvm:
+        jvm_lines.append(f"-Xmx{memory_max_mb}M")
+    if cpu_cores > 0 and "-XX:ActiveProcessorCount" not in raw_jvm:
+        jvm_lines.append(f"-XX:ActiveProcessorCount={cpu_cores}")
+    if raw_jvm:
+        jvm_lines.append(raw_jvm)
+    return jvm_lines
+
+
+async def _check_branch_boot_ready(
+    docker_runner: Callable[[list[str]], Awaitable[tuple[int, str]]],
+    target: str,
+    fallback_started_at: Any = None,
+) -> bool:
+    """Return True only when current-boot logs show genuine boot readiness.
+
+    Shared by proactive reconciliation and on-demand status reads so both use
+    the same Docker ``StartedAt`` cutoff and boot-done evidence.
+    """
+    try:
+        from app.modules.server.infrastructure.signal_detection import (
+            filter_lines_since,
+            format_rfc3339_utc,
+            matches_boot_done_regex,
+            parse_rfc3339_timestamp,
+        )
+
+        started_dt: _dt.datetime | None = None
+        rc_st, out_st = await docker_runner(
+            ["inspect", "-f", "{{.State.StartedAt}}", target]
+        )
+        if rc_st == 0 and out_st:
+            started_dt = parse_rfc3339_timestamp(str(out_st).strip())
+        if started_dt is None and isinstance(fallback_started_at, _dt.datetime):
+            started_dt = (
+                fallback_started_at.astimezone(_dt.UTC)
+                if fallback_started_at.tzinfo is not None
+                else fallback_started_at.replace(tzinfo=_dt.UTC)
+            )
+
+        if started_dt is not None:
+            log_cmd = [
+                "logs",
+                "--timestamps",
+                "--since",
+                format_rfc3339_utc(started_dt),
+                "--tail",
+                "200",
+                target,
+            ]
+        else:
+            log_cmd = ["logs", "--tail", "200", target]
+
+        rc_log, out_log = await docker_runner(log_cmd)
+        filtered_log_lines = (
+            filter_lines_since(str(out_log), started_dt)
+            if rc_log == 0 and out_log
+            else []
+        )
+        return bool(filtered_log_lines and matches_boot_done_regex(filtered_log_lines))
+    except Exception:
+        return False
+
+
 async def reconcile_stale_branch_runtimes(
     db: AsyncSession | AsyncConnection,
     *,
@@ -151,7 +236,10 @@ async def reconcile_stale_branch_runtimes(
     branch_service: GitBranchService | None = None,
     server_roots: Mapping[str, str | os.PathLike[str]] | None = None,
 ) -> list[str]:
-    """Reconcile dead/missing Docker branch runtimes against live Docker state.
+    """Reconcile branch runtimes against live Docker state.
+
+    Reaps dead/missing containers and promotes live ``starting`` runtimes to
+    ``running`` once current-boot logs prove readiness.
 
     Transaction-safe: NEVER calls ``commit()``. Calls ``flush()`` only when ``db``
     is an ``AsyncSession`` and rows were updated. Callers owning a standalone
@@ -187,6 +275,7 @@ async def reconcile_stale_branch_runtimes(
     runner = docker_runner or _default_reconcile_docker_runner
     now = _dt.datetime.now(_dt.UTC)
     dead_rows: list[tuple[dict[str, Any], str, int | None, bool]] = []
+    live_starting_rows: list[tuple[dict[str, Any], str]] = []
 
     for row in candidates:
         raw_cid = str(row.get("container_id") or "").strip()
@@ -224,9 +313,8 @@ async def reconcile_stale_branch_runtimes(
         )
         if confirmed_dead and new_status is not None:
             dead_rows.append((row, new_status, exit_code, oom_killed))
-
-    if not dead_rows:
-        return []
+        elif str(row.get("status") or "") == "starting":
+            live_starting_rows.append((row, target))
 
     healed_rows: list[dict[str, Any]] = []
     healed_ids: list[str] = []
@@ -307,7 +395,67 @@ async def reconcile_stale_branch_runtimes(
                     )
                 )
 
-    if not healed_rows:
+    # Promote live "starting" runtimes whose current-boot logs prove readiness.
+    # This is the proactive path used at startup, by the periodic lifecycle
+    # loop, and by status readers, so convergence does not depend on one GET.
+    promoted_ids: list[str] = []
+    dead_ids = {str(row["id"]) for row, _s, _c, _o in dead_rows}
+    for row, target in live_starting_rows:
+        rid = str(row["id"])
+        if rid in dead_ids:
+            continue
+        sid = str(row["server_id"])
+        bname = str(row.get("branch_name") or "").strip()
+        fallback_started = row.get("started_at") or row.get("created_at")
+        try:
+            ready = await asyncio.wait_for(
+                _check_branch_boot_ready(runner, target, fallback_started),
+                timeout=_DOCKER_INSPECT_TIMEOUT_SECONDS * 4,
+            )
+        except Exception:
+            ready = False
+        if not ready:
+            continue
+
+        if isinstance(db, AsyncSession):
+            db_rt = await db.get(ServerRuntimeModel, rid)
+            if db_rt is None or db_rt.status != "starting":
+                continue
+            db_rt.status = "running"
+            promoted_ids.append(rid)
+            if bname:
+                br_res = await db.execute(
+                    select(ServerBranchModel).where(
+                        ServerBranchModel.server_id == sid,
+                        ServerBranchModel.name == bname,
+                    )
+                )
+                br_row = br_res.scalars().first()
+                if br_row is not None and br_row.runtime_status == "starting":
+                    br_row.runtime_status = "running"
+        else:
+            res = await db.execute(
+                rt_tbl.update()
+                .where(rt_tbl.c.id == rid, rt_tbl.c.status == "starting")
+                .values(status="running")
+            )
+            if not (res.rowcount or 0):
+                continue
+            promoted_ids.append(rid)
+            if bname:
+                await db.execute(
+                    br_tbl.update()
+                    .where(
+                        br_tbl.c.server_id == sid,
+                        br_tbl.c.name == bname,
+                        br_tbl.c.runtime_status == "starting",
+                    )
+                    .values(runtime_status="running")
+                )
+    if promoted_ids and isinstance(db, AsyncSession):
+        await db.flush()
+
+    if not healed_rows and not promoted_ids:
         return []
 
     resolved_roots: dict[str, str] = {}
@@ -356,7 +504,7 @@ async def reconcile_stale_branch_runtimes(
                     )
                 resolved_branch_service.unlock_worktree(sid, root_path, bname)
 
-    return healed_ids
+    return [*healed_ids, *promoted_ids]
 
 
 def sanitize_branch_slug(branch_name: str) -> str:
@@ -2101,8 +2249,29 @@ class BranchRuntimeService:
             )
             cpu_cores = int(eff_cores if eff_cores is not None else 2)
 
+            desired_jvm_lines = _desired_branch_jvm_lines(
+                eff_jvm_str=eff_jvm_str,
+                memory_min_mb=memory_min_mb,
+                memory_max_mb=memory_max_mb,
+                cpu_cores=cpu_cores,
+            )
+            desired_jvm_digest = _jvm_args_digest("\n".join(desired_jvm_lines))
+            existing_jvm_digest = ""
+            jvm_args_file = export_root / "user_jvm_args.txt"
+            if jvm_args_file.is_file():
+                with contextlib.suppress(OSError):
+                    existing_jvm_digest = _jvm_args_digest(
+                        jvm_args_file.read_text(encoding="utf-8", errors="replace")
+                    )
+            jvm_args_changed = bool(
+                existing_jvm_digest
+                and desired_jvm_digest
+                and existing_jvm_digest != desired_jvm_digest
+            )
+
             needs_recreate = bool(
                 port_conflict
+                or jvm_args_changed
                 or bool(request.allow_public_test_join)
                 != bool(getattr(runtime, "allow_public_test_join", False))
             )
@@ -2176,19 +2345,9 @@ class BranchRuntimeService:
                                 update_server_properties_key(str(props_path), prop_k, prop_v)
 
                 if export_root.is_dir():
-                    jvm_lines: list[str] = []
-                    raw_jvm = str(eff_jvm_str or "").strip()
-                    if "-Xms" not in raw_jvm:
-                        jvm_lines.append(f"-Xms{memory_min_mb}M")
-                    if "-Xmx" not in raw_jvm:
-                        jvm_lines.append(f"-Xmx{memory_max_mb}M")
-                    if cpu_cores > 0 and "-XX:ActiveProcessorCount" not in raw_jvm:
-                        jvm_lines.append(f"-XX:ActiveProcessorCount={cpu_cores}")
-                    if raw_jvm:
-                        jvm_lines.append(raw_jvm)
                     with contextlib.suppress(OSError):
                         (export_root / "user_jvm_args.txt").write_text(
-                            "\n".join(jvm_lines) + "\n", encoding="utf-8"
+                            "\n".join(desired_jvm_lines) + "\n", encoding="utf-8"
                         )
 
                 image = target_image
@@ -2869,50 +3028,15 @@ class BranchRuntimeService:
             and container_liveness is True
         ):
             # Promote "starting" -> "running" only after current-boot readiness.
+            # The readiness probe is shared with proactive reconciliation; this
+            # read path is an on-demand trigger for the same convergence.
             try:
-                from app.modules.server.infrastructure.signal_detection import (
-                    filter_lines_since,
-                    format_rfc3339_utc,
-                    matches_boot_done_regex,
-                    parse_rfc3339_timestamp,
-                )
-
                 cname = build_branch_container_name(server_id, branch_name, runtime.id)
-                started_dt: _dt.datetime | None = None
-                rc_st, out_st = await self.docker_runner(
-                    ["inspect", "-f", "{{.State.StartedAt}}", cname]
-                )
-                if rc_st == 0 and out_st:
-                    started_dt = parse_rfc3339_timestamp(str(out_st).strip())
-                if started_dt is None:
-                    raw_rt_started = getattr(runtime, "started_at", None)
-                    if isinstance(raw_rt_started, _dt.datetime):
-                        started_dt = (
-                            raw_rt_started.astimezone(_dt.UTC)
-                            if raw_rt_started.tzinfo is not None
-                            else raw_rt_started.replace(tzinfo=_dt.UTC)
-                        )
-
-                if started_dt is not None:
-                    log_cmd = [
-                        "logs",
-                        "--timestamps",
-                        "--since",
-                        format_rfc3339_utc(started_dt),
-                        "--tail",
-                        "200",
-                        cname,
-                    ]
-                else:
-                    log_cmd = ["logs", "--tail", "200", cname]
-
-                rc_log, out_log = await self.docker_runner(log_cmd)
-                filtered_log_lines = (
-                    filter_lines_since(str(out_log), started_dt)
-                    if rc_log == 0 and out_log
-                    else []
-                )
-                if filtered_log_lines and matches_boot_done_regex(filtered_log_lines):
+                if await _check_branch_boot_ready(
+                    self.docker_runner,
+                    cname,
+                    getattr(runtime, "started_at", None),
+                ):
                     if self.session_factory is not None:
                         async with self.session_factory() as session:
                             rt_upd = await session.get(ServerRuntimeModel, runtime.id)
@@ -2998,7 +3122,6 @@ class BranchRuntimeService:
         # onx-test-* run for this branch (never reporting running with unprovisioned).
         if runtime is None and active_test_run is not None:
             raw_test_status = str(active_test_run.get("status") or "").lower()
-            status = "running" if raw_test_status == "running" else "starting"
             container_provisioned = True
             container_name = str(active_test_run["container_name"])
             if container_liveness is None:
@@ -3009,6 +3132,11 @@ class BranchRuntimeService:
                     container_liveness = rc_tl == 0 and str(out_tl).strip().lower() == "true"
                 except Exception:
                     container_liveness = None
+            if container_liveness is False:
+                # Never report a test run as running when its container is not.
+                status = "stopped"
+            else:
+                status = "running" if raw_test_status == "running" else "starting"
 
         inspect_info: dict[str, Any] = {}
         if container_name:

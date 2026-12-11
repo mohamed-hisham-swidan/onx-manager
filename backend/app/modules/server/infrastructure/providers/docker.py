@@ -387,6 +387,33 @@ def build_docker_server_cmd(
     return jar_cmd
 
 
+def _compute_jvm_args_digest(
+    *,
+    server_dir: str | Path | None = None,
+    jvm_flags: list[str] | tuple[str, ...] | None = None,
+) -> str:
+    """Deterministic digest of effective JVM arguments for fingerprinting.
+
+    Covers the resolved JVM flags plus the current ``user_jvm_args.txt``
+    content when present. Returns an empty string when neither source has
+    content, keeping fingerprints for flag-free servers unchanged.
+    """
+    parts: list[str] = [str(flag) for flag in (jvm_flags or []) if str(flag)]
+    if server_dir:
+        jvm_path = Path(server_dir) / "user_jvm_args.txt"
+        try:
+            if jvm_path.is_file():
+                content = jvm_path.read_text(encoding="utf-8", errors="replace").strip()
+                if content:
+                    parts.append(content)
+        except OSError:
+            pass
+    if not parts:
+        return ""
+    raw = "\n".join(parts)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def _compute_config_fingerprint(
     *,
     image: str,
@@ -402,6 +429,7 @@ def _compute_config_fingerprint(
     cap_drop: list[str],
     security_opt: list[str],
     pids_limit: int,
+    jvm_digest: str = "",
 ) -> str:
     canonical = {
         "image": image,
@@ -413,6 +441,9 @@ def _compute_config_fingerprint(
         "mounts": sorted([str(m) for m in mounts]),
         "env": sorted([[str(k), str(v)] for k, v in env.items()]),
         "cmd": [str(c) for c in cmd],
+        # Argfile launches hide JVM flags in user_jvm_args.txt, outside cmd/env,
+        # so the effective JVM digest is part of the identity.
+        **({"jvm_digest": str(jvm_digest)} if jvm_digest else {}),
         # The hardening contract is part of the identity so a
         # pre-hardening container is never silently adopted.
         "user": str(user),
@@ -1326,6 +1357,11 @@ class DockerProvider(ServerProvider):
         if server_dir:
             mounts_list.append(f"{host_mount}:/data")
 
+        jvm_digest = _compute_jvm_args_digest(
+            server_dir=server_dir,
+            jvm_flags=list(resolved_jvm_flags) if resolved_jvm_flags is not None else None,
+        )
+
         def _build_fp(eff_ports: list[str]) -> str:
             return _compute_config_fingerprint(
                 image=image,
@@ -1341,6 +1377,7 @@ class DockerProvider(ServerProvider):
                 cap_drop=[CAP_DROP_ALL_VALUE],
                 security_opt=[NO_NEW_PRIVILEGES_VALUE],
                 pids_limit=PIDS_LIMIT,
+                jvm_digest=jvm_digest,
             )
 
         fingerprint = _build_fp(ports_list)

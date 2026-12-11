@@ -729,12 +729,20 @@ class TestReconciliationAndAdoptHeal:
         assert await reconcile_servers(repo) == []
         repo.save.assert_not_called()
 
-        # RUNNING confirmed vs crashed
+        # RUNNING confirmed (boot-ready) vs crashed
         s_run = _make_server("s-run", ServerStatus.RUNNING)
         repo.list = AsyncMock(return_value=[s_run])
         with patch(
             "app.modules.server.application.reconciliation.provider_factory.get",
-            return_value=MagicMock(status=AsyncMock(return_value=ServerRuntimeStatus.RUNNING)),
+            return_value=MagicMock(
+                status=AsyncMock(return_value=ServerRuntimeStatus.RUNNING),
+                console=AsyncMock(
+                    return_value=[
+                        '[07:13:45] [Server thread/INFO]: Done (14.3s)! For help, type "help"'
+                    ]
+                ),
+                wait_ready=AsyncMock(return_value=True),
+            ),
         ):
             res = await reconcile_servers(repo)
         assert res[0]["action"] == "confirmed"

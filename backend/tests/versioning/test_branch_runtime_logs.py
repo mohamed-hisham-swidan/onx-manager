@@ -18,6 +18,8 @@ from app.modules.versioning.domain.entities import ServerTestRun
 from app.modules.versioning.domain.value_objects import TestRunStatus
 from app.modules.versioning.infrastructure.branch_runtime_service import (
     BranchRuntimeService,
+    _desired_branch_jvm_lines,
+    _jvm_args_digest,
 )
 from app.modules.versioning.infrastructure.models import ServerTestRunModel
 
@@ -67,6 +69,23 @@ async def test_default_docker_runner_merges_stderr_into_stdout_for_chronological
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
     )
+
+
+def test_branch_jvm_digest_detects_edited_java_args() -> None:
+    base_lines = _desired_branch_jvm_lines(
+        eff_jvm_str="-XX:+UseG1GC", memory_min_mb=1024, memory_max_mb=4096, cpu_cores=2
+    )
+    edited_lines = _desired_branch_jvm_lines(
+        eff_jvm_str="-XX:+UseZGC", memory_min_mb=1024, memory_max_mb=4096, cpu_cores=2
+    )
+    assert base_lines[-1] == "-XX:+UseG1GC"
+    assert _jvm_args_digest("\n".join(base_lines)) != _jvm_args_digest(
+        "\n".join(edited_lines)
+    )
+    assert _jvm_args_digest("\n".join(base_lines)) == _jvm_args_digest(
+        "\n".join(base_lines) + "\n"
+    )
+    assert _jvm_args_digest("") == ""
 
 
 @_POSIX_ONLY
@@ -147,6 +166,53 @@ async def test_active_test_run_surfaces_in_branch_status_and_streams_live_logs()
     svc.docker_runner = exited_docker
     fallback_logs = await svc.get_branch_console_logs("srv-1", "upgrade-1.21.4", tail=100)
     assert fallback_logs["lines"] == ["persisted line 1", "persisted line 2"]
+
+    await engine.dispose()
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
+async def test_active_test_run_with_dead_container_is_not_reported_running() -> None:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    async with session_factory() as session:
+        session.add(
+            ServerTestRunModel(
+                id="test-dead123",
+                server_id="srv-1",
+                commit_id="commit-1",
+                status="RUNNING",
+                branch_name="upgrade-1.21.4",
+                log_output="persisted line 1",
+            )
+        )
+        await session.commit()
+
+    async def dead_docker(args: list[str]) -> tuple[int, str]:
+        if args[:2] == ["inspect", "-f"]:
+            return (0, "false\n")
+        return (1, "Error: No such container")
+
+    svc = BranchRuntimeService(
+        layout=MagicMock(),
+        admission_scheduler=MagicMock(),
+        branch_service=MagicMock(),
+        clean_export_service=MagicMock(),
+        class_c_service=MagicMock(),
+        secret_vault=MagicMock(),
+        lockfile_service=MagicMock(),
+        session_factory=session_factory,
+        docker_runner=dead_docker,
+    )
+
+    status = await svc.get_branch_runtime_status("srv-1", "upgrade-1.21.4")
+    assert status["active_test_run"] is not None
+    assert status["container_liveness"] is False
+    assert status["runtime_status"] == "stopped"
+    assert status["runtime_status"] != "running"
 
     await engine.dispose()
 

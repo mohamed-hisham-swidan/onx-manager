@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import datetime
 import logging
 import time
@@ -120,6 +121,30 @@ async def ensure_cleanup_cron_job(scheduler: Any, session_factory: Any) -> bool:
         params=dict(DEFAULT_CLEANUP_PARAMS),
     )
     return True
+
+
+async def _periodic_branch_runtime_reconciliation(interval_seconds: float = 30.0) -> None:
+    """Periodically converge branch runtime rows against live Docker state."""
+    from app.modules.versioning.infrastructure.branch_runtime_service import (
+        reconcile_stale_branch_runtimes,
+    )
+
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            async with database.session_factory() as session:
+                healed = await reconcile_stale_branch_runtimes(session)
+                if healed:
+                    await session.commit()
+                    logger.info(
+                        "Periodic branch runtime reconciliation converged %d runtime(s): %s",
+                        len(healed),
+                        healed,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Periodic branch runtime reconciliation failed", exc_info=True)
 
 
 @asynccontextmanager
@@ -588,7 +613,13 @@ async def lifespan(_app: FastAPI):
         logger.info("Scheduler loaded %d cron job(s)", len(jobs))
         for j in jobs:
             logger.info("  cron job: %s (%s)", j.name, j.cron_expression)
+
+    branch_reconcile_task = asyncio.create_task(_periodic_branch_runtime_reconciliation())
     yield
+
+    branch_reconcile_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await branch_reconcile_task
 
     # ── Shutdown ────────────────────────────────────────────────────────
     try:

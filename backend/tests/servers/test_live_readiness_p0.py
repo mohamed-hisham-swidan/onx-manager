@@ -399,6 +399,206 @@ async def test_reconciliation_crashed_live_container_not_ready_recovers_to_start
 
 
 @pytest.mark.asyncio
+async def test_reconciliation_running_live_container_not_ready_demotes_to_starting() -> None:
+    """A RUNNING row whose container is alive but not boot-ready must demote to
+    STARTING and attach the supervisor instead of staying fake-online.
+    """
+    sid = "srv-running-demote-p0"
+    server = _make_server(
+        sid,
+        status=ServerStatus.RUNNING,
+        external_id=f"onx-{sid}",
+        start_time=int(datetime.now(UTC).timestamp()),
+    )
+    async with database.session_factory() as session:
+        repo = SQLServerRepository(session)
+        await repo.save(server)
+        await session.commit()
+
+    fake_provider = MagicMock()
+    fake_provider.provider_type = "docker"
+    fake_provider.status = AsyncMock(return_value=ServerRuntimeStatus.RUNNING)
+    fake_provider.wait_ready = AsyncMock(return_value=False)
+
+    with (
+        patch(
+            "app.modules.server.application.reconciliation.provider_factory.get",
+            return_value=fake_provider,
+        ),
+        patch(
+            "app.modules.server.infrastructure.signal_detection.check_runtime_boot_readiness",
+            new=AsyncMock(return_value=False),
+        ),
+        patch.object(RuntimeSupervisor, "get_for", return_value=None),
+        patch.object(RuntimeSupervisor, "start_for") as mock_start_sup,
+    ):
+        async with database.session_factory() as session:
+            repo = SQLServerRepository(session)
+            results = await reconcile_servers(repo)
+            await session.commit()
+
+    matched = [r for r in results if r["server_id"] == sid]
+    assert len(matched) == 1
+    assert matched[0]["new_status"] == "starting"
+    assert matched[0]["action"] == "demoted_starting"
+    mock_start_sup.assert_called_once()
+
+    async with database.session_factory() as verify_session:
+        verify_repo = SQLServerRepository(verify_session)
+        reloaded = await verify_repo.get(ServerId(sid))
+        assert reloaded.status == ServerStatus.STARTING
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_running_boot_ready_stays_confirmed() -> None:
+    sid = "srv-running-ready-p0"
+    server = _make_server(
+        sid,
+        status=ServerStatus.RUNNING,
+        external_id=f"onx-{sid}",
+        start_time=int(datetime.now(UTC).timestamp()),
+    )
+    async with database.session_factory() as session:
+        repo = SQLServerRepository(session)
+        await repo.save(server)
+        await session.commit()
+
+    fake_provider = MagicMock()
+    fake_provider.provider_type = "docker"
+    fake_provider.status = AsyncMock(return_value=ServerRuntimeStatus.RUNNING)
+    fake_provider.wait_ready = AsyncMock(return_value=True)
+
+    with (
+        patch(
+            "app.modules.server.application.reconciliation.provider_factory.get",
+            return_value=fake_provider,
+        ),
+        patch(
+            "app.modules.server.infrastructure.signal_detection.check_runtime_boot_readiness",
+            new=AsyncMock(return_value=True),
+        ),
+        patch.object(RuntimeSupervisor, "get_for", return_value=None),
+        patch.object(RuntimeSupervisor, "start_for") as mock_start_sup,
+    ):
+        async with database.session_factory() as session:
+            repo = SQLServerRepository(session)
+            results = await reconcile_servers(repo)
+            await session.commit()
+
+    matched = [r for r in results if r["server_id"] == sid]
+    assert len(matched) == 1
+    assert matched[0]["new_status"] == "running"
+    assert matched[0]["action"] == "confirmed"
+    mock_start_sup.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_reattach_running_not_ready_demotes_to_starting() -> None:
+    """Reattaching a supervisor to a RUNNING row must re-verify readiness; a
+    live-but-not-ready process is demoted instead of staying fake-online.
+    """
+    RuntimeSupervisor._instances.clear()
+    sid = "srv-reattach-p0"
+    srv = _make_server(
+        sid,
+        status=ServerStatus.STARTING,
+        external_id=f"onx-{sid}",
+        start_time=int(datetime.now(UTC).timestamp()),
+    )
+    srv.mark_running(
+        pid=4242,
+        port=25565,
+        host="127.0.0.1",
+        external_id=f"onx-{sid}",
+        start_time=int(datetime.now(UTC).timestamp()),
+    )
+    prov = MagicMock()
+    prov.provider_type = "docker"
+    prov.wait_ready = AsyncMock(return_value=False)
+    prov.verify_process = AsyncMock(return_value=True)
+    prov.status = AsyncMock(return_value=ServerRuntimeStatus.RUNNING)
+    prov.get_address = AsyncMock(return_value="127.0.0.1")
+    prov.collect_diagnostics = AsyncMock(return_value=MagicMock(failure_code=None))
+
+    saved: list[Server] = []
+
+    async def _save(server_obj: Server) -> None:
+        saved.append(server_obj)
+
+    now = [1000.0]
+
+    async def _fake_sleep(_dur: float) -> None:
+        now[0] += 10.0
+
+    with (
+        patch("time.monotonic", side_effect=lambda: now[0]),
+        patch(
+            "app.modules.server.application.supervisor.asyncio.sleep",
+            side_effect=_fake_sleep,
+        ),
+    ):
+        sup = RuntimeSupervisor(
+            server=srv,
+            provider=prov,
+            handle=ServerHandle(
+                provider="docker", server_id=sid, external_id=f"onx-{sid}", metadata={}
+            ),
+            repo_get=AsyncMock(return_value=srv),
+            repo_save=_save,
+            health_interval=0.05,
+            startup_timeout=0.01,
+        )
+        await sup._verify_startup()
+
+    assert sup._startup_verified is False
+    assert srv.status == ServerStatus.STARTING
+    assert saved and saved[0].status == ServerStatus.STARTING
+    RuntimeSupervisor._instances.clear()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_reattach_running_ready_keeps_fast_path() -> None:
+    RuntimeSupervisor._instances.clear()
+    sid = "srv-reattach-ready-p0"
+    srv = _make_server(
+        sid,
+        status=ServerStatus.STARTING,
+        external_id=f"onx-{sid}",
+        start_time=int(datetime.now(UTC).timestamp()),
+    )
+    srv.mark_running(
+        pid=4242,
+        port=25565,
+        host="127.0.0.1",
+        external_id=f"onx-{sid}",
+        start_time=int(datetime.now(UTC).timestamp()),
+    )
+    prov = MagicMock()
+    prov.provider_type = "docker"
+    prov.wait_ready = AsyncMock(return_value=True)
+    prov.verify_process = AsyncMock(return_value=True)
+    prov.status = AsyncMock(return_value=ServerRuntimeStatus.RUNNING)
+    prov.get_address = AsyncMock(return_value="127.0.0.1")
+
+    sup = RuntimeSupervisor(
+        server=srv,
+        provider=prov,
+        handle=ServerHandle(
+            provider="docker", server_id=sid, external_id=f"onx-{sid}", metadata={}
+        ),
+        repo_get=AsyncMock(return_value=srv),
+        repo_save=AsyncMock(),
+        health_interval=0.05,
+        startup_timeout=0.01,
+    )
+    await sup._verify_startup()
+
+    assert sup._startup_verified is True
+    assert srv.status == ServerStatus.RUNNING
+    RuntimeSupervisor._instances.clear()
+
+
+@pytest.mark.asyncio
 async def test_metrics_collector_streams_cpu_ram_for_starting_server_without_rcon(
     tmp_path: Path,
 ) -> None:

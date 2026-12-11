@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -657,6 +658,83 @@ class TestHostBudgetAdmissionAndApi:
 
             assert rt_live is not None and rt_live.status == "running"
             assert rt_start is not None and rt_start.status == "starting"
+
+    async def test_reconciliation_promotes_live_starting_branch_after_boot_done(
+        self,
+    ) -> None:
+        started_at = datetime.now(UTC) - timedelta(minutes=10)
+        started_iso = started_at.strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+        done_line = (
+            f"{(started_at + timedelta(seconds=30)).strftime('%Y-%m-%dT%H:%M:%S.000000000Z')} "
+            '[10:05:30] [Server thread/INFO]: Done (12.0s)! For help, type "help"'
+        )
+        async with database._session_factory() as session:
+            session.add(
+                ServerModel(
+                    id="srv-promote",
+                    name="Promote",
+                    server_type="paper",
+                    minecraft_version="1.21.1",
+                    memory_min_mb=2048,
+                    memory_max_mb=4096,
+                    status="stopped",
+                    mode="advanced",
+                )
+            )
+            await session.flush()
+            session.add(
+                ServerCommitModel(
+                    id="c-promote",
+                    server_id="srv-promote",
+                    message="init",
+                    manifest_json={},
+                )
+            )
+            await session.flush()
+            session.add(
+                ServerBranchModel(
+                    id="br-promote",
+                    server_id="srv-promote",
+                    name="b-promote",
+                    runtime_status="starting",
+                    active_runtime_id="rt-promote",
+                )
+            )
+            session.add(
+                ServerRuntimeModel(
+                    id="rt-promote",
+                    server_id="srv-promote",
+                    commit_id="c-promote",
+                    branch_name="b-promote",
+                    container_id="cid-promote",
+                    status="starting",
+                    started_at=started_at,
+                )
+            )
+            await session.commit()
+
+        async def _promote_runner(args: list[str]) -> tuple[int, str]:
+            if args[:1] == ["inspect"] and any("{{.State.StartedAt}}" in a for a in args):
+                return 0, started_iso
+            if args[:1] == ["inspect"]:
+                return 0, "true|0|false"
+            if args[:1] == ["logs"]:
+                return 0, done_line
+            return 1, "unexpected"
+
+        async with database._session_factory() as session:
+            healed = await reconcile_stale_branch_runtimes(
+                session, docker_runner=_promote_runner
+            )
+            assert healed == ["rt-promote"]
+            await session.commit()
+
+        async with database._session_factory() as session:
+            rt = await session.get(ServerRuntimeModel, "rt-promote")
+            br = await session.get(ServerBranchModel, "br-promote")
+            assert rt is not None and rt.status == "running"
+            assert br is not None and br.runtime_status == "running"
+            assert br.active_runtime_id == "rt-promote"
 
     async def test_live_branch_runtime_still_enforces_ram_admission(
         self,
