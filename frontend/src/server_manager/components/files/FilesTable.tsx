@@ -89,7 +89,8 @@ export const FilesTable: React.FC<FilesTableProps> = ({
   const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
     if (!hasUploadFilePayload(e.dataTransfer)) return;
     e.preventDefault();
-    e.stopPropagation();
+    // Let the event reach the page-level drop overlay so a single shared
+    // drop visual is shown instead of a competing table-level indicator.
     dragCounterRef.current += 1;
     if (canMutateInTable) {
       setIsDraggingOver(true);
@@ -101,14 +102,12 @@ export const FilesTable: React.FC<FilesTableProps> = ({
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
     if (!hasUploadFilePayload(e.dataTransfer)) return;
     e.preventDefault();
-    e.stopPropagation();
     e.dataTransfer.dropEffect = canMutateInTable ? "copy" : "none";
   };
 
   const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
     if (dragCounterRef.current === 0) return;
     e.preventDefault();
-    e.stopPropagation();
     dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
     if (dragCounterRef.current === 0) {
       setIsDraggingOver(false);
@@ -142,27 +141,9 @@ export const FilesTable: React.FC<FilesTableProps> = ({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
       className={`relative flex flex-col flex-1 min-h-0 min-w-0 bg-surface-card overflow-hidden transition-colors ${
-        embedded
-          ? isDraggingOver
-            ? "ring-2 ring-inset ring-accent-primary/30 bg-accent-primary/5"
-            : ""
-          : isDraggingOver
-            ? "rounded-xl border border-accent-primary ring-2 ring-accent-primary/25 bg-accent-primary/5 shadow-xs"
-            : "rounded-xl border border-border-subtle shadow-xs"
+        embedded ? "" : "rounded-xl border border-border-subtle shadow-xs"
       }`}
     >
-      {isDraggingOver && (
-        <div
-          data-testid="files-drop-indicator"
-          className="pointer-events-none flex items-center justify-center gap-2 border-b border-accent-primary/40 bg-accent-primary/10 px-4 py-2 text-xs font-semibold text-text-accent"
-        >
-          <Icon name="upload" size={14} />
-          <span>
-            Drop files to upload into {currentPath || "root"}
-            {activeBranch ? ` (branch: ${activeBranch})` : ""}
-          </span>
-        </div>
-      )}
 
       {!isDraggingOver && isBlockedDragOver && dropBlockedReason && (
         <div
@@ -519,6 +500,19 @@ export const FilesTable: React.FC<FilesTableProps> = ({
               />
             </div>
           )}
+        </div>
+      )}
+
+      {canMutateInTable && (
+        <div
+          data-testid="files-drop-hint"
+          className="flex shrink-0 items-center justify-center gap-1.5 border-t border-border-subtle px-4 py-1.5 text-[11px] text-text-muted"
+        >
+          <Icon name="upload" size={12} />
+          <span>
+            Drop files to upload into {currentPath || "root"}
+            {activeBranch ? ` (branch: ${activeBranch})` : ""}
+          </span>
         </div>
       )}
     </div>

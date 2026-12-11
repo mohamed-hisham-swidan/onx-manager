@@ -23,6 +23,7 @@ export interface ModalProps {
   disableClose?: boolean;
   closeButtonAriaLabel?: string;
   ariaLabel?: string;
+  ariaBusy?: boolean;
   className?: string;
   bodyClassName?: string;
   initialFocusRef?: React.RefObject<HTMLElement | null>;
@@ -52,6 +53,7 @@ export const Modal: React.FC<ModalProps> = ({
   disableClose = false,
   closeButtonAriaLabel,
   ariaLabel,
+  ariaBusy = false,
   className = "",
   bodyClassName = "",
   initialFocusRef,
@@ -145,6 +147,7 @@ export const Modal: React.FC<ModalProps> = ({
         aria-modal="true"
         aria-label={computedAriaLabel}
         aria-labelledby={computedAriaLabelledBy}
+        aria-busy={ariaBusy ? "true" : undefined}
         tabIndex={-1}
         className={`relative z-10 flex w-full ${sizeClasses[size]} max-h-[calc(100vh-2rem)] max-h-[calc(100dvh-2rem)] flex-col overflow-hidden rounded-xl border border-border-subtle bg-surface-card text-text-primary shadow-2xl transition-all ${className}`}
       >

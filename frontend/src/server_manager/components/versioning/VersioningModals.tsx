@@ -1697,46 +1697,63 @@ export function ClassCVaultModal({
   const [keyName, setKeyName] = useState("");
   const [secretValue, setSecretValue] = useState("");
   const [message, setMessage] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const fetchVaultData = useCallback(async () => {
+    const api = (await import("@/services/api")).createAuthenticatedApi();
+    const [s, d, sec] = await Promise.all([
+      api.listClassCSnapshots(serverId),
+      api.listDynamicClassC(serverId),
+      api.listSecrets(serverId),
+    ]);
+    return { snapshots: s, dynamic: d, secrets: sec };
+  }, [serverId]);
+
+  const applyVaultData = useCallback(
+    (data: {
+      snapshots: ClassCSnapshot[];
+      dynamic: DynamicClassCEntry[];
+      secrets: SecretMetadata[];
+    }) => {
+      setSnapshots(Array.isArray(data.snapshots) ? data.snapshots : []);
+      setDynamic(Array.isArray(data.dynamic) ? data.dynamic : []);
+      setSecrets(Array.isArray(data.secrets) ? data.secrets : []);
+      setLoadError(null);
+    },
+    [],
+  );
 
   const reloadVault = useCallback(async () => {
     try {
-      const api = (await import("@/services/api")).createAuthenticatedApi();
-      const [s, d, sec] = await Promise.all([
-        api.listClassCSnapshots(serverId).catch(() => []),
-        api.listDynamicClassC(serverId).catch(() => []),
-        api.listSecrets(serverId).catch(() => []),
-      ]);
-      setSnapshots(Array.isArray(s) ? s : []);
-      setDynamic(Array.isArray(d) ? d : []);
-      setSecrets(Array.isArray(sec) ? sec : []);
-    } catch {
-      setMessage("Failed to load vault data.");
+      const data = await fetchVaultData();
+      applyVaultData(data);
+    } catch (e: unknown) {
+      setLoadError(
+        e instanceof Error ? e.message : "Failed to load vault data.",
+      );
     }
-  }, [serverId]);
+  }, [fetchVaultData, applyVaultData]);
 
   useEffect(() => {
     if (!isOpen) return;
     let active = true;
     void (async () => {
       try {
-        const api = (await import("@/services/api")).createAuthenticatedApi();
-        const [s, d, sec] = await Promise.all([
-          api.listClassCSnapshots(serverId).catch(() => []),
-          api.listDynamicClassC(serverId).catch(() => []),
-          api.listSecrets(serverId).catch(() => []),
-        ]);
+        const data = await fetchVaultData();
         if (!active) return;
-        setSnapshots(Array.isArray(s) ? s : []);
-        setDynamic(Array.isArray(d) ? d : []);
-        setSecrets(Array.isArray(sec) ? sec : []);
-      } catch {
-        if (active) setMessage("Failed to load vault data.");
+        applyVaultData(data);
+      } catch (e: unknown) {
+        if (active) {
+          setLoadError(
+            e instanceof Error ? e.message : "Failed to load vault data.",
+          );
+        }
       }
     })();
     return () => {
       active = false;
     };
-  }, [isOpen, serverId]);
+  }, [isOpen, fetchVaultData, applyVaultData]);
 
   if (!isOpen) return null;
 
@@ -1764,6 +1781,24 @@ export function ClassCVaultModal({
       }
     >
       <div className="space-y-3">
+        {loadError && (
+          <div
+            role="alert"
+            data-testid="vault-load-error"
+            className="flex items-center justify-between gap-3 rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-xs text-status-danger"
+          >
+            <span>
+              Could not load vault data: {loadError}
+            </span>
+            <button
+              type="button"
+              onClick={() => void reloadVault()}
+              className="shrink-0 rounded-lg border border-status-danger-border bg-surface-card px-2.5 py-1 font-medium text-status-danger hover:bg-surface-hover cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        )}
         <div className="flex gap-2 border-b border-border-subtle pb-2">
           <button
             type="button"

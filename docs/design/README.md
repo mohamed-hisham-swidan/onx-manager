@@ -11,7 +11,7 @@ The design system addresses these interface and maintainability goals:
 2. **Design Tokens & Skin Architecture**: Semantic CSS variables with dark and light modes for all six built-in skins.
 3. **Component Composition**: Focused, single-responsibility components for workflows such as server versioning and creation.
 4. **Information Architecture**: A density-aware Fleet Status Bar and a File Browser with search and directory pagination.
-5. **Brand & Visual Identity**: The original X-and-ring mark, abstract voxel banners and domain icons follow the non-Mojang IP guardrails.
+5. **Brand & Visual Identity**: The original X-and-ring mark and domain icons follow the non-Mojang IP guardrails.
 6. **Accessibility & Contrast**: Automated checks for WCAG AA text and UI boundary contrast, reduced motion, and accessible dialog semantics.
 7. **Production Performance**: Route-level code-splitting with React `lazy` and `Suspense`.
 
@@ -23,7 +23,7 @@ The design system addresses these interface and maintainability goals:
 frontend/
 ├── src/
 │   ├── components/
-│   │   ├── brand/               # Brand identity (BrandLogo, VoxelBanner, SplashScreen)
+│   │   ├── brand/               # Brand identity (BrandLogo, SplashScreen)
 │   │   ├── guards/              # Route protection (AuthGuard, SystemStatusGuard)
 │   │   ├── layout/              # Shared navigation (TopBar, Sidebar)
 │   │   └── ui/                  # Shared design primitives (Modal, Button, etc.)

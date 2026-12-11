@@ -91,20 +91,27 @@ export const ErrorState: React.FC<ErrorStateProps> = ({
 export interface SkeletonProps {
   className?: string;
   count?: number;
+  /** Alias for `count`, kept for callers that pass `lines`. */
+  lines?: number;
 }
 
-export const Skeleton: React.FC<SkeletonProps> = ({ className = "h-4 w-full", count = 1 }) => {
-  return (
-    <>
-      {Array.from({ length: count }).map((_, i) => (
-        <div
-          key={i}
-          className={`animate-pulse rounded-md bg-surface-hover/70 ${className}`}
-          aria-hidden="true"
-        />
-      ))}
-    </>
-  );
+export const Skeleton: React.FC<SkeletonProps> = ({
+  className = "h-4 w-full",
+  count,
+  lines,
+}) => {
+  const total = count ?? lines ?? 1;
+  const bars = Array.from({ length: total }).map((_, i) => (
+    <div
+      key={i}
+      className={`animate-pulse rounded-md bg-surface-hover/70 ${className}`}
+      aria-hidden="true"
+    />
+  ));
+  if (total > 1) {
+    return <div className="space-y-2">{bars}</div>;
+  }
+  return <>{bars}</>;
 };
 
 export interface ForbiddenStateProps {

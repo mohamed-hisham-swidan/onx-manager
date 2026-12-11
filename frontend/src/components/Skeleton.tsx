@@ -1,20 +1,7 @@
-interface SkeletonProps {
-  className?: string;
-  lines?: number;
-}
+import { Skeleton } from "@/components/ui/States";
 
-export function Skeleton({ className = "", lines = 1 }: SkeletonProps) {
-  if (lines > 1) {
-    return (
-      <div className="space-y-2">
-        {Array.from({ length: lines }).map((_, i) => (
-          <div key={i} className={`h-4 bg-surface-hover rounded animate-pulse ${className}`} />
-        ))}
-      </div>
-    );
-  }
-  return <div className={`h-4 bg-surface-hover rounded animate-pulse ${className}`} />;
-}
+export { Skeleton };
+export type { SkeletonProps } from "@/components/ui/States";
 
 export function TableSkeleton({ rows = 5, cols = 4 }: { rows?: number; cols?: number }) {
   return (

@@ -383,6 +383,43 @@
   --terminal-text: #f0f6fc;
   --terminal-source: #c4b5fd;
   --terminal-success: #4ade80;
+  --border-hover: #4a586c;
+
+  --shadow-2xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.3);
+
+  --status-success-bg: color-mix(in srgb, var(--status-success) 15%, transparent);
+  --status-success-border: color-mix(in srgb, var(--status-success) 30%, transparent);
+  --status-warning-bg: color-mix(in srgb, var(--status-warning) 15%, transparent);
+  --status-warning-border: color-mix(in srgb, var(--status-warning) 30%, transparent);
+  --status-danger-bg: color-mix(in srgb, var(--status-danger) 15%, transparent);
+  --status-danger-border: color-mix(in srgb, var(--status-danger) 30%, transparent);
+  --status-danger-solid: #dc2626;
+  --status-danger-solid-hover: #b91c1c;
+  --status-info-bg: color-mix(in srgb, var(--status-info) 15%, transparent);
+  --status-info-border: color-mix(in srgb, var(--status-info) 30%, transparent);
+
+  --terminal-surface: #13161a;
+  --terminal-border: #46566a;
+  --terminal-muted: #8da6c4;
+  --terminal-timestamp: #8da6c4;
+  --terminal-info: #7dd3fc;
+  --terminal-warn: #fbbf24;
+  --terminal-error: #fb7185;
+  --terminal-command: #4ade80;
+  --terminal-highlight-bg: rgba(250, 204, 21, 0.28);
+  --terminal-cursor: #38bdf8;
+
+  --editor-bg: var(--surface-card);
+  --editor-gutter-bg: var(--surface-muted);
+  --editor-gutter-text: var(--text-muted);
+  --editor-text: var(--text-primary);
+  --editor-comment: var(--text-muted);
+  --editor-key: #92b7d9;
+  --editor-string: #6ee7b7;
+  --editor-number: #a5b4fc;
+  --editor-keyword: #fcd34d;
+  --editor-punctuation: var(--text-secondary);
 }
 
 [data-skin="azure"][data-mode="light"] {
@@ -424,6 +461,43 @@
   --terminal-text: #f0f6fc;
   --terminal-source: #c4b5fd;
   --terminal-success: #4ade80;
+  --border-hover: #9db2c9;
+
+  --shadow-2xs: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.04);
+
+  --status-success-bg: color-mix(in srgb, var(--status-success) 10%, transparent);
+  --status-success-border: color-mix(in srgb, var(--status-success) 25%, transparent);
+  --status-warning-bg: color-mix(in srgb, var(--status-warning) 10%, transparent);
+  --status-warning-border: color-mix(in srgb, var(--status-warning) 25%, transparent);
+  --status-danger-bg: color-mix(in srgb, var(--status-danger) 10%, transparent);
+  --status-danger-border: color-mix(in srgb, var(--status-danger) 25%, transparent);
+  --status-danger-solid: #dc2626;
+  --status-danger-solid-hover: #b91c1c;
+  --status-info-bg: color-mix(in srgb, var(--status-info) 10%, transparent);
+  --status-info-border: color-mix(in srgb, var(--status-info) 25%, transparent);
+
+  --terminal-surface: #13161a;
+  --terminal-border: #46566a;
+  --terminal-muted: #8da6c4;
+  --terminal-timestamp: #8da6c4;
+  --terminal-info: #7dd3fc;
+  --terminal-warn: #fbbf24;
+  --terminal-error: #fb7185;
+  --terminal-command: #4ade80;
+  --terminal-highlight-bg: rgba(250, 204, 21, 0.28);
+  --terminal-cursor: #38bdf8;
+
+  --editor-bg: var(--surface-card);
+  --editor-gutter-bg: var(--surface-muted);
+  --editor-gutter-text: var(--text-muted);
+  --editor-text: var(--text-primary);
+  --editor-comment: var(--text-muted);
+  --editor-key: #0369a1;
+  --editor-string: #047857;
+  --editor-number: #6d28d9;
+  --editor-keyword: #b45309;
+  --editor-punctuation: var(--text-secondary);
 }
 
 /* Cyber Matrix: neutral obsidian and muted jade. */
@@ -468,6 +542,43 @@
   --terminal-text: #ecfdf5;
   --terminal-source: #c4b5fd;
   --terminal-success: #4ade80;
+  --border-hover: #4b534e;
+
+  --shadow-2xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.3);
+
+  --status-success-bg: color-mix(in srgb, var(--status-success) 15%, transparent);
+  --status-success-border: color-mix(in srgb, var(--status-success) 30%, transparent);
+  --status-warning-bg: color-mix(in srgb, var(--status-warning) 15%, transparent);
+  --status-warning-border: color-mix(in srgb, var(--status-warning) 30%, transparent);
+  --status-danger-bg: color-mix(in srgb, var(--status-danger) 15%, transparent);
+  --status-danger-border: color-mix(in srgb, var(--status-danger) 30%, transparent);
+  --status-danger-solid: #dc2626;
+  --status-danger-solid-hover: #b91c1c;
+  --status-info-bg: color-mix(in srgb, var(--status-info) 15%, transparent);
+  --status-info-border: color-mix(in srgb, var(--status-info) 30%, transparent);
+
+  --terminal-surface: #131514;
+  --terminal-border: #4b5a52;
+  --terminal-muted: #9caaa5;
+  --terminal-timestamp: #9caaa5;
+  --terminal-info: #5eead4;
+  --terminal-warn: #fbbf24;
+  --terminal-error: #fb7185;
+  --terminal-command: #4ade80;
+  --terminal-highlight-bg: rgba(250, 204, 21, 0.28);
+  --terminal-cursor: #2dd4bf;
+
+  --editor-bg: var(--surface-card);
+  --editor-gutter-bg: var(--surface-muted);
+  --editor-gutter-text: var(--text-muted);
+  --editor-text: var(--text-primary);
+  --editor-comment: var(--text-muted);
+  --editor-key: #5eead4;
+  --editor-string: #86efac;
+  --editor-number: #c4b5fd;
+  --editor-keyword: #fde047;
+  --editor-punctuation: var(--text-secondary);
 }
 
 [data-skin="emerald"][data-mode="light"] {
@@ -509,6 +620,43 @@
   --terminal-text: #ecfdf5;
   --terminal-source: #c4b5fd;
   --terminal-success: #4ade80;
+  --border-hover: #abbdb5;
+
+  --shadow-2xs: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.04);
+
+  --status-success-bg: color-mix(in srgb, var(--status-success) 10%, transparent);
+  --status-success-border: color-mix(in srgb, var(--status-success) 25%, transparent);
+  --status-warning-bg: color-mix(in srgb, var(--status-warning) 10%, transparent);
+  --status-warning-border: color-mix(in srgb, var(--status-warning) 25%, transparent);
+  --status-danger-bg: color-mix(in srgb, var(--status-danger) 10%, transparent);
+  --status-danger-border: color-mix(in srgb, var(--status-danger) 25%, transparent);
+  --status-danger-solid: #dc2626;
+  --status-danger-solid-hover: #b91c1c;
+  --status-info-bg: color-mix(in srgb, var(--status-info) 10%, transparent);
+  --status-info-border: color-mix(in srgb, var(--status-info) 25%, transparent);
+
+  --terminal-surface: #131514;
+  --terminal-border: #4b5a52;
+  --terminal-muted: #9caaa5;
+  --terminal-timestamp: #9caaa5;
+  --terminal-info: #5eead4;
+  --terminal-warn: #fbbf24;
+  --terminal-error: #fb7185;
+  --terminal-command: #4ade80;
+  --terminal-highlight-bg: rgba(250, 204, 21, 0.28);
+  --terminal-cursor: #2dd4bf;
+
+  --editor-bg: var(--surface-card);
+  --editor-gutter-bg: var(--surface-muted);
+  --editor-gutter-text: var(--text-muted);
+  --editor-text: var(--text-primary);
+  --editor-comment: var(--text-muted);
+  --editor-key: #0f766e;
+  --editor-string: #15803d;
+  --editor-number: #6d28d9;
+  --editor-keyword: #b45309;
+  --editor-punctuation: var(--text-secondary);
 }
 
 /* Tokyo Night: cool obsidian and soft violet. */
@@ -553,6 +701,43 @@
   --terminal-text: #f5f3ff;
   --terminal-source: #d8b4fe;
   --terminal-success: #4ade80;
+  --border-hover: #4a5174;
+
+  --shadow-2xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.3);
+
+  --status-success-bg: color-mix(in srgb, var(--status-success) 15%, transparent);
+  --status-success-border: color-mix(in srgb, var(--status-success) 30%, transparent);
+  --status-warning-bg: color-mix(in srgb, var(--status-warning) 15%, transparent);
+  --status-warning-border: color-mix(in srgb, var(--status-warning) 30%, transparent);
+  --status-danger-bg: color-mix(in srgb, var(--status-danger) 15%, transparent);
+  --status-danger-border: color-mix(in srgb, var(--status-danger) 30%, transparent);
+  --status-danger-solid: #dc2626;
+  --status-danger-solid-hover: #b91c1c;
+  --status-info-bg: color-mix(in srgb, var(--status-info) 15%, transparent);
+  --status-info-border: color-mix(in srgb, var(--status-info) 30%, transparent);
+
+  --terminal-surface: #141419;
+  --terminal-border: #4a5174;
+  --terminal-muted: #9aa5ce;
+  --terminal-timestamp: #9aa5ce;
+  --terminal-info: #a5b4fc;
+  --terminal-warn: #fbbf24;
+  --terminal-error: #fb7185;
+  --terminal-command: #4ade80;
+  --terminal-highlight-bg: rgba(250, 204, 21, 0.28);
+  --terminal-cursor: #c4b5fd;
+
+  --editor-bg: var(--surface-card);
+  --editor-gutter-bg: var(--surface-muted);
+  --editor-gutter-text: var(--text-muted);
+  --editor-text: var(--text-primary);
+  --editor-comment: var(--text-muted);
+  --editor-key: #a5b4fc;
+  --editor-string: #6ee7b7;
+  --editor-number: #f0abfc;
+  --editor-keyword: #fcd34d;
+  --editor-punctuation: var(--text-secondary);
 }
 
 [data-skin="amethyst"][data-mode="light"] {
@@ -594,6 +779,43 @@
   --terminal-text: #f5f3ff;
   --terminal-source: #d8b4fe;
   --terminal-success: #4ade80;
+  --border-hover: #b4a7c6;
+
+  --shadow-2xs: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.04);
+
+  --status-success-bg: color-mix(in srgb, var(--status-success) 10%, transparent);
+  --status-success-border: color-mix(in srgb, var(--status-success) 25%, transparent);
+  --status-warning-bg: color-mix(in srgb, var(--status-warning) 10%, transparent);
+  --status-warning-border: color-mix(in srgb, var(--status-warning) 25%, transparent);
+  --status-danger-bg: color-mix(in srgb, var(--status-danger) 10%, transparent);
+  --status-danger-border: color-mix(in srgb, var(--status-danger) 25%, transparent);
+  --status-danger-solid: #dc2626;
+  --status-danger-solid-hover: #b91c1c;
+  --status-info-bg: color-mix(in srgb, var(--status-info) 10%, transparent);
+  --status-info-border: color-mix(in srgb, var(--status-info) 25%, transparent);
+
+  --terminal-surface: #141419;
+  --terminal-border: #4a5174;
+  --terminal-muted: #9aa5ce;
+  --terminal-timestamp: #9aa5ce;
+  --terminal-info: #a5b4fc;
+  --terminal-warn: #fbbf24;
+  --terminal-error: #fb7185;
+  --terminal-command: #4ade80;
+  --terminal-highlight-bg: rgba(250, 204, 21, 0.28);
+  --terminal-cursor: #c4b5fd;
+
+  --editor-bg: var(--surface-card);
+  --editor-gutter-bg: var(--surface-muted);
+  --editor-gutter-text: var(--text-muted);
+  --editor-text: var(--text-primary);
+  --editor-comment: var(--text-muted);
+  --editor-key: #6d28d9;
+  --editor-string: #047857;
+  --editor-number: #a21caf;
+  --editor-keyword: #b45309;
+  --editor-punctuation: var(--text-secondary);
 }
 
 /* Titanium Monolith: neutral zinc and warm amber. */
@@ -638,6 +860,43 @@
   --terminal-text: #f8fafc;
   --terminal-source: #c4b5fd;
   --terminal-success: #4ade80;
+  --border-hover: #4f4f54;
+
+  --shadow-2xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.3);
+
+  --status-success-bg: color-mix(in srgb, var(--status-success) 15%, transparent);
+  --status-success-border: color-mix(in srgb, var(--status-success) 30%, transparent);
+  --status-warning-bg: color-mix(in srgb, var(--status-warning) 15%, transparent);
+  --status-warning-border: color-mix(in srgb, var(--status-warning) 30%, transparent);
+  --status-danger-bg: color-mix(in srgb, var(--status-danger) 15%, transparent);
+  --status-danger-border: color-mix(in srgb, var(--status-danger) 30%, transparent);
+  --status-danger-solid: #dc2626;
+  --status-danger-solid-hover: #b91c1c;
+  --status-info-bg: color-mix(in srgb, var(--status-info) 15%, transparent);
+  --status-info-border: color-mix(in srgb, var(--status-info) 30%, transparent);
+
+  --terminal-surface: #151517;
+  --terminal-border: #55524a;
+  --terminal-muted: #a1a1aa;
+  --terminal-timestamp: #a1a1aa;
+  --terminal-info: #fcd34d;
+  --terminal-warn: #fbbf24;
+  --terminal-error: #fb7185;
+  --terminal-command: #4ade80;
+  --terminal-highlight-bg: rgba(250, 204, 21, 0.28);
+  --terminal-cursor: #fbbf24;
+
+  --editor-bg: var(--surface-card);
+  --editor-gutter-bg: var(--surface-muted);
+  --editor-gutter-text: var(--text-muted);
+  --editor-text: var(--text-primary);
+  --editor-comment: var(--text-muted);
+  --editor-key: #ddba80;
+  --editor-string: #6ee7b7;
+  --editor-number: #cbd5e1;
+  --editor-keyword: #e7ca95;
+  --editor-punctuation: var(--text-secondary);
 }
 
 [data-skin="amber"][data-mode="light"] {
@@ -679,6 +938,43 @@
   --terminal-text: #f8fafc;
   --terminal-source: #c4b5fd;
   --terminal-success: #4ade80;
+  --border-hover: #a3aebd;
+
+  --shadow-2xs: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.04);
+
+  --status-success-bg: color-mix(in srgb, var(--status-success) 10%, transparent);
+  --status-success-border: color-mix(in srgb, var(--status-success) 25%, transparent);
+  --status-warning-bg: color-mix(in srgb, var(--status-warning) 10%, transparent);
+  --status-warning-border: color-mix(in srgb, var(--status-warning) 25%, transparent);
+  --status-danger-bg: color-mix(in srgb, var(--status-danger) 10%, transparent);
+  --status-danger-border: color-mix(in srgb, var(--status-danger) 25%, transparent);
+  --status-danger-solid: #dc2626;
+  --status-danger-solid-hover: #b91c1c;
+  --status-info-bg: color-mix(in srgb, var(--status-info) 10%, transparent);
+  --status-info-border: color-mix(in srgb, var(--status-info) 25%, transparent);
+
+  --terminal-surface: #151517;
+  --terminal-border: #55524a;
+  --terminal-muted: #a1a1aa;
+  --terminal-timestamp: #a1a1aa;
+  --terminal-info: #fcd34d;
+  --terminal-warn: #fbbf24;
+  --terminal-error: #fb7185;
+  --terminal-command: #4ade80;
+  --terminal-highlight-bg: rgba(250, 204, 21, 0.28);
+  --terminal-cursor: #fbbf24;
+
+  --editor-bg: var(--surface-card);
+  --editor-gutter-bg: var(--surface-muted);
+  --editor-gutter-text: var(--text-muted);
+  --editor-text: var(--text-primary);
+  --editor-comment: var(--text-muted);
+  --editor-key: #92400e;
+  --editor-string: #047857;
+  --editor-number: #6d28d9;
+  --editor-keyword: #9a3412;
+  --editor-punctuation: var(--text-secondary);
 }
 
 /* Deep Rosé / Wine: warm charcoal and muted rose. */
@@ -723,6 +1019,43 @@
   --terminal-text: #fff1f4;
   --terminal-source: #e9d5ff;
   --terminal-success: #4ade80;
+  --border-hover: #554b53;
+
+  --shadow-2xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.3);
+
+  --status-success-bg: color-mix(in srgb, var(--status-success) 15%, transparent);
+  --status-success-border: color-mix(in srgb, var(--status-success) 30%, transparent);
+  --status-warning-bg: color-mix(in srgb, var(--status-warning) 15%, transparent);
+  --status-warning-border: color-mix(in srgb, var(--status-warning) 30%, transparent);
+  --status-danger-bg: color-mix(in srgb, var(--status-danger) 15%, transparent);
+  --status-danger-border: color-mix(in srgb, var(--status-danger) 30%, transparent);
+  --status-danger-solid: #dc2626;
+  --status-danger-solid-hover: #b91c1c;
+  --status-info-bg: color-mix(in srgb, var(--status-info) 15%, transparent);
+  --status-info-border: color-mix(in srgb, var(--status-info) 30%, transparent);
+
+  --terminal-surface: #181516;
+  --terminal-border: #5c4a52;
+  --terminal-muted: #ab9fa7;
+  --terminal-timestamp: #ab9fa7;
+  --terminal-info: #fda4af;
+  --terminal-warn: #fbbf24;
+  --terminal-error: #fb7185;
+  --terminal-command: #4ade80;
+  --terminal-highlight-bg: rgba(250, 204, 21, 0.28);
+  --terminal-cursor: #fb7185;
+
+  --editor-bg: var(--surface-card);
+  --editor-gutter-bg: var(--surface-muted);
+  --editor-gutter-text: var(--text-muted);
+  --editor-text: var(--text-primary);
+  --editor-comment: var(--text-muted);
+  --editor-key: #fda4af;
+  --editor-string: #6ee7b7;
+  --editor-number: #d8b4fe;
+  --editor-keyword: #fcd34d;
+  --editor-punctuation: var(--text-secondary);
 }
 
 [data-skin="crimson"][data-mode="light"] {
@@ -764,6 +1097,43 @@
   --terminal-text: #fff1f4;
   --terminal-source: #e9d5ff;
   --terminal-success: #4ade80;
+  --border-hover: #b9acb1;
+
+  --shadow-2xs: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.04);
+
+  --status-success-bg: color-mix(in srgb, var(--status-success) 10%, transparent);
+  --status-success-border: color-mix(in srgb, var(--status-success) 25%, transparent);
+  --status-warning-bg: color-mix(in srgb, var(--status-warning) 10%, transparent);
+  --status-warning-border: color-mix(in srgb, var(--status-warning) 25%, transparent);
+  --status-danger-bg: color-mix(in srgb, var(--status-danger) 10%, transparent);
+  --status-danger-border: color-mix(in srgb, var(--status-danger) 25%, transparent);
+  --status-danger-solid: #dc2626;
+  --status-danger-solid-hover: #b91c1c;
+  --status-info-bg: color-mix(in srgb, var(--status-info) 10%, transparent);
+  --status-info-border: color-mix(in srgb, var(--status-info) 25%, transparent);
+
+  --terminal-surface: #181516;
+  --terminal-border: #5c4a52;
+  --terminal-muted: #ab9fa7;
+  --terminal-timestamp: #ab9fa7;
+  --terminal-info: #fda4af;
+  --terminal-warn: #fbbf24;
+  --terminal-error: #fb7185;
+  --terminal-command: #4ade80;
+  --terminal-highlight-bg: rgba(250, 204, 21, 0.28);
+  --terminal-cursor: #fb7185;
+
+  --editor-bg: var(--surface-card);
+  --editor-gutter-bg: var(--surface-muted);
+  --editor-gutter-text: var(--text-muted);
+  --editor-text: var(--text-primary);
+  --editor-comment: var(--text-muted);
+  --editor-key: #be123c;
+  --editor-string: #047857;
+  --editor-number: #7e22ce;
+  --editor-keyword: #b45309;
+  --editor-punctuation: var(--text-secondary);
 }
 
 /* Skin-Native Code Editor Syntax Tokens (Dark Mode) */

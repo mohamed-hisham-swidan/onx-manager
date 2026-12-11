@@ -32,8 +32,8 @@ To ensure zero intellectual property risk and maintain professional software sta
 
 ## 3. Approved Graphic Standards
 
-### 3.1 Abstract Isometric Voxel Banners
-The shipped `VoxelBanner.tsx` is used on auth pages. Use polygons or rectangles for the primary geometry; supporting SVG primitives may add edges or shadows:
+### 3.1 Abstract Isometric Voxel Artwork
+Abstract voxel artwork, where used, relies on the brand mark and domain icons rather than decorative banners. Use polygons or rectangles for the primary geometry; supporting SVG primitives may add edges or shadows:
 - Top face: Diamond polygon with direct highlight lighting.
 - Left face: 30-degree sheared polygon with ambient fill.
 - Right face: 30-degree sheared polygon with shadowed fill.

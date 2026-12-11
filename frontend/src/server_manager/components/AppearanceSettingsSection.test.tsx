@@ -153,6 +153,25 @@ describe("AppearanceSettingsSection - Corner Style Setting", () => {
     }
   });
 
+  it("9. Corner previews carry data-corners and use semantic radius tokens", () => {
+    render(<AppearanceSettingsSection />);
+
+    const roundedPreview = screen.getByTestId("corner-preview-rounded");
+    const sharpPreview = screen.getByTestId("corner-preview-sharp");
+
+    expect(roundedPreview).toHaveAttribute("data-corners", "rounded");
+    expect(sharpPreview).toHaveAttribute("data-corners", "sharp");
+
+    for (const preview of [roundedPreview, sharpPreview]) {
+      expect(preview.className).not.toContain("rounded-[");
+      expect(preview.className).not.toContain("rounded-full");
+      preview.querySelectorAll("*").forEach((el) => {
+        expect(el.className).not.toContain("rounded-[");
+        expect(el.className).not.toContain("rounded-full");
+      });
+    }
+  });
+
   it("switches color mode from Appearance without changing the selected skin or accent", () => {
     useUIStore.getState().setSkin("amber");
     useUIStore.getState().setAccent("rose");

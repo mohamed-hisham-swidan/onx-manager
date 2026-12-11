@@ -620,27 +620,6 @@ export interface ScanLiveChangesResponse {
   detected_at?: string;
 }
 
-export interface AutoCommitLiveChangesRequest {
-  branch?: string;
-  message?: string;
-}
-
-export interface AutoCommitLiveChangesResponse {
-  commit_id?: string | null;
-  review_id?: string | null;
-  changes?: LiveChangeEntry[];
-}
-
-export interface ImportReviewActionResponse {
-  status: string;
-  success?: boolean;
-  action?: string;
-  review_id?: string;
-  commit_id?: string | null;
-  revert_commit_id?: string | null;
-  message?: string;
-}
-
 export interface ServerTag {
   id: string;
   server_id: string;
@@ -779,15 +758,6 @@ export interface ServerTestRun {
   reserved_cores?: number | null;
   operation_id?: string | null;
   evidence_bundle?: EvidenceBundle | null;
-}
-
-export interface RunIsolatedTestRequest {
-  commit_id?: string | null;
-  bot_count?: number | null;
-  duration_minutes?: number | null;
-  placement_mode?: string | null;
-  bot_tech?: string | null;
-  test_definition_id?: string | null;
 }
 
 export interface BotSettings {

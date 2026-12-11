@@ -49,12 +49,6 @@ const ALLOWLIST: Record<string, AllowlistEntry> = {
     maxPalette: 0,
     reason: "Official third-party brand-mark fills (Discord, GitHub, Cloudflare, playit.gg, Ko-fi)",
   },
-  "components/brand/VoxelBanner.tsx": {
-    maxHex: 15,
-    maxPalette: 0,
-    reason: "Voxel artwork geometric gradient stops",
-  },
-
   // Data constants & mock fallbacks
   "server_manager/data/platforms.ts": {
     maxHex: 20,

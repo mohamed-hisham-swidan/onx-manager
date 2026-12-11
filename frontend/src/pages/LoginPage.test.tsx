@@ -144,7 +144,7 @@ describe("LoginPage", () => {
     resolvePromise({ authenticated: true });
   });
 
-  it("leads with BrandLogo and task-first h1 without VoxelBanner, and displays Minecraft disclaimer", () => {
+  it("leads with BrandLogo and task-first h1, and displays Minecraft disclaimer", () => {
     renderPage();
     const h1 = screen.getByRole("heading", { level: 1, name: "Sign in" });
     expect(h1).toBeInTheDocument();

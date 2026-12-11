@@ -33,7 +33,7 @@ ONX Manager is built for the Minecraft server ecosystem, but **must never infrin
 ### Permitted Abstract Voxel Design Rules
 1. **Grid-Aligned Forms**: Prefer crisp rectangles and isometric rhombi for voxel geometry; supporting SVG lines or shadows may complete the composition.
 2. **Abstract Topography & Strata**: Geometric ridges, floating island silhouettes, and tiered data spires.
-3. **Token Palette Shading**: Use foreground and accent tokens for theme-aware artwork. The shipped `VoxelBanner` variants are used in authentication, not as a general workspace background.
+3. **Token Palette Shading**: Use foreground and accent tokens for theme-aware artwork inside the brand mark.
 
 ---
 

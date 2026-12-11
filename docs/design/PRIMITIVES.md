@@ -28,7 +28,6 @@ All shared UI components reside in `frontend/src/components/ui/`. They are stric
 | `HashBadge` | `HashBadge.tsx` | Monospace short-hash badge with optional click-to-copy of the full value. |
 | `RouteFallback` | `RouteFallback.tsx` | Lazy-route suspense fallback with a polite `role="status"` loading indicator. |
 | `SearchInput` | `SearchInput.tsx` | Search field with loading state, clear button, and default/terminal variants. |
-| `SidePanel` | `SidePanel.tsx` | Complementary right-hand panel with Escape dismissal, optional backdrop and desktop content shift; no focus trap or scroll lock. |
 | `ViewModeToggle` | `ViewModeToggle.tsx` | Grid/list view switch with optional `localStorage` persistence. |
 | `InlineConfirmButton` | `InlineConfirmButton.tsx` | Two-stage inline confirmation for scoped actions. |
 | `FullAreaDropOverlay` | `FullAreaDropOverlay.tsx` | Host-area drop target and feedback for file uploads; not a modal. |
@@ -93,7 +92,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
   | `closeOnEscape` | `boolean` | `true` | When `true`, pressing Escape key triggers `onClose`. Set to `false` (e.g. `closeOnEscape={!isPending}`) during active async mutations to guard against dismissal while an operation is in flight. |
   | `closeButtonAriaLabel`| `string` | `"Close dialog"` | Accessible name for the header close icon button (`aria-label`). |
 - **Accessibility**: Rendered with `role="dialog"`, `aria-modal="true"`. Traps keyboard focus inside the dialog while open. Closes automatically on `Escape`. Restores focus to the triggering element upon close.
-  - **Shared Body Scroll Lock (`useBodyScrollLock`)**: `Modal` and the mobile sidebar use a ref-counted body scroll lock; `ConfirmDialog` does not acquire it independently.
+  - **Shared Body Scroll Lock (`useBodyScrollLock`)**: `Modal` and the mobile sidebar use a ref-counted body scroll lock; `ConfirmDialog` composes `Modal`, so it shares that lock without acquiring one independently.
   - **ConfirmDialog Focus Safety**: For `variant="danger"`, initial focus is placed on the Cancel button to protect against accidental confirmation via Enter/Space. Non-danger variants (`warning`, `info`) keep initial focus on the Confirm button.
 
 **D09 target, not shipped:** coordinate overlays so only the topmost blocking layer handles Escape and Tab/Shift+Tab, and restore focus to the correct trigger or a safe fallback. The dialogs currently attach independent window listeners. Preserve dirty drafts and bind confirmations to the original scope before polishing overlays; ensure the editor's Tab behavior also provides a keyboard exit.
@@ -117,11 +116,10 @@ To migrate an ad-hoc overlay onto the `Modal` primitive:
    - Focus restoration to triggering opener element on close.
 
 #### Overlay Ratchet Enforcement
-`frontend/src/tokens/overlayRatchet.test.ts` checks literal full-viewport fixed class combinations in non-test TSX. It permits exactly four matching files:
-  1. `components/ui/Modal.tsx` (primitive)
-  2. `components/ui/ConfirmDialog.tsx` (primitive)
-  3. `components/layout/Sidebar.tsx` (mobile sidebar drawer backdrop)
-  4. `components/brand/SplashScreen.tsx` (full-page boot splash)
+`frontend/src/tokens/overlayRatchet.test.ts` checks literal full-viewport fixed class combinations in non-test TSX. It permits exactly three matching files:
+  1. `components/ui/Modal.tsx` (primitive; `ConfirmDialog` composes it)
+  2. `components/layout/Sidebar.tsx` (mobile sidebar drawer backdrop)
+  3. `components/brand/SplashScreen.tsx` (full-page boot splash)
 - This is a file-level text check, not an inventory of partial backdrops or proof of keyboard-safe stacking.
 
 ---

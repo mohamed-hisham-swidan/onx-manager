@@ -186,10 +186,14 @@ export function AppearanceSettingsSection() {
                   <Icon name="check" size={14} className="text-text-accent" />
                 )}
               </div>
-              <div className="rounded-lg border border-border-subtle bg-surface-card p-2 space-y-1.5">
+              <div
+                data-corners="rounded"
+                data-testid="corner-preview-rounded"
+                className="rounded-lg border border-border-subtle bg-surface-card p-2 space-y-1.5"
+              >
                 <div className="flex items-center justify-between">
-                  <div className="h-1.5 w-8 rounded-full bg-text-muted/40" />
-                  <div className="h-1.5 w-4 rounded-full bg-accent-primary/70" />
+                  <div className="h-1.5 w-8 rounded-xs bg-text-muted/40" />
+                  <div className="h-1.5 w-4 rounded-xs bg-accent-primary/70" />
                 </div>
                 <div className="h-6 rounded-md border border-border-subtle bg-surface-muted/60" />
               </div>
@@ -215,12 +219,16 @@ export function AppearanceSettingsSection() {
                   <Icon name="check" size={14} className="text-text-accent" />
                 )}
               </div>
-              <div className="rounded-[2px] border border-border-subtle bg-surface-card p-2 space-y-1.5">
+              <div
+                data-corners="sharp"
+                data-testid="corner-preview-sharp"
+                className="rounded-lg border border-border-subtle bg-surface-card p-2 space-y-1.5"
+              >
                 <div className="flex items-center justify-between">
-                  <div className="h-1.5 w-8 rounded-[1px] bg-text-muted/40" />
-                  <div className="h-1.5 w-4 rounded-[1px] bg-accent-primary/70" />
+                  <div className="h-1.5 w-8 rounded-xs bg-text-muted/40" />
+                  <div className="h-1.5 w-4 rounded-xs bg-accent-primary/70" />
                 </div>
-                <div className="h-6 rounded-[2px] border border-border-subtle bg-surface-muted/60" />
+                <div className="h-6 rounded-md border border-border-subtle bg-surface-muted/60" />
               </div>
             </button>
           </div>

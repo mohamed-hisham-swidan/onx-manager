@@ -64,8 +64,6 @@ import type { EditPreview, EditSelection } from "@/server_manager/types/editPrev
 import type {
   ActivityLogListResponse,
   AllocatePortSetRequest,
-  AutoCommitLiveChangesRequest,
-  AutoCommitLiveChangesResponse,
   BotSettings,
   BotSettingsRequest,
   BranchConsoleCommandRequest,
@@ -116,7 +114,6 @@ import type {
   GitHubSyncResponse,
   GitHubWebhookDeliveryResponse,
   GitHubWebhookIngestResponse,
-  ImportReviewActionResponse,
   MaterializationCreateResponse,
   MaterializationFileResponse,
   MaterializationListItemResponse,
@@ -124,7 +121,6 @@ import type {
   PreflightStatus,
   PushGitHubBranchRequest,
   RotateGitHubCredentialsRequest,
-  RunIsolatedTestRequest,
   ApplyUpgradeRequest,
   CacheUsageResponse,
   CurseForgeIntegrationKeySetRequest,
@@ -659,11 +655,6 @@ export function createApiClient(
         method: "POST",
         body,
       }),
-    runIsolatedTest: (serverId: string, body: RunIsolatedTestRequest) =>
-      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/versioning/tests`, {
-        method: "POST",
-        body,
-      }),
     getServerTestRuns: (serverId: string, limit?: number) =>
       request<ServerTestRun[]>(`/api/v1/servers/${serverId}/versioning/tests`, {
         params: { limit: limit?.toString() },
@@ -1042,36 +1033,6 @@ export function createApiClient(
           body: { source },
         },
       ),
-    autoCommitLiveChanges: (serverId: string, body?: AutoCommitLiveChangesRequest) =>
-      request<AutoCommitLiveChangesResponse>(
-        `/api/v1/servers/${serverId}/versioning/import-review/auto-commit`,
-        {
-          method: "POST",
-          body: body || { branch: "main" },
-        },
-      ),
-    confirmImportReview: (serverId: string, reviewId: string) =>
-      request<ImportReviewActionResponse>(
-        `/api/v1/servers/${serverId}/versioning/import-review/${encodeURIComponent(reviewId)}/confirm`,
-        {
-          method: "POST",
-        },
-      ),
-    dismissImportReview: (serverId: string, reviewId: string) =>
-      request<ImportReviewActionResponse>(
-        `/api/v1/servers/${serverId}/versioning/import-review/${encodeURIComponent(reviewId)}/dismiss`,
-        {
-          method: "POST",
-        },
-      ),
-    revertImportReview: (serverId: string, reviewId: string) =>
-      request<ImportReviewActionResponse>(
-        `/api/v1/servers/${serverId}/versioning/import-review/${encodeURIComponent(reviewId)}/revert`,
-        {
-          method: "POST",
-        },
-      ),
-
     // Branch Management, Tags & Diffing
     archiveBranch: (serverId: string, branchName: string) =>
       request<Record<string, unknown>>(
