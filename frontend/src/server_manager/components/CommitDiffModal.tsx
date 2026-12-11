@@ -228,7 +228,7 @@ export function CommitDiffModal({
         </div>
 
         {/* Diff Content */}
-        <div className="flex-1 overflow-y-auto space-y-4 min-h-[280px]">
+        <div className={`flex-1 overflow-y-auto space-y-4 ${inline ? "min-h-0" : "min-h-[280px]"}`}>
           {isLoading ? (
             <div className="flex items-center justify-center p-12 text-xs text-text-muted italic">
               Calculating commit diff...

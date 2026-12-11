@@ -35,14 +35,14 @@ vi.mock("@/services/api", () => ({
   }),
 }));
 
-function renderBanner(branch = "main") {
+function renderBanner(branch = "main", serverRunning = false) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
       <ServerBranchContext.Provider
         value={{ branch, setBranch: vi.fn(), gitBacked: true, serverMode: "advanced" }}
       >
-        <LiveSyncBanner serverId="srv-1" />
+        <LiveSyncBanner serverId="srv-1" serverRunning={serverRunning} />
       </ServerBranchContext.Provider>
     </QueryClientProvider>,
   );
@@ -64,11 +64,11 @@ describe("LiveSyncBanner", () => {
     });
     renderBanner();
     expect(screen.getByTestId("live-sync-banner")).toHaveTextContent(
-      "Merged changes aren't live yet — apply them before starting or restarting.",
+      "Unapplied changes on main",
     );
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await user.click(screen.getByRole("button", { name: "Apply" }));
     expect(
       await screen.findByRole("dialog", { name: "Deploy main to Live Server" }),
     ).toBeInTheDocument();
@@ -82,6 +82,24 @@ describe("LiveSyncBanner", () => {
     });
     renderBanner();
     expect(screen.queryByTestId("live-sync-banner")).not.toBeInTheDocument();
+  });
+
+  it("passes serverRunning=true to the deploy modal while the server runs", async () => {
+    mockRefreshState.mockReturnValue({
+      server_id: "srv-1",
+      live_commit_sha: "oldsha123456",
+      latest_journal: null,
+    });
+    renderBanner("main", true);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Deploy main to Live Server",
+    });
+    const restart = screen.getByLabelText("Restart");
+    expect(restart).toBeInTheDocument();
+    expect(restart).toBeChecked();
+    expect(dialog).toBeInTheDocument();
   });
 
   it("stays hidden on non-main branches", () => {

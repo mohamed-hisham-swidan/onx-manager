@@ -909,7 +909,7 @@ export const SERVER_SETTINGS_SEARCH_INDEX: ServerSettingsSearchEntry[] = [
   },
   {
     id: "p55-health-timeout",
-    label: "Test Boot Timeout",
+    label: "Boot Check Timeout",
     description: "Time allowed for the test boot after a version change (300–900s).",
     tabId: "lifecycle",
     tabLabel: "Upgrades & Mode",

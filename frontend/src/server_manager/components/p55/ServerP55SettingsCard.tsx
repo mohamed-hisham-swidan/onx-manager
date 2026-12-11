@@ -348,7 +348,7 @@ export function ServerP55SettingsCard({
               htmlFor="p55-health-timeout"
               className="text-sm font-medium text-text-primary"
             >
-              Test Boot Timeout
+              Boot Check Timeout
             </label>
             <p className="text-xs text-text-muted">
               Max boot wait before restoring the pre-upgrade server (300–900s).

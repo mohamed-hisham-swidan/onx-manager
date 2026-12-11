@@ -314,7 +314,9 @@ export function ServerModsPage() {
   const branchCtx = useServerBranchContext();
   const gitBacked = Boolean(branchCtx?.gitBacked);
   const activeBranch = gitBacked ? branchCtx?.branch : undefined;
-  const isMainProtected = Boolean(gitBacked && activeBranch === "main");
+  const isMainProtected = Boolean(
+    gitBacked && activeBranch === "main" && branchCtx?.isMainProtected === true,
+  );
   const isWorkingBranch = Boolean(gitBacked && activeBranch && activeBranch !== "main");
 
   const {

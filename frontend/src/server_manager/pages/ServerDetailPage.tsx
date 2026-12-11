@@ -82,7 +82,11 @@ export function ServerDetailPage() {
   const permissions = useFleetPermissions();
 
   const effectiveServerId = serverId ?? "";
-  const isMainProtected = Boolean(branchCtx?.gitBacked && branchCtx.branch === "main");
+  const isMainProtected = Boolean(
+    branchCtx?.gitBacked &&
+      branchCtx.branch === "main" &&
+      branchCtx.isMainProtected === true,
+  );
   const { isServerLocked, lockLabel: activeLockLabel } =
     useServerActiveOperation(effectiveServerId);
   const canViewExposure = permissions.canViewExposure(effectiveServerId);

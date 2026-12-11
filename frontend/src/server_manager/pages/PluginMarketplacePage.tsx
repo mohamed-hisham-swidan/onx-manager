@@ -450,6 +450,21 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
         }
       />
 
+      {branchCtx?.gitBacked &&
+        branchCtx.branch === "main" &&
+        branchCtx.isMainProtected === true &&
+        serverId && (
+          <div
+            data-testid="marketplace-main-protected-banner"
+            className="rounded-xl border border-status-warning-border bg-status-warning-bg px-4 py-2.5 text-xs text-text-primary"
+          >
+            <strong className="font-semibold text-status-warning">
+              Branch &ldquo;main&rdquo; is protected.
+            </strong>{" "}
+            Switch to a working branch to install add-ons, then merge via Git &amp; Versioning.
+          </div>
+        )}
+
       {/* Row 1: Type Switcher, Live Debounced Search, Sort, View Mode */}
       <div className="space-y-3">
         <div className="flex flex-wrap items-center gap-3">

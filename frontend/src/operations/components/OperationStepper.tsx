@@ -26,7 +26,7 @@ function formatStepName(stepId: string): string {
 
 function resolveStepLabel(step: OperationStep, serverMode?: string | null): string {
   if (step.step_id === "HEALTH_GATE") {
-    return "Test Boot";
+    return "Boot Check";
   }
   if (step.step_id === "APPLY_AND_COMMIT") {
     if (serverMode === "simple") return "Apply Files";

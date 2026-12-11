@@ -57,14 +57,13 @@ export function BranchProtectionModal({
       .getBranchProtection(serverId, branch.name)
       .then((res: BranchProtectionResponse) => {
         if (!isMounted) return;
-        const isMain = branch.name === "main";
-        setIsProtected(isMain ? true : res.is_protected);
+        setIsProtected(res.is_protected);
         if (res.policy) {
           setPolicy({
             require_test_pass: res.policy.require_test_pass ?? false,
-            allow_direct_commit: isMain ? false : (res.policy.allow_direct_commit ?? false),
+            allow_direct_commit: res.policy.allow_direct_commit ?? false,
             allow_force_bypass: res.policy.allow_force_bypass ?? true,
-            prevent_deletion: isMain ? true : (res.policy.prevent_deletion ?? true),
+            prevent_deletion: res.policy.prevent_deletion ?? true,
           });
         } else {
           setPolicy(DEFAULT_POLICY);
@@ -98,7 +97,7 @@ export function BranchProtectionModal({
     setIsSaving(true);
     setError(null);
     try {
-      if (isProtected || isMainBranch) {
+      if (isProtected) {
         await api.setBranchProtection(serverId, branch.name, { policy });
         toast("success", "Protection Updated", `Branch protection updated for '${branch.name}'`);
       } else {
@@ -151,7 +150,7 @@ export function BranchProtectionModal({
             >
               {isSaving
                 ? "Saving Policy..."
-                : isProtected || isMainBranch
+                : isProtected
                   ? "Apply Protection"
                   : "Disable Protection"}
             </button>
@@ -177,9 +176,9 @@ export function BranchProtectionModal({
           <div className="space-y-4">
             {isMainBranch && (
               <div className="rounded-lg border border-status-info-border bg-status-info-bg p-3 text-xs text-text-primary">
-                Production branch <code className="font-mono font-semibold">main</code> is
-                always system-protected (cannot be deleted, archived, or committed to directly;
-                changes enter <code className="font-mono font-semibold">main</code> via branch merge).
+                Protection for <code className="font-mono font-semibold">main</code> is optional.
+                Deleting or archiving <code className="font-mono font-semibold">main</code> is
+                always disabled.
               </div>
             )}
 
@@ -187,7 +186,7 @@ export function BranchProtectionModal({
             <div className="flex items-center justify-between p-3 rounded-lg border border-border-default bg-surface-card">
               <label htmlFor="master-protection-toggle" className="cursor-pointer">
                 <span className="text-sm font-semibold text-text-primary block">
-                  Enable Branch Protection
+                  {isMainBranch ? "Protect main" : "Enable Branch Protection"}
                 </span>
                 <span className="text-xs text-text-muted">
                   Enforce commit gating and deletion safeguards on this branch.
@@ -195,15 +194,15 @@ export function BranchProtectionModal({
               </label>
               <label
                 htmlFor="master-protection-toggle"
-                className={`relative inline-flex items-center ${isMainBranch || !canEdit ? "opacity-60 cursor-not-allowed" : "cursor-pointer"}`}
+                className={`relative inline-flex items-center ${!canEdit ? "opacity-60 cursor-not-allowed" : "cursor-pointer"}`}
               >
                 <input
                   id="master-protection-toggle"
                   type="checkbox"
-                  aria-label="Enable branch protection"
-                  checked={isProtected || isMainBranch}
+                  aria-label={isMainBranch ? "Protect main" : "Enable branch protection"}
+                  checked={isProtected}
                   onChange={(e) => setIsProtected(e.target.checked)}
-                  disabled={isSaving || isMainBranch || !canEdit}
+                  disabled={isSaving || !canEdit}
                   className="sr-only peer"
                 />
                 <div className="w-11 h-6 bg-surface-muted peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-accent-contrast-text after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-accent-contrast-text after:border-border-default after:border after:rounded-full after:h-5 after:w-5 after:transition-all border border-border-default peer-checked:bg-accent-primary"></div>
@@ -211,7 +210,7 @@ export function BranchProtectionModal({
             </div>
 
             {/* Granular Policies */}
-            {(isProtected || isMainBranch) && (
+            {isProtected && (
               <div className="space-y-3 pt-1">
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-text-muted">
                   Enforcement Rules
@@ -224,20 +223,18 @@ export function BranchProtectionModal({
                       Allow Direct Commits
                     </span>
                     <span className="text-xs text-text-muted">
-                      {isMainBranch
-                        ? "Always disabled on main; updates enter via working branch merges."
-                        : "If disabled, direct commits to this branch are blocked unless overridden."}
+                      If disabled, direct commits to this branch are blocked unless overridden.
                     </span>
                   </label>
                   <input
                     id="rule-allow-direct"
                     type="checkbox"
                     aria-label="Allow direct commits"
-                    checked={isMainBranch ? false : policy.allow_direct_commit}
+                    checked={policy.allow_direct_commit}
                     onChange={(e) =>
                       setPolicy((p) => ({ ...p, allow_direct_commit: e.target.checked }))
                     }
-                    disabled={isSaving || isMainBranch || !canEdit}
+                    disabled={isSaving || !canEdit}
                     className="mt-1 h-4 w-4 rounded border-border-default text-accent-primary focus:ring-accent-primary disabled:opacity-50"
                   />
                 </div>

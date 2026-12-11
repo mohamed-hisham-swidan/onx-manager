@@ -10,6 +10,8 @@ export interface ServerBranchContextValue {
   gitBacked: boolean;
   /** Resolved server mode ('simple' | 'advanced'), if provided by ServerShell. */
   serverMode?: ServerMode;
+  /** Real protection flag of the `main` branch, when known. */
+  isMainProtected?: boolean;
 }
 
 export const ServerBranchContext =

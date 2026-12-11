@@ -112,7 +112,7 @@ describe("StartingMonitorBanner", () => {
       />
     );
 
-    expect(screen.getByText(/Test Boot Verification/i)).toBeInTheDocument();
+    expect(screen.getByText(/Boot Check/i)).toBeInTheDocument();
     expect(
       screen.getByText(/Waiting for isolated container log-marker confirmation/i)
     ).toBeInTheDocument();

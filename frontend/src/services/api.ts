@@ -705,11 +705,22 @@ export function createApiClient(
         `/api/v1/servers/${serverId}/versioning/class-c/snapshots/${encodeURIComponent(snapshotId)}/restore`,
         { method: "POST" },
       ),
-    deleteClassCSnapshot: (serverId: string, snapshotId: string) =>
-      request<{ status: string; server_id: string; snapshot_id: string }>(
+    deleteClassCSnapshot: (
+      serverId: string,
+      snapshotId: string,
+      opts?: { unpinOnly?: boolean; force?: boolean },
+    ) => {
+      const params: Record<string, string> = {};
+      if (opts?.unpinOnly) params.unpin_only = "true";
+      if (opts?.force) params.force = "true";
+      return request<{ status: string; server_id: string; snapshot_id: string }>(
         `/api/v1/servers/${serverId}/versioning/class-c/snapshots/${encodeURIComponent(snapshotId)}`,
-        { method: "DELETE" },
-      ),
+        {
+          method: "DELETE",
+          params: Object.keys(params).length > 0 ? params : undefined,
+        },
+      );
+    },
     listDynamicClassC: (serverId: string) =>
       request<DynamicClassCEntry[]>(`/api/v1/servers/${serverId}/versioning/class-c/dynamic`),
     resetDynamicClassC: (serverId: string, path: string) =>

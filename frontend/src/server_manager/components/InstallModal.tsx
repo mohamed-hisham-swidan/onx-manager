@@ -461,10 +461,13 @@ export function InstallModal({
     return branches.find((b) => b.name !== "main")?.name ?? "main";
   }, [gitBacked, manualBranch, branch, branches]);
 
+  const mainIsProtected =
+    branches.find((b) => b.name === "main")?.is_protected === true;
   const isMainBlocked = Boolean(
     isAdvancedServer &&
       !branchesLoading &&
       !branchesError &&
+      mainIsProtected &&
       ((gitBacked && targetBranch === "main") ||
         (hasBranchesApi && branches.length > 0 && !gitBacked && targetBranch === undefined)),
   );
@@ -969,7 +972,7 @@ export function InstallModal({
                 >
                   {branches.map((b) => (
                     <option key={b.name} value={b.name}>
-                      {b.name} {b.name === "main" ? "(protected)" : ""}
+                      {b.name} {b.is_protected ? "(protected)" : ""}
                     </option>
                   ))}
                 </select>

@@ -34,7 +34,6 @@ import { CommitTimeline } from "@/server_manager/components/versioning/CommitTim
 import { SyncAndVaultTab } from "@/server_manager/components/versioning/SyncAndVaultTab";
 import { type GitHubSyncAlertState } from "@/server_manager/components/versioning/GitHubSyncPanel";
 import { BranchProtectionModal } from "@/server_manager/components/BranchProtectionModal";
-import { ManageBranchesModal } from "@/server_manager/components/ManageBranchesModal";
 import { CreateTagModal } from "@/server_manager/components/CreateTagModal";
 import { CommitDiffModal } from "@/server_manager/components/CommitDiffModal";
 import {
@@ -51,7 +50,6 @@ import {
   StopBranchRunModal,
 } from "@/server_manager/components/versioning/BranchRunModals";
 import {
-  ClassCVaultModal,
   CreateBranchModal,
   type CreateBranchSourceCommit,
   CreateCommitModal,
@@ -135,7 +133,10 @@ function ServerVersioningPageInner() {
   const { canVersioning } = useAuthPermissions();
   const canEdit = canVersioning(serverId);
 
-  const activeTab = normalizeTab(searchParams.get("tab"));
+  const activeTab =
+    searchParams.get("openVault") === "true"
+      ? "sync"
+      : normalizeTab(searchParams.get("tab"));
   const setActiveTab = (tab: VersioningTab) => {
     setSearchParams(
       (prev) => {
@@ -246,18 +247,21 @@ function ServerVersioningPageInner() {
   const [error, setError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
-  // Deep-link support for ?openVault=true
+  // Deep-link support for ?openVault=true: land on the Sync & Vault tab.
   const openVaultParam = searchParams.get("openVault");
-  const [isVaultModalOpen, setIsVaultModalOpen] = useState(
-    () => openVaultParam === "true",
-  );
-  const [prevOpenVaultParam, setPrevOpenVaultParam] = useState(openVaultParam);
-  if (openVaultParam !== prevOpenVaultParam) {
-    setPrevOpenVaultParam(openVaultParam);
-    if (openVaultParam === "true") {
-      setIsVaultModalOpen(true);
+  const vaultScrollDoneRef = useRef(false);
+  useEffect(() => {
+    if (openVaultParam !== "true" || activeTab !== "sync") return;
+    if (!vaultScrollDoneRef.current) {
+      vaultScrollDoneRef.current = true;
+      const raf = requestAnimationFrame(() => {
+        document
+          .getElementById("vault-section")
+          ?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      });
+      return () => cancelAnimationFrame(raf);
     }
-  }
+  }, [openVaultParam, activeTab]);
   useEffect(() => {
     if (openVaultParam !== "true") return;
     setSearchParams(
@@ -265,6 +269,7 @@ function ServerVersioningPageInner() {
         if (!prev.has("openVault")) return prev;
         const next = new URLSearchParams(prev);
         next.delete("openVault");
+        next.set("tab", "sync");
         return next;
       },
       { replace: true },
@@ -286,7 +291,7 @@ function ServerVersioningPageInner() {
     open: boolean;
     commit: ServerCommit | null;
   }>({ open: false, commit: null });
-  const [deployTestBoot, setDeployTestBoot] = useState(false);
+  const [deployBootCheck, setDeployBootCheck] = useState(false);
   const [serverStoppedConfirmed, setServerStoppedConfirmed] = useState(false);
 
   const serverDetailStatus = (serverDetail?.status ?? "").toLowerCase();
@@ -320,7 +325,6 @@ function ServerVersioningPageInner() {
 
   const [protectionModalBranch, setProtectionModalBranch] =
     useState<ServerBranch | null>(null);
-  const [isManageBranchesOpen, setIsManageBranchesOpen] = useState(false);
   const [archiveConfirmBranch, setArchiveConfirmBranch] =
     useState<ServerBranch | null>(null);
   const [deleteConfirmBranch, setDeleteConfirmBranch] =
@@ -398,15 +402,15 @@ function ServerVersioningPageInner() {
   );
 
   const latestJournal = refreshState?.latest_journal ?? null;
-  // Only a journal that truly deployed may paint the LIVE badge; a
-  // ROLLED_BACK / FAILED journal never changed the live tree.
-  const liveCommitSha =
-    refreshState?.live_commit_sha ||
-    (latestJournal &&
-    (latestJournal.phase === "COMPLETED" ||
-      latestJournal.phase === "UPGRADE_CONFIRMED")
-      ? latestJournal.target_main_sha || null
-      : null);
+  const liveCommitSha = refreshState?.live_commit_sha ?? null;
+  const mainHeadSha = mainBranchObj?.head_commit_id ?? null;
+  const selectedBranchObj =
+    branches.find((b) => b.name === selectedBranch) ?? null;
+  const selectedBranchWritable = Boolean(
+    selectedBranchObj &&
+      selectedBranchObj.is_protected !== true &&
+      selectedBranchObj.status !== "archived",
+  );
   const canConfirmUpgrade = Boolean(
     refreshState?.can_confirm_upgrade && latestJournal?.phase === "COMPLETED",
   );
@@ -601,16 +605,18 @@ function ServerVersioningPageInner() {
     selection: EditSelection,
     targetCommitSha: string,
     runHealthGate: boolean,
+    options?: { applyToLive: boolean; startAfterApply: boolean },
   ) => {
     if (!serverId || !canEdit) return;
     setError(null);
     setActionSuccess(null);
-    const startAfterApply = startAfterApplyRef.current;
+    const startAfterApply = startAfterApplyRef.current || options?.startAfterApply === true;
     startAfterApplyRef.current = false;
     const res = await mutations.refreshServer.mutateAsync({
       edit_selection: selection,
       background: true,
       run_health_gate: runHealthGate,
+      ...(options && !options.applyToLive ? { apply_to_live: false } : {}),
       ...(startAfterApply ? { start_after_apply: true } : {}),
       target_main_sha: targetCommitSha,
     });
@@ -633,7 +639,7 @@ function ServerVersioningPageInner() {
     ) {
       setError(
         res?.error ||
-          "The test-boot failed, so the live server was automatically restored to the previous files.",
+          "Boot check failed, so the live server was automatically restored to the previous files.",
       );
       return;
     }
@@ -671,7 +677,7 @@ function ServerVersioningPageInner() {
       // The confirmed stopped override below keeps the deploy action
       // available even if the refetch lags behind the stop.
     }
-    setDeployTestBoot(false);
+    setDeployBootCheck(false);
     setDeployModalTarget({ open: true, commit: null });
   };
 
@@ -767,7 +773,15 @@ function ServerVersioningPageInner() {
                     <span className="h-1.5 w-1.5 rounded-full bg-status-success" />
                     Live: {liveCommitSha.slice(0, 8)}
                   </>
-                ) : "No deployment recorded"}
+                ) : "Not deployed"}
+              </span>
+            )}
+            {mainHeadSha && liveCommitSha && (
+              <span
+                data-testid="sync-state-pill"
+                className="inline-flex items-center gap-1.5 rounded-full border border-border-default bg-surface-card px-2.5 py-0.5 text-[11px] font-semibold text-text-secondary"
+              >
+                {mainHeadSha === liveCommitSha ? "Synced" : "Unapplied"}
               </span>
             )}
             {githubStatus?.connected && (
@@ -809,7 +823,7 @@ function ServerVersioningPageInner() {
               New Branch
             </button>
 
-            {selectedBranch !== "main" && (
+            {selectedBranchWritable && (
               <button
                 type="button"
                 onClick={() => setSnapshotBranch(selectedBranch)}
@@ -819,17 +833,6 @@ function ServerVersioningPageInner() {
                 Save Snapshot ({selectedBranch})
               </button>
             )}
-
-            <button
-              type="button"
-              onClick={() =>
-                setDeployModalTarget({ open: true, commit: null })
-              }
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-surface-hover transition-colors cursor-pointer"
-            >
-              <Icon name="upload" size={13} />
-              Deploy main to Live
-            </button>
           </div>
         )}
       </div>
@@ -1058,14 +1061,6 @@ function ServerVersioningPageInner() {
           ))}
         </div>
 
-        <button
-          type="button"
-          onClick={() => setIsManageBranchesOpen(true)}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary cursor-pointer"
-        >
-          <Icon name="settings" size={12} />
-          <span>Manage All Branches ({branches.length})</span>
-        </button>
       </div>
 
       {/* TAB 1: Branches & Sandboxes */}
@@ -1183,7 +1178,7 @@ function ServerVersioningPageInner() {
               ))}
             </div>
 
-            {canEdit && selectedBranch !== "main" && (
+            {canEdit && selectedBranchWritable && (
               <button
                 type="button"
                 onClick={() => setSnapshotBranch(selectedBranch)}
@@ -1204,6 +1199,10 @@ function ServerVersioningPageInner() {
             unmergedCommitsCount={
               branches.find((b) => b.name === selectedBranch)
                 ?.unmerged_commits_count
+            }
+            headCommitId={
+              branches.find((b) => b.name === selectedBranch)?.head_commit_id ??
+              null
             }
             liveCommitSha={liveCommitSha}
             canEdit={canEdit}
@@ -1319,7 +1318,7 @@ function ServerVersioningPageInner() {
           />
           <span className="space-y-0.5 text-xs">
             <span className="block font-semibold text-text-primary">
-              Test-boot after undoing
+              Boot check
             </span>
             <span className="block text-[11px] text-text-muted">
               Off: restores the previous files and leaves the server stopped. On:
@@ -1521,12 +1520,12 @@ function ServerVersioningPageInner() {
             (serverDetail?.status ?? "").toLowerCase(),
           )
         }
-        initialTestBoot={deployTestBoot}
+        initialBootCheck={deployBootCheck}
         onConfirm={handleDeployOrRestore}
         onClose={() => {
           startAfterApplyRef.current = false;
           setDeployModalTarget({ open: false, commit: null });
-          setDeployTestBoot(false);
+          setDeployBootCheck(false);
           setServerStoppedConfirmed(false);
         }}
       />
@@ -1553,11 +1552,11 @@ function ServerVersioningPageInner() {
         }}
         onDeployMain={() => {
           startAfterApplyRef.current = false;
-          setDeployTestBoot(false);
+          setDeployBootCheck(false);
           setDeployModalTarget({ open: true, commit: null });
         }}
         onApplyAndRestart={() => void handleApplyAndRestartNow()}
-        onTestBootBranch={(branch) => {
+        onBootCheckBranch={(branch) => {
           setIsMergeBranchOpen(false);
           setMergeSourceBranch(null);
           selectBranch(branch);
@@ -1570,13 +1569,6 @@ function ServerVersioningPageInner() {
         }}
       />
 
-      <ClassCVaultModal
-        isOpen={isVaultModalOpen}
-        serverId={serverId}
-        canEdit={canEdit}
-        onClose={() => setIsVaultModalOpen(false)}
-      />
-
       {protectionModalBranch && (
         <BranchProtectionModal
           isOpen={Boolean(protectionModalBranch)}
@@ -1585,29 +1577,6 @@ function ServerVersioningPageInner() {
           branch={protectionModalBranch}
           canEdit={canEdit}
           onProtectionUpdated={refreshAll}
-        />
-      )}
-
-      {isManageBranchesOpen && (
-        <ManageBranchesModal
-          isOpen={isManageBranchesOpen}
-          onClose={() => setIsManageBranchesOpen(false)}
-          serverId={serverId}
-          branches={branches}
-          currentBranchName={selectedBranch}
-          canEdit={canEdit}
-          onBranchesChanged={refreshAll}
-          onBranchDeleted={(deletedName) => {
-            if (
-              selectedBranch === deletedName ||
-              candidateBranch === deletedName ||
-              branchCtx?.branch === deletedName
-            ) {
-              selectBranch("main");
-            }
-            void refreshAll();
-          }}
-          onOpenProtectionModal={(b) => setProtectionModalBranch(b)}
         />
       )}
 

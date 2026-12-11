@@ -636,7 +636,8 @@ function ModpackInstallWizardModalInner({
   const isMainProtectedBlocker =
     effectiveMode === "advanced" &&
     isGitBacked &&
-    (!effectiveBranch || effectiveBranch === "main");
+    (!effectiveBranch || effectiveBranch === "main") &&
+    branchCtx?.isMainProtected === true;
 
   const isSimpleServerRunning =
     effectiveMode === "simple" &&

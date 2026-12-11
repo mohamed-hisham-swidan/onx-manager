@@ -206,7 +206,9 @@ export function PluginListPage() {
   const branchCtx = useServerBranchContext();
   const gitBacked = Boolean(branchCtx?.gitBacked);
   const activeBranch = gitBacked ? branchCtx?.branch : undefined;
-  const isMainProtected = Boolean(gitBacked && activeBranch === "main");
+  const isMainProtected = Boolean(
+    gitBacked && activeBranch === "main" && branchCtx?.isMainProtected === true,
+  );
   const isWorkingBranch = Boolean(gitBacked && activeBranch && activeBranch !== "main");
 
   const {
@@ -498,6 +500,7 @@ export function PluginListPage() {
         activeBranch={activeBranch}
         onCommit={() => commitLockfileMutation.mutate()}
         isCommitting={commitLockfileMutation.isPending}
+        commitDisabled={!canManagePlugins || isServerLocked}
       />
 
       {!routeServerId && (

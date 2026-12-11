@@ -466,7 +466,7 @@ describe("ServerModsPage", () => {
       <QueryClientProvider client={qc}>
         <MemoryRouter initialEntries={["/servers/srv-1/mods"]}>
           <ServerBranchContext.Provider
-            value={{ branch: "main", setBranch: vi.fn(), gitBacked: true, serverMode: "advanced" }}
+            value={{ branch: "main", setBranch: vi.fn(), gitBacked: true, serverMode: "advanced", isMainProtected: true }}
           >
             <Routes>
               <Route path="/servers/:serverId/mods" element={<ServerModsPage />} />
@@ -485,6 +485,38 @@ describe("ServerModsPage", () => {
     expect(screen.queryByTestId("mods-full-area-drop-overlay")).not.toBeInTheDocument();
     fireEvent.drop(document.body, drag);
     expect(mockUploadMutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("allows uploads on main when main is not protected", () => {
+    mockServersData = [{ server_id: "srv-1", name: "Fabric Server", server_type: "fabric" }];
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["auth", "me"], {
+      user_id: "u1",
+      username: "admin",
+      email: null,
+      display_name: "Admin",
+      is_active: true,
+      roles: ["owner"],
+      permissions: ["admin:full"],
+      created_at: "",
+      last_login_at: null,
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-1/mods"]}>
+          <ServerBranchContext.Provider
+            value={{ branch: "main", setBranch: vi.fn(), gitBacked: true, serverMode: "advanced", isMainProtected: false }}
+          >
+            <Routes>
+              <Route path="/servers/:serverId/mods" element={<ServerModsPage />} />
+            </Routes>
+          </ServerBranchContext.Provider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.queryByTestId("mods-main-protected-banner")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Upload .jar" })).not.toBeDisabled();
   });
 
   it("renders mod icon_url (https and data URI) and resets error state when icon_url updates", () => {

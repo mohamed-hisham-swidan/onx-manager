@@ -39,7 +39,7 @@ const STEP_TITLES: Record<string, string> = {
   BACKUP_AND_MERGE: "Backing up & merging changes",
   STAGE_FILES: "Staging server core & plugins",
   SWAP_LIVE_TREE: "Swapping live tree safely",
-  HEALTH_GATE: "Test Boot",
+  HEALTH_GATE: "Boot Check",
   FINALIZE: "Finalizing",
 };
 
@@ -107,7 +107,7 @@ function describeNonPinnedStatus(
 ): string {
   switch (status) {
     case "applying":
-      return "Applying version change behind backup + Test Boot safeguards…";
+      return "Applying version change behind backup + Boot Check safeguards…";
     case "blocked":
       return "Action needed: compatibility blockers must be resolved before testing or applying.";
     case "awaiting_manual_uploads":

@@ -351,7 +351,12 @@ describe("Multi-Tab Branch Isolation", () => {
       <QueryClientProvider client={makeQC()}>
         <MemoryRouter initialEntries={["/servers/srv-1/plugins"]}>
           <ServerBranchContext.Provider
-            value={{ branch: "main", setBranch: vi.fn(), gitBacked: true }}
+            value={{
+              branch: "main",
+              setBranch: vi.fn(),
+              gitBacked: true,
+              isMainProtected: true,
+            }}
           >
             <Routes>
               <Route path="/servers/:serverId/plugins" element={<PluginListPage />} />
@@ -390,8 +395,7 @@ describe("Multi-Tab Branch Isolation", () => {
     );
   });
 
-  it("ServerSettingsPage splits branch vs server-wide sections and discards pending settings on main", async () => {
-    const user = userEvent.setup();
+  it("ServerSettingsPage splits branch vs server-wide sections on main without a duplicate pending banner", async () => {
     mockApi.getServer.mockResolvedValue({
       ...baseServer,
       pending_settings_branch: {
@@ -416,12 +420,9 @@ describe("Multi-Tab Branch Isolation", () => {
       </QueryClientProvider>,
     );
 
-    expect(await screen.findByTestId("pending-settings-banner")).toBeInTheDocument();
-    expect(screen.getByTestId("settings-branch-pill")).toHaveTextContent("main");
+    expect(screen.queryByTestId("pending-settings-banner")).not.toBeInTheDocument();
+    expect(await screen.findByTestId("settings-branch-pill")).toHaveTextContent("main");
     expect(screen.getByTestId("server-settings-tab-general")).toBeInTheDocument();
-
-    await user.click(screen.getByTestId("pending-settings-discard-btn"));
-    await waitFor(() => expect(mockApi.discardPendingSettings).toHaveBeenCalledWith("srv-1"));
   });
 
   it("ServerExposurePage displays branch Host Port Set, CGNAT warning, and SRV helper", async () => {

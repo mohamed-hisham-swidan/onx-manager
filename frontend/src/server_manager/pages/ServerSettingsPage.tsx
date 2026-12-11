@@ -1,6 +1,6 @@
 import React, { useCallback, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
 import { DeleteServerDialog } from "@/server_manager/components/servers/DeleteServerDialog";
 import { Icon } from "@/components/ui/Icon";
 import { Skeleton } from "@/components/ui/States";
@@ -11,7 +11,6 @@ import {
   useUpdateServer,
 } from "@/server_manager/hooks/useServers";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
-import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
 import { useFleetPermissions } from "@/server_manager/components/servers/serversUtils";
 import { ServerSettingsShell } from "@/server_manager/components/server-settings/ServerSettingsShell";
 import { GeneralServerTab } from "@/server_manager/components/server-settings/GeneralServerTab";
@@ -57,10 +56,8 @@ export function ServerSettingsPage() {
   const updateServer = useUpdateServer();
   const deleteServer = useDeleteServer();
   const permissions = useFleetPermissions();
-  const { isServerLocked } = useServerActiveOperation(serverId);
 
   const api = useMemo(() => createAuthenticatedApi(), []);
-  const queryClient = useQueryClient();
 
   const branchesQuery = useQuery({
     queryKey: queryKeys.versioning.branches(serverId ?? ""),
@@ -68,7 +65,7 @@ export function ServerSettingsPage() {
       typeof api.getServerBranches === "function"
         ? api.getServerBranches(serverId!)
         : Promise.resolve([]),
-    enabled: Boolean(serverId && isWorkingBranch),
+    enabled: Boolean(serverId && gitBacked),
   });
 
   const branchRuntimeQuery = useQuery({
@@ -86,6 +83,12 @@ export function ServerSettingsPage() {
   const activeBranchRecord = (branchesQuery.data ?? []).find(
     (b) => b.name === activeBranch,
   );
+  const mainBranchRecord = (branchesQuery.data ?? []).find(
+    (b) => b.name === "main",
+  );
+  const isMainProtected = mainBranchRecord
+    ? mainBranchRecord.is_protected === true
+    : branchCtx?.isMainProtected === true;
   const branchRuntimeStatus = branchRuntimeQuery.data?.runtime_status;
   const isWorktreeLocked = Boolean(
     isWorkingBranch &&
@@ -193,60 +196,6 @@ export function ServerSettingsPage() {
       setForm(fresh);
     }
   }
-
-  const restartAndApplyMutation = useMutation({
-    mutationFn: () => api.restartServer(serverId!),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.servers.all });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.servers.detail(serverId!, "main"),
-      });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branches(serverId!),
-      });
-      toast(
-        "success",
-        "Server restarting",
-        "Pending settings branch will auto-merge during restart.",
-      );
-    },
-    onError: (err) =>
-      toast(
-        "error",
-        "Restart failed",
-        err instanceof Error ? err.message : "Failed to restart server",
-      ),
-  });
-
-  const discardPendingMutation = useMutation({
-    mutationFn: () => api.discardPendingSettings(serverId!),
-    onSuccess: () => {
-      if (server) {
-        const fresh = buildInitialFormState(server);
-        setBaseline(fresh);
-        setForm(fresh);
-        setRawDrafts({});
-      }
-      queryClient.invalidateQueries({ queryKey: queryKeys.servers.all });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.servers.detail(serverId!, "main"),
-      });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branches(serverId!),
-      });
-      toast(
-        "success",
-        "Pending settings discarded",
-        "Cleared unmerged settings branch.",
-      );
-    },
-    onError: (err) =>
-      toast(
-        "error",
-        "Discard failed",
-        err instanceof Error ? err.message : "Failed to discard pending settings",
-      ),
-  });
 
   const customProperties = useMemo(
     () => (server ? extractCustomProperties(server) : {}),
@@ -427,11 +376,17 @@ export function ServerSettingsPage() {
           "Server settings saved",
           "Server-wide settings updated.",
         );
-      } else if (isMainBranch) {
+      } else if (isMainBranch && isMainProtected) {
         toast(
           "success",
           "Settings queued",
           "Changes queued to pending settings branch. Restart server to apply.",
+        );
+      } else if (isMainBranch) {
+        toast(
+          "success",
+          "Branch updated",
+          `Settings committed to branch "${activeBranch}".`,
         );
       } else if (isWorkingBranch) {
         toast(
@@ -480,66 +435,6 @@ export function ServerSettingsPage() {
         >
           <Icon name="lock" size={12} />
           <span>Read-only access</span>
-        </div>
-      )}
-
-      {isMainBranch && server.pending_settings_branch && (
-        <div
-          data-testid="pending-settings-banner"
-          role="region"
-          aria-label="Pending Settings Branch"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning-border bg-status-warning-bg px-4 py-2.5 text-xs text-text-primary"
-        >
-          <div className="min-w-0 space-y-0.5">
-            <p className="font-semibold text-status-warning">
-              Pending changes queued for next restart
-              <span className="ml-2 font-mono font-normal text-text-secondary">
-                ({server.pending_settings_branch.branch_name})
-              </span>
-            </p>
-            {server.pending_settings_branch.error_message && (
-              <p className="text-text-secondary">
-                Auto-merge issue: {server.pending_settings_branch.error_message}
-              </p>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <Link
-              to={`/servers/${effectiveServerId}/versioning?branch=${encodeURIComponent(server.pending_settings_branch.branch_name)}`}
-              className="inline-flex items-center rounded-lg border border-border-default bg-surface-card px-2.5 py-1 font-medium text-text-primary hover:bg-surface-hover"
-            >
-              View Diff
-            </Link>
-            <button
-              type="button"
-              data-testid="pending-settings-restart-btn"
-              disabled={
-                restartAndApplyMutation.isPending ||
-                isServerLocked ||
-                !permissions.canPower(effectiveServerId)
-              }
-              title={
-                isServerLocked
-                  ? "Restart is locked while another server operation is running."
-                  : undefined
-              }
-              onClick={() => restartAndApplyMutation.mutate()}
-              className="inline-flex items-center rounded-lg bg-accent-primary px-2.5 py-1 font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
-            >
-              {restartAndApplyMutation.isPending
-                ? "Restarting..."
-                : "Restart & Apply"}
-            </button>
-            <button
-              type="button"
-              data-testid="pending-settings-discard-btn"
-              disabled={discardPendingMutation.isPending || !canWrite}
-              onClick={() => discardPendingMutation.mutate()}
-              className="inline-flex items-center rounded-lg border border-status-danger-border bg-surface-card px-2.5 py-1 font-medium text-status-danger hover:bg-status-danger-bg disabled:opacity-50 cursor-pointer"
-            >
-              {discardPendingMutation.isPending ? "Discarding..." : "Discard"}
-            </button>
-          </div>
         </div>
       )}
 
@@ -604,7 +499,7 @@ export function ServerSettingsPage() {
                 hasValidationErrors={validationErrors.hasAny}
                 isPending={updateServer.isPending}
                 gitBacked={gitBacked}
-                isMainBranch={isMainBranch}
+                isMainBranch={isMainBranch && isMainProtected}
                 branchName={activeBranch}
                 onDiscard={handleDiscard}
                 onSave={() => void performSave()}
@@ -645,7 +540,7 @@ export function ServerSettingsPage() {
                   errors={validationErrors}
                   disabled={formDisabled}
                   gitBacked={gitBacked}
-                  isMainBranch={isMainBranch}
+                  isMainBranch={isMainBranch && isMainProtected}
                   isWorkingBranch={isWorkingBranch}
                   activeBranch={activeBranch}
                   onUpdateForm={handleUpdateForm}

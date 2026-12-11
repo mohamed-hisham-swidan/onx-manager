@@ -332,6 +332,8 @@ export function SyncAndVaultTab({
 
       {/* 4. Live Data & Secret Vault */}
       <section
+        id="vault-section"
+        data-testid="vault-section"
         aria-label="Live Data & Secret Vault"
         className="rounded-xl border border-border-default bg-surface-card p-4 space-y-3 shadow-2xs"
       >
@@ -475,6 +477,35 @@ export function SyncAndVaultTab({
                         >
                           Restore
                         </button>
+                        {s.pinned && (
+                          <button
+                            type="button"
+                            disabled={vaultBusy}
+                            onClick={async () => {
+                              setVaultBusy(true);
+                              setVaultError(null);
+                              setVaultMessage(null);
+                              try {
+                                await api.deleteClassCSnapshot(serverId, s.snapshot_id, {
+                                  unpinOnly: true,
+                                });
+                                setVaultMessage("Snapshot unpinned.");
+                                await loadVault();
+                              } catch (err: unknown) {
+                                setVaultError(
+                                  err instanceof Error
+                                    ? err.message
+                                    : "Failed to unpin snapshot.",
+                                );
+                              } finally {
+                                setVaultBusy(false);
+                              }
+                            }}
+                            className="rounded border border-border-default bg-surface-card px-2 py-1 text-xs text-text-primary hover:bg-surface-hover disabled:opacity-40 cursor-pointer"
+                          >
+                            Unpin
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={vaultBusy || s.pinned}

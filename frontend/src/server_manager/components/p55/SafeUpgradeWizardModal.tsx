@@ -1786,7 +1786,7 @@ function SafeUpgradeWizardModalInner({
 
   const step2AdvancedBadge = useMemo(() => {
     const parts: string[] = [];
-    if (!runHealthGate) parts.push("Test Boot off");
+    if (!runHealthGate) parts.push("Boot Check off");
     if (timeoutSeconds != null && timeoutSeconds !== 900) {
       parts.push(`${Math.round(timeoutSeconds / 60)}m timeout`);
     }
@@ -2112,6 +2112,10 @@ function SafeUpgradeWizardModalInner({
           isGitBacked={Boolean(branchCtx?.gitBacked)}
           branchOnline={activeBranchOnline}
           inPlace={upgradeInPlace}
+          isMainProtected={
+            (branchesQuery.data ?? []).find((b) => b.name === "main")
+              ?.is_protected === true
+          }
           workflow="upgrade"
           onSwitchBranch={() => {
             onClose();
@@ -2489,7 +2493,7 @@ function SafeUpgradeWizardModalInner({
             </p>
           )}
 
-          {/* Collapsed Advanced Options (Timeout + Test Boot + External Network) */}
+          {/* Collapsed Advanced Options (Timeout + Boot Check + External Network) */}
           <AdvancedOptionsDisclosure
             title="Advanced Options"
             summaryBadge={step2AdvancedBadge}
@@ -2511,12 +2515,12 @@ function SafeUpgradeWizardModalInner({
                 />
                 <span>
                   <span className="block font-semibold text-text-primary">
-                    Run Test Boot
+                    Run Boot Check
                   </span>
                   <span className="block text-[11px] text-text-muted">
                     {runHealthGate
                       ? "Boots the updated server to verify startup and rolls back automatically if checks fail."
-                      : "Skipping Test Boot applies changes with the server stopped and no automatic rollback."}
+                      : "Skipping Boot Check applies changes with the server stopped and no automatic rollback."}
                   </span>
                 </span>
               </label>
@@ -2852,8 +2856,8 @@ function SafeUpgradeWizardModalInner({
                       </h4>
                       <p className="text-xs text-text-muted">
                         {runHealthGate
-                          ? "Backs up the server, merges into main, and runs Test Boot verification."
-                          : "Backs up the server and merges into main without booting for Test Boot."}
+                          ? "Backs up the server, merges into main, and runs Boot Check verification."
+                          : "Backs up the server and merges into main without booting for Boot Check."}
                       </p>
                     </div>
                     <Button
@@ -2937,7 +2941,7 @@ function SafeUpgradeWizardModalInner({
                 </h4>
                 <p className="text-xs text-text-muted">
                   {runHealthGate
-                    ? "Stops the server, creates a rollback backup, updates files around your worlds, and verifies startup with Test Boot."
+                    ? "Stops the server, creates a rollback backup, updates files around your worlds, and verifies startup with Boot Check."
                     : "Stops the server, creates a rollback backup, and updates files around your worlds (server stays stopped)."}
                 </p>
               </div>
@@ -3129,8 +3133,8 @@ function SafeUpgradeWizardModalInner({
                       applyResult.health_gate_passed === false
                         ? "Version Updated — Rollback Backup Pinned"
                         : applyResult.health_gate_passed === null
-                          ? "Version Updated (Test Boot Skipped) — Rollback Backup Pinned"
-                          : "Test Boot Passed — Rollback Backup Pinned"
+                          ? "Version Updated (Boot Check Skipped) — Rollback Backup Pinned"
+                          : "Boot Check Passed — Rollback Backup Pinned"
                     }
                     description={`Running MC ${applyResult.target_mc} (${formatLoaderName(applyResult.target_loader_id)} ${applyResult.target_loader_version}). Keep this version or roll back to ${applyResult.source_mc || currentMc || "the previous version"}.`}
                   />
@@ -3146,7 +3150,7 @@ function SafeUpgradeWizardModalInner({
                   {outcomeChecks.length > 0 && (
                     <div className="space-y-1.5">
                       <p className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
-                        Test Boot Checks
+                        Boot Check Checks
                       </p>
                       <HealthGateChecklist checks={outcomeChecks} parentTerminal />
                     </div>
@@ -3208,7 +3212,7 @@ function SafeUpgradeWizardModalInner({
                       ? "Version rolled back"
                       : failedOnly
                         ? "Version change failed"
-                        : "Test Boot failed — server restored"}
+                        : "Boot Check failed — server restored"}
                   </h4>
                 </div>
                 <span
@@ -3238,7 +3242,7 @@ function SafeUpgradeWizardModalInner({
               {outcomeChecks.length > 0 && !rollbackWasManual && (
                 <div className="space-y-1.5 pt-1">
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
-                    Test Boot Checks
+                    Boot Check Checks
                   </p>
                   <HealthGateChecklist checks={outcomeChecks} parentTerminal />
                 </div>

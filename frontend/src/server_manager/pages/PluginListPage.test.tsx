@@ -526,7 +526,7 @@ describe("PluginListPage", () => {
       const { unmount } = render(
         <QueryClientProvider client={qc}>
           <MemoryRouter initialEntries={["/servers/srv-1/plugins"]}>
-            <ServerBranchContext.Provider value={{ branch: "main", setBranch: vi.fn(), gitBacked: true }}>
+            <ServerBranchContext.Provider value={{ branch: "main", setBranch: vi.fn(), gitBacked: true, isMainProtected: true }}>
               <Routes>
                 <Route path="/servers/:serverId/plugins" element={<PluginListPage />} />
               </Routes>
@@ -562,6 +562,35 @@ describe("PluginListPage", () => {
       await waitFor(() => {
         expect(mockUploadPluginMutateAsync).toHaveBeenCalledWith(jarFile);
       });
+    });
+
+    it("allows editing on main when main is not protected", async () => {
+      const qc = new QueryClient();
+      qc.setQueryData(["auth", "me"], {
+        user_id: "u1",
+        username: "admin",
+        email: null,
+        display_name: "Admin",
+        is_active: true,
+        roles: ["owner"],
+        permissions: ["admin:full"],
+        created_at: "",
+        last_login_at: null,
+      });
+      render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={["/servers/srv-1/plugins"]}>
+            <ServerBranchContext.Provider value={{ branch: "main", setBranch: vi.fn(), gitBacked: true, isMainProtected: false }}>
+              <Routes>
+                <Route path="/servers/:serverId/plugins" element={<PluginListPage />} />
+              </Routes>
+            </ServerBranchContext.Provider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      expect(await screen.findByText("Essentials")).toBeInTheDocument();
+      expect(screen.queryByTestId("plugins-main-protected-banner")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Upload .jar" })).not.toBeDisabled();
     });
 
     it("does not render Change Version or a duplicate marketplace CTA in the header", () => {

@@ -40,13 +40,7 @@ export function LiveSyncBanner({ serverId, serverRunning = false }: LiveSyncBann
   const mainHeadSha = branches.find((b) => b.name === "main")?.head_commit_id ?? null;
 
   const refreshState = refreshStateQuery.data ?? null;
-  const latestJournal = refreshState?.latest_journal ?? null;
-  const liveCommitSha =
-    refreshState?.live_commit_sha ||
-    (latestJournal &&
-    (latestJournal.phase === "COMPLETED" || latestJournal.phase === "UPGRADE_CONFIRMED")
-      ? latestJournal.target_main_sha || null
-      : null);
+  const liveCommitSha = refreshState?.live_commit_sha ?? null;
 
   const hasUnappliedMainChanges = Boolean(
     mainHeadSha && liveCommitSha && mainHeadSha !== liveCommitSha,
@@ -62,12 +56,15 @@ export function LiveSyncBanner({ serverId, serverRunning = false }: LiveSyncBann
     selection: EditSelection,
     targetCommitSha: string,
     runHealthGate: boolean,
+    options?: { applyToLive: boolean; startAfterApply: boolean },
   ) => {
     await mutations.refreshServer.mutateAsync({
       edit_selection: selection,
       background: true,
       run_health_gate: runHealthGate,
       target_main_sha: targetCommitSha,
+      ...(options && !options.applyToLive ? { apply_to_live: false } : {}),
+      ...(options?.startAfterApply ? { start_after_apply: true } : {}),
     });
     setDeployOpen(false);
     void queryClient.invalidateQueries({
@@ -88,12 +85,7 @@ export function LiveSyncBanner({ serverId, serverRunning = false }: LiveSyncBann
         <div className="flex items-center gap-2 text-text-primary">
           <Icon name="alert" size={15} className="text-status-warning shrink-0" />
           <span>
-            <strong className="font-semibold">
-              Merged changes aren&apos;t live yet — apply them before starting or restarting.
-            </strong>{" "}
-            <span className="text-text-secondary">
-              The files your server boots with are still the previous version.
-            </span>
+            <strong className="font-semibold">Unapplied changes on main</strong>
           </span>
         </div>
         {canEdit && (
@@ -104,7 +96,7 @@ export function LiveSyncBanner({ serverId, serverRunning = false }: LiveSyncBann
             className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 transition-colors cursor-pointer shrink-0"
           >
             <Icon name="upload" size={12} />
-            Apply Changes
+            Apply
           </button>
         )}
       </div>

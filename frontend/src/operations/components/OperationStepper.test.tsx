@@ -327,7 +327,7 @@ describe("OperationStepper — artifacts, 5-check health gate & terminal freeze"
     expect(screen.queryByText("Apply And Commit")).not.toBeInTheDocument();
   });
 
-  it("labels the boot-verification step as Test Boot, never Health Gate", () => {
+  it("labels the boot-verification step as Boot Check, never Health Gate", () => {
     const steps: OperationStep[] = [
       {
         id: "s-hg",
@@ -350,11 +350,11 @@ describe("OperationStepper — artifacts, 5-check health gate & terminal freeze"
         operationStatus="RUNNING"
       />,
     );
-    expect(screen.getByText("Test Boot")).toBeInTheDocument();
+    expect(screen.getByText("Boot Check")).toBeInTheDocument();
     expect(screen.queryByText("Health Gate")).not.toBeInTheDocument();
   });
 
-  it("labels a skipped boot-verification step as Test Boot with a Skipped badge", () => {
+  it("labels a skipped boot-verification step as Boot Check with a Skipped badge", () => {
     const steps: OperationStep[] = [
       {
         id: "s-hg-skipped",
@@ -377,7 +377,7 @@ describe("OperationStepper — artifacts, 5-check health gate & terminal freeze"
         operationStatus="COMPLETED"
       />,
     );
-    expect(screen.getByText("Test Boot")).toBeInTheDocument();
+    expect(screen.getByText("Boot Check")).toBeInTheDocument();
     expect(screen.getByTestId("step-skipped-badge-HEALTH_GATE")).toHaveTextContent("Skipped");
     expect(screen.queryByText("Health Gate")).not.toBeInTheDocument();
   });

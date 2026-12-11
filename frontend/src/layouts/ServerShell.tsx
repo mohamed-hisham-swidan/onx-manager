@@ -336,6 +336,44 @@ export function ServerShell() {
   });
   const branchRuntime = branchRuntimeQuery.data ?? null;
 
+  const mainBranchRecord = branches.find((b) => b.name === "main") ?? null;
+  const mainIsProtected = mainBranchRecord?.is_protected === true;
+  const mainHeadSha = mainBranchRecord?.head_commit_id ?? null;
+
+  const refreshStateQuery = useQuery({
+    queryKey: queryKeys.versioning.refresh(serverId ?? ""),
+    queryFn: () =>
+      typeof api.getRefreshState === "function"
+        ? api.getRefreshState(serverId!)
+        : Promise.resolve(null),
+    enabled: !!serverId && serverMode === "advanced" && gitBacked,
+  });
+  const liveCommitSha = refreshStateQuery.data?.live_commit_sha ?? null;
+  const mainHasUnapplied = Boolean(
+    mainHeadSha && mainHeadSha !== liveCommitSha,
+  );
+
+  const mainLiveChangesQuery = useQuery({
+    queryKey: queryKeys.versioning.liveChanges(serverId ?? "", "main"),
+    queryFn: () =>
+      typeof api.getLiveChanges === "function"
+        ? api.getLiveChanges(serverId!, "main")
+        : Promise.resolve({ changes: [], auto_commit: null }),
+    enabled: !!serverId && gitBacked && !mainIsProtected,
+  });
+  const mainDirtyCount = Array.isArray(mainLiveChangesQuery.data?.changes)
+    ? mainLiveChangesQuery.data.changes.length
+    : 0;
+  const mainHasPendingChanges = Boolean(
+    gitBacked && !mainIsProtected && (mainDirtyCount > 0 || mainHasUnapplied),
+  );
+
+  const [pendingPowerKind, setPendingPowerKind] = useState<
+    "start" | "restart" | null
+  >(null);
+  const [testBranchName, setTestBranchName] = useState("");
+  const [pendingPowerBusy, setPendingPowerBusy] = useState(false);
+
   // Subscribe to per-server status channel so Viewer/Console roles get live state updates
   useEffect(() => {
     if (!serverId) return;
@@ -502,8 +540,9 @@ export function ServerShell() {
       setBranch: selectBranch,
       gitBacked,
       serverMode,
+      isMainProtected: mainIsProtected,
     }),
-    [selectedBranch, selectBranch, gitBacked, serverMode],
+    [selectedBranch, selectBranch, gitBacked, serverMode, mainIsProtected],
   );
 
   const startMutation = useStartServer();
@@ -726,6 +765,103 @@ export function ServerShell() {
     [closeDetails, isNonMainBranch, navigate, selectedBranch],
   );
 
+  const doStartMain = useCallback(() => {
+    startMutation.mutate(serverId!, {
+      onError: (err) => {
+        toast("error", "Server start failed", err.message);
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.console.history(serverId!),
+        });
+      },
+    });
+  }, [queryClient, serverId, startMutation]);
+
+  const doRestartMain = useCallback(() => {
+    restartMutation.mutate(serverId!);
+  }, [restartMutation, serverId]);
+
+  const handleMainPower = useCallback(
+    (kind: "start" | "restart") => {
+      if (!isNonMainBranch && mainHasPendingChanges) {
+        setPendingPowerKind(kind);
+        return;
+      }
+      if (kind === "start") {
+        doStartMain();
+      } else {
+        doRestartMain();
+      }
+    },
+    [doRestartMain, doStartMain, isNonMainBranch, mainHasPendingChanges],
+  );
+
+  const handlePendingPowerConfirm = useCallback(async () => {
+    if (!pendingPowerKind || !serverId) return;
+    setPendingPowerBusy(true);
+    try {
+      if (mainDirtyCount > 0 && typeof api.createServerCommit === "function") {
+        await api.createServerCommit(serverId, {
+          message: "Save main changes",
+          branch_name: "main",
+        });
+        await queryClient.invalidateQueries({
+          queryKey: queryKeys.versioning.branches(serverId),
+        });
+        await queryClient.invalidateQueries({
+          queryKey: queryKeys.versioning.liveChanges(serverId, "main"),
+        });
+      }
+      if (pendingPowerKind === "start") {
+        doStartMain();
+      } else {
+        doRestartMain();
+      }
+      setPendingPowerKind(null);
+    } catch (err: unknown) {
+      toast(
+        "error",
+        "Save failed",
+        err instanceof Error ? err.message : "Could not save main changes.",
+      );
+    } finally {
+      setPendingPowerBusy(false);
+    }
+  }, [
+    api,
+    doRestartMain,
+    doStartMain,
+    mainDirtyCount,
+    pendingPowerKind,
+    queryClient,
+    serverId,
+  ]);
+
+  const handleTestInBranch = useCallback(async () => {
+    const name = testBranchName.trim();
+    if (!serverId || !name || typeof api.createServerBranch !== "function") return;
+    setPendingPowerBusy(true);
+    try {
+      await api.createServerBranch(serverId, {
+        name,
+        move_dirty_from: "main",
+      });
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.versioning.branches(serverId),
+      });
+      setPendingPowerKind(null);
+      setTestBranchName("");
+      selectBranch(name);
+    } catch (err: unknown) {
+      toast(
+        "error",
+        "Branch failed",
+        err instanceof Error ? err.message : "Could not create branch.",
+      );
+    } finally {
+      setPendingPowerBusy(false);
+    }
+  }, [api, queryClient, selectBranch, serverId, testBranchName]);
+
   return (
     <div className="min-h-screen bg-surface-page text-text-primary transition-colors flex flex-col">
       <a
@@ -909,6 +1045,13 @@ export function ServerShell() {
                         <span className="pointer-events-none absolute right-2 text-text-muted">
                           <Icon name="chevron-down" size={12} />
                         </span>
+                        {mainHasPendingChanges && (
+                          <span
+                            data-testid="main-pending-dot"
+                            title="Unapplied or uncommitted changes on main"
+                            className="h-2 w-2 rounded-full bg-status-warning shrink-0"
+                          />
+                        )}
                       </div>
                     )}
 
@@ -999,7 +1142,7 @@ export function ServerShell() {
                 {canPowerServer && (
                   <div
                     data-testid="server-header-power-actions"
-                    className="flex items-center gap-2 shrink-0"
+                    className="relative flex items-center gap-2 shrink-0"
                   >
                     {canStop ? (
                       <>
@@ -1017,7 +1160,7 @@ export function ServerShell() {
                             onClick={() =>
                               isNonMainBranch
                                 ? branchRestartMutation.mutate()
-                                : restartMutation.mutate(serverId!)
+                                : handleMainPower("restart")
                             }
                           >
                             Restart
@@ -1066,18 +1209,50 @@ export function ServerShell() {
                         onClick={() =>
                           isNonMainBranch
                             ? branchStartMutation.mutate()
-                            : startMutation.mutate(serverId!, {
-                                onError: (err) => {
-                                  toast("error", "Server start failed", err.message);
-                                  void queryClient.invalidateQueries({
-                                    queryKey: queryKeys.console.history(serverId!),
-                                  });
-                                },
-                              })
+                            : handleMainPower("start")
                         }
                       >
                         Start
                       </Button>
+                    )}
+                    {pendingPowerKind && (
+                      <div
+                        data-testid="main-pending-popover"
+                        role="dialog"
+                        aria-label="Unapplied changes on main"
+                        className="absolute right-0 top-full z-40 mt-2 w-72 rounded-xl border border-border-default bg-surface-card p-3 shadow-lg"
+                      >
+                        <p className="text-xs font-semibold text-text-primary">
+                          Unapplied changes on main
+                        </p>
+                        <button
+                          type="button"
+                          disabled={pendingPowerBusy}
+                          onClick={() => void handlePendingPowerConfirm()}
+                          className="mt-2 w-full rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 transition-colors cursor-pointer"
+                        >
+                          {pendingPowerKind === "restart" ? "Restart" : "Start"}
+                        </button>
+                        <div className="mt-2 flex items-center gap-1.5">
+                          <input
+                            aria-label="New branch name"
+                            data-testid="main-pending-branch-input"
+                            value={testBranchName}
+                            onChange={(e) => setTestBranchName(e.target.value)}
+                            placeholder="branch-name"
+                            disabled={pendingPowerBusy}
+                            className="min-w-0 flex-1 rounded-lg border border-border-default bg-surface-page px-2 py-1 text-xs text-text-primary focus:outline-none focus:border-accent-primary"
+                          />
+                          <button
+                            type="button"
+                            disabled={pendingPowerBusy || !testBranchName.trim()}
+                            onClick={() => void handleTestInBranch()}
+                            className="rounded-lg border border-border-default bg-surface-page px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary disabled:opacity-50 transition-colors cursor-pointer shrink-0"
+                          >
+                            Test in Branch
+                          </button>
+                        </div>
+                      </div>
                     )}
                   </div>
                 )}
@@ -1154,7 +1329,12 @@ export function ServerShell() {
               currentSection === "Plugins" ||
               currentSection === "Mods") &&
               serverMode === "advanced" &&
-              !isNonMainBranch && <LiveSyncBanner serverId={effectiveServerId} />}
+              !isNonMainBranch && (
+                <LiveSyncBanner
+                  serverId={effectiveServerId}
+                  serverRunning={isRunning}
+                />
+              )}
 
             <ErrorBoundary>
               <Suspense fallback={<RouteFallback />}>

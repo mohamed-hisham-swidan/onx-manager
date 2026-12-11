@@ -335,7 +335,7 @@ describe("Upgrade & Modpack Settings Card", () => {
     renderWithProviders(<ServerP55SettingsCard serverId="srv-p55" />);
 
     const timeout = (await screen.findByLabelText(
-      "Test Boot Timeout",
+      "Boot Check Timeout",
     )) as HTMLInputElement;
     expect(timeout.value).toBe("300");
     // Default hosts sit inside a collapsed disclosure by default
@@ -1220,7 +1220,7 @@ describe("SafeUpgradeWizardModal", () => {
     );
     expect(
       await screen.findByText(
-        "Test Boot Passed — Rollback Backup Pinned",
+        "Boot Check Passed — Rollback Backup Pinned",
       ),
     ).toBeInTheDocument();
   });
@@ -1308,7 +1308,7 @@ describe("SafeUpgradeWizardModal", () => {
     );
     expect(
       await screen.findByText(
-        "Test Boot Passed — Rollback Backup Pinned",
+        "Boot Check Passed — Rollback Backup Pinned",
       ),
     ).toBeInTheDocument();
   });
@@ -1488,7 +1488,7 @@ describe("SafeUpgradeWizardModal", () => {
     const alert = await screen.findByTestId("upgrade-auto-rollback-alert");
     expect(alert).toBeInTheDocument();
     expect(alert).toHaveTextContent(
-      /Test Boot failed — server restored/i,
+      /Boot Check failed — server restored/i,
     );
     expect(alert).not.toHaveTextContent(/Triad/i);
     expect(screen.getByText(/HEALTH_GATE_FAILED/)).toBeInTheDocument();
@@ -1555,7 +1555,7 @@ describe("SafeUpgradeWizardModal", () => {
     }
   });
 
-  it("persists Dismiss for a real Test Boot failure across details close/reopen but shows a newer failure", async () => {
+  it("persists Dismiss for a real Boot Check failure across details close/reopen but shows a newer failure", async () => {
     window.localStorage.clear();
     const user = userEvent.setup();
     const firstFailure: ServerUpgradeResponse = {
@@ -1588,7 +1588,7 @@ describe("SafeUpgradeWizardModal", () => {
 
     const alert = await screen.findByTestId("upgrade-auto-rollback-alert");
     expect(alert).toHaveTextContent(
-      /Test Boot failed — server restored/i,
+      /Boot Check failed — server restored/i,
     );
     expect(alert).not.toHaveTextContent(/Triad/i);
 

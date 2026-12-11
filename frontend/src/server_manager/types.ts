@@ -504,6 +504,8 @@ export interface CreateBranchRequest {
   name: string;
   head_commit_id?: string | null;
   from_commit?: string | null;
+  /** Move uncommitted edits from this branch (e.g. "main") into the new branch. */
+  move_dirty_from?: string | null;
 }
 
 export interface CommitManifest {
@@ -539,6 +541,8 @@ export interface ServerCommit {
   changes_summary?: Record<string, unknown> | null;
   warnings?: unknown[];
   noop?: boolean;
+  source_branch?: string | null;
+  restored_from_sha?: string | null;
 }
 
 export interface CreateCommitRequest {
@@ -762,6 +766,8 @@ export interface MergeCommitsResponse {
   files?: string[];
   warnings?: unknown[];
   engine?: string;
+  source_branch?: string | null;
+  restored_from_sha?: string | null;
   /** Whether a merge into main was also applied to the live server directory. */
   live_sync?: "applied" | "pending";
   live_sync_reason?: string;
@@ -801,14 +807,16 @@ export interface RefreshStateResponse {
 export interface RefreshServerRequest {
   edit_selection: EditSelection;
   target_main_sha?: string | null;
+  /** Apply to the live tree now (default true). False records the restore without touching live files. */
+  apply_to_live?: boolean;
   retention_policy?: string | number | null;
   stop_timeout_seconds?: number;
   health_timeout_seconds?: number;
   /** Run as a tracked Operation and return `operation_id` immediately. */
   background?: boolean;
-  /** Whether to boot the container and run Test Boot after swapping files. */
+  /** Whether to boot the container and run Boot check after swapping files. */
   run_health_gate?: boolean;
-  /** Start the server after applying files when Test Boot is skipped. */
+  /** Start the server after applying files when Boot check is skipped. */
   start_after_apply?: boolean;
 }
 
@@ -818,7 +826,7 @@ export interface RollbackRefreshRequest {
   stop_timeout_seconds?: number;
   health_timeout_seconds?: number;
   background?: boolean;
-  /** Whether to boot the restored server and run Test Boot afterwards. */
+  /** Whether to boot the restored server and run Boot check afterwards. */
   run_health_gate?: boolean;
 }
 

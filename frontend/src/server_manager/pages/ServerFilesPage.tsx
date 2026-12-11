@@ -283,7 +283,7 @@ export function ServerFilesPage() {
           sortDirection={c.sortDirection}
           onSortChange={(field, dir) => { c.setSortField(field); c.setSortDirection(dir); c.setCurrentPage(1); }}
           isLiveState={c.isLiveState}
-          readOnly={c.readOnlyBranch || isServerLocked}
+          readOnly={(c.isLiveState ? c.isNonMainLiveStateReadOnly : c.readOnlyBranch) || isServerLocked}
           activeBranch={c.activeBranch}
           selectedCount={c.selectedPaths.size}
           onClearSelection={() => c.setSelectedPaths(new Set())}

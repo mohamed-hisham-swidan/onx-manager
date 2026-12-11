@@ -31,7 +31,7 @@ export async function invalidateVersioningScope(
     qc.invalidateQueries({ queryKey: queryKeys.servers.all }),
     qc.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) }),
   ];
-  if (branchName && branchName !== "main") {
+  if (branchName) {
     tasks.push(
       qc.invalidateQueries({
         queryKey: queryKeys.versioning.branchRuntime(serverId, branchName),
@@ -102,19 +102,33 @@ export function useVersioningSettings(serverId: string, enabled = true) {
   });
 }
 
+/** True only when the real `main` branch record carries protection. */
+export function useMainBranchProtection(serverId: string, enabled = true): boolean {
+  const branchesQuery = useVersioningBranches(serverId, enabled);
+  const branches = Array.isArray(branchesQuery.data) ? branchesQuery.data : [];
+  return branches.find((b) => b.name === "main")?.is_protected === true;
+}
+
 export function useVersioningLiveChanges(
   serverId: string,
   branchName: string,
   enabled = true,
 ) {
   const api = useMemo(() => createAuthenticatedApi(), []);
+  const isMainProtected = useMainBranchProtection(
+    serverId,
+    enabled && Boolean(serverId && branchName === "main"),
+  );
+  const scanMain = branchName === "main" && !isMainProtected;
   return useQuery({
     queryKey: queryKeys.versioning.liveChanges(serverId, branchName),
     queryFn: () =>
       typeof api.getLiveChanges === "function"
         ? api.getLiveChanges(serverId, branchName)
         : Promise.resolve({ changes: [], auto_commit: null }),
-    enabled: Boolean(serverId && branchName && branchName !== "main") && enabled,
+    enabled:
+      Boolean(serverId && branchName && (branchName !== "main" || scanMain)) &&
+      enabled,
   });
 }
 

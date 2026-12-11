@@ -55,7 +55,9 @@ export function useServerFilesController() {
       ? urlBranch || branchContext.branch
       : undefined
     : urlBranch;
-  const readOnlyBranch = activeBranch === "main";
+  const readOnlyBranch = Boolean(
+    activeBranch === "main" && branchContext?.isMainProtected === true,
+  );
   const currentPath = searchParams.get("path") || "";
   const fileParam = searchParams.get("file") || searchParams.get("edit");
   const tabParam = searchParams.get("tab");

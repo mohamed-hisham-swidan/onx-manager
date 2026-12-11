@@ -53,9 +53,10 @@ function changeLabel(change: string): string {
   return change;
 }
 
-export function EditPreviewReview({ review, disabled }: {
+export function EditPreviewReview({ review, disabled, isRestore = false }: {
   review: EditReview;
   disabled: boolean;
+  isRestore?: boolean;
 }) {
   const { preview } = review;
   if (review.error) {
@@ -165,7 +166,7 @@ export function EditPreviewReview({ review, disabled }: {
 
       {conflicts.length === 0 && changes.length === 0 ? (
         <p className="rounded-lg border border-border-subtle bg-surface-page p-3 text-text-secondary">
-          Ready to sync main to live — no conflicts.
+          {isRestore ? "Ready to restore — no conflicts." : "Ready to apply — no conflicts."}
         </p>
       ) : changes.length > 0 ? (
         <div className="space-y-1.5">

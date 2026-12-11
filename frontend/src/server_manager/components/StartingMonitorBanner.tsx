@@ -106,7 +106,7 @@ export function StartingMonitorBanner({
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-semibold text-sm">
                 {targetName ? `${targetName}: ` : ""}
-                {isTestRun ? "Test Boot Verification" : "Server Boot in Progress"}
+                {isTestRun ? "Boot Check" : "Server Boot in Progress"}
               </span>
               <span
                 data-testid="starting-monitor-timer"

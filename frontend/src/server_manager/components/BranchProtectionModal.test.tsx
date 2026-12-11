@@ -71,7 +71,7 @@ describe("BranchProtectionModal Component", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("fetches and renders branch protection policy without fake require_test_pass and locks main toggle", async () => {
+  it("fetches and renders branch protection policy without fake require_test_pass and allows toggling main protection", async () => {
     mockGetBranchProtection.mockResolvedValueOnce({
       branch_name: "main",
       is_protected: true,
@@ -100,12 +100,52 @@ describe("BranchProtectionModal Component", () => {
       expect(mockGetBranchProtection).toHaveBeenCalledWith("srv-1", "main");
     });
 
-    expect(screen.getByText("Enable Branch Protection")).toBeInTheDocument();
+    expect(screen.getByText("Protect main")).toBeInTheDocument();
     expect(screen.queryByLabelText("Require passing test run")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Enable branch protection")).toBeDisabled();
-    expect(screen.getByLabelText("Allow direct commits")).toBeDisabled();
+    expect(screen.getByLabelText("Protect main")).not.toBeDisabled();
+    expect(screen.getByLabelText("Allow direct commits")).not.toBeDisabled();
     expect(screen.getByLabelText("Allow administrative force bypass")).toBeChecked();
     expect(screen.getByLabelText("Prevent branch deletion and archival")).toBeDisabled();
+  });
+
+  it("calls removeBranchProtection when main protection is toggled off and saved", async () => {
+    const user = userEvent.setup();
+    mockGetBranchProtection.mockResolvedValueOnce({
+      branch_name: "main",
+      is_protected: true,
+      policy: {
+        require_test_pass: false,
+        allow_direct_commit: false,
+        allow_force_bypass: true,
+        prevent_deletion: true,
+      },
+    });
+    mockRemoveBranchProtection.mockResolvedValueOnce({
+      branch_name: "main",
+      is_protected: false,
+      policy: null,
+    });
+    const onUpdated = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <BranchProtectionModal
+        isOpen={true}
+        onClose={onClose}
+        serverId="srv-1"
+        branch={mockMainBranch}
+        onProtectionUpdated={onUpdated}
+      />
+    );
+    await waitFor(() => {
+      expect(screen.getByLabelText("Protect main")).toBeChecked();
+    });
+    await user.click(screen.getByLabelText("Protect main"));
+    await user.click(screen.getByRole("button", { name: /Disable Protection/i }));
+    await waitFor(() => {
+      expect(mockRemoveBranchProtection).toHaveBeenCalledWith("srv-1", "main");
+      expect(onUpdated).toHaveBeenCalled();
+      expect(onClose).toHaveBeenCalled();
+    });
   });
 
   it("calls setBranchProtection when saving updated policy on non-main branch", async () => {

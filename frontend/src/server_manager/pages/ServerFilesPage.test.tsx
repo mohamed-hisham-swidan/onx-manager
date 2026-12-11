@@ -94,6 +94,7 @@ function renderPage(
     setBranch: (b: string) => void;
     gitBacked: boolean;
     serverMode?: "simple" | "advanced";
+    isMainProtected?: boolean;
   },
 ) {
   const qc = new QueryClient({
@@ -473,7 +474,12 @@ describe("ServerFilesPage", () => {
   });
 
   it("enforces readOnly on main branch and non-main Live State (hiding RCON & Save)", async () => {
-    const { unmount } = renderPage("srv-1", ["/servers/srv-1/files?file=server.properties&branch=main"]);
+    const { unmount } = renderPage("srv-1", ["/servers/srv-1/files?file=server.properties&branch=main"], {
+      branch: "main",
+      setBranch: vi.fn(),
+      gitBacked: true,
+      isMainProtected: true,
+    });
     const textarea = await screen.findByRole("textbox");
     expect(textarea).toHaveAttribute("readonly");
     expect(screen.getByTestId("editor-readonly-pill")).toBeInTheDocument();
@@ -489,6 +495,18 @@ describe("ServerFilesPage", () => {
     expect(liveTextarea).toHaveAttribute("readonly");
     expect(screen.queryByLabelText("RCON Reload Command")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Save Live State" })).not.toBeInTheDocument();
+  });
+
+  it("allows editing on main branch view when main is not protected", async () => {
+    renderPage("srv-1", ["/servers/srv-1/files?file=server.properties&branch=main"], {
+      branch: "main",
+      setBranch: vi.fn(),
+      gitBacked: true,
+      isMainProtected: false,
+    });
+    const textarea = await screen.findByRole("textbox");
+    expect(textarea).not.toHaveAttribute("readonly");
+    expect(screen.queryByTestId("editor-readonly-pill")).not.toBeInTheDocument();
   });
 
   it("Live State view supports search filtering, formatBytes, parent '..' row, and skips standard readServerFileContent", async () => {
@@ -767,7 +785,7 @@ describe("ServerFilesPage", () => {
     const { unmount } = renderPage(
       "srv-1",
       ["/servers/srv-1/files?branch=main"],
-      { branch: "main", setBranch: vi.fn(), gitBacked: true },
+      { branch: "main", setBranch: vi.fn(), gitBacked: true, isMainProtected: true },
     );
     expect(await screen.findByText("server.properties")).toBeInTheDocument();
     const dropzoneMain = screen.getByTestId("files-dropzone");

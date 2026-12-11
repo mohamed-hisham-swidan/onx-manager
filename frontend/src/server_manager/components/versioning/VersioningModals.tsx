@@ -195,11 +195,10 @@ export function CreateCommitModal({
   onClose,
   isPending = false,
 }: CreateCommitModalProps) {
-  const isMainBranch = selectedBranch === "main";
+  const isBranchProtected = currentBranchObj?.is_protected === true;
   const isArchived = currentBranchObj?.status === "archived";
   const submitDisabled =
     isPending ||
-    isMainBranch ||
     isArchived ||
     !message.trim() ||
     (isDirectCommitBlocked &&
@@ -241,13 +240,13 @@ export function CreateCommitModal({
       }
     >
       <div className="space-y-4">
-        {isMainBranch && (
+        {isBranchProtected && isDirectCommitBlocked && (
           <div className="flex items-start gap-2 rounded-lg border border-status-warning-border bg-status-warning-bg p-3 text-xs text-status-warning">
             <Icon name="alert" size={14} className="mt-0.5 shrink-0" />
             <span>
-              Direct commits to <code className="font-mono font-semibold">main</code>{" "}
-              are blocked to protect production. Save snapshots on a working branch and merge into{" "}
-              <code className="font-mono font-semibold">main</code> instead.
+              Direct commits to{" "}
+              <code className="font-mono font-semibold">{selectedBranch}</code> are blocked by
+              its protection policy. Save snapshots on a working branch and merge instead.
             </span>
           </div>
         )}
@@ -261,7 +260,7 @@ export function CreateCommitModal({
           </div>
         )}
 
-        {!isMainBranch && isDirectCommitBlocked && (
+        {isDirectCommitBlocked && (
           <div className="p-3 bg-status-warning-bg border border-status-warning/40 rounded-lg text-xs space-y-2">
             <div className="flex items-center gap-1.5 font-semibold text-status-warning">
               <Icon name="alert" size={14} />
@@ -322,7 +321,7 @@ export function CreateCommitModal({
             value={message}
             onChange={(e) => onMessageChange(e.target.value)}
             placeholder="e.g. Pre-WorldEdit update snapshot"
-            disabled={isPending || isArchived || isMainBranch}
+            disabled={isPending || isArchived}
             className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-primary disabled:opacity-50"
           />
         </div>
@@ -334,6 +333,11 @@ export function CreateCommitModal({
 // ==========================================
 // 4. Deploy / Restore to Live Confirmation Modal
 // ==========================================
+export interface DeployLiveOptions {
+  applyToLive: boolean;
+  startAfterApply: boolean;
+}
+
 export interface DeployLiveModalProps {
   serverId: string;
   isOpen: boolean;
@@ -341,11 +345,12 @@ export interface DeployLiveModalProps {
   mainHeadSha?: string | null;
   isPending?: boolean;
   serverRunning?: boolean;
-  initialTestBoot?: boolean;
+  initialBootCheck?: boolean;
   onConfirm: (
     selection: EditSelection,
     targetCommitSha: string,
     runHealthGate: boolean,
+    options: DeployLiveOptions,
   ) => Promise<void> | void;
   onClose: () => void;
 }
@@ -357,12 +362,17 @@ export function DeployLiveModal({
   mainHeadSha,
   isPending = false,
   serverRunning = false,
-  initialTestBoot = false,
+  initialBootCheck = false,
   onConfirm,
   onClose,
 }: DeployLiveModalProps) {
   const review = useEditPreview(serverId, "deploy", isOpen, targetCommit?.id);
-  const [runHealthGate, setRunHealthGate] = useState(false);
+  const isRestore = Boolean(targetCommit);
+  const [runHealthGate, setRunHealthGate] = useState(initialBootCheck);
+  const [restartChecked, setRestartChecked] = useState(
+    () => !isRestore && serverRunning,
+  );
+  const [startChecked, setStartChecked] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const openKey = `${serverId}:${isOpen ? "open" : "closed"}:${targetCommit?.id ?? "main"}`;
   const [prevOpenKey, setPrevOpenKey] = useState(openKey);
@@ -371,29 +381,46 @@ export function DeployLiveModal({
     if (isOpen) {
       review.reset();
       setError(null);
-      setRunHealthGate(initialTestBoot);
+      setRunHealthGate(initialBootCheck);
+      setRestartChecked(!isRestore && serverRunning);
+      setStartChecked(false);
     }
   }
 
-  const isRestore = Boolean(targetCommit);
   const displaySha = targetCommit?.id ?? mainHeadSha ?? null;
   const unresolvedConflicts = (review.preview?.entries ?? []).filter(
     (entry) => entry.action === "conflict" && !review.choices[entry.path],
   );
-  const deployDisabledReason = serverRunning
-    ? "Stop the server first to apply changes."
-    : unresolvedConflicts.length > 0
+  const deployDisabledReason =
+    unresolvedConflicts.length > 0
       ? `Resolve ${unresolvedConflicts.length} file conflict${unresolvedConflicts.length === 1 ? "" : "s"} above (or click 'Use merged files for all') to continue.`
       : !review.preview && !review.error
         ? "Checking changes before deploying…"
         : null;
-  const confirmDisabled = isPending || serverRunning || !review.selection;
+  const confirmDisabled = isPending || !review.selection;
 
   const handleConfirm = async () => {
     if (!review.selection || !review.preview?.saved_sha) return;
     setError(null);
+    let applyToLive = true;
+    let startAfterApply = false;
+    if (serverRunning) {
+      if (isRestore) {
+        applyToLive = restartChecked;
+        startAfterApply = restartChecked;
+      } else {
+        applyToLive = true;
+        startAfterApply = restartChecked;
+      }
+    } else {
+      applyToLive = true;
+      startAfterApply = startChecked;
+    }
     try {
-      await onConfirm(review.selection, review.preview.saved_sha, runHealthGate);
+      await onConfirm(review.selection, review.preview.saved_sha, runHealthGate, {
+        applyToLive,
+        startAfterApply,
+      });
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Deployment failed.");
     }
@@ -438,10 +465,10 @@ export function DeployLiveModal({
               {isPending
                 ? isRestore
                   ? "Restoring..."
-                  : "Deploying..."
+                  : "Applying..."
                 : isRestore
-                  ? "Restore to Live"
-                  : "Deploy to Live"}
+                  ? "Restore"
+                  : "Apply"}
             </button>
           </div>
         </div>
@@ -463,6 +490,42 @@ export function DeployLiveModal({
             : "Applies merged changes from main to the live server with automatic backup protection. Worlds and player data are preserved."}
         </p>
 
+        {serverRunning ? (
+          <label
+            htmlFor="deploy-restart"
+            data-testid="deploy-restart-row"
+            className="flex items-center gap-2.5 rounded-lg border border-border-default bg-surface-page px-3 py-2 cursor-pointer"
+          >
+            <input
+              id="deploy-restart"
+              data-testid="deploy-restart"
+              type="checkbox"
+              checked={restartChecked}
+              onChange={(e) => setRestartChecked(e.target.checked)}
+              disabled={isPending}
+              className="h-3.5 w-3.5 rounded border-border-default accent-accent-primary cursor-pointer"
+            />
+            <span className="text-xs font-medium text-text-primary">Restart</span>
+          </label>
+        ) : (
+          <label
+            htmlFor="deploy-start"
+            data-testid="deploy-start-row"
+            className="flex items-center gap-2.5 rounded-lg border border-border-default bg-surface-page px-3 py-2 cursor-pointer"
+          >
+            <input
+              id="deploy-start"
+              data-testid="deploy-start"
+              type="checkbox"
+              checked={startChecked}
+              onChange={(e) => setStartChecked(e.target.checked)}
+              disabled={isPending}
+              className="h-3.5 w-3.5 rounded border-border-default accent-accent-primary cursor-pointer"
+            />
+            <span className="text-xs font-medium text-text-primary">Start</span>
+          </label>
+        )}
+
         <label
           htmlFor="deploy-run-health-gate"
           data-testid="deploy-run-health-gate-row"
@@ -477,12 +540,10 @@ export function DeployLiveModal({
             disabled={isPending}
             className="h-3.5 w-3.5 rounded border-border-default accent-accent-primary cursor-pointer"
           />
-          <span className="text-xs font-medium text-text-primary">
-            Test-boot after applying
-          </span>
+          <span className="text-xs font-medium text-text-primary">Boot check</span>
         </label>
 
-        <EditPreviewReview review={review} disabled={isPending} />
+        <EditPreviewReview review={review} disabled={isPending} isRestore={isRestore} />
       </div>
     </Modal>
   );
@@ -515,7 +576,7 @@ interface MergeBranchModalProps {
   onSourceBranchDeleted?: (branchName: string) => void;
   onDeployMain?: () => void;
   onApplyAndRestart?: () => void;
-  onTestBootBranch?: (branch: string) => void;
+  onBootCheckBranch?: (branch: string) => void;
   onClose: () => void;
 }
 
@@ -530,7 +591,7 @@ export function MergeBranchModal({
   onSourceBranchDeleted,
   onDeployMain,
   onApplyAndRestart,
-  onTestBootBranch,
+  onBootCheckBranch,
   onClose,
 }: MergeBranchModalProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
@@ -1035,7 +1096,7 @@ export function MergeBranchModal({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer shadow-xs"
                   >
                     <Icon name="upload" size={13} />
-                    Apply Changes
+                    Apply
                   </button>
                 )}
                 {completedTargetBranch === "main" && completedLiveSync === null && onDeployMain && (
@@ -1048,7 +1109,7 @@ export function MergeBranchModal({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer shadow-xs"
                   >
                     <Icon name="upload" size={13} />
-                    Deploy main to Live Now
+                    Apply
                   </button>
                 )}
               </>
@@ -1198,9 +1259,9 @@ export function MergeBranchModal({
             </div>
           </div>
 
-          {targetBranch === "main" && sourceBranch && !isUpToDate && onTestBootBranch && (
+          {targetBranch === "main" && sourceBranch && !isUpToDate && onBootCheckBranch && (
             <div
-              data-testid="merge-test-boot-row"
+              data-testid="merge-boot-check-row"
               className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface-page p-3 text-xs"
             >
               <div className="min-w-0">
@@ -1216,11 +1277,11 @@ export function MergeBranchModal({
               <button
                 type="button"
                 disabled={pending}
-                onClick={() => onTestBootBranch(sourceBranch)}
+                onClick={() => onBootCheckBranch(sourceBranch)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50 cursor-pointer shrink-0"
               >
                 <Icon name="play" size={12} />
-                Test-boot this branch first
+                Boot check
               </button>
             </div>
           )}

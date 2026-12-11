@@ -271,6 +271,7 @@ describe("ServerVersioningPage", () => {
     });
     mockApi.getRefreshState.mockResolvedValue({
       server_id: "srv-vers-1",
+      live_commit_sha: "c-111222333",
       active_journal: null,
       latest_journal: {
         journal_id: "j1",
@@ -459,23 +460,47 @@ describe("ServerVersioningPage", () => {
       await screen.findByTestId("versioning-readonly-badge"),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "New Branch" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Deploy main to Live" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Apply" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Merge to main" })).not.toBeInTheDocument();
   });
 
   it("deploys main to live with until_confirm default and supports Undo Last Deploy", async () => {
     const user = userEvent.setup();
+    mockApi.getRefreshState.mockResolvedValue({
+      server_id: "srv-vers-1",
+      live_commit_sha: "c-000111222",
+      active_journal: null,
+      latest_journal: {
+        journal_id: "j1",
+        server_id: "srv-vers-1",
+        phase: "COMPLETED",
+        terminal: true,
+        target_main_sha: "c-000111222",
+        previous_main_sha: "c-999000111",
+        class_c_snapshot_id: "snap0",
+        previous_dir: "/tmp/prev0",
+        retention_policy: "until_confirm",
+        retain_until: null,
+        rollback_reason: null,
+        error_detail: null,
+        created_at: "2026-09-14T09:00:00Z",
+        updated_at: "2026-09-14T09:01:00Z",
+      },
+      can_confirm_upgrade: true,
+      can_rollback: true,
+      previous_tree_retention: "until_confirm",
+    });
     renderPage();
 
-    await user.click(await screen.findByRole("button", { name: "Deploy main to Live" }));
+    await user.click(await screen.findByRole("button", { name: "Apply" }));
     const deployDialog = await screen.findByRole("dialog", {
       name: "Deploy main to Live Server",
     });
     const hgCheckbox = within(deployDialog).getByLabelText(
-      /Test-boot after applying/i,
+      /Boot check/i,
     );
     expect(hgCheckbox).not.toBeChecked();
-    await user.click(within(deployDialog).getByRole("button", { name: "Deploy to Live" }));
+    await user.click(within(deployDialog).getByRole("button", { name: "Apply" }));
 
     await waitFor(() => {
       expect(mockApi.refreshServer).toHaveBeenCalledWith("srv-vers-1", {
@@ -491,7 +516,7 @@ describe("ServerVersioningPage", () => {
       name: "Undo Last Live Deployment?",
     });
     const undoHgCheckbox = within(undoDialog).getByLabelText(
-      /Test-boot after undoing/i,
+      /Boot check/i,
     );
     expect(undoHgCheckbox).not.toBeChecked();
     await user.click(within(undoDialog).getByRole("button", { name: "Undo Last Deploy" }));
@@ -514,7 +539,7 @@ describe("ServerVersioningPage", () => {
       name: "Undo Last Live Deployment?",
     });
     const undoHgCheckbox = within(undoDialog).getByLabelText(
-      /Test-boot after undoing/i,
+      /Boot check/i,
     );
     await user.click(undoHgCheckbox);
     expect(undoHgCheckbox).toBeChecked();
@@ -530,7 +555,7 @@ describe("ServerVersioningPage", () => {
     });
   });
 
-  it("shows all commits on a non-main 'test' branch and keeps the Restore test-boot checkbox visible and unchecked", async () => {
+  it("shows all commits on a non-main 'test' branch and keeps the Restore boot check checkbox visible and unchecked", async () => {
     const user = userEvent.setup();
     renderPage("/servers/srv-vers-1/versioning?tab=snapshots", {
       initialBranch: "test",
@@ -545,14 +570,14 @@ describe("ServerVersioningPage", () => {
 
     // Restore to Live on non-live ancestor commit passes target_main_sha + until_confirm + run_health_gate: false
     await user.click(screen.getByRole("button", { name: "Merged ancestor commit" }));
-    await user.click(screen.getByRole("button", { name: "Restore to Live" }));
+    await user.click(screen.getByRole("button", { name: "Restore" }));
     const restoreDialog = await screen.findByRole("dialog", {
       name: "Restore Snapshot to Live Server",
     });
     expect(
-      within(restoreDialog).getByLabelText(/Test-boot after applying/i),
+      within(restoreDialog).getByLabelText(/Boot check/i),
     ).not.toBeChecked();
-    const restoreBtn = within(restoreDialog).getByRole("button", { name: "Restore to Live" });
+    const restoreBtn = within(restoreDialog).getByRole("button", { name: "Restore" });
     await waitFor(() => expect(restoreBtn).not.toBeDisabled());
     await user.click(restoreBtn);
 
@@ -568,7 +593,7 @@ describe("ServerVersioningPage", () => {
     expect(screen.queryByTestId("console-route")).not.toBeInTheDocument();
   });
 
-  it("replaces Test in Sandbox with Create Branch Here and submits from_commit", async () => {
+  it("replaces Test in Sandbox with Branch Here and submits from_commit", async () => {
     const user = userEvent.setup();
     renderPage("/servers/srv-vers-1/versioning?tab=snapshots", {
       initialBranch: "feat-trial",
@@ -576,7 +601,7 @@ describe("ServerVersioningPage", () => {
 
     await user.click(await screen.findByRole("button", { name: "Initial baseline configuration" }));
     const createBranchBtns = await screen.findAllByRole("button", {
-      name: "Create Branch Here",
+      name: "Branch Here",
     });
     expect(createBranchBtns.length).toBeGreaterThan(0);
     expect(
@@ -635,7 +660,7 @@ describe("ServerVersioningPage", () => {
     // Second attempt: success -> offers Deploy main to Live Now
     await user.click(within(dialog).getByRole("button", { name: "Merge Branch" }));
     expect(
-      await within(dialog).findByRole("button", { name: "Deploy main to Live Now" }),
+      await within(dialog).findByRole("button", { name: "Apply" }),
     ).toBeInTheDocument();
   });
 
@@ -652,7 +677,7 @@ describe("ServerVersioningPage", () => {
 
       await user.click(within(dialog).getByRole("button", { name: "Merge Branch" }));
       expect(
-        await within(dialog).findByRole("button", { name: "Deploy main to Live Now" }),
+        await within(dialog).findByRole("button", { name: "Apply" }),
       ).toBeInTheDocument();
 
       await waitFor(() => {
@@ -705,7 +730,7 @@ describe("ServerVersioningPage", () => {
       within(deployDialog).queryByText("Stop the server first to apply changes."),
     ).not.toBeInTheDocument();
 
-    await user.click(within(deployDialog).getByRole("button", { name: "Deploy to Live" }));
+    await user.click(within(deployDialog).getByRole("button", { name: "Apply" }));
     await waitFor(() => {
       expect(mockApi.refreshServer).toHaveBeenCalledWith(
         "srv-vers-1",
@@ -985,10 +1010,10 @@ describe("ServerVersioningPage", () => {
       expect(mockApi.diffCommits).toHaveBeenCalledWith("srv-vers-1", "c-000111222", "c-111222333")
     );
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Create Branch Here" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Branch Here" })).toBeVisible();
     await user.click(snapshot);
     expect(snapshot).toHaveAttribute("aria-expanded", "false");
-    expect(screen.queryByRole("button", { name: "Create Branch Here" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Branch Here" })).not.toBeInTheDocument();
   });
 
   it("renders an error banner (never green success) when a synchronous restore rolls back", async () => {
@@ -1006,11 +1031,11 @@ describe("ServerVersioningPage", () => {
     expect(await screen.findByText("Merged ancestor commit")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Merged ancestor commit" }));
-    await user.click(screen.getByRole("button", { name: "Restore to Live" }));
+    await user.click(screen.getByRole("button", { name: "Restore" }));
     const restoreDialog = await screen.findByRole("dialog", {
       name: "Restore Snapshot to Live Server",
     });
-    const restoreBtn = within(restoreDialog).getByRole("button", { name: "Restore to Live" });
+    const restoreBtn = within(restoreDialog).getByRole("button", { name: "Restore" });
     await waitFor(() => expect(restoreBtn).not.toBeDisabled());
     await user.click(restoreBtn);
 
@@ -1038,14 +1063,14 @@ describe("ServerVersioningPage", () => {
 
     expect(await screen.findByText("Merged ancestor commit")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Merged ancestor commit" }));
-    await user.click(screen.getByRole("button", { name: "Restore to Live" }));
+    await user.click(screen.getByRole("button", { name: "Restore" }));
     const restoreDialog = await screen.findByRole("dialog", {
       name: "Restore Snapshot to Live Server",
     });
     await user.click(
-      within(restoreDialog).getByLabelText(/Test-boot after applying/i),
+      within(restoreDialog).getByLabelText(/Boot check/i),
     );
-    const restoreBtn = within(restoreDialog).getByRole("button", { name: "Restore to Live" });
+    const restoreBtn = within(restoreDialog).getByRole("button", { name: "Restore" });
     await waitFor(() => expect(restoreBtn).not.toBeDisabled());
     await user.click(restoreBtn);
 
@@ -1104,5 +1129,70 @@ describe("ServerVersioningPage", () => {
 
     expect(await screen.findByTestId("console-route")).toBeInTheDocument();
     expect(useOperationStore.getState().activeDetailsId).toBeNull();
+  });
+
+  it("shows the Protected pill only when main is really protected and Up to date when synced", async () => {
+    renderPage();
+    const card = await screen.findByTestId("production-branch-card");
+    expect(card).toHaveTextContent("Protected");
+    expect(
+      screen.getByRole("button", { name: "Up to date" }),
+    ).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Apply" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Manage All Branches/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("hides the Protected pill and offers Save Snapshot on unprotected main", async () => {
+    mockApi.getServerBranches.mockResolvedValue(
+      mockBranches.map((b) =>
+        b.name === "main" ? { ...b, is_protected: false } : b,
+      ),
+    );
+    renderPage();
+    const card = await screen.findByTestId("production-branch-card");
+    expect(card).not.toHaveTextContent("Protected");
+    expect(
+      await screen.findByRole("button", { name: "Save Snapshot (main)" }),
+    ).toBeInTheDocument();
+  });
+
+  it("routes ?openVault=true deep links to the Sync & Vault tab", async () => {
+    renderPage("/servers/srv-vers-1/versioning?openVault=true");
+    expect(
+      await screen.findByTestId("sync-and-vault-tab"),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("vault-section")).toBeInTheDocument();
+  });
+
+  it("unpins a pinned vault snapshot via unpinOnly", async () => {
+    const user = userEvent.setup();
+    mockApi.listClassCSnapshots.mockResolvedValue([
+      {
+        snapshot_id: "snap-pinned-1",
+        server_id: "srv-vers-1",
+        created_at: "2026-09-14T10:00:00Z",
+        manifest_sha256: "abcd1234",
+        pinned: true,
+        entry_count: 1,
+        archive_size_bytes: 2048,
+      },
+    ]);
+    mockApi.deleteClassCSnapshot.mockResolvedValue({
+      status: "ok",
+      server_id: "srv-vers-1",
+      snapshot_id: "snap-pinned-1",
+    });
+    renderPage("/servers/srv-vers-1/versioning?tab=sync");
+    const unpin = await screen.findByRole("button", { name: "Unpin" });
+    await user.click(unpin);
+    await waitFor(() => {
+      expect(mockApi.deleteClassCSnapshot).toHaveBeenCalledWith(
+        "srv-vers-1",
+        "snap-pinned-1",
+        { unpinOnly: true },
+      );
+    });
   });
 });

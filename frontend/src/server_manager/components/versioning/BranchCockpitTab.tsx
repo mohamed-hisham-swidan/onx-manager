@@ -68,7 +68,6 @@ export function BranchCockpitTab({
   branchRuntime,
   liveChangesCount,
   liveSha,
-  deploymentKnown,
   githubStatus,
   dataTemplates,
   hasPendingSettings,
@@ -159,10 +158,12 @@ export function BranchCockpitTab({
                 <span className="rounded-full border border-accent-primary/30 bg-accent-primary/10 px-2 py-0.5 text-[11px] font-semibold text-accent-primary">
                   Production
                 </span>
-                <span className="inline-flex items-center gap-1 rounded-full border border-status-success-border bg-status-success-bg px-2 py-0.5 text-[11px] font-semibold text-status-success">
-                  <Icon name="lock" size={10} />
-                  Protected
-                </span>
+                {mainBranch.is_protected === true && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-status-success-border bg-status-success-bg px-2 py-0.5 text-[11px] font-semibold text-status-success">
+                    <Icon name="lock" size={10} />
+                    Protected
+                  </span>
+                )}
                 {mainHeadSha && (
                   <span className="rounded-md border border-border-default bg-surface-page px-2 py-0.5 font-mono text-[11px] text-text-secondary">
                     HEAD {mainHeadSha.slice(0, 8)}
@@ -198,7 +199,7 @@ export function BranchCockpitTab({
                 {liveSha ? (
                   <span>Live: <code className="font-mono text-text-primary">{liveSha.slice(0, 8)}</code></span>
                 ) : (
-                  <span>{deploymentKnown ? "No deployment recorded" : "Deployment status unavailable"}</span>
+                  <span>Not deployed</span>
                 )}
                 {mainHasUndeployed && (
                   <span className="font-medium text-status-warning">Saved changes are ready to deploy.</span>
@@ -207,16 +208,38 @@ export function BranchCockpitTab({
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              {canEdit && (
-                <button
-                  type="button"
-                  onClick={onDeployMainToLive}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover shadow-xs transition-colors cursor-pointer"
-                >
-                  <Icon name="upload" size={13} />
-                  Deploy main to Live
-                </button>
-              )}
+              {canEdit &&
+                (mainHeadSha && liveSha && mainHeadSha === liveSha ? (
+                  <button
+                    type="button"
+                    disabled
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-semibold text-text-muted opacity-60 cursor-not-allowed"
+                  >
+                    Up to date
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onDeployMainToLive}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover shadow-xs transition-colors cursor-pointer"
+                  >
+                    <Icon name="upload" size={13} />
+                    Apply
+                  </button>
+                ))}
+              {canEdit &&
+                mainBranch.is_protected !== true &&
+                selectedBranch === "main" &&
+                liveChangesCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenSnapshotModal("main")}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
+                  >
+                    <Icon name="check" size={13} />
+                    Save Snapshot
+                  </button>
+                )}
               {canEdit && (
                 <button
                   type="button"

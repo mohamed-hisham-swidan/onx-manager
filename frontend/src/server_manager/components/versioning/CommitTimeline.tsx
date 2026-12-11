@@ -14,6 +14,7 @@ interface CommitTimelineProps {
   tags: ServerTag[];
   selectedBranch: string;
   unmergedCommitsCount?: number;
+  headCommitId?: string | null;
   liveCommitSha?: string | null;
   canEdit?: boolean;
   isLoading: boolean;
@@ -28,6 +29,7 @@ export function CommitTimeline({
   tags,
   selectedBranch,
   unmergedCommitsCount,
+  headCommitId: headCommitIdProp,
   liveCommitSha,
   canEdit = true,
   isLoading,
@@ -35,7 +37,7 @@ export function CommitTimeline({
   onRestoreToLive,
   onCreateBranchFromCommit,
 }: CommitTimelineProps) {
-  const headCommitId = commits[0]?.id ?? null;
+  const headCommitId = headCommitIdProp ?? commits[0]?.id ?? null;
   const [expandedCommit, setExpandedCommit] = useState<string | null>(null);
 
   return (
@@ -81,7 +83,9 @@ export function CommitTimeline({
                     : [];
             const primaryParentId = parentIds[0] ?? null;
             const isMerge = parentIds.length > 1;
-            const isHead = index === 0;
+            const isHead = headCommitIdProp
+              ? commit.id === headCommitIdProp
+              : index === 0;
             const isLive = Boolean(liveCommitSha && commit.id === liveCommitSha);
             const serverTypeLabel = formatServerTypeLabel(
               commit.manifest?.server_type,
@@ -166,6 +170,21 @@ export function CommitTimeline({
                       </span>
                     )}
 
+                    {commit.source_branch && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-surface-elevated text-text-secondary border border-border-subtle">
+                        from {commit.source_branch}
+                      </span>
+                    )}
+
+                    {commit.restored_from_sha && (
+                      <span
+                        title={`Restored from ${commit.restored_from_sha.slice(0, 8)}`}
+                        className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-surface-elevated text-text-secondary border border-border-subtle"
+                      >
+                        Restored
+                      </span>
+                    )}
+
                     {commitTags.map((tag) => (
                       <span
                         key={tag.name}
@@ -230,7 +249,7 @@ export function CommitTimeline({
                         className="inline-flex items-center gap-1.5 rounded-lg border border-accent-primary/40 bg-accent-primary/10 px-2.5 py-1 text-xs font-semibold text-accent-primary hover:bg-accent-primary/20 transition-colors cursor-pointer"
                       >
                         <Icon name="restart" size={12} />
-                        <span>Restore to Live</span>
+                        <span>Restore</span>
                       </button>
                     )}
 
@@ -242,7 +261,7 @@ export function CommitTimeline({
                         className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
                       >
                         <Icon name="version-branch" size={12} />
-                        <span>Create Branch Here</span>
+                        <span>Branch Here</span>
                       </button>
                     )}
 
