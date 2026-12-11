@@ -23,6 +23,7 @@ import {
 import { EmptyState, ErrorState, Skeleton } from "@/components/ui/States";
 import { Icon } from "@/components/ui/Icon";
 import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
+import { useWSStore } from "@/stores/wsStore";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import { toast } from "@/stores/toastStore";
@@ -48,6 +49,7 @@ export function DashboardPage() {
   const { data: hostBudget, refetch: refetchHostBudget } = useHostResources();
   const { isLocal, showFullControls } = useDeploymentProfile();
   const permissions = useFleetPermissions();
+  const isWsConnected = useWSStore((s) => s.connected);
 
   const startServer = useStartServer();
   const stopServer = useStopServer();
@@ -90,7 +92,7 @@ export function DashboardPage() {
     queryKey: queryKeys.health.daemon(),
     queryFn: () => api.health(),
     enabled: canFetchHealth,
-    refetchInterval: 15_000,
+    refetchInterval: isWsConnected ? 60_000 : 15_000,
     staleTime: 10_000,
     retry: false,
   });
@@ -111,7 +113,7 @@ export function DashboardPage() {
     queryKey: queryKeys.health.dashboard(),
     queryFn: () => api.getHealthDashboard(),
     enabled: canFetchHealthDashboard,
-    refetchInterval: 15_000,
+    refetchInterval: isWsConnected ? 60_000 : 15_000,
     staleTime: 10_000,
     retry: false,
   });
@@ -299,7 +301,7 @@ export function DashboardPage() {
   }
 
   return (
-    <div className="@container mx-auto w-full max-w-[1600px] space-y-5 px-4 py-5 sm:px-6 sm:py-6 lg:px-8">
+    <div className="@container w-full space-y-5">
       <DashboardHeader
         isLocal={isLocal}
         showFullControls={showFullControls}
@@ -327,11 +329,11 @@ export function DashboardPage() {
 
       {isLoading ? (
         <div className="space-y-5">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          <div className="grid grid-cols-1 gap-4 @[640px]:grid-cols-2 @[1120px]:grid-cols-4">
             {Array.from({ length: 4 }).map((_, i) => (
               <div
                 key={i}
-                className="h-[140px] rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3"
+                className="h-full min-h-[168px] rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3"
               >
                 <div className="flex items-center justify-between">
                   <Skeleton className="h-3 w-24" />

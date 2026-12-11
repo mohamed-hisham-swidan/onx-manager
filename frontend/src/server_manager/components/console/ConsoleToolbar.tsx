@@ -280,23 +280,14 @@ export function ConsoleToolbar({
             <div
               data-testid="console-tps-badge"
               className="flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-terminal-bg border border-terminal-border font-mono text-[11px]"
-              title={
-                liveTps != null
-                  ? `Server Tick Rate: ${liveTps.toFixed(1)} / 20.0 TPS`
-                  : "TPS unknown"
-              }
+              title={liveTps != null ? `Server TPS: ${liveTps.toFixed(1)} TPS` : "Server TPS unknown"}
             >
               <span className="text-terminal-muted font-sans font-semibold text-[10px] uppercase tracking-wider">
                 TPS
               </span>
               <span className={`font-bold ${tpsColorClass}`}>
-                {liveTps != null ? liveTps.toFixed(1) : "—"}
+                {liveTps != null ? `${liveTps.toFixed(1)} TPS` : "— TPS"}
               </span>
-              {liveTps != null && (
-                <span className="text-[10px] text-terminal-muted">
-                  ({Math.min(100, Math.round((liveTps / 20) * 100))}%)
-                </span>
-              )}
             </div>
           )}
 

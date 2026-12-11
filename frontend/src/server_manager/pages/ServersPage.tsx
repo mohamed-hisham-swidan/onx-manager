@@ -367,7 +367,7 @@ export function ServersPage() {
   };
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+    <div className="w-full space-y-6">
       <PageHeader
         title="Servers"
         description={

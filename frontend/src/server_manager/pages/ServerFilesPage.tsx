@@ -442,14 +442,14 @@ export function ServerFilesPage() {
         <div
           ref={splitContainerRef}
           data-testid="files-split-workspace"
-          className={`flex flex-col lg:flex-row gap-4 lg:gap-0 min-w-0 min-h-0 h-[clamp(440px,calc(100dvh-16.5rem),680px)] ${
+          className={`flex flex-col @[1024px]:flex-row gap-4 @[1024px]:gap-0 min-w-0 min-h-0 h-[clamp(440px,calc(100dvh-16.5rem),680px)] ${
             isResizingSplit ? "select-none" : ""
           }`}
         >
           <div
             data-testid="files-split-left-pane"
             style={{ width: `${c.splitRatio}%` }}
-            className="flex flex-col min-h-0 min-w-0 max-lg:!w-full lg:shrink-0 overflow-hidden rounded-xl border border-border-subtle bg-surface-card shadow-xs"
+            className="flex flex-col min-h-0 min-w-0 @max-[1023px]:!w-full @[1024px]:min-w-[400px] @[1024px]:shrink-0 overflow-hidden rounded-xl border border-border-subtle bg-surface-card shadow-xs"
           >
             {renderLeftPaneContent(true)}
           </div>
@@ -480,7 +480,7 @@ export function ServerFilesPage() {
                 c.resetSplitRatio();
               }
             }}
-            className="hidden lg:flex w-3 -mx-0.5 cursor-col-resize select-none items-center justify-center group shrink-0 focus-visible:outline-hidden"
+            className="hidden @[1024px]:flex w-3 -mx-0.5 cursor-col-resize select-none items-center justify-center group shrink-0 focus-visible:outline-hidden"
           >
             <div
               className={`w-1 h-10 rounded-full transition-colors ${

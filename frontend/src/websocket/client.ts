@@ -380,14 +380,10 @@ export class WSClient {
   private _scheduleReconnect(): void {
     if (this._destroyed) return;
     if (!this._config.autoReconnect) return;
-    const maxRetries = this._config.maxRetries ?? DEFAULT_MAX_RETRIES;
-    if (this._retryCount >= maxRetries) {
-      this._onError?.(new Error(`Max reconnection attempts reached (${maxRetries})`));
-      return;
-    }
 
     const delay = Math.min(
-      (this._config.baseDelay ?? DEFAULT_BASE_DELAY) * Math.pow(2, this._retryCount),
+      (this._config.baseDelay ?? DEFAULT_BASE_DELAY) *
+        Math.pow(2, Math.min(this._retryCount, 16)),
       this._config.maxDelay ?? DEFAULT_MAX_DELAY,
     );
     this._retryCount++;

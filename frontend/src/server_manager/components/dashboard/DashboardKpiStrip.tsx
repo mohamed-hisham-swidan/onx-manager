@@ -132,11 +132,11 @@ export function DashboardKpiStrip({
       : (healthDashboard?.warning ?? 0) + (healthDashboard?.critical ?? 0);
 
   return (
-    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+    <div className="grid grid-cols-1 gap-4 @[640px]:grid-cols-2 @[1120px]:grid-cols-4">
       {/* Card 1: Fleet & Players */}
       <section
         aria-label="Fleet and Players"
-        className="flex flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0 overflow-hidden"
+        className="flex h-full flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0 overflow-hidden"
       >
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-text-secondary truncate">
@@ -167,13 +167,13 @@ export function DashboardKpiStrip({
         <div className="h-2 w-full overflow-hidden rounded-full bg-surface-muted flex">
           {onlinePct > 0 && (
             <div
-              className="h-full bg-status-success transition-all duration-300"
+              className="h-full bg-status-success transition-[width] duration-300"
               style={{ width: `${onlinePct}%` }}
             />
           )}
           {attentionPct > 0 && (
             <div
-              className="h-full bg-status-danger transition-all duration-300"
+              className="h-full bg-status-danger transition-[width] duration-300"
               style={{ width: `${attentionPct}%` }}
             />
           )}
@@ -207,7 +207,7 @@ export function DashboardKpiStrip({
 
       <section
         aria-label="CPU & TPS"
-        className="flex min-w-0 flex-col justify-between gap-2.5 rounded-xl border border-border-subtle bg-surface-card p-4"
+        className="flex h-full min-w-0 flex-col justify-between gap-2.5 rounded-xl border border-border-subtle bg-surface-card p-4"
       >
         <h2 className="text-xs font-semibold text-text-secondary">CPU &amp; TPS</h2>
 
@@ -221,7 +221,9 @@ export function DashboardKpiStrip({
           <div className="min-w-0 pl-3">
             <dt className="text-xs text-text-muted">ONX Servers CPU</dt>
             <dd className="font-mono text-xl font-semibold tracking-tight text-text-primary tabular-nums">
-              {hasRunningServers ? `${telemetry.cpuPercent.toFixed(1)}%` : "Idle"}
+              {hasRunningServers
+                ? `${Math.min(100, Math.max(0, telemetry.cpuPercent)).toFixed(1)}%`
+                : "Idle"}
             </dd>
           </div>
         </dl>
@@ -232,7 +234,7 @@ export function DashboardKpiStrip({
         />
 
         <dl className="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <dt className="text-text-muted">ONX Servers tickrate</dt>
+          <dt className="text-text-muted">Avg TPS</dt>
           <dd className={`inline-flex min-h-6 items-center rounded-full px-2 font-mono text-[11px] font-semibold tabular-nums ${getTpsToneClass(
             hasRunningServers ? telemetry.tpsAvg : null,
           )}`}>
@@ -244,7 +246,7 @@ export function DashboardKpiStrip({
       {/* Card 3: Memory & Capacity */}
       <section
         aria-label="Memory and Capacity"
-        className="flex flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0 overflow-hidden"
+        className="flex h-full flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0 overflow-hidden"
       >
         <h2 className="text-xs font-semibold text-text-secondary">Memory &amp; Capacity</h2>
 
@@ -269,7 +271,7 @@ export function DashboardKpiStrip({
               {allocatedPct !== null && (
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-muted" aria-hidden="true">
                   <div
-                    className={`h-full transition-all duration-300 ${allocatedPct >= 85 ? "bg-status-warning" : "bg-accent-primary"}`}
+                    className={`h-full transition-[width] duration-300 ${allocatedPct >= 85 ? "bg-status-warning" : "bg-accent-primary"}`}
                     style={{ width: `${Math.min(100, allocatedPct)}%` }}
                   />
                 </div>
@@ -286,7 +288,7 @@ export function DashboardKpiStrip({
       {/* Card 4: Backups & Schedules */}
       <section
         aria-label="Backups and Schedules"
-        className="flex flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0 overflow-hidden"
+        className="flex h-full flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0 overflow-hidden"
       >
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-text-secondary truncate">

@@ -72,7 +72,8 @@ describe("DashboardKpiStrip", () => {
     expect(within(compute).getByText("ONX Servers CPU")).toBeInTheDocument();
     expect(within(compute).getByText("41.2%")).toBeInTheDocument();
     expect(within(compute).getByText("—")).toBeInTheDocument();
-    expect(within(compute).getByText("ONX Servers tickrate")).toBeInTheDocument();
+    expect(within(compute).getByText("Avg TPS")).toBeInTheDocument();
+    expect(within(compute).queryByText(/tickrate/i)).not.toBeInTheDocument();
     expect(within(compute).getByText("19.6 TPS")).toBeInTheDocument();
     expect(within(compute).getByRole("img", { name: "Server CPU trend sparkline" })).toBeInTheDocument();
 
@@ -241,5 +242,29 @@ describe("DashboardKpiStrip", () => {
 
     expect(screen.getByText("Collecting...")).toBeInTheDocument();
     expect(screen.queryByRole("img", { name: "Server CPU trend sparkline" })).not.toBeInTheDocument();
+  });
+
+  it("bounds the fleet CPU headline and uses a container-keyed equal-height grid", () => {
+    const { container } = render(
+      <MemoryRouter>
+        <DashboardKpiStrip
+          counts={{ ...baseCounts, onlineCount: 3, offlineCount: 0 }}
+          totalServers={3}
+          telemetry={{ ...baseTelemetry, cpuPercent: 240, cpuHistory: [80, 80] }}
+        />
+      </MemoryRouter>,
+    );
+
+    const compute = screen.getByRole("region", { name: "CPU & TPS" });
+    expect(within(compute).getByText("100.0%")).toBeInTheDocument();
+    expect(within(compute).queryByText("240.0%")).not.toBeInTheDocument();
+
+    const grid = container.querySelector('[class*="@[1120px]"]');
+    expect(grid).not.toBeNull();
+    expect(grid?.className).toContain("@[640px]:grid-cols-2");
+    expect(grid?.className).not.toContain("xl:grid-cols-4");
+    expect(screen.getByRole("region", { name: "Fleet and Players" }).className).toContain("h-full");
+    expect(container.innerHTML).not.toContain("transition-all");
+    expect(container.innerHTML).toContain("transition-[width]");
   });
 });

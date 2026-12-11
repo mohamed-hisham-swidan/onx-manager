@@ -27,6 +27,7 @@ import { queryKeys } from "@/services/queryClient";
 import { toast } from "@/stores/toastStore";
 import { isAttentionStatus, useAttentionAckStore } from "@/stores/attentionAckStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
+import { useWSStore } from "@/stores/wsStore";
 import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
 import { ModpackInstallWizardModal } from "@/server_manager/components/p55";
 
@@ -147,11 +148,12 @@ export function ServerDetailPage() {
     });
   }, [operations, isBranchView, activeBranch, effectiveServerId]);
 
+  const isWsConnected = useWSStore((s) => s.connected);
   const branchRuntimeQuery = useQuery({
     queryKey: queryKeys.versioning.branchRuntime(effectiveServerId, branchCtx?.branch ?? "main"),
     queryFn: () => api.getBranchRuntime(serverId!, branchCtx!.branch),
     enabled: Boolean(serverId && isBranchView),
-    refetchInterval: hasActiveBranchUpgradeBoot ? 1500 : 5000,
+    refetchInterval: hasActiveBranchUpgradeBoot ? 1500 : isWsConnected ? 60_000 : 5000,
   });
   const branchRuntime = branchRuntimeQuery.data ?? null;
 
@@ -705,7 +707,7 @@ export function ServerDetailPage() {
 
         <div
           className={`grid min-w-0 grid-cols-1 items-start gap-3.5 ${
-            showVitalsDeck ? "min-[1480px]:grid-cols-[minmax(0,1fr)_288px]" : ""
+            showVitalsDeck ? "@[1024px]:grid-cols-[minmax(0,1fr)_300px]" : ""
           }`}
         >
           {isBranchView && !isBranchProvisioned && !hasActiveBranchUpgradeBoot && !isTestRunView ? (
@@ -776,7 +778,7 @@ export function ServerDetailPage() {
           )}
 
           {showVitalsDeck && (
-            <section id="server-vitals-panel" aria-label="Server vitals and players" className="min-w-0">
+            <section id="server-vitals-panel" aria-label="Server vitals and players" className="@container min-w-0">
               <ServerVitalsRail
                 server={server}
                 serverId={serverId}

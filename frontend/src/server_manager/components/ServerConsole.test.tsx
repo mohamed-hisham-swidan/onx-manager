@@ -52,6 +52,7 @@ function renderConsole(
     port?: number | null;
     compactHeader?: boolean;
     canConsole?: boolean;
+    branch?: string;
     uptimeSeconds?: number | null;
   } = {},
 ) {
@@ -74,6 +75,7 @@ function renderConsole(
         port={props.port}
         compactHeader={props.compactHeader}
         canConsole={props.canConsole}
+        branch={props.branch}
         uptimeSeconds={props.uptimeSeconds}
       />
     </QueryClientProvider>,
@@ -149,8 +151,8 @@ describe("ServerConsole Component", () => {
     const badge = screen.getByTestId("console-tps-badge");
     expect(badge).toBeInTheDocument();
     expect(badge).toHaveTextContent("TPS");
-    expect(badge).toHaveTextContent("19.8");
-    expect(badge).toHaveTextContent("(99%)");
+    expect(badge).toHaveTextContent("19.8 TPS");
+    expect(badge).not.toHaveTextContent("(99%)");
   });
 
   it("keeps live metrics out of the compact terminal header without hiding output", async () => {
@@ -578,8 +580,9 @@ describe("ServerConsole Component", () => {
     await screen.findByText(/Done \(2\.4s\)!/);
 
     const outerContainer = screen.getByTestId("server-console-container");
-    expect(outerContainer.className).toContain("h-[460px]");
-    expect(outerContainer.className).toContain("lg:h-[clamp(400px,calc(100dvh-14.5rem),640px)]");
+    expect(outerContainer.className).toContain("min-h-[360px]");
+    expect(outerContainer.className).toContain("h-[clamp(360px,calc(100dvh-22rem),600px)]");
+    expect(outerContainer.className).not.toContain("h-[460px]");
 
     const logContainer = screen.getByTestId("console-output-viewport");
     expect(logContainer).toBeInTheDocument();
@@ -669,6 +672,46 @@ describe("ServerConsole Component", () => {
         await vi.advanceTimersByTimeAsync(3100);
       });
       expect(mockGetServerConsole).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not fire aggressive fallback polling when the socket is connected and clean", async () => {
+    vi.useFakeTimers();
+    try {
+      useWSStore.setState({
+        connected: true,
+        connectionState: ConnectionState.CONNECTED,
+        channelStates: {},
+        unattributedRejection: false,
+      });
+      renderConsole({ serverId: "srv-live-clean" });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3100);
+      });
+      expect(mockGetServerConsole).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses a slow safety cadence instead of fast polling for a branch console when connected", async () => {
+    vi.useFakeTimers();
+    try {
+      useWSStore.setState({
+        connected: true,
+        connectionState: ConnectionState.CONNECTED,
+        channelStates: {},
+        unattributedRejection: false,
+      });
+      renderConsole({ serverId: "srv-branch-clean", branch: "dev" });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3100);
+      });
+      expect(mockGetServerConsole).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }

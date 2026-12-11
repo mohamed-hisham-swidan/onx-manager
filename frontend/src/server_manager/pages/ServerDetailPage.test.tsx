@@ -321,8 +321,8 @@ describe("ServerDetailPage", () => {
       },
     ];
     renderPage();
-    expect(screen.getByText("TPS & Tick Rate")).toBeInTheDocument();
-    expect(screen.getByTestId("tps-usage-value")).toHaveTextContent("20.0 (100%)");
+    expect(screen.getByText("Server TPS")).toBeInTheDocument();
+    expect(screen.getByTestId("tps-usage-value")).toHaveTextContent("20.0 TPS");
   });
 
   it("moves the live summary out of the facts strip when Vitals is shown without remounting the console", async () => {

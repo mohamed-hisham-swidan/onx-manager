@@ -234,7 +234,7 @@ export function joinRelativePath(baseDir: string, name: string): string {
 
 export const FILES_SPLIT_RATIO_STORAGE_KEY = "onx_files_split_ratio";
 export const DEFAULT_FILES_SPLIT_RATIO = 43;
-export const MIN_FILES_SPLIT_RATIO = 26;
+export const MIN_FILES_SPLIT_RATIO = 38;
 export const MAX_FILES_SPLIT_RATIO = 68;
 export const FILES_SPLIT_KEYBOARD_STEP = 2;
 

@@ -227,7 +227,9 @@ export function ServerConsole({
       const hasVisibleLines = streamedLines.length > 0 || historyCount > 0;
       if (isBranchMode) {
         if (!isRunning) return false;
-        return isBooting && !hasVisibleLines ? 1500 : 3000;
+        if (isBooting && !hasVisibleLines) return 1500;
+        if (isWsConnected && !isConsoleChannelDegraded) return 60_000;
+        return 3000;
       }
       if (!isRunning) {
         return false;
@@ -527,7 +529,7 @@ export function ServerConsole({
   return (
     <div
       data-testid="server-console-container"
-      className="flex flex-col min-w-0 min-h-0 h-[460px] lg:h-[clamp(400px,calc(100dvh-14.5rem),640px)]"
+      className="flex flex-col min-w-0 min-h-[360px] h-[clamp(360px,calc(100dvh-22rem),600px)]"
     >
       {/* Smart Crash Detected Alert Banner (loud only when crashed or recent crash) */}
       {showLoudCrashBanner && latestCrash && (

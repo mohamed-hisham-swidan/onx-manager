@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { createAuthenticatedApi, type MetricsSnapshot } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
@@ -77,15 +77,21 @@ export function useFleetMetrics(
     const ids = runningIdsKey.split(",");
     const channels = ids.map((id) => `metrics:${id}`);
     subscribeChannels(channels);
-    if (isWsConnected && canFetchMetrics) {
-      for (const id of ids) {
-        queryClient.invalidateQueries({
-          queryKey: queryKeys.monitoring.metrics(id),
-        });
-      }
-    }
     return () => unsubscribeChannels(channels);
-  }, [runningIdsKey, isWsConnected, canFetchMetrics, queryClient]);
+  }, [runningIdsKey]);
+
+  const prevConnectedRef = useRef(isWsConnected);
+  useEffect(() => {
+    const wasConnected = prevConnectedRef.current;
+    prevConnectedRef.current = isWsConnected;
+    if (wasConnected || !isWsConnected) return;
+    if (!runningIdsKey || !canFetchMetrics) return;
+    for (const id of runningIdsKey.split(",")) {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.monitoring.metrics(id),
+      });
+    }
+  }, [isWsConnected, runningIdsKey, canFetchMetrics, queryClient]);
 
   return useMemo(() => {
     const budgetAllocMap = new Map<string, number>();

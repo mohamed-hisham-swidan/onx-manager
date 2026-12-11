@@ -8,6 +8,7 @@ import type {
   ServerResponse,
   ServerUpdateRequest,
 } from "@/server_manager/types";
+import { useIsChannelDegraded, useWSStore } from "@/stores/wsStore";
 
 function useApi() {
   return createAuthenticatedApi();
@@ -15,10 +16,12 @@ function useApi() {
 
 export function useServersList() {
   const api = useApi();
+  const isWsConnected = useWSStore((s) => s.connected);
+  const isServerChannelDegraded = useIsChannelDegraded("server:*");
   return useQuery({
     queryKey: queryKeys.servers.list(),
     queryFn: () => api.listServers(),
-    refetchInterval: 5000,
+    refetchInterval: isWsConnected && !isServerChannelDegraded ? false : 5000,
   });
 }
 
@@ -88,21 +91,25 @@ export function useStopServer() {
 
 export function useServerDetail(serverId: string, branch?: string) {
   const api = useApi();
+  const isWsConnected = useWSStore((s) => s.connected);
+  const isServerChannelDegraded = useIsChannelDegraded("server:*");
   return useQuery({
     queryKey: queryKeys.servers.detail(serverId, branch),
     queryFn: () => api.getServer(serverId, branch),
     enabled: !!serverId,
-    refetchInterval: 5000,
+    refetchInterval: isWsConnected && !isServerChannelDegraded ? false : 5000,
   });
 }
 
 export function useServerRuntime(serverId: string, branch?: string) {
   const api = useApi();
+  const isWsConnected = useWSStore((s) => s.connected);
+  const isServerChannelDegraded = useIsChannelDegraded("server:*");
   return useQuery({
     queryKey: [...queryKeys.servers.detail(serverId), "runtime", branch ?? "main"],
     queryFn: () => api.getServerRuntime(serverId, branch),
     enabled: !!serverId,
-    refetchInterval: 10000,
+    refetchInterval: isWsConnected && !isServerChannelDegraded ? 60_000 : 10000,
   });
 }
 

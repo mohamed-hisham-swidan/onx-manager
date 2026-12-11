@@ -349,13 +349,7 @@ export function BackupListPage() {
     restoreTargetServer?.status === "running" || restoreTargetServer?.status === "starting";
 
   return (
-    <div
-      className={
-        isServerScoped
-          ? "space-y-6"
-          : "mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8 py-6 space-y-6"
-      }
-    >
+    <div className="w-full space-y-6">
       {/* Header Row */}
       <PageHeader
         title="Backups"

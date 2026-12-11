@@ -101,6 +101,7 @@ describe("filesUtils", () => {
     window.localStorage.removeItem(FILES_SPLIT_RATIO_STORAGE_KEY);
     expect(readStoredSplitRatio()).toBe(DEFAULT_FILES_SPLIT_RATIO);
 
+    expect(MIN_FILES_SPLIT_RATIO).toBeGreaterThanOrEqual(38);
     expect(clampSplitRatio(10)).toBe(MIN_FILES_SPLIT_RATIO);
     expect(clampSplitRatio(90)).toBe(MAX_FILES_SPLIT_RATIO);
     expect(clampSplitRatio(Number.NaN)).toBe(DEFAULT_FILES_SPLIT_RATIO);

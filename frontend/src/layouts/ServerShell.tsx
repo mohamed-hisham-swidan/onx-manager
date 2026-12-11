@@ -54,6 +54,7 @@ import { UpgradePinnedBanner } from "@/server_manager/components/p55/UpgradePinn
 import { LiveSyncBanner } from "@/server_manager/components/versioning/LiveSyncBanner";
 import { useServerExposure } from "@/server_manager/hooks/useServerExposure";
 import { toast } from "@/stores/toastStore";
+import { useWSStore } from "@/stores/wsStore";
 
 function useSafeServersList() {
   const queryClient = useContext(QueryClientContext);
@@ -323,6 +324,7 @@ export function ServerShell() {
   const isNonMainBranch = gitBacked && selectedBranch !== "main";
 
   const queryClient = useQueryClient();
+  const isWsConnected = useWSStore((s) => s.connected);
   const branchRuntimeQuery = useQuery({
     queryKey: queryKeys.versioning.branchRuntime(serverId ?? "", selectedBranch),
     queryFn: () =>
@@ -330,7 +332,7 @@ export function ServerShell() {
         ? api.getBranchRuntime(serverId!, selectedBranch)
         : Promise.resolve(null),
     enabled: !!serverId && isNonMainBranch,
-    refetchInterval: 5000,
+    refetchInterval: isWsConnected ? 60_000 : 5000,
   });
   const branchRuntime = branchRuntimeQuery.data ?? null;
 
@@ -766,7 +768,7 @@ export function ServerShell() {
           sidebarOpen ? "lg:pl-56" : "lg:pl-0"
         }`}
       >
-        <div className="@container mx-auto w-full max-w-[1880px] p-4 sm:p-5 lg:px-7 lg:py-5 space-y-3.5 pb-12 flex flex-col flex-1 min-h-0">
+        <div className="@container mx-auto w-full max-w-[1880px] p-4 sm:p-6 lg:px-8 lg:py-6 space-y-3.5 pb-16 flex flex-col flex-1 min-h-0">
           {/* Breadcrumb Navigation */}
           <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-xs flex-wrap text-text-muted">
             <Link

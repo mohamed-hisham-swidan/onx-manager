@@ -113,6 +113,8 @@ export function computeServerCounts(servers: ServerResponse[]): ServerStatusCoun
 /**
  * Aggregate per-server CPU snapshots into timestamp-aligned 5-second buckets
  * across all running servers so multi-server history never drops earlier nodes.
+ * Each bucket is the average across servers contributing a sample to that
+ * bucket, clamped to 0-100, using the same formula as the fleet headline.
  * Returns only real samples (no fabricated flat baseline when fewer than 2 samples exist).
  */
 export function computeCpuHistory(
@@ -165,12 +167,12 @@ export function computeCpuHistory(
 
   return recentKeys.map((key) => {
     const bucket = buckets.get(key);
-    if (!bucket) return 0;
+    if (!bucket || bucket.size === 0) return 0;
     let sum = 0;
     for (const val of bucket.values()) {
       sum += val;
     }
-    return roundTo1(clamp(sum, 0, 100));
+    return roundTo1(clamp(sum / bucket.size, 0, 100));
   });
 }
 
@@ -204,6 +206,7 @@ export function getHostTelemetry({
   let onlinePlayers = 0;
   let maxPlayers = 0;
   let cpuPercentRaw = 0;
+  let cpuReadingCount = 0;
   let liveRssMbRaw = 0;
   let tpsSum = 0;
   let tpsCount = 0;
@@ -218,9 +221,10 @@ export function getHostTelemetry({
       onlinePlayers += players;
     }
 
-    const cpu = latest?.cpu_percent ?? fallback?.cpuPercent ?? 0;
+    const cpu = latest?.cpu_percent ?? fallback?.cpuPercent ?? null;
     if (cpu !== null && Number.isFinite(cpu)) {
       cpuPercentRaw += Math.max(0, cpu);
+      cpuReadingCount += 1;
     }
 
     const ramUsed = latest?.ram_used_mb ?? fallback?.ramUsedMb ?? 0;
@@ -229,7 +233,7 @@ export function getHostTelemetry({
     }
 
     const tps = latest?.tps ?? fallback?.tps ?? null;
-    if (tps !== null && Number.isFinite(tps) && tps > 0) {
+    if (tps !== null && tps !== undefined && Number.isFinite(tps)) {
       tpsSum += tps;
       tpsCount += 1;
     }
@@ -308,7 +312,10 @@ export function getHostTelemetry({
     onlinePlayers,
     maxPlayers,
     tpsAvg: tpsCount > 0 ? roundTo1(tpsSum / tpsCount) : null,
-    cpuPercent: roundTo1(cpuPercentRaw),
+    cpuPercent:
+      cpuReadingCount > 0
+        ? roundTo1(clamp(cpuPercentRaw / cpuReadingCount, 0, 100))
+        : 0,
     cpuHistory: computeCpuHistory(runningServerIds, snapshotsByServerId),
     liveRssMb,
     liveRssGb: roundTo1(liveRssMb / 1024),

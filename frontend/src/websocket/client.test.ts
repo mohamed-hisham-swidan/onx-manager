@@ -545,4 +545,33 @@ describe("WSClient", () => {
     client.unsubscribe(["server:s01"]);
     expect(channelSpy).toHaveBeenCalledWith("server:s01", null);
   });
+
+  it("keeps scheduling reconnect attempts after many consecutive failures until disconnected", async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.fn();
+    const client = createClient({
+      url: "ws://test",
+      getTicket: async () => "test-token",
+      autoReconnect: true,
+      baseDelay: 1000,
+      maxDelay: 30000,
+    });
+    client.setHandlers({ onError: errorSpy });
+    await connect(client);
+    expect(WebSocket).toHaveBeenCalledTimes(1);
+
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      mockWs.trigger("close");
+      await vi.advanceTimersByTimeAsync(31000);
+    }
+    expect(WebSocket).toHaveBeenCalledTimes(13);
+    expect(errorSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining("Max reconnection") }),
+    );
+
+    client.disconnect();
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(WebSocket).toHaveBeenCalledTimes(13);
+    vi.useRealTimers();
+  });
 });

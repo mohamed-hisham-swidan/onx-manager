@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { Sparkline } from "@/server_manager/components/Sparkline";
 import { useClipboard } from "@/hooks/useClipboard";
@@ -149,6 +149,41 @@ function getHealthBadgeTone(status: string): string {
   }
 }
 
+const LiveUptimeText = memo(function LiveUptimeText({
+  baseUptimeSeconds,
+  isRunning,
+}: {
+  baseUptimeSeconds: number;
+  isRunning: boolean;
+}) {
+  const [tickState, setTickState] = useState<{ base: number; offset: number }>({
+    base: baseUptimeSeconds,
+    offset: 0,
+  });
+
+  useEffect(() => {
+    if (!isRunning || baseUptimeSeconds <= 0) return;
+    const timer = window.setInterval(() => {
+      setTickState((prev) =>
+        prev.base === baseUptimeSeconds
+          ? { base: baseUptimeSeconds, offset: prev.offset + 1 }
+          : { base: baseUptimeSeconds, offset: 1 },
+      );
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isRunning, baseUptimeSeconds]);
+
+  const elapsedOffset = tickState.base === baseUptimeSeconds ? tickState.offset : 0;
+  const liveUptimeSeconds =
+    isRunning && baseUptimeSeconds > 0 ? baseUptimeSeconds + elapsedOffset : 0;
+
+  return (
+    <p className="font-mono text-sm font-bold tabular-nums text-text-primary mt-0.5">
+      {liveUptimeSeconds > 0 ? formatDetailedUptime(liveUptimeSeconds) : "—"}
+    </p>
+  );
+});
+
 export function ServerVitalsRail({
   server,
   serverId,
@@ -171,27 +206,6 @@ export function ServerVitalsRail({
         ? runtime.uptime_seconds
         : (server.uptime_seconds ?? 0))
     : 0;
-
-  const [tickState, setTickState] = useState<{ base: number; offset: number }>({
-    base: baseUptimeSeconds,
-    offset: 0,
-  });
-
-  useEffect(() => {
-    if (!isRunning || baseUptimeSeconds <= 0) return;
-    const timer = window.setInterval(() => {
-      setTickState((prev) =>
-        prev.base === baseUptimeSeconds
-          ? { base: baseUptimeSeconds, offset: prev.offset + 1 }
-          : { base: baseUptimeSeconds, offset: 1 },
-      );
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [isRunning, baseUptimeSeconds]);
-
-  const elapsedOffset = tickState.base === baseUptimeSeconds ? tickState.offset : 0;
-  const liveUptimeSeconds =
-    isRunning && baseUptimeSeconds > 0 ? baseUptimeSeconds + elapsedOffset : 0;
 
   // Canonical Join Address (never leaks 172.17.x.x or 0.0.0.0)
   const resolvedAccess = resolveAccessAddress(server, exposure);
@@ -259,7 +273,7 @@ export function ServerVitalsRail({
   return (
     <div
       data-testid="server-vitals-grid"
-      className="grid grid-cols-1 gap-3 md:max-[1480px]:grid-cols-2 xl:max-[1480px]:grid-cols-3 items-start"
+      className="grid grid-cols-1 gap-3 @[640px]:grid-cols-2 @[1024px]:grid-cols-3 items-start"
     >
       {/* Card 1: Connection & Health */}
       <div
@@ -350,9 +364,7 @@ export function ServerVitalsRail({
             <span className="text-[10px] font-semibold uppercase tracking-wider text-text-muted block">
               Uptime
             </span>
-            <p className="font-mono text-sm font-bold tabular-nums text-text-primary mt-0.5">
-              {liveUptimeSeconds > 0 ? formatDetailedUptime(liveUptimeSeconds) : "—"}
-            </p>
+            <LiveUptimeText baseUptimeSeconds={baseUptimeSeconds} isRunning={isRunning} />
           </div>
         </div>
 
@@ -429,7 +441,7 @@ export function ServerVitalsRail({
           {/* Inset heap utilization bar (bg-surface-muted track inside bg-surface-card) */}
           <div className="h-1.5 w-full rounded-full bg-surface-muted overflow-hidden">
             <div
-              className={`h-full rounded-full transition-all duration-300 ${ramTone.barClass}`}
+              className={`h-full rounded-full transition-[width] duration-300 ${ramTone.barClass}`}
               style={{ width: `${ramPercent ?? 0}%` }}
             />
           </div>
@@ -448,7 +460,7 @@ export function ServerVitalsRail({
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-text-secondary flex items-center gap-1.5">
               <Icon name="activity" size={13} className="text-status-success" />
-              <span>TPS &amp; Tick Rate</span>
+              <span>Server TPS</span>
             </span>
             <span
               data-testid="tps-usage-value"
@@ -462,9 +474,7 @@ export function ServerVitalsRail({
                   : "text-text-muted"
               }`}
             >
-              {hasLiveTps
-                ? `${currentMetric.tps!.toFixed(1)} (${Math.min(100, Math.round((currentMetric.tps! / 20) * 100))}%)`
-                : "—"}
+              {hasLiveTps ? `${currentMetric.tps!.toFixed(1)} TPS` : "— TPS"}
             </span>
           </div>
           <Sparkline

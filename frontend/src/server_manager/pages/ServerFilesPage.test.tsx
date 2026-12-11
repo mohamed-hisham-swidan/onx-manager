@@ -871,7 +871,7 @@ describe("ServerFilesPage", () => {
     });
 
     expect(separator).toHaveAttribute("aria-orientation", "vertical");
-    expect(separator).toHaveAttribute("aria-valuemin", "26");
+    expect(separator).toHaveAttribute("aria-valuemin", "38");
     expect(separator).toHaveAttribute("aria-valuemax", "68");
     expect(separator).toHaveAttribute("aria-valuenow", "43");
     expect(leftPane).toHaveStyle({ width: "43%" });
@@ -885,7 +885,7 @@ describe("ServerFilesPage", () => {
     fireEvent.keyDown(separator, { key: "ArrowLeft" });
     expect(separator).toHaveAttribute("aria-valuenow", "43");
 
-    // Pointer drag with clamping (beyond 68% max -> 68%, below 26% min -> 26%)
+    // Pointer drag with clamping (beyond 68% max -> 68%, below 38% min -> 38%)
     vi.spyOn(workspace, "getBoundingClientRect").mockReturnValue({
       x: 0,
       y: 0,
@@ -903,8 +903,9 @@ describe("ServerFilesPage", () => {
     expect(leftPane).toHaveStyle({ width: "68%" });
 
     fireEvent.pointerMove(window, { clientX: 100 });
-    expect(separator).toHaveAttribute("aria-valuenow", "26");
-    expect(leftPane).toHaveStyle({ width: "26%" });
+    expect(separator).toHaveAttribute("aria-valuenow", "38");
+    expect(leftPane).toHaveStyle({ width: "38%" });
+    expect(leftPane.className).toContain("min-w-[400px]");
 
     fireEvent.pointerMove(window, { clientX: 520 });
     fireEvent.pointerUp(window);

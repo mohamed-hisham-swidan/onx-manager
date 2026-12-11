@@ -743,7 +743,7 @@ function ServerVersioningPageInner() {
     branches.find((b) => b.name === activeSandboxBranch) ?? null;
 
   return (
-    <div className="space-y-5 max-w-7xl mx-auto p-4 sm:p-6">
+    <div className="w-full space-y-5">
       {/* Compact Single-Row Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-border-default pb-4">
         <div className="space-y-1">
