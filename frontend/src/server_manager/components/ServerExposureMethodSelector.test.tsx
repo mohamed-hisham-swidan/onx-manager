@@ -54,10 +54,10 @@ describe("ServerExposureMethodSelector modal behavior (FIX-3)", () => {
     );
   }
 
-  it("renders real brand marks for playit and Cloudflare method cards", () => {
+  it("renders brand images for playit and Cloudflare method cards", () => {
     const { container } = renderSelector();
-    expect(container.querySelector('svg[aria-label="playit"]')).not.toBeNull();
-    expect(container.querySelector('svg[aria-label="cloudflare"]')).not.toBeNull();
+    expect(container.querySelector('img[alt="playit.gg"]')).not.toBeNull();
+    expect(container.querySelector('img[alt="Cloudflare"]')).not.toBeNull();
   });
 
   it("renders dialog with accessible title, focuses inside, and supports Escape", async () => {

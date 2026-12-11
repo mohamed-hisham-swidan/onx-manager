@@ -743,7 +743,7 @@ class _FakeBackupService:
         self, server_id: str, live_dir: Path, *, operation_id: str
     ) -> VerifiedBackupReceipt:
         bid = operation_id
-        self.pinned[bid] = True
+        self.pinned[bid] = False
         snap: dict[str, bytes] = {}
         for rel in ("world/data.txt", "world/level.dat"):
             p = live_dir / rel
@@ -4912,7 +4912,7 @@ class TestUpgradeOrchestration:
         assert res.rolled_back is False
         assert res.journal.retention_policy == RETENTION_UNTIL_CONFIRM
         assert res.journal.previous_tree_retained is True
-        assert backup.pinned[res.pre_upgrade_backup_id] is True
+        assert backup.pinned[res.pre_upgrade_backup_id] is False
 
         confirmed = await refresh_svc.confirm_upgrade_unpin(server_id, res.journal.journal_id)
         assert confirmed.phase == "UPGRADE_CONFIRMED"
@@ -5114,7 +5114,7 @@ class TestUpgradeOrchestration:
         assert events.index(backup_event) < stage_idx
         assert events.index("class_c_snapshot") < stage_idx
 
-        # 2. Pass Test Boot -> active_pinned until confirm_upgrade_and_unpin
+        # 2. Pass Test Boot -> confirmed immediately without pinning artifacts
         res_pass = await svc.apply_advanced_upgrade_to_live(
             str(upgrade.id),
             server_root=server_root,
@@ -5125,9 +5125,9 @@ class TestUpgradeOrchestration:
         assert (server_root / "config" / "app.yml").read_text(encoding="utf-8") == "setting: new\n"
         row_pinned = await svc._upgrade_repo.get(str(upgrade.id))
         assert row_pinned is not None
-        assert str(row_pinned.status) == "active_pinned"
-        assert bool(row_pinned.pinned_until_confirm) is True
-        assert backup.pinned[res_pass.pre_upgrade_backup_id] is True
+        assert str(row_pinned.status) == "confirmed"
+        assert bool(row_pinned.pinned_until_confirm) is False
+        assert backup.pinned[res_pass.pre_upgrade_backup_id] is False
 
         confirmed = await svc.confirm_upgrade_and_unpin(
             str(upgrade.id), refresh_service=refresh_svc
@@ -7641,8 +7641,8 @@ class TestModpackUpgradeApi:
             headers=api.headers,
         )
         assert apply_simple.status_code == 200, apply_simple.text
-        assert apply_simple.json()["status"] == "active_pinned"
-        assert apply_simple.json()["pinned_until_confirm"] is True
+        assert apply_simple.json()["status"] == "confirmed"
+        assert apply_simple.json()["pinned_until_confirm"] is False
         assert apply_simple.json()["health_gate_passed"] is True
 
         async with database.session_factory() as session:
@@ -7656,14 +7656,14 @@ class TestModpackUpgradeApi:
                 f"/api/v1/servers/{SIMPLE_SERVER_ID}/upgrades", headers=api.headers
             )
         ).json()
-        assert listed["banner_active"] is True
-        assert listed["reminder_72h_overdue"] is True
-        assert listed["active_upgrade"]["id"] == simple_upg_id
+        assert listed["banner_active"] is False
+        assert listed["reminder_72h_overdue"] is False
+        assert listed["active_upgrade"] is None
         assert (
             await api.client.get(
                 f"/api/v1/servers/{SIMPLE_SERVER_ID}/upgrades/{simple_upg_id}", headers=api.headers
             )
-        ).json()["reminder_72h_overdue"] is True
+        ).json()["reminder_72h_overdue"] is False
 
         confirm_res = await api.client.post(
             f"/api/v1/servers/{SIMPLE_SERVER_ID}/upgrades/{simple_upg_id}/confirm",
@@ -7743,7 +7743,7 @@ class TestModpackUpgradeApi:
                 json={},
                 headers=api.headers,
             )
-        ).json()["status"] == "active_pinned"
+        ).json()["status"] == "confirmed"
         assert (
             await api.client.post(
                 f"/api/v1/servers/{ADV_SERVER_ID}/upgrades/{adv_upg_id}/rollback",
@@ -10038,7 +10038,7 @@ async def test_prepare_and_rollback_track_operations_around_advanced_live_apply(
     assert applied.status == OperationStatus.COMPLETED, applied.error_message
     assert await svc.executor.wait_for_task(applied.id, timeout_seconds=5)
     assert observed_backup_step == ["BACKUP_AND_MERGE"]
-    assert (await _upgrade_row(upg_id)).status == "active_pinned"
+    assert (await _upgrade_row(upg_id)).status == "confirmed"
     await _assert_plugin_removed("stale-before-apply")
 
     repeated_apply = await api.client.post(f"{path}/apply", json={}, headers=api.headers)
@@ -10549,6 +10549,6 @@ async def test_cv13_execute_simple_upgrade_honors_run_health_gate_false(
     )
     assert len(captured_req) == 1
     assert captured_req[0].run_health_gate is False
-    assert status_updates[-1][0] == "active_pinned"
+    assert status_updates[-1][0] == "confirmed"
     assert status_updates[-1][1]["health_gate_passed"] is False
     assert status_updates[-1][1]["matrix_json"]["health_gate_skipped"] is True

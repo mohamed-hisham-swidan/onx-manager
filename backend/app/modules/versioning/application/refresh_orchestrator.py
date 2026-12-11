@@ -1405,7 +1405,7 @@ class Tier1BackupServiceAdapter:
                         backup_type=BackupType.FULL.value,
                         tier=BackupTier.TIER_1.value,
                         status=BackupStatus.PENDING.value,
-                        pinned=True,
+                        pinned=False,
                     )
                 )
                 await session.commit()
@@ -1452,13 +1452,12 @@ class Tier1BackupServiceAdapter:
                     job.status != BackupStatus.COMPLETED
                     or job.server_id != target
                     or job.backup_type != BackupType.FULL
-                    or not job.pinned
                     or job.tier != BackupTier.TIER_1
                     or job.storage_path != proof.storage_path
                     or job.size_bytes != proof.size_bytes
                     or job.checksum != proof.checksum
                 ):
-                    raise BackupAdmissionError("Mandatory backup has no completed pinned artifact")
+                    raise BackupAdmissionError("Mandatory backup has no completed artifact")
         except asyncio.CancelledError as exc:
             await _finish_before_cancelling(release_failed_attempt(exc))
             raise
@@ -1979,6 +1978,7 @@ class LiveRefreshRequest:
     target_lockfile: LockfileV21 | None = None
     force_full_upgrade_path: bool = False
     run_health_gate: bool = True
+    start_after_apply: bool = False
     edit_selection: EditSelection | None = None
 
     @property
@@ -2830,7 +2830,7 @@ class LiveRefreshService:
                 segment,
                 live,
                 dynamic_class_c=dynamic_class_c_paths,
-                pinned=True,
+                pinned=False,
             )
             attempt.snapshot_id = snapshot.snapshot_id
 
@@ -2945,6 +2945,21 @@ class LiveRefreshService:
 
         if not request.run_health_gate:
             health = HealthGateResult(passed=True, reason="Skipped by user")
+            if request.start_after_apply:
+                try:
+                    started = await run_thread_shielded(runtime.start)
+                except BaseException:
+                    await _restore_server_metadata_snapshot(
+                        repo_sf, segment, prev_server_metadata
+                    )
+                    raise
+                if not started:
+                    await _restore_server_metadata_snapshot(
+                        repo_sf, segment, prev_server_metadata
+                    )
+                    raise ConflictError(
+                        f"Server '{segment}' failed to start after applying changes"
+                    )
         else:
             journal = await self._transition(
                 journal.journal_id, guard=guard, token=token, phase="STARTING"

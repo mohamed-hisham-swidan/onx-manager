@@ -36,10 +36,6 @@ from app.modules.versioning.application.commands.delete_branch import (
     DeleteBranchCommand,
     DeleteBranchHandler,
 )
-from app.modules.versioning.application.commands.discard_test import (
-    DiscardTestCommand,
-    DiscardTestHandler,
-)
 from app.modules.versioning.application.commands.dismiss_import_review import (
     DismissImportReviewCommand,
     DismissImportReviewHandler,
@@ -47,10 +43,6 @@ from app.modules.versioning.application.commands.dismiss_import_review import (
 from app.modules.versioning.application.commands.merge_commits import (
     MergeCommitsCommand,
     MergeCommitsHandler,
-)
-from app.modules.versioning.application.commands.prune_test_artifacts import (
-    PruneTestArtifactsCommand,
-    PruneTestArtifactsHandler,
 )
 from app.modules.versioning.application.commands.remove_materialization import (
     RemoveMaterializationCommand,
@@ -61,21 +53,9 @@ from app.modules.versioning.application.commands.revert_import_review import (
     RevertImportReviewCommand,
     RevertImportReviewHandler,
 )
-from app.modules.versioning.application.commands.run_isolated_test import (
-    RunIsolatedTestCommand,
-    RunIsolatedTestHandler,
-)
 from app.modules.versioning.application.commands.set_materialization_edit_mode import (
     SetMaterializationEditModeCommand,
     SetMaterializationEditModeHandler,
-)
-from app.modules.versioning.application.commands.test_definitions import (
-    CreateTestDefinitionCommand,
-    CreateTestDefinitionHandler,
-    DeleteTestDefinitionCommand,
-    DeleteTestDefinitionHandler,
-    UpdateTestDefinitionCommand,
-    UpdateTestDefinitionHandler,
 )
 from app.modules.versioning.application.commands.write_materialized_file import (
     WriteMaterializedFileCommand,
@@ -118,33 +98,15 @@ from app.modules.versioning.application.queries.get_server_branches import (
     GetServerBranchesHandler,
     GetServerBranchesQuery,
 )
-from app.modules.versioning.application.queries.get_server_test_runs import (
-    GetServerTestRunsHandler,
-    GetServerTestRunsQuery,
-)
 from app.modules.versioning.application.queries.get_tags import (
     GetServerTagHandler,
     GetServerTagQuery,
     GetServerTagsHandler,
     GetServerTagsQuery,
 )
-from app.modules.versioning.application.queries.get_test_evidence import (
-    GetTestRunEvidenceHandler,
-    GetTestRunEvidenceQuery,
-)
-from app.modules.versioning.application.queries.get_test_status import (
-    GetTestStatusHandler,
-    GetTestStatusQuery,
-)
 from app.modules.versioning.application.queries.scan_live_changes import (
     ScanLiveChangesHandler,
     ScanLiveChangesQuery,
-)
-from app.modules.versioning.application.queries.test_definitions import (
-    GetTestDefinitionHandler,
-    GetTestDefinitionQuery,
-    ListTestDefinitionsHandler,
-    ListTestDefinitionsQuery,
 )
 
 __all__ = [
@@ -163,16 +125,10 @@ __all__ = [
     "CreateMaterializationHandler",
     "CreateTagCommand",
     "CreateTagHandler",
-    "CreateTestDefinitionCommand",
-    "CreateTestDefinitionHandler",
     "DeleteBranchCommand",
     "DeleteBranchHandler",
-    "DeleteTestDefinitionCommand",
-    "DeleteTestDefinitionHandler",
     "DiffCommitsHandler",
     "DiffCommitsQuery",
-    "DiscardTestCommand",
-    "DiscardTestHandler",
     "DismissImportReviewCommand",
     "DismissImportReviewHandler",
     "GetBranchFilesRootHandler",
@@ -195,36 +151,20 @@ __all__ = [
     "GetServerTagQuery",
     "GetServerTagsHandler",
     "GetServerTagsQuery",
-    "GetServerTestRunsHandler",
-    "GetServerTestRunsQuery",
-    "GetTestDefinitionHandler",
-    "GetTestDefinitionQuery",
-    "GetTestRunEvidenceHandler",
-    "GetTestRunEvidenceQuery",
-    "GetTestStatusHandler",
-    "GetTestStatusQuery",
-    "ListTestDefinitionsHandler",
-    "ListTestDefinitionsQuery",
     "MergeCommitsCommand",
     "MergeCommitsHandler",
-    "PruneTestArtifactsCommand",
-    "PruneTestArtifactsHandler",
     "RemoveBranchProtectionCommand",
     "RemoveBranchProtectionHandler",
     "RemoveMaterializationCommand",
     "RemoveMaterializationHandler",
     "RevertImportReviewCommand",
     "RevertImportReviewHandler",
-    "RunIsolatedTestCommand",
-    "RunIsolatedTestHandler",
     "ScanLiveChangesHandler",
     "ScanLiveChangesQuery",
     "SetBranchProtectionCommand",
     "SetBranchProtectionHandler",
     "SetMaterializationEditModeCommand",
     "SetMaterializationEditModeHandler",
-    "UpdateTestDefinitionCommand",
-    "UpdateTestDefinitionHandler",
     "WriteMaterializedFileCommand",
     "WriteMaterializedFileHandler",
     "cleanup_server_materializations",

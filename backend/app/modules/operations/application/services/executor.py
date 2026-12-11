@@ -633,9 +633,8 @@ class OperationRecoveryReconciler:
                         await self._event_bus.publish(evt)
             else:
                 # RE_DISPATCH: Leave QUEUED rows untouched for re-dispatch in
-                # created_at order. Only RUN_TEST is wired for operation execution,
-                # and its container died with the process. Preserve and log the
-                # rows for an external dispatcher rather than claiming an enqueue.
+                # created_at order. Preserve and log the rows for an
+                # external dispatcher rather than claiming an enqueue.
                 # The default remains PURGE.
                 stmt_queued = (
                     select(OperationModel)

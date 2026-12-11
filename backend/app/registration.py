@@ -216,16 +216,10 @@ from app.modules.versioning.application import (
     CreateMaterializationHandler,
     CreateTagCommand,
     CreateTagHandler,
-    CreateTestDefinitionCommand,
-    CreateTestDefinitionHandler,
     DeleteBranchCommand,
     DeleteBranchHandler,
-    DeleteTestDefinitionCommand,
-    DeleteTestDefinitionHandler,
     DiffCommitsHandler,
     DiffCommitsQuery,
-    DiscardTestCommand,
-    DiscardTestHandler,
     DismissImportReviewCommand,
     DismissImportReviewHandler,
     GetBranchFilesRootHandler,
@@ -248,36 +242,20 @@ from app.modules.versioning.application import (
     GetServerTagQuery,
     GetServerTagsHandler,
     GetServerTagsQuery,
-    GetServerTestRunsHandler,
-    GetServerTestRunsQuery,
-    GetTestDefinitionHandler,
-    GetTestDefinitionQuery,
-    GetTestRunEvidenceHandler,
-    GetTestRunEvidenceQuery,
-    GetTestStatusHandler,
-    GetTestStatusQuery,
-    ListTestDefinitionsHandler,
-    ListTestDefinitionsQuery,
     MergeCommitsCommand,
     MergeCommitsHandler,
-    PruneTestArtifactsCommand,
-    PruneTestArtifactsHandler,
     RemoveBranchProtectionCommand,
     RemoveBranchProtectionHandler,
     RemoveMaterializationCommand,
     RemoveMaterializationHandler,
     RevertImportReviewCommand,
     RevertImportReviewHandler,
-    RunIsolatedTestCommand,
-    RunIsolatedTestHandler,
     ScanLiveChangesHandler,
     ScanLiveChangesQuery,
     SetBranchProtectionCommand,
     SetBranchProtectionHandler,
     SetMaterializationEditModeCommand,
     SetMaterializationEditModeHandler,
-    UpdateTestDefinitionCommand,
-    UpdateTestDefinitionHandler,
     WriteMaterializedFileCommand,
     WriteMaterializedFileHandler,
 )
@@ -514,8 +492,6 @@ def _register_event_handlers(event_bus: EventBus) -> None:
         "BranchCreatedEvent",
         "BranchDeletedEvent",
         "CommitCreatedEvent",
-        "TestRunStartedEvent",
-        "TestRunCompletedEvent",
         "CommitPromotedEvent",
         "BranchRuntimeStartedEvent",
         "BranchRuntimeStoppedEvent",
@@ -625,8 +601,6 @@ def _register_command_handlers(command_bus: CommandBus, event_bus: EventBus) -> 
     command_bus.register(CreateCommitCommand, CreateCommitHandler(event_bus=event_bus))
     command_bus.register(CreateTagCommand, CreateTagHandler(event_bus=event_bus))
     command_bus.register(MergeCommitsCommand, MergeCommitsHandler(event_bus=event_bus))
-    command_bus.register(RunIsolatedTestCommand, RunIsolatedTestHandler(event_bus=event_bus))
-    command_bus.register(DiscardTestCommand, DiscardTestHandler())
     command_bus.register(
         CreateMaterializationCommand,
         CreateMaterializationHandler(event_bus=event_bus),
@@ -658,22 +632,6 @@ def _register_command_handlers(command_bus: CommandBus, event_bus: EventBus) -> 
     command_bus.register(
         RevertImportReviewCommand,
         RevertImportReviewHandler(event_bus=event_bus),
-    )
-    command_bus.register(
-        CreateTestDefinitionCommand,
-        CreateTestDefinitionHandler(event_bus=event_bus),
-    )
-    command_bus.register(
-        UpdateTestDefinitionCommand,
-        UpdateTestDefinitionHandler(event_bus=event_bus),
-    )
-    command_bus.register(
-        DeleteTestDefinitionCommand,
-        DeleteTestDefinitionHandler(event_bus=event_bus),
-    )
-    command_bus.register(
-        PruneTestArtifactsCommand,
-        PruneTestArtifactsHandler(),
     )
     command_bus.register(
         SetBranchProtectionCommand,
@@ -750,16 +708,11 @@ def _register_query_handlers(query_bus: QueryBus) -> None:
     query_bus.register(GetServerTagsQuery, GetServerTagsHandler())
     query_bus.register(GetServerTagQuery, GetServerTagHandler())
     query_bus.register(DiffCommitsQuery, DiffCommitsHandler())
-    query_bus.register(GetServerTestRunsQuery, GetServerTestRunsHandler())
-    query_bus.register(GetTestStatusQuery, GetTestStatusHandler())
     query_bus.register(GetServerActivityQuery, GetServerActivityHandler(SQLActivityRepository()))
     query_bus.register(GetMaterializationsQuery, GetMaterializationsHandler())
     query_bus.register(GetMaterializationTreeQuery, GetMaterializationTreeHandler())
     query_bus.register(GetMaterializationFileQuery, GetMaterializationFileHandler())
     query_bus.register(ScanLiveChangesQuery, ScanLiveChangesHandler())
-    query_bus.register(GetTestDefinitionQuery, GetTestDefinitionHandler())
-    query_bus.register(ListTestDefinitionsQuery, ListTestDefinitionsHandler())
-    query_bus.register(GetTestRunEvidenceQuery, GetTestRunEvidenceHandler())
     query_bus.register(GetBranchProtectionQuery, GetBranchProtectionHandler())
     query_bus.register(GetOperationQuery, GetOperationHandler())
     query_bus.register(ListOperationsQuery, ListOperationsHandler())

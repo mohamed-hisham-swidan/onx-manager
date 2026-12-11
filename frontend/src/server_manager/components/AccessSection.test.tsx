@@ -274,9 +274,9 @@ describe("AccessSection Component", () => {
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Stop All Exposures/i })).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: /Cloudflare/i })).toBeInTheDocument();
-    // Unified panel method cards carry real brand marks.
-    expect(container.querySelector('svg[aria-label="cloudflare"]')).not.toBeNull();
-    expect(container.querySelector('svg[aria-label="playit"]')).not.toBeNull();
+    // Unified panel method cards carry brand images.
+    expect(container.querySelector('img[alt="Cloudflare"]')).not.toBeNull();
+    expect(container.querySelector('img[alt="playit.gg"]')).not.toBeNull();
   });
 
   it("does not render instance exposure controls for non-Owners", async () => {

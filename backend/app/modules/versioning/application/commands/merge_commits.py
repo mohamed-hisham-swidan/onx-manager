@@ -71,6 +71,24 @@ def _read_worktree_bytes(worktree: Path, relpath: str, *, max_bytes: int) -> byt
         os.close(fd)
 
 
+def _merged_lockfile_identity(worktree: Path) -> tuple[str | None, str | None]:
+    """Return ``(minecraft_version, loader_id)`` from a worktree lockfile."""
+    lockfile_bytes = _read_worktree_bytes(
+        worktree, "onx-jars.lock.json", max_bytes=16 * 1024 * 1024
+    )
+    if not lockfile_bytes:
+        return None, None
+    try:
+        from app.modules.versioning.domain.lockfile import parse_lockfile
+
+        merged = parse_lockfile(lockfile_bytes)
+    except Exception:  # noqa: BLE001 - fall back to stored server identity
+        return None, None
+    mc = (str(merged.mc or "")).strip() or None
+    loader = (str(merged.loader.id or "")).strip().lower() or None
+    return mc, loader
+
+
 def _parse_merged_properties(text: str) -> dict[str, str]:
     from app.modules.server.application.read_models import is_secret_property_key
 
@@ -497,48 +515,68 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
 
         # D-7 projection. The Git ref has already advanced, so any DB
         # failure here must roll the ref back to the pre-merge head.
-        if branch is not None:
-            try:
-                if await versioning_repo.get_commit(merge_result.commit_id) is None:
-                    commit = ServerCommit(
-                        id=merge_result.commit_id,
-                        server_id=command.server_id,
-                        message=command.message,
-                        manifest=CommitManifest(
-                            server_type=normalize_server_type_str(server.server_type),
-                            minecraft_version=str(server.minecraft_version),
-                        ),
-                        branch_id=branch.id,
-                        parent_commit_ids=list(merge_result.parent_commit_ids),
-                        author_id=command.author_id,
+        try:
+            _parent_ids = list(merge_result.parent_commit_ids or ())
+            if (
+                len(_parent_ids) == len(set(_parent_ids))
+                and await versioning_repo.get_commit(merge_result.commit_id) is None
+            ):
+                manifest_mc = str(server.minecraft_version)
+                manifest_type = normalize_server_type_str(server.server_type)
+                with contextlib.suppress(Exception):
+                    merged_info = await asyncio.to_thread(
+                        git_context.service.get_branch,
+                        command.server_id,
+                        git_context.server_root,
+                        command.target_branch_name,
                     )
-                    await versioning_repo.save_commit(commit)
-                if branch.head_commit_id != merge_result.commit_id:
-                    updated = await versioning_repo.advance_branch_head_optimistic(
-                        branch.id, merge_result.commit_id, branch.head_commit_id
+                    if merged_info is not None:
+                        merged_mc, merged_loader = _merged_lockfile_identity(
+                            merged_info.worktree_path
+                        )
+                        if merged_mc:
+                            manifest_mc = merged_mc
+                        if merged_loader:
+                            manifest_type = normalize_server_type_str(merged_loader)
+                commit = ServerCommit(
+                    id=merge_result.commit_id,
+                    server_id=command.server_id,
+                    message=command.message,
+                    manifest=CommitManifest(
+                        server_type=manifest_type,
+                        minecraft_version=manifest_mc,
+                    ),
+                    branch_id=branch.id if branch is not None else None,
+                    parent_commit_ids=list(merge_result.parent_commit_ids),
+                    author_id=command.author_id,
+                )
+                await versioning_repo.save_commit(commit)
+            if branch is not None and branch.head_commit_id != merge_result.commit_id:
+                updated = await versioning_repo.advance_branch_head_optimistic(
+                    branch.id, merge_result.commit_id, branch.head_commit_id
+                )
+                if not updated:
+                    raise ConflictError(
+                        f"Concurrent merge detected for branch id '{branch.id}': head moved "
+                        f"from {branch.head_commit_id!r} while the merge was being created."
                     )
-                    if not updated:
-                        raise ConflictError(
-                            f"Concurrent merge detected for branch id '{branch.id}': head moved "
-                            f"from {branch.head_commit_id!r} while the merge was being created."
-                        )
-            except Exception:
-                parent_ids = list(merge_result.parent_commit_ids or ())
-                if len(parent_ids) >= 2 and isinstance(merge_result.commit_id, str):
-                    try:
-                        await asyncio.to_thread(
-                            git_merge.rollback_ref,
-                            command.server_id,
-                            command.target_branch_name,
-                            from_sha=merge_result.commit_id,
-                            to_sha=parent_ids[0],
-                        )
-                    except Exception:  # noqa: BLE001
-                        _logger.warning(
-                            "Failed to roll back Git ref after DB merge projection failure",
-                            exc_info=True,
-                        )
-                raise
+        except Exception:
+            parent_ids = list(merge_result.parent_commit_ids or ())
+            if len(parent_ids) >= 2 and isinstance(merge_result.commit_id, str):
+                try:
+                    await asyncio.to_thread(
+                        git_merge.rollback_ref,
+                        command.server_id,
+                        command.target_branch_name,
+                        from_sha=merge_result.commit_id,
+                        to_sha=parent_ids[0],
+                    )
+                except Exception:  # noqa: BLE001
+                    _logger.warning(
+                        "Failed to roll back Git ref after DB merge projection failure",
+                        exc_info=True,
+                    )
+            raise
 
         await self._sync_main_identity_after_merge(
             command=command,
@@ -934,6 +972,7 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
                 branch_db = await versioning_repo.get_branch_by_name(command.server_id, branch_name)
                 if branch_db is not None and save_commit_id:
                     if await versioning_repo.get_commit(save_commit_id) is None:
+                        save_mc, save_loader = _merged_lockfile_identity(wt)
                         commit = ServerCommit(
                             id=save_commit_id,
                             server_id=command.server_id,
@@ -943,8 +982,11 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
                             parent_commit_id=save_parent_id,
                             parent_commit_ids=[save_parent_id] if save_parent_id else [],
                             manifest=CommitManifest(
-                                server_type=normalize_server_type_str(server.server_type),
-                                minecraft_version=str(server.minecraft_version),
+                                server_type=normalize_server_type_str(
+                                    save_loader or server.server_type
+                                ),
+                                minecraft_version=save_mc
+                                or str(server.minecraft_version),
                             ),
                         )
                         await versioning_repo.save_commit(commit)

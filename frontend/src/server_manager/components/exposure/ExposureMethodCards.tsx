@@ -4,7 +4,8 @@ import { Icon, type IconName } from "@/components/ui/Icon";
 
 export type ExposureMethodCardIcon =
   | { kind: "brand"; name: BrandName }
-  | { kind: "icon"; name: IconName };
+  | { kind: "icon"; name: IconName }
+  | { kind: "image"; src: string; alt: string };
 
 export interface ExposureMethodCardItem {
   id: string;
@@ -25,6 +26,9 @@ export interface ExposureMethodCardsProps {
 function renderMethodIcon(icon: ExposureMethodCardIcon): ReactNode {
   if (icon.kind === "brand") {
     return <BrandIcon name={icon.name} colored size={22} aria-label={icon.name} />;
+  }
+  if (icon.kind === "image") {
+    return <img src={icon.src} alt={icon.alt} className="w-6 h-6 object-contain" />;
   }
   return <Icon name={icon.name} size={18} />;
 }

@@ -26,8 +26,6 @@ from app.api.v1.schemas.versioning import (
     AllocatePortSetRequest,
     AutoCommitLiveChangesRequest,
     AutoCommitLiveChangesResponse,
-    BotSettingsRequest,
-    BotSettingsResponse,
     BranchConsoleCommandRequest,
     BranchConsoleCommandResponse,
     BranchConsoleLogsResponse,
@@ -57,7 +55,6 @@ from app.api.v1.schemas.versioning import (
     DynamicClassCEntryResponse,
     DynamicClassCResetRequest,
     DynamicClassCResetResponse,
-    EvidenceBundleResponse,
     ExtractSecretHttpRequest,
     ExtractSecretResponse,
     GenerateGitHubDeployKeyRequest,
@@ -85,7 +82,6 @@ from app.api.v1.schemas.versioning import (
     RollbackRefreshHttpRequest,
     RollbackRefreshResponse,
     RotateGitHubCredentialsRequest,
-    RunIsolatedTestRequest,
     SaveBranchDataTemplateRequest,
     ScanLiveChangesRequest,
     ScanLiveChangesResponse,
@@ -99,10 +95,8 @@ from app.api.v1.schemas.versioning import (
     StopBranchRunRequest,
     StopBranchRunResponse,
     TagResponse,
-    TestDefinitionCreateRequest,
-    TestDefinitionResponse,
-    TestDefinitionUpdateRequest,
-    TestRunResponse,
+    VersioningSettingsRequest,
+    VersioningSettingsResponse,
     WriteMaterializedFileRequest,
     WriteMaterializedFileResponse,
 )
@@ -129,11 +123,8 @@ from app.modules.versioning.application import (
     CreateCommitCommand,
     CreateMaterializationCommand,
     CreateTagCommand,
-    CreateTestDefinitionCommand,
     DeleteBranchCommand,
-    DeleteTestDefinitionCommand,
     DiffCommitsQuery,
-    DiscardTestCommand,
     DismissImportReviewCommand,
     GetBranchHistoryQuery,
     GetBranchProtectionQuery,
@@ -144,20 +135,13 @@ from app.modules.versioning.application import (
     GetServerBranchesQuery,
     GetServerTagQuery,
     GetServerTagsQuery,
-    GetServerTestRunsQuery,
-    GetTestDefinitionQuery,
-    GetTestRunEvidenceQuery,
-    GetTestStatusQuery,
-    ListTestDefinitionsQuery,
     MergeCommitsCommand,
     RemoveBranchProtectionCommand,
     RemoveMaterializationCommand,
     RevertImportReviewCommand,
-    RunIsolatedTestCommand,
     ScanLiveChangesQuery,
     SetBranchProtectionCommand,
     SetMaterializationEditModeCommand,
-    UpdateTestDefinitionCommand,
     WriteMaterializedFileCommand,
 )
 from app.modules.versioning.application.edit_preview import (
@@ -175,7 +159,6 @@ from app.modules.versioning.application.refresh_orchestrator import (
     ReleaseRefreshPinsCommand,
     RollbackRefreshCommand,
 )
-from app.modules.versioning.infrastructure.config_resolver import BotConfigResolver
 from app.modules.versioning.infrastructure.models import ServerDataTemplateModel
 from app.modules.versioning.infrastructure.resource_probe import ResourcePreflightProbe
 from app.modules.versioning.infrastructure.storage_probe import StorageCapabilityProbe
@@ -739,6 +722,72 @@ async def _execute_data_template_clone(
         raise
 
 
+def _tracked_actor_id(current_user: dict[str, Any]) -> str:
+    return str(
+        current_user.get("user_id") or current_user.get("id") or current_user.get("sub") or ""
+    )
+
+
+async def _begin_tracked_operation(
+    event_bus: EventBus | None,
+    *,
+    op_type: str,
+    server_id: str,
+    actor_id: str,
+    metadata: dict[str, Any],
+) -> tuple[Any, str | None]:
+    """Create a top-level tracked operation for a standalone router action.
+
+    Tracking is best-effort: if the operation cannot be recorded, the user
+    action still proceeds and the command handlers enforce their own guards.
+    Internal flows that bypass this router never create these operations.
+    """
+    try:
+        from app.modules.operations.application.services.operation_service import (
+            get_operation_service,
+        )
+
+        eff_bus = event_bus if event_bus is not None else await get_event_bus()
+        op_service = get_operation_service(eff_bus)
+        op = await op_service.create_operation(
+            type=op_type,
+            target_type="server",
+            target_id=server_id,
+            actor_id=actor_id,
+            timeout_seconds=600,
+            metadata=metadata,
+            initial_steps=[{"step_id": "MAIN", "sequence": 1, "message_key": metadata.get("kind")}],
+        )
+        with contextlib.suppress(Exception):
+            await op_service.start_step(op.id, "MAIN")
+        return op_service, op.id
+    except Exception:
+        logger.warning(
+            "Could not create tracked operation %s for server %s",
+            op_type,
+            server_id,
+            exc_info=True,
+        )
+        return None, None
+
+
+async def _finish_tracked_operation(
+    op_service: Any,
+    operation_id: str | None,
+    *,
+    failed: bool,
+    error: str = "",
+) -> None:
+    if op_service is None or not operation_id:
+        return
+    with contextlib.suppress(Exception):
+        if failed:
+            await op_service.fail_operation(operation_id, "OPERATION_FAILED", error)
+        else:
+            await op_service.complete_step(operation_id, "MAIN")
+            await op_service.complete_operation(operation_id)
+
+
 @router.get("/branches", response_model=list[BranchResponse])
 async def list_branches(
     server_id: str,
@@ -755,15 +804,33 @@ async def create_branch(
     body: CreateBranchRequest,
     command_bus: Annotated[CommandBus, Depends(get_command_bus)],
     _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:commit"))],
+    event_bus: Annotated[EventBus | None, Depends(get_event_bus)] = None,
 ) -> dict[str, Any]:
+    from app.modules.operations.domain.enums import OperationType
+
+    op_service, operation_id = await _begin_tracked_operation(
+        event_bus,
+        op_type=OperationType.CREATE_BRANCH.value,
+        server_id=server_id,
+        actor_id=_tracked_actor_id(_current_user),
+        metadata={"kind": "create_branch", "branch": body.name},
+    )
     cmd = CreateBranchCommand(
         server_id=server_id,
         name=body.name,
         head_commit_id=body.head_commit_id,
         from_commit=body.from_commit,
     )
-    res = await command_bus.send(cmd)
-    return check_command_result(res)
+    try:
+        res = await command_bus.send(cmd)
+        data = check_command_result(res)
+    except Exception as exc:
+        await _finish_tracked_operation(op_service, operation_id, failed=True, error=str(exc))
+        raise
+    await _finish_tracked_operation(op_service, operation_id, failed=False)
+    if isinstance(data, dict) and operation_id:
+        data["operation_id"] = operation_id
+    return data
 
 
 @router.post("/branches/{name}/archive", response_model=dict[str, Any])
@@ -1047,6 +1114,20 @@ async def merge_commits_endpoint(
     _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:commit"))],
     event_bus: Annotated[EventBus | None, Depends(get_event_bus)] = None,
 ) -> dict[str, Any]:
+    from app.modules.operations.domain.enums import OperationType
+
+    op_service, operation_id = await _begin_tracked_operation(
+        event_bus,
+        op_type=OperationType.MERGE_BRANCH.value,
+        server_id=server_id,
+        actor_id=_tracked_actor_id(_current_user),
+        metadata={
+            "kind": "merge_branch",
+            "branch": body.target_branch_name,
+            "target_branch": body.target_branch_name,
+            "source_branch": body.source_branch_name,
+        },
+    )
     author_id = body.author_id or _current_user.get("sub")
     cmd = MergeCommitsCommand(
         server_id=server_id,
@@ -1060,8 +1141,15 @@ async def merge_commits_endpoint(
         caller_permissions=_effective_commit_permissions(_current_user),
         on_dirty=body.on_dirty,
     )
-    res = await command_bus.send(cmd)
-    data = check_command_result(res)
+    try:
+        res = await command_bus.send(cmd)
+        data = check_command_result(res)
+    except Exception as exc:
+        await _finish_tracked_operation(op_service, operation_id, failed=True, error=str(exc))
+        raise
+    await _finish_tracked_operation(op_service, operation_id, failed=False)
+    if isinstance(data, dict) and operation_id:
+        data["merge_operation_id"] = operation_id
     if body.target_branch_name == "main":
         commit_id = str(data.get("commit_id") or res.entity_id or "")
         if commit_id:
@@ -1116,164 +1204,11 @@ async def get_tag(
     return TagResponse(**tag)
 
 
-@router.post("/tests", response_model=dict[str, Any], status_code=202)
-async def run_isolated_test(
-    server_id: str,
-    body: RunIsolatedTestRequest,
-    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:test:execute"))],
-) -> dict[str, Any]:
-    cmd = RunIsolatedTestCommand(
-        server_id=server_id,
-        commit_id=body.commit_id,
-        branch_name=body.branch_name,
-        bot_count=body.bot_count,
-        duration_minutes=body.duration_minutes,
-        placement_mode=body.placement_mode,
-        bot_tech=body.bot_tech,
-        test_definition_id=body.test_definition_id,
-    )
-    res = await command_bus.send(cmd)
-    return check_command_result(res)
-
-
-@router.get("/tests", response_model=list[TestRunResponse])
-async def list_test_runs(
-    server_id: str,
-    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:read"))],
-    limit: int = Query(default=50, ge=1, le=100),
-) -> list[TestRunResponse]:
-    data = await query_bus.ask(GetServerTestRunsQuery(server_id=server_id, limit=limit))
-    return [TestRunResponse(**item) for item in data]
-
-
-@router.get("/tests/{test_id}", response_model=TestRunResponse)
-async def get_test_status(
-    server_id: str,
-    test_id: str,
-    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:read"))],
-) -> TestRunResponse:
-    data = await query_bus.ask(GetTestStatusQuery(server_id=server_id, test_id=test_id))
-    return TestRunResponse(**data)
-
-
-@router.get("/tests/{test_id}/evidence", response_model=EvidenceBundleResponse)
-async def get_test_run_evidence(
-    server_id: str,
-    test_id: str,
-    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:read"))],
-) -> EvidenceBundleResponse:
-    data = await query_bus.ask(GetTestRunEvidenceQuery(server_id=server_id, test_id=test_id))
-    return EvidenceBundleResponse(**data)
-
-
-@router.post("/tests/{test_id}/discard", response_model=dict[str, Any])
-async def discard_test(
-    server_id: str,
-    test_id: str,
-    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:test:execute"))],
-) -> dict[str, Any]:
-    cmd = DiscardTestCommand(server_id=server_id, test_id=test_id)
-    res = await command_bus.send(cmd)
-    return check_command_result(res)
-
-
-@router.get("/test-definitions", response_model=list[TestDefinitionResponse])
-async def list_test_definitions(
-    server_id: str,
-    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:read"))],
-) -> list[TestDefinitionResponse]:
-    data = await query_bus.ask(ListTestDefinitionsQuery(server_id=server_id))
-    return [TestDefinitionResponse(**item) for item in data]
-
-
-@router.post("/test-definitions", response_model=dict[str, Any], status_code=201)
-async def create_test_definition(
-    server_id: str,
-    body: TestDefinitionCreateRequest,
-    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:test:configure"))],
-) -> dict[str, Any]:
-    cmd = CreateTestDefinitionCommand(
-        server_id=server_id,
-        name=body.name,
-        description=body.description,
-        server_type=body.server_type,
-        bot_technology=body.bot_technology,
-        bot_count=body.bot_count,
-        duration_seconds=body.duration_seconds,
-        join_stagger_seconds=body.join_stagger_seconds,
-        connect_grace_seconds=body.connect_grace_seconds,
-        placement_mode=body.placement_mode,
-        assertion_rules=body.assertion_rules,
-        timeout_seconds=body.timeout_seconds,
-    )
-    res = await command_bus.send(cmd)
-    return check_command_result(res)
-
-
-@router.get("/test-definitions/{id}", response_model=TestDefinitionResponse)
-async def get_test_definition(
-    server_id: str,
-    id: str,
-    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:read"))],
-) -> TestDefinitionResponse:
-    data = await query_bus.ask(GetTestDefinitionQuery(server_id=server_id, definition_id=id))
-    if data is None:
-        raise HTTPException(status_code=404, detail=f"Test definition '{id}' not found")  # noqa: B904
-    return TestDefinitionResponse(**data)
-
-
-@router.put("/test-definitions/{id}", response_model=dict[str, Any])
-async def update_test_definition(
-    server_id: str,
-    id: str,
-    body: TestDefinitionUpdateRequest,
-    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:test:configure"))],
-) -> dict[str, Any]:
-    cmd = UpdateTestDefinitionCommand(
-        server_id=server_id,
-        definition_id=id,
-        name=body.name,
-        description=body.description,
-        server_type=body.server_type,
-        bot_technology=body.bot_technology,
-        bot_count=body.bot_count,
-        duration_seconds=body.duration_seconds,
-        join_stagger_seconds=body.join_stagger_seconds,
-        connect_grace_seconds=body.connect_grace_seconds,
-        placement_mode=body.placement_mode,
-        assertion_rules=body.assertion_rules,
-        timeout_seconds=body.timeout_seconds,
-    )
-    res = await command_bus.send(cmd)
-    return check_command_result(res)
-
-
-@router.delete("/test-definitions/{id}", response_model=dict[str, Any])
-async def delete_test_definition(
-    server_id: str,
-    id: str,
-    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:test:configure"))],
-) -> dict[str, Any]:
-    cmd = DeleteTestDefinitionCommand(server_id=server_id, definition_id=id)
-    res = await command_bus.send(cmd)
-    return check_command_result(res)
-
-
-@router.get("/settings", response_model=BotSettingsResponse)
-async def get_bot_settings(
+@router.get("/settings", response_model=VersioningSettingsResponse)
+async def get_versioning_settings(
     server_id: str,
     _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:read"))],
-) -> BotSettingsResponse:
+) -> VersioningSettingsResponse:
     async with database.session_factory() as session:
         server = await session.get(ServerModel, server_id)
         if not server:
@@ -1284,11 +1219,6 @@ async def get_bot_settings(
             parse_retention_policy as _parse_retention,
         )
         from app.modules.versioning.infrastructure.models import ServerRepoLeaseModel
-
-        resolved = BotConfigResolver.resolve_config(
-            server_type=server.server_type,
-            server_bot_settings=stored,
-        )
 
         lease = await session.get(ServerRepoLeaseModel, server_id)
         retention = (
@@ -1301,57 +1231,38 @@ async def get_bot_settings(
         except Exception:
             retention = "until_health_gate"
 
-        return BotSettingsResponse(
+        return VersioningSettingsResponse(
             server_id=server_id,
-            bot_count=stored.get("bot_count"),
-            duration_minutes=stored.get("duration_minutes"),
-            bot_tech=stored.get("bot_tech"),
-            placement_mode=stored.get("placement_mode"),
-            effective_bot_count=resolved.bot_count,
-            effective_duration_minutes=resolved.duration_minutes,
-            effective_bot_tech=resolved.bot_tech.value,
-            effective_placement_mode=resolved.placement_mode.value,
             previous_tree_retention=retention,
         )
 
 
-@router.put("/settings", response_model=BotSettingsResponse)
-async def update_bot_settings(
+@router.put("/settings", response_model=VersioningSettingsResponse)
+async def update_versioning_settings(
     server_id: str,
-    body: BotSettingsRequest,
-    _current_user: Annotated[dict, Depends(require_versioning_permission("server:test:configure"))],
-) -> BotSettingsResponse:
+    body: VersioningSettingsRequest,
+    _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:commit"))],
+) -> VersioningSettingsResponse:
     async with database.session_factory() as session:
         server = await session.get(ServerModel, server_id)
         if not server:
             raise HTTPException(status_code=404, detail="Server not found")  # noqa: B904
-
-        stored = server.bot_verification_settings or {}
-        new_settings = dict(stored)
-        if body.bot_count is not None:
-            new_settings["bot_count"] = body.bot_count
-        if body.duration_minutes is not None:
-            new_settings["duration_minutes"] = body.duration_minutes
-        if body.bot_tech is not None:
-            new_settings["bot_tech"] = body.bot_tech
-        if body.placement_mode is not None:
-            new_settings["placement_mode"] = body.placement_mode
 
         from app.modules.versioning.application.refresh_orchestrator import (
             parse_retention_policy as _parse_retention,
         )
         from app.modules.versioning.infrastructure.models import ServerRepoLeaseModel
 
-        retention_value = "until_health_gate"
+        lease = await session.get(ServerRepoLeaseModel, server_id)
+        retention_value = (
+            lease.previous_tree_retention if lease is not None else "until_health_gate"
+        )
         if body.previous_tree_retention is not None:
             try:
                 normalized, _ = _parse_retention(body.previous_tree_retention)
             except Exception as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc  # noqa: B904
-            new_settings["previous_tree_retention"] = normalized
             retention_value = normalized
-
-            lease = await session.get(ServerRepoLeaseModel, server_id)
             if lease is None:
                 lease = ServerRepoLeaseModel(
                     server_id=server_id, previous_tree_retention=normalized
@@ -1359,29 +1270,10 @@ async def update_bot_settings(
                 session.add(lease)
             else:
                 lease.previous_tree_retention = normalized
+            await session.commit()
 
-        server.bot_verification_settings = new_settings
-        await session.commit()
-
-        resolved = BotConfigResolver.resolve_config(
-            server_type=server.server_type,
-            server_bot_settings=new_settings,
-        )
-
-        lease = await session.get(ServerRepoLeaseModel, server_id)
-        if lease is not None:
-            retention_value = lease.previous_tree_retention
-
-        return BotSettingsResponse(
+        return VersioningSettingsResponse(
             server_id=server_id,
-            bot_count=new_settings.get("bot_count"),
-            duration_minutes=new_settings.get("duration_minutes"),
-            bot_tech=new_settings.get("bot_tech"),
-            placement_mode=new_settings.get("placement_mode"),
-            effective_bot_count=resolved.bot_count,
-            effective_duration_minutes=resolved.duration_minutes,
-            effective_bot_tech=resolved.bot_tech.value,
-            effective_placement_mode=resolved.placement_mode.value,
             previous_tree_retention=retention_value,
         )
 
@@ -1390,7 +1282,6 @@ async def update_bot_settings(
 async def get_preflight_status(
     server_id: str,
     _current_user: Annotated[dict, Depends(require_versioning_permission("server:version:read"))],
-    bot_count: int = Query(default=10, ge=0),
 ) -> PreflightResponse:
     async with database.session_factory() as session:
         server = await session.get(ServerModel, server_id)
@@ -1401,10 +1292,7 @@ async def get_preflight_status(
 
     reflink_ok = StorageCapabilityProbe.probe_path(server_dir) if server_dir else False
 
-    headroom = ResourcePreflightProbe.check_headroom(
-        bot_count=bot_count,
-        server_type=server_type,
-    )
+    headroom = ResourcePreflightProbe.check_headroom(server_type=server_type)
 
     error_msg = None
     if not headroom.passed:
@@ -2012,6 +1900,7 @@ async def post_refresh(
         target_lockfile=target_lockfile,
         force_full_upgrade_path=cross_version,
         run_health_gate=body.run_health_gate,
+        start_after_apply=body.start_after_apply,
         edit_selection=body.edit_selection,
     )
     actor_id = str(_current_user.get("user_id") or _current_user.get("id") or "")
@@ -2060,6 +1949,7 @@ async def post_refresh(
                 "branch": "main",
                 "cross_version": cross_version,
                 "run_health_gate": body.run_health_gate,
+                "start_after_apply": body.start_after_apply,
             },
             initial_steps=REFRESH_STEPS,
         )
@@ -2994,7 +2884,6 @@ async def get_branch_runtime(
         port_set=PortSetSchema(**port_set) if port_set else None,
         worktree_locked=bool(status.get("worktree_locked")),
         worktree_lock_reason=status.get("worktree_lock_reason"),
-        active_test_run=status.get("active_test_run"),
     )
 
 

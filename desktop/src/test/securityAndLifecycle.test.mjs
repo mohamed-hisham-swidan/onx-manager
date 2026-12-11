@@ -519,7 +519,7 @@ test("panel session fallback headers add CSP only when an HTML response lacks on
     assert.match(fallbackCsp, /object-src 'none'/);
     assert.match(fallbackCsp, /frame-ancestors 'none'/);
     assert.match(fallbackCsp, /connect-src 'self' ws: wss:/);
-    assert.match(fallbackCsp, /img-src 'self' data: blob:/);
+    assert.match(fallbackCsp, /img-src 'self' data: blob: https:/);
     assert.equal([...added["X-Content-Type-Options"]].join(","), "nosniff");
 
     const existing = {

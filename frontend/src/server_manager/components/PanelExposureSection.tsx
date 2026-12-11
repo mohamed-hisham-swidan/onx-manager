@@ -62,14 +62,14 @@ const PANEL_EXPOSURE_METHODS: ReadonlyArray<ExposureMethodCardItem> = [
   },
   {
     id: "cloudflare_tunnel",
-    icon: { kind: "brand", name: "cloudflare" },
+    icon: { kind: "image", src: "/images/cloudflare.png", alt: "Cloudflare" },
     title: "Cloudflare",
     description: "Encrypted HTTPS tunnel, works behind CGNAT.",
     badge: { label: "Recommended", className: "bg-accent-primary/12 text-text-accent shrink-0" },
   },
   {
     id: "playit_http",
-    icon: { kind: "brand", name: "playit" },
+    icon: { kind: "image", src: "/images/playit.png", alt: "playit.gg" },
     title: "playit.gg",
     description: "Panel tunnel via the shared playit agent.",
   },

@@ -91,7 +91,7 @@ async def test_spa_document_has_csp_with_inline_hash_and_security_headers(
         assert "frame-ancestors 'none'" in csp
         assert "connect-src 'self' ws: wss:" in csp
         assert "style-src 'self' 'unsafe-inline'" in csp
-        assert "img-src 'self' data: blob:" in csp
+        assert "img-src 'self' data: blob: https:" in csp
         assert "font-src 'self' data:" in csp
         assert expected_hash in csp
         script_directive = next(

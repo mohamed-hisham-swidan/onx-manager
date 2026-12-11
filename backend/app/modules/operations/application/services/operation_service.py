@@ -179,11 +179,9 @@ class OperationService:
                 )
 
         # 2. Per-target Concurrency Guard (§15.1)
-        # RUN_TEST is explicitly exempt from mutual exclusion
         if type in LIVE_MUTATING_TYPES and target_type == "server" and target_id:
             active_ops = await repo.get_active_for_target(target_type, target_id)
-            # Filter out RUN_TEST operations if any
-            blocking_ops = [op for op in active_ops if op.type != "RUN_TEST"]
+            blocking_ops = list(active_ops)
             tracked_id = self._executor.live_server_operation(target_id)
             # Terminal timeout is visible immediately, but compensation can still use disk.
             if (

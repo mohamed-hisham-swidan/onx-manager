@@ -670,16 +670,6 @@ Defined in `backend/app/api/v1/routers/exposure.py`.
 
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
-| `GET` | `/api/v1/servers/{server_id}/versioning/test-definitions` | `server:version:read` | — | `200 list[dict]` | List test definitions |
-| `POST` | `/api/v1/servers/{server_id}/versioning/test-definitions` | `server:test:configure` | `dict` | `201 dict` | Create test definition |
-| `GET` | `/api/v1/servers/{server_id}/versioning/test-definitions/{id}` | `server:version:read` | — | `200 dict` | Get test definition |
-| `PUT` | `/api/v1/servers/{server_id}/versioning/test-definitions/{id}` | `server:test:configure` | `dict` | `200 dict` | Update test definition |
-| `DELETE` | `/api/v1/servers/{server_id}/versioning/test-definitions/{id}` | `server:test:configure` | — | `204` | Delete test definition |
-| `GET` | `/api/v1/servers/{server_id}/versioning/tests` | `server:version:read` | — | `200 list[dict]` | List test runs |
-| `POST` | `/api/v1/servers/{server_id}/versioning/tests` | `server:test:execute` | `dict` | `201 dict` | Execute test run |
-| `GET` | `/api/v1/servers/{server_id}/versioning/tests/{test_id}` | `server:version:read` | — | `200 dict` | Get test run status |
-| `GET` | `/api/v1/servers/{server_id}/versioning/tests/{test_id}/evidence` | `server:version:read` | — | `200 dict` | Get test run evidence bundle |
-| `POST` | `/api/v1/servers/{server_id}/versioning/tests/{test_id}/discard` | `server:test:execute` | — | `200 dict` | Discard test run |
 
 ### Live Refresh, Rollback, Class-C Vault & Secrets
 
@@ -719,7 +709,7 @@ Defined in `backend/app/api/v1/routers/exposure.py`.
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
 | `GET` | `/api/v1/servers/{server_id}/versioning/settings` | `server:version:read` | — | `200 dict` | Get versioning settings |
-| `PUT` | `/api/v1/servers/{server_id}/versioning/settings` | `server:test:configure` | `dict` | `200 dict` | Update versioning settings |
+| `PUT` | `/api/v1/servers/{server_id}/versioning/settings` | `server:version:commit` | `dict` | `200 dict` | Update versioning settings |
 | `GET` | `/api/v1/servers/{server_id}/versioning/preflight` | `server:version:read` | — | `200 dict` | Run versioning preflight checks |
 
 ### Modpacks, Change Version & Mode Conversion

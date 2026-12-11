@@ -19,8 +19,8 @@ from app.core import resource_budget as rb_mod
 from app.core.config import AppSettings
 from app.core.event_bus import EventBus
 from app.core.exceptions import (
-    BotRunInsufficientResourcesError,
     InsufficientHostResourcesError,
+    InsufficientResourcesError,
 )
 from app.core.persistence.db import database
 from app.core.process_utils import (
@@ -886,27 +886,28 @@ async def test_docker_and_branch_providers_emit_memory_swap_and_cpus(tmp_path: P
 
 class TestResourcePreflightProbe:
     def test_scaling_and_headroom_checks(self) -> None:
-        assert ResourcePreflightProbe.calculate_required_resources(10, "vanilla") == (4096, 2)
-        assert ResourcePreflightProbe.calculate_required_resources(20, "vanilla") == (4596, 2)
-        assert ResourcePreflightProbe.calculate_required_resources(10, "forge") == (6144, 2)
-        assert ResourcePreflightProbe.calculate_required_resources(100, "forge") == (10644, 3)
+        assert ResourcePreflightProbe.calculate_required_resources("vanilla") == (4096, 2)
+        assert ResourcePreflightProbe.calculate_required_resources("forge") == (6144, 2)
+        assert ResourcePreflightProbe.calculate_required_resources(
+            "vanilla", custom_floor_mb=2048, custom_floor_cores=1
+        ) == (2048, 1)
 
         # Sufficient headroom passes
         with (
             patch("psutil.virtual_memory", return_value=SimpleNamespace(available=8 * 1024**3)),
             patch("os.cpu_count", return_value=8),
         ):
-            res = ResourcePreflightProbe.assert_sufficient_resources(10, server_type="vanilla")
+            res = ResourcePreflightProbe.assert_sufficient_resources(server_type="vanilla")
             assert res.passed is True and res.available_ram_mb == 8192
 
         # Insufficient RAM raises 422
         with (
             patch("psutil.virtual_memory", return_value=SimpleNamespace(available=2 * 1024**3)),
             patch("os.cpu_count", return_value=8),
-            pytest.raises(BotRunInsufficientResourcesError) as ram_exc,
+            pytest.raises(InsufficientResourcesError) as ram_exc,
         ):
-            ResourcePreflightProbe.assert_sufficient_resources(10, server_type="vanilla")
-        assert ram_exc.value.code == "BOT_RUN_INSUFFICIENT_RESOURCES"
+            ResourcePreflightProbe.assert_sufficient_resources(server_type="vanilla")
+        assert ram_exc.value.code == "INSUFFICIENT_RESOURCES"
         assert ram_exc.value.http_status == 422
         assert ram_exc.value.details["available_ram_mb"] == 2048
 
@@ -914,9 +915,9 @@ class TestResourcePreflightProbe:
         with (
             patch("psutil.virtual_memory", return_value=SimpleNamespace(available=16 * 1024**3)),
             patch("os.cpu_count", return_value=1),
-            pytest.raises(BotRunInsufficientResourcesError) as cpu_exc,
+            pytest.raises(InsufficientResourcesError) as cpu_exc,
         ):
-            ResourcePreflightProbe.assert_sufficient_resources(10, server_type="vanilla")
+            ResourcePreflightProbe.assert_sufficient_resources(server_type="vanilla")
         assert cpu_exc.value.details["available_cores"] == 1
 
 

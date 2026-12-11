@@ -129,10 +129,6 @@ from app.modules.versioning.application.commands.create_commit import (
     CreateCommitCommand,
     CreateCommitHandler,
 )
-from app.modules.versioning.application.commands.discard_test import (
-    DiscardTestCommand,
-    DiscardTestHandler,
-)
 from app.modules.versioning.application.commands.merge_commits import (
     MergeCommitsCommand,
     MergeCommitsHandler,
@@ -150,10 +146,6 @@ from app.modules.versioning.application.queries.get_server_branches import (
     GetServerBranchesHandler,
     GetServerBranchesQuery,
 )
-from app.modules.versioning.application.queries.get_test_status import (
-    GetTestStatusHandler,
-    GetTestStatusQuery,
-)
 from app.modules.versioning.application.refresh_orchestrator import (
     RETENTION_UNTIL_CONFIRM,
     RETENTION_UNTIL_HEALTH_GATE,
@@ -168,7 +160,6 @@ from app.modules.versioning.application.repo_lease import (
 from app.modules.versioning.domain.entities import (
     ServerBranch,
     ServerCommit,
-    ServerTestRun,
     ServerWorldSnapshot,
 )
 from app.modules.versioning.domain.lockfile import (
@@ -187,7 +178,6 @@ from app.modules.versioning.domain.repository import VersioningRepository
 from app.modules.versioning.domain.value_objects import (
     BranchStatus,
     CommitManifest,
-    TestRunStatus,
 )
 from app.modules.versioning.infrastructure import runtime_adapters
 from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
@@ -249,7 +239,6 @@ from app.modules.versioning.infrastructure.server_tree_scanner import (
     scan_server_tree,
 )
 from app.modules.versioning.infrastructure.storage_probe import StorageCapabilityProbe
-from app.modules.versioning.infrastructure.test_runner import TestExecutionRunner
 from app.modules.versioning.infrastructure.vault_crypto import MasterKek, load_master_kek
 from tests.helpers import open_test_client, seed_admin_header, seed_server, seed_system_state
 
@@ -1414,7 +1403,6 @@ class _InMemoryVersioningRepository(VersioningRepository):
         self.branches: dict[str, ServerBranch] = {}
         self.commits: dict[str, ServerCommit] = {}
         self.snapshots: dict[str, ServerWorldSnapshot] = {}
-        self.test_runs: dict[str, ServerTestRun] = {}
 
     async def get_branch(self, branch_id: str) -> ServerBranch | None:
         return self.branches.get(branch_id)
@@ -1465,24 +1453,6 @@ class _InMemoryVersioningRepository(VersioningRepository):
         self.snapshots[snapshot.id] = snapshot
         return snapshot
 
-    async def get_test_run(self, test_run_id: str) -> ServerTestRun | None:
-        return self.test_runs.get(test_run_id)
-
-    async def get_active_test_run_for_server(self, server_id: str) -> ServerTestRun | None:
-        for run in self.test_runs.values():
-            if run.server_id == server_id and run.status in (
-                TestRunStatus.PENDING,
-                TestRunStatus.RUNNING,
-            ):
-                return run
-        return None
-
-    async def list_test_runs(self, server_id: str, limit: int = 20) -> list[ServerTestRun]:
-        return [r for r in self.test_runs.values() if r.server_id == server_id][:limit]
-
-    async def save_test_run(self, test_run: ServerTestRun) -> ServerTestRun:
-        self.test_runs[test_run.id] = test_run
-        return test_run
 
 
 class _StaleOverrideInMemoryRepo(_InMemoryVersioningRepository):
@@ -1497,7 +1467,6 @@ class _StaleOverrideInMemoryRepo(_InMemoryVersioningRepository):
             self.branches = canonical_repo.branches
             self.commits = canonical_repo.commits
             self.snapshots = canonical_repo.snapshots
-            self.test_runs = canonical_repo.test_runs
         else:
             super().__init__()
         self.stale_branch = stale_branch
@@ -2034,29 +2003,6 @@ class TestHeadCasConcurrency:
             assert v_repo.branches[b_res.entity_id].head_commit_id == commit.id
 
     @pytest.mark.asyncio
-    async def test_discard_test_workflow(self) -> None:
-        server_repo = AsyncMock(spec=ServerRepository)
-        mock_server = MagicMock(spec=Server)
-        mock_server.deployment = ServerDeployment(root_path="/tmp/srv", working_directory=".")
-        server_repo.get.return_value = mock_server
-
-        v_repo = _InMemoryVersioningRepository()
-        await v_repo.save_test_run(
-            ServerTestRun(
-                id="t-discard", server_id="srv-1", commit_id="c-1", status=TestRunStatus.RUNNING
-            )
-        )
-
-        test_runner = AsyncMock(spec=TestExecutionRunner)
-        res = await DiscardTestHandler(server_repo, v_repo, test_runner=test_runner).handle(
-            DiscardTestCommand(server_id="srv-1", test_id="t-discard")
-        )
-        assert res.is_success
-        assert res.details["status"] == "CANCELLED"
-        assert v_repo.test_runs["t-discard"].status == TestRunStatus.CANCELLED
-        assert test_runner.cleanup_test.called
-
-    @pytest.mark.asyncio
     async def test_versioning_query_handlers(self) -> None:
         v_repo = _InMemoryVersioningRepository()
         await v_repo.save_branch(
@@ -2070,17 +2016,6 @@ class TestHeadCasConcurrency:
                 id="c-1", server_id="srv-1", branch_id="b-1", message="First", manifest=manifest
             )
         )
-        await v_repo.save_test_run(
-            ServerTestRun(
-                id="t-1",
-                server_id="srv-1",
-                commit_id="c-1",
-                status=TestRunStatus.PASSED,
-                bot_count=2,
-                duration_minutes=5,
-            )
-        )
-
         branches = await GetServerBranchesHandler(v_repo).handle(
             GetServerBranchesQuery(server_id="srv-1")
         )
@@ -2093,11 +2028,6 @@ class TestHeadCasConcurrency:
         assert len(commits) == 1
         assert commits[0]["message"] == "First"
 
-        t_status = await GetTestStatusHandler(v_repo).handle(
-            GetTestStatusQuery(server_id="srv-1", test_id="t-1")
-        )
-        assert t_status["status"] == "PASSED"
-        assert t_status["bot_count"] == 2
 
 
 class TestVersioningRepositoryCas:

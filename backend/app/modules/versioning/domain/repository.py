@@ -8,10 +8,8 @@ from app.modules.versioning.domain.entities import (
     Runtime,
     ServerBranch,
     ServerCommit,
-    ServerTestRun,
     ServerWorldSnapshot,
     Tag,
-    TestDefinition,
 )
 
 
@@ -69,27 +67,6 @@ class VersioningRepository(ABC):
     async def save_snapshot(self, snapshot: ServerWorldSnapshot) -> ServerWorldSnapshot:
         pass
 
-    # Test Runs
-    @abstractmethod
-    async def get_test_run(self, test_run_id: str) -> ServerTestRun | None:
-        pass
-
-    @abstractmethod
-    async def get_active_test_run_for_server(self, server_id: str) -> ServerTestRun | None:
-        pass
-
-    @abstractmethod
-    async def list_test_runs(self, server_id: str, limit: int = 20) -> list[ServerTestRun]:
-        pass
-
-    async def list_active_test_runs(self) -> list[ServerTestRun]:
-        """Global PENDING/RUNNING runs across all servers (Stage D admission ledger)."""
-        return []
-
-    @abstractmethod
-    async def save_test_run(self, test_run: ServerTestRun) -> ServerTestRun:
-        pass
-
     # Commit Parents
     async def get_commit_parents(self, commit_id: str) -> list[str]:
         _ = commit_id
@@ -130,22 +107,6 @@ class VersioningRepository(ABC):
 
     async def save_import_review(self, review: ImportReview) -> ImportReview:
         return review
-
-    # Test Definitions
-    async def get_test_definition(self, definition_id: str) -> TestDefinition | None:
-        _ = definition_id
-        return None
-
-    async def list_test_definitions(self, server_id: str) -> list[TestDefinition]:
-        _ = server_id
-        return []
-
-    async def save_test_definition(self, definition: TestDefinition) -> TestDefinition:
-        return definition
-
-    async def delete_test_definition(self, definition_id: str) -> bool:
-        _ = definition_id
-        return False
 
     # Runtimes
     async def get_runtime(self, runtime_id: str) -> Runtime | None:

@@ -174,6 +174,48 @@ describe("TopBar", () => {
     expect(screen.queryByLabelText("Background Operations")).not.toBeInTheDocument();
   });
 
+  it("renders human-readable labels for merge, branch, apply, and power operations", () => {
+    setAuth();
+    const base = {
+      target_type: "server",
+      target_id: "srv-1",
+      actor_id: null,
+      status: "RUNNING" as const,
+      idempotency_key: null,
+      current_step_id: null,
+      last_event_seq: 1,
+      failure_code: null,
+      error_message: null,
+      cancellation_requested: false,
+      timeout_seconds: 600,
+      created_at: "2026-11-23T00:00:00Z",
+      started_at: "2026-11-23T00:00:00Z",
+      finished_at: null,
+      elapsed_ms: 1000,
+      steps: [],
+    };
+    useOperationStore.setState({
+      operations: {
+        "op-merge": { ...base, id: "op-merge", type: "MERGE_BRANCH", metadata: { kind: "merge_branch" } },
+        "op-branch": { ...base, id: "op-branch", type: "CREATE_BRANCH", metadata: { kind: "create_branch" } },
+        "op-apply": { ...base, id: "op-apply", type: "SERVER_UPGRADE", metadata: { kind: "live_refresh" } },
+        "op-start": { ...base, id: "op-start", type: "START_SERVER", metadata: { kind: "start_server" } },
+        "op-github": { ...base, id: "op-github", type: "GITHUB_SYNC", metadata: {} },
+      },
+    });
+    renderTopBar();
+
+    const opBtn = screen.getByLabelText("Background Operations");
+    expect(opBtn).toHaveTextContent("Running (5)");
+    fireEvent.click(opBtn);
+
+    expect(screen.getByRole("menuitem", { name: /Merge Branch/i })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /Create Branch/i })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /Apply Changes/i })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /Start Server/i })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /GitHub Sync/i })).toBeInTheDocument();
+  });
+
   it("hides Switch Connection button in a standard web browser", () => {
     setAuth();
     renderTopBar();

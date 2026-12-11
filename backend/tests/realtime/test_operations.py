@@ -8,7 +8,6 @@ import json
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -62,24 +61,12 @@ from app.modules.server.domain.events import (
     ServerStoppedEvent,
 )
 from app.modules.shared.value_objects import ServerId
-from app.modules.versioning.application.commands.run_isolated_test import (
-    RunIsolatedTestCommand,
-    RunIsolatedTestHandler,
-)
 from app.modules.versioning.domain.events import (
     BranchCreatedEvent,
     CommitCreatedEvent,
     CommitPromotedEvent,
-    TestRunCompletedEvent,
-    TestRunStartedEvent,
 )
-from app.modules.versioning.domain.paths import resolve_test_dir
-from app.modules.versioning.domain.value_objects import TestRunStatus
 from app.modules.versioning.infrastructure.models import ServerUpgradeModel
-from app.modules.versioning.infrastructure.test_runner import (
-    DockerTestExecutionRunner,
-    TestHandle,
-)
 from app.websocket.authorization import ChannelAuthorizer
 from app.websocket.buffer import OfflineMessageBuffer
 from app.websocket.dispatcher import WS_DISPATCH_ALLOWLIST, EventDispatcher
@@ -93,7 +80,7 @@ from tests.helpers import (
     seed_server,
 )
 
-RUN_TEST_STEPS = [
+GENERIC_STEPS = [
     {"step_id": "ADMISSION_CHECK", "sequence": 1},
     {"step_id": "MATERIALIZE_STAGING", "sequence": 2, "safe_to_retry": True},
     {"step_id": "BOOTSTRAP_VERIFY", "sequence": 3, "safe_to_retry": True},
@@ -110,11 +97,11 @@ class _FakeBus:
         self.events.append(evt)
 
 
-async def _make_run_test_op(svc: OperationService, **kwargs: object) -> Operation:
-    kwargs.setdefault("type", "RUN_TEST")
+async def _make_op(svc: OperationService, **kwargs: object) -> Operation:
+    kwargs.setdefault("type", "GENERIC")
     kwargs.setdefault("target_type", "server")
     kwargs.setdefault("target_id", "srv-gap-1")
-    kwargs.setdefault("initial_steps", [dict(s) for s in RUN_TEST_STEPS])
+    kwargs.setdefault("initial_steps", [dict(s) for s in GENERIC_STEPS])
     return await svc.create_operation(**kwargs)  # type: ignore[arg-type]
 
 
@@ -208,7 +195,7 @@ def test_operation_aggregate_invalid_transitions_and_terminal_conflicts() -> Non
 
 def test_operation_aggregate_cancellation_and_retry_semantics() -> None:
     op = Operation.create(
-        type=OperationType.RUN_TEST.value,
+        type=OperationType.GENERIC.value,
         target_type=TargetType.SERVER.value,
     )
     op.add_step("STEP_1")
@@ -227,7 +214,7 @@ def test_operation_aggregate_cancellation_and_retry_semantics() -> None:
 
     # Retry requires safe_to_retry on failed step
     retry_op = Operation.create(
-        type=OperationType.RUN_TEST.value,
+        type=OperationType.GENERIC.value,
         target_type=TargetType.SERVER.value,
     )
     retry_op.add_step("STEP_1")
@@ -257,7 +244,7 @@ def test_operation_aggregate_cancellation_and_retry_semantics() -> None:
 @pytest.mark.asyncio
 async def test_operation_repository_persist_update_and_active_queries() -> None:
     op = Operation.create(
-        type="RUN_TEST",
+        type="GENERIC",
         target_type="server",
         target_id="srv-100",
         actor_id="user-1",
@@ -343,8 +330,8 @@ async def test_operation_repository_idempotency_lookup_and_uniqueness() -> None:
 
 @pytest.mark.asyncio
 async def test_operation_repository_atomic_cancel_and_timeout_guards() -> None:
-    op_cancel = Operation.create(type="RUN_TEST", target_type="server", target_id="srv-500")
-    op_timeout = Operation.create(type="RUN_TEST", target_type="server", target_id="srv-600")
+    op_cancel = Operation.create(type="GENERIC", target_type="server", target_id="srv-500")
+    op_timeout = Operation.create(type="GENERIC", target_type="server", target_id="srv-600")
     op_timeout.prepare()
     op_timeout.start()
 
@@ -450,7 +437,7 @@ async def test_operations_api_idempotency_and_concurrency_exemption() -> None:
         assert r1.status_code == 202 and r2.status_code == 202
         assert r1.json()["id"] == r2.json()["id"]
 
-        # Concurrent mutating ops conflict (409), while RUN_TEST is exempted
+        # Concurrent mutating ops conflict (409), while non-mutating GENERIC is exempted
         c1 = await client.post(
             "/api/v1/operations",
             json={"type": "BACKUP_RESTORE", "target_type": "server", "target_id": "srv-shared"},
@@ -468,10 +455,10 @@ async def test_operations_api_idempotency_and_concurrency_exemption() -> None:
         for _ in range(2):
             rt = await client.post(
                 "/api/v1/operations",
-                json={"type": "RUN_TEST", "target_type": "server", "target_id": "srv-shared"},
+                json={"type": "GENERIC", "target_type": "server", "target_id": "srv-shared"},
                 headers=writer,
             )
-            assert rt.status_code == 202 and rt.json()["type"] == "RUN_TEST"
+            assert rt.status_code == 202 and rt.json()["type"] == "GENERIC"
 
 
 @pytest.mark.asyncio
@@ -600,12 +587,12 @@ async def test_operation_cooperative_vs_immediate_cancellation() -> None:
     svc = OperationService(event_bus=_FakeBus())
 
     # Without registered executor task -> immediate CANCELLED
-    op_imm = await _make_run_test_op(svc)
+    op_imm = await _make_op(svc)
     assert svc.executor.cancel_task(op_imm.id) is False
     assert (await svc.request_cancellation(op_imm.id)).status == OperationStatus.CANCELLED
 
     # With registered task -> CANCEL_REQUESTED, task cancelled, idempotent confirm -> CANCELLED
-    op_coop = await _make_run_test_op(svc)
+    op_coop = await _make_op(svc)
     await svc.start_step(op_coop.id, "ADMISSION_CHECK")
     worker = asyncio.create_task(asyncio.Event().wait())
     svc.executor.register_task(op_coop.id, worker)
@@ -620,107 +607,10 @@ async def test_operation_cooperative_vs_immediate_cancellation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_runner_cleanup_cancelled_and_normal_paths(tmp_path: Path) -> None:
-    bus = _FakeBus()
-    svc = get_operation_service(event_bus=bus)
-    runner = DockerTestExecutionRunner()
-    server_dir = tmp_path / "srv-gap-1"
-    server_dir.mkdir(parents=True, exist_ok=True)
-
-    # 1. Cancelled path: retains debug logs, marks CANCELLED, rejects missing server_dir
-    op_cancel = await _make_run_test_op(svc)
-    await svc.start_step(op_cancel.id, "SYNTHETIC_PLAYER")
-    worker = asyncio.create_task(asyncio.Event().wait())
-    svc.executor.register_task(op_cancel.id, worker)
-    assert (await svc.request_cancellation(op_cancel.id)).status == OperationStatus.CANCEL_REQUESTED
-    with contextlib.suppress(asyncio.CancelledError):
-        await worker
-
-    cancel_dir = resolve_test_dir(server_dir, "t-cancel")
-    cancel_dir.mkdir(parents=True, exist_ok=True)
-    (cancel_dir / "debug.log").write_text("keep me")
-
-    handle_no_srv = TestHandle(
-        test_id="t-cancel",
-        server_id="srv-gap-1",
-        container_name="onx-test-missing-xyz",
-        test_dir=str(cancel_dir),
-        server_dir="",
-        sidecar_runner=None,
-        status=TestRunStatus.FAILED,
-        operation_id=op_cancel.id,
-    )
-    with pytest.raises(ValueError, match="authoritative server_dir is required"):
-        await runner.cleanup_test(handle_no_srv, passed=False, cancelled=True)
-
-    handle_cancel = TestHandle(
-        test_id="t-cancel",
-        server_id="srv-gap-1",
-        container_name="onx-test-missing-xyz",
-        test_dir=str(cancel_dir),
-        server_dir=str(server_dir),
-        sidecar_runner=None,
-        status=TestRunStatus.FAILED,
-        operation_id=op_cancel.id,
-    )
-    await runner.cleanup_test(handle_cancel, passed=False, cancelled=True, server_dir=server_dir)
-    reloaded_cancel = await svc.get_operation(op_cancel.id)
-    assert reloaded_cancel.status == OperationStatus.CANCELLED
-    assert reloaded_cancel.failure_code is None
-    assert reloaded_cancel.get_step("CLEANUP") is not None
-    assert (cancel_dir / "debug.log").exists()
-
-    # 2. Passed path -> COMPLETED and removes staging dir
-    op_ok = await _make_run_test_op(svc)
-    await svc.start_step(op_ok.id, "SYNTHETIC_PLAYER")
-    ok_dir = resolve_test_dir(server_dir, "t-ok")
-    ok_dir.mkdir(parents=True, exist_ok=True)
-    await runner.cleanup_test(
-        TestHandle(
-            test_id="t-ok",
-            server_id="srv-gap-1",
-            container_name="onx-test-missing-xyz",
-            test_dir=str(ok_dir),
-            server_dir=str(server_dir),
-            sidecar_runner=None,
-            status=TestRunStatus.PASSED,
-            operation_id=op_ok.id,
-        ),
-        passed=True,
-        server_dir=server_dir,
-    )
-    assert (await svc.get_operation(op_ok.id)).status == OperationStatus.COMPLETED
-    assert not ok_dir.exists()
-
-    # 3. Failed path -> FAILED with TEST_FAILED
-    op_bad = await _make_run_test_op(svc)
-    await svc.start_step(op_bad.id, "SYNTHETIC_PLAYER")
-    bad_dir = resolve_test_dir(server_dir, "t-bad")
-    bad_dir.mkdir(parents=True, exist_ok=True)
-    await runner.cleanup_test(
-        TestHandle(
-            test_id="t-bad",
-            server_id="srv-gap-1",
-            container_name="onx-test-missing-xyz",
-            test_dir=str(bad_dir),
-            server_dir=str(server_dir),
-            sidecar_runner=None,
-            status=TestRunStatus.FAILED,
-            operation_id=op_bad.id,
-        ),
-        passed=False,
-        server_dir=server_dir,
-    )
-    reloaded_bad = await svc.get_operation(op_bad.id)
-    assert reloaded_bad.status == OperationStatus.FAILED
-    assert reloaded_bad.failure_code == "TEST_FAILED"
-
-
-@pytest.mark.asyncio
-async def test_record_step_progress_persists_emits_and_runner_best_effort() -> None:
+async def test_record_step_progress_persists_and_emits() -> None:
     bus = _FakeBus()
     svc = OperationService(event_bus=bus)
-    op = await _make_run_test_op(svc)
+    op = await _make_op(svc)
     await svc.start_step(op.id, "SYNTHETIC_PLAYER")
     seq_before = (await svc.get_operation(op.id)).last_event_seq
 
@@ -734,11 +624,6 @@ async def test_record_step_progress_persists_emits_and_runner_best_effort() -> N
     assert bus.events[-1].event_type == "OperationStepEvent"  # type: ignore[attr-defined]
     assert bus.events[-1].progress == 0.4  # type: ignore[attr-defined]
 
-    # Runner progress ping swallows missing/unknown operation IDs without raising
-    runner = DockerTestExecutionRunner()
-    await runner._report_progress(None, "SYNTHETIC_PLAYER", 0.5)
-    await runner._report_progress("op-does-not-exist", "SYNTHETIC_PLAYER", 0.5)
-
 
 @pytest.mark.asyncio
 async def test_operation_timeout_commits_yields_to_cancel_and_watcher() -> None:
@@ -746,7 +631,7 @@ async def test_operation_timeout_commits_yields_to_cancel_and_watcher() -> None:
     svc = OperationService(event_bus=bus)
 
     # 1. Direct timeout commits TIMED_OUT once and emits OperationFailedEvent
-    op_t = await _make_run_test_op(svc, timeout_seconds=600)
+    op_t = await _make_op(svc, timeout_seconds=600)
     await svc.start_step(op_t.id, "BOOTSTRAP_VERIFY")
     assert await svc.executor._handle_timeout(op_t.id) is True
     reloaded = await svc.get_operation(op_t.id)
@@ -757,7 +642,7 @@ async def test_operation_timeout_commits_yields_to_cancel_and_watcher() -> None:
     assert await svc.executor._handle_timeout(op_t.id) is False
 
     # 2. Timeout yields to in-flight cancellation
-    op_c = await _make_run_test_op(svc)
+    op_c = await _make_op(svc)
     await svc.start_step(op_c.id, "BOOTSTRAP_VERIFY")
     task = asyncio.create_task(asyncio.Event().wait())
     svc.executor.register_task(op_c.id, task)
@@ -774,7 +659,7 @@ async def test_operation_timeout_commits_yields_to_cancel_and_watcher() -> None:
     assert svc.executor.schedule_timeout_watch("op-x", -5) is None
     assert svc.executor.schedule_timeout_watch("op-x", None) is None
 
-    op_w = await _make_run_test_op(svc)
+    op_w = await _make_op(svc)
     await svc.start_step(op_w.id, "BOOTSTRAP_VERIFY")
     watcher = svc.executor.schedule_timeout_watch(op_w.id, 0.02)
     assert watcher is not None
@@ -805,8 +690,8 @@ async def test_startup_reconciler_queue_policies(
 
     bus = _FakeBus()
     svc = OperationService(event_bus=bus)
-    queued = await _make_run_test_op(svc)
-    running = await _make_run_test_op(svc)
+    queued = await _make_op(svc)
+    running = await _make_op(svc)
     await svc.start_step(running.id, "ADMISSION_CHECK")
 
     await OperationRecoveryReconciler(event_bus=bus).reconcile_on_startup()
@@ -818,78 +703,6 @@ async def test_startup_reconciler_queue_policies(
     r = await svc.get_operation(running.id)
     assert r.status == OperationStatus.FAILED
     assert r.failure_code == "PROCESS_TERMINATED"
-
-
-@pytest.mark.asyncio
-async def test_run_isolated_test_timeout_budget_covers_full_run(tmp_path: Path) -> None:
-    """RUN_TEST op timeout = boot + duration + watchdog (no 600s false-fire)."""
-    bus = _FakeBus()
-    svc = get_operation_service(event_bus=bus)
-    captured: dict[str, object] = {}
-
-    server = SimpleNamespace(
-        server_id="srv-gap-1",
-        server_type="vanilla",
-        minecraft_version="1.21.1",
-        deployment=SimpleNamespace(server_dir=str(tmp_path)),
-        bot_verification_settings=None,
-        startup_timeout_seconds=None,
-        mode="advanced",
-    )
-    commit = SimpleNamespace(
-        id="commit-1",
-        server_id="srv-gap-1",
-        manifest=SimpleNamespace(
-            server_type="vanilla", minecraft_version="1.21.1", configs={}, mods=[]
-        ),
-    )
-
-    class _ServerRepo:
-        async def get(self, _sid: str) -> object:
-            return server
-
-    class _VersioningRepo:
-        async def list_commits(self, _sid: str, limit: int = 1) -> list[object]:
-            return [commit][:limit]
-
-        async def get_commit(self, _cid: str) -> object:
-            return commit
-
-        async def get_test_definition(self, _did: str) -> None:
-            return None
-
-        async def save_test_run(self, run: object) -> object:
-            captured["run"] = run
-            return run
-
-    class _Runner:
-        async def run_test(self, spec: SimpleNamespace) -> TestHandle:
-            captured["spec"] = spec
-            return TestHandle(
-                test_id=spec.test_id,
-                server_id=spec.server_id,
-                container_name="onx-test-x",
-                test_dir=str(tmp_path),
-                sidecar_runner=None,
-                status=TestRunStatus.BOOTING,
-                operation_id=spec.operation_id,
-            )
-
-        async def cleanup_test(self, _handle: TestHandle, passed: bool = True) -> None:
-            _ = passed
-
-    handler = RunIsolatedTestHandler(
-        server_repo=_ServerRepo(),  # type: ignore[arg-type]
-        versioning_repo=_VersioningRepo(),  # type: ignore[arg-type]
-        test_runner=_Runner(),  # type: ignore[arg-type]
-        event_bus=bus,  # type: ignore[arg-type]
-    )
-    res = await handler.handle(RunIsolatedTestCommand(server_id="srv-gap-1"))
-    assert res.success is True
-
-    op = await svc.get_operation(res.details["operation_id"])
-    assert op.timeout_seconds == 120 + 15 * 60 + 5 * 60
-    assert captured["spec"].operation_id == op.id  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------
@@ -922,7 +735,7 @@ async def test_operation_ws_projection_authorization_and_yaml_contract() -> None
     op_started = OperationStartedEvent(
         operation_id="op_test_1",
         event_seq=1,
-        type="RUN_TEST",
+        type="GENERIC",
         target_type="server",
         target_id="srv_456",
         server_id="srv_456",
@@ -1096,16 +909,6 @@ async def test_activity_subscriber_maps_domain_events_and_handles_edge_cases() -
             message="Add Dynmap",
             branch_name="feature-mod-update",
         ),
-        TestRunStartedEvent(
-            server_id="srv-v1",
-            test_id="test-run-1",
-            commit_id="cm-abcdef123",
-            bot_count=5,
-            duration_minutes=10,
-        ),
-        TestRunCompletedEvent(
-            server_id="srv-v1", test_id="test-run-1", commit_id="cm-abcdef123", passed=True
-        ),
     ):
         await sub.handle(evt)
 
@@ -1134,16 +937,12 @@ async def test_activity_subscriber_maps_domain_events_and_handles_edge_cases() -
         "backup.restored",
         "versioning.branch_created",
         "versioning.commit_created",
-        "versioning.test_started",
-        "versioning.test_completed",
         "versioning.promoted",
     ]
     assert "exit code: 1" in repo.logs[3].summary
     assert repo.logs[6].summary == "Plugin/mod 'SkinsRestorer 15.12.6' enabled"
     assert repo.logs[7].summary == "Plugin/mod 'TAB v6.2.1' disabled"
-    assert "5 bots" in repo.logs[12].summary
-    assert "verification passed" in repo.logs[13].summary
-    assert "cm-abcde" in repo.logs[14].summary
+    assert "cm-abcde" in repo.logs[12].summary
 
     # Ignores global events without server_id
     class _GlobalEvent(DomainEvent):

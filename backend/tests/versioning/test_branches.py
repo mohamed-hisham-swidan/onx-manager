@@ -32,7 +32,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.errors import _ERROR_STATUS_MAP, check_command_result
 from app.api.v1.routers import conversion as conversion_router
@@ -49,7 +49,6 @@ from app.core.config import AppSettings, ConfigFactory
 from app.core.container_hardening import NON_ROOT_TMP_ENV, apply_non_root_tmp_env
 from app.core.event_bus import EventBus
 from app.core.exceptions import (
-    BotRunInsufficientResourcesError,
     BranchConcurrencyLimitError,
     BranchProtectedError,
     BranchRuntimeActiveError,
@@ -60,6 +59,7 @@ from app.core.exceptions import (
     GitRepositoryStateError,
     GuardConfigurationError,
     HotCloneRefusedError,
+    InsufficientResourcesError,
     MCSError,
     NotFoundError,
     PortAllocationExhaustedError,
@@ -69,7 +69,6 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.host_state import HostStateLayout, ensure_host_state_layout
-from app.core.persistence.base import Base
 from app.core.persistence.db import database
 from app.core.query_bus import QueryBus
 from app.modules.activity.application.subscriber import ActivityEventSubscriber
@@ -136,32 +135,16 @@ from app.modules.versioning.application.commands.delete_branch import DeleteBran
 from app.modules.versioning.application.lockfile_service import LockfileService
 from app.modules.versioning.application.mode_guard import ensure_versioning_allowed
 from app.modules.versioning.application.modpack_upgrade_service import ModpackUpgradeService
-from app.modules.versioning.application.queries.get_server_test_runs import (
-    GetServerTestRunsHandler,
-    GetServerTestRunsQuery,
-)
-from app.modules.versioning.application.queries.get_test_evidence import (
-    GetTestRunEvidenceHandler,
-    GetTestRunEvidenceQuery,
-)
-from app.modules.versioning.application.queries.get_test_status import (
-    GetTestStatusHandler,
-    GetTestStatusQuery,
-)
 from app.modules.versioning.application.queries.scan_live_changes import (
     ScanLiveChangesHandler,
     ScanLiveChangesQuery,
 )
 from app.modules.versioning.application.scheduling.admission import (
-    _ACTIVE_STATUSES,
     BRANCH_DEFAULT_MEMORY_MB,
     BRANCH_MEMORY_FLOOR_MB,
     LIGHTWEIGHT_BRANCH_MEMORY_FLOOR_MB,
     MAX_CONCURRENT_BRANCH_RUNS_LIMIT,
     RuntimeAdmissionScheduler,
-    _admission_settings,
-    _claim_global_lock,
-    admit,
     admit_branch_runtime,
 )
 from app.modules.versioning.domain.dag import check_cycle, traverse_history
@@ -175,7 +158,6 @@ from app.modules.versioning.domain.entities import (
     Runtime,
     ServerBranch,
     ServerCommit,
-    ServerTestRun,
     Tag,
 )
 from app.modules.versioning.domain.lockfile import LecRef, LoaderRef, LockfileV21, dump_lockfile
@@ -185,9 +167,7 @@ from app.modules.versioning.domain.value_objects import (
     CommitManifest,
     MaterializationStatus,
     PathClassification,
-    PlacementMode,
     Revision,
-    TestRunStatus,
     Tree,
 )
 from app.modules.versioning.infrastructure import data_templates as dt_module
@@ -220,7 +200,6 @@ from app.modules.versioning.infrastructure.git_repository import (
 from app.modules.versioning.infrastructure.git_runner import GitRunner
 from app.modules.versioning.infrastructure.models import (
     ClassCSnapshotModel,
-    ServerAdmissionLeaseModel,
     ServerBranchModel,
     ServerCommitModel,
     ServerDataTemplateModel,
@@ -234,13 +213,7 @@ from app.modules.versioning.infrastructure.port_allocator import (
     validate_port_set_atomic,
 )
 from app.modules.versioning.infrastructure.repository import SQLVersioningRepository
-from app.modules.versioning.infrastructure.resource_probe import ResourcePreflightProbe
 from app.modules.versioning.infrastructure.server_secret_vault import ServerSecretVault
-from app.modules.versioning.infrastructure.test_env import build_test_container_env
-from app.modules.versioning.infrastructure.test_runner import (
-    DockerTestExecutionRunner,
-    TestHandle,
-)
 from app.registration import register_handlers
 from tests.helpers import (
     build_test_app,
@@ -959,75 +932,6 @@ class TestBranchProtectionDomain:
         assert main.status != BranchStatus.ARCHIVED
 
 
-class TestRunLifecycleInvariants:
-    def test_test_run_terminal_guards_and_non_terminal_transitions(self) -> None:
-        now = datetime.now(UTC)
-        run = ServerTestRun(
-            id="tr-1", server_id="srv-1", commit_id="c-1", status=TestRunStatus.PENDING
-        )
-        assert not run.is_terminal
-        run.mark_running()
-        assert not run.is_terminal
-        run.mark_passed(log_output="Server started successfully")
-        assert run.status == TestRunStatus.PASSED
-        assert run.is_terminal
-        run.expires_at = now + timedelta(hours=24.0)
-        assert run.expires_at > now
-
-        for terminal_status in (
-            TestRunStatus.PASSED,
-            TestRunStatus.FAILED,
-            TestRunStatus.CANCELLED,
-        ):
-            term = ServerTestRun(
-                id=f"tr-{terminal_status.value}",
-                server_id="srv-1",
-                commit_id="c-1",
-                status=terminal_status,
-                created_at=now,
-            )
-            assert term.is_terminal is True
-            with pytest.raises(ValueError, match="Cannot transition terminal test run"):
-                term.mark_running()
-            with pytest.raises(ValueError, match="Cannot transition terminal test run"):
-                term.mark_passed()
-            with pytest.raises(ValueError, match="Cannot transition terminal test run"):
-                term.mark_failed("late failure")
-            with pytest.raises(ValueError, match="Cannot transition terminal test run"):
-                term.mark_cancelled()
-
-    @pytest.mark.asyncio
-    async def test_atomic_persistence_commits_and_benignly_skips_terminal_rows(self) -> None:
-        runner = DockerTestExecutionRunner()
-        assert not hasattr(runner, "_server_locks")
-        assert not hasattr(runner, "_get_server_lock")
-
-        for rowcount, passed, reason in ((1, True, None), (0, False, "Late failure")):
-            cursor = MagicMock(rowcount=rowcount)
-            session = AsyncMock()
-            session.execute = AsyncMock(return_value=cursor)
-            ctx = AsyncMock()
-            ctx.__aenter__.return_value = session
-            with patch(
-                "app.core.persistence.db.database._session_factory", MagicMock(return_value=ctx)
-            ):
-                await runner._persist_test_outcome(
-                    test_id="test-atomic-1",
-                    passed=passed,
-                    failure_reason=reason,
-                    log_output="done",
-                    runtime_id="rt-12345678",
-                    evidence_bundle={"schema_version": "1.0"} if passed else None,
-                )
-            assert session.commit.called
-
-
-# =============================================================================
-# 2. Server Mode Guards (Simple vs Advanced, Fail-Closed, Guard Ordering,
-#    Conversion API, Advanced Mode Flag & Initialization, Persistence)
-# =============================================================================
-
-
 class TestAdvancedModeFlagAndCreation:
     def test_advanced_mode_config_defaults_and_env_parsing(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1452,11 +1356,6 @@ _MODE_GUARD_COMMAND_CASES: list[tuple[str, str, Any]] = [
         lambda: _build_guard_cmd("create_tag", "CreateTagCommand", name="v1", commit_id="c1"),
     ),
     (
-        "discard_test",
-        "DiscardTestHandler",
-        lambda: _build_guard_cmd("discard_test", "DiscardTestCommand", test_id="test-1"),
-    ),
-    (
         "dismiss_import_review",
         "DismissImportReviewHandler",
         lambda: _build_guard_cmd(
@@ -1489,11 +1388,6 @@ _MODE_GUARD_COMMAND_CASES: list[tuple[str, str, Any]] = [
         ),
     ),
     (
-        "run_isolated_test",
-        "RunIsolatedTestHandler",
-        lambda: _build_guard_cmd("run_isolated_test", "RunIsolatedTestCommand"),
-    ),
-    (
         "set_materialization_edit_mode",
         "SetMaterializationEditModeHandler",
         lambda: _build_guard_cmd(
@@ -1501,25 +1395,6 @@ _MODE_GUARD_COMMAND_CASES: list[tuple[str, str, Any]] = [
             "SetMaterializationEditModeCommand",
             materialization_id="mat-1",
             enabled=True,
-        ),
-    ),
-    (
-        "test_definitions",
-        "CreateTestDefinitionHandler",
-        lambda: _build_guard_cmd("test_definitions", "CreateTestDefinitionCommand", name="def"),
-    ),
-    (
-        "test_definitions",
-        "UpdateTestDefinitionHandler",
-        lambda: _build_guard_cmd(
-            "test_definitions", "UpdateTestDefinitionCommand", definition_id="def-1"
-        ),
-    ),
-    (
-        "test_definitions",
-        "DeleteTestDefinitionHandler",
-        lambda: _build_guard_cmd(
-            "test_definitions", "DeleteTestDefinitionCommand", definition_id="def-1"
         ),
     ),
     (
@@ -1685,16 +1560,6 @@ _VERSIONING_ROUTES: list[tuple[str, str, dict[str, Any] | None]] = [
     ("POST", "/tags", {"name": "v1", "commit_id": "c1"}),
     ("GET", "/tags", None),
     ("GET", "/tags/v1", None),
-    ("POST", "/tests", {}),
-    ("GET", "/tests", None),
-    ("GET", "/tests/test-1", None),
-    ("GET", "/tests/test-1/evidence", None),
-    ("POST", "/tests/test-1/discard", {}),
-    ("GET", "/test-definitions", None),
-    ("POST", "/test-definitions", {"name": "def"}),
-    ("GET", "/test-definitions/def-1", None),
-    ("PUT", "/test-definitions/def-1", {}),
-    ("DELETE", "/test-definitions/def-1", None),
     ("GET", "/settings", None),
     ("PUT", "/settings", {}),
     ("GET", "/preflight", None),
@@ -2100,9 +1965,9 @@ class TestModeConversionServiceAndApi:
             snapshot = cast(Any, await session.get(ClassCSnapshotModel, result.class_c_snapshot_id))
 
         assert row.mode == "advanced" and row.port == 25567
-        assert backup.status is BackupStatus.COMPLETED and backup.pinned is True
+        assert backup.status is BackupStatus.COMPLETED and backup.pinned is False
         assert backup.tier is BackupTier.TIER_1 and bool(backup.storage_path)
-        assert snapshot is not None and snapshot.server_id == sid and bool(snapshot.pinned) is True
+        assert snapshot is not None and snapshot.server_id == sid and bool(snapshot.pinned) is False
 
         lockfile = LockfileService(layout).read(sid)
         assert lockfile is not None
@@ -2160,7 +2025,7 @@ class TestModeConversionServiceAndApi:
         layout = _configure_host_env(tmp_path, monkeypatch)
         service = ConversionService(layout)
 
-        # 1. Secret guard rolls back repo/worktree while preserving pinned backups & source
+        # 1. Secret guard rolls back repo/worktree while preserving backups & source
         sid_sec = "srv-conv-sec"
         root_sec = tmp_path / "servers" / sid_sec
         _write_server_tree(root_sec, include_secret=True)
@@ -2189,9 +2054,9 @@ class TestModeConversionServiceAndApi:
             )
         assert row.mode == "simple"
         assert (
-            len(jobs) == 1 and jobs[0].status is BackupStatus.COMPLETED and jobs[0].pinned is True
+            len(jobs) == 1 and jobs[0].status is BackupStatus.COMPLETED and jobs[0].pinned is False
         )
-        assert len(snaps) == 1 and bool(snaps[0].pinned) is True
+        assert len(snaps) == 1 and bool(snaps[0].pinned) is False
 
         # 2. Tier-1 snapshot failure marks job FAILED and keeps mode simple
         sid_t1 = "srv-conv-t1"
@@ -3011,57 +2876,6 @@ class TestVersionControlCommandsQueriesAndProtection:
         assert {c["id"] for c in history} >= {r_ok.entity_id, "cm-a", "cm-b"}
 
     @pytest.mark.asyncio
-    async def test_test_run_queries_alignment_and_evidence_fallback(self) -> None:
-        test_run = ServerTestRun(
-            id="test-align-1",
-            server_id="srv-align",
-            commit_id="commit-align",
-            status=TestRunStatus.PASSED,
-            reserved_ram_mb=2048,
-            reserved_cores=2,
-            runtime_id="rt-align-99",
-            test_definition_id="td-align-1",
-            evidence_bundle={"schema_version": "1.0", "custom": "field"},
-            artifacts_purged=False,
-            operation_id="op-align-777",
-        )
-        mock_repo = MagicMock()
-        mock_repo.list_test_runs = AsyncMock(return_value=[test_run])
-        mock_repo.get_test_run = AsyncMock(return_value=test_run)
-
-        runs = await GetServerTestRunsHandler(versioning_repo=mock_repo).handle(
-            GetServerTestRunsQuery(server_id="srv-align")
-        )
-        status_dict = await GetTestStatusHandler(versioning_repo=mock_repo).handle(
-            GetTestStatusQuery(server_id="srv-align", test_id="test-align-1")
-        )
-        for d in (runs[0], status_dict):
-            assert d["operation_id"] == "op-align-777"
-            assert (d["reserved_ram_mb"], d["reserved_cores"]) == (2048, 2)
-            assert d["runtime_id"] == "rt-align-99"
-            assert d["test_definition_id"] == "td-align-1"
-            assert d["artifacts_purged"] is False
-            assert d["evidence_bundle"] == {"schema_version": "1.0", "custom": "field"}
-
-        fb_run = ServerTestRun(
-            id="test-fb-1",
-            server_id="srv-fb",
-            commit_id="c-fb",
-            status=TestRunStatus.PASSED,
-            evidence_bundle=None,
-            operation_id="op-fb-888",
-        )
-        s_repo = MagicMock(get=AsyncMock())
-        v_repo = MagicMock(
-            get_test_run=AsyncMock(return_value=fb_run), get_runtime=AsyncMock(return_value=None)
-        )
-        ev = await GetTestRunEvidenceHandler(server_repo=s_repo, versioning_repo=v_repo).handle(
-            GetTestRunEvidenceQuery(server_id="srv-fb", test_id="test-fb-1")
-        )
-        assert ev["schema_version"] == "1.0" and ev["operation_id"] == "op-fb-888"
-        assert {"boot_passed", "boot_gate_passed"} <= set(ev["assertions"])
-        assert {"blamed_mod", "suspected_culprit_mods"} <= set(ev["crash_analysis"])
-
     @pytest.mark.asyncio
     async def test_branch_protection_commands_merge_commit_auto_commit_and_audit(
         self, tmp_path: Path
@@ -4373,288 +4187,6 @@ class TestTrackBBranchIsolation:
 # =============================================================================
 
 
-class TestBootingStatusAndGlobalAdmission:
-    def test_booting_status_active_set_and_transitions(self) -> None:
-        assert TestRunStatus.BOOTING == "BOOTING"
-        assert _ACTIVE_STATUSES == (
-            TestRunStatus.PENDING,
-            TestRunStatus.BOOTING,
-            TestRunStatus.RUNNING,
-        )
-        run = ServerTestRun(
-            id="run-12345",
-            server_id="srv-12345",
-            commit_id="c" * 40,
-            status=TestRunStatus.PENDING,
-            bot_count=1,
-            placement_mode=PlacementMode.SIDECAR,
-        )
-        run.mark_booting()
-        assert run.status == TestRunStatus.BOOTING
-        run.mark_running()
-        assert run.status == TestRunStatus.RUNNING
-        run.mark_passed()
-        assert run.status == TestRunStatus.PASSED
-
-    @staticmethod
-    async def _row_by_id(engine: AsyncEngine, run_id: str) -> dict[str, Any]:
-        async with engine.connect() as conn:
-            res = await conn.execute(
-                ServerTestRunModel.__table__.select().where(
-                    ServerTestRunModel.__table__.c.id == run_id
-                )
-            )
-            return dict(res.mappings().one())
-
-    @staticmethod
-    async def _insert_run(
-        engine: AsyncEngine,
-        run_id: str,
-        *,
-        server_id: str = "srv-d-1",
-        status: str = TestRunStatus.PENDING.value,
-        created_at: datetime | None = None,
-        reserved_ram_mb: int | None = None,
-        reserved_cores: int | None = None,
-    ) -> None:
-        async with engine.connect() as conn:
-            await conn.execute(
-                ServerTestRunModel.__table__.insert().values(
-                    id=run_id,
-                    server_id=server_id,
-                    commit_id="c-d-1",
-                    node_id="local",
-                    status=status,
-                    created_at=created_at or datetime.now(UTC),
-                    bot_count=5,
-                    duration_minutes=15,
-                    placement_mode="sidecar",
-                    bot_tech="auto",
-                    reserved_ram_mb=reserved_ram_mb,
-                    reserved_cores=reserved_cores,
-                )
-            )
-            await conn.commit()
-
-    @pytest.mark.asyncio
-    async def test_global_admission_cap_earmarks_drain_and_lease_seed(self) -> None:
-        assert _admission_settings() == (3, 6.0)
-        engine = database._engine
-        assert engine is not None
-        p1, p2 = _big_headroom()
-        with p1, p2:
-            with pytest.raises(ConflictError, match="Global concurrent test-run cap"):
-                await admit(
-                    server_id="srv-d-1",
-                    commit_id="c-d-1",
-                    bot_count=5,
-                    server_type="paper",
-                    engine=engine,
-                    max_runs=0,
-                )
-
-            exp_ram, exp_cores = ResourcePreflightProbe.calculate_required_resources(5, "paper")
-            for i in range(3):
-                res = await admit(
-                    server_id="srv-d-1",
-                    commit_id="c-d-1",
-                    bot_count=5,
-                    server_type="paper",
-                    engine=engine,
-                    max_runs=3,
-                )
-                assert res.occupied_count == i
-                assert (res.test_run.reserved_ram_mb, res.test_run.reserved_cores) == (
-                    exp_ram,
-                    exp_cores,
-                )
-                row = await self._row_by_id(engine, res.test_run.id)
-                assert row["status"] == TestRunStatus.PENDING.value
-                assert (row["reserved_ram_mb"], row["reserved_cores"]) == (exp_ram, exp_cores)
-
-            with pytest.raises(ConflictError, match="Global concurrent test-run cap"):
-                await admit(
-                    server_id="srv-d-1",
-                    commit_id="c-d-1",
-                    bot_count=5,
-                    server_type="paper",
-                    engine=engine,
-                    max_runs=3,
-                )
-
-            async with engine.connect() as conn:
-                lease_rows = (
-                    (await conn.execute(select(ServerAdmissionLeaseModel.id))).scalars().all()
-                )
-                assert lease_rows == [1]
-
-    @pytest.mark.asyncio
-    async def test_occupied_uses_stored_earmarks_and_backfills_null_legacy_rows(self) -> None:
-        engine = database._engine
-        assert engine is not None
-        p1, p2 = _big_headroom()
-        with p1, p2:
-            await self._insert_run(engine, "legacy-1", reserved_ram_mb=None, reserved_cores=None)
-            exp_ram, exp_cores = ResourcePreflightProbe.calculate_required_resources(5, "paper")
-            first = await admit(
-                server_id="srv-d-1",
-                commit_id="c-d-1",
-                bot_count=5,
-                server_type="paper",
-                engine=engine,
-                max_runs=10,
-            )
-            legacy = await self._row_by_id(engine, "legacy-1")
-            assert (legacy["reserved_ram_mb"], legacy["reserved_cores"]) == (exp_ram, exp_cores)
-            stored_ram = first.test_run.reserved_ram_mb
-            assert stored_ram is not None and stored_ram > 1000
-
-        # Shrinking the formula does NOT reduce already-stored earmarks
-        total_stored = stored_ram + exp_ram
-        t1, t2 = _tight_headroom(total_stored + 100 - 1)
-        with (
-            patch.object(
-                ResourcePreflightProbe, "calculate_required_resources", return_value=(100, 1)
-            ),
-            t1,
-            t2,
-        ):
-            with pytest.raises(BotRunInsufficientResourcesError) as exc_info:
-                await admit(
-                    server_id="srv-d-2",
-                    commit_id="c-d-1",
-                    bot_count=5,
-                    server_type="paper",
-                    engine=engine,
-                    max_runs=10,
-                )
-            assert exc_info.value.details["occupied"] == 2
-            assert exc_info.value.details["earmarked_ram_mb"] == total_stored
-
-    @pytest.mark.asyncio
-    async def test_stale_reaping_on_success_and_denial_and_concurrent_gather(self) -> None:
-        engine = database._engine
-        assert engine is not None
-        p1, p2 = _big_headroom()
-        with p1, p2:
-            old = datetime.now(UTC) - timedelta(hours=7)
-            await self._insert_run(
-                engine,
-                "stale-1",
-                status=TestRunStatus.RUNNING.value,
-                created_at=old,
-                reserved_ram_mb=4096,
-                reserved_cores=2,
-            )
-            res = await admit(
-                server_id="srv-d-1",
-                commit_id="c-d-1",
-                bot_count=5,
-                server_type="paper",
-                engine=engine,
-                max_runs=3,
-                stale_hours=6.0,
-            )
-            assert res.occupied_count == 0
-            stale = await self._row_by_id(engine, "stale-1")
-            assert stale["status"] == TestRunStatus.CANCELLED.value
-            assert stale["failure_reason"] == "stale reservation reaped"
-
-            # 1 occupied + cap 3 -> exactly 2 of 5 concurrent racers admitted
-            async def _one(i: int) -> Any:
-                return await admit(
-                    server_id=f"srv-race-{i}",
-                    commit_id="c-d-1",
-                    bot_count=5,
-                    server_type="paper",
-                    engine=engine,
-                    max_runs=3,
-                )
-
-            results = await asyncio.gather(*(_one(i) for i in range(5)), return_exceptions=True)
-            assert len([r for r in results if not isinstance(r, BaseException)]) == 2
-            assert len([r for r in results if isinstance(r, ConflictError)]) == 3
-
-            # Now full (3/3): insert stale row and verify denied admission still persists reap
-            await self._insert_run(
-                engine,
-                "stale-denied",
-                status=TestRunStatus.RUNNING.value,
-                created_at=old,
-                reserved_ram_mb=4096,
-                reserved_cores=2,
-            )
-            with pytest.raises(ConflictError, match="Global concurrent test-run cap"):
-                await admit(
-                    server_id="srv-d-9",
-                    commit_id="c-d-1",
-                    bot_count=5,
-                    server_type="paper",
-                    engine=engine,
-                    max_runs=3,
-                )
-            stale_d = await self._row_by_id(engine, "stale-denied")
-            assert stale_d["status"] == TestRunStatus.CANCELLED.value
-            assert stale_d["failure_reason"] == "stale reservation reaped"
-
-    @pytest.mark.asyncio
-    async def test_two_engines_observe_cross_connection_earmark_and_lock_dialects(
-        self, tmp_path: Path
-    ) -> None:
-        shared = tmp_path / "shared_adm.db"
-        eng_a = create_async_engine(f"sqlite+aiosqlite:///{shared.as_posix()}")
-        eng_b = create_async_engine(f"sqlite+aiosqlite:///{shared.as_posix()}")
-        async with eng_a.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-        try:
-            p1, p2 = _big_headroom()
-            with p1, p2:
-                first = await admit(
-                    server_id="srv-d-1",
-                    commit_id="c-d-1",
-                    bot_count=5,
-                    server_type="paper",
-                    engine=eng_a,
-                    max_runs=10,
-                )
-            stored = first.test_run.reserved_ram_mb or 0
-            req, _ = ResourcePreflightProbe.calculate_required_resources(5, "paper")
-            q1, q2 = _tight_headroom(stored + req - 100)
-            with q1, q2, pytest.raises(BotRunInsufficientResourcesError):
-                await admit(
-                    server_id="srv-d-2",
-                    commit_id="c-d-1",
-                    bot_count=5,
-                    server_type="paper",
-                    engine=eng_b,
-                    max_runs=10,
-                )
-        finally:
-            await eng_a.dispose()
-            await eng_b.dispose()
-
-        class _FakeConn:
-            def __init__(self, dialect_name: str) -> None:
-                self.dialect = SimpleNamespace(name=dialect_name)
-                self.statements: list[str] = []
-
-            async def execute(self, stmt: Any) -> Any:
-                self.statements.append(str(stmt))
-                return SimpleNamespace(scalar_one_or_none=lambda: None)
-
-            async def exec_driver_sql(self, sql: str) -> None:
-                self.statements.append(sql)
-
-        pg = _FakeConn("postgresql")
-        await _claim_global_lock(pg)
-        assert any("FOR UPDATE" in s for s in pg.statements)
-
-        sq = _FakeConn("sqlite")
-        await _claim_global_lock(sq)
-        assert "BEGIN IMMEDIATE" in sq.statements
-        assert not any("FOR UPDATE" in s for s in sq.statements)
-
-
 class TestBranchRuntimeAdmission:
     @pytest.mark.asyncio
     async def test_branch_admission_windows_fail_closed_and_constants(
@@ -4737,7 +4269,7 @@ class TestBranchRuntimeAdmission:
         with (
             patch("psutil.virtual_memory", return_value=SimpleNamespace(available=0)),
             patch("os.cpu_count", return_value=1),
-            pytest.raises(BotRunInsufficientResourcesError),
+            pytest.raises(InsufficientResourcesError),
         ):
             await admit_branch_runtime(
                 server_id="srv-adm-1", branch_name="hr", commit_sha="h" * 40, engine=engine
@@ -6043,25 +5575,35 @@ class TestGeneralVersioningApi:
             )
             assert len(r_list.json()) == 1 and r_list.json()[0]["name"] == "feat-test"
 
-            # Bot verification settings GET/PUT + RBAC
+            # Versioning settings GET/PUT + RBAC (retention policy only)
             r_set_get = await client.get(
                 f"/api/v1/servers/{sid}/versioning/settings",
                 headers=await self._headers(["server:version:read"]),
             )
-            assert r_set_get.status_code == 200 and r_set_get.json()["effective_bot_count"] == 5
+            assert r_set_get.status_code == 200
+            assert r_set_get.json()["previous_tree_retention"] == "until_health_gate"
+            assert "effective_bot_count" not in r_set_get.json()
             assert (
                 await client.put(
                     f"/api/v1/servers/{sid}/versioning/settings",
-                    json={"bot_count": 20, "duration_minutes": 30},
+                    json={"previous_tree_retention": "24h"},
                     headers=await self._headers(["server:version:read"]),
                 )
             ).status_code == 403
             r_set_put = await client.put(
                 f"/api/v1/servers/{sid}/versioning/settings",
-                json={"bot_count": 20, "duration_minutes": 30},
-                headers=await self._headers(["server:test:configure"]),
+                json={"previous_tree_retention": "24h"},
+                headers=await self._headers(["server:version:commit"]),
             )
-            assert r_set_put.status_code == 200 and r_set_put.json()["effective_bot_count"] == 20
+            assert r_set_put.status_code == 200
+            assert r_set_put.json()["previous_tree_retention"] == "24h"
+            assert (
+                await client.put(
+                    f"/api/v1/servers/{sid}/versioning/settings",
+                    json={"bot_count": 20},
+                    headers=await self._headers(["server:version:commit"]),
+                )
+            ).status_code == 422
 
             # Preflight endpoint
             with patch(
@@ -6069,13 +5611,13 @@ class TestGeneralVersioningApi:
                 return_value=True,
             ):
                 r_pre = await client.get(
-                    f"/api/v1/servers/{sid}/versioning/preflight?bot_count=10",
+                    f"/api/v1/servers/{sid}/versioning/preflight",
                     headers=await self._headers(["server:version:read"]),
                 )
                 assert r_pre.status_code == 200 and r_pre.json()["reflink_supported"] is True
                 assert {"available_ram_mb", "available_cores"} <= set(r_pre.json())
 
-            # Commits + test runs & discard endpoints
+            # Commits endpoints
             with (
                 patch(
                     "app.modules.versioning.infrastructure.storage_probe."
@@ -6113,76 +5655,6 @@ class TestGeneralVersioningApi:
                 )
                 assert r_cl.status_code == 200 and r_cl.json()[0]["id"] == commit_id
 
-                # Test runs execute / status / list / discard + RBAC
-                assert (
-                    await client.post(
-                        f"/api/v1/servers/{sid}/versioning/tests",
-                        json={"commit_id": commit_id, "bot_count": 5, "duration_minutes": 2},
-                        headers=await self._headers(["server:version:read"]),
-                    )
-                ).status_code == 403
-
-                with (
-                    patch(
-                        "app.modules.versioning.infrastructure.test_runner."
-                        "DockerTestExecutionRunner.run_test",
-                        new_callable=AsyncMock,
-                    ) as mock_run,
-                    patch(
-                        "app.modules.versioning.infrastructure.test_runner."
-                        "DockerTestExecutionRunner.cleanup_test",
-                        new_callable=AsyncMock,
-                    ),
-                ):
-                    mock_run.return_value = TestHandle(
-                        test_id="test-run-api-1",
-                        server_id=sid,
-                        container_name="onx-test-test-run-api-1",
-                        test_dir=str(srv_dir),
-                        sidecar_runner=None,
-                        status=TestRunStatus.RUNNING,
-                    )
-                    r_t = await client.post(
-                        f"/api/v1/servers/{sid}/versioning/tests",
-                        json={"commit_id": commit_id, "bot_count": 5, "duration_minutes": 2},
-                        headers=await self._headers(["server:test:execute"]),
-                    )
-                    assert r_t.status_code == 202
-                    test_id = r_t.json()["test_id"]
-
-                    r_ts = await client.get(
-                        f"/api/v1/servers/{sid}/versioning/tests/{test_id}",
-                        headers=await self._headers(["server:version:read"]),
-                    )
-                    assert r_ts.status_code == 200 and r_ts.json()["status"] in (
-                        "BOOTING",
-                        "RUNNING",
-                    )
-
-                    assert (
-                        await client.get(
-                            f"/api/v1/servers/{sid}/versioning/tests",
-                            headers=await self._headers(["server:read"]),
-                        )
-                    ).status_code == 403
-                    r_tl = await client.get(
-                        f"/api/v1/servers/{sid}/versioning/tests",
-                        headers=await self._headers(["server:version:read"]),
-                    )
-                    assert r_tl.status_code == 200 and r_tl.json()[0]["id"] == test_id
-
-                    assert (
-                        await client.post(
-                            f"/api/v1/servers/{sid}/versioning/tests/{test_id}/discard",
-                            headers=await self._headers(["server:version:read"]),
-                        )
-                    ).status_code == 403
-                    assert (
-                        await client.post(
-                            f"/api/v1/servers/{sid}/versioning/tests/{test_id}/discard",
-                            headers=await self._headers(["server:test:execute"]),
-                        )
-                    ).status_code == 200
 
 
 _POSIX_ONLY = pytest.mark.skipif(
@@ -6206,15 +5678,6 @@ def test_mp14_non_root_tmp_env_applied_across_containers(tmp_path: Path) -> None
     apply_non_root_tmp_env(custom_env)
     assert custom_env["HOME"] == "/custom"
     assert custom_env["XDG_CACHE_HOME"] == "/tmp/.cache"
-
-    # test_env.build_test_container_env includes HOME/XDG_*
-    strat = SimpleNamespace(driver="none")
-    test_env = build_test_container_env(
-        server_type="paper", minecraft_version="1.21.4", strategy=strat  # type: ignore[arg-type]
-    )
-    assert test_env["HOME"] == "/tmp"
-    assert test_env["XDG_CACHE_HOME"] == "/tmp/.cache"
-    assert test_env["XDG_CONFIG_HOME"] == "/tmp/.config"
 
     # branch container create args include HOME/XDG_*
     args = build_branch_docker_create_args(

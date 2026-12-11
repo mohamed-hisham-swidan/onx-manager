@@ -1314,12 +1314,12 @@ describe("ServerExposurePage", () => {
       expect(screen.getByText(/Service bind:/)).toBeInTheDocument();
     });
 
-    it("renders real brand marks for playit and Cloudflare method cards", async () => {
+    it("renders brand images for playit and Cloudflare method cards", async () => {
       const { container } = renderServerExposurePage();
 
       expect(await screen.findByText("Network & Public Exposure")).toBeInTheDocument();
-      expect(container.querySelector('svg[aria-label="playit"]')).not.toBeNull();
-      expect(container.querySelector('svg[aria-label="cloudflare"]')).not.toBeNull();
+      expect(container.querySelector('img[alt="playit.gg"]')).not.toBeNull();
+      expect(container.querySelector('img[alt="Cloudflare"]')).not.toBeNull();
 
       // Port Forward uses the bidirectional port glyph, not the generic network dots.
       const portForwardCard = screen.getByRole("button", { name: /Port Forward/i });

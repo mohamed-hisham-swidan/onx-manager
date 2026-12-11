@@ -111,12 +111,12 @@ describe("PanelExposureSection Component", () => {
     expect(screen.queryByText("Selected")).not.toBeInTheDocument();
   });
 
-  it("renders real brand marks for Cloudflare and playit method cards", async () => {
+  it("renders brand images for Cloudflare and playit method cards", async () => {
     const { container } = renderPanelExposureSection();
 
     expect(await screen.findByText("Panel Remote Access")).toBeInTheDocument();
-    expect(container.querySelector('svg[aria-label="cloudflare"]')).not.toBeNull();
-    expect(container.querySelector('svg[aria-label="playit"]')).not.toBeNull();
+    expect(container.querySelector('img[alt="Cloudflare"]')).not.toBeNull();
+    expect(container.querySelector('img[alt="playit.gg"]')).not.toBeNull();
   });
 
   it("renders Cloudflare card with Recommended badge, overflow protection, and checkmark selection without clipping Selected text", async () => {

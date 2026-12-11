@@ -324,6 +324,8 @@ async def run_tracked_refresh(
                         },
                     )
                 await _log("Test Boot skipped by user.")
+                if request.start_after_apply:
+                    await _log("Starting server with applied changes...")
                 current = STEP_FINALIZE
                 with contextlib.suppress(Exception):
                     await op_service.start_step(op_id, STEP_FINALIZE)

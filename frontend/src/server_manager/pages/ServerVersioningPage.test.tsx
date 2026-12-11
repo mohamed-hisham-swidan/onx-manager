@@ -32,8 +32,8 @@ const mockApi = {
   getServerCommits: vi.fn(),
   createServerCommit: vi.fn(),
   diffCommits: vi.fn(),
-  getBotSettings: vi.fn(),
-  updateBotSettings: vi.fn(),
+  getVersioningSettings: vi.fn(),
+  updateVersioningSettings: vi.fn(),
   getServerTags: vi.fn().mockResolvedValue([]),
   createTag: vi.fn(),
   getLiveChanges: vi.fn().mockResolvedValue({ changes: [], auto_commit: null }),
@@ -190,16 +190,8 @@ const mockCommits = [
   },
 ];
 
-const mockBotSettings = {
+const mockVersioningSettings = {
   server_id: "srv-vers-1",
-  bot_count: 10,
-  duration_minutes: 15,
-  bot_tech: "auto",
-  placement_mode: "sidecar",
-  effective_bot_count: 10,
-  effective_duration_minutes: 15,
-  effective_bot_tech: "fakeplayer_next",
-  effective_placement_mode: "sidecar",
   previous_tree_retention: "until_confirm",
 };
 
@@ -263,7 +255,7 @@ describe("ServerVersioningPage", () => {
     });
     mockApi.getServerBranches.mockResolvedValue(mockBranches);
     mockApi.getServerCommits.mockResolvedValue(mockCommits);
-    mockApi.getBotSettings.mockResolvedValue(mockBotSettings);
+    mockApi.getVersioningSettings.mockResolvedValue(mockVersioningSettings);
     mockApi.listDataTemplates.mockResolvedValue([]);
     mockApi.getBranchRuntime.mockResolvedValue(null);
     mockApi.diffCommits.mockResolvedValue({
@@ -746,8 +738,8 @@ describe("ServerVersioningPage", () => {
   it("exposes Retention Policy, GitHub Sync, and formatted Vault in Sync & Vault tab", async () => {
     const user = userEvent.setup();
     mockApi.getGitHubStatus.mockResolvedValue(buildGitHubStatus());
-    mockApi.updateBotSettings.mockResolvedValue({
-      ...mockBotSettings,
+    mockApi.updateVersioningSettings.mockResolvedValue({
+      ...mockVersioningSettings,
       previous_tree_retention: "24h",
     });
 
@@ -761,7 +753,7 @@ describe("ServerVersioningPage", () => {
     await user.click(screen.getByRole("button", { name: "Save Policy" }));
 
     await waitFor(() => {
-      expect(mockApi.updateBotSettings).toHaveBeenCalledWith("srv-vers-1", {
+      expect(mockApi.updateVersioningSettings).toHaveBeenCalledWith("srv-vers-1", {
         previous_tree_retention: "24h",
       });
     });

@@ -192,19 +192,6 @@ class ActivityEventSubscriber(EventHandler):
                 f"Snapshot commit '{msg}' created on branch '{bname}'",
                 "versioning.commit_created",
             )
-        if event_name == "TestRunStartedEvent":
-            cid = getattr(event, "commit_id", "")[:8]
-            bots = getattr(event, "bot_count", 1)
-            return (
-                f"Isolated test run started ({bots} bots) for commit {cid}",
-                "versioning.test_started",
-            )
-        if event_name == "TestRunCompletedEvent":
-            passed = getattr(event, "passed", False)
-            if passed:
-                return "Isolated bot verification passed", "versioning.test_completed"
-            reason = getattr(event, "failure_reason", "verification failed")
-            return f"Isolated bot verification failed: {reason}", "versioning.test_completed"
         if event_name == "CommitPromotedEvent":
             cid = getattr(event, "commit_id", "")[:8]
             return f"Test commit {cid} promoted to production", "versioning.promoted"

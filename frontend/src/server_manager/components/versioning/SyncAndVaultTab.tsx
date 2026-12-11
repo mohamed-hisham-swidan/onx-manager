@@ -9,7 +9,7 @@ import {
   type GitHubSyncAlertState,
 } from "@/server_manager/components/versioning/GitHubSyncPanel";
 import type {
-  BotSettings,
+  VersioningSettings,
   ClassCSnapshot,
   DataTemplate,
   DynamicClassCEntry,
@@ -24,7 +24,7 @@ export interface SyncAndVaultTabProps {
   branches: ServerBranch[];
   canEdit: boolean;
   // Retention settings
-  settings: BotSettings | null;
+  settings: VersioningSettings | null;
   isSavingRetention: boolean;
   onSaveRetention: (policy: string) => Promise<void>;
   // GitHub

@@ -154,7 +154,7 @@ class BackupSaga:
         if mandatory:
             async with UnitOfWork() as uow:
                 job = await SQLBackupRepository(uow.session).get_job(backup_id)
-                self._require_pending_pin(job, server_id, backup_type)
+                self._require_pending_tier1_backup(job, server_id, backup_type)
 
         # A required backup runs under the offline maintenance lease. A stale
         # running status in the server row must not trigger an online save.
@@ -253,16 +253,17 @@ class BackupSaga:
                     logger.exception("Could not remove failed backup publication %s", path)
 
     @staticmethod
-    def _require_pending_pin(job: BackupJob, server_id: ServerId, backup_type: BackupType) -> None:
+    def _require_pending_tier1_backup(
+        job: BackupJob, server_id: ServerId, backup_type: BackupType
+    ) -> None:
         if (
             job.server_id != server_id
             or backup_type is not BackupType.FULL
             or job.backup_type is not backup_type
             or job.tier is not BackupTier.TIER_1
-            or not job.pinned
             or job.status is not BackupStatus.PENDING
         ):
-            raise BackupAdmissionError("Required backup has no matching pending Tier-1 pin")
+            raise BackupAdmissionError("Required backup has no matching pending Tier-1 backup")
 
     async def _persist_result(
         self,
@@ -278,7 +279,7 @@ class BackupSaga:
             repo = SQLBackupRepository(uow.session)
             job = await repo.get_job(backup_id)
             if mandatory:
-                self._require_pending_pin(job, server_id, backup_type)
+                self._require_pending_tier1_backup(job, server_id, backup_type)
             if failure is None:
                 job.mark_completed(
                     size_bytes=self._result_size,

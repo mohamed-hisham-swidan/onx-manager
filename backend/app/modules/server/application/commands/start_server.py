@@ -65,12 +65,10 @@ from app.modules.versioning.infrastructure.refresh_journal import (
 logger = logging.getLogger(f"{IDENTITY.logger_prefix_new}.commands.start_server")
 
 
-async def _is_live_tree_diverged_from_main(server_id: str, server_root: Path) -> bool:
-    """Return True when the live deployed commit SHA differs from ``refs/heads/main``.
-
-    Prevents ``StartServerHandler`` from silently overwriting a historically
-    restored commit or an auto-rolled-back live tree with ``refs/heads/main``.
-    """
+async def _resolve_main_and_deployed_shas(
+    server_id: str, server_root: Path
+) -> tuple[str | None, str | None]:
+    """Return ``(refs/heads/main SHA, deployed live SHA)`` for a server."""
     from app.core.host_state import resolve_host_state_layout
     from app.modules.versioning.infrastructure.refresh_journal import (
         RefreshJournalRepository,
@@ -79,8 +77,9 @@ async def _is_live_tree_diverged_from_main(server_id: str, server_root: Path) ->
     layout = resolve_host_state_layout()
     repo_git = layout.repo_dir(server_id) / "repo.git"
     if not repo_git.is_dir():
-        return False
+        return None, None
 
+    main_sha: str | None = None
     try:
         rev_res = await asyncio.to_thread(
             subprocess.run,
@@ -89,13 +88,10 @@ async def _is_live_tree_diverged_from_main(server_id: str, server_root: Path) ->
             text=True,
             timeout=10,
         )
-        if rev_res.returncode != 0:
-            return False
-        main_sha = rev_res.stdout.strip()
-        if not main_sha:
-            return False
+        if rev_res.returncode == 0:
+            main_sha = rev_res.stdout.strip() or None
     except Exception:
-        return False
+        return None, None
 
     deployed_sha: str | None = None
     marker = server_root / ".onx-complete.json"
@@ -113,7 +109,223 @@ async def _is_live_tree_diverged_from_main(server_id: str, server_root: Path) ->
             if latest is not None and getattr(latest, "target_main_sha", None):
                 deployed_sha = str(latest.target_main_sha).strip() or None
 
-    return bool(deployed_sha and deployed_sha != main_sha)
+    return main_sha, deployed_sha
+
+
+async def _is_live_tree_diverged_from_main(server_id: str, server_root: Path) -> bool:
+    """Return True when the live deployed commit SHA differs from ``refs/heads/main``.
+
+    Prevents ``StartServerHandler`` from silently overwriting a historically
+    restored commit or an auto-rolled-back live tree with ``refs/heads/main``.
+    """
+    main_sha, deployed_sha = await _resolve_main_and_deployed_shas(server_id, server_root)
+    return bool(deployed_sha and main_sha and deployed_sha != main_sha)
+
+
+class _MainForwardSyncDecision:
+    """Outcome of checking whether merged ``main`` should sync before start."""
+
+    def __init__(
+        self,
+        action: str,
+        *,
+        deployed_sha: str | None = None,
+        main_sha: str | None = None,
+        preview: object | None = None,
+        conflicting_paths: tuple[str, ...] = (),
+        reason: str = "",
+    ) -> None:
+        self.action = action
+        self.deployed_sha = deployed_sha
+        self.main_sha = main_sha
+        self.preview = preview
+        self.conflicting_paths = conflicting_paths
+        self.reason = reason
+
+
+async def _evaluate_main_forward_sync(
+    server_id: str, server_root: Path
+) -> _MainForwardSyncDecision:
+    """Decide whether start must first apply a forward-merged ``main``.
+
+    Actions: ``current`` (deployed == main, fast path), ``diverged`` (live
+    tree was intentionally restored or rolled back; preserve it),
+    ``conflict`` (forward merge exists but live edits conflict), or ``sync``
+    (clean forward merge ready to apply).
+    """
+    from app.core.exceptions import ConflictError
+
+    main_sha, deployed_sha = await _resolve_main_and_deployed_shas(server_id, server_root)
+    if not main_sha or not deployed_sha or deployed_sha == main_sha:
+        return _MainForwardSyncDecision(
+            "current", deployed_sha=deployed_sha, main_sha=main_sha
+        )
+
+    from app.core.host_state import resolve_host_state_layout
+
+    layout = resolve_host_state_layout()
+    repo_git = layout.repo_dir(server_id) / "repo.git"
+    try:
+        ancestor_res = await asyncio.to_thread(
+            subprocess.run,
+            [
+                "git",
+                "--git-dir",
+                str(repo_git),
+                "merge-base",
+                "--is-ancestor",
+                deployed_sha,
+                main_sha,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        return _MainForwardSyncDecision(
+            "diverged", deployed_sha=deployed_sha, main_sha=main_sha
+        )
+    if ancestor_res.returncode != 0:
+        return _MainForwardSyncDecision(
+            "diverged",
+            deployed_sha=deployed_sha,
+            main_sha=main_sha,
+            reason="deployed commit is not an ancestor of main",
+        )
+
+    from app.modules.versioning.infrastructure.refresh_journal import (
+        RefreshJournalRepository,
+    )
+
+    with contextlib.suppress(Exception):
+        latest_journal = await RefreshJournalRepository(layout).get_latest_for_server(server_id)
+        if latest_journal is not None and getattr(latest_journal, "phase", "") == "ROLLED_BACK":
+            return _MainForwardSyncDecision(
+                "diverged",
+                deployed_sha=deployed_sha,
+                main_sha=main_sha,
+                reason="latest refresh journal is a rollback",
+            )
+
+    from app.modules.versioning.application.edit_preview import preview_server_edit
+
+    try:
+        preview = await preview_server_edit(
+            layout, server_id, "deploy", main_sha, root=Path(server_root)
+        )
+    except ConflictError as exc:
+        return _MainForwardSyncDecision(
+            "conflict",
+            deployed_sha=deployed_sha,
+            main_sha=main_sha,
+            reason=str(exc),
+        )
+    except Exception as exc:
+        return _MainForwardSyncDecision(
+            "conflict",
+            deployed_sha=deployed_sha,
+            main_sha=main_sha,
+            reason=str(exc),
+        )
+
+    conflicting = tuple(
+        str(entry.path) for entry in preview.entries if entry.action == "conflict"
+    )
+    if conflicting:
+        return _MainForwardSyncDecision(
+            "conflict",
+            deployed_sha=deployed_sha,
+            main_sha=main_sha,
+            preview=preview,
+            conflicting_paths=conflicting,
+        )
+    return _MainForwardSyncDecision(
+        "sync", deployed_sha=deployed_sha, main_sha=main_sha, preview=preview
+    )
+
+
+async def _build_refresh_service_for_start_sync(server_id: str, event_bus: EventBus) -> object:
+    from app.registration import _build_live_refresh_service
+
+    return await _build_live_refresh_service(server_id, event_bus=event_bus)
+
+
+async def _run_main_forward_sync(
+    *,
+    server_id: str,
+    server_root: Path,
+    event_bus: EventBus,
+    decision: _MainForwardSyncDecision,
+) -> None:
+    """Apply a clean forward-merged ``main`` to the live tree before start.
+
+    Uses the same rollback-safe live refresh as the manual deploy action,
+    without a test boot, so the container spawns on the updated files.
+    """
+    from app.core.host_state import resolve_host_state_layout
+    from app.modules.versioning.application.edit_preview import EditSelection
+    from app.modules.versioning.application.refresh_orchestrator import (
+        STAGING_SUFFIX,
+        LiveRefreshRequest,
+        _read_deployed_lockfile_sync,
+    )
+
+    layout = resolve_host_state_layout()
+    live = Path(server_root)
+    deployed_lockfile = await asyncio.to_thread(
+        _read_deployed_lockfile_sync, layout, server_id, live, decision.deployed_sha
+    )
+    target_lockfile = await asyncio.to_thread(
+        _read_deployed_lockfile_sync, layout, server_id, live, decision.main_sha
+    )
+    cross_version = bool(
+        deployed_lockfile is not None
+        and target_lockfile is not None
+        and (
+            getattr(deployed_lockfile, "mc", None) != getattr(target_lockfile, "mc", None)
+            or getattr(getattr(deployed_lockfile, "loader", None), "id", None)
+            != getattr(getattr(target_lockfile, "loader", None), "id", None)
+        )
+    )
+
+    retention_policy: str = "until_health_gate"
+    with contextlib.suppress(Exception):
+        from app.modules.versioning.infrastructure.models import ServerRepoLeaseModel
+
+        async with database.session_factory() as session:
+            lease = await session.get(ServerRepoLeaseModel, server_id)
+            if lease is not None and lease.previous_tree_retention:
+                retention_policy = str(lease.previous_tree_retention)
+
+    def _measure_live() -> int:
+        total = 0
+        for root, _dirs, files in os.walk(live):
+            for name in files:
+                with contextlib.suppress(OSError):
+                    total += (Path(root) / name).stat().st_size
+        return total
+
+    export_bytes = await asyncio.to_thread(_measure_live)
+    preview = decision.preview
+    preview_id = str(getattr(preview, "preview_id", "") or "")
+    service = await _build_refresh_service_for_start_sync(server_id, event_bus)
+    await service.refresh(  # type: ignore[attr-defined]
+        LiveRefreshRequest(
+            server_id=server_id,
+            live_dir=str(live),
+            staging_dir=f"{live}{STAGING_SUFFIX}",
+            export_bytes=export_bytes,
+            retention_policy=retention_policy,
+            previous_main_sha=decision.deployed_sha or "",
+            target_main_sha=decision.main_sha or "",
+            deployed_lockfile=deployed_lockfile,
+            target_lockfile=target_lockfile,
+            force_full_upgrade_path=cross_version,
+            run_health_gate=False,
+            start_after_apply=False,
+            edit_selection=EditSelection(preview_id=preview_id, choices={}),
+        )
+    )
 
 
 class StartServerCommand(Command):
@@ -394,12 +606,63 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                 )
 
             if str(getattr(server.mode, "value", server.mode)).lower() == "advanced":
+                from app.core.exceptions import ConflictError as _ConflictError
+
+                async def _fail_start_for_live_conflict(
+                    message: str, conflicting_files: list[str],
+                ) -> CommandResult:
+                    async with UnitOfWork(self._event_bus) as _uow:
+                        _repo = SQLServerRepository(_uow.session)
+                        _srv = await _repo.get(server_id)
+                        _srv.mark_stopped()
+                        await _repo.save(_srv)
+                        for _event in _srv.collect_events():
+                            _uow.add_event(_event)
+                        await _uow.commit()
+                    return CommandResult(
+                        success=False,
+                        error=message,
+                        error_code="LIVE_SYNC_CONFLICT",
+                        data={
+                            "server_id": sid,
+                            "conflicting_files": conflicting_files,
+                        },
+                    )
+
+                decision: _MainForwardSyncDecision | None = None
                 try:
                     live_root = Path(server.deployment.server_directory())
-                    diverged = await _is_live_tree_diverged_from_main(sid, live_root)
-                    if diverged:
+                    decision = await _evaluate_main_forward_sync(sid, live_root)
+                    if decision.action == "conflict":
+                        _files = ", ".join(decision.conflicting_paths[:5])
+                        _detail = (
+                            f" Conflicting files: {_files}."
+                            if _files
+                            else (f" {decision.reason}." if decision.reason else "")
+                        )
+                        return await _fail_start_for_live_conflict(
+                            "Live server files conflict with merged main changes; "
+                            "resolve the conflicts with Apply Changes before starting."
+                            + _detail,
+                            list(decision.conflicting_paths),
+                        )
+                    if decision.action == "sync":
+                        await _run_main_forward_sync(
+                            server_id=sid,
+                            server_root=live_root,
+                            event_bus=self._event_bus,
+                            decision=decision,
+                        )
+                        async with UnitOfWork(self._event_bus) as _uow:
+                            _repo = SQLServerRepository(_uow.session)
+                            _refreshed = await _repo.get(server_id)
+                            if _refreshed is not None:
+                                server = _refreshed
+                                server_name = server.name
+                                port = server.properties.port.value
+                    elif decision.action == "diverged":
                         logger.info(
-                            "Skipping main branch plugin sync during start (live tree diverged "
+                            "Preserving live tree during start (deployed commit diverged "
                             'from refs/heads/main) — server="%s" server_id=%s',
                             server_name,
                             sid,
@@ -414,9 +677,16 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                             server,
                             force_prune=True,
                         )
+                except _ConflictError as exc:
+                    return await _fail_start_for_live_conflict(
+                        "Live server files conflict with merged main changes; "
+                        "resolve the conflicts with Apply Changes before starting. "
+                        f"{exc}",
+                        [],
+                    )
                 except Exception as exc:
                     logger.warning(
-                        'Main branch plugin sync failed during start — server="%s" '
+                        'Main branch sync during start failed — server="%s" '
                         "server_id=%s error_type=%s error=%s",
                         server_name,
                         sid,

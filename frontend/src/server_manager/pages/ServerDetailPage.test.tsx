@@ -4,7 +4,6 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Routes, Route, useLocation, useNavigate } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ApiError, type MetricsSnapshot } from "@/services/api";
-import { queryKeys } from "@/services/queryClient";
 import { useAttentionAckStore } from "@/stores/attentionAckStore";
 import type { RuntimeDiagnosticsResponse, ServerDetailResponse } from "@/server_manager/types";
 import { ServerDetailPage } from "./ServerDetailPage";
@@ -690,74 +689,4 @@ describe("ServerDetailPage", () => {
     expect(screen.queryByText(/• Online/i)).not.toBeInTheDocument();
   });
 
-  it("mounts read-only ServerConsole with Compatibility Test Run badge when branch has active_test_run", () => {
-    mockData = {
-      ...mockServer,
-      mode: "advanced",
-      server_type: "paper",
-      status: "stopped",
-    };
-    mockBranchContext = {
-      branch: "upgrade-1.21.4",
-      gitBacked: true,
-      isMainBranch: false,
-      isReadOnly: false,
-      setBranch: vi.fn(),
-    };
-
-    const qc = new QueryClient({
-      defaultOptions: { queries: { staleTime: Infinity, retry: false } },
-    });
-    qc.setQueryData(["auth", "me"], {
-      user_id: "u1",
-      username: "admin",
-      email: null,
-      display_name: "Admin",
-      is_active: true,
-      roles: ["owner"],
-      permissions: ["admin:full"],
-      created_at: "",
-      last_login_at: null,
-    });
-    qc.setQueryData(queryKeys.versioning.branchRuntime("srv-1", "upgrade-1.21.4"), {
-      server_id: "srv-1",
-      branch_name: "upgrade-1.21.4",
-      runtime_status: "running",
-      container_provisioned: true,
-      container_name: "onx-test-test-123",
-      runtime_id: "rt-test-123",
-      active_commit_sha: "abc1234",
-      data_template_id: null,
-      allow_public_test_join: false,
-      container_liveness: true,
-      port_set: null,
-      worktree_locked: false,
-      worktree_lock_reason: null,
-      active_test_run: {
-        test_id: "test-123",
-        container_name: "onx-test-test-123",
-        status: "running",
-        commit_id: "abc1234",
-      },
-    });
-
-    render(
-      <QueryClientProvider client={qc}>
-        <MemoryRouter initialEntries={["/servers/srv-1"]}>
-          <Routes>
-            <Route path="/servers/:serverId" element={<ServerDetailPage />} />
-          </Routes>
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-
-    const consoleEl = screen.getByTestId("server-console");
-    expect(consoleEl).toHaveAttribute("data-readonly", "true");
-    expect(consoleEl).toHaveAttribute("data-readonly-badge", "Compatibility Test Run");
-    expect(screen.getByTestId("branch-compatibility-test-badge")).toHaveTextContent(
-      "Compatibility Test Run",
-    );
-    expect(screen.queryByTestId("branch-container-unprovisioned-state")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("branch-console-destroy-btn")).not.toBeInTheDocument();
-  });
 });

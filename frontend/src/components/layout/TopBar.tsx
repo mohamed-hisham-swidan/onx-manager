@@ -9,6 +9,7 @@ import { BrandLogo } from "@/components/brand/BrandLogo";
 import { ConfigureCredentialsModal } from "@/components/auth/ConfigureCredentialsModal";
 import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import type { OperationDetail } from "@/operations/types";
+import { getOperationKindLabel } from "@/operations/hooks/useServerActiveOperation";
 
 const OPERATION_LABELS: Record<string, string> = {
   MODPACK_INSTALL: "Modpack Install",
@@ -21,9 +22,23 @@ const OPERATION_LABELS: Record<string, string> = {
   BACKUP_VERIFY: "Verify Backup",
   PLUGIN_INSTALL: "Install Plugin",
   MOD_INSTALL: "Install Mod",
+  MERGE_BRANCH: "Merge Branch",
+  CREATE_BRANCH: "Create Branch",
+  START_SERVER: "Start Server",
+  STOP_SERVER: "Stop Server",
+  RESTART_SERVER: "Restart Server",
+  ROLLBACK_UPGRADE: "Rollback",
+  CREATE_DATA_TEMPLATE: "Create Data Template",
+  GITHUB_SYNC: "GitHub Sync",
+  DELETE_SERVER: "Delete Server",
+  UPDATE_SERVER: "Update Server",
+  PREPARE_UPGRADE_TEST: "Prepare Test",
+  GENERIC: "Operation",
 };
 
 function formatOperationLabel(op: OperationDetail): string {
+  const kindLabel = getOperationKindLabel(op.metadata);
+  if (kindLabel) return kindLabel;
   const known = OPERATION_LABELS[op.type];
   if (known) return known;
   return op.type
@@ -258,10 +273,7 @@ export function TopBar() {
                     <span>Failed ({failedOpList.length})</span>
                   </>
                 ) : (
-                  <>
-                    <span className="h-2 w-2 rounded-full bg-status-success" />
-                    <span>Tasks ({completedOpList.length})</span>
-                  </>
+                  <span>Tasks</span>
                 )}
                 <Icon name="chevron-down" size={12} />
               </button>

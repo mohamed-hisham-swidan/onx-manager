@@ -96,7 +96,7 @@ function applyWindowIcon(win, icon) {
 
 const PANEL_FALLBACK_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-  "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; " +
+  "img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' ws: wss:; " +
   "object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
 function headerValue(headers, lowerName) {

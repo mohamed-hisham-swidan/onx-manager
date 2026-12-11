@@ -311,6 +311,7 @@ function ServerVersioningPageInner() {
   } | null>(null);
   const navigatedOpRef = useRef<string | null>(null);
   const settledOpRef = useRef<string | null>(null);
+  const startAfterApplyRef = useRef(false);
 
   const [mergeSourceBranch, setMergeSourceBranch] = useState<string | null>(
     null,
@@ -604,10 +605,13 @@ function ServerVersioningPageInner() {
     if (!serverId || !canEdit) return;
     setError(null);
     setActionSuccess(null);
+    const startAfterApply = startAfterApplyRef.current;
+    startAfterApplyRef.current = false;
     const res = await mutations.refreshServer.mutateAsync({
       edit_selection: selection,
       background: true,
       run_health_gate: runHealthGate,
+      ...(startAfterApply ? { start_after_apply: true } : {}),
       target_main_sha: targetCommitSha,
     });
     const shortSha = targetCommitSha ? targetCommitSha.slice(0, 8) : "main";
@@ -655,6 +659,7 @@ function ServerVersioningPageInner() {
       return;
     }
     setServerStoppedConfirmed(true);
+    startAfterApplyRef.current = true;
     try {
       await queryClient.invalidateQueries({
         queryKey: queryKeys.servers.detail(serverId),
@@ -1519,6 +1524,7 @@ function ServerVersioningPageInner() {
         initialTestBoot={deployTestBoot}
         onConfirm={handleDeployOrRestore}
         onClose={() => {
+          startAfterApplyRef.current = false;
           setDeployModalTarget({ open: false, commit: null });
           setDeployTestBoot(false);
           setServerStoppedConfirmed(false);
@@ -1546,6 +1552,7 @@ function ServerVersioningPageInner() {
           refreshAll();
         }}
         onDeployMain={() => {
+          startAfterApplyRef.current = false;
           setDeployTestBoot(false);
           setDeployModalTarget({ open: true, commit: null });
         }}

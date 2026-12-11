@@ -674,7 +674,6 @@ export interface DiffResponse {
   commits_ahead?: number;
 }
 
-export type TestRunStatus = "PENDING" | "BOOTING" | "RUNNING" | "PASSED" | "FAILED" | "CANCELLED";
 export type RuntimeStatus = "STARTING" | "RUNNING" | "TERMINATED" | "CRASHED";
 
 export interface RuntimeInfo {
@@ -694,90 +693,12 @@ export interface RuntimeInfo {
   created_at: string;
 }
 
-export interface EvidenceBundle {
-  test_id: string;
+export interface VersioningSettings {
   server_id: string;
-  commit_id: string;
-  runtime: Record<string, unknown>;
-  assertions: Record<string, unknown>;
-  crash_analysis: Record<string, unknown>;
-  log_tail: string[];
+  previous_tree_retention: string;
 }
 
-export interface TestDefinition {
-  id: string;
-  server_id: string;
-  name: string;
-  description: string;
-  server_type: string;
-  bot_technology: string;
-  bot_count: number;
-  duration_seconds: number;
-  join_stagger_seconds: number;
-  connect_grace_seconds: number;
-  placement_mode: string;
-  assertion_rules: Record<string, unknown>;
-  timeout_seconds: number;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface CreateTestDefinitionRequest {
-  name: string;
-  description?: string;
-  server_type?: string;
-  bot_technology?: string;
-  bot_count?: number;
-  duration_seconds?: number;
-  join_stagger_seconds?: number;
-  connect_grace_seconds?: number;
-  placement_mode?: string;
-  assertion_rules?: Record<string, unknown>;
-  timeout_seconds?: number;
-}
-
-export interface ServerTestRun {
-  id: string;
-  server_id: string;
-  commit_id: string;
-  node_id: string;
-  status: TestRunStatus;
-  ephemeral_port: number | null;
-  log_output: string | null;
-  failure_reason: string | null;
-  created_at: string;
-  expires_at: string | null;
-  bot_count: number;
-  duration_minutes: number;
-  placement_mode: string;
-  bot_tech: string;
-  runtime_id?: string | null;
-  test_definition_id?: string | null;
-  artifacts_purged?: boolean;
-  reserved_ram_mb?: number | null;
-  reserved_cores?: number | null;
-  operation_id?: string | null;
-  evidence_bundle?: EvidenceBundle | null;
-}
-
-export interface BotSettings {
-  server_id: string;
-  bot_count: number | null;
-  duration_minutes: number | null;
-  bot_tech: string | null;
-  placement_mode: string | null;
-  effective_bot_count: number;
-  effective_duration_minutes: number;
-  effective_bot_tech: string;
-  effective_placement_mode: string;
-  previous_tree_retention?: string;
-}
-
-export interface BotSettingsRequest {
-  bot_count?: number | null;
-  duration_minutes?: number | null;
-  bot_tech?: string | null;
-  placement_mode?: string | null;
+export interface VersioningSettingsRequest {
   previous_tree_retention?: string | number | null;
 }
 
@@ -887,6 +808,8 @@ export interface RefreshServerRequest {
   background?: boolean;
   /** Whether to boot the container and run Test Boot after swapping files. */
   run_health_gate?: boolean;
+  /** Start the server after applying files when Test Boot is skipped. */
+  start_after_apply?: boolean;
 }
 
 export interface RollbackRefreshRequest {
@@ -1059,15 +982,6 @@ export interface BranchPortSetResponse {
   port_set: PortSet;
 }
 
-export interface ActiveTestRunInfo {
-  test_id: string;
-  container_name: string;
-  status: string;
-  commit_id?: string | null;
-  runtime_id?: string | null;
-  branch_name?: string | null;
-}
-
 export interface BranchRuntimeStatus {
   server_id: string;
   branch_name: string;
@@ -1089,7 +1003,6 @@ export interface BranchRuntimeStatus {
   port_set: PortSet | null;
   worktree_locked: boolean;
   worktree_lock_reason: string | null;
-  active_test_run?: ActiveTestRunInfo | null;
 }
 
 export interface DestroyBranchRunRequest {

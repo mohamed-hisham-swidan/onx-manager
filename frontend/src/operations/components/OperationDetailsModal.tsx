@@ -10,6 +10,7 @@ import { OperationStepper } from "./OperationStepper";
 import { OperationFailure } from "./OperationFailure";
 import { OperationLogs } from "./OperationLogs";
 import { isOperationTerminalStatus, type OperationStatus } from "../types";
+import { getOperationKindLabel } from "../hooks/useServerActiveOperation";
 import type { OperationLogLine } from "../stores/operationStore";
 
 const EMPTY_LOGS: OperationLogLine[] = [];
@@ -201,7 +202,11 @@ export const OperationDetailsModal: React.FC<OperationDetailsModalProps> = ({
       closeButtonAriaLabel="Close operation details"
       title={
         <span className="inline-flex flex-wrap items-center gap-2">
-          <span>{storeOp?.type ?? "Operation"}</span>
+          <span>
+            {storeOp
+              ? (getOperationKindLabel(storeOp.metadata) ?? storeOp.type)
+              : "Operation"}
+          </span>
           <span
             data-testid="operation-status-badge"
             className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${

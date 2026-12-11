@@ -76,7 +76,7 @@ def build_content_security_policy(html_bytes: bytes) -> str:
             "default-src 'self'",
             f"script-src {script_sources}",
             "style-src 'self' 'unsafe-inline'",
-            "img-src 'self' data: blob:",
+            "img-src 'self' data: blob: https:",
             "font-src 'self' data:",
             "connect-src 'self' ws: wss:",
             "object-src 'none'",

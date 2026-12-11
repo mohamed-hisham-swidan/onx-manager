@@ -7,16 +7,13 @@ from pathlib import Path
 from typing import Any
 
 from app.modules.versioning.domain.value_objects import (
-    BotTech,
     BranchStatus,
     CommitManifest,
     ImportReviewStatus,
     MaterializationMode,
     MaterializationStatus,
     PathClassification,
-    PlacementMode,
     RuntimeStatus,
-    TestRunStatus,
     Tree,
 )
 
@@ -488,96 +485,6 @@ class Runtime:
 
 
 @dataclass
-class TestDefinition:
-    """Reusable, persistent test specification aggregate (DECISION-2026-09-17-003)."""
-
-    __test__ = False
-
-    id: str
-    server_id: str
-    name: str
-    description: str = ""
-    server_type: str = "vanilla"
-    bot_technology: BotTech = BotTech.MINEFLAYER
-    bot_count: int = 5
-    duration_seconds: int = 60
-    join_stagger_seconds: float = 1.0
-    connect_grace_seconds: int = 20
-    placement_mode: PlacementMode = PlacementMode.SIDECAR
-    assertion_rules: dict[str, Any] = field(default_factory=dict)
-    timeout_seconds: int = 300
-    created_at: datetime = field(default_factory=_utcnow)
-    updated_at: datetime = field(default_factory=_utcnow)
-
-    def __post_init__(self) -> None:
-        if not self.id:
-            raise ValueError("TestDefinition id cannot be empty")
-        if not self.server_id:
-            raise ValueError("TestDefinition server_id cannot be empty")
-        if not self.name or not self.name.strip():
-            raise ValueError("TestDefinition name cannot be empty")
-        if self.bot_count < 0 or self.bot_count > 100:
-            raise ValueError(f"Invalid bot_count: {self.bot_count} (must be between 0 and 100)")
-        if self.duration_seconds < 10 or self.duration_seconds > 3600:
-            raise ValueError(f"Invalid duration_seconds: {self.duration_seconds} (must be 10-3600)")
-        if self.timeout_seconds < 30 or self.timeout_seconds > 7200:
-            raise ValueError(f"Invalid timeout_seconds: {self.timeout_seconds} (must be 30-7200)")
-        if self.assertion_rules:
-            from app.modules.versioning.domain.value_objects import AssertionRulesConfig
-
-            AssertionRulesConfig.from_dict(self.assertion_rules)
-
-    def update(
-        self,
-        name: str | None = None,
-        description: str | None = None,
-        server_type: str | None = None,
-        bot_technology: BotTech | None = None,
-        bot_count: int | None = None,
-        duration_seconds: int | None = None,
-        join_stagger_seconds: float | None = None,
-        connect_grace_seconds: int | None = None,
-        placement_mode: PlacementMode | None = None,
-        assertion_rules: dict[str, Any] | None = None,
-        timeout_seconds: int | None = None,
-    ) -> None:
-        if name is not None:
-            if not name.strip():
-                raise ValueError("TestDefinition name cannot be empty")
-            self.name = name.strip()
-        if description is not None:
-            self.description = description
-        if server_type is not None:
-            self.server_type = server_type
-        if bot_technology is not None:
-            self.bot_technology = bot_technology
-        if bot_count is not None:
-            if bot_count < 0 or bot_count > 100:
-                raise ValueError(f"Invalid bot_count: {bot_count}")
-            self.bot_count = bot_count
-        if duration_seconds is not None:
-            if duration_seconds < 10 or duration_seconds > 3600:
-                raise ValueError(f"Invalid duration_seconds: {duration_seconds}")
-            self.duration_seconds = duration_seconds
-        if join_stagger_seconds is not None:
-            self.join_stagger_seconds = join_stagger_seconds
-        if connect_grace_seconds is not None:
-            self.connect_grace_seconds = connect_grace_seconds
-        if placement_mode is not None:
-            self.placement_mode = placement_mode
-        if assertion_rules is not None:
-            from app.modules.versioning.domain.value_objects import AssertionRulesConfig
-
-            AssertionRulesConfig.from_dict(assertion_rules)
-            self.assertion_rules = assertion_rules
-        if timeout_seconds is not None:
-            if timeout_seconds < 30 or timeout_seconds > 7200:
-                raise ValueError(f"Invalid timeout_seconds: {timeout_seconds}")
-            self.timeout_seconds = timeout_seconds
-        self.updated_at = _utcnow()
-
-
-@dataclass
 class PersistentDataset:
     """Represents mutable persistent data outside immutable versioned state.
 
@@ -621,85 +528,6 @@ class PersistentDataset:
                         f"PersistentDataset write to '{relative_path}' violates boundary: "
                         f"overlaps tracked mod in Tree"
                     )
-
-
-@dataclass
-class ServerTestRun:
-    """Represents an execution instance with result/evidence state."""
-
-    __test__ = False
-
-    id: str
-    server_id: str
-    commit_id: str
-    node_id: str = "local"
-    status: TestRunStatus = TestRunStatus.PENDING
-    ephemeral_port: int | None = None
-    log_output: str | None = None
-    failure_reason: str | None = None
-    created_at: datetime = field(default_factory=_utcnow)
-    expires_at: datetime | None = None
-    bot_count: int = 10
-    duration_minutes: int = 15
-    placement_mode: PlacementMode = PlacementMode.SIDECAR
-    bot_tech: BotTech = BotTech.AUTO
-    # Stage D admission earmarks (nullable: runs created before b1e2100000017
-    # carry None and fall back to recomputation; all Stage D rows write values).
-    reserved_ram_mb: int | None = None
-    reserved_cores: int | None = None
-    # Stage F: Runtime attach, TestDefinition link, structured evidence & retention
-    runtime_id: str | None = None
-    test_definition_id: str | None = None
-    evidence_bundle: dict[str, Any] | None = None
-    artifacts_purged: bool = False
-    operation_id: str | None = None
-    branch_name: str | None = None
-    data_template_id: str | None = None
-    port_set: dict[str, Any] | None = None
-
-    @property
-    def is_terminal(self) -> bool:
-        return self.status in (
-            TestRunStatus.PASSED,
-            TestRunStatus.FAILED,
-            TestRunStatus.CANCELLED,
-        )
-
-    def mark_booting(self) -> None:
-        if self.is_terminal:
-            raise ValueError(f"Cannot transition terminal test run ({self.status}) to BOOTING")
-        self.status = TestRunStatus.BOOTING
-
-    def mark_running(self, ephemeral_port: int | None = None) -> None:
-        if self.is_terminal:
-            raise ValueError(f"Cannot transition terminal test run ({self.status}) to RUNNING")
-        self.status = TestRunStatus.RUNNING
-        self.ephemeral_port = ephemeral_port
-
-    def mark_passed(self, log_output: str | None = None) -> None:
-        if self.is_terminal:
-            raise ValueError(f"Cannot transition terminal test run ({self.status}) to PASSED")
-        self.status = TestRunStatus.PASSED
-        if log_output:
-            self.log_output = log_output
-
-    def mark_failed(self, reason: str, log_output: str | None = None) -> None:
-        if self.is_terminal:
-            raise ValueError(f"Cannot transition terminal test run ({self.status}) to FAILED")
-        self.status = TestRunStatus.FAILED
-        self.failure_reason = reason
-        if log_output:
-            self.log_output = log_output
-
-    def mark_cancelled(self, reason: str = "Cancelled by user") -> None:
-        if self.is_terminal:
-            raise ValueError(f"Cannot transition terminal test run ({self.status}) to CANCELLED")
-        self.status = TestRunStatus.CANCELLED
-        self.failure_reason = reason
-
-
-Run = ServerTestRun
-TestRun = ServerTestRun
 
 
 @dataclass

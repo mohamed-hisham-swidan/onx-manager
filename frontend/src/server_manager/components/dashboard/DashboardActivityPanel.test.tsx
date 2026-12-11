@@ -350,7 +350,7 @@ describe("DashboardActivityPanel", () => {
     mockApi.listOperations.mockResolvedValue([
       {
         id: "op-active-1",
-        type: "RUN_TEST",
+        type: "GENERIC",
         target_type: "server",
         target_id: "srv-1",
         status: "COMPLETED",
@@ -417,7 +417,7 @@ describe("DashboardActivityPanel", () => {
 
     renderPanel();
 
-    expect(await screen.findByText("Isolated Test")).toBeInTheDocument();
+    expect(await screen.findByText("Generic")).toBeInTheDocument();
     expect(screen.getByText("Safe Upgrade")).toBeInTheDocument();
     expect(screen.queryByText("Modpack Install")).not.toBeInTheDocument();
     expect(screen.getByText("Plugin/mod 'SkinsRestorer' disabled")).toBeInTheDocument();

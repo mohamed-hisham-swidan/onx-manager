@@ -2496,13 +2496,14 @@ class ModpackUpgradeService:
                 updated_mx.pop("health_gate_skipped", None)
             await self._upgrade_repo.update_status(
                 upgrade_id,
-                "active_pinned",
+                "confirmed",
                 journal_id=res.journal.journal_id,
                 previous_main_sha=previous_main_sha,
                 target_main_sha=res.journal.target_main_sha,
                 pre_upgrade_backup_id=res.pre_upgrade_backup_id,
                 class_c_snapshot_id=res.class_c_snapshot_id,
-                pinned_until_confirm=True,
+                pinned_until_confirm=False,
+                confirmed_at=_utcnow(),
                 health_gate_passed=bool(run_health_gate),
                 matrix_json=updated_mx,
             )
@@ -2711,11 +2712,12 @@ class ModpackUpgradeService:
                 updated_mx.pop("health_gate_skipped", None)
             await self._upgrade_repo.update_status(
                 upgrade_id,
-                "active_pinned",
+                "confirmed",
                 journal_id=res.journal.journal_id,
                 pre_upgrade_backup_id=res.pre_upgrade_backup_id,
                 class_c_snapshot_id=res.class_c_snapshot_id,
-                pinned_until_confirm=True,
+                pinned_until_confirm=False,
+                confirmed_at=_utcnow(),
                 health_gate_passed=bool(run_health_gate),
                 matrix_json=updated_mx,
             )

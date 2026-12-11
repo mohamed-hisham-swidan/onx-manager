@@ -1,5 +1,4 @@
 from app.modules.versioning.domain.dag import check_cycle, traverse_history
-from app.modules.versioning.domain.deployment import TestServerDeployment
 from app.modules.versioning.domain.diff import (
     CommitDiff,
     DictDiff,
@@ -16,41 +15,30 @@ from app.modules.versioning.domain.entities import (
     PersistentDataset,
     Project,
     Repository,
-    Run,
     Runtime,
     ServerBranch,
     ServerCommit,
     ServerTag,
-    ServerTestRun,
     ServerWorldSnapshot,
     Tag,
-    TestRun,
 )
 from app.modules.versioning.domain.events import (
     BranchCreatedEvent,
     CommitCreatedEvent,
     CommitPromotedEvent,
-    TestRunCompletedEvent,
-    TestRunStartedEvent,
 )
 from app.modules.versioning.domain.repository import VersioningRepository
 from app.modules.versioning.domain.value_objects import (
-    BotTech,
-    BotVerificationConfig,
     BranchStatus,
     CommitManifest,
     MaterializationStatus,
     ModReference,
     PathClassification,
-    PlacementMode,
     Revision,
-    TestRunStatus,
     Tree,
 )
 
 __all__ = [
-    "BotTech",
-    "BotVerificationConfig",
     "Branch",
     "BranchCreatedEvent",
     "BranchProtectionPolicy",
@@ -67,23 +55,15 @@ __all__ = [
     "ModReference",
     "PathClassification",
     "PersistentDataset",
-    "PlacementMode",
     "Project",
     "Repository",
     "Revision",
-    "Run",
     "Runtime",
     "ServerBranch",
     "ServerCommit",
     "ServerTag",
-    "ServerTestRun",
     "ServerWorldSnapshot",
     "Tag",
-    "TestRun",
-    "TestRunCompletedEvent",
-    "TestRunStartedEvent",
-    "TestRunStatus",
-    "TestServerDeployment",
     "Tree",
     "TreeDiff",
     "VersioningRepository",

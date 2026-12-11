@@ -417,7 +417,7 @@ class ConversionService:
             await verify()
         backup_id = await self._create_tier1_backup(sid, server_root)
         class_c_service = self._class_c_service or ClassCSnapshotService(layout)
-        class_c_result = class_c_service.create_snapshot(sid, server_root, pinned=True)
+        class_c_result = class_c_service.create_snapshot(sid, server_root, pinned=False)
         class_c_id = class_c_result.snapshot_id
 
         if verify is not None:

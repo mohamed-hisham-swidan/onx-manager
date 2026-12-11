@@ -10,23 +10,18 @@ from app.modules.versioning.domain.entities import (
     Runtime,
     ServerBranch,
     ServerCommit,
-    ServerTestRun,
     ServerWorldSnapshot,
     Tag,
-    TestDefinition,
 )
 from app.modules.versioning.domain.repository import VersioningRepository
 from app.modules.versioning.domain.value_objects import (
-    BotTech,
     BranchStatus,
     CommitManifest,
     ImportReviewStatus,
     MaterializationMode,
     MaterializationStatus,
     PathClassification,
-    PlacementMode,
     RuntimeStatus,
-    TestRunStatus,
 )
 from app.modules.versioning.infrastructure.models import (
     ServerBranchModel,
@@ -36,8 +31,6 @@ from app.modules.versioning.infrastructure.models import (
     ServerMaterializationModel,
     ServerRuntimeModel,
     ServerTagModel,
-    ServerTestDefinitionModel,
-    ServerTestRunModel,
     ServerWorldSnapshotModel,
 )
 
@@ -270,130 +263,6 @@ class SQLVersioningRepository(VersioningRepository):
         await self._session.flush()
         return snapshot
 
-    # Test Runs
-    async def get_test_run(self, test_run_id: str) -> ServerTestRun | None:
-        model = await self._session.get(ServerTestRunModel, test_run_id)
-        return self._test_run_to_domain(model) if model else None
-
-    async def get_active_test_run_for_server(self, server_id: str) -> ServerTestRun | None:
-        stmt = select(ServerTestRunModel).where(
-            ServerTestRunModel.server_id == server_id,
-            ServerTestRunModel.status.in_(
-                [
-                    TestRunStatus.PENDING.value,
-                    TestRunStatus.BOOTING.value,
-                    TestRunStatus.RUNNING.value,
-                ]
-            ),
-        )
-        res = await self._session.execute(stmt)
-        model = res.scalar_one_or_none()
-        return self._test_run_to_domain(model) if model else None
-
-    async def list_test_runs(self, server_id: str, limit: int = 20) -> list[ServerTestRun]:
-        stmt = (
-            select(ServerTestRunModel)
-            .where(ServerTestRunModel.server_id == server_id)
-            .order_by(desc(ServerTestRunModel.created_at))
-            .limit(limit)
-        )
-        res = await self._session.execute(stmt)
-        return [self._test_run_to_domain(m) for m in res.scalars().all()]
-
-    async def list_active_test_runs(self) -> list[ServerTestRun]:
-        stmt = (
-            select(ServerTestRunModel)
-            .where(
-                ServerTestRunModel.status.in_(
-                    [
-                        TestRunStatus.PENDING.value,
-                        TestRunStatus.BOOTING.value,
-                        TestRunStatus.RUNNING.value,
-                    ]
-                )
-            )
-            .order_by(ServerTestRunModel.created_at)
-        )
-        res = await self._session.execute(stmt)
-        return [self._test_run_to_domain(m) for m in res.scalars().all()]
-
-    async def save_test_run(self, test_run: ServerTestRun) -> ServerTestRun:
-        if test_run.expires_at is None and test_run.created_at is not None:
-            from datetime import timedelta
-
-            from app.core.config import AppSettings
-
-            retention_hours = AppSettings().test_artifact_retention_hours
-            test_run.expires_at = test_run.created_at + timedelta(hours=retention_hours)
-
-        model = await self._session.get(ServerTestRunModel, test_run.id)
-        if model is None:
-            model = ServerTestRunModel(
-                id=test_run.id,
-                server_id=test_run.server_id,
-                commit_id=test_run.commit_id,
-                node_id=test_run.node_id,
-                status=test_run.status.value
-                if isinstance(test_run.status, TestRunStatus)
-                else test_run.status,
-                ephemeral_port=test_run.ephemeral_port,
-                log_output=test_run.log_output,
-                failure_reason=test_run.failure_reason,
-                created_at=test_run.created_at,
-                expires_at=test_run.expires_at,
-                bot_count=test_run.bot_count,
-                duration_minutes=test_run.duration_minutes,
-                placement_mode=(
-                    test_run.placement_mode.value
-                    if isinstance(test_run.placement_mode, PlacementMode)
-                    else test_run.placement_mode
-                ),
-                bot_tech=(
-                    test_run.bot_tech.value
-                    if isinstance(test_run.bot_tech, BotTech)
-                    else test_run.bot_tech
-                ),
-                reserved_ram_mb=test_run.reserved_ram_mb,
-                reserved_cores=test_run.reserved_cores,
-                runtime_id=test_run.runtime_id,
-                test_definition_id=test_run.test_definition_id,
-                evidence_bundle=test_run.evidence_bundle,
-                artifacts_purged=test_run.artifacts_purged,
-                operation_id=test_run.operation_id,
-                branch_name=test_run.branch_name,
-                data_template_id=test_run.data_template_id,
-                port_set_json=test_run.port_set,
-            )
-            self._session.add(model)
-        else:
-            model.status = (
-                test_run.status.value
-                if isinstance(test_run.status, TestRunStatus)
-                else test_run.status
-            )
-            model.ephemeral_port = test_run.ephemeral_port
-            model.log_output = test_run.log_output
-            model.failure_reason = test_run.failure_reason
-            model.expires_at = test_run.expires_at
-            if test_run.reserved_ram_mb is not None:
-                model.reserved_ram_mb = test_run.reserved_ram_mb
-            if test_run.reserved_cores is not None:
-                model.reserved_cores = test_run.reserved_cores
-            if test_run.runtime_id is not None:
-                model.runtime_id = test_run.runtime_id
-            if test_run.test_definition_id is not None:
-                model.test_definition_id = test_run.test_definition_id
-            if test_run.evidence_bundle is not None:
-                model.evidence_bundle = test_run.evidence_bundle
-            if test_run.operation_id is not None:
-                model.operation_id = test_run.operation_id
-            model.branch_name = test_run.branch_name
-            model.data_template_id = test_run.data_template_id
-            model.port_set_json = test_run.port_set
-            model.artifacts_purged = test_run.artifacts_purged
-        await self._session.flush()
-        return test_run
-
     # Tags
     async def get_tag(self, server_id: str, name: str) -> Tag | None:
         stmt = select(ServerTagModel).where(
@@ -521,75 +390,6 @@ class SQLVersioningRepository(VersioningRepository):
             model.updated_at = review.updated_at
         await self._session.flush()
         return review
-
-    # Test Definitions
-    async def get_test_definition(self, definition_id: str) -> TestDefinition | None:
-        model = await self._session.get(ServerTestDefinitionModel, definition_id)
-        return self._test_definition_to_domain(model) if model else None
-
-    async def list_test_definitions(self, server_id: str) -> list[TestDefinition]:
-        stmt = (
-            select(ServerTestDefinitionModel)
-            .where(ServerTestDefinitionModel.server_id == server_id)
-            .order_by(ServerTestDefinitionModel.created_at)
-        )
-        res = await self._session.execute(stmt)
-        return [self._test_definition_to_domain(m) for m in res.scalars().all()]
-
-    async def save_test_definition(self, definition: TestDefinition) -> TestDefinition:
-        model = await self._session.get(ServerTestDefinitionModel, definition.id)
-        bot_tech = (
-            definition.bot_technology.value
-            if isinstance(definition.bot_technology, BotTech)
-            else definition.bot_technology
-        )
-        placement_mode = (
-            definition.placement_mode.value
-            if isinstance(definition.placement_mode, PlacementMode)
-            else definition.placement_mode
-        )
-        if model is None:
-            model = ServerTestDefinitionModel(
-                id=definition.id,
-                server_id=definition.server_id,
-                name=definition.name,
-                description=definition.description,
-                server_type=definition.server_type,
-                bot_technology=bot_tech,
-                bot_count=definition.bot_count,
-                duration_seconds=definition.duration_seconds,
-                join_stagger_seconds=definition.join_stagger_seconds,
-                connect_grace_seconds=definition.connect_grace_seconds,
-                placement_mode=placement_mode,
-                assertion_rules=definition.assertion_rules,
-                timeout_seconds=definition.timeout_seconds,
-                created_at=definition.created_at,
-                updated_at=definition.updated_at,
-            )
-            self._session.add(model)
-        else:
-            model.name = definition.name
-            model.description = definition.description
-            model.server_type = definition.server_type
-            model.bot_technology = bot_tech
-            model.bot_count = definition.bot_count
-            model.duration_seconds = definition.duration_seconds
-            model.join_stagger_seconds = definition.join_stagger_seconds
-            model.connect_grace_seconds = definition.connect_grace_seconds
-            model.placement_mode = placement_mode
-            model.assertion_rules = definition.assertion_rules
-            model.timeout_seconds = definition.timeout_seconds
-            model.updated_at = definition.updated_at
-        await self._session.flush()
-        return definition
-
-    async def delete_test_definition(self, definition_id: str) -> bool:
-        model = await self._session.get(ServerTestDefinitionModel, definition_id)
-        if model:
-            await self._session.delete(model)
-            await self._session.flush()
-            return True
-        return False
 
     # Runtimes
     async def get_runtime(self, runtime_id: str) -> Runtime | None:
@@ -763,42 +563,6 @@ class SQLVersioningRepository(VersioningRepository):
             created_at=m.created_at,
         )
 
-    @staticmethod
-    def _test_run_to_domain(m: ServerTestRunModel) -> ServerTestRun:
-        return ServerTestRun(
-            id=m.id,
-            server_id=m.server_id,
-            commit_id=m.commit_id,
-            node_id=m.node_id,
-            status=TestRunStatus(m.status)
-            if m.status in TestRunStatus._value2member_map_
-            else TestRunStatus.PENDING,
-            ephemeral_port=m.ephemeral_port,
-            log_output=m.log_output,
-            failure_reason=m.failure_reason,
-            created_at=m.created_at,
-            expires_at=m.expires_at,
-            bot_count=m.bot_count,
-            duration_minutes=m.duration_minutes,
-            placement_mode=(
-                PlacementMode(m.placement_mode)
-                if m.placement_mode in PlacementMode._value2member_map_
-                else PlacementMode.SIDECAR
-            ),
-            bot_tech=(
-                BotTech(m.bot_tech) if m.bot_tech in BotTech._value2member_map_ else BotTech.AUTO
-            ),
-            reserved_ram_mb=m.reserved_ram_mb,
-            reserved_cores=m.reserved_cores,
-            runtime_id=m.runtime_id,
-            test_definition_id=m.test_definition_id,
-            evidence_bundle=m.evidence_bundle,
-            artifacts_purged=bool(m.artifacts_purged) if m.artifacts_purged is not None else False,
-            operation_id=m.operation_id,
-            branch_name=getattr(m, "branch_name", None),
-            data_template_id=getattr(m, "data_template_id", None),
-            port_set=getattr(m, "port_set_json", None),
-        )
 
     @staticmethod
     def _materialization_to_domain(m: ServerMaterializationModel) -> Materialization:
@@ -854,35 +618,6 @@ class SQLVersioningRepository(VersioningRepository):
             updated_at=m.updated_at,
         )
 
-    @staticmethod
-    def _test_definition_to_domain(m: ServerTestDefinitionModel) -> TestDefinition:
-        bot_tech = (
-            BotTech(m.bot_technology)
-            if m.bot_technology in BotTech._value2member_map_
-            else BotTech.MINEFLAYER
-        )
-        placement_mode = (
-            PlacementMode(m.placement_mode)
-            if m.placement_mode in PlacementMode._value2member_map_
-            else PlacementMode.SIDECAR
-        )
-        return TestDefinition(
-            id=m.id,
-            server_id=m.server_id,
-            name=m.name,
-            description=m.description or "",
-            server_type=m.server_type,
-            bot_technology=bot_tech,
-            bot_count=m.bot_count,
-            duration_seconds=m.duration_seconds,
-            join_stagger_seconds=m.join_stagger_seconds,
-            connect_grace_seconds=m.connect_grace_seconds,
-            placement_mode=placement_mode,
-            assertion_rules=m.assertion_rules or {},
-            timeout_seconds=m.timeout_seconds,
-            created_at=m.created_at,
-            updated_at=m.updated_at,
-        )
 
     @staticmethod
     def _runtime_to_domain(m: ServerRuntimeModel) -> Runtime:

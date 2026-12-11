@@ -5,13 +5,13 @@ import type { OperationDetail } from "../types";
 describe("operationStore", () => {
   const dummyOp: OperationDetail = {
     id: "op-123",
-    type: "RUN_TEST",
+    type: "GENERIC",
     target_type: "server",
     target_id: "srv-1",
     actor_id: "usr-1",
     status: "PREPARING",
     idempotency_key: "key-1",
-    current_step_id: "ADMISSION_CHECK",
+    current_step_id: "MAIN",
     last_event_seq: 1,
     failure_code: null,
     error_message: null,
@@ -24,12 +24,12 @@ describe("operationStore", () => {
     steps: [
       {
         id: "s-1",
-        step_id: "ADMISSION_CHECK",
+        step_id: "MAIN",
         sequence: 1,
         status: "IN_PROGRESS",
         progress: 0.5,
         elapsed_ms: 500,
-        message_key: "checking_admission",
+        message_key: "generic",
         safe_to_retry: true,
         context: {},
         started_at: "2026-09-27T12:00:01Z",
@@ -85,7 +85,7 @@ describe("operationStore", () => {
       event_type: "operation.step",
       operation_id: "op-123",
       event_seq: 2,
-      step_id: "ADMISSION_CHECK",
+      step_id: "MAIN",
       step_status: "COMPLETED",
       progress: 1.0,
       elapsed_ms: 1200,
@@ -140,7 +140,7 @@ describe("operationStore", () => {
       event_type: "operation.step",
       operation_id: "op-123",
       event_seq: 3,
-      step_id: "ADMISSION_CHECK",
+      step_id: "MAIN",
       step_status: "FAILED",
     });
 

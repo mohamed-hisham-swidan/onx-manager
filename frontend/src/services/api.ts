@@ -64,8 +64,6 @@ import type { EditPreview, EditSelection } from "@/server_manager/types/editPrev
 import type {
   ActivityLogListResponse,
   AllocatePortSetRequest,
-  BotSettings,
-  BotSettingsRequest,
   BranchConsoleCommandRequest,
   BranchConsoleCommandResponse,
   BranchConsoleLogsResponse,
@@ -101,10 +99,8 @@ import type {
   CreateCommitRequest,
   CreateMaterializationRequest,
   CreateTagRequest,
-  CreateTestDefinitionRequest,
   ConnectGitHubRequest,
   DiffResponse,
-  EvidenceBundle,
   GenerateGitHubDeployKeyRequest,
   GenerateGitHubDeployKeyResponse,
   GetActivityParams,
@@ -119,6 +115,8 @@ import type {
   MaterializationListItemResponse,
   MaterializationTreeResponse,
   PreflightStatus,
+  VersioningSettings,
+  VersioningSettingsRequest,
   PushGitHubBranchRequest,
   RotateGitHubCredentialsRequest,
   ApplyUpgradeRequest,
@@ -151,7 +149,6 @@ import type {
   ServerTag,
   ServerUpgradeListResponse,
   ServerUpgradeResponse,
-  ServerTestRun,
   ServerUpdateRequest,
   SetBranchProtectionRequest,
   SetEditModeResponse,
@@ -161,7 +158,6 @@ import type {
   StartBranchRunResponse,
   StopBranchRunRequest,
   StopBranchRunResponse,
-  TestDefinition,
 } from "@/server_manager/types";
 import type {
   CreateOperationRequest,
@@ -655,27 +651,15 @@ export function createApiClient(
         method: "POST",
         body,
       }),
-    getServerTestRuns: (serverId: string, limit?: number) =>
-      request<ServerTestRun[]>(`/api/v1/servers/${serverId}/versioning/tests`, {
-        params: { limit: limit?.toString() },
-      }),
-    getTestStatus: (serverId: string, testId: string) =>
-      request<ServerTestRun>(`/api/v1/servers/${serverId}/versioning/tests/${testId}`),
-    discardTest: (serverId: string, testId: string) =>
-      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/versioning/tests/${testId}/discard`, {
-        method: "POST",
-      }),
-    getBotSettings: (serverId: string) =>
-      request<BotSettings>(`/api/v1/servers/${serverId}/versioning/settings`),
-    updateBotSettings: (serverId: string, body: BotSettingsRequest) =>
-      request<BotSettings>(`/api/v1/servers/${serverId}/versioning/settings`, {
+    getVersioningSettings: (serverId: string) =>
+      request<VersioningSettings>(`/api/v1/servers/${serverId}/versioning/settings`),
+    updateVersioningSettings: (serverId: string, body: VersioningSettingsRequest) =>
+      request<VersioningSettings>(`/api/v1/servers/${serverId}/versioning/settings`, {
         method: "PUT",
         body,
       }),
-    getPreflightStatus: (serverId: string, botCount?: number) =>
-      request<PreflightStatus>(`/api/v1/servers/${serverId}/versioning/preflight`, {
-        params: { bot_count: botCount?.toString() },
-      }),
+    getPreflightStatus: (serverId: string) =>
+      request<PreflightStatus>(`/api/v1/servers/${serverId}/versioning/preflight`),
 
     // Live refresh, snapshots & secret vault
     mergeServerCommits: (serverId: string, body: MergeCommitsRequest) =>
@@ -942,36 +926,6 @@ export function createApiClient(
           method: "DELETE",
         },
       ),
-
-    // Test Definitions & Evidence
-    getTestDefinitions: (serverId: string) =>
-      request<TestDefinition[]>(`/api/v1/servers/${serverId}/versioning/test-definitions`),
-    createTestDefinition: (serverId: string, body: CreateTestDefinitionRequest) =>
-      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/versioning/test-definitions`, {
-        method: "POST",
-        body,
-      }),
-    updateTestDefinition: (
-      serverId: string,
-      definitionId: string,
-      body: Partial<CreateTestDefinitionRequest>,
-    ) =>
-      request<Record<string, unknown>>(
-        `/api/v1/servers/${serverId}/versioning/test-definitions/${definitionId}`,
-        {
-          method: "PUT",
-          body,
-        },
-      ),
-    deleteTestDefinition: (serverId: string, definitionId: string) =>
-      request<Record<string, unknown>>(
-        `/api/v1/servers/${serverId}/versioning/test-definitions/${definitionId}`,
-        {
-          method: "DELETE",
-        },
-      ),
-    getTestEvidence: (serverId: string, testId: string) =>
-      request<EvidenceBundle>(`/api/v1/servers/${serverId}/versioning/tests/${testId}/evidence`),
 
     // Materializations & Import Reviews
     getMaterializations: (serverId: string) =>

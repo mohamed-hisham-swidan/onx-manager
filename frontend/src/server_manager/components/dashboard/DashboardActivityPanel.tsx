@@ -161,15 +161,16 @@ function presentEventType(
 
 const OPERATION_TITLE_MAP: Record<string, string> = {
   MODPACK_INSTALL: "Modpack Install",
-  RUN_TEST: "Isolated Test",
+  MERGE_BRANCH: "Merge Branch",
+  CREATE_BRANCH: "Create Branch",
+  START_SERVER: "Start Server",
+  STOP_SERVER: "Stop Server",
+  RESTART_SERVER: "Restart Server",
   SAFE_UPGRADE: "Safe Upgrade",
   BACKUP_CREATE: "Backup Create",
   BACKUP_RESTORE: "Backup Restore",
   WORLD_IMPORT: "World Import",
   SERVER_CREATE: "Create Server",
-  SERVER_START: "Start Server",
-  SERVER_STOP: "Stop Server",
-  SERVER_RESTART: "Restart Server",
 };
 
 function formatOperationTitle(opType: string): string {

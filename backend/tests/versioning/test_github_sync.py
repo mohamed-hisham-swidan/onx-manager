@@ -1299,7 +1299,7 @@ def test_ssh_injection_and_error_cleanup(tmp_path: Path) -> None:
 
 @pytest.mark.no_isolated_db
 @_POSIX_ONLY
-def test_runner_redacts_results_and_errors(tmp_path: Path) -> None:
+def test_git_runner_redacts_results_and_errors(tmp_path: Path) -> None:
     runner = _make_runner(tmp_path)
     runtime_pat = "ghp_runtimeSecretToken1234567890"
     creds = GitCredentials(auth_method="pat", token=runtime_pat)

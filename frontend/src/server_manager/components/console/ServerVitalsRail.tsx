@@ -273,7 +273,7 @@ export function ServerVitalsRail({
   return (
     <div
       data-testid="server-vitals-grid"
-      className="grid grid-cols-1 gap-3 @[640px]:grid-cols-2 @[1024px]:grid-cols-3 items-start"
+      className="grid grid-cols-1 gap-3 md:max-[1480px]:grid-cols-2 xl:max-[1480px]:grid-cols-3 items-start"
     >
       {/* Card 1: Connection & Health */}
       <div

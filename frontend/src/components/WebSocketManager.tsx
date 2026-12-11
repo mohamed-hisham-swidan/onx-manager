@@ -158,6 +158,38 @@ export function WebSocketManager() {
         useOperationStore.getState().handleWsEvent(opEvent, (opId) => {
           queryClient.invalidateQueries({ queryKey: ["operations", "detail", opId] });
         });
+        if (
+          opEvent.event_type === "operation.completed" ||
+          opEvent.event_type === "operation.failed" ||
+          opEvent.event_type === "operation.cancelled"
+        ) {
+          const stored = useOperationStore.getState().operations[opEvent.operation_id];
+          const eventMetadata = (
+            opEvent as { metadata?: Record<string, unknown> }
+          ).metadata;
+          const kind = stored?.metadata?.kind ?? eventMetadata?.kind;
+          const targetId =
+            stored?.target_id ?? opEvent.target_id ?? opEvent.server_id;
+          if (
+            (kind === "live_refresh" || kind === "live_rollback") &&
+            typeof targetId === "string" &&
+            targetId
+          ) {
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.servers.detail(targetId),
+            });
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.versioning.refresh(targetId),
+            });
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.versioning.branches(targetId),
+            });
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.versioning.commits(targetId),
+            });
+            void queryClient.invalidateQueries({ queryKey: queryKeys.servers.all });
+          }
+        }
       }
     },
     [addEvent],

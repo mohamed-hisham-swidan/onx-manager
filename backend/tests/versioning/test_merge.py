@@ -2374,6 +2374,47 @@ async def test_merge_into_main_syncs_icon_and_server_identity(
 
 @POSIX_ONLY
 @pytest.mark.asyncio
+async def test_merge_commit_manifest_uses_merged_lockfile_version(
+    advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
+) -> None:
+
+    from app.modules.versioning.infrastructure.models import ServerCommitModel
+
+    client, root, _worktree, header = advanced_http_env
+    layout = ensure_host_state_layout()
+    feat = GitBranchService(layout).get_branch(SERVER_ID, root, "feat")
+    assert feat is not None and feat.worktree_path is not None
+    _commit_feat_identity(
+        feat.worktree_path,
+        icon=_png_bytes(b"manifest-version-icon"),
+        server_name="Manifest Version Server",
+        lockfile=_lockfile_bytes(mc="1.21.11", version="2329"),
+    )
+
+    res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits/merge",
+        json={
+            "target_branch_name": "main",
+            "source_branch_name": "feat",
+            "message": "merge feat newer version",
+        },
+        headers=header,
+    )
+    assert res.status_code in (200, 201), res.text
+
+    main_after = GitBranchService(layout).get_branch(SERVER_ID, root, "main")
+    assert main_after is not None and main_after.sha
+    assert database._session_factory is not None
+    async with database._session_factory() as session:
+        commit_row = await session.get(ServerCommitModel, main_after.sha)
+        assert commit_row is not None
+        manifest = commit_row.manifest_json or {}
+    assert manifest["minecraft_version"] == "1.21.11"
+    assert manifest["server_type"] == "paper"
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
 async def test_merge_into_main_while_stopped_applies_live_sync(
     advanced_http_env: tuple[AsyncClient, Path, Path, dict[str, str]],
     monkeypatch: pytest.MonkeyPatch,

@@ -332,8 +332,7 @@ def build_docker_server_cmd(
 ) -> list[str]:
     """Build the CMD arguments for launching a Minecraft server inside a Docker container.
 
-    Verbatim behavioral extraction of the original docker.py:364-402 launch-translation
-    logic (SPEC-2026-09-15-ISOLATED-TEST-BOOT-CONTRACT-01 Step 1).
+    Launch-translation helper shared by server and branch runtime starts.
 
     Inputs are already-resolved values; callers do all pre-resolution (startup_command
     from launch_config or deployment, startup_jar from launch_config/deployment/cfg,
@@ -342,10 +341,9 @@ def build_docker_server_cmd(
     Deltas intentionally excluded from this helper (reported as separate proposed items):
     - (a) itzg entrypoint gating: old code used `launch_config is None`; callers must
           pass force_itzg_entrypoint=True when that condition holds.
-    - (b) Jar glob fallback: old code had no glob — default was "server.jar".
-          test_runner.py resolves jars via sorted glob before calling here.
-    - (c) Disk-based run.sh detection: old code never checked disk; test_runner.py
-          checks disk at staging time and passes startup_command explicitly.
+    - (b) Jar glob fallback: callers resolve jars before calling here.
+    - (c) Disk-based run.sh detection: callers detect scripts at staging
+          time and pass startup_command explicitly.
     """
     # Priority 1 (Argfile launch — ND-4 / OD-v8.4-9).
     resolved_unix_args = extract_unix_args_relpath(

@@ -5172,7 +5172,7 @@ async def apply_server_upgrade(
             if (
                 targets_main
                 and latest is not None
-                and str(latest.status) == "active_pinned"
+                and str(latest.status) in ("active_pinned", "confirmed")
                 and latest.operation_id == op.id
                 and op_state.status != OperationStatus.COMPLETED
             ):

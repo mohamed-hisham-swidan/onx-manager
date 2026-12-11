@@ -559,7 +559,7 @@ class _FakeBackupService:
         self, server_id: str, live_dir: Path, *, operation_id: str
     ) -> VerifiedBackupReceipt:
         self.created.append((server_id, Path(live_dir)))
-        self.pinned[self.backup_id] = True
+        self.pinned[self.backup_id] = False
         return VerifiedBackupReceipt(
             backup_id=self.backup_id, server_id=server_id, operation_id=operation_id
         )
@@ -2973,8 +2973,8 @@ class TestLiveRefreshAndRollback:
         assert (live / "ops.json").read_text(encoding="utf-8") == '["staged"]'
         assert not _retained_tree(journal).exists()
         assert runtime.events == ["stop", "start"]
-        assert backup.pinned[BACKUP_ID] is True
-        assert _snapshot_manifest(env, journal.class_c_snapshot_id)["pinned"] is True
+        assert backup.pinned[BACKUP_ID] is False
+        assert _snapshot_manifest(env, journal.class_c_snapshot_id)["pinned"] is False
 
     async def test_until_confirm_retains_until_explicit_unpin(
         self, refresh_env: RefreshTestEnv
@@ -2993,7 +2993,7 @@ class TestLiveRefreshAndRollback:
         assert result.journal.phase == "COMPLETED"
         assert result.journal.previous_tree_retained is True
         assert previous.is_dir()
-        assert backup.pinned[BACKUP_ID] is True
+        assert backup.pinned[BACKUP_ID] is False
 
         confirmed = await service.confirm_upgrade_unpin(SERVER_ID)
 
@@ -3031,6 +3031,39 @@ class TestLiveRefreshAndRollback:
         assert stored_prior is not None
         assert stored_prior.phase == "UPGRADE_CONFIRMED"
         assert stored_prior.previous_tree_retained is False
+
+    async def test_start_after_apply_starts_server_when_health_gate_skipped(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+        runtime = _FakeRuntime()
+        backup = _FakeBackupService()
+        service = _live_service(
+            env, runtime=runtime, backup=backup, exporter=_FakeExporter()
+        )
+
+        request = LiveRefreshRequest(
+            server_id=SERVER_ID,
+            live_dir=env.servers_root / SERVER_ID,
+            staging_dir=env.servers_root / STAGING_NAME,
+            export_bytes=0,
+            previous_main_sha=PREV_SHA,
+            target_main_sha=TARGET_SHA,
+            export_id="exp-1",
+            run_health_gate=False,
+            start_after_apply=True,
+        )
+        result = await service.refresh(request)
+
+        assert result.journal.phase == "COMPLETED"
+        assert result.health.passed is True
+        assert runtime.events == ["stop", "start"]
+        assert runtime.running is True
+        assert (live / "server.properties").read_text(encoding="utf-8") == f"motd={TARGET_SHA}\n"
+        assert backup.pinned[BACKUP_ID] is False
+        assert _snapshot_manifest(env, result.journal.class_c_snapshot_id)["pinned"] is False
 
     async def test_refresh_real_leases_adapter_handlers_no_lock_order_violation(
         self, refresh_env: RefreshTestEnv
@@ -3186,8 +3219,8 @@ class TestLiveRefreshAndRollback:
         assert (live / "ops.json").read_text(encoding="utf-8") == '["alice"]'
         assert (live / "world" / "level.dat").read_text(encoding="utf-8") == "backup-world"
         assert resets == [(SERVER_ID, PREV_SHA)]
-        assert backup.pinned[BACKUP_ID] is True
-        assert _snapshot_manifest(env, journal.class_c_snapshot_id)["pinned"] is True
+        assert backup.pinned[BACKUP_ID] is False
+        assert _snapshot_manifest(env, journal.class_c_snapshot_id)["pinned"] is False
         assert not _retained_tree(journal).exists()
         assert not previous_tree_path(live).exists()
 
@@ -3921,9 +3954,9 @@ class TestLiveRefreshAndRollback:
 
         result = await service.refresh(_live_request(env))
         assert result.journal.phase == "ROLLED_BACK"
-        assert backup.pinned[BACKUP_ID] is True
+        assert backup.pinned[BACKUP_ID] is False
         snapshot_id = result.journal.class_c_snapshot_id
-        assert _snapshot_manifest(env, snapshot_id)["pinned"] is True
+        assert _snapshot_manifest(env, snapshot_id)["pinned"] is False
 
         released = await ReleaseRefreshPinsCommandHandler(service)(
             ReleaseRefreshPinsCommand(server_id=SERVER_ID, journal_id=result.journal.journal_id)

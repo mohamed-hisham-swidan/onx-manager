@@ -24,7 +24,8 @@ class StepStatus(StrEnum):
 
 
 class OperationType(StrEnum):
-    RUN_TEST = "RUN_TEST"
+    MERGE_BRANCH = "MERGE_BRANCH"
+    CREATE_BRANCH = "CREATE_BRANCH"
     START_SERVER = "START_SERVER"
     STOP_SERVER = "STOP_SERVER"
     RESTART_SERVER = "RESTART_SERVER"

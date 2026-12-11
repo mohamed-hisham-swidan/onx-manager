@@ -8,7 +8,7 @@ import {
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
 import type {
-  BotSettingsRequest,
+  VersioningSettingsRequest,
   CreateBranchRequest,
   CreateCommitRequest,
   RefreshServerRequest,
@@ -95,8 +95,8 @@ export function useVersioningSettings(serverId: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.versioning.settings(serverId),
     queryFn: () =>
-      typeof api.getBotSettings === "function"
-        ? api.getBotSettings(serverId)
+      typeof api.getVersioningSettings === "function"
+        ? api.getVersioningSettings(serverId)
         : Promise.resolve(null),
     enabled: Boolean(serverId) && enabled,
   });
@@ -240,8 +240,8 @@ export function useVersioningMutations(serverId: string) {
   });
 
   const updateSettings = useMutation({
-    mutationFn: (body: BotSettingsRequest) =>
-      api.updateBotSettings(serverId, body),
+    mutationFn: (body: VersioningSettingsRequest) =>
+      api.updateVersioningSettings(serverId, body),
     onSuccess: async () => {
       await qc.invalidateQueries({
         queryKey: queryKeys.versioning.settings(serverId),

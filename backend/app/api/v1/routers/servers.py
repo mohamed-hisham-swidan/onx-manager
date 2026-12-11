@@ -390,14 +390,123 @@ async def delete_server(
     check_command_result(result)
 
 
+async def _begin_power_operation(
+    event_bus: EventBus | None,
+    *,
+    op_type: str,
+    server_id: str,
+    actor_id: str,
+    timeout_seconds: int,
+) -> tuple[Any, str | None]:
+    """Create a tracked operation for a server power action from this router."""
+    try:
+        import contextlib as _ctx
+
+        from app.modules.operations.application.services.operation_service import (
+            get_operation_service,
+        )
+
+        server_name = None
+        with _ctx.suppress(Exception):
+            async with database.session_factory() as session:
+                row = await session.get(ServerModel, server_id)
+                if row is not None:
+                    server_name = getattr(row, "name", None)
+
+        eff_bus = event_bus if event_bus is not None else await get_event_bus()
+        op_service = get_operation_service(eff_bus)
+        op = await op_service.create_operation(
+            type=op_type,
+            target_type="server",
+            target_id=server_id,
+            actor_id=actor_id,
+            timeout_seconds=timeout_seconds,
+            metadata={
+                "kind": op_type.lower(),
+                "server_name": server_name,
+                "branch": "main",
+            },
+            initial_steps=[
+                {"step_id": "MAIN", "sequence": 1, "message_key": op_type.lower()}
+            ],
+        )
+        with _ctx.suppress(Exception):
+            await op_service.start_step(op.id, "MAIN")
+        return op_service, op.id
+    except Exception:
+        return None, None
+
+
+async def _finish_power_operation(
+    op_service: Any, operation_id: str | None, *, failed: bool, error: str = ""
+) -> None:
+    if op_service is None or not operation_id:
+        return
+    import contextlib as _ctx
+
+    with _ctx.suppress(Exception):
+        if failed:
+            await op_service.fail_operation(operation_id, "OPERATION_FAILED", error)
+        else:
+            await op_service.complete_step(operation_id, "MAIN")
+            await op_service.complete_operation(operation_id)
+
+
+async def _send_tracked_power_command(
+    event_bus: EventBus | None,
+    *,
+    op_type: str,
+    server_id: str,
+    actor_id: str,
+    timeout_seconds: int,
+    command: Any,
+    command_bus: CommandBus,
+) -> dict:
+    op_service, operation_id = await _begin_power_operation(
+        event_bus,
+        op_type=op_type,
+        server_id=server_id,
+        actor_id=actor_id,
+        timeout_seconds=timeout_seconds,
+    )
+    try:
+        result = await command_bus.send(command)
+        data = check_command_result(result)
+    except Exception as exc:
+        await _finish_power_operation(
+            op_service, operation_id, failed=True, error=str(exc)
+        )
+        raise
+    await _finish_power_operation(op_service, operation_id, failed=False)
+    if isinstance(data, dict) and operation_id:
+        data.setdefault("operation_id", operation_id)
+    return data
+
+
+def _power_actor_id(current_user: dict) -> str:
+    return str(
+        current_user.get("user_id") or current_user.get("id") or current_user.get("sub") or ""
+    )
+
+
 @router.post("/{server_id}/start", response_model=dict)
 async def start_server(
     server_id: str,
     command_bus: CommandBus = Depends(get_command_bus),
     _current_user: dict = Depends(require_server_permission("server.{id}.power")),
+    event_bus: EventBus | None = Depends(get_event_bus),
 ) -> dict:
-    result = await command_bus.send(StartServerCommand(server_id=server_id))
-    return check_command_result(result)
+    from app.modules.operations.domain.enums import OperationType
+
+    return await _send_tracked_power_command(
+        event_bus,
+        op_type=OperationType.START_SERVER.value,
+        server_id=server_id,
+        actor_id=_power_actor_id(_current_user),
+        timeout_seconds=1800,
+        command=StartServerCommand(server_id=server_id),
+        command_bus=command_bus,
+    )
 
 
 @router.post("/{server_id}/stop", response_model=dict)
@@ -406,10 +515,20 @@ async def stop_server(
     command_bus: CommandBus = Depends(get_command_bus),
     _current_user: dict = Depends(require_server_permission("server.{id}.power")),
     body: Annotated[ServerActionRequest | None, Body()] = None,
+    event_bus: EventBus | None = Depends(get_event_bus),
 ) -> dict:
+    from app.modules.operations.domain.enums import OperationType
+
     reason = body.reason if body is not None else ""
-    result = await command_bus.send(StopServerCommand(server_id=server_id, reason=reason))
-    return check_command_result(result)
+    return await _send_tracked_power_command(
+        event_bus,
+        op_type=OperationType.STOP_SERVER.value,
+        server_id=server_id,
+        actor_id=_power_actor_id(_current_user),
+        timeout_seconds=600,
+        command=StopServerCommand(server_id=server_id, reason=reason),
+        command_bus=command_bus,
+    )
 
 
 @router.post("/{server_id}/restart", response_model=dict)
@@ -417,9 +536,19 @@ async def restart_server(
     server_id: str,
     command_bus: CommandBus = Depends(get_command_bus),
     _current_user: dict = Depends(require_server_permission("server.{id}.power")),
+    event_bus: EventBus | None = Depends(get_event_bus),
 ) -> dict:
-    result = await command_bus.send(RestartServerCommand(server_id=server_id))
-    return check_command_result(result)
+    from app.modules.operations.domain.enums import OperationType
+
+    return await _send_tracked_power_command(
+        event_bus,
+        op_type=OperationType.RESTART_SERVER.value,
+        server_id=server_id,
+        actor_id=_power_actor_id(_current_user),
+        timeout_seconds=1800,
+        command=RestartServerCommand(server_id=server_id),
+        command_bus=command_bus,
+    )
 
 
 @router.post("/{server_id}/retry-provisioning", response_model=dict)

@@ -35,33 +35,6 @@ class MergeCommitCreatedEvent(DomainEvent):
     branch_name: str
 
 
-class TestRunStartedEvent(DomainEvent):
-    __test__ = False
-    server_id: str
-    test_id: str
-    commit_id: str
-    bot_count: int
-    duration_minutes: int
-
-
-class TestRunCompletedEvent(DomainEvent):
-    __test__ = False
-    server_id: str
-    test_id: str
-    commit_id: str
-    passed: bool
-    failure_reason: str | None = None
-
-
-class TestRunFailedEvent(DomainEvent):
-    __test__ = False
-    server_id: str
-    test_id: str
-    commit_id: str
-    failure_code: str | None = None
-    blamed_mod: str | None = None
-
-
 class BranchRuntimeStartedEvent(DomainEvent):
     server_id: str
     branch_name: str

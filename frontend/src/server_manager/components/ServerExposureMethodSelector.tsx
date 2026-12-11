@@ -27,7 +27,7 @@ const EXPOSURE_METHODS: ReadonlyArray<ExposureMethodCardItem> = [
   },
   {
     id: "playit",
-    icon: { kind: "brand", name: "playit" },
+    icon: { kind: "image", src: "/images/playit.png", alt: "playit.gg" },
     title: "playit.gg",
     description: "Works behind CGNAT with a public address.",
     badge: { label: "Recommended", className: "bg-accent-primary/12 text-text-accent" },
@@ -40,7 +40,7 @@ const EXPOSURE_METHODS: ReadonlyArray<ExposureMethodCardItem> = [
   },
   {
     id: "cloudflare_tcp",
-    icon: { kind: "brand", name: "cloudflare" },
+    icon: { kind: "image", src: "/images/cloudflare.png", alt: "Cloudflare" },
     title: "Cloudflare TCP",
     description: "Encrypted tunnel; players need extra software.",
     badge: { label: "Advanced", className: "bg-status-warning-bg text-status-warning" },

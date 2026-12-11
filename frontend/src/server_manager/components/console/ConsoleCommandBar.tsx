@@ -41,7 +41,7 @@ export function ConsoleCommandBar({
   const isDisabled = readOnly || !canConsole || !isRunning;
 
   const placeholder = readOnly
-    ? (readOnlyMessage ?? "Read-only console — commands are disabled during compatibility test runs...")
+    ? (readOnlyMessage ?? "Read-only console — commands are disabled.")
     : !canConsole
       ? "Console commands require console permission..."
       : !isRunning
