@@ -121,8 +121,8 @@ class AutoCommitLiveChangesHandler(CommandHandler[AutoCommitLiveChangesCommand])
 
         live_manifest = ManifestBuilder.build_manifest(
             server_dir=server_dir,
-            server_type=getattr(server, "server_type", "vanilla"),
-            minecraft_version=getattr(server, "minecraft_version", "1.21.1"),
+            server_type=getattr(server, "server_type", "") or "",
+            minecraft_version=getattr(server, "minecraft_version", "") or "",
         )
         live_tree = Tree.from_manifest(live_manifest)
 
@@ -133,10 +133,10 @@ class AutoCommitLiveChangesHandler(CommandHandler[AutoCommitLiveChangesCommand])
             source_tree = (
                 head_commit.tree
                 if head_commit
-                else Tree(server_type="vanilla", minecraft_version="1.21.1")
+                else Tree(server_type="", minecraft_version="")
             )
         else:
-            source_tree = Tree(server_type="vanilla", minecraft_version="1.21.1")
+            source_tree = Tree(server_type="", minecraft_version="")
 
 
         changes = extract_classified_changes(source_tree, live_tree)

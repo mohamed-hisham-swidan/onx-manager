@@ -611,10 +611,12 @@ async def save_branch_scoped_settings(
         commit_msg,
     )
 
+    projection_branch_id: str | None = None
     if pending_row is not None:
         pending_row.head_commit_id = save_res.commit_id
         pending_row.pending_merge_status = "pending"
         pending_row.pending_merge_error = None
+        projection_branch_id = pending_row.id
     else:
         br_res = await session.execute(
             select(ServerBranchModel).where(
@@ -625,6 +627,28 @@ async def save_branch_scoped_settings(
         br_row = br_res.scalars().first()
         if br_row is not None:
             br_row.head_commit_id = save_res.commit_id
+            projection_branch_id = br_row.id
+    with contextlib.suppress(Exception):
+        from app.modules.versioning.domain.value_objects import normalize_server_type_str
+        from app.modules.versioning.infrastructure.git_commit_identity import (
+            ensure_server_commit,
+            lockfile_identity_from_worktree,
+            manifest_dict,
+        )
+
+        lock_loader, lock_mc = lockfile_identity_from_worktree(worktree)
+        await ensure_server_commit(
+            session,
+            server_id=str(server.id),
+            commit_id=save_res.commit_id,
+            message=commit_msg,
+            manifest=manifest_dict(
+                lock_loader or normalize_server_type_str(server.server_type),
+                lock_mc or str(server.minecraft_version),
+            ),
+            branch_id=projection_branch_id,
+            parent_commit_id=save_res.parent_commit_id,
+        )
     await session.flush()
 
     events_to_emit.append(

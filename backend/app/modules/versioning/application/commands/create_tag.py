@@ -186,17 +186,25 @@ class CreateTagHandler(CommandHandler[CreateTagCommand]):
         # create tag
         runner.run("tag", command.name, resolved_sha)
 
-        # project commit if missing
+        # project commit if missing, using the real Git subject and lockfile identity
         if await versioning_repo.get_commit(resolved_sha) is None:
             from app.modules.versioning.domain.value_objects import normalize_server_type_str
+            from app.modules.versioning.infrastructure.git_commit_identity import (
+                commit_subject_from_runner,
+                lockfile_identity_from_runner,
+            )
 
+            lock_loader, lock_mc = await asyncio.to_thread(
+                lockfile_identity_from_runner, runner, resolved_sha
+            )
+            subject = await asyncio.to_thread(commit_subject_from_runner, runner, resolved_sha)
             commit = ServerCommit(
                 id=resolved_sha,
                 server_id=command.server_id,
-                message="",
+                message=subject[:255],
                 manifest=CommitManifest(
-                    server_type=normalize_server_type_str(server.server_type),
-                    minecraft_version=str(server.minecraft_version),
+                    server_type=lock_loader or normalize_server_type_str(server.server_type),
+                    minecraft_version=lock_mc or str(server.minecraft_version),
                 ),
                 author_id=None,
             )

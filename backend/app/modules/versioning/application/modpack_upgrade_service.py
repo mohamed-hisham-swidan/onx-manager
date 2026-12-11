@@ -1993,6 +1993,7 @@ class ModpackUpgradeService:
             )
         updated_matrix_json.pop("merge_conflicts", None)
 
+        fresh_commit: Any = None
         try:
             commit_res = await run_thread_shielded(
                 partial(
@@ -2004,6 +2005,7 @@ class ModpackUpgradeService:
                     strict_config_parse=False,
                 )
             )
+            fresh_commit = commit_res
             head_commit_id: str | None = commit_res.commit_id
         except ConflictError as exc:
             if "no changes to commit" not in str(exc).lower():
@@ -2015,6 +2017,23 @@ class ModpackUpgradeService:
             branch_name=branch_name,
             head_commit_id=head_commit_id,
         )
+        if fresh_commit is not None and fresh_commit.commit_id:
+            from app.modules.versioning.infrastructure.git_commit_identity import (
+                lockfile_identity_from_worktree,
+            )
+
+            lock_loader, lock_mc = await asyncio.to_thread(
+                lockfile_identity_from_worktree, branch_info.worktree_path
+            )
+            await self._project_upgrade_commit(
+                server_id=upgrade.server_id,
+                branch_name=branch_name,
+                commit_id=fresh_commit.commit_id,
+                message=commit_message,
+                parent_commit_id=fresh_commit.parent_commit_id,
+                server_type=lock_loader or upgrade.target_loader_id,
+                minecraft_version=lock_mc or upgrade.target_mc,
+            )
         return await self._upgrade_repo.update_status(
             upgrade_id,
             "applying" if upgrade.status == "applying" else "staging",
@@ -2024,6 +2043,44 @@ class ModpackUpgradeService:
             error_code=None,
             error_message=None,
         )
+
+    async def _project_upgrade_commit(
+        self,
+        *,
+        server_id: str,
+        branch_name: str,
+        commit_id: str,
+        message: str,
+        parent_commit_id: str | None,
+        server_type: str,
+        minecraft_version: str,
+    ) -> None:
+        """Best-effort projection of a fresh Git commit into ``server_commits``."""
+        with contextlib.suppress(Exception):
+            from app.modules.versioning.infrastructure.git_commit_identity import (
+                ensure_server_commit,
+                manifest_dict,
+            )
+
+            async with self._session_factory() as session:
+                branch_id = (
+                    await session.execute(
+                        select(ServerBranchModel.id).where(
+                            ServerBranchModel.server_id == server_id,
+                            ServerBranchModel.name == branch_name,
+                        )
+                    )
+                ).scalar_one_or_none()
+                await ensure_server_commit(
+                    session,
+                    server_id=server_id,
+                    commit_id=commit_id,
+                    message=message,
+                    manifest=manifest_dict(server_type, minecraft_version),
+                    branch_id=branch_id,
+                    parent_commit_id=parent_commit_id,
+                )
+                await session.commit()
 
     async def _branch_row_exists(self, server_id: str, branch_name: str) -> bool:
         session_factory = getattr(self._upgrade_repo, "_session_factory", None)

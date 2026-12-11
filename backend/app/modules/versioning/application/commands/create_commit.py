@@ -206,21 +206,38 @@ class CreateCommitHandler(CommandHandler[CreateCommitCommand]):
             CommitManifest,
             normalize_server_type_str,
         )
+        from app.modules.versioning.infrastructure.git_commit_identity import (
+            lockfile_identity_from_runner,
+        )
 
-        # D-7: project native Git commit into SQLite so DB-backed queries see it.
+        # Project native Git commit into SQLite so DB-backed queries see it.
+        # Identity comes from the commit lockfile, falling back to stored
+        # server fields only when the lockfile is unavailable.
         if result.commit_id:
             if await versioning_repo.get_commit(result.commit_id) is None:
+
+                def _lockfile_identity() -> tuple[str, str]:
+                    try:
+                        commit_runner = context.service.open_runner(
+                            str(server.id), context.server_root
+                        )
+                        return lockfile_identity_from_runner(commit_runner, result.commit_id)
+                    except Exception:  # noqa: BLE001 - fall back to stored fields
+                        return "", ""
+
+                lock_loader, lock_mc = await asyncio.to_thread(_lockfile_identity)
                 commit = ServerCommit(
                     id=result.commit_id,
                     server_id=command.server_id,
                     branch_id=branch.id,
-                    message=command.message,
+                    message=result.message,
                     author_id=command.author_id,
                     parent_commit_id=result.parent_commit_id,
                     parent_commit_ids=[result.parent_commit_id] if result.parent_commit_id else [],
                     manifest=CommitManifest(
-                        server_type=normalize_server_type_str(server.server_type),
-                        minecraft_version=str(server.minecraft_version),
+                        server_type=lock_loader
+                        or normalize_server_type_str(server.server_type),
+                        minecraft_version=lock_mc or str(server.minecraft_version),
                     ),
                 )
                 await versioning_repo.save_commit(commit)

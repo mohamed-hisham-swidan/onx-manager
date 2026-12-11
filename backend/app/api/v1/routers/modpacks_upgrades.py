@@ -2342,6 +2342,19 @@ def _commit_advanced_modpack_to_branch(
         if _is_no_changes_to_commit_error(exc):
             return branch_info.sha, [], True
         raise
+    from app.modules.versioning.infrastructure.git_commit_identity import (
+        ensure_server_commit_sync,
+        manifest_dict,
+    )
+
+    ensure_server_commit_sync(
+        server_id=server_id,
+        commit_id=save_res.commit_id,
+        message=f"Install modpack {version_label[:120]}",
+        manifest=manifest_dict(lockfile.loader.id, lockfile.mc),
+        branch_name=branch_name,
+        parent_commit_id=save_res.parent_commit_id,
+    )
     return save_res.commit_id, list(save_res.warnings), False
 
 
@@ -2518,12 +2531,35 @@ def _commit_advanced_modpack_install(
             if _is_no_changes_to_commit_error(exc):
                 return main_branch.sha, []
             raise
+        from app.modules.versioning.infrastructure.git_commit_identity import (
+            ensure_server_commit_sync,
+            manifest_dict,
+        )
+
+        _install_manifest = manifest_dict(lockfile.loader.id, lockfile.mc)
+        _install_message = f"Install modpack {version_label[:120]}"
+        ensure_server_commit_sync(
+            server_id=server_id,
+            commit_id=save_res.commit_id,
+            message=_install_message,
+            manifest=_install_manifest,
+            branch_name=install_branch,
+            parent_commit_id=save_res.parent_commit_id,
+        )
         merge_res = merge_service.merge(
             server_id,
             server_root,
             "main",
             [main_branch.sha, install_branch],
             f"Install modpack {version_label[:120]}",
+        )
+        ensure_server_commit_sync(
+            server_id=server_id,
+            commit_id=merge_res.commit_id,
+            message=_install_message,
+            manifest=_install_manifest,
+            branch_name="main",
+            parent_commit_id=main_branch.sha,
         )
     finally:
         with contextlib.suppress(Exception):

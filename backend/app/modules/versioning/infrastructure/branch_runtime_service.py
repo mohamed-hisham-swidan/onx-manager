@@ -1140,8 +1140,8 @@ class BranchStartRequest:
     server_id: str
     server_root: str | os.PathLike[str]
     branch_name: str
-    server_type: str = "vanilla"
-    minecraft_version: str = "1.21.1"
+    server_type: str = ""
+    minecraft_version: str = ""
     server_provider: str = "docker"
     server_mode: str = "advanced"
     commit_sha: str | None = None

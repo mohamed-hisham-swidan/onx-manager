@@ -123,8 +123,8 @@ class ScanLiveChangesHandler(QueryHandler[ScanLiveChangesQuery]):
 
         live_manifest = ManifestBuilder.build_manifest(
             server_dir=server_dir,
-            server_type=getattr(server, "server_type", "vanilla"),
-            minecraft_version=getattr(server, "minecraft_version", "1.21.1"),
+            server_type=getattr(server, "server_type", "") or "",
+            minecraft_version=getattr(server, "minecraft_version", "") or "",
         )
         live_tree = Tree.from_manifest(live_manifest)
 

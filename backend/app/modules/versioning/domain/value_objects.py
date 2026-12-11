@@ -66,6 +66,8 @@ class ModReference:
 
 def normalize_server_type_str(value: Any) -> str:
     """Normalize ServerType enum or persisted 'ServerType.X' strings to lowercase slug."""
+    if value is None:
+        return ""
     raw = value.value if hasattr(value, "value") else str(value)
     if raw.startswith("ServerType."):
         raw = raw[len("ServerType.") :]
@@ -84,24 +86,32 @@ class CommitManifest:
     java_args: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "server_type": normalize_server_type_str(self.server_type),
-            "minecraft_version": str(self.minecraft_version),
+        result: dict[str, Any] = {
             "configs": self.configs,
             "mods": self.mods,
             "env_vars": self.env_vars,
             "java_args": self.java_args,
         }
+        server_type = normalize_server_type_str(self.server_type)
+        if server_type:
+            result["server_type"] = server_type
+        minecraft_version = str(self.minecraft_version or "").strip()
+        if minecraft_version:
+            result["minecraft_version"] = minecraft_version
+        return result
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CommitManifest:
+        raw = data if isinstance(data, dict) else {}
+        raw_type = raw.get("server_type")
+        raw_version = raw.get("minecraft_version")
         return cls(
-            server_type=normalize_server_type_str(data.get("server_type", "vanilla")),
-            minecraft_version=data.get("minecraft_version", "1.21.1"),
-            configs=data.get("configs", {}),
-            mods=data.get("mods", []),
-            env_vars=data.get("env_vars", {}),
-            java_args=data.get("java_args", ""),
+            server_type=normalize_server_type_str(raw_type) if raw_type else "",
+            minecraft_version=str(raw_version).strip() if raw_version else "",
+            configs=raw.get("configs", {}),
+            mods=raw.get("mods", []),
+            env_vars=raw.get("env_vars", {}),
+            java_args=raw.get("java_args", ""),
         )
 
 

@@ -7,6 +7,7 @@ one database transaction holding a cross-process global lock.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import shutil
@@ -34,6 +35,30 @@ from app.modules.versioning.infrastructure.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _fetch_git_commit_projection(
+    server_id: str, commit_sha: str, server_root: str | None
+) -> tuple[str, dict[str, Any]]:
+    """Return ``(subject, manifest)`` for a commit from Git, empty on failure."""
+    if not server_root:
+        return "", {}
+    try:
+        from app.core.host_state import resolve_host_state_layout
+        from app.modules.versioning.infrastructure.git_branches import GitBranchService
+        from app.modules.versioning.infrastructure.git_commit_identity import (
+            commit_subject_from_runner,
+            lockfile_identity_from_runner,
+            manifest_dict,
+        )
+
+        layout = resolve_host_state_layout()
+        runner = GitBranchService(layout).open_runner(server_id, server_root)
+        subject = commit_subject_from_runner(runner, commit_sha)
+        loader_id, mc_version = lockfile_identity_from_runner(runner, commit_sha)
+        return subject, manifest_dict(loader_id, mc_version)
+    except Exception:  # noqa: BLE001 - projection falls back to stored server identity
+        return "", {}
 
 LEASE_ROW_ID = 1
 GLOBAL_CAP_DEFAULT = 3
@@ -566,17 +591,31 @@ class RuntimeAdmissionScheduler:
                 rt_id = runtime_id or str(uuid.uuid4())
 
                 if persist_runtime:
+                    from app.modules.versioning.infrastructure.git_commit_identity import (
+                        manifest_dict as _manifest_dict,
+                    )
+
                     commit_tbl = ServerCommitModel.__table__
                     existing_commit = await conn.execute(
                         commit_tbl.select().where(commit_tbl.c.id == commit_sha)
                     )
                     if existing_commit.scalar_one_or_none() is None:
+                        git_subject, git_manifest = await asyncio.to_thread(
+                            _fetch_git_commit_projection,
+                            server_id,
+                            commit_sha,
+                            srv.get("root_path"),
+                        )
+                        if not git_manifest:
+                            stored_type = str(srv.get("server_type") or "")
+                            stored_version = str(srv.get("minecraft_version") or "")
+                            git_manifest = _manifest_dict(stored_type, stored_version)
                         await conn.execute(
                             commit_tbl.insert().values(
                                 id=commit_sha,
                                 server_id=server_id,
-                                message=f"Git commit {commit_sha[:12]}",
-                                manifest_json={},
+                                message=git_subject[:255],
+                                manifest_json=git_manifest,
                                 created_at=at,
                             )
                         )
