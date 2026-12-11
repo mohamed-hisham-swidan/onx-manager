@@ -75,6 +75,7 @@ from app.modules.exposure.infrastructure.cloudflared import (
 )
 from app.modules.exposure.infrastructure.models import ServerRegisteredPortModel
 from app.modules.exposure.infrastructure.playit_agent import (
+    PlayitClaimGenerationError,
     generate_playit_claim_code,
     get_playit_supervisor,
 )
@@ -470,31 +471,56 @@ async def _sync_server_playit_targets(
             else:
                 target.mark_starting()
             continue
-        try:
-            tunnel_type = {
-                ServiceType.JAVA: "minecraft-java",
-                ServiceType.BEDROCK: "minecraft-bedrock",
-            }.get(target.service_type)
-            new_t = await api_client.create_tunnel(
-                secret=secret_hex,
-                name=owner,
+        tunnel_type = {
+            ServiceType.JAVA: "minecraft-java",
+            ServiceType.BEDROCK: "minecraft-bedrock",
+        }.get(target.service_type)
+
+        async def _create_owned_tunnel(
+            _owner=owner, _target=target, _tunnel_type=tunnel_type, _secret=secret_hex
+        ):
+            return await api_client.create_tunnel(
+                secret=_secret,
+                name=_owner,
                 local_ip="127.0.0.1",
-                local_port=target.local_port,
-                port_type=target.protocol.value,
-                tunnel_type=tunnel_type,
+                local_port=_target.local_port,
+                port_type=_target.protocol.value,
+                tunnel_type=_tunnel_type,
             )
+
+        try:
+            new_t = await _create_owned_tunnel()
             if new_t.id:
                 target.playit_tunnel_id = new_t.id
             if new_t.display_address and new_t.id:
                 target.mark_active(new_t.display_address)
                 continue
         except PlayitAllocationFullError:
-            target.mark_starting()
-            target.set_error(
-                "PLAYIT_ALLOCATION_FULL",
-                "playit.gg tunnel allocation limit reached. Manage tunnels on playit.gg.",
+            # Stale tunnels from deleted servers may be holding the
+            # allocation; sweep them once and retry creation a single time.
+            await reconcile_orphan_playit_tunnels(
+                secret_hex=secret_hex, api_client=api_client
             )
-            continue
+            try:
+                new_t = await _create_owned_tunnel()
+                if new_t.id:
+                    target.playit_tunnel_id = new_t.id
+                if new_t.display_address and new_t.id:
+                    target.mark_active(new_t.display_address)
+                    continue
+            except PlayitAllocationFullError:
+                target.mark_error(
+                    code="PLAYIT_ALLOCATION_FULL",
+                    message=(
+                        "playit.gg tunnel allocation limit reached. "
+                        "Manage tunnels on playit.gg or remove stale tunnels, then retry."
+                    ),
+                )
+                continue
+            except Exception:
+                logger.warning(
+                    "Automatic Playit route creation retry failed for target %s", target.id
+                )
         except Exception:
             logger.warning("Automatic Playit route creation failed for target %s", target.id)
         target.mark_starting()
@@ -828,7 +854,12 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                                 "playit.gg host agent claim required before tunnel activation",
                             )
                         post_commit.append(
-                            lambda: supervisor.start(None, on_status=_persist_playit_status)
+                            lambda: supervisor.start(
+                                None,
+                                on_status=_persist_playit_status,
+                                on_secret=_handle_playit_claimed_secret,
+                                on_reconcile=_reconcile_playit_tunnels,
+                            )
                         )
 
                 elif method == ExposureMethod.CLOUDFLARE_TCP:
@@ -1178,7 +1209,12 @@ class EnableServerExposureHandler(CommandHandler[EnableServerExposureCommand]):
                             "playit.gg host agent claim required before tunnel activation",
                         )
                     post_commit.append(
-                        lambda: supervisor.start(None, on_status=_persist_playit_status)
+                        lambda: supervisor.start(
+                            None,
+                            on_status=_persist_playit_status,
+                            on_secret=_handle_playit_claimed_secret,
+                            on_reconcile=_reconcile_playit_tunnels,
+                        )
                     )
 
             elif exposure.method == ExposureMethod.CLOUDFLARE_TCP:
@@ -1659,6 +1695,8 @@ class GenerateClaimHandler(CommandHandler[GenerateClaimCommand]):
                 claim_code = command.claim_code
                 claim_url = command.claim_url or f"https://playit.gg/claim/{claim_code}"
             else:
+                # Fail closed: a missing/broken binary raises here, before
+                # any bogus claim is persisted.
                 claim_code, claim_url = await generate_playit_claim_code()
 
             expires_at = datetime.now(UTC) + timedelta(minutes=CLAIM_TTL_MINUTES)
@@ -1668,16 +1706,51 @@ class GenerateClaimHandler(CommandHandler[GenerateClaimCommand]):
                 uow.add_event(event)
             await uow.commit()
 
-        # Start supervisor in background claim exchange mode with the real claim code
         supervisor = get_playit_supervisor()
+
+        async def _fail_claim_spawn(code: str, message: str) -> None:
+            # Roll the persisted claim back so no unusable claim is left behind.
+            async with UnitOfWork(self._event_bus) as rollback_uow:
+                rollback_agent = await SQLHostAgentRepository(rollback_uow.session).get()
+                rollback_agent.clear_claim_fields()
+                rollback_agent.set_process_status(AgentProcessStatus.STOPPED)
+                await SQLHostAgentRepository(rollback_uow.session).save(rollback_agent)
+                await rollback_uow.commit()
+            raise PlayitClaimGenerationError(code, message)
+
         try:
             await supervisor.start(
                 claim_code=claim_code,
+                on_status=_persist_playit_status,
                 on_secret=_handle_playit_claimed_secret,
+                on_reconcile=_reconcile_playit_tunnels,
             )
-        except Exception:
+        except PlayitClaimGenerationError:
+            await _fail_claim_spawn(
+                "PLAYIT_CLAIM_GENERATION_FAILED",
+                "The playit claim process could not be started. "
+                "Check that the installed playit binary is working, then try again.",
+            )
+        except Exception as exc:
             logger.warning(
                 "Failed to start playit supervisor in claim exchange mode", exc_info=True
+            )
+            sup_code = getattr(supervisor, "error_code", None)
+            sup_message = getattr(supervisor, "error_message", None)
+            await _fail_claim_spawn(
+                sup_code
+                if isinstance(sup_code, str) and sup_code
+                else "PLAYIT_CLAIM_GENERATION_FAILED",
+                sup_message if isinstance(sup_message, str) and sup_message else str(exc),
+            )
+        if supervisor.status == ExposureStatus.ERROR:
+            sup_code = getattr(supervisor, "error_code", None)
+            sup_message = getattr(supervisor, "error_message", None)
+            await _fail_claim_spawn(
+                sup_code if isinstance(sup_code, str) and sup_code else "PLAYIT_BINARY_MISSING",
+                sup_message
+                if isinstance(sup_message, str) and sup_message
+                else "The playit claim process could not be started.",
             )
 
         return CommandResult(
@@ -1872,10 +1945,17 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
                     and panel.status == ExposureStatus.RECLAIM_REQUIRED
                     and bool((command.cloudflare_token or "").strip())
                 )
-                is_error_retry = desired == DesiredState.ENABLED and panel.status in (
-                    ExposureStatus.ERROR,
-                    ExposureStatus.STOPPED,
-                    ExposureStatus.DISABLED,
+                is_error_retry = desired == DesiredState.ENABLED and (
+                    panel.status
+                    in (
+                        ExposureStatus.ERROR,
+                        ExposureStatus.STOPPED,
+                        ExposureStatus.DISABLED,
+                    )
+                    or (
+                        panel.status == ExposureStatus.STARTING
+                        and method == PanelExposureMethod.PLAYIT_HTTP
+                    )
                 )
                 is_port_change = (
                     method == PanelExposureMethod.PORT_FORWARD
@@ -2360,12 +2440,12 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
                             await post_uow.commit()
                         return
                     except PlayitAllocationFullError:
-                        panel.set_status(ExposureStatus.STARTING)
+                        panel.set_status(ExposureStatus.ERROR)
                         panel.set_public_address(None)
                         panel.set_error(
                             "PLAYIT_ALLOCATION_FULL",
                             "playit.gg tunnel allocation limit reached. "
-                            "Manage tunnels in playit.gg dashboard.",
+                            "Manage tunnels in playit.gg dashboard, then retry.",
                         )
                         async with UnitOfWork() as post_uow:
                             p_repo = SQLPanelExposureRepository(post_uow.session)
@@ -2563,12 +2643,121 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
         await supervisor.start(
             secret,
             on_status=_persist_playit_status,
+            on_secret=_handle_playit_claimed_secret,
             on_reconcile=_reconcile_playit_tunnels,
         )
 
     async def _stop_playit_supervisor(self) -> None:
         supervisor = get_playit_supervisor()
         await supervisor.stop()
+
+
+async def reconcile_orphan_playit_tunnels(
+    *,
+    secret_hex: str | None = None,
+    api_client: PlayitApiClient | None = None,
+) -> dict[str, int]:
+    """Delete exposure rows and remote tunnels belonging to deleted servers.
+
+    Best-effort self-healing pass, safe to run on startup, during periodic
+    reconciliation, and before failing on allocation-full: orphan exposure
+    rows (``server_id`` no longer in ``servers``) are removed from SQLite,
+    and remote tunnels following ONX's managed ``onx-route-{target_id}``
+    naming whose target belongs to no existing exposure are deleted via the
+    playit API. Tunnels without the managed prefix, and tunnels belonging to
+    existing exposures, are never touched.
+    """
+    counts = {"exposure_rows_deleted": 0, "remote_tunnels_deleted": 0}
+    client = api_client or PlayitApiClient()
+    try:
+        from sqlalchemy import delete as _sa_delete
+        from sqlalchemy import select as _sa_select
+
+        from app.modules.exposure.infrastructure.models import (
+            ServerExposureGrantModel,
+            ServerExposureTargetModel,
+            ServerRegisteredPortModel,
+        )
+        from app.modules.server.infrastructure.models import ServerModel
+
+        async with UnitOfWork() as uow:
+            session = uow.session
+            agent = await SQLHostAgentRepository(session).get()
+            resolved_secret = secret_hex
+            if resolved_secret is None and agent.is_claimed and agent.secret_ciphertext:
+                try:
+                    resolved_secret = _panel_encryption().decrypt(
+                        agent.secret_ciphertext
+                    ).decode("utf-8")
+                except Exception:
+                    resolved_secret = None
+
+            exposures = await SQLServerExposureRepository(session).list()
+            existing_server_rows = await session.execute(_sa_select(ServerModel.id))
+            existing_server_ids = {str(v) for v in existing_server_rows.scalars().all()}
+            orphan_exposures = [
+                exp for exp in exposures if str(exp.server_id) not in existing_server_ids
+            ]
+            existing_target_ids = {
+                str(target.id)
+                for exp in exposures
+                if str(exp.server_id) in existing_server_ids
+                for target in exp.targets
+                if target.id
+            }
+
+            if resolved_secret:
+                try:
+                    rundata = await client.get_rundata(resolved_secret)
+                    managed_prefix = f"{IDENTITY.temp_prefix_new}route-"
+                    for tunnel in rundata.tunnels:
+                        if not tunnel.id or not tunnel.name.startswith(managed_prefix):
+                            continue
+                        target_id = tunnel.name[len(managed_prefix) :]
+                        if target_id in existing_target_ids:
+                            continue
+                        try:
+                            if await client.delete_tunnel(resolved_secret, tunnel.id):
+                                counts["remote_tunnels_deleted"] += 1
+                        except Exception as exc:
+                            logger.debug(
+                                "Orphan playit tunnel %s delete skipped: %s", tunnel.id, exc
+                            )
+                except Exception as exc:
+                    logger.debug("Orphan playit remote sweep skipped: %s", exc)
+
+            if orphan_exposures:
+                orphan_server_ids = {str(exp.server_id) for exp in orphan_exposures}
+                orphan_exposure_ids = [str(exp.id) for exp in orphan_exposures if exp.id]
+                if orphan_exposure_ids:
+                    await session.execute(
+                        _sa_delete(ServerExposureTargetModel).where(
+                            ServerExposureTargetModel.exposure_id.in_(orphan_exposure_ids)
+                        )
+                    )
+                for exp in orphan_exposures:
+                    await SQLServerExposureRepository(session).delete(exp)
+                    counts["exposure_rows_deleted"] += 1
+                await session.execute(
+                    _sa_delete(ServerExposureGrantModel).where(
+                        ServerExposureGrantModel.server_id.in_(orphan_server_ids)
+                    )
+                )
+                await session.execute(
+                    _sa_delete(ServerRegisteredPortModel).where(
+                        ServerRegisteredPortModel.server_id.in_(orphan_server_ids)
+                    )
+                )
+
+            await uow.commit()
+    except Exception:
+        logger.warning("Orphan playit reconciliation failed", exc_info=True)
+    if counts["exposure_rows_deleted"] or counts["remote_tunnels_deleted"]:
+        logger.info("Orphan playit reconciliation cleaned up: %s", counts)
+    return counts
+
+
+cleanup_orphan_playit_tunnels = reconcile_orphan_playit_tunnels
 
 
 async def _reconcile_playit_tunnels() -> None:
@@ -2646,6 +2835,7 @@ async def _reconcile_playit_tunnels() -> None:
                     await server_repo.save(exposure)
 
             await uow.commit()
+        await reconcile_orphan_playit_tunnels(secret_hex=secret_hex, api_client=api_client)
     except Exception as exc:
         logger.debug("Playit background tunnel reconciliation skipped/failed: %s", exc)
 
@@ -2762,11 +2952,28 @@ def _make_persist_server_cloudflare_status(
 
 async def _persist_playit_status(status: ExposureStatus) -> None:
     try:
+        supervisor = get_playit_supervisor()
+        sup_error_code = getattr(supervisor, "error_code", None)
+        sup_error_message = getattr(supervisor, "error_message", None)
         async with UnitOfWork() as uow:
-            agent_repo: HostAgentRepository = SQLHostAgentRepository(uow.session)
-            agent = await agent_repo.get()
-            agent.set_process_status(exposure_status_to_process_status(status))
-            await agent_repo.save(agent)
+            # Targeted column update only: a full-row save from a stale
+            # snapshot could resurrect claim/secret fields changed meanwhile.
+            from sqlalchemy import update as _sa_update
+
+            from app.modules.exposure.infrastructure.models import HostPlayitAgentModel
+
+            agent = await SQLHostAgentRepository(uow.session).get()
+            update_result = await uow.session.execute(
+                _sa_update(HostPlayitAgentModel)
+                .where(HostPlayitAgentModel.id == agent.id)
+                .values(
+                    process_status=exposure_status_to_process_status(status).value,
+                )
+            )
+            if not update_result.rowcount:
+                agent.set_process_status(exposure_status_to_process_status(status))
+                await SQLHostAgentRepository(uow.session).save(agent)
+            await uow.session.flush()
 
             server_repo: ServerExposureRepository = SQLServerExposureRepository(uow.session)
             exposures = await server_repo.list_playit_enabled()
@@ -2774,29 +2981,44 @@ async def _persist_playit_status(status: ExposureStatus) -> None:
                 for target in exposure.targets:
                     if target.error_code == PENDING_START_CODE:
                         continue
-                    if target.status != ExposureStatus.DISABLED:
+                    if target.status == ExposureStatus.DISABLED:
+                        continue
+                    try:
                         if status == ExposureStatus.ACTIVE:
                             target.mark_active(target.public_address or "")
+                        elif status == ExposureStatus.STARTING:
+                            target.mark_starting()
+                            target.set_error(None)
                         elif status == ExposureStatus.RECLAIM_REQUIRED:
                             target.mark_reclaim_required(
                                 code="RECLAIM_REQUIRED",
-                                message="playit.gg reported an invalid or revoked agent secret",
+                                message=sup_error_message
+                                or "playit.gg reported an invalid or revoked agent secret",
                             )
                         elif status == ExposureStatus.DEGRADED:
                             target.mark_degraded()
                         elif status == ExposureStatus.ERROR:
                             target.mark_error(
-                                code="AGENT_CRASHED",
-                                message="playit agent process crashed",
+                                code=sup_error_code or "AGENT_CRASHED",
+                                message=sup_error_message or "playit agent process crashed",
                             )
                         elif status == ExposureStatus.CLAIM_REQUIRED:
-                            target._transition_to(ExposureStatus.CLAIM_REQUIRED)
-                            target.set_error(
-                                "CLAIM_REQUIRED",
-                                "playit.gg host agent claim required before tunnel activation",
+                            target.mark_claim_required(
+                                code="CLAIM_REQUIRED",
+                                message=sup_error_message
+                                or "playit.gg host agent claim required before tunnel activation",
                             )
                         elif status == ExposureStatus.STOPPED:
                             target.mark_stopped()
+                    except InvalidValueError:
+                        # One unmigratable target must not abort the whole
+                        # status write (including the agent row above).
+                        logger.warning(
+                            "Skipping playit status %s for target %s",
+                            status.value,
+                            target.id,
+                        )
+                        continue
                 _fold_aggregate(exposure)
                 await server_repo.save(exposure)
 
@@ -2810,8 +3032,22 @@ async def _persist_playit_status(status: ExposureStatus) -> None:
                 if status == ExposureStatus.RECLAIM_REQUIRED:
                     panel.set_error(
                         "RECLAIM_REQUIRED",
-                        "playit.gg reported an invalid or revoked agent secret",
+                        sup_error_message
+                        or "playit.gg reported an invalid or revoked agent secret",
                     )
+                elif status == ExposureStatus.ERROR:
+                    panel.set_error(
+                        sup_error_code or "AGENT_CRASHED",
+                        sup_error_message or "playit agent process crashed",
+                    )
+                elif status == ExposureStatus.CLAIM_REQUIRED:
+                    panel.set_error(
+                        "CLAIM_REQUIRED",
+                        sup_error_message
+                        or "playit.gg host agent claim required before panel tunnel activation",
+                    )
+                elif status == ExposureStatus.ACTIVE:
+                    panel.set_error(None)
                 await panel_repo.save(panel)
 
             await uow.commit()
@@ -2968,7 +3204,12 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
                             return
                         try:
                             secret_bytes = _panel_encryption().decrypt(ctext)
-                            await sup.start(secret_bytes, on_status=_persist_playit_status)
+                            await sup.start(
+                                secret_bytes,
+                                on_status=_persist_playit_status,
+                                on_secret=_handle_playit_claimed_secret,
+                                on_reconcile=_reconcile_playit_tunnels,
+                            )
                         except Exception:
                             logger.exception("Failed to decrypt secret on reconcile")
 

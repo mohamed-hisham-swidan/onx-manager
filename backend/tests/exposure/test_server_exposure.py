@@ -260,6 +260,11 @@ class TestExposureApiAndGrants:
         with (
             patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
             patch(
+                "app.modules.exposure.application.commands.generate_playit_claim_code",
+                new_callable=AsyncMock,
+                return_value=("abc123def4", "https://playit.gg/claim/abc123def4"),
+            ),
+            patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
                 AsyncMock(side_effect=RuntimeError("offline")),
             ),

@@ -41,6 +41,9 @@ from app.modules.shared.value_objects import ServerId
 logger = logging.getLogger(f"{IDENTITY.logger_prefix_new}.commands.delete_server")
 
 DESTROY_TIMEOUT_SECONDS: float = 10.0
+# Must exceed the shared HTTP client total timeout (30s) so a slow-but-valid
+# playit API delete is not cancelled mid-flight during server teardown.
+PLAYIT_TEARDOWN_TIMEOUT_SECONDS: float = 35.0
 
 
 class DeleteServerCommand(Command):
@@ -524,10 +527,30 @@ async def _teardown_server_exposures(server_id: str) -> None:
                     api_client = PlayitApiClient()
                     for target in exp_targets:
                         tid = getattr(target, "playit_tunnel_id", None)
-                        if tid:
-                            await asyncio.wait_for(
+                        if not tid:
+                            continue
+                        try:
+                            deleted = await asyncio.wait_for(
                                 api_client.delete_tunnel(secret_hex, str(tid)),
-                                timeout=5.0,
+                                timeout=PLAYIT_TEARDOWN_TIMEOUT_SECONDS,
+                            )
+                        except Exception as exc:
+                            # Continue with remaining targets; any tunnel
+                            # left behind is swept by orphan reconciliation.
+                            logger.warning(
+                                "Playit tunnel %s cleanup timed out/failed during "
+                                "server %s delete: %s",
+                                tid,
+                                server_id,
+                                exc,
+                            )
+                            continue
+                        if not deleted:
+                            logger.warning(
+                                "Playit tunnel %s was not deleted during server %s "
+                                "delete; orphan reconciliation will retry it",
+                                tid,
+                                server_id,
                             )
                 except Exception as exc:
                     logger.warning(

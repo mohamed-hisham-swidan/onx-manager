@@ -945,7 +945,7 @@ class TestPanelPlayitHttpCommands:
             assert dis.data["public_address"] is None
             mock_delete.assert_awaited_once_with("valid-agent-secret", "tun-del-123")
 
-    async def test_allocation_full_falls_back_to_starting_with_error_code(self) -> None:
+    async def test_allocation_full_transitions_to_error_with_error_code(self) -> None:
         await _seed_claimed_agent()
         proc = _mock_playit_subprocess()
 
@@ -963,7 +963,7 @@ class TestPanelPlayitHttpCommands:
             res = await SetPanelExposureHandler(EventBus()).handle(
                 SetPanelExposureCommand(method="playit_http", desired_state="ENABLED")
             )
-            assert res.data["status"] == "STARTING"
+            assert res.data["status"] == "ERROR"
             assert res.data["error_code"] == "PLAYIT_ALLOCATION_FULL"
 
     async def test_unclaimed_agent_starts_claim_flow_and_returns_claim_required(self) -> None:

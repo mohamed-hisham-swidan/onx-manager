@@ -20,6 +20,8 @@ from app.modules.exposure.application.commands import (
     DisableServerExposureHandler,
     EnableServerExposureCommand,
     EnableServerExposureHandler,
+    GenerateClaimCommand,
+    GenerateClaimHandler,
     RemoveCredentialsCommand,
     RemoveCredentialsHandler,
     ResetAgentCommand,
@@ -32,6 +34,7 @@ from app.modules.exposure.application.commands import (
     _panel_encryption,
     _persist_playit_status,
     _reconcile_playit_tunnels,
+    reconcile_orphan_playit_tunnels,
 )
 from app.modules.exposure.domain.value_objects import (
     AgentProcessStatus,
@@ -41,6 +44,7 @@ from app.modules.exposure.domain.value_objects import (
 from app.modules.exposure.infrastructure.playit_agent import (
     FileLock,
     PlayitAgentSupervisor,
+    PlayitClaimGenerationError,
     _is_pid_alive_and_playit,
     generate_playit_claim_code,
     get_playit_supervisor,
@@ -291,7 +295,14 @@ class TestPlayitSupervisorLifecycle:
             ]
         )
         try:
-            with patch("asyncio.create_subprocess_exec", return_value=proc):
+            with (
+                patch("asyncio.create_subprocess_exec", return_value=proc),
+                patch(
+                    "app.modules.exposure.infrastructure.playit_agent.generate_playit_claim_code",
+                    new_callable=AsyncMock,
+                    return_value=("abc123xyz", "https://playit.gg/claim/abc123xyz"),
+                ),
+            ):
                 await sup_claim.start(secret=None, on_status=_on_status)
                 await asyncio.wait_for(claim_ev.wait(), timeout=1.0)
                 assert sup_claim.claim_code == "abc123xyz"
@@ -575,13 +586,27 @@ class TestPlayitSupervisorLifecycle:
 
         proc.communicate = AsyncMock(side_effect=_hang)
 
-        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
-            code, url = await generate_playit_claim_code(timeout=0.02)
+        with (
+            patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)),
+            pytest.raises(PlayitClaimGenerationError) as exc_info,
+        ):
+            await generate_playit_claim_code(timeout=0.02)
 
         proc.kill.assert_called_once()
         proc.wait.assert_awaited_once()
-        assert len(code) == 10
-        assert url == f"https://playit.gg/claim/{code}"
+        assert exc_info.value.code == "PLAYIT_CLAIM_GENERATION_FAILED"
+
+    async def test_generate_playit_claim_code_missing_binary_fails_closed(self) -> None:
+        with (
+            patch(
+                "asyncio.create_subprocess_exec",
+                AsyncMock(side_effect=FileNotFoundError("no playit")),
+            ),
+            pytest.raises(PlayitClaimGenerationError) as exc_info,
+        ):
+            await generate_playit_claim_code()
+        assert exc_info.value.code == "PLAYIT_BINARY_MISSING"
+        assert exc_info.value.error_code == "PLAYIT_BINARY_MISSING"
 
 
 # ===========================================================================
@@ -971,6 +996,490 @@ async def test_playit_monitor_starting_times_out_with_actionable_error(tmp_path:
         sup._stop_event.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+class TestPlayitRecoveryClaimAndOrphans:
+    async def test_allocation_full_transitions_server_exposure_to_error(
+        self, tmp_path: Path
+    ) -> None:
+        await _seed_claimed_agent()
+        await seed_server("srv-full", "Full", tmp_path / "full", port=25565, status="running")
+
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(return_value=PlayitRundataDto("a", "s", "r", [])),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
+                AsyncMock(side_effect=PlayitAllocationFullError("limit reached")),
+            ) as mock_create,
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(return_value=True),
+            ),
+        ):
+            res = await EnableServerExposureHandler(EventBus()).handle(
+                EnableServerExposureCommand(server_id="srv-full")
+            )
+
+        # One create attempt, one orphan sweep, one retry, then terminal ERROR.
+        assert mock_create.await_count == 2
+        assert res.data["aggregate_status"] == "ERROR"
+        assert res.data["targets"][0]["status"] == "ERROR"
+        assert res.data["targets"][0]["error_code"] == "PLAYIT_ALLOCATION_FULL"
+        assert "allocation limit" in res.data["targets"][0]["error_message"]
+
+    async def test_readiness_error_recovers_and_restart_budget_resets(
+        self, tmp_path: Path
+    ) -> None:
+        sup = PlayitAgentSupervisor(run_dir=tmp_path / "recover", health_interval=0.01)
+        sup._process = _mock_subprocess(pid=616161)
+        sup._error_message = "playit agent did not become ready"
+        sup._error_code = "PLAYIT_AGENT_NOT_READY"
+        sup._restart_count = 3
+        sup._set_status(ExposureStatus.ERROR)
+        assert sup.is_running is True
+
+        task = asyncio.create_task(sup._monitor_loop())
+        try:
+            with patch(
+                "app.modules.exposure.infrastructure.playit_agent._probe_unix_socket",
+                new_callable=AsyncMock,
+                return_value=True,
+            ):
+                await asyncio.wait_for(_wait_for_status(sup, ExposureStatus.ACTIVE), timeout=2.0)
+                await asyncio.sleep(0.08)
+        finally:
+            sup._stop_event.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert sup.status == ExposureStatus.ACTIVE
+        assert sup.error_message is None
+        assert sup.error_code is None
+        assert sup._restart_count == 0
+
+    async def test_explicit_restart_from_starting_and_error_respawns(
+        self, tmp_path: Path
+    ) -> None:
+        sup = PlayitAgentSupervisor(run_dir=tmp_path / "restart-states", health_interval=10.0)
+        proc_first = _mock_subprocess(pid=7001)
+        proc_second = _mock_subprocess(pid=7002)
+        proc_third = _mock_subprocess(pid=7003)
+        try:
+            with patch(
+                "asyncio.create_subprocess_exec",
+                side_effect=[proc_first, proc_second, proc_third],
+            ) as mock_exec:
+                await sup.start(secret=b"state-secret")
+                assert sup.status == ExposureStatus.STARTING
+                assert sup.pid == 7001
+
+                # Explicit restart while STARTING spawns a fresh process.
+                await sup.restart(secret=b"state-secret")
+                assert sup.pid == 7002
+
+                # A plain start() while in ERROR restarts instead of reusing.
+                sup._set_status(ExposureStatus.ERROR)
+                await sup.start(secret=b"state-secret")
+                assert sup.pid == 7003
+                assert mock_exec.call_count == 3
+        finally:
+            await sup.stop()
+
+    async def test_reconcile_runs_in_background_without_starving_probes(
+        self, tmp_path: Path
+    ) -> None:
+        sup = PlayitAgentSupervisor(run_dir=tmp_path / "bg-reconcile", health_interval=0.01)
+        sup._process = _mock_subprocess(pid=717171)
+        sup._restart_count = 2
+        sup._set_status(ExposureStatus.STARTING)
+
+        reconcile_calls = 0
+        reconcile_started = asyncio.Event()
+
+        async def _hanging_reconcile() -> None:
+            nonlocal reconcile_calls
+            reconcile_calls += 1
+            reconcile_started.set()
+            await asyncio.sleep(10.0)
+
+        sup._on_reconcile = _hanging_reconcile
+        task = asyncio.create_task(sup._monitor_loop())
+        try:
+            with patch(
+                "app.modules.exposure.infrastructure.playit_agent._probe_unix_socket",
+                new_callable=AsyncMock,
+                return_value=True,
+            ):
+                await asyncio.wait_for(reconcile_started.wait(), timeout=2.0)
+                # Probes keep flipping the agent ACTIVE despite the hung reconcile.
+                await asyncio.wait_for(_wait_for_status(sup, ExposureStatus.ACTIVE), timeout=2.0)
+                await asyncio.sleep(0.08)
+                status_after = sup.status
+                restart_count_after = sup._restart_count
+        finally:
+            sup._stop_event.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await sup._stop_internal()
+
+        assert reconcile_calls == 1
+        assert status_after == ExposureStatus.ACTIVE
+        assert restart_count_after == 0
+
+    async def test_startup_reattach_binds_callbacks_and_syncs_status(
+        self, tmp_path: Path
+    ) -> None:
+        run_dir = tmp_path / "run" / "playit-reattach"
+        sup1 = PlayitAgentSupervisor(run_dir=run_dir, health_interval=0.05)
+        sup2 = PlayitAgentSupervisor(run_dir=run_dir, health_interval=0.05)
+        seen_statuses: list[ExposureStatus] = []
+        status_event = asyncio.Event()
+        reconcile_event = asyncio.Event()
+
+        async def _on_status(st: ExposureStatus) -> None:
+            seen_statuses.append(st)
+            status_event.set()
+
+        async def _on_reconcile() -> None:
+            reconcile_event.set()
+
+        try:
+            with patch(
+                "asyncio.create_subprocess_exec", return_value=_mock_subprocess(pid=22335)
+            ):
+                await sup1.start(secret=b"reattach-secret")
+
+            with (
+                patch(
+                    "app.modules.exposure.infrastructure.playit_agent._is_pid_alive_and_playit",
+                    return_value=True,
+                ),
+                patch(
+                    "app.modules.exposure.infrastructure.playit_agent._probe_unix_socket",
+                    AsyncMock(return_value=True),
+                ),
+            ):
+                assert (
+                    await sup2.reconcile_startup(
+                        on_status=_on_status, on_reconcile=_on_reconcile
+                    )
+                    is True
+                )
+            assert sup2._on_status is _on_status
+            assert sup2._on_reconcile is _on_reconcile
+            await asyncio.wait_for(status_event.wait(), timeout=2.0)
+            assert ExposureStatus.ACTIVE in seen_statuses
+            await asyncio.wait_for(reconcile_event.wait(), timeout=2.0)
+
+            sup2._set_status(ExposureStatus.DEGRADED)
+            await asyncio.wait_for(
+                _wait_for_status_in_list(seen_statuses, ExposureStatus.DEGRADED), timeout=2.0
+            )
+        finally:
+            await sup1.stop()
+            await sup2.stop()
+
+    async def test_claim_secret_capture_restarts_without_self_cancel(self) -> None:
+        secret_hex = "d08c824254113c9cccb943435abd2bcb70f54bcb45b56bc8ede3809988d1d88c"
+        claim_proc = _mock_subprocess(
+            pid=9101, stdout_lines=[f"{secret_hex}\n".encode()]
+        )
+        daemon_proc = _mock_subprocess(pid=9102)
+        # Pre-create the singleton agent row so the concurrent status
+        # persistence and secret storage updates cannot race on insert.
+        async with UnitOfWork() as uow:
+            agent_repo = SQLHostAgentRepository(uow.session)
+            await agent_repo.save(await agent_repo.get())
+            await uow.commit()
+        sup = get_playit_supervisor()
+        try:
+            with patch(
+                "asyncio.create_subprocess_exec", side_effect=[claim_proc, daemon_proc]
+            ):
+                await sup.start(
+                    claim_code="6cf8d96f0f",
+                    on_status=_persist_playit_status,
+                    on_secret=_handle_playit_claimed_secret,
+                    on_reconcile=_reconcile_playit_tunnels,
+                )
+                for _ in range(200):
+                    if sup.is_running and sup._secret_file is not None:
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    raise AssertionError("authenticated daemon was not spawned after claim")
+
+                assert sup.pid == 9102
+                assert sup._secret_file.read_bytes() == secret_hex.encode("utf-8")
+            async with UnitOfWork() as uow:
+                agent = await SQLHostAgentRepository(uow.session).get()
+                assert agent.is_claimed is True
+        finally:
+            await sup.stop()
+
+    async def test_unclaimed_spawn_uses_exchange_with_bounded_wait_and_secret_hook(
+        self, tmp_path: Path
+    ) -> None:
+        async def _on_secret(_sec: str) -> None:
+            return None
+
+        sup = PlayitAgentSupervisor(run_dir=tmp_path / "spawn-claimed")
+        try:
+            with patch(
+                "asyncio.create_subprocess_exec", return_value=_mock_subprocess()
+            ) as mock_exec:
+                await sup.start(claim_code="abc123def4", on_secret=_on_secret)
+            argv = mock_exec.call_args.args
+            assert argv[1:] == (
+                "claim",
+                "exchange",
+                "abc123def4",
+                "--wait",
+                "600",
+            )
+            assert sup._on_secret is _on_secret
+        finally:
+            await sup.stop()
+
+        sup2 = PlayitAgentSupervisor(run_dir=tmp_path / "spawn-generated")
+        try:
+            with (
+                patch(
+                    "asyncio.create_subprocess_exec", return_value=_mock_subprocess()
+                ) as mock_exec,
+                patch(
+                    "app.modules.exposure.infrastructure.playit_agent.generate_playit_claim_code",
+                    new_callable=AsyncMock,
+                    return_value=("code9999aa", "https://playit.gg/claim/code9999aa"),
+                ),
+            ):
+                await sup2.start(on_secret=_on_secret)
+            argv = mock_exec.call_args.args
+            assert argv[1:] == ("claim", "exchange", "code9999aa", "--wait", "600")
+            assert sup2.claim_code == "code9999aa"
+            assert sup2.claim_url == "https://playit.gg/claim/code9999aa"
+        finally:
+            await sup2.stop()
+
+    async def test_generate_claim_handler_fails_closed_on_spawn_failure(self) -> None:
+        bus = EventBus()
+        sup = get_playit_supervisor()
+        try:
+            with (
+                patch(
+                    "app.modules.exposure.application.commands.generate_playit_claim_code",
+                    new_callable=AsyncMock,
+                    return_value=("deadbeef99", "https://playit.gg/claim/deadbeef99"),
+                ),
+                patch(
+                    "asyncio.create_subprocess_exec",
+                    AsyncMock(side_effect=FileNotFoundError("no playit")),
+                ),
+                pytest.raises(PlayitClaimGenerationError) as exc_info,
+            ):
+                await GenerateClaimHandler(bus).handle(GenerateClaimCommand())
+            assert exc_info.value.code == "PLAYIT_BINARY_MISSING"
+            assert sup.status == ExposureStatus.ERROR
+            async with UnitOfWork() as uow:
+                agent = await SQLHostAgentRepository(uow.session).get()
+                assert agent.claim_code is None
+        finally:
+            await sup.stop()
+
+    async def test_persist_playit_status_preserves_error_and_stopped_transitions(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.exposure.domain.aggregate import ServerExposureTarget
+
+        # Aggregate level: STOPPED/STARTING persist cleanly from live states.
+        for from_status in (
+            ExposureStatus.ACTIVE,
+            ExposureStatus.ERROR,
+            ExposureStatus.CLAIM_REQUIRED,
+            ExposureStatus.DEGRADED,
+            ExposureStatus.STARTING,
+        ):
+            target = ServerExposureTarget(
+                exposure_id="exp-x", local_port=25565, status=from_status
+            )
+            target.mark_stopped()
+            assert target.status == ExposureStatus.STOPPED
+            target.mark_starting()
+            assert target.status == ExposureStatus.STARTING
+
+        await _seed_claimed_agent()
+        await seed_server("srv-persist", "Persist", tmp_path / "p", port=25565, status="running")
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(return_value=PlayitRundataDto("a", "s", "r", [])),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
+                AsyncMock(
+                    return_value=PlayitTunnelDto(
+                        id="tun-persist",
+                        name="onx-route-x",
+                        display_address="persist.at.ply.gg:25565",
+                        port_type="tcp",
+                        local_ip="127.0.0.1",
+                        local_port=25565,
+                    )
+                ),
+            ),
+        ):
+            res = await EnableServerExposureHandler(EventBus()).handle(
+                EnableServerExposureCommand(server_id="srv-persist")
+            )
+            assert res.data["targets"][0]["status"] == "ACTIVE"
+
+        sup = get_playit_supervisor()
+        sup._error_code = "PLAYIT_AGENT_NOT_READY"
+        sup._error_message = "playit agent did not become ready: socket silent"
+        await _persist_playit_status(ExposureStatus.ERROR)
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-persist")
+            assert exp is not None
+            assert exp.targets[0].status == ExposureStatus.ERROR
+            assert exp.targets[0].error_code == "PLAYIT_AGENT_NOT_READY"
+            assert (
+                exp.targets[0].error_message
+                == "playit agent did not become ready: socket silent"
+            )
+            agent = await SQLHostAgentRepository(uow.session).get()
+            assert agent.process_status == AgentProcessStatus.ERROR
+
+        # Persisting STOPPED from ERROR lands cleanly without losing the write.
+        await _persist_playit_status(ExposureStatus.STOPPED)
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-persist")
+            assert exp is not None
+            assert exp.targets[0].status == ExposureStatus.STOPPED
+            agent = await SQLHostAgentRepository(uow.session).get()
+            assert agent.process_status == AgentProcessStatus.STOPPED
+
+    async def test_orphan_reconciler_removes_rows_and_only_managed_remote_tunnels(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.exposure.domain.aggregate import (
+            ServerExposure,
+            ServerExposureTarget,
+        )
+        from app.modules.exposure.domain.value_objects import DesiredState, ExposureMethod
+
+        await seed_server("srv-live", "Live", tmp_path / "live", port=25565, status="running")
+
+        async with UnitOfWork() as uow:
+            live_exp = ServerExposure(
+                server_id="srv-live",
+                method=ExposureMethod.PLAYIT,
+                id="exp-live",
+                desired_state=DesiredState.ENABLED,
+                targets=[
+                    ServerExposureTarget(
+                        id="live-target-1",
+                        exposure_id="exp-live",
+                        local_port=25565,
+                        status=ExposureStatus.ACTIVE,
+                        playit_tunnel_id="tun-live",
+                    )
+                ],
+            )
+            await SQLServerExposureRepository(uow.session).save(live_exp)
+            orphan_exp = ServerExposure(
+                server_id="deleted-server-orphan-999",
+                method=ExposureMethod.PLAYIT,
+                id="exp-orphan",
+                desired_state=DesiredState.ENABLED,
+                aggregate_status=ExposureStatus.ACTIVE,
+                targets=[
+                    ServerExposureTarget(
+                        id="orphan-target-9",
+                        exposure_id="exp-orphan",
+                        local_port=25566,
+                        status=ExposureStatus.ACTIVE,
+                        playit_tunnel_id="tun-orphan",
+                    )
+                ],
+            )
+            await SQLServerExposureRepository(uow.session).save(orphan_exp)
+            await uow.commit()
+
+        deleted_ids: list[str] = []
+
+        class _FakeApiClient:
+            async def get_rundata(self, _secret: str) -> PlayitRundataDto:
+                return PlayitRundataDto(
+                    agent_id="a",
+                    agent_type="self-managed",
+                    account_status="ready",
+                    tunnels=[
+                        PlayitTunnelDto(
+                            id="tun-orphan",
+                            name="onx-route-orphan-target-9",
+                            display_address="orphan.at.ply.gg:25566",
+                            port_type="tcp",
+                            local_ip="127.0.0.1",
+                            local_port=25566,
+                        ),
+                        PlayitTunnelDto(
+                            id="tun-live",
+                            name="onx-route-live-target-1",
+                            display_address="live.at.ply.gg:25565",
+                            port_type="tcp",
+                            local_ip="127.0.0.1",
+                            local_port=25565,
+                        ),
+                        PlayitTunnelDto(
+                            id="tun-foreign",
+                            name="someone-elses-tunnel",
+                            display_address="foreign.at.ply.gg:9999",
+                            port_type="tcp",
+                            local_ip="127.0.0.1",
+                            local_port=9999,
+                        ),
+                        PlayitTunnelDto(
+                            id="tun-panel",
+                            name="onx-panel-default",
+                            display_address="panel.at.ply.gg:8000",
+                            port_type="tcp",
+                            local_ip="127.0.0.1",
+                            local_port=8000,
+                        ),
+                    ],
+                )
+
+            async def delete_tunnel(self, _secret: str, tunnel_id: str) -> bool:
+                deleted_ids.append(tunnel_id)
+                return True
+
+        counts = await reconcile_orphan_playit_tunnels(
+            secret_hex="valid-agent-secret", api_client=_FakeApiClient()  # type: ignore[arg-type]
+        )
+
+        assert counts == {"exposure_rows_deleted": 1, "remote_tunnels_deleted": 1}
+        assert deleted_ids == ["tun-orphan"]
+        async with UnitOfWork() as uow:
+            repo = SQLServerExposureRepository(uow.session)
+            assert await repo.get("deleted-server-orphan-999") is None
+            live = await repo.get("srv-live")
+            assert live is not None
+            assert live.targets[0].playit_tunnel_id == "tun-live"
+
+
+async def _wait_for_status_in_list(
+    seen: list[ExposureStatus], wanted: ExposureStatus
+) -> None:
+    for _ in range(400):
+        if wanted in seen:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"status {wanted} never observed in {seen}")
 
 
 async def _wait_for_status(sup: PlayitAgentSupervisor, wanted: ExposureStatus) -> None:

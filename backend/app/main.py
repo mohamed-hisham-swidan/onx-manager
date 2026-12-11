@@ -375,17 +375,30 @@ async def lifespan(_app: FastAPI):
 
         try:
             from app.modules.exposure.application.commands import (
+                _handle_playit_claimed_secret,
                 _panel_encryption,
                 _persist_playit_status,
                 _reconcile_playit_tunnels,
+                reconcile_orphan_playit_tunnels,
             )
             from app.modules.exposure.infrastructure.playit_agent import get_playit_supervisor
             from app.modules.exposure.infrastructure.repository import SQLHostAgentRepository
 
+            orphan_result = await reconcile_orphan_playit_tunnels()
+            if orphan_result["exposure_rows_deleted"] or orphan_result[
+                "remote_tunnels_deleted"
+            ]:
+                logger.info("Playit orphan reconciliation cleaned up: %s", orphan_result)
+
             supervisor = get_playit_supervisor()
-            reconciled_playit = await supervisor.reconcile_startup()
+            reconciled_playit = await supervisor.reconcile_startup(
+                on_status=_persist_playit_status,
+                on_secret=_handle_playit_claimed_secret,
+                on_reconcile=_reconcile_playit_tunnels,
+            )
             if reconciled_playit:
                 logger.info("Playit supervisor successfully re-attached to running daemon")
+                await _persist_playit_status(supervisor.status)
             else:
                 agent_repo = SQLHostAgentRepository(session)
                 agent = await agent_repo.get()
@@ -395,6 +408,7 @@ async def lifespan(_app: FastAPI):
                         await supervisor.start(
                             secret=secret_bytes,
                             on_status=_persist_playit_status,
+                            on_secret=_handle_playit_claimed_secret,
                             on_reconcile=_reconcile_playit_tunnels,
                         )
                         logger.info("Playit supervisor successfully spawned daemon on startup")

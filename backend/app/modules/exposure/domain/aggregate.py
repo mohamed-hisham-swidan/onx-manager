@@ -305,6 +305,11 @@ class ServerExposureTarget(AggregateRoot):
         self.set_error(code, message)
         self._updated_at = datetime.now(UTC)
 
+    def mark_claim_required(self, code: str | None = None, message: str | None = None) -> None:
+        if self._status != ExposureStatus.CLAIM_REQUIRED:
+            self._transition_to(ExposureStatus.CLAIM_REQUIRED)
+        self.set_error(code, message)
+
     def mark_reclaim_required(self, code: str | None = None, message: str | None = None) -> None:
         if self._status != ExposureStatus.RECLAIM_REQUIRED:
             self._transition_to(ExposureStatus.RECLAIM_REQUIRED)
@@ -337,12 +342,17 @@ _TARGET_TRANSITIONS: dict[ExposureStatus, set[ExposureStatus]] = {
         ExposureStatus.ACTIVE,
         ExposureStatus.ERROR,
         ExposureStatus.RECLAIM_REQUIRED,
+        ExposureStatus.STOPPED,
     },
     ExposureStatus.CLAIM_REQUIRED: {
         ExposureStatus.STARTING,
         ExposureStatus.PENDING_START,
         ExposureStatus.ACTIVE,
         ExposureStatus.DISABLED,
+        ExposureStatus.ERROR,
+        ExposureStatus.DEGRADED,
+        ExposureStatus.STOPPED,
+        ExposureStatus.RECLAIM_REQUIRED,
     },
     ExposureStatus.STARTING: {
         ExposureStatus.ACTIVE,
@@ -371,17 +381,24 @@ _TARGET_TRANSITIONS: dict[ExposureStatus, set[ExposureStatus]] = {
         ExposureStatus.STARTING,
         ExposureStatus.PENDING_START,
         ExposureStatus.CLAIM_REQUIRED,
+        ExposureStatus.STOPPED,
     },
     ExposureStatus.STOPPING: {
         ExposureStatus.STOPPED,
         ExposureStatus.ERROR,
         ExposureStatus.DISABLED,
+        ExposureStatus.STARTING,
+        ExposureStatus.CLAIM_REQUIRED,
     },
     ExposureStatus.STOPPED: {
         ExposureStatus.STARTING,
         ExposureStatus.PENDING_START,
         ExposureStatus.CLAIM_REQUIRED,
         ExposureStatus.DISABLED,
+        ExposureStatus.ACTIVE,
+        ExposureStatus.ERROR,
+        ExposureStatus.DEGRADED,
+        ExposureStatus.RECLAIM_REQUIRED,
     },
     ExposureStatus.DEGRADED: {
         ExposureStatus.ACTIVE,
@@ -391,6 +408,7 @@ _TARGET_TRANSITIONS: dict[ExposureStatus, set[ExposureStatus]] = {
         ExposureStatus.STARTING,
         ExposureStatus.PENDING_START,
         ExposureStatus.DISABLED,
+        ExposureStatus.STOPPED,
     },
     ExposureStatus.ERROR: {
         ExposureStatus.STARTING,
@@ -399,6 +417,8 @@ _TARGET_TRANSITIONS: dict[ExposureStatus, set[ExposureStatus]] = {
         ExposureStatus.PENDING_START,
         ExposureStatus.RECLAIM_REQUIRED,
         ExposureStatus.DISABLED,
+        ExposureStatus.STOPPED,
+        ExposureStatus.DEGRADED,
     },
     ExposureStatus.RECLAIM_REQUIRED: {
         ExposureStatus.STARTING,
@@ -406,6 +426,8 @@ _TARGET_TRANSITIONS: dict[ExposureStatus, set[ExposureStatus]] = {
         ExposureStatus.CLAIM_REQUIRED,
         ExposureStatus.PENDING_START,
         ExposureStatus.DISABLED,
+        ExposureStatus.STOPPED,
+        ExposureStatus.ERROR,
     },
 }
 
