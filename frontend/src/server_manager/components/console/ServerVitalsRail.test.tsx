@@ -59,6 +59,13 @@ describe("ServerVitalsRail", () => {
     vi.useRealTimers();
   });
 
+  it("spreads below-console cards across columns only under the wide breakpoint", () => {
+    renderRail();
+    const grid = screen.getByTestId("server-vitals-grid");
+    expect(grid.className).toContain("md:max-[1480px]:grid-cols-2");
+    expect(grid.className).toContain("xl:max-[1480px]:grid-cols-3");
+  });
+
   it("formats server TPS with its unit and avoids tick-rate wording", () => {
     renderRail();
     expect(screen.getByText("Server TPS")).toBeInTheDocument();

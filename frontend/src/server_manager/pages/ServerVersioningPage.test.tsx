@@ -704,6 +704,18 @@ describe("ServerVersioningPage", () => {
     expect(
       within(deployDialog).queryByText("Stop the server first to apply changes."),
     ).not.toBeInTheDocument();
+
+    await user.click(within(deployDialog).getByRole("button", { name: "Deploy to Live" }));
+    await waitFor(() => {
+      expect(mockApi.refreshServer).toHaveBeenCalledWith(
+        "srv-vers-1",
+        expect.objectContaining({
+          background: true,
+          run_health_gate: false,
+          start_after_apply: true,
+        }),
+      );
+    });
   });
 
   it("supports Delete Branch from branch overflow menu while blocking active sandboxes", async () => {

@@ -351,6 +351,9 @@ describe("ServerDetailPage", () => {
     expect(screen.getByTestId("tps-usage-value")).toHaveTextContent("19.8");
     expect(strip).not.toHaveTextContent(/19\.8 TPS|3 \/ 20/);
     expect(screen.getByTestId("server-console")).toBe(terminal);
+    expect(
+      document.getElementById("server-vitals-panel")?.parentElement?.className,
+    ).toContain("min-[1480px]:grid-cols-[minmax(0,1fr)_288px]");
   });
 
   it("renders — for TPS Usage card when server is stopped despite metrics history", () => {

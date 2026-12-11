@@ -58,6 +58,12 @@ describe("ServerExposureMethodSelector modal behavior (FIX-3)", () => {
     const { container } = renderSelector();
     expect(container.querySelector('img[alt="playit.gg"]')).not.toBeNull();
     expect(container.querySelector('img[alt="Cloudflare"]')).not.toBeNull();
+    expect(container.querySelector('img[alt="playit.gg"]')?.getAttribute("src")).toBe(
+      "/images/playit.png",
+    );
+    expect(container.querySelector('img[alt="Cloudflare"]')?.getAttribute("src")).toBe(
+      "/images/cloudflare.png",
+    );
   });
 
   it("renders dialog with accessible title, focuses inside, and supports Escape", async () => {
