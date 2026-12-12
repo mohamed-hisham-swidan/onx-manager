@@ -124,7 +124,12 @@ class ActivityEventSubscriber(EventHandler):
         # Plugins / Mods
         if event_name == "PluginInstalledEvent":
             name = _resolve_plugin_label(event)
-            ver = getattr(event, "version", "")
+            ver = str(getattr(event, "version", "") or "").strip()
+            if ver.lower() in {"", "unknown", "0.0.0", "v0.0.0"}:
+                stem = _strip_addon_extension(getattr(event, "filename", "") or "")
+                match = re.search(r"[-_ ]v?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)$", stem, re.I)
+                ver = match[1] if match and match[1] != "0.0.0" else ""
+            ver = re.sub(r"^[vV](?=\d)", "", ver)
             ver_suffix = f" (v{ver})" if ver else ""
             return f"Plugin/mod '{name}' installed{ver_suffix}", "plugin.installed"
         if event_name == "PluginEnabledEvent":

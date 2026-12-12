@@ -32,6 +32,14 @@ describe("AppearanceSettingsSection - Corner Style Setting", () => {
     });
   });
 
+  it("switches to light mode and restores the default theme", () => {
+    render(<AppearanceSettingsSection />);
+    fireEvent.click(screen.getByText("Light"));
+    expect(document.documentElement).toHaveAttribute("data-mode", "light");
+    fireEvent.click(screen.getByText("Reset Defaults"));
+    expect(document.documentElement).toHaveAttribute("data-mode", "dark");
+  });
+
   it("1. Defaults corner style to 'rounded' and renders both option cards", () => {
     render(<AppearanceSettingsSection />);
 

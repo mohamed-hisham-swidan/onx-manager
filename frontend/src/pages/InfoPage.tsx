@@ -125,7 +125,7 @@ export function InfoPage({ supportDonationUrl = SUPPORT_DONATION_URL }: InfoPage
                 <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-active">
                   <div className="h-full bg-accent-primary" style={{ width: `${100 * (1 - free / disk)}%` }} />
                 </div>
-                {diskFree} free
+                {Math.round(100 * (1 - free / disk))}% used · {diskFree} free
               </div>
             ) : null}
           </section>

@@ -543,7 +543,7 @@ export function ServersPage() {
 
               return (
                 <div className="space-y-6">
-                  <div data-testid="servers-cards-grid" className="grid grid-cols-1 gap-4 md:grid-cols-2 2xl:grid-cols-3">
+                  <div data-testid="servers-cards-grid" className="grid max-w-[76rem] grid-cols-1 gap-4 2xl:max-w-none md:grid-cols-2 2xl:grid-cols-3">
                     {paginatedServers.map((s) => {
                       const isDeleting =
                         Boolean(deletingIds[s.server_id]) ||

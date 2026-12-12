@@ -42,9 +42,9 @@ test("launcher.html enforces hardened CSP, has no inline handlers, and accepts s
   assert.match(html, /id="chk-auto-start-local"/);
   assert.match(html, /Start Local Panel automatically/);
   assert.match(html, /Install Local Panel \(one-time setup\)/);
-  // Connection cards sit side by side in a balanced two-column grid.
+  // Keep both cards in a single column so saved origins have the full width.
   assert.match(html, /\.stack\s*\{[^}]*display:\s*grid;/);
-  assert.match(html, /\.stack\s*\{[^}]*grid-template-columns:\s*1fr 1fr;/);
+  assert.match(html, /\.stack\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\);/);
   assert.match(html, /\.shell\s*\{[^}]*max-width:\s*860px;/);
   assert.match(html, /id="btn-toggle-add-remote"/);
   assert.doesNotMatch(html, /\bRestart Backend\b/i);

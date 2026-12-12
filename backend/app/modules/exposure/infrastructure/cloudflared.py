@@ -31,7 +31,6 @@ import signal
 import sys
 import tempfile
 import time
-from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -45,11 +44,8 @@ QUICK_URL_TIMEOUT_SECONDS = 30.0
 MAX_RESTARTS = 5
 BACKOFF_BASE_SECONDS = 2.0
 
-# cloudflared metrics endpoints (127.0.0.1:20241..20245) probed for liveness.
-_METRICS_PORTS = list(range(20241, 20246))
-
-# Per-attempt TCP connect timeout so one unreachable port cannot stall the
-# probe beyond the 30s cadence while the rest of the range is tried.
+# Never infer ownership from whichever local connector happens to respond first.
+_METRICS_LISTENER = re.compile(r"starting metrics server on 127\.0\.0\.1:(\d{1,5})/metrics")
 PROBE_CONNECT_TIMEOUT_SECONDS = 2.0
 
 _STDLIB_CREATE_SUBPROCESS_EXEC = asyncio.create_subprocess_exec
@@ -178,7 +174,7 @@ class CloudflaredSupervisor:
         self._restart_count = 0
         self._last_health_at = 0.0
         self._spawned_at = 0.0
-        self._last_stderr_lines: deque[str] = deque(maxlen=10)
+        self._metrics_port: int | None = None
         self._status = ExposureStatus.STOPPED
         self._error_message: str | None = None
         self._on_status: Callable[[ExposureStatus], Awaitable[None]] | None = None
@@ -242,7 +238,6 @@ class CloudflaredSupervisor:
             self._token_secret = token
             self._error_code = None
             self._error_message = None
-            self._last_stderr_lines.clear()
             self._stop_event.clear()
             self._restart_count = 0
             gen = self._run_generation
@@ -271,7 +266,6 @@ class CloudflaredSupervisor:
             self._token_secret = token
             self._error_code = None
             self._error_message = None
-            self._last_stderr_lines.clear()
             self._stop_event.clear()
             self._restart_count = 0
             gen = self._run_generation
@@ -301,7 +295,6 @@ class CloudflaredSupervisor:
             self._token_secret = b""
             self._error_code = None
             self._error_message = None
-            self._last_stderr_lines.clear()
             self._stop_event.clear()
             self._restart_count = 0
             gen = self._run_generation
@@ -370,6 +363,7 @@ class CloudflaredSupervisor:
         now = time.monotonic()
         self._last_health_at = now
         self._spawned_at = now
+        self._metrics_port = None
 
         kwargs: dict[str, object] = {
             "stdout": asyncio.subprocess.PIPE,
@@ -478,9 +472,10 @@ class CloudflaredSupervisor:
                 if expected_gen != self._run_generation:
                     return
                 raw_line = line.decode("utf-8", errors="replace").strip()
-                if raw_line:
-                    self._last_stderr_lines.append(raw_line)
                 lower = raw_line.lower()
+                listener = _METRICS_LISTENER.search(lower)
+                if listener and 0 < int(listener[1]) <= 65535:
+                    self._metrics_port = int(listener[1])
 
                 if self._mode == "quick" and not self._quick_url:
                     url_match = _TRYCLOUDFLARE_URL_RE.search(raw_line)
@@ -506,8 +501,8 @@ class CloudflaredSupervisor:
                         "cloudflared reported an invalid or revoked tunnel token",
                         generation=expected_gen,
                     )
-                    await self._terminate_process()
                     self._stop_event.set()
+                    await self._terminate_process()
                     return
 
                 if self._mode != "quick" and any(
@@ -611,35 +606,25 @@ class CloudflaredSupervisor:
         if self._stop_event.is_set() or expected_gen != self._run_generation:
             return
 
-        stderr_hint = (
-            self._last_stderr_lines[-1] if self._last_stderr_lines else None
-        )
+
 
         # If a Quick Tunnel exits before ever yielding a trycloudflare.com URL,
         # surface an immediate ERROR rather than staying in STARTING or STOPPED.
         if self._mode == "quick" and self._quick_url is None:
-            msg = (
-                f"cloudflared quick tunnel exited before producing a public URL: {stderr_hint}"
-                if stderr_hint
-                else "cloudflared quick tunnel exited before producing a public URL"
-            )
+            msg = "cloudflared quick tunnel exited before producing a public URL"
             self._error_code = "CLOUDFLARED_EXITED"
             self._set_status(ExposureStatus.ERROR, msg, generation=expected_gen)
             self._stop_event.set()
             return
 
         if is_windows():
-            msg = stderr_hint or "cloudflared exited unexpectedly"
+            msg = "cloudflared exited unexpectedly"
             self._error_code = "CLOUDFLARED_EXITED"
             self._set_status(ExposureStatus.ERROR, msg, generation=expected_gen)
             self._stop_event.set()
             return
         if self._restart_count >= self._max_restarts:
-            msg = (
-                f"cloudflared exited repeatedly ({self._restart_count} restarts): {stderr_hint}"
-                if stderr_hint
-                else f"cloudflared restarted too many times ({self._restart_count})"
-            )
+            msg = f"cloudflared restarted too many times ({self._restart_count})"
             self._error_code = "CLOUDFLARED_EXITED"
             self._set_status(ExposureStatus.ERROR, msg, generation=expected_gen)
             self._stop_event.set()
@@ -665,24 +650,23 @@ class CloudflaredSupervisor:
                 )
 
     async def _probe_health(self) -> bool:
-        """Try every documented metrics port; first reachable endpoint is healthy.
-
-        Accepts any working port in ``_METRICS_PORTS`` (20241..20245). If none
-        responds, the probe reports unhealthy and the monitor drives the
-        30s/90s DEGRADED/ERROR semantics unchanged.
-        """
-        for port in _METRICS_PORTS:
-            try:
-                _reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection("127.0.0.1", port),
-                    timeout=PROBE_CONNECT_TIMEOUT_SECONDS,
-                )
-                writer.close()
-                await writer.wait_closed()
-                return True
-            except (TimeoutError, OSError, ConnectionError):
-                continue
-        return False
+        """Only a ready connection on this process's metrics listener counts."""
+        if self._metrics_port is None:
+            return False
+        try:
+            async with asyncio.timeout(PROBE_CONNECT_TIMEOUT_SECONDS):
+                reader, writer = await asyncio.open_connection("127.0.0.1", self._metrics_port)
+                try:
+                    writer.write(
+                        b"GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                    )
+                    await writer.drain()
+                    return (await reader.readline()).split()[:2] == [b"HTTP/1.1", b"200"]
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+        except (OSError, ValueError):
+            return False
 
     async def _terminate_process(self) -> None:
         proc = self._process
@@ -696,24 +680,13 @@ class CloudflaredSupervisor:
             except Exception:
                 logger.debug("cloudflared drain task cancellation failed", exc_info=True)
             self._drain_task = None
-        if self._stderr_reader is not None and not self._stderr_reader.done():
-            self._stderr_reader.cancel()
-            try:
-                await self._stderr_reader
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.debug("cloudflared stderr reader cancellation failed", exc_info=True)
-            self._stderr_reader = None
-        if self._stdout_reader is not None and not self._stdout_reader.done():
-            self._stdout_reader.cancel()
-            try:
-                await self._stdout_reader
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.debug("cloudflared stdout reader cancellation failed", exc_info=True)
-            self._stdout_reader = None
+        for reader in (self._stderr_reader, self._stdout_reader):
+            if reader is not None and reader is not asyncio.current_task() and not reader.done():
+                reader.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await reader
+        self._stderr_reader = None
+        self._stdout_reader = None
         if proc is None:
             return
         self._process = None

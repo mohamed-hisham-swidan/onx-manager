@@ -176,7 +176,7 @@ export function InstalledAddon({
         </div>
         {description && <p title={description} className="mt-3 line-clamp-2 text-[13px] leading-[1.45] text-text-muted">{description}</p>}
         {filename && (
-          <p title={filename} className="mt-2.5 truncate rounded border border-border-subtle/50 bg-surface-page px-2 py-1 font-mono text-[11px] text-text-muted">
+          <p title={filename} className="mt-2 truncate select-all font-mono text-[11px] text-text-muted">
             {filename}
           </p>
         )}
@@ -256,7 +256,7 @@ export function InstalledAddonUninstall({
     <InlineConfirmButton
       label="Uninstall"
       confirmLabel="Sure?"
-      variant={iconOnly ? "ghost" : "danger-soft"}
+      variant="ghost"
       size="xs"
       icon="trash"
       iconOnly={iconOnly}

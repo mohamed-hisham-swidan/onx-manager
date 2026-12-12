@@ -69,10 +69,7 @@ export function getTopmostModalOverlay(): OverlayLayer | null {
   return pickTopmost(stack.filter((layer) => layer.isModal()));
 }
 
-export function isTopmostOverlay(id: string): boolean {
-  const top = getTopmostOverlay();
-  return top !== null && top.id === id;
-}
+
 
 export function restoreOverlayFocus(previousEl: HTMLElement | null): void {
   if (

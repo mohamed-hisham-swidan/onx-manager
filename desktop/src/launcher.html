@@ -251,15 +251,24 @@
     }
     .stack {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: minmax(0, 1fr);
       align-items: start;
       gap: 14px;
       min-width: 0;
     }
-    @media (max-width: 760px) {
-      .stack {
-        grid-template-columns: 1fr;
-      }
+    .local-actions { padding-top: 4px; }
+    .local-actions .ghost { margin-left: auto; }
+    .card:focus-within { border-color: var(--border-strong); }
+    :focus-visible { outline: 2px solid var(--border-focus); outline-offset: 3px; }
+    #remote-form { border-top: 1px solid var(--border); padding-top: 16px; }
+    #remote-form .row { justify-content: flex-end; }
+    .saved-item .remove:hover:not(:disabled) { color: var(--err); }
+    .saved-item .row { gap: 6px; }
+    .saved-item button { height: 32px; }
+    @media (max-width: 620px) {
+      .saved-item .row { width: 100%; }
+      .saved-item button { padding-inline: 8px; flex: 1; }
+      .card .local-actions { flex-wrap: wrap; }
     }
     .add-remote-toggle {
       align-self: flex-start;
@@ -282,7 +291,7 @@
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: var(--radius-card);
-      padding: 18px 20px;
+      padding: clamp(16px, 3vw, 24px);
       min-width: 0;
       display: flex;
       flex-direction: column;
@@ -523,12 +532,12 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 6px 10px;
+      padding: 12px 14px;
       border-radius: var(--radius-control);
       border: 1px solid var(--border);
-      background: var(--bg);
+      background: var(--elevated);
     }
-    .saved-meta { min-width: 0; flex: 1; }
+    .saved-meta { min-width: 0; flex: 1 1 180px; overflow-wrap: anywhere; line-height: 1.65; }
     .saved-name { font-size: 13px; font-weight: 600; color: var(--text); }
     .saved-url { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     pre.logs {
@@ -580,7 +589,7 @@
         </h1>
       </div>
       <p id="shortcut-hint" class="shortcut-hint">
-        Tip: Press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>K</kbd> anytime to switch panels
+        Switch panels &nbsp; <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>K</kbd>
       </p>
     </header>
 
@@ -619,13 +628,12 @@
       </article>
 
       <article class="card">
-        <h2>Remote Server / VPS</h2>
+        <h2>Remote Panels</h2>
         <div id="saved-remotes-wrap" style="display:none;">
-          <label>Saved Remote Panels</label>
           <div id="saved-remotes" class="saved-list"></div>
         </div>
         <button id="btn-toggle-add-remote" class="ghost add-remote-toggle" type="button" aria-expanded="true" aria-controls="remote-form" style="display:none;">
-          <span id="add-remote-chevron" class="add-remote-chevron" aria-hidden="true">▾</span>Add another remote panel
+          <span id="add-remote-chevron" class="add-remote-chevron" aria-hidden="true">▾</span>Add Remote Panel
         </button>
         <div id="remote-status" class="alert" role="status" aria-live="polite" style="display:none;"></div>
         <form id="remote-form">
@@ -635,7 +643,7 @@
           </div>
           <div style="margin-bottom: 10px;">
             <label for="remote-url">Panel URL</label>
-            <input id="remote-url" type="text" inputmode="url" placeholder="https://mc.example.com" required />
+            <input id="remote-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://mc.example.com" required />
           </div>
           <div class="row">
             <button id="btn-test-remote" type="button">Test Connection</button>

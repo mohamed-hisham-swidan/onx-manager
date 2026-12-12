@@ -219,11 +219,6 @@ export const OperationDetailsModal: React.FC<OperationDetailsModalProps> = ({
           </span>
         </span>
       }
-      description={
-        <span className="font-mono text-[11px]" title={operationId}>
-          ID: {operationId}
-        </span>
-      }
       footer={footer}
     >
       <div data-testid="operation-details-modal" className="space-y-5">
@@ -244,12 +239,19 @@ export const OperationDetailsModal: React.FC<OperationDetailsModalProps> = ({
         ) : (
           <>
             <div className="flex items-center justify-between gap-2 rounded-lg bg-surface-muted p-3 text-xs">
-              <div className="min-w-0 truncate">
-                <span className="text-text-muted">Target: </span>
-                <span className="font-medium text-text-primary">
+              <details className="min-w-0 text-text-muted">
+                <summary className="cursor-pointer font-medium text-text-secondary">Technical details</summary>
+                <div className="mt-2 break-all font-mono">ID: {operationId}</div>
+                <span className="break-all font-mono">
                   {storeOp.target_type}:{storeOp.target_id || "global"}
                 </span>
-              </div>
+                {storeOp.failure_code && (
+                  <div className="mt-1">
+                    <span data-testid="failure-code-badge">{storeOp.failure_code}</span>
+                    {storeOp.current_step_id && <span> · Step: {storeOp.current_step_id}</span>}
+                  </div>
+                )}
+              </details>
               <div className="shrink-0">
                 <span className="text-text-muted">Elapsed: </span>
                 <span className="font-medium text-text-primary font-mono">
@@ -274,7 +276,8 @@ export const OperationDetailsModal: React.FC<OperationDetailsModalProps> = ({
               <OperationFailure
                 failureCode={storeOp.failure_code}
                 errorMessage={storeOp.error_message}
-                failedStepId={storeOp.current_step_id}
+                targetId={storeOp.target_id}
+                onClose={handleClose}
                 onRetry={onRetry ? handleRetry : undefined}
                 isRetrying={isRetrying}
               />

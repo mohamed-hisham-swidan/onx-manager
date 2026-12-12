@@ -106,7 +106,7 @@ export function SettingsPage() {
   } = useDeploymentProfile();
   const { isOwner, isAdminOrOwner, hasResolvedUser, isLoadingUser } = useSettingsPermissions();
   const isUpdateTab = activeTab === "update";
-  const usesPanelSettings = activeTab !== "sessions" && !isUpdateTab;
+  const usesPanelSettings = !["sessions", "appearance", "api-keys", "update"].includes(activeTab);
 
   if ((isLoading && usesPanelSettings) || (isUpdateTab && isLoadingUser)) {
     return (
@@ -121,9 +121,7 @@ export function SettingsPage() {
   }
 
   const isSettingsForbidden = Boolean(error && isForbiddenError(error));
-  const canBypassSettings403 =
-    isSettingsForbidden &&
-    (activeTab === "appearance" || activeTab === "api-keys" || !usesPanelSettings);
+  const canBypassSettings403 = isSettingsForbidden && !usesPanelSettings;
 
   if (error && !isSettingsForbidden && usesPanelSettings) {
     return (

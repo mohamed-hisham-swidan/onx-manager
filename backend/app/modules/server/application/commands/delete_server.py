@@ -429,6 +429,7 @@ async def _teardown_server_exposures(server_id: str) -> None:
         from app.modules.exposure.application.commands import (
             _exposure_supervisor_key,
             _extract_target_external_port,
+            _managed_target_name,
         )
         from app.modules.exposure.domain.value_objects import ExposureMethod
         from app.modules.exposure.infrastructure.cloudflared import (
@@ -508,7 +509,10 @@ async def _teardown_server_exposures(server_id: str) -> None:
                         try:
                             await asyncio.wait_for(
                                 AsyncUPnPService(timeout=1, rpc_timeout=2.0).delete_mapping(
-                                    int(ext_port), protocol=proto
+                                    int(ext_port),
+                                    protocol=proto,
+                                    owner=_managed_target_name(target),
+                                    internal_port=target.local_port,
                                 ),
                                 timeout=3.0,
                             )
@@ -538,7 +542,7 @@ async def _teardown_server_exposures(server_id: str) -> None:
                     target_id_value = getattr(target, "id", None)
                     if not target_id_value:
                         continue
-                    owner_name = f"{IDENTITY.temp_prefix_new}route-{target_id_value}"
+                    owner_name = _managed_target_name(target)
                     tid = getattr(target, "playit_tunnel_id", None)
                     try:
                         deleted = await asyncio.wait_for(

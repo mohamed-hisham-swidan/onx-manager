@@ -2511,10 +2511,10 @@ class LiveRefreshService:
                 preview = None
                 try:
                     preview = await preview_server_edit(
-                        self._layout, segment, "deploy", request.target_main_sha
+                        self._layout, segment, "deploy", request.target_main_sha, root=live
                     )
                     preview.resolve(request.edit_selection)
-                except MCSError as exc:
+                except ConflictError as exc:
                     if stopped_for_edit_preview:
                         conflicting_files = (
                             [entry.path for entry in preview.entries if entry.action == "conflict"]
@@ -2940,7 +2940,7 @@ class LiveRefreshService:
         )
         if request.edit_selection is not None:
             preview = await preview_server_edit(
-                self._layout, segment, "deploy", effective_target_main_sha
+                self._layout, segment, "deploy", effective_target_main_sha, root=live
             )
             try:
                 explicit = await run_thread_shielded(
@@ -2968,10 +2968,13 @@ class LiveRefreshService:
             await _recheck_offline(runtime, offline, operation="refresh")
             _assert_no_session_lock(live)
             latest = await preview_server_edit(
-                self._layout, segment, "deploy", effective_target_main_sha
+                self._layout, segment, "deploy", effective_target_main_sha, root=live
             )
             try:
                 latest.resolve(request.edit_selection)
+                # A carry may change before staging, never during the overlay.
+                if latest.live_sha256 != preview.live_sha256:
+                    raise ConflictError("Live files changed while staging the deployment")
             except ConflictError as exc:
                 if request.start_after_apply:
                     raise MCSError(

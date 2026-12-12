@@ -444,14 +444,14 @@ export function ServerFilesPage() {
         <div
           ref={splitContainerRef}
           data-testid="files-split-workspace"
-          className={`flex flex-col @[1024px]:flex-row gap-4 @[1024px]:gap-0 min-w-0 min-h-0 h-[clamp(440px,calc(100dvh-16.5rem),680px)] ${
+          className={`flex flex-col @[920px]:flex-row gap-4 @[920px]:gap-0 min-w-0 min-h-0 @[920px]:h-[clamp(400px,calc(100dvh-20rem),720px)] ${
             isResizingSplit ? "select-none" : ""
           }`}
         >
           <div
             data-testid="files-split-left-pane"
             style={{ width: `${c.splitRatio}%` }}
-            className="flex flex-col min-h-0 min-w-0 @max-[1023px]:!w-full @[1024px]:min-w-[400px] @[1024px]:shrink-0 overflow-hidden rounded-xl border border-border-subtle bg-surface-card shadow-xs"
+            className="flex flex-col min-h-0 min-w-0 @max-[920px]:!w-full @max-[920px]:max-h-[65dvh] @[920px]:min-w-[400px] @[920px]:shrink-0 overflow-hidden rounded-xl border border-border-subtle bg-surface-card shadow-xs"
           >
             {renderLeftPaneContent(true)}
           </div>
@@ -482,7 +482,7 @@ export function ServerFilesPage() {
                 c.resetSplitRatio();
               }
             }}
-            className="hidden @[1024px]:flex w-3 -mx-0.5 cursor-col-resize select-none items-center justify-center group shrink-0 focus-visible:outline-hidden"
+            className="hidden @[920px]:flex w-3 -mx-0.5 cursor-col-resize select-none items-center justify-center group shrink-0 focus-visible:outline-hidden"
           >
             <div
               className={`w-1 h-10 rounded-full transition-colors ${
@@ -494,7 +494,7 @@ export function ServerFilesPage() {
           </div>
           <div
             data-testid="files-split-right-pane"
-            className="flex flex-col flex-1 min-h-0 min-w-0 overflow-hidden"
+            className="flex flex-col @[920px]:flex-1 @max-[920px]:h-[65dvh] min-h-0 min-w-0 overflow-hidden"
           >
             {c.editingFile ? (
               renderEditorOrLogViewer(true)

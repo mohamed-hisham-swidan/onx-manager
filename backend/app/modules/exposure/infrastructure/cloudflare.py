@@ -10,13 +10,12 @@ No general DNS/zone/record management is implemented here.
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 from typing import Any
 
-from app.core.http_client import get_http_client
+from aiohttp import ClientError
 
-logger = logging.getLogger(__name__)
+from app.core.http_client import get_http_client
 
 _API_BASE = "https://api.cloudflare.com/client/v4"
 
@@ -61,25 +60,25 @@ class CloudflareClient:
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
         }
-        async with client.request(method, url, headers=headers, **kwargs) as resp:
-            body = await resp.json(content_type=None)
-            if resp.status in (401, 403):
-                raise CloudflareAuthError(f"Cloudflare API rejected the token (HTTP {resp.status})")
-            if not body.get("success", True):
-                errors = body.get("errors", [])
-                codes = {e.get("code") for e in errors if isinstance(e, dict)}
-                messages = [
-                    e.get("message") for e in errors if isinstance(e, dict) and e.get("message")
-                ]
-                detail = "; ".join(messages) if messages else str(body.get("errors"))
-                if codes & _AUTH_ERROR_CODES:
-                    raise CloudflareAuthError(f"Cloudflare API reported an invalid token: {detail}")
-                raise CloudflareApiError(
-                    f"Cloudflare API error {path}: {detail or 'unknown error'}"
-                )
-            if resp.status >= 400:
-                raise CloudflareApiError(f"Cloudflare API error {path}: HTTP {resp.status}")
-            return body.get("result")
+        try:
+            async with client.request(method, url, headers=headers, **kwargs) as resp:
+                if resp.status in (401, 403):
+                    raise CloudflareAuthError(
+                        f"Cloudflare API rejected the token (HTTP {resp.status})"
+                    )
+                body = await resp.json(content_type=None)
+        except (ValueError, OSError, ClientError) as exc:
+            raise CloudflareApiError("Cloudflare API did not return a valid response") from exc
+        if not isinstance(body, dict) or body.get("success") is not True or resp.status >= 400:
+            errors = body.get("errors") if isinstance(body, dict) else None
+            if isinstance(errors, list) and any(
+                isinstance(error, dict) and error.get("code") in _AUTH_ERROR_CODES
+                for error in errors
+            ):
+                raise CloudflareAuthError("Cloudflare API rejected the token")
+            # Provider error text may echo credentials or submitted data.
+            raise CloudflareApiError(f"Cloudflare API request failed (HTTP {resp.status})")
+        return body.get("result")
 
     async def _account_id(self) -> str:
         """Resolve the first account the token can manage (tunnel control plane)."""
@@ -113,11 +112,17 @@ class CloudflareClient:
             f"/accounts/{account_id}/cfd_tunnel",
             json={"name": name, "config_src": "cloudflare"},
         )
+        if not isinstance(result, dict):
+            raise CloudflareApiError("Cloudflare API did not return tunnel details")
         tunnel_id = result.get("id")
         token = result.get("token")
         if not tunnel_id or not token:
             raise CloudflareApiError("Cloudflare API did not return a tunnel id/token")
         return TunnelProvisionResult(tunnel_id=tunnel_id, token=token)
+
+    async def delete_tunnel(self, tunnel_id: str) -> None:
+        account_id = await self._account_id()
+        await self._request("DELETE", f"/accounts/{account_id}/cfd_tunnel/{tunnel_id}")
 
     async def configure_ingress(self, tunnel_id: str, ingress: list[dict[str, str]]) -> None:
         account_id = await self._account_id()
@@ -140,4 +145,10 @@ class CloudflareClient:
                 "proxied": True,
             },
         )
-        return result.get("id", "")
+        if not isinstance(result, dict) or not result.get("id"):
+            raise CloudflareApiError("Cloudflare API did not return the DNS record id")
+        return result["id"]
+
+    async def delete_cname(self, hostname: str, record_id: str) -> None:
+        zone_id = await self._zone_id_for_hostname(hostname)
+        await self._request("DELETE", f"/zones/{zone_id}/dns_records/{record_id}")

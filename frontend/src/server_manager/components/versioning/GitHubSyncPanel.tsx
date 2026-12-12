@@ -256,7 +256,7 @@ export function GitHubSyncPanel({
       aria-label="GitHub Repository Sync"
       className={PANEL_CLASS}
     >
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-col items-start gap-3 xl:flex-row xl:flex-wrap xl:items-center xl:justify-between">
         <div className="flex flex-wrap items-center gap-2">
           <Icon
             name="version-branch"
@@ -275,7 +275,7 @@ export function GitHubSyncPanel({
           {status.remote_url && (
             <span
               title={status.remote_url}
-              className="max-w-[18rem] truncate rounded-md border border-border-default bg-surface-page px-2 py-0.5 font-mono text-[11px] text-text-secondary"
+              className="max-w-full sm:max-w-[24rem] truncate rounded-md border border-border-default bg-surface-page px-2 py-0.5 font-mono text-[11px] text-text-secondary"
             >
               {status.remote_url}
             </span>
@@ -514,7 +514,7 @@ export function GitHubSyncPanel({
 
       <div
         data-testid="github-branch-sync-strip"
-        className="flex flex-wrap items-center gap-2 rounded-lg border border-border-subtle bg-surface-page p-2.5 text-[11px]"
+        className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-border-subtle bg-surface-page px-3 py-2.5 text-xs"
       >
         <Icon name="version-branch" size={13} className="text-text-muted" />
         <span className="font-semibold text-text-secondary">

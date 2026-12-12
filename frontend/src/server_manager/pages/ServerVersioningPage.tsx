@@ -297,8 +297,16 @@ function ServerVersioningPageInner() {
   const [serverStoppedConfirmed, setServerStoppedConfirmed] = useState(false);
   const [liveConflictOpen, setLiveConflictOpen] = useState(false);
   const [liveConflictWasRestart, setLiveConflictWasRestart] = useState(false);
-
   const serverDetailStatus = (serverDetail?.status ?? "").toLowerCase();
+  const resolveRequested = searchParams.get("resolve") === "true" && !!serverDetail;
+  const closeLiveConflict = () => {
+    setLiveConflictOpen(false);
+    if (resolveRequested) {
+      const next = new URLSearchParams(searchParams);
+      next.delete("resolve");
+      setSearchParams(next, { replace: true });
+    }
+  };
   const [prevServerDetailStatus, setPrevServerDetailStatus] =
     useState(serverDetailStatus);
   if (serverDetailStatus !== prevServerDetailStatus) {
@@ -850,11 +858,11 @@ function ServerVersioningPageInner() {
             )}
           </div>
           <p className="text-xs text-text-muted">
-            Test changes safely in isolated branch sandboxes, merge to main, and deploy with instant undo.
+            Test changes in a sandbox before syncing them to the live server.
           </p>
         </div>
 
-        {canEdit && (
+        {canEdit && activeTab === "branches" && (
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
@@ -1584,11 +1592,13 @@ function ServerVersioningPageInner() {
         }}
       />
 
-      {liveConflictOpen && canEdit && (
+      {(liveConflictOpen || resolveRequested) && canEdit && (
         <ConflictResolutionModal
           serverId={serverId}
-          serverRunning={liveConflictWasRestart}
-          onClose={() => setLiveConflictOpen(false)}
+          serverRunning={resolveRequested
+            ? ["running", "starting", "online"].includes(serverDetailStatus)
+            : liveConflictWasRestart}
+          onClose={closeLiveConflict}
         />
       )}
 

@@ -89,6 +89,24 @@ if (typeof module !== "undefined" && module.exports) {
   let copyResetTimer = null;
   let lastDisplayedRemoteError = null;
   let testProbeSeq = 0;
+  let editingId = null;
+
+  function resetRemoteForm() {
+    editingId = null;
+    remoteForm.reset();
+    remoteUrlInput.readOnly = false;
+    remoteUrlInput.removeAttribute("title");
+    btnConnectRemote.textContent = "Connect & Save";
+    remoteStatus.style.display = "none";
+    ++testProbeSeq;
+    btnTestRemote.disabled = false;
+  }
+
+  remoteUrlInput.addEventListener("input", () => {
+    ++testProbeSeq;
+    btnTestRemote.disabled = false;
+    remoteStatus.style.display = "none";
+  });
 
   function getZeroGitInstallCommand(platform) {
     if (platform === "win32") {
@@ -194,7 +212,10 @@ if (typeof module !== "undefined" && module.exports) {
 
   if (btnToggleAddRemote) {
     btnToggleAddRemote.addEventListener("click", () => {
-      setAddRemoteFormOpen(remoteForm.style.display === "none");
+      const open = remoteForm.style.display === "none" || editingId !== null;
+      resetRemoteForm();
+      setAddRemoteFormOpen(open);
+      if (open) remoteNameInput.focus();
     });
   }
 
@@ -247,16 +268,57 @@ if (typeof module !== "undefined" && module.exports) {
         }
       });
 
+      const testBtn = document.createElement("button");
+      testBtn.type = "button";
+      testBtn.className = "ghost";
+      testBtn.textContent = "Test";
+      testBtn.addEventListener("click", async () => {
+        testBtn.disabled = true;
+        const seq = ++testProbeSeq;
+        btnTestRemote.disabled = false;
+        showRemoteMessage(`Checking ${item.name}…`);
+        try {
+          const result = await api.probeRemote(item.url);
+          if (seq !== testProbeSeq) return;
+          showRemoteMessage(result.ok ? `${item.name} is reachable` : result.error, result.ok ? "ok" : "error");
+        } catch {
+          if (seq === testProbeSeq) showRemoteMessage("Could not test this panel.", "error");
+        } finally {
+          testBtn.disabled = false;
+        }
+      });
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", () => {
+        resetRemoteForm();
+        editingId = item.id;
+        remoteNameInput.value = item.name;
+        remoteUrlInput.value = item.url;
+        remoteUrlInput.readOnly = true;
+        remoteUrlInput.title = "Use Add Remote Panel for a different address.";
+        btnConnectRemote.textContent = "Save & Connect";
+        setAddRemoteFormOpen(true);
+        remoteNameInput.focus();
+      });
+
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.textContent = "Remove";
       delBtn.addEventListener("click", async () => {
-        const updated = await api.deleteRemote(item.id);
-        renderSavedRemotes(updated.remotes);
+        delBtn.disabled = true;
+        try {
+          const updated = await api.deleteRemote(item.id);
+          resetRemoteForm();
+          renderSavedRemotes(updated.remotes);
+        } catch {
+          showRemoteMessage("Could not remove the panel. Close its session and try again.", "error");
+          delBtn.disabled = false;
+        }
       });
 
-      actions.appendChild(openBtn);
-      actions.appendChild(delBtn);
+      delBtn.className = "ghost remove";
+      actions.append(testBtn, editBtn, delBtn, openBtn);
       row.appendChild(meta);
       row.appendChild(actions);
       savedRemotesList.appendChild(row);
@@ -372,8 +434,12 @@ if (typeof module !== "undefined" && module.exports) {
     const isOpen = backendLogs.classList.toggle("open");
     btnToggleLogs.setAttribute("aria-expanded", String(isOpen));
     if (isOpen) {
-      const lines = await api.getBackendLogs();
-      backendLogs.textContent = lines.length > 0 ? lines.join("\n") : "(no Local Panel output captured yet)";
+      try {
+        const lines = await api.getBackendLogs();
+        backendLogs.textContent = lines.length ? lines.join("\n") : "No output yet.";
+      } catch {
+        backendLogs.textContent = "Logs unavailable. Close and reopen to try again.";
+      }
     }
   });
 
@@ -423,9 +489,9 @@ if (typeof module !== "undefined" && module.exports) {
     const name = remoteNameInput.value.trim();
     if (!url) return;
     btnConnectRemote.disabled = true;
-    showRemoteMessage(`Connecting to ${url}...`);
+    showRemoteMessage("Connecting to panel…");
     try {
-      await api.connectRemote({ name, url });
+      await api.connectRemote({ id: editingId || undefined, name, url });
     } catch (err) {
       showRemoteMessage(err.message || "Failed to connect to remote panel.", "error");
     } finally {
@@ -486,5 +552,7 @@ if (typeof module !== "undefined" && module.exports) {
   api.getState().then((state) => {
     applyStatePayload(state);
     renderSavedRemotes(state.store?.remotes || []);
+  }).catch(() => {
+    showRemoteMessage("Could not load saved panels. Reopen the connection manager.", "error");
   });
 })();

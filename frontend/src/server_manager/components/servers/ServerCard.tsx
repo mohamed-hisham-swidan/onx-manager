@@ -318,7 +318,7 @@ export function ServerCard({
                 {s.max_players || 20}
               </div>
             </div>
-            <div className="col-span-2 grid grid-cols-2 gap-3 border-t border-border-subtle pt-3 text-[11px] text-text-muted">
+            <div className="col-span-2 grid grid-cols-2 gap-x-6 gap-y-2 border-t border-border-subtle pt-3 text-[11px] text-text-muted">
               <div className="flex justify-between gap-2">
                 Memory <span className="font-mono text-text-secondary">{ramLimitMb ? formatMemoryMb(ramLimitMb) : "Auto"}</span>
               </div>
@@ -332,7 +332,7 @@ export function ServerCard({
 
       {backupLabel && (
         <Link to={`/servers/${s.server_id}/backups`} onClick={(event) => event.stopPropagation()}
-          className="mt-auto w-fit pt-3 text-xs text-text-muted hover:text-text-accent hover:underline">
+          className="mt-auto flex min-h-8 items-end pt-2 text-xs text-text-muted hover:text-text-accent hover:underline">
           {backupLabel}
         </Link>
       )}

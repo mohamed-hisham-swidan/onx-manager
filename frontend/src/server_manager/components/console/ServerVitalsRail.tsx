@@ -273,7 +273,7 @@ export function ServerVitalsRail({
   return (
     <div
       data-testid="server-vitals-grid"
-      className="grid grid-cols-1 gap-3 md:max-[1480px]:grid-cols-2 xl:max-[1480px]:grid-cols-3 items-start"
+      className="grid grid-cols-1 gap-3 md:max-[1480px]:grid-cols-2 lg:max-[1480px]:grid-cols-3 items-start"
     >
       {/* Card 1: Connection & Health */}
       <div
@@ -285,7 +285,12 @@ export function ServerVitalsRail({
             <Icon name="globe" size={14} className="text-accent-primary" />
             <span>Connection &amp; Health</span>
           </h3>
-          {!isBranchView && healthStatus && healthStatus.status !== "unknown" && (
+          {!isBranchView && !isRunning && (
+            <span data-testid="server-health-badge" className="rounded-full border border-border-subtle bg-surface-muted px-2 py-0.5 text-[10px] font-semibold text-text-secondary">
+              {isStarting ? "Starting" : "Offline"}
+            </span>
+          )}
+          {!isBranchView && isRunning && healthStatus && healthStatus.status !== "unknown" && (
             <span
               data-testid="server-health-badge"
               className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold capitalize ${getHealthBadgeTone(

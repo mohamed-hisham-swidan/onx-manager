@@ -580,8 +580,8 @@ describe("ServerConsole Component", () => {
     await screen.findByText(/Done \(2\.4s\)!/);
 
     const outerContainer = screen.getByTestId("server-console-container");
-    expect(outerContainer.className).toContain("min-h-[360px]");
-    expect(outerContainer.className).toContain("h-[clamp(360px,calc(100dvh-22rem),600px)]");
+    expect(outerContainer.className).toContain("min-h-[220px]");
+    expect(outerContainer.className).toContain("var(--console-height,clamp(360px,calc(100dvh-22rem),600px))");
     expect(outerContainer.className).not.toContain("h-[460px]");
 
     const logContainer = screen.getByTestId("console-output-viewport");

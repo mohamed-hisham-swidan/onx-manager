@@ -87,6 +87,20 @@ describe("OperationDetailsModal", () => {
     expect(screen.getByText("Unpacking archive...")).toBeInTheDocument();
   });
 
+  it("links a failed sync to review instead of repeating a stale selection", () => {
+    const failed = { ...mockOp, status: "FAILED" as const, failure_code: "LIVE_SYNC_CONFLICT", current_step_id: "STAGE_FILES" };
+    useOperationStore.setState({ operations: { [failed.id]: failed } });
+    render(<OperationDetailsModal operationId={failed.id} onRetry={vi.fn()} />);
+    expect(screen.getByRole("link", { name: "Resolve Conflicts" })).toHaveAttribute(
+      "href", "/servers/srv-alpha/versioning?resolve=true",
+    );
+    expect(screen.queryByRole("button", { name: "Retry Operation" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("failure-code-badge")).toHaveTextContent("LIVE_SYNC_CONFLICT");
+    expect(screen.getByText(/Step: STAGE_FILES/).closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(screen.getByText("Technical details"));
+    expect(screen.getByText(/Step: STAGE_FILES/)).toBeVisible();
+  });
+
   it.each([false, true])("reports a failed load and retries by GET with cached state=%s", async (known) => {
     if (!known) useOperationStore.getState().reset();
     mockApi.getOperation.mockRejectedValue(new Error("Offline"));

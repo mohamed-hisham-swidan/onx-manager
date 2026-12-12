@@ -144,6 +144,9 @@ class TestAsyncUPnPService:
             "100.127.255.254",
             "127.0.0.1",
             "169.254.1.1",
+            "2001:4860:4860::8888",
+            "224.0.0.1",
+            "not-an-ip",
         ],
     )
     async def test_attempt_mapping_rejects_non_public_wan_ips_without_mapping(
@@ -162,6 +165,17 @@ class TestAsyncUPnPService:
             assert wan_ip in (result.error_message or "")
             assert "Cloudflare" in (result.fix_hint or "")
             mock_upnp.add_port_mapping.assert_not_awaited()
+
+    async def test_add_timeout_does_not_open_an_adjacent_port(self) -> None:
+        service = AsyncUPnPService(timeout=1)
+        router = MagicMock(lan_address="192.168.1.100")
+        router.get_external_ip = AsyncMock(return_value="93.184.216.34")
+        router.add_port_mapping = AsyncMock(side_effect=TimeoutError)
+        with patch.object(service, "_discover_igd", return_value=router):
+            result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
+        assert not result.success and result.error_code == "UPNP_TIMEOUT"
+        router.add_port_mapping.assert_awaited_once()
+        assert router.add_port_mapping.await_args.kwargs["external_port"] == 8000
 
     async def test_attempt_mapping_success_conflict_retry_and_delete(self) -> None:
         service = AsyncUPnPService(timeout=1)

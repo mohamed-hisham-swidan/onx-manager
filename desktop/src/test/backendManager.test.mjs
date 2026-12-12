@@ -276,6 +276,14 @@ test("probePanelEndpoint enforces overall wall-clock timeout, response byte cap,
   }
 });
 
+test("launcher diagnostics redact credentials in both logs and status", () => {
+  const mgr = new LocalBackendManager();
+  mgr._appendLog("Ready\nAuthorization: Bearer fixture-value\nhttps://example.org/?key=fixture-value");
+  mgr._setStatus("error", "https://user:fixture-value@example.org/");
+  assert.equal(mgr.getLogs()[0], "Ready");
+  assert.doesNotMatch(JSON.stringify([mgr.getLogs(), mgr.getSnapshot()]), /fixture-value/);
+});
+
 test("LocalBackendManager fails cleanly when virtualenv is missing", async () => {
   const mgr = new LocalBackendManager({ installDir: "/tmp/nonexistent-onx-dir-xyz" });
   await assert.rejects(() => mgr.start(), /virtualenv not found/i);

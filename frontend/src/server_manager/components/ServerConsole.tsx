@@ -529,7 +529,7 @@ export function ServerConsole({
   return (
     <div
       data-testid="server-console-container"
-      className="flex flex-col min-w-0 min-h-[360px] h-[clamp(360px,calc(100dvh-22rem),600px)]"
+      className="flex flex-col min-w-0 min-h-[220px] h-[var(--console-height,clamp(360px,calc(100dvh-22rem),600px))]"
     >
       {showLoudCrashBanner && latestCrash && (
         <div data-testid="crash-alert-banner" role="alert" className="notice-danger mb-3 flex flex-wrap items-center gap-2">

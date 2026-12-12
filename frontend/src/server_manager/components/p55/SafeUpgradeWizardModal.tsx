@@ -2069,7 +2069,7 @@ function SafeUpgradeWizardModalInner({
       onClose={onClose}
       icon="restart"
       title="Change Version"
-      subtitle="Update or switch Minecraft and loader versions while checking your mods and plugins."
+      subtitle="Choose a version, then check add-on compatibility before applying."
       steps={UPGRADE_WIZARD_STEPS}
       currentStep={effectiveStep}
       blockDismiss={blockDismiss}
@@ -2577,7 +2577,7 @@ function SafeUpgradeWizardModalInner({
             <div
               data-testid="upgrade-conflict-picker"
               role="status"
-              className="notice-warning space-y-3"
+              className="rounded-lg border border-border-subtle bg-surface-muted p-3 space-y-2 text-sm text-text-secondary"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>

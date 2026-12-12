@@ -18,12 +18,6 @@ from app.modules.exposure.domain.aggregate import DENY_LIST_PORTS
 
 logger = logging.getLogger(f"{IDENTITY.logger_prefix_new}.exposure.upnp")
 
-_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
-_RFC1918_NETS = (
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-)
 DEFAULT_SSDP_TIMEOUT_SECONDS = 3
 MAX_ALTERNATE_PORT_ATTEMPTS = 3
 
@@ -75,17 +69,10 @@ class AsyncUPnPService:
         ``GetExternalIPAddress`` even when ``AddPortMapping`` returns HTTP 200.
         """
         try:
-            addr = ipaddress.ip_address(ip_str.strip())
-            if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_unspecified:
-                return True
-            if addr.version == 4:
-                if addr in _CGNAT_NET:
-                    return True
-                if any(addr in net for net in _RFC1918_NETS):
-                    return True
-            return False
+            addr = ipaddress.IPv4Address(ip_str.strip())
         except ValueError:
             return True
+        return not addr.is_global or addr.is_multicast
 
     @staticmethod
     def validate_external_port(port: int) -> tuple[bool, str | None, str | None]:
@@ -151,8 +138,9 @@ class AsyncUPnPService:
             external_ip = await asyncio.wait_for(
                 upnp.get_external_ip(), timeout=rpc_timeout
             )
-            if not external_ip:
+            if not isinstance(external_ip, str) or not external_ip.strip():
                 raise ValueError("Empty external IP returned by router")
+            external_ip = external_ip.strip()
         except TimeoutError:
             logger.warning("UPnP get_external_ip timed out after %.1fs", rpc_timeout)
             return UPnPResult(
@@ -189,6 +177,19 @@ class AsyncUPnPService:
 
         # 5. Attempt Mapping with Bounded Alternate Port Retry (Auto-Fix)
         lan_address = getattr(upnp, "lan_address", "") or self._detect_lan_ip()
+        try:
+            lan = ipaddress.IPv4Address(lan_address)
+            if lan.is_loopback or lan.is_multicast or lan.is_unspecified:
+                raise ValueError("Unusable LAN address")
+        except ipaddress.AddressValueError:
+            return UPnPResult(
+                success=False, error_code="UPNP_UNSUPPORTED",
+                error_message="Invalid router LAN address."
+            )
+        except ValueError:
+            return UPnPResult(
+                success=False, error_code="UPNP_UNSUPPORTED", error_message="No usable LAN address."
+            )
         target_port = requested_external_port
         auto_fixed = False
         fix_hint = None
@@ -232,13 +233,21 @@ class AsyncUPnPService:
                     auto_fixed=auto_fixed,
                     fix_hint=fix_hint,
                 )
-            except Exception as exc:
-                logger.warning(
-                    "Port mapping attempt %d for port %d failed: %s",
-                    attempt + 1,
-                    target_port,
-                    exc,
+            except TimeoutError:
+                # The router may have accepted the request before the reply
+                # timed out. Opening an adjacent port could leak a mapping.
+                return UPnPResult(
+                    success=False,
+                    error_code="UPNP_TIMEOUT",
+                    error_message="Mapping not confirmed. Check your router before retrying.",
                 )
+            except Exception as exc:
+                if "ConflictInMappingEntry" not in str(exc) and "718" not in str(exc):
+                    return UPnPResult(
+                        success=False,
+                        error_code="UPNP_UNSUPPORTED",
+                        error_message="The router rejected the port mapping.",
+                    )
                 target_port += 1
 
         return UPnPResult(

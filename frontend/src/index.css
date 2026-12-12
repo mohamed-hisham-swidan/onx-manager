@@ -1356,6 +1356,10 @@
     font-size: 90%;
   }
 
+  :is(button, a, [role="tab"]):focus:not(:focus-visible) {
+    outline: none;
+  }
+
   :focus-visible {
     outline: 2px solid var(--border-focus);
     outline-offset: 2px;

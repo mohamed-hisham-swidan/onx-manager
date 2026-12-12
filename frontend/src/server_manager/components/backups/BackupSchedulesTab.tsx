@@ -94,7 +94,7 @@ export function BackupSchedulesTab({
                   <th className="px-4 py-3 text-left">Frequency</th>
                   <th className="px-4 py-3 text-left">Backup Type</th>
                   <th className="px-4 py-3 text-left">Next Run</th>
-                  <th className="px-4 py-3 text-left">Last run</th>
+                  <th className="px-4 py-3 text-left">Last Run</th>
                   <th className="px-4 py-3 text-left">Status</th>
                   <th className="px-4 py-3 text-right">Actions</th>
                 </tr>

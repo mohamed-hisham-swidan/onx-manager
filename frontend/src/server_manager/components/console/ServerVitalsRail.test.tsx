@@ -24,17 +24,17 @@ const runtime = {
   owner_conflicts: [],
 } as unknown as RuntimeDiagnosticsResponse;
 
-function renderRail() {
+function renderRail(running = true) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={queryClient}>
       <ServerVitalsRail
-        server={server}
+        server={running ? server : { ...server, status: "stopped" }}
         serverId="srv-1"
         isBranchView={false}
-        isRunning
+        isRunning={running}
         runtime={runtime}
         metrics={[
           {
@@ -46,7 +46,7 @@ function renderRail() {
           },
         ]}
         exposure={null}
-        healthStatus={null}
+        healthStatus={{ server_id: "srv-1", status: "healthy" }}
         canConsole
         onOpenRuntimeInfo={vi.fn()}
       />
@@ -59,11 +59,17 @@ describe("ServerVitalsRail", () => {
     vi.useRealTimers();
   });
 
+  it("does not present stale healthy telemetry for a stopped server", () => {
+    renderRail(false);
+    expect(screen.getByTestId("connection-health-card")).toHaveTextContent("Offline");
+    expect(screen.queryByText("Healthy")).not.toBeInTheDocument();
+  });
+
   it("spreads below-console cards across columns only under the wide breakpoint", () => {
     renderRail();
     const grid = screen.getByTestId("server-vitals-grid");
     expect(grid.className).toContain("md:max-[1480px]:grid-cols-2");
-    expect(grid.className).toContain("xl:max-[1480px]:grid-cols-3");
+    expect(grid.className).toContain("lg:max-[1480px]:grid-cols-3");
   });
 
   it("formats server TPS with its unit and avoids tick-rate wording", () => {

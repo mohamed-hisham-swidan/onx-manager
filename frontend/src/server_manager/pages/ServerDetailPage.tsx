@@ -574,7 +574,7 @@ export function ServerDetailPage() {
         {/* Compact Live Facts & Quick Actions Strip */}
         <div
           data-testid="console-live-facts-strip"
-          className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border-subtle bg-surface-card px-3.5 py-2 shadow-2xs text-xs"
+          className="flex flex-wrap items-center justify-between gap-2 text-xs"
         >
           {!showVitalsDeck && (
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 min-w-0 font-mono tabular-nums text-text-secondary">
@@ -692,8 +692,8 @@ export function ServerDetailPage() {
         )}
 
         <div
-          className={`grid min-w-0 grid-cols-1 items-start gap-3.5 ${
-            showVitalsDeck ? "min-[1480px]:grid-cols-[minmax(0,1fr)_288px]" : ""
+          className={`grid min-w-0 grid-cols-1 items-start gap-3 ${
+            showVitalsDeck ? "min-[1480px]:grid-cols-[minmax(0,1fr)_288px] lg:max-[1480px]:[--console-height:clamp(220px,calc(100dvh-35rem),600px)]" : ""
           }`}
         >
           {isBranchView && !isBranchProvisioned && !hasActiveBranchUpgradeBoot ? (

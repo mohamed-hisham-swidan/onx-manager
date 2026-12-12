@@ -375,6 +375,68 @@ def test_edit_preview_binds_to_tree_so_forward_restore_commit_resolves(
 
 @POSIX_ONLY
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change_config", [False, True])
+async def test_resolve_running_deploy_rechecks_only_decisions_on_stop(
+    refresh_env: Any, change_config: bool,
+) -> None:
+    from app.core.exceptions import MCSError
+    from app.modules.versioning.application.edit_preview import EditSelection, preview_server_edit
+    from tests.versioning.test_refresh_rollback import _sample_lockfile
+
+    env = refresh_env
+    live = env.servers_root / "srv-refresh"
+    _populate_live_minimal(live)
+    metrics = live / "plugins/Veinminer/metrics-server.json"
+    metrics.parent.mkdir(parents=True)
+    metrics.write_text("{}")
+    repo = GitRepositoryService(env.layout).initialize("srv-refresh", live, _sample_lockfile())
+    wt = _main_wt(live)
+    _commit_file(wt, "plugins/Veinminer/metrics-server.json", '{"old":1}', "Old metrics")
+    target = _commit_file(wt, "config/app.yml", "app: saved", "Change app")
+    config = live / "config/app.yml"
+    config.write_text("app: edited")
+    _write_marker(live, repo.main_sha)
+    preview = await preview_server_edit(env.layout, "srv-refresh", "deploy", target, root=live)
+    assert {row.path for row in preview.entries if row.action == "conflict"} == {"config/app.yml"}
+
+    class ShutdownWrites(_FakeRuntime):
+        def stop(self, *, expected_identity: str | None = None) -> bool:
+            metrics.write_text('{"now":2}')
+            (live / "usercache.json").write_text("[]")
+            (live / "world/level.dat").write_text("saved on stop")
+            if change_config:
+                config.write_text("app: changed again")
+            return super().stop(expected_identity=expected_identity)
+
+    runtime = ShutdownWrites(running=True)
+    request = dataclasses.replace(
+        _live_request(env, previous_sha=repo.main_sha, target_sha=target),
+        edit_selection=EditSelection(
+            preview_id=preview.preview_id, choices={"config/app.yml": "live"}
+        ),
+        start_after_apply=True,
+    )
+    service = _live_service(
+        env, runtime=runtime, backup=_FakeBackupService(), exporter=_FakeExporter()
+    )
+    if change_config:
+        with pytest.raises(MCSError) as caught:
+            await service.refresh(request)
+        assert caught.value.code == "LIVE_SYNC_CONFLICT"
+        assert config.read_text() == "app: changed again"
+        assert runtime.events == ["stop"]
+        return
+    result = await service.refresh(request)
+    assert result.journal.phase == "COMPLETED"
+    assert runtime.running
+    assert config.read_text() == "app: edited"
+    assert metrics.read_text() == '{"now":2}'
+    assert (live / "world/level.dat").read_text() == "saved on stop"
+    assert (live / "usercache.json").read_text() == "[]"
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
 async def test_refresh_quiesces_running_server_for_edit_selection_when_starting_after(
     refresh_env: Any,
 ) -> None:

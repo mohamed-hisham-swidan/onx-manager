@@ -305,6 +305,14 @@ function httpGetJson(urlString, timeoutOrOptions = 5000) {
   });
 }
 
+function safeDiagnostic(line) {
+  return String(line).split(/\r?\n/).map((part) =>
+    /(?:authorization|bearer\s|cookie|password|passphrase|secret|token|api[_-]?key|capability|playit\.gg|https?:\/\/[^\s/]*@|https?:\/\/\S+[?#])/i.test(part)
+      ? "[Sensitive diagnostic omitted]"
+      : part,
+  ).join("\n");
+}
+
 function makeProbeError(baseUrl, errorKind, error) {
   return {
     ok: false,
@@ -333,7 +341,7 @@ async function probePanelEndpoint(rawUrl, timeoutOrOptions = 8000) {
     baseUrl = normalizePanelUrl(rawUrl);
   } catch (err) {
     return makeProbeError(
-      typeof rawUrl === "string" ? rawUrl.trim() : "",
+      "",
       "invalid_url",
       err instanceof Error ? err.message : String(err),
     );
@@ -356,7 +364,7 @@ async function probePanelEndpoint(rawUrl, timeoutOrOptions = 8000) {
           if (redirected.origin !== baseUrl) {
             redirectMsg = `Remote panel redirected to a different origin (${redirected.origin}). Cross-origin redirects are blocked.`;
           } else {
-            redirectMsg = `Remote panel redirected (HTTP ${statusRes.status}) to ${redirected.href}. Verify the canonical panel URL.`;
+            redirectMsg = `Remote panel redirected (HTTP ${statusRes.status}). Verify the canonical panel URL.`;
           }
         } catch {
           redirectMsg = `Remote panel returned an invalid HTTP ${statusRes.status} redirect.`;
@@ -454,7 +462,7 @@ class LocalBackendManager {
     if (!line) return;
     for (const part of String(line).split(/\r?\n/)) {
       if (!part) continue;
-      this.logs.push(part);
+      this.logs.push(safeDiagnostic(part));
       if (this.logs.length > MAX_LOG_LINES) {
         this.logs.shift();
       }
@@ -463,7 +471,7 @@ class LocalBackendManager {
 
   _setStatus(status, error = null) {
     this.status = status;
-    this.lastError = error;
+    this.lastError = error ? safeDiagnostic(error) : null;
     this.onStatusChange(this.getSnapshot());
   }
 
@@ -583,7 +591,7 @@ class LocalBackendManager {
       stderr.trim() ||
       stdout.trim() ||
       `reconciler exited with code ${code}`;
-    const msg = `Database schema reconciliation failed: ${detail}`;
+    const msg = `Database schema reconciliation failed: ${safeDiagnostic(detail)}`;
     this._appendLog(msg);
     throw new Error(msg);
   }
@@ -719,8 +727,11 @@ class LocalBackendManager {
     );
     this.child = child;
 
-    child.stdout.on("data", (chunk) => this._appendLog(chunk.toString("utf8")));
-    child.stderr.on("data", (chunk) => this._appendLog(chunk.toString("utf8")));
+    // Redact complete lines, never arbitrary pipe chunks split inside a credential.
+    for (const stream of [child.stdout, child.stderr]) {
+      const lines = require("node:readline").createInterface({ input: stream, crlfDelay: Infinity });
+      lines.on("line", (line) => this._appendLog(line));
+    }
     child.once("exit", (code, signal) => {
       if (this.child === child) {
         this.child = null;

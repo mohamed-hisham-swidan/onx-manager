@@ -108,7 +108,7 @@ describe("DashboardKpiStrip", () => {
     expect(compute.innerHTML).not.toMatch(/\b(?:bg|text|border)-(?:gray|slate|zinc|red|green|blue|amber)-\d+/);
 
     const mem = screen.getByRole("region", { name: "Memory and Capacity" });
-    expect(within(mem).getByText("Host memory")).toBeInTheDocument();
+    expect(within(mem).getByText("Host Memory")).toBeInTheDocument();
     expect(within(mem).getByText("Unavailable")).toBeInTheDocument();
     expect(within(mem).getByText("Servers use 2.0 GB")).toBeInTheDocument();
     expect(within(mem).getByTitle("4.0 GB allocated / 12.0 GB budget")).toBeInTheDocument();
@@ -211,7 +211,7 @@ describe("DashboardKpiStrip", () => {
     expect(within(compute).queryByRole("img", { name: "Server CPU trend sparkline" })).not.toBeInTheDocument();
 
     const mem = screen.getByRole("region", { name: "Memory and Capacity" });
-    expect(within(mem).getByText("Host memory")).toBeInTheDocument();
+    expect(within(mem).getByText("Host Memory")).toBeInTheDocument();
     expect(within(mem).getByText("6.0 GB")).toBeInTheDocument();
     expect(within(mem).getByText(/16\.0 GB/)).toBeInTheDocument();
     expect(within(mem).getByText("Servers use 2.0 GB")).toBeInTheDocument();
@@ -252,7 +252,7 @@ describe("DashboardKpiStrip", () => {
     expect(within(compute).getAllByText("Idle").length).toBeGreaterThan(0);
 
     const mem = screen.getByRole("region", { name: "Memory and Capacity" });
-    expect(within(mem).getByText("Host memory")).toBeInTheDocument();
+    expect(within(mem).getByText("Host Memory")).toBeInTheDocument();
     expect(within(mem).getByText("Unavailable")).toBeInTheDocument();
     expect(within(mem).getByText("Servers use 0.0 GB")).toBeInTheDocument();
     expect(within(mem).getByTitle("0.0 GB allocated")).toBeInTheDocument();

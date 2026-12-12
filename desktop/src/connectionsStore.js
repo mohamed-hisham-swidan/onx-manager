@@ -162,7 +162,7 @@ function normalizePanelUrl(rawUrl) {
   try {
     parsed = new URL(withScheme);
   } catch {
-    throw new Error(`Invalid connection URL: ${rawUrl}`);
+    throw new Error("Invalid connection URL. Enter the panel origin only.");
   }
 
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
@@ -176,8 +176,11 @@ function normalizePanelUrl(rawUrl) {
   }
   if (parsed.pathname && parsed.pathname !== "/" && !/^\/+$/.test(parsed.pathname)) {
     throw new Error(
-      `Connection URL must be a root panel origin without a subpath ('${parsed.pathname}' is not allowed).`,
+      "Connection URL must be a root panel origin without a subpath.",
     );
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error("Enter the panel origin without a query or fragment.");
   }
   if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname)) {
     throw new Error(
@@ -215,8 +218,7 @@ function loadStore(filePath) {
         } catch (err) {
           migrationErrors.push({
             id: item.id ? String(item.id) : null,
-            name: String(item.name).trim() || item.url,
-            url: item.url,
+            name: "Saved panel",
             error: err instanceof Error ? err.message : String(err),
           });
         }

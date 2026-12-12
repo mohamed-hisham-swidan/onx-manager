@@ -44,7 +44,6 @@ from app.modules.exposure.infrastructure.cloudflare import (
     TunnelProvisionResult,
 )
 from app.modules.exposure.infrastructure.cloudflared import (
-    _METRICS_PORTS,
     CloudflaredSupervisor,
     reset_server_cloudflared_supervisors,
     resolve_cloudflared_binary,
@@ -56,7 +55,7 @@ _PATCH_GET_HTTP_CLIENT = "app.modules.exposure.infrastructure.cloudflare.get_htt
 _HOSTNAME = "play.example.com"
 _API_TOKEN = "cf-api-token-srv-123456"
 _TUNNEL_TOKEN = "provisioned-srv-tunnel-token-xyz"
-_ROTATION_TOKEN = "replacement-srv-tunnel-token-rotate-123"
+_ROTATION_TOKEN = "eyJ" + "x" * 48
 
 
 def _write_executable(path: Path) -> Path:
@@ -299,6 +298,28 @@ class TestPanelBindAndIngressNormalization:
 
 
 class TestCloudflareClient:
+    @pytest.mark.parametrize(
+        "status,expected", [(403, CloudflareAuthError), (502, CloudflareApiError)]
+    )
+    async def test_sanitized_provider_errors(self, status: int, expected: type[Exception]) -> None:
+        reply = _FakeHttpResponse({}, status)
+        reply.json = AsyncMock(side_effect=ValueError("private response body"))
+        with patch(_PATCH_GET_HTTP_CLIENT) as http:
+            http.return_value.request.return_value = reply
+            with pytest.raises(expected) as caught:
+                await CloudflareClient("fixture").create_named_tunnel("test")
+        assert "private response body" not in str(caught.value)
+
+    async def test_partial_dns_failure_compensates_only_new_resources(self) -> None:
+        client = AsyncMock(spec=CloudflareClient)
+        client.create_named_tunnel.return_value = TunnelProvisionResult("new", "fixture")
+        client.create_cname.side_effect = ["created", CloudflareApiError("DNS collision")]
+        rules = [{"hostname": "first.example.com"}, {"hostname": "existing.example.com"}]
+        with pytest.raises(CloudflareApiError, match="DNS collision"):
+            await exposure_commands._provision_named_tunnel(client, "test", rules)
+        client.delete_cname.assert_awaited_once_with("first.example.com", "created")
+        client.delete_tunnel.assert_awaited_once_with("new")
+
     async def test_tunnel_ingress_and_cname_requests(self) -> None:
         http = _FakeHttp(
             {"body": {"success": True, "result": [{"id": "acc-1"}]}},
@@ -306,7 +327,7 @@ class TestCloudflareClient:
             {"body": {"success": True, "result": [{"id": "acc-1"}]}},
             {"body": {"success": True, "result": {}}},
             {"body": {"success": True, "result": [{"id": "zone-1"}]}},
-            {"body": {"success": True, "result": {}}},
+            {"body": {"success": True, "result": {"id": "dns-id"}}},
         )
         with patch(_PATCH_GET_HTTP_CLIENT, return_value=http):
             client = CloudflareClient("tok")
@@ -513,34 +534,29 @@ class TestCloudflaredSupervisor:
         finally:
             sup_bound._process = None
 
-    async def test_health_probe_scans_metrics_range(self) -> None:
+    @pytest.mark.parametrize("port", [20241, 20242, 20243, 20244, 20245, 39671])
+    async def test_health_probe_uses_only_announced_listener(self, port: int) -> None:
         supervisor = CloudflaredSupervisor()
-
-        # Succeeds on alternate port when first refuses.
-        attempts: list[tuple[str, int]] = []
-
-        def _reject_first(host: str, port: int):
-            attempts.append((host, port))
-            if port == _METRICS_PORTS[0]:
-                raise ConnectionRefusedError()
+        with patch("asyncio.open_connection", new_callable=AsyncMock) as connect:
+            assert not await supervisor._probe_health()
+            connect.assert_not_awaited()
+            stream = asyncio.StreamReader()
+            stream.feed_data(f"INF Starting metrics server on 127.0.0.1:{port}/metrics\n".encode())
+            stream.feed_eof()
+            await supervisor._read_stderr(stream)
             writer = AsyncMock()
             writer.close = MagicMock()
-            return (AsyncMock(), writer)
-
-        with patch("asyncio.open_connection", new=AsyncMock(side_effect=_reject_first)):
-            assert await supervisor._probe_health() is True
-        assert attempts == [("127.0.0.1", _METRICS_PORTS[0]), ("127.0.0.1", _METRICS_PORTS[1])]
-
-        # Exhausts entire range before returning False.
-        all_attempts: list[int] = []
-
-        def _refuse_all(_host: str, port: int):
-            all_attempts.append(port)
-            raise ConnectionRefusedError()
-
-        with patch("asyncio.open_connection", new=AsyncMock(side_effect=_refuse_all)):
-            assert await supervisor._probe_health() is False
-        assert all_attempts == _METRICS_PORTS
+            writer.write = MagicMock()
+            reader = AsyncMock()
+            reader.readline.side_effect = [b"HTTP/1.1 503 Not Ready\r\n", b"HTTP/1.1 200 OK\r\n"]
+            connect.return_value = reader, writer
+            assert not await supervisor._probe_health()
+            assert await supervisor._probe_health()
+            assert writer.write.call_args.args[0].startswith(b"GET /ready ")
+            assert writer.close.call_count == 2
+            connect.side_effect = ConnectionRefusedError
+            assert not await supervisor._probe_health()
+            assert [c.args for c in connect.await_args_list] == [("127.0.0.1", port)] * 3
 
     async def test_stop_before_restart_blocks_stale_generation(self) -> None:
         seen_statuses: list[ExposureStatus] = []

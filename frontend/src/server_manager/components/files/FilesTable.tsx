@@ -203,8 +203,8 @@ export const FilesTable: React.FC<FilesTableProps> = ({
           }
         />
       ) : (
-        <div className="overflow-x-auto flex-1 min-h-0 overflow-y-auto">
-          <table className="w-full text-sm text-left">
+        <div className="@container flex-1 min-h-0 overflow-y-auto">
+          <table className="w-full table-fixed text-sm text-left @max-[480px]:[&_td]:px-2 @max-[480px]:[&_th]:px-2">
             <thead className="sticky top-0 z-10 text-xs uppercase bg-surface-muted/90 backdrop-blur-xs text-text-muted border-b border-border-subtle tracking-wider font-semibold">
               <tr>
                 {canMutateInTable && (
@@ -226,9 +226,9 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                   </th>
                 )}
                 <th scope="col" className="px-4 py-2.5">Name</th>
-                <th scope="col" className="hidden md:table-cell px-4 py-2.5 w-40">Modified</th>
-                <th scope="col" className="hidden sm:table-cell px-4 py-2.5 w-28 text-right">Size</th>
-                <th scope="col" className="px-4 py-2.5 w-36 text-right">Actions</th>
+                <th scope="col" className="hidden @[720px]:table-cell px-4 py-2.5 w-40">Modified</th>
+                <th scope="col" className="hidden @[560px]:table-cell px-4 py-2.5 w-28 text-right">Size</th>
+                <th scope="col" className="px-4 py-2.5 w-40 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border-subtle">
@@ -246,8 +246,8 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                       <span>..</span>
                     </button>
                   </td>
-                  <td className="hidden md:table-cell px-4 py-2.5 text-text-muted">—</td>
-                  <td className="hidden sm:table-cell px-4 py-2.5 text-right text-text-muted">—</td>
+                  <td className="hidden @[720px]:table-cell px-4 py-2.5 text-text-muted">—</td>
+                  <td className="hidden @[560px]:table-cell px-4 py-2.5 text-right text-text-muted">—</td>
                   <td className="px-4 py-2.5 text-right" />
                 </tr>
               )}
@@ -322,7 +322,7 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                             size={16}
                             className="text-text-muted shrink-0"
                           />
-                          <span className="font-medium text-text-primary truncate hover:text-text-accent transition-colors">
+                          <span title={file.name} className="font-medium text-text-primary truncate hover:text-text-accent transition-colors">
                             {file.name}
                           </span>
                         </button>
@@ -330,7 +330,7 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                         {badge && (
                           <span
                             title={badge.title}
-                            className={`hidden sm:inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium shrink-0 ${BADGE_TONE_CLASSES[badge.tone]}`}
+                            className={`hidden @[720px]:inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium shrink-0 ${BADGE_TONE_CLASSES[badge.tone]}`}
                           >
                             {badge.label}
                           </span>
@@ -365,13 +365,13 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                     </td>
 
                     <td
-                      className="hidden md:table-cell px-4 py-2.5 whitespace-nowrap text-xs text-text-muted"
+                      className="hidden @[720px]:table-cell px-4 py-2.5 whitespace-nowrap text-xs text-text-muted"
                       title={exactMod}
                     >
                       {relativeMod || "—"}
                     </td>
 
-                    <td className="hidden sm:table-cell px-4 py-2.5 whitespace-nowrap text-right text-xs font-mono tabular-nums text-text-muted">
+                    <td className="hidden @[560px]:table-cell px-4 py-2.5 whitespace-nowrap text-right text-xs font-mono tabular-nums text-text-muted">
                       {file.is_dir ? "—" : formatBytes(file.size)}
                     </td>
 

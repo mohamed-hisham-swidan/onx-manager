@@ -129,6 +129,9 @@ export function DashboardKpiStrip({
           <span className={value}>{hasRunningServers ? `${Math.min(100, Math.max(0, telemetry.cpuPercent)).toFixed(1)}%` : "Idle"}</span>
           <div className="min-w-0 flex-1"><CpuSparkline points={telemetry.cpuHistory} isCollecting={hasRunningServers && telemetry.cpuHistory.length < 2} /></div>
         </div>
+        <div className="h-1 overflow-hidden rounded-full bg-surface-active">
+          <div className="h-full bg-accent-primary" style={{ width: `${hasRunningServers ? Math.min(100, Math.max(0, telemetry.cpuPercent)) : 0}%` }} />
+        </div>
         <div className="mt-auto flex flex-wrap items-center gap-x-2 text-[11px]">
           <span>Host {hostCpuPercent === null ? "—" : `${hostCpuPercent.toFixed(1)}%`}</span>
           <span className="sr-only">Avg TPS</span>
@@ -136,15 +139,20 @@ export function DashboardKpiStrip({
         </div>
       </section>
       <section aria-label="Memory and Capacity" className={cell}>
-        <h2><Link to="/settings?tab=general" className={shortcut}>Host memory</Link></h2>
+        <h2><Link to="/settings?tab=general" className={shortcut}>Host Memory</Link></h2>
         <div>{hostRamUsedMb !== null && hostTotalRamMb !== null ? <><span className={value}>{formatRamGb(hostRamUsedMb)}</span> / {formatRamGb(hostTotalRamMb)}</> : <span className={value}>Unavailable</span>}</div>
+        {hostRamUsedMb !== null && hostTotalRamMb !== null && hostTotalRamMb > 0 && (
+          <div className="h-1 overflow-hidden rounded-full bg-surface-active">
+            <div className="h-full bg-accent-primary" style={{ width: `${Math.min(100, 100 * hostRamUsedMb / hostTotalRamMb)}%` }} />
+          </div>
+        )}
         <span title={`${formatRamGb(telemetry.activeAllocatedMb)} allocated${allocatableRamMb == null ? "" : ` / ${formatRamGb(allocatableRamMb)} budget`}`}>Servers use {formatRamGb(telemetry.liveRssMb)}</span>
       </section>
       {showDisk && <section aria-label="Host Storage" className={cell}>
         <h2><Link to="/settings?tab=integrations" className={shortcut}>Host Storage</Link></h2>
         <div><span className={value}>{formatBytes(total - diskUsed)}</span> free</div>
         <div className="flex items-center gap-2">
-          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-muted"><div className="h-full bg-accent-primary" style={{width: `${100 * diskUsed / total}%`}} /></div>
+          <div className="h-1 flex-1 overflow-hidden rounded-full bg-surface-active"><div className="h-full bg-accent-primary" style={{width: `${100 * diskUsed / total}%`}} /></div>
           {formatBytes(total)} total
         </div>
       </section>}

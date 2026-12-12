@@ -12,7 +12,7 @@ const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..", "..");
 
-const { LAUNCHER_PARTITION, getRemotePartitionName } = require("../connectionsStore.js");
+const { LAUNCHER_PARTITION, getRemotePartitionName, upsertRemote } = require("../connectionsStore.js");
 const { resolveBrandIconPath } = require("../windowIcon.js");
 
 test("resolveBrandIconPath prefers high-res Linux PNGs and falls back cleanly", () => {
@@ -152,6 +152,14 @@ async function launchRemotePanel(t, windowImageEmpty) {
   const [launcher] = windows;
   const { webContents } = launcher;
   const profile = { id: "saved-remote", name: "Example", url: "https://panel.example/" };
+  upsertRemote(path.join(dataDir, "connections.json"), profile);
+  await assert.rejects(
+    ipcHandlers.get("desktop:connect-remote")(
+      { sender: webContents, senderFrame: webContents.mainFrame },
+      { ...profile, url: "https://other.example.org" },
+    ),
+    /Use Add Remote Panel/,
+  );
   const result = await ipcHandlers.get("desktop:connect-remote")(
     { sender: webContents, senderFrame: webContents.mainFrame },
     profile,
@@ -288,15 +296,15 @@ test("launcher applyAppearance validates values and sets document attributes", (
   assert.equal(attrs.get("data-skin"), "graphite");
 });
 
-test("launcher.html uses a balanced two-card grid with saved remotes above the collapsible form", () => {
+test("launcher.html stacks local controls and saved panels above the collapsible form", () => {
   const html = fs.readFileSync(path.join(desktopRoot, "src", "launcher.html"), "utf8");
   const launcherJs = fs.readFileSync(path.join(desktopRoot, "src", "launcher.js"), "utf8");
 
-  // Balanced equal-width two-card grid at desktop width
+  // Full-width rows leave room for remote actions.
   assert.match(html, /\.shell\s*\{[^}]*max-width:\s*860px/s);
   assert.match(html, /class="stack"/);
   assert.match(html, /\.stack\s*\{[^}]*display:\s*grid/s);
-  assert.match(html, /\.stack\s*\{[^}]*grid-template-columns:\s*1fr 1fr/s);
+  assert.match(html, /\.stack\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/s);
   assert.match(html, /\.stack\s*\{[^}]*align-items:\s*start/s);
 
   // Local Panel title and live status pill share one header row
@@ -310,7 +318,7 @@ test("launcher.html uses a balanced two-card grid with saved remotes above the c
   assert.ok(savedIndex < formIndex, "saved remotes must appear above the remote form");
   assert.ok(toggleIndex > savedIndex && toggleIndex < formIndex, "toggle must sit between saved list and form");
   assert.match(html, /id="btn-toggle-add-remote"[^>]*aria-controls="remote-form"/);
-  assert.match(html, /Add another remote panel/);
+  assert.match(html, /Add Remote Panel/);
   assert.match(html, /id="add-remote-chevron"/);
 
   // No saved panels: form stays open. Saved panels: form collapses behind the toggle.

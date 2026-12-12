@@ -3,7 +3,8 @@ import React from "react";
 export interface OperationFailureProps {
   failureCode: string | null;
   errorMessage: string | null;
-  failedStepId?: string | null;
+  targetId?: string | null;
+  onClose?: () => void;
   onRetry?: () => void;
   isRetrying?: boolean;
 }
@@ -11,15 +12,17 @@ export interface OperationFailureProps {
 export const OperationFailure: React.FC<OperationFailureProps> = ({
   failureCode,
   errorMessage,
-  failedStepId,
+  targetId,
+  onClose,
   onRetry,
   isRetrying = false,
 }) => {
+  const conflict = failureCode === "LIVE_SYNC_CONFLICT";
   return (
     <div
       role="alert"
       data-testid="operation-failure-card"
-      className="notice-danger"
+      className={conflict ? "rounded-lg border border-border-subtle bg-surface-muted p-4" : "notice-danger"}
     >
       <div className="flex items-start gap-3">
         <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-status-danger-bg text-status-danger">
@@ -28,19 +31,9 @@ export const OperationFailure: React.FC<OperationFailureProps> = ({
           </svg>
         </span>
         <div className="flex-1 min-w-0">
-          <div className="flex items-center justify-between">
-            <h4
-              data-testid="failure-code-badge"
-              className="text-sm font-semibold text-status-danger"
-            >
-              {failureCode || "OPERATION_FAILED"}
-            </h4>
-            {failedStepId && (
-              <span className="text-xs text-status-danger opacity-80">
-                Step: {failedStepId}
-              </span>
-            )}
-          </div>
+          <h4 className="text-sm font-semibold text-text-primary">
+            {conflict ? "Review changes before syncing" : "Operation failed"}
+          </h4>
           <p
             data-testid="failure-error-message"
             className="mt-1 text-xs text-text-secondary break-words"
@@ -48,7 +41,16 @@ export const OperationFailure: React.FC<OperationFailureProps> = ({
             {errorMessage || "An unexpected error occurred during execution."}
           </p>
 
-          {onRetry && (
+          {conflict && targetId && (
+            <a
+              href={`/servers/${encodeURIComponent(targetId)}/versioning?resolve=true`}
+              onClick={onClose}
+              className="mt-3 inline-flex rounded-md bg-accent-primary px-3 py-2 text-xs font-medium text-accent-contrast-text hover:bg-accent-hover"
+            >
+              Resolve Conflicts
+            </a>
+          )}
+          {!conflict && onRetry && (
             <div className="mt-3">
               <button
                 type="button"

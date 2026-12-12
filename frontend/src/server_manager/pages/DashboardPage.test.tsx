@@ -396,7 +396,7 @@ describe("DashboardPage", () => {
     expect(within(computeRegion).getByText(/Host 12\.5%/)).toBeInTheDocument();
 
     const memRegion = screen.getByRole("region", { name: "Memory and Capacity" });
-    expect(within(memRegion).getByText("Host memory")).toBeInTheDocument();
+    expect(within(memRegion).getByText("Host Memory")).toBeInTheDocument();
     expect(within(memRegion).getByText("6.0 GB")).toBeInTheDocument();
     expect(within(memRegion).getByText(/16\.0 GB/)).toBeInTheDocument();
     expect(within(memRegion).getByText("Servers use 2.4 GB")).toBeInTheDocument();
@@ -640,7 +640,7 @@ describe("DashboardPage", () => {
     expect(screen.queryByText(/NaN/i)).not.toBeInTheDocument();
     const memoryRegion = screen.getByRole("region", { name: "Memory and Capacity" });
     const memory = within(memoryRegion);
-    expect(memory.getByText("Host memory")).toBeInTheDocument();
+    expect(memory.getByText("Host Memory")).toBeInTheDocument();
     expect(memory.getByText("Unavailable")).toBeInTheDocument();
     expect(memory.getByTitle(/4\.0 GB allocated/)).toBeInTheDocument();
     expect(memory.queryByTitle(/budget/)).not.toBeInTheDocument();

@@ -151,7 +151,7 @@ class EditPreview:
                     panel.update(_user_properties(raw))
                 target.write_bytes(_render_properties(panel))
                 continue
-            if entry.live_change == "delete":
+            if entry.live_content_sha256 is None:
                 target.unlink(missing_ok=True)
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -398,6 +398,10 @@ def build_edit_preview(
         saved_change, live_change = _change(d, s), _change(d, lv)
         if operation == "to-advanced":
             action = "adopt" if category in {"B", "A-JAR", "A-CAS"} else "retain"
+        elif re.fullmatch(r"plugins/[^/]+/metrics-server\.json", path):
+            # Older snapshots can contain telemetry. Never restore an old
+            # server identity over the plugin's current one.
+            action = "carry"
         elif regenerate and any(
             path.startswith(prefix)
             for prefix in (
@@ -455,8 +459,11 @@ def build_edit_preview(
                 _tree_of(deployed_sha),
                 lock_digest,
                 host_digest,
-                live_sha,
-                [asdict(row) for row in rows],
+                # Deployment decisions concern only paths the export may
+                # replace. Automatic carries follow the latest live bytes,
+                # including files first written during graceful shutdown.
+                live_sha if operation != "deploy" else None,
+                [asdict(row) for row in rows if operation != "deploy" or row.action != "carry"],
             )
         ).encode()
     ).hexdigest()

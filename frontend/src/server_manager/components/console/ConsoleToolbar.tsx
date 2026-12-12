@@ -447,9 +447,7 @@ export function ConsoleToolbar({
                 }`}
               >
                 <span>{btn.label}</span>
-                {btn.count > 0 && (
-                  <span className="font-mono text-[10px] opacity-85">{btn.count}</span>
-                )}
+                <span className="font-mono text-[10px] tabular-nums">{btn.count}</span>
               </button>
             );
           })}

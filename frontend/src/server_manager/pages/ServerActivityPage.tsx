@@ -250,7 +250,7 @@ export function ServerActivityPage() {
   ];
 
   return (
-    <div className="space-y-6" data-testid="server-activity-page">
+    <div className="space-y-4" data-testid="server-activity-page">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border-subtle pb-4">
         <div>
@@ -276,54 +276,22 @@ export function ServerActivityPage() {
       </div>
 
       {/* Filter and Search Bar */}
-      <div className="bg-surface-card rounded-xl border border-border-subtle p-4 space-y-3 shadow-2xs">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          {/* Category Chips */}
-          <div className="flex flex-wrap items-center gap-1.5" data-testid="category-filters">
-            {categories.map((cat) => {
-              const active = categoryFilter === cat.id;
-              return (
-                <button
-                  type="button"
-                  key={cat.id}
-                  onClick={() => {
-                    setCategoryFilter(cat.id);
-                    setOffset(0);
-                    setSearchPage(1);
-                  }}
-                  className={`px-3 py-1 text-xs font-semibold rounded-full transition-colors cursor-pointer ${
-                    active
-                      ? "bg-accent-primary text-accent-contrast-text shadow-2xs"
-                      : "bg-surface-elevated text-text-secondary hover:bg-surface-hover hover:text-text-primary border border-border-subtle"
-                  }`}
-                >
-                  {cat.label}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Branch filter */}
+      <div className="rounded-xl border border-border-subtle bg-surface-card p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Filter by event"
+            value={categoryFilter}
+            onChange={(event) => {
+              setCategoryFilter(event.target.value);
+              setOffset(0);
+              setSearchPage(1);
+            }}
+            className="rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs text-text-primary"
+          >
+            {categories.map((cat) => <option key={cat.id} value={cat.id}>{cat.label}</option>)}
+          </select>
           {isAdvancedMode && branches.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {activeContextBranch && (
-                <button
-                  type="button"
-                  data-testid="activity-branch-filter-toggle"
-                  onClick={() => {
-                    setBranchFilter((prev) =>
-                      prev === "all" ? activeContextBranch : "all",
-                    );
-                    setOffset(0);
-                    setSearchPage(1);
-                  }}
-                  className="rounded-lg border border-border-default bg-surface-elevated px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary cursor-pointer"
-                >
-                  {branchFilter === "all"
-                    ? `Show Current Branch (${activeContextBranch})`
-                    : `Showing Branch: ${branchFilter} (Show All)`}
-                </button>
-              )}
+            <div className="flex min-w-0 items-center gap-1.5">
               <Icon name="version-branch" size={13} className="text-text-muted" />
               <select
                 aria-label="Filter by branch"
@@ -346,7 +314,7 @@ export function ServerActivityPage() {
           )}
 
           {/* Search box */}
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex min-w-0 basis-full sm:flex-1 flex-wrap justify-end items-center gap-2.5">
             {isSearchActive && (
               <span
                 data-testid="activity-search-count"
@@ -369,7 +337,7 @@ export function ServerActivityPage() {
               isLoading={isSearchFetching}
               placeholder="Search activity summaries..."
               aria-label="Search activity summaries"
-              containerClassName="min-w-[240px]"
+              containerClassName="min-w-0 w-full sm:max-w-xs"
             />
           </div>
         </div>
@@ -449,7 +417,7 @@ export function ServerActivityPage() {
 
       {/* Timeline List */}
       {!isLoading && !error && visibleLogs.length > 0 && (
-        <div className="relative pl-6 sm:pl-8 space-y-4 before:absolute before:left-3 before:top-2 before:bottom-2 before:w-0.5 before:bg-border-subtle">
+        <div className="relative pl-6 sm:pl-8 space-y-2 before:absolute before:left-3 before:top-2 before:bottom-2 before:w-0.5 before:bg-border-subtle">
           {visibleLogs.map((log) => {
             const cat = getCategoryBadge(log.event_type);
             const isExpanded = expandedLogIds.has(log.id);
@@ -458,17 +426,17 @@ export function ServerActivityPage() {
             return (
               <div
                 key={log.id}
-                className="relative bg-surface-card rounded-xl border border-border-subtle p-4 transition-all hover:border-border-default shadow-2xs"
+                className="relative bg-surface-card rounded-lg border border-border-subtle px-4 py-2.5 transition-colors hover:border-border-hover"
                 data-testid={`activity-log-item-${log.id}`}
               >
                 {/* Dot marker on timeline */}
                 <span
-                  className="absolute -left-6 sm:-left-8 top-5 w-3 h-3 rounded-full border-2 border-surface-card bg-accent-primary ring-4 ring-accent-primary/15"
+                  className="absolute -left-6 sm:-left-8 top-4 w-3 h-3 rounded-full border-2 border-surface-card bg-accent-primary ring-4 ring-accent-primary/15"
                   aria-hidden="true"
                 />
 
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
-                  <div className="space-y-1.5 flex-1 min-w-0">
+                  <div className="space-y-1 flex-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       {/* Event category badge */}
                       <span
@@ -486,7 +454,7 @@ export function ServerActivityPage() {
 
                       {/* Branch badge */}
                       {log.branch_name && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-status-warning-bg text-status-warning border border-status-warning-border">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-surface-muted text-text-secondary border border-border-subtle">
                           <Icon name="version-branch" size={11} />
                           {log.branch_name}
                         </span>
@@ -504,13 +472,18 @@ export function ServerActivityPage() {
                     </div>
 
                     {/* Summary */}
-                    <div className="text-sm font-bold text-text-primary">
+                    <div className="text-sm font-semibold text-text-primary">
                       {activitySummary(log.summary, log.event_type)}
                     </div>
 
-                    <div className="text-xs text-text-muted font-mono">
-                      Event: {activityLabel(log.event_type)} • {formatDateTime(log.timestamp)}
-                    </div>
+                    {isExpanded && (
+                      <div className="text-xs text-text-muted">
+                        {activityLabel(log.event_type) !== activitySummary(log.summary, log.event_type) && (
+                          <span>{activityLabel(log.event_type)} · </span>
+                        )}
+                        {formatDateTime(log.timestamp)}
+                      </div>
+                    )}
                   </div>
 
                   {/* Actions / Details toggle */}

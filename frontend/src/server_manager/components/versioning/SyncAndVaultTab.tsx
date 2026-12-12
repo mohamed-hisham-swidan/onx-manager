@@ -198,7 +198,7 @@ export function SyncAndVaultTab({
             Choose how long to keep the previous server files for rollback after a deployment or restore.
           </p>
 
-          <div className="space-y-2">
+          <div className="grid gap-2 md:grid-cols-2">
             {RETENTION_POLICY_OPTIONS.map((opt) => (
               <label
                 key={opt.value}
@@ -440,8 +440,8 @@ export function SyncAndVaultTab({
                   >
                     <div className="min-w-0 space-y-0.5">
                       <div className="flex items-center gap-2">
-                        <span className="font-mono font-semibold text-text-primary">
-                          {s.snapshot_id.slice(0, 12)}
+                        <span className="font-semibold text-text-primary">
+                          {formatDateTime(s.created_at)}
                         </span>
                         {s.pinned && (
                           <span className="rounded bg-accent-primary/15 px-1.5 py-0.5 text-[10px] font-semibold text-accent-primary">
@@ -450,9 +450,9 @@ export function SyncAndVaultTab({
                         )}
                       </div>
                       <div className="text-[11px] text-text-muted">
-                        {formatDateTime(s.created_at)} · {s.entry_count} entries ·{" "}
+                        <span className="font-mono" title={s.snapshot_id}>{s.snapshot_id.slice(0, 8)}</span> · {s.entry_count} entries ·{" "}
                         {formatBytes(s.archive_size_bytes)}
-                        {s.manifest_sha256 ? ` · SHA ${s.manifest_sha256.slice(0, 8)}` : ""}
+                        {s.manifest_sha256 && <span title={s.manifest_sha256}> · Manifest {s.manifest_sha256.slice(0, 8)}</span>}
                       </div>
                     </div>
                     {canEdit && (

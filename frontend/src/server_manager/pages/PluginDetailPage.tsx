@@ -432,7 +432,7 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_19rem]">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_17rem]">
         <div className="min-w-0 space-y-4">
           <DetailTabs activeTab={activeTab} onTabChange={setActiveTab} />
 

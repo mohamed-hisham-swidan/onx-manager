@@ -134,7 +134,16 @@ export function CommitTimeline({
                 {/* Commit Content */}
                 <div className="flex-1 min-w-0 space-y-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-xs font-semibold tabular-nums bg-surface-elevated text-text-primary px-2 py-0.5 rounded border border-border-subtle">
+                    <button
+                      type="button"
+                      aria-expanded={expanded}
+                      onClick={() => setExpandedCommit(expanded ? null : commit.id)}
+                      className="inline-flex min-w-0 items-start gap-1.5 text-left text-sm font-semibold text-text-primary hover:text-text-accent cursor-pointer"
+                    >
+                      <Icon name={expanded ? "chevron-up" : "chevron-down"} size={15} className="shrink-0 mt-0.5" />
+                      <span className="break-words [overflow-wrap:anywhere]">{commit.message || "Saved snapshot"}</span>
+                    </button>
+                    <span className="font-mono text-[11px] tabular-nums bg-surface-muted text-text-muted px-2 py-0.5 rounded border border-border-subtle">
                       {commit.id.slice(0, 8)}
                     </span>
 
@@ -195,15 +204,7 @@ export function CommitTimeline({
                       </span>
                     ))}
 
-                    <button
-                      type="button"
-                      aria-expanded={expanded}
-                      onClick={() => setExpandedCommit(expanded ? null : commit.id)}
-                      className="inline-flex min-w-0 items-start gap-1.5 text-left text-sm font-semibold text-text-primary hover:text-text-accent cursor-pointer"
-                    >
-                      <Icon name={expanded ? "chevron-up" : "chevron-down"} size={15} className="shrink-0 mt-0.5" />
-                      <span className="break-words">{commit.message || "(No commit message)"}</span>
-                    </button>
+
                   </div>
 
                   {/* Metadata Row */}

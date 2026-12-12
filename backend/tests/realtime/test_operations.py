@@ -859,6 +859,33 @@ async def test_activity_repository_persistence_filters_retention_and_lock_retry(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw,filename,expected",
+    [
+        ("7.4.6+build.3", "worldedit.jar", " (v7.4.6+build.3)"),
+        (None, "worldedit-bukkit-7.4.6.jar", " (v7.4.6)"),
+        ("unknown", "worldedit.jar", ""),
+    ],
+)
+async def test_install_activity_prefers_resolved_version(raw, filename, expected) -> None:
+    from unittest.mock import AsyncMock
+
+    from app.modules.plugin.domain.aggregate import Plugin
+    from app.modules.shared.value_objects import PluginId, PluginVersion
+
+    installed = Plugin.install(
+        PluginId("test-we"), ServerId("srv-p"), "WorldEdit", PluginVersion(0, 0, 0),
+        filename=filename, version_raw=raw,
+    )
+    event, = installed.collect_events()
+    if raw:
+        assert event.version == raw
+    repo = AsyncMock()
+    await ActivityEventSubscriber(repo).handle(event)
+    assert repo.save.await_args.args[0].summary == f"Plugin/mod 'WorldEdit' installed{expected}"
+
+
+@pytest.mark.asyncio
 async def test_activity_subscriber_maps_domain_events_and_handles_edge_cases() -> None:
     class _InMemoryRepo:
         def __init__(self) -> None:

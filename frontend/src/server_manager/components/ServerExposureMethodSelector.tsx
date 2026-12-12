@@ -522,7 +522,7 @@ export function ServerExposureMethodSelector({
                     htmlFor="cloudflare-tcp-token"
                     className="block text-xs font-semibold text-text-secondary"
                   >
-                    Cloudflare API Token {exposure?.has_cloudflare_credentials && !isRotatingToken && !isReclaimRequired ? "(Stored)" : <span className="text-status-danger">*</span>}
+                    {exposure?.cloudflare_tunnel_id ? "Tunnel connector token" : "Cloudflare API Token"} {exposure?.has_cloudflare_credentials && !isRotatingToken && !isReclaimRequired ? "(Stored)" : <span className="text-status-danger">*</span>}
                   </label>
                   <div className="relative">
                     <input
@@ -533,7 +533,7 @@ export function ServerExposureMethodSelector({
                       placeholder={
                         exposure?.has_cloudflare_credentials && !isRotatingToken && !isReclaimRequired
                           ? "••••••••••••••••••••••••••••••••"
-                          : "Enter Cloudflare API token..."
+                          : exposure?.cloudflare_tunnel_id ? "Enter tunnel connector token" : "Enter Cloudflare API token..."
                       }
                       className="w-full px-3 py-2 pr-10 rounded-lg border border-border-default bg-surface-card text-text-primary text-xs font-mono focus:ring-2 focus:ring-accent-primary focus:border-transparent outline-none transition-all"
                     />
@@ -543,7 +543,9 @@ export function ServerExposureMethodSelector({
                     />
                   </div>
                   <p className="text-[11px] text-text-muted">
-                    Requires <code>Zone.DNS:Edit</code> and <code>Account.Cloudflare Tunnel:Edit</code> scopes.
+                    {exposure?.cloudflare_tunnel_id
+                      ? "Use the connector token for this tunnel, not an account API token."
+                      : <>Requires <code>Zone.DNS:Edit</code> and <code>Account.Cloudflare Tunnel:Edit</code> scopes.</>}
                   </p>
                 </div>
               </div>

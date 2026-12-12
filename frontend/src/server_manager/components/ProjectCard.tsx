@@ -51,18 +51,18 @@ export function ProjectCard({
         </div>
       </div>
       <div className={`flex flex-col items-end gap-1 ${list ? "lg:col-start-3 lg:row-span-2" : ""}`}>
-        {isInstalled && <span data-testid="installed-badge" className="inline-flex items-center gap-1 text-xs font-medium text-status-success"><Icon name="check" size={12} />Installed</span>}
+        {isInstalled && <span data-testid="installed-badge" className="inline-flex items-center gap-1 rounded-full bg-status-success-bg px-2 py-0.5 text-[11px] font-semibold text-status-success"><Icon name="check" size={12} />Installed</span>}
         <button type="button" onClick={(event) => { event.stopPropagation(); onInstall(project); }}
           className={`inline-flex h-8 items-center gap-1 rounded-lg px-3 text-xs font-semibold cursor-pointer ${isInstalled
             ? "border border-border-default text-text-secondary hover:bg-surface-hover"
-            : "bg-accent-primary text-accent-contrast-text hover:bg-accent-hover"}`}>
+            : "border border-accent-primary/25 bg-accent-primary/10 text-text-accent transition-colors hover:bg-accent-primary hover:text-accent-contrast-text"}`}>
           <Icon name={isInstalled ? "restart" : "plus"} size={14} />{isInstalled ? "Reinstall" : "Install"}
         </button>
       </div>
       <div className={`col-span-full flex h-full min-w-0 flex-col justify-between ${list ? "gap-1.5 lg:col-span-1 lg:col-start-1 lg:row-start-2 lg:pl-14" : "gap-3"}`}>
         <p className={`text-sm leading-5 text-text-secondary [overflow-wrap:anywhere] ${list ? "line-clamp-1 lg:line-clamp-2" : "line-clamp-2"}`}>{project.description}</p>
         <div className="flex flex-wrap items-center gap-1.5 text-xs text-text-secondary">
-          {loaders.map((loader) => <span className="rounded-md bg-surface-muted px-2 py-0.5" key={loader}>{getLoaderDisplay(loader).label}</span>)}
+          {loaders.map((loader) => <span className="rounded-full border border-border-subtle bg-surface-muted text-text-secondary px-2 py-0.5" key={loader}>{getLoaderDisplay(loader).label}</span>)}
           {loaders.length < 3 && environment && <span className="text-text-muted">{environment}</span>}
           {loaders.length === 1 && project.categories?.[0] && <span className="text-text-muted">{project.categories[0]}</span>}
         </div>

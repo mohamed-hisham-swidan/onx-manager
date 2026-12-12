@@ -641,7 +641,9 @@ class TestLifecycleLocksAndHandlers:
                 DeleteServerCommand(server_id="srv-del-exp")
             )
         assert d_res.success is True
-        mock_upnp.delete_mapping.assert_awaited_once_with(25565, protocol="TCP")
+        mock_upnp.delete_mapping.assert_awaited_once_with(
+            25565, protocol="TCP", owner="onx-route-tgt-d1", internal_port=25565
+        )
 
         await _seed_runtime_server("srv-del-prov", status=ServerStatus.PROVISIONING)
         task = asyncio.create_task(asyncio.sleep(60))

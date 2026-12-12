@@ -83,8 +83,8 @@ export const FilesToolbar: React.FC<FilesToolbarProps> = ({
     <div
       className={
         embedded
-          ? "flex flex-col gap-2.5 shrink-0 border-b border-border-subtle bg-surface-card p-3"
-          : "flex flex-col gap-3 rounded-xl border border-border-subtle bg-surface-card p-4 shadow-xs"
+          ? "flex flex-col gap-2 shrink-0 border-b border-border-subtle bg-surface-card p-3"
+          : "flex flex-col gap-3 rounded-xl border border-border-subtle bg-surface-card p-3 shadow-xs"
       }
     >
       {/* Row 1: Breadcrumbs + Copy Path + Item Count */}

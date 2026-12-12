@@ -578,7 +578,7 @@ export function DeployLiveModal({
           />
           <span className="text-xs font-medium text-text-primary">
             {conflictMode ? (serverRunning ? "Verify startup after restarting" : "Start the server and verify startup") : "Boot check"}
-            <span className="mt-0.5 block font-normal text-text-secondary">Restore the previous files if the server fails to start cleanly.</span>
+            <span className="mt-0.5 block font-normal text-text-secondary">Boot check starts the server and restores the previous files if startup fails.</span>
           </span>
         </label>
         )}

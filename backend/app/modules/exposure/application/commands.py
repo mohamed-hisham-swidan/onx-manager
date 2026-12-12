@@ -807,7 +807,11 @@ async def _disable_server_route(
             except Exception:
                 detached = False
         if detached:
+            # DNS ingress remains configured when the local connector stops.
+            address = target.public_address
             target.mark_disabled()
+            if exposure.method == ExposureMethod.CLOUDFLARE_TCP and address:
+                target.set_public_address(address)
         else:
             logger.warning(
                 "Exposure teardown pending for %s:%s target %s", server_id, branch_name, target.id
@@ -1098,6 +1102,7 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
             return CommandResult(success=True, data=await handler.handle(query))
         method = ExposureMethod(raw_method)
         manual_host = None
+        host = ""
         if method == ExposureMethod.PORT_FORWARD:
             if command.external_port is not None and (
                 not 1 <= command.external_port <= 65535 or command.external_port in DENY_LIST_PORTS
@@ -1109,6 +1114,18 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                 _forward_host(f"{command.subdomain_prefix.strip()}.{command.base_domain.strip()}")
             elif command.subdomain_prefix or command.base_domain:
                 raise ValidationError("Provide both a DNS prefix and base domain")
+
+        if method == ExposureMethod.CLOUDFLARE_TCP:
+            if command.cloudflare_mode == "quick":
+                raise ValidationError(
+                    "Cloudflare Quick Tunnels only support HTTP, not Minecraft TCP.",
+                    field="cloudflare_mode",
+                )
+            host = command.hostname.strip()
+            if not host and command.subdomain_prefix and command.base_domain:
+                host = f"{command.subdomain_prefix.strip()}.{command.base_domain.strip()}"
+            if host and re.fullmatch(r"[0-9.]+", _forward_host(host)):
+                raise ValidationError("A Cloudflare DNS hostname is required", field="hostname")
 
         post_commit: list[Callable[[], Awaitable[None]]] = []
 
@@ -1252,6 +1269,7 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                             t.mark_pending_start(message)
                     exposure.set_desired_state(DesiredState.ENABLED)
                     if method == ExposureMethod.CLOUDFLARE_TCP:
+                        _validate_tcp_targets(exposure, host, command.cloudflare_token.strip())
                         if command.cloudflare_token.strip():
                             ciphertext = _panel_encryption().encrypt(
                                 command.cloudflare_token.strip().encode("utf-8")
@@ -1259,13 +1277,7 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                             exposure.set_cloudflare_credentials(
                                 exposure.cloudflare_tunnel_id or "", ciphertext
                             )
-                        host_d = command.hostname.strip()
-                        if not host_d and sub_prefix_d and base_dom_d:
-                            host_d = f"{sub_prefix_d}.{base_dom_d}"
-                        if host_d:
-                            for t in exposure.targets:
-                                if not t.public_address:
-                                    t.set_public_address(host_d)
+
                     _fold_aggregate(exposure)
                     await repo.save(exposure)
                     agent_d = await agent_repo.get()
@@ -1447,12 +1459,7 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
         command: SetServerExposureCommand | EnableServerExposureCommand,
         post_commit: list[Callable[[], Awaitable[None]]],
     ) -> None:
-        for target in exposure.targets:
-            if target.protocol == TargetProtocol.UDP:
-                raise MethodProtocolIncompatibleError(
-                    "Cloudflare TCP exposure does not support UDP targets (Bedrock / Voice Chat). "
-                    "Use playit.gg or Port Forwarding instead."
-                )
+
 
         token = command.cloudflare_token.strip()
         hostname = command.hostname.strip()
@@ -1469,15 +1476,21 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
             exposure.server_id, branch_name=exposure.branch_name
         )
 
-        # Case 0: Block Cloudflare Quick Tunnel (trycloudflare.com) on raw TCP Minecraft servers
-        if getattr(command, "cloudflare_mode", None) == "quick":
-            raise ValidationError(
-                "Cloudflare Quick Tunnels (trycloudflare.com) only support HTTP/Web "
-                "services and cannot proxy raw TCP Minecraft servers. Use Playit.gg "
-                "or a Named Cloudflare TCP Tunnel instead.",
-                field="cloudflare_mode",
+        if (
+            exposure.has_cloudflare_credentials
+            and exposure.aggregate_status in {ExposureStatus.ACTIVE, ExposureStatus.STARTING}
+            and supervisor.is_running
+            and hostname
+            and any(
+                t.service_type == ServiceType.JAVA and t.public_address == hostname.lower()
+                for t in exposure.targets
             )
-
+            and not _looks_like_tunnel_token(token)
+        ):
+            # Replaying setup is not rotation. Never store the provisioning key
+            # as the connector credential of an already configured route.
+            return
+        _validate_tcp_targets(exposure, hostname, token)
         # Case 1: Token provided
         if token:
             # Subcase 1a: Tunnel already exists -> Token Rotation
@@ -1509,7 +1522,6 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
 
             for target in exposure.targets:
                 target.mark_starting()
-                target.set_public_address(target.public_address or hostname)
 
             async def _run_fresh_cloudflare(tok=token, host=hostname):
                 client = CloudflareClient(tok)
@@ -1523,11 +1535,9 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
 
                 try:
                     tunnel_name = f"{IDENTITY.temp_prefix_new}srv-{exposure.server_id[:8]}"
-                    provisioned = await client.create_named_tunnel(name=tunnel_name)
-                    await client.configure_ingress(provisioned.tunnel_id, ingress_rules)
-                    for target in exposure.targets:
-                        target_host = target.public_address or host
-                        await client.create_cname(target_host, provisioned.tunnel_id)
+                    if exposure.branch_name != "main":
+                        tunnel_name += f"-{exposure.targets[0].id}"
+                    provisioned = await _provision_named_tunnel(client, tunnel_name, ingress_rules)
                 except CloudflareAuthError as exc:
                     for target in exposure.targets:
                         target.mark_reclaim_required(code="RECLAIM_REQUIRED", message=str(exc))
@@ -2577,6 +2587,69 @@ def _restore_loopback_panel_bind() -> None:
         update_settings_store({"panel_bind_host": "127.0.0.1"})
 
 
+def _validate_tcp_targets(
+    exposure: ServerExposure, hostname: str, token: str
+) -> None:
+    """Validate before either persisting a deferred request or starting a tunnel."""
+    if any(t.protocol == TargetProtocol.UDP for t in exposure.targets):
+        raise MethodProtocolIncompatibleError(
+            "Cloudflare TCP exposure does not support UDP targets (Bedrock / Voice Chat). "
+            "Use playit.gg or Port Forwarding instead."
+        )
+    if not token and not exposure.cloudflare_token_ciphertext:
+        raise ValidationError(
+            "Cloudflare API token is required for Cloudflare TCP exposure", field="cloudflare_token"
+        )
+    if token and exposure.cloudflare_tunnel_id and not _looks_like_tunnel_token(token):
+        raise ValidationError("Use a tunnel connector token for rotation", field="cloudflare_token")
+    java = next((t for t in exposure.targets if t.service_type == ServiceType.JAVA), None)
+    current = java.public_address if java else None
+    if not hostname and not (exposure.cloudflare_tunnel_id and current):
+        raise ValidationError("Hostname is required for Cloudflare TCP exposure", field="hostname")
+    if (
+        exposure.cloudflare_tunnel_id and current and hostname
+        and current.lower() != hostname.lower()
+    ):
+        raise ValidationError(
+            "Reconfigure the Cloudflare route before changing its hostname", field="hostname"
+        )
+    seen: set[str] = set()
+    for target in exposure.targets:
+        address = hostname if target is java and hostname else target.public_address
+        if not address:
+            raise ValidationError("Each Cloudflare TCP service needs its own DNS hostname")
+        address = _forward_host(address)
+        if re.fullmatch(r"[0-9.]+", address) or address in seen:
+            raise ValidationError("Each Cloudflare TCP service needs a distinct DNS hostname")
+        seen.add(address)
+        target.set_public_address(address)
+
+async def _provision_named_tunnel(
+    client: CloudflareClient, name: str, ingress: list[dict[str, str]]
+):
+    provisioned = await client.create_named_tunnel(name=name)
+    created: list[tuple[str, str]] = []
+    try:
+        await client.configure_ingress(provisioned.tunnel_id, ingress)
+        for rule in ingress:
+            if host := rule.get("hostname"):
+                record = await client.create_cname(host, provisioned.tunnel_id)
+                created.append((host, record))
+    except (CloudflareAuthError, CloudflareApiError, asyncio.CancelledError):
+        # Never remove a pre-existing record on a DNS collision.
+        for host, record in reversed(created):
+            try:
+                await client.delete_cname(host, record)
+            except (CloudflareAuthError, CloudflareApiError):
+                logger.warning("Cloudflare could not remove the newly created DNS record")
+        try:
+            await client.delete_tunnel(provisioned.tunnel_id)
+        except (CloudflareAuthError, CloudflareApiError):
+            logger.warning("Cloudflare could not remove the unconfigured tunnel")
+        raise
+    return provisioned
+
+
 def _looks_like_tunnel_token(token: str) -> bool:
     """Return True if *token* matches a Cloudflare Tunnel connector JWT (eyJ...)."""
     clean = token.strip()
@@ -2969,17 +3042,12 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
         async def _run_panel_cf(tok=raw_token, host=hostname, ing=ingress):
             client = CloudflareClient(tok)
             try:
-                provisioned = await client.create_named_tunnel(
-                    name=f"{IDENTITY.temp_prefix_new}panel-{host}"
+                provisioned = await _provision_named_tunnel(
+                    client,
+                    f"{IDENTITY.temp_prefix_new}panel-{host}",
+
+                    [{"hostname": host, "service": ing}, {"service": "http_status:404"}],
                 )
-                await client.configure_ingress(
-                    provisioned.tunnel_id,
-                    [
-                        {"hostname": host, "service": ing},
-                        {"service": "http_status:404"},
-                    ],
-                )
-                await client.create_cname(host, provisioned.tunnel_id)
             except CloudflareAuthError as exc:
                 panel.set_status(ExposureStatus.RECLAIM_REQUIRED)
                 panel.set_public_address(None)

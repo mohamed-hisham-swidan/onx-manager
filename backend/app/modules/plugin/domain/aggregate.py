@@ -284,7 +284,7 @@ class Plugin(AggregateRoot):
             PluginInstalledEvent(
                 plugin_id=str(plugin_id),
                 server_id=str(server_id),
-                version=str(version),
+                version=plugin.display_version,
                 name=str(name),
                 filename=filename,
             ),

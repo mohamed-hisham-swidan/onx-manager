@@ -81,16 +81,16 @@ describe("ServerActivityPage", () => {
     expect(screen.getByText("usr-admin")).toBeInTheDocument();
   });
 
-  it("filters activity logs when clicking category filter buttons", async () => {
+  it("filters activity logs when selecting a category", async () => {
     renderPage();
 
     await waitFor(() => {
       expect(screen.getByText("Change History")).toBeInTheDocument();
     });
 
-    // Click on "Crashes" category
-    const crashBtn = screen.getByText("Crashes");
-    fireEvent.click(crashBtn);
+    fireEvent.change(screen.getByRole("combobox", { name: "Filter by event" }), {
+      target: { value: "server.crashed" },
+    });
 
     await waitFor(() => {
       expect(mockApi.getServerActivity).toHaveBeenCalledWith(

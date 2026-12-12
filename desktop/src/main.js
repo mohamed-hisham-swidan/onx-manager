@@ -23,6 +23,7 @@ const {
   getRemotePartitionName,
   loadStore,
   normalizeAppearance,
+  normalizePanelUrl,
   removeRemote,
   setActiveTarget,
   setAppearance,
@@ -699,6 +700,12 @@ async function stopLocalPanel() {
 }
 
 async function connectRemote({ id, name, url }) {
+  if (id) {
+    const saved = loadStore(getStorePath()).remotes.find((entry) => entry.id === id);
+    if (!saved || saved.url !== normalizePanelUrl(url)) {
+      throw new Error("Use Add Remote Panel for a different address.");
+    }
+  }
   const result = await coordinator.connectRemote(
     { id, name, url },
     {
@@ -732,7 +739,6 @@ async function restartLocalBackend() {
 }
 
 async function deleteRemoteProfile(profileId) {
-  const updated = removeRemote(getStorePath(), profileId);
   try {
     const partitionName = getRemotePartitionName(String(profileId));
     const ses = session.fromPartition(partitionName);
@@ -741,8 +747,9 @@ async function deleteRemoteProfile(profileId) {
     await ses.clearAuthCache();
     await ses.clearCache();
   } catch {
-    // Best-effort local storage eviction
+    throw new Error("Could not clear the saved panel session. Close the panel and try again.");
   }
+  const updated = removeRemote(getStorePath(), profileId);
   const current = coordinator.getActiveTarget();
   if (current.mode === "remote" && current.profileId === profileId && panelWindow) {
     destroyWindowQuietly(panelWindow);
