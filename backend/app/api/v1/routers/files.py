@@ -1645,7 +1645,21 @@ def _import_class_b_files(live_root: Path, worktree_root: Path, rel_paths: list[
             continue
         try:
             dest_path.parent.mkdir(parents=True, exist_ok=True)
-            dest_path.write_bytes(data)
+        except OSError:
+            continue
+        try:
+            dest_fd = os.open(
+                dest_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o644,
+            )
+        except FileExistsError:
+            continue
+        except OSError:
+            continue
+        try:
+            with os.fdopen(dest_fd, "wb") as dest_file:
+                dest_file.write(data)
         except OSError:
             continue
         imported += 1

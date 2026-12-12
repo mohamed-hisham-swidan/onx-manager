@@ -199,6 +199,17 @@ export function useServerFilesController() {
     }
   }
 
+  const [prevScopeKey, setPrevScopeKey] = useState(`${serverId ?? ""}::${activeBranch ?? ""}`);
+  const currentScopeKey = `${serverId ?? ""}::${activeBranch ?? ""}`;
+  if (currentScopeKey !== prevScopeKey) {
+    setPrevScopeKey(currentScopeKey);
+    // A highlight jump landing on this branch/path owns the page; resetting
+    // here would clobber it when the highlight block below runs.
+    if (!highlightParam) {
+      setCurrentPage(1);
+    }
+  }
+
   const previousScopeRef = useRef(`${serverId ?? ""}::${activeBranch ?? ""}`);
   useEffect(() => {
     const scopeKey = `${serverId ?? ""}::${activeBranch ?? ""}`;
@@ -217,7 +228,6 @@ export function useServerFilesController() {
     setShowNewFile(false);
     setShowNewFolder(false);
     setShowCommitDialog(false);
-    setCurrentPage(1);
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
       next.delete("file");

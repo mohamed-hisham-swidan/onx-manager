@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, waitFor, within, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Routes, Route, useLocation } from "react-router-dom";
+import { MemoryRouter, Routes, Route, useLocation, useNavigate } from "react-router-dom";
+import { queryKeys } from "@/services/queryClient";
 import { useEffect } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerFilesPage } from "./ServerFilesPage";
@@ -1123,6 +1124,75 @@ describe("ServerFilesPage", () => {
     await waitFor(() => {
       expect(capturedSearch).not.toContain("highlight=");
       expect(capturedSearch).toContain("path=mods");
+    });
+  });
+
+  it("keeps the highlight pagination jump when a branch switch lands on a cached listing", async () => {
+    currentFileList = [
+      ...Array.from({ length: 55 }, (_, i) => ({
+        name: `a-mod-${String(i).padStart(2, "0")}.jar`,
+        path: `mods/a-mod-${String(i).padStart(2, "0")}.jar`,
+        is_dir: false,
+        size: 100,
+        modified_at: new Date(Date.now() - 60_000).toISOString(),
+        editable: false,
+      })),
+      {
+        name: "z-mod.jar",
+        path: "mods/z-mod.jar",
+        is_dir: false,
+        size: 100,
+        modified_at: new Date(Date.now() - 60_000).toISOString(),
+        editable: false,
+      },
+    ];
+    let capturedSearch = "";
+    function BranchSwitchProbe() {
+      const navigate = useNavigate();
+      const { search } = useLocation();
+      useEffect(() => {
+        capturedSearch = search;
+      }, [search]);
+      return (
+        <button
+          type="button"
+          onClick={() =>
+            navigate("/servers/srv-1/files?path=mods&branch=dev&highlight=z-mod.jar")
+          }
+        >
+          switch-branch-reveal
+        </button>
+      );
+    }
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    qc.setQueryData(["auth", "me"], filesUser);
+    qc.setQueryData(queryKeys.files.list("srv-1", "mods", "dev"), [...currentFileList]);
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-1/files?path=mods"]}>
+          <BranchSwitchProbe />
+          <ServerBranchContext.Provider
+            value={{ branch: "main", setBranch: vi.fn(), gitBacked: true, serverMode: "advanced" }}
+          >
+            <Routes>
+              <Route path="/servers/:serverId/files" element={<ServerFilesPage />} />
+            </Routes>
+          </ServerBranchContext.Provider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("a-mod-00.jar")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "switch-branch-reveal" }));
+
+    const row = await screen.findByRole("row", { name: /z-mod\.jar/ });
+    expect(row).toHaveAttribute("data-highlighted", "true");
+    expect(screen.queryByText("a-mod-00.jar")).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(capturedSearch).not.toContain("highlight=");
+      expect(capturedSearch).toContain("branch=dev");
     });
   });
 });
