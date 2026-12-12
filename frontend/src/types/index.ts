@@ -677,14 +677,24 @@ export interface PanelExposureUpdateRequest {
   external_port?: number | null;
 }
 
+export interface ConnectivityStatus {
+  online: boolean;
+  checked_at: string;
+  latency_ms: number | null;
+}
+
 export interface AgentStatusResponse {
   claimed: boolean;
   process_status: string;
   desired_agent_running: boolean;
   last_health_at: string | null;
   claim_active: boolean;
+  claim_code?: string | null;
+  claim_url?: string | null;
   claim_expires_at: string | null;
 }
+
+export type ClaimAction = "authorize" | "restart" | "force";
 
 export interface ClaimResponse {
   claim_code: string;

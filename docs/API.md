@@ -575,8 +575,8 @@ Defined in `backend/app/api/v1/routers/exposure.py`.
 
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
-| `GET` | `/api/v1/exposure/agent` | `exposure.credentials.manage` | — | `200 dict` | Global Playit.gg / tunnel agent status |
-| `POST` | `/api/v1/exposure/agent/claim` | `owner` | `dict` | `200 dict` | Claim Playit.gg agent |
+| `GET` | `/api/v1/exposure/agent` | `exposure.credentials.manage` | — | `200 dict` | Host status; `claim_code` and `claim_url` are available only during an active claim. |
+| `POST` | `/api/v1/exposure/agent/claim` | `owner` | — | `201 dict` | Use `?restart=true` to replace an active claim. If cleanup fails, retry or remove tunnels manually. `?force=true` skips cleanup and may leave public tunnels on the account. |
 | `POST` | `/api/v1/exposure/agent/reset` | `owner` | — | `200 dict` | Reset Playit.gg agent state |
 | `POST` | `/api/v1/exposure/agent/reconcile` | `exposure.credentials.manage` | — | `200 dict` | Reconcile agent runtime |
 | `POST` | `/api/v1/exposure/stop-all` | `owner` | — | `200 dict` | Stop all active exposure tunnels |
@@ -796,6 +796,7 @@ Defined directly on `FastAPI` in `backend/app/main.py`:
 | Method | Path | Auth / Visibility | Response | Notes |
 |---|---|---|---|---|
 | `GET` | `/health` | Public | `200 dict` | Liveness: `{"status":"ok","version":"0.1.0","database":"connected","uptime_seconds":142}` (example uptime) |
+| `GET` | `/api/v1/system/connectivity` | Authenticated | `200 dict` | Host internet check: `online`, ISO `checked_at`, `latency_ms` (null offline). Cached 45 seconds; `?refresh=true` rechecks. Set `ONX_CONNECTIVITY_DISABLED=1` to suppress outbound checks and report offline. |
 | `GET` | `/metrics` | Local profile: direct loopback or authenticated admin/Owner | `200 text/plain` | Prometheus metrics; not exposed on VPS |
 | `GET` | `/.well-known/jwks.json` | Public | `200 dict` | JWKS for RS256 public keys |
 | `GET` | `/docs` | Public contract; runtime gate below | `200 text/html` | Swagger UI |

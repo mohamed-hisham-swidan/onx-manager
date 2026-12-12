@@ -2,17 +2,19 @@ import asyncio
 import contextlib
 import datetime
 import logging
+import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 from fastapi import Depends, FastAPI
 from fastapi.encoders import ENCODERS_BY_TYPE
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.deps import init_buses, init_storage, require_admin_or_owner
+from app.api.deps import get_current_user, init_buses, init_storage, require_admin_or_owner
 from app.api.errors import register_error_handlers
 from app.api.v1.middleware.audit import AuditMiddleware
 from app.api.v1.middleware.auth import AuthMiddleware
@@ -684,6 +686,19 @@ async def lifespan(_app: FastAPI):
     await database.close()
 
 
+async def _probe_internet() -> bool:
+    if os.getenv("ONX_CONNECTIVITY_DISABLED") == "1":
+        return False
+    try:
+        async with (
+            aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2), trust_env=True) as client,
+            client.head("https://www.gstatic.com/generate_204") as response,
+        ):
+            return response.status == 204
+    except (aiohttp.ClientError, TimeoutError, OSError):
+        return False
+
+
 def create_app(static_dir: str | Path | None = None) -> FastAPI:
     app = FastAPI(
         title="ONX Manager",
@@ -755,6 +770,30 @@ def create_app(static_dir: str | Path | None = None) -> FastAPI:
     @app.get("/.well-known/jwks.json")
     async def jwks_endpoint():
         return get_jwks()
+
+    connectivity_lock = asyncio.Lock()
+    last_check = 0.0
+    connectivity: dict | None = None
+
+    @app.get("/api/v1/system/connectivity")
+    async def internet_status(
+        refresh: bool = False,
+        _: dict = Depends(get_current_user),  # noqa: B008
+    ) -> dict:
+        nonlocal connectivity, last_check
+        requested = time.monotonic()
+        async with connectivity_lock:
+            now = time.monotonic()
+            expired = now - last_check >= 45
+            if connectivity is None or expired or (refresh and requested > last_check):
+                online = await _probe_internet()
+                last_check = time.monotonic()
+                connectivity = {
+                    "online": online,
+                    "checked_at": datetime.datetime.now(datetime.UTC).isoformat(),
+                    "latency_ms": round((last_check - now) * 1000) if online else None,
+                }
+            return connectivity
 
     @app.get("/health")
     async def health_check():

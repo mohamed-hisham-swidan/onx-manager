@@ -38,6 +38,17 @@ describe("PlayitClaimCard Component", () => {
     expect(onGenerateClaim).toHaveBeenCalledTimes(1);
   });
 
+  it("offers explicit force only after failed cleanup", () => {
+    const onGenerateClaim = vi.fn();
+    const props = { claimed: true, claimActive: false, onGenerateClaim };
+    const { rerender } = render(<PlayitClaimCard {...props} />);
+    expect(screen.queryByText("Force Re-Authorize")).toBeNull();
+    rerender(<PlayitClaimCard {...props} cleanupError="PlayIt timed out." />);
+    expect(screen.getByRole("alert")).toHaveTextContent("PlayIt timed out.");
+    fireEvent.click(screen.getByRole("button", { name: "Force Re-Authorize" }));
+    expect(onGenerateClaim).toHaveBeenCalledWith("force");
+  });
+
   it("T-74-14: renders active claim code and direct url link", () => {
     const expiresAt = new Date(Date.now() + 300 * 1000).toISOString();
     render(
@@ -52,6 +63,9 @@ describe("PlayitClaimCard Component", () => {
     );
 
     expect(screen.getByText("ABC123")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Dashboard/i })).toHaveAttribute(
+      "href", "https://playit.gg/account/tunnels"
+    );
     expect(screen.getByRole("link", { name: /Open playit.gg Authorization Page/i })).toHaveAttribute(
       "href",
       "https://playit.gg/claim/ABC123"
@@ -217,5 +231,6 @@ describe("PlayitClaimCard Component", () => {
     expect(restartBtnActive).toBeInTheDocument();
     fireEvent.click(restartBtnActive);
     expect(onGenerateClaim).toHaveBeenCalledTimes(2);
+    expect(onGenerateClaim).toHaveBeenLastCalledWith("restart");
   });
 });

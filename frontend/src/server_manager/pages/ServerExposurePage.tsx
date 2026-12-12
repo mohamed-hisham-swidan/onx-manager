@@ -19,7 +19,7 @@ import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import type {
   ExposureMethodType,
   ReachabilityProbeResult,
-  ClaimResponse,
+  ClaimAction,
 } from "@/types";
 
 export function ServerExposurePage() {
@@ -43,7 +43,7 @@ export function ServerExposurePage() {
   const [isConfirmDisableOpen, setIsConfirmDisableOpen] = useState(false);
   const [isGeneratingClaim, setIsGeneratingClaim] = useState(false);
   const [isResettingAgent, setIsResettingAgent] = useState(false);
-  const [claimData, setClaimData] = useState<ClaimResponse | null>(null);
+  const [cleanupError, setCleanupError] = useState("");
   const [isProbingReachability, setIsProbingReachability] = useState(false);
   const [probeSnapshot, setProbeSnapshot] = useState<{
     routeKey: string;
@@ -60,7 +60,7 @@ export function ServerExposurePage() {
     setPrevScopeKey(scopeKey);
     setIsProbingReachability(false);
     setProbeSnapshot(null);
-    setClaimData(null);
+    setCleanupError("");
     setIsConfirmDisableOpen(false);
     setIsMethodDirty(false);
   }
@@ -88,7 +88,7 @@ export function ServerExposurePage() {
     deleteTargetAsync,
     isDeletingTarget,
   } = useServerExposure(serverId ?? "", activeBranch, {
-    isPlayitSelected: draftMethod === "playit" || Boolean(claimData),
+    isPlayitSelected: draftMethod === "playit",
   });
 
   const disableButtonRef = useRef<HTMLButtonElement>(null);
@@ -104,9 +104,6 @@ export function ServerExposurePage() {
       exposure.desired_state === "DISABLED" ? "none" : exposure.method;
     setDraftMethod(effectiveMethod);
   });
-  if (agent?.claimed && claimData) {
-    setClaimData(null);
-  }
   const javaRoute = exposure?.targets.find(
     (target) => target.service_type === "java" && target.protocol === "tcp",
   );
@@ -144,16 +141,16 @@ export function ServerExposurePage() {
     }
   };
 
-  const handleGenerateClaim = async (): Promise<ClaimResponse | void> => {
+  const handleGenerateClaim = async (action: ClaimAction) => {
     try {
       setIsGeneratingClaim(true);
-      const res = await api.generateClaim();
-      setClaimData(res);
+      setCleanupError("");
+      await api.generateClaim(action);
       await Promise.all([refetch(), refetchAgent?.()]);
       toast("success", "Claim Link Generated", "Authorize with playit.gg to complete setup.");
-      return res;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to generate claim link";
+      if (err instanceof ApiError && err.code === "CONFLICT") setCleanupError(msg);
       toast("error", "Claim Generation Failed", msg);
     } finally {
       setIsGeneratingClaim(false);
@@ -828,7 +825,7 @@ export function ServerExposurePage() {
         onSaveExposure={handleSaveExposure}
         onGenerateClaim={handleGenerateClaim}
         onResetAgent={handleResetAgent}
-        claimData={claimData}
+        cleanupError={cleanupError}
         isUpdating={isSettingExposure || isSettingExposureState}
         isGeneratingClaim={isGeneratingClaim}
         isResettingAgent={isResettingAgent}

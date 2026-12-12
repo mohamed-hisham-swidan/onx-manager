@@ -323,6 +323,7 @@ route_permissions:
   "GET /redoc": {permission: null, status: not-applicable-public}
   "GET /.well-known/jwks.json": {permission: null, status: not-applicable-public}
   "GET /health": {permission: null, status: not-applicable-public}
+  "GET /api/v1/system/connectivity": {permission: null, status: missing, note: "authenticated host internet status"}
   "GET /metrics": {permission: "admin:full", status: enforced, note: "Prometheus scrape endpoint; Admin or Owner only, no anonymous loopback bypass"}
   "GET /api/v1/servers/available-port": {permission: "server:create", status: enforced, note: "admin/owner port lookup for server creation"}
   "GET /api/v1/software": {permission: null, status: not-applicable-public, note: "static software metadata; auth-only is sufficient"}

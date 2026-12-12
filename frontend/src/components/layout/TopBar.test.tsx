@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { act, render, screen, fireEvent } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { TopBar } from "./TopBar";
+import { createAuthenticatedApi } from "@/services/api";
 import { useAuthStore } from "@/stores/authStore";
 import { useUIStore } from "@/stores/uiStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
@@ -44,6 +45,27 @@ describe("TopBar", () => {
       accent: "theme",
     });
     useOperationStore.getState().reset();
+  });
+
+  it("rechecks offline host status and responds to browser connectivity", async () => {
+    useAuthStore.setState({ isAuthenticated: true });
+    const checked_at = new Date().toISOString();
+    const check = vi.spyOn(createAuthenticatedApi(), "connectivity")
+      .mockResolvedValueOnce({ online: false, checked_at, latency_ms: null })
+      .mockResolvedValue({ online: true, checked_at, latency_ms: 42 });
+    try {
+      renderTopBar();
+      fireEvent.click(await screen.findByRole("button", { name: /Internet: Offline/ }));
+      expect(check).toHaveBeenLastCalledWith(true);
+      expect(await screen.findByTitle(/Internet: Online \(42 ms\)/)).toBeInTheDocument();
+      fireEvent(window, new Event("offline"));
+      expect(screen.getByText("Offline")).toBeInTheDocument();
+      fireEvent(window, new Event("online"));
+      expect(await screen.findByText("Online")).toBeInTheDocument();
+      expect(check).toHaveBeenCalledTimes(3);
+    } finally {
+      check.mockRestore();
+    }
   });
 
   it("renders app title", () => {

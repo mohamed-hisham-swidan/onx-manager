@@ -58,6 +58,32 @@ from app.modules.versioning.infrastructure.resource_probe import ResourcePreflig
 from tests.conftest import _ORIGINAL_OS_KILL
 from tests.helpers import BACKEND_DIR, open_test_client, seed_owner_header
 
+
+async def test_connectivity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.main import _probe_internet
+
+    monkeypatch.setenv("ONX_CONNECTIVITY_DISABLED", "1")
+    with patch("app.main.aiohttp.ClientSession") as session:
+        assert not await _probe_internet()
+        session.assert_not_called()
+
+    headers = await seed_owner_header("owner-1")
+    path = "/api/v1/system/connectivity"
+    async with open_test_client() as client:
+        with patch("app.main._probe_internet", side_effect=[True, False]) as probe:
+            first = (await client.get(path, headers=headers)).json()
+            assert first["online"] is True
+            assert first["latency_ms"] >= 0
+            assert datetime.fromisoformat(first["checked_at"]).tzinfo is not None
+            assert (await client.get(path, headers=headers)).json() == first
+            probe.assert_awaited_once()
+            refreshed = (await client.get(f"{path}?refresh=true", headers=headers)).json()
+            assert refreshed["online"] is False
+            assert refreshed["latency_ms"] is None
+            assert (await client.get(path, headers=headers)).json() == refreshed
+            assert probe.await_count == 2
+
+
 # ── ResourceBudgetService, admission, and Docker resource caps ──────────────
 
 

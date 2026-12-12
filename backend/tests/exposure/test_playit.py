@@ -658,6 +658,53 @@ class TestPlayitApiClient:
         assert merged_b.local_port == 25566
         assert merged_b.disabled_reason == "over-port-limit"
 
+    @pytest.mark.parametrize("status", [401, 403, 200])
+    async def test_rejected_credentials_allow_new_claim(self, status: int) -> None:
+        await _seed_claimed_agent()
+        response = self._mock_http(status, {"status": "fail", "data": "Unauthorized"})
+        with (
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.get_http_client",
+                return_value=response,
+            ),
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+        ):
+            result = await GenerateClaimHandler(EventBus()).handle(
+                GenerateClaimCommand(claim_code="abc123def4")
+            )
+            assert result.data["claim_code"] == "abc123def4"
+            response.request.assert_called_once()
+
+    async def test_reclaim_status_skips_unusable_credentials(self) -> None:
+        await _seed_claimed_agent()
+        get_playit_supervisor()._set_status(ExposureStatus.RECLAIM_REQUIRED)
+        with (
+            patch.object(PlayitApiClient, "get_rundata") as inventory,
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+        ):
+            result = await GenerateClaimHandler(EventBus()).handle(
+                GenerateClaimCommand(claim_code="abc123def4")
+            )
+            inventory.assert_not_awaited()
+            assert result.data["claim_url"] == "https://playit.gg/claim/abc123def4"
+
+    async def test_network_failure_requires_explicit_force(self) -> None:
+        from app.core.exceptions import ConflictError
+
+        await _seed_claimed_agent()
+        handler = GenerateClaimHandler(EventBus())
+        with (
+            patch.object(PlayitApiClient, "get_rundata", side_effect=TimeoutError) as inventory,
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+        ):
+            with pytest.raises(ConflictError, match="timed out"):
+                await handler.handle(GenerateClaimCommand(restart=True))
+            async with UnitOfWork() as uow:
+                assert (await SQLHostAgentRepository(uow.session).get()).is_claimed
+            result = await handler.handle(GenerateClaimCommand(force=True, claim_code="abc123def4"))
+            assert result.data["claim_code"] == "abc123def4"
+            inventory.assert_awaited_once()
+
     async def test_error_mapping_allocation_full_auth_and_rate_limit(self) -> None:
         over_limit = self._mock_http(
             400,
@@ -1180,7 +1227,7 @@ class TestServerPlayitCommands:
             assert r1.success and r2.success and p_res.success
             assert mock_exec.call_count == 1
             assert "127.0.0.1:25565" in r1.data["targets"][0]["setup_instructions"]
-            assert r1.data["targets"][0]["dashboard_url"] == "https://playit.gg/manage"
+            assert r1.data["targets"][0]["dashboard_url"] == "https://playit.gg/account/tunnels"
 
             # Disabling srv-1 and panel keeps agent running while srv-2 is active.
             await dis.handle(DisableServerExposureCommand(server_id="srv-1"))

@@ -15,7 +15,7 @@ import type {
   ExposureMethodType,
   ServerExposureResponse,
   AgentStatusResponse,
-  ClaimResponse,
+  ClaimAction,
 } from "@/types";
 
 const EXPOSURE_METHODS: ReadonlyArray<ExposureMethodCardItem> = [
@@ -71,9 +71,9 @@ export interface ServerExposureMethodSelectorProps {
     external_port?: number | null;
     acknowledged_warning?: boolean;
   }) => Promise<void> | void;
-  onGenerateClaim: () => Promise<ClaimResponse | void>;
+  onGenerateClaim: (action: ClaimAction) => Promise<void>;
   onResetAgent: () => Promise<void>;
-  claimData: ClaimResponse | null;
+  cleanupError?: string;
   isUpdating?: boolean;
   isGeneratingClaim?: boolean;
   isResettingAgent?: boolean;
@@ -89,7 +89,7 @@ export function ServerExposureMethodSelector({
   onSaveExposure,
   onGenerateClaim,
   onResetAgent,
-  claimData,
+  cleanupError,
   isUpdating = false,
   isGeneratingClaim = false,
   isResettingAgent = false,
@@ -290,13 +290,12 @@ export function ServerExposureMethodSelector({
                 canManageHostAgent ? (
                   <PlayitClaimCard
                     claimed={Boolean(agent?.claimed) && !isReclaimRequired}
-                    claimActive={Boolean(agent?.claim_active || claimData?.claim_code)}
-                    claimCode={claimData?.claim_code}
-                    claimUrl={claimData?.claim_url}
-                    claimExpiresAt={claimData?.expires_at || agent?.claim_expires_at}
-                    onGenerateClaim={async () => {
-                      await onGenerateClaim();
-                    }}
+                    claimActive={Boolean(agent?.claim_active)}
+                    claimCode={agent?.claim_code}
+                    claimUrl={agent?.claim_url}
+                    claimExpiresAt={agent?.claim_expires_at}
+                    cleanupError={cleanupError}
+                    onGenerateClaim={onGenerateClaim}
                     isGenerating={isGeneratingClaim}
                     onResetAgent={onResetAgent}
                     isResetting={isResettingAgent}

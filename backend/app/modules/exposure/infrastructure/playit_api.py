@@ -124,6 +124,7 @@ class PlayitApiClient:
         # instance (empty after a success). Lets sweeps surface the real
         # provider rejection instead of swallowing the failure.
         self.last_delete_error: str = ""
+        self.last_delete_auth_failure = False
 
     def _headers(self, secret: str) -> dict[str, str]:
         return {
@@ -180,6 +181,16 @@ class PlayitApiClient:
         return "".join(ch for ch in (value or "").lower() if ch.isalnum())
 
     @classmethod
+    def _provider_error_class(cls, *fields: str) -> type[PlayitApiError]:
+        rejected = {
+            "unauthorized", "invalidcredentials", "invalidsecret", "invalidsecretkey",
+            "invalidagentkey", "reclaimrequired", "revokedsecret", "invalidagentsecret",
+        }
+        if any(cls._normalized_code(value) in rejected for value in fields):
+            return PlayitAuthError
+        return PlayitApiError
+
+    @classmethod
     def _is_tunnel_not_found(cls, exc: PlayitApiError) -> bool:
         """True only for the provider's typed tunnel-missing code.
 
@@ -227,7 +238,7 @@ class PlayitApiClient:
                 headers=headers,
                 json=json_body if json_body is not None else {},
             ) as resp:
-                if resp.status == 401:
+                if resp.status in (401, 403):
                     err_json: Any = {}
                     with contextlib.suppress(Exception):
                         err_json = await resp.json()
@@ -239,8 +250,8 @@ class PlayitApiClient:
                         err_msg = raw or "Unauthorized"
                     raise PlayitAuthError(
                         "playit.gg auth failed "
-                        f"(HTTP 401, type={err_type}, code={code}): {err_msg}",
-                        status_code=401,
+                        f"(HTTP {resp.status}, type={err_type}, code={code}): {err_msg}",
+                        status_code=resp.status,
                         provider_code=code,
                         provider_type=err_type,
                         provider_status=err_status,
@@ -286,7 +297,8 @@ class PlayitApiClient:
                             provider_status=err_status,
                         )
 
-                    raise PlayitApiError(
+                    error = self._provider_error_class(code, err_type, err_msg, err_status)
+                    raise error(
                         "playit.gg API error "
                         f"(HTTP {resp.status}, type={err_type}, code={code}): {err_msg}",
                         status_code=resp.status,
@@ -307,7 +319,8 @@ class PlayitApiClient:
                     code, err_type, err_msg, err_status = self._provider_failure_details(
                         payload, secret
                     )
-                    raise PlayitApiError(
+                    error = self._provider_error_class(code, err_type, err_msg, err_status)
+                    raise error(
                         "playit.gg API error "
                         f"(HTTP {resp.status}, status={err_status}, "
                         f"type={err_type}, code={code}): {err_msg}",
@@ -600,6 +613,7 @@ class PlayitApiClient:
         False, keeps its sanitized reason on ``last_delete_error`` (and in
         ``error_collector`` when given), and is logged at WARNING.
         """
+        self.last_delete_auth_failure = False
         try:
             await self._request(
                 "POST", "/tunnels/delete", secret, json_body={"tunnel_id": tunnel_id}
@@ -610,6 +624,7 @@ class PlayitApiClient:
             if self._is_tunnel_not_found(exc):
                 self.last_delete_error = ""
                 return True
+            self.last_delete_auth_failure = isinstance(exc, PlayitAuthError)
             reason = self._redact_secret(self._sanitized_delete_reason(exc), secret)
             self.last_delete_error = reason
             if error_collector is not None:

@@ -262,7 +262,10 @@ class TestExposureApiAndGrants:
             patch(
                 "app.modules.exposure.application.commands.generate_playit_claim_code",
                 new_callable=AsyncMock,
-                return_value=("abc123def4", "https://playit.gg/claim/abc123def4"),
+                side_effect=[
+                    ("abc123def4", "https://playit.gg/claim/abc123def4"),
+                    ("def456abc7", "https://playit.gg/claim/def456abc7"),
+                ],
             ),
             patch(
                 "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
@@ -293,9 +296,24 @@ class TestExposureApiAndGrants:
                 assert claim2.status_code == 409
                 assert claim2.json()["error_code"] == "CLAIM_ACTIVE"
 
+                supervisor = get_playit_supervisor()
+                with patch.object(supervisor, "_terminate_pid_direct") as terminate:
+                    fresh = await ac.post(
+                        "/api/v1/exposure/agent/claim?restart=true", headers=owner
+                    )
+                    assert fresh.status_code == 201
+                    terminate.assert_awaited_once_with(99999)
+                current = (await ac.get("/api/v1/exposure/agent", headers=owner)).json()
+                assert current["claim_code"] == fresh.json()["claim_code"] == "def456abc7"
+                assert current["claim_url"] == "https://playit.gg/claim/def456abc7"
+                assert supervisor.claim_code == current["claim_code"]
+                assert "secret_ciphertext" not in current
+
                 reset = await ac.post("/api/v1/exposure/agent/reset", headers=owner)
                 assert reset.status_code == 200
                 assert reset.json()["claimed"] is False
+                assert reset.json()["claim_code"] is None
+                assert reset.json()["claim_url"] is None
 
                 remove = await ac.post("/api/v1/exposure/credentials/remove", headers=owner)
                 assert remove.status_code == 200

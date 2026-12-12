@@ -48,6 +48,8 @@ import type {
   PanelExposureResponse,
   PanelExposureUpdateRequest,
   AgentStatusResponse,
+  ClaimAction,
+  ConnectivityStatus,
   ClaimResponse,
   ServerExposureResponse,
   ServerExposureUpdateRequest,
@@ -501,6 +503,11 @@ export function createApiClient(
   return {
     // Health
     health: () => request<HealthResponse>("/health", { requestKind: "poll" }),
+    connectivity: (refresh = false) =>
+      request<ConnectivityStatus>(
+        `/api/v1/system/connectivity${refresh ? "?refresh=true" : ""}`,
+        { requestKind: "poll" },
+      ),
     getHealthDashboard: (requestKind: RequestKind = "poll") =>
       request<HealthDashboardResponse>("/api/v1/health/dashboard", { requestKind }),
 
@@ -1425,10 +1432,10 @@ export function createApiClient(
       }),
     getAgentStatus: (requestKind: RequestKind = "poll") =>
       request<AgentStatusResponse>("/api/v1/exposure/agent", { requestKind }),
-    generateClaim: () =>
-      request<ClaimResponse>("/api/v1/exposure/agent/claim", {
-        method: "POST",
-      }),
+    generateClaim: (action: ClaimAction = "authorize") => {
+      const query = action === "authorize" ? "" : `?${action}=true`;
+      return request<ClaimResponse>(`/api/v1/exposure/agent/claim${query}`, { method: "POST" });
+    },
     resetAgent: () =>
       request<AgentStatusResponse>("/api/v1/exposure/agent/reset", {
         method: "POST",

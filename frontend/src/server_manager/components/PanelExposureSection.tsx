@@ -14,9 +14,9 @@ import { ConfigureCredentialsModal } from "@/components/auth/ConfigureCredential
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { Skeleton } from "@/components/Skeleton";
 import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
-import { createAuthenticatedApi } from "@/services/api";
+import { ApiError, createAuthenticatedApi } from "@/services/api";
 import { toast } from "@/stores/toastStore";
-import type { CloudflareModeType, PanelExposureMethodType } from "@/types";
+import type { ClaimAction, CloudflareModeType, PanelExposureMethodType } from "@/types";
 
 const RESERVED_PANEL_PORTS = new Set([25575, 3306, 5432, 6379, 27017, 9090, 9100]);
 const BLOCKED_PORT_KEYS = new Set(["e", "E", "+", "-", "."]);
@@ -92,7 +92,7 @@ export function PanelExposureSection() {
   const [isRotatingToken, setIsRotatingToken] = useState(false);
   const [isGeneratingClaim, setIsGeneratingClaim] = useState(false);
   const [isResettingAgent, setIsResettingAgent] = useState(false);
-  const [claimData, setClaimData] = useState<import("@/types").ClaimResponse | null>(null);
+  const [cleanupError, setCleanupError] = useState("");
   const [isCredentialsModalOpen, setIsCredentialsModalOpen] = useState(false);
   const [pendingAction, setPendingAction] = useState<(() => Promise<void> | void) | null>(null);
 
@@ -103,6 +103,7 @@ export function PanelExposureSection() {
     updateExposure,
     isUpdating,
     refetch,
+    refetchAgent,
   } = usePanelExposure(draftMethod);
 
   const { copy } = useClipboard();
@@ -132,9 +133,6 @@ export function PanelExposureSection() {
       setPortInput(String(syncedPanel.external_port));
     }
   });
-  if (agent?.claimed && claimData) {
-    setClaimData(null);
-  }
 
   const portError = validatePortInput(portInput);
   const tokenInputError = validateTunnelTokenInput(cloudflareToken);
@@ -150,33 +148,34 @@ export function PanelExposureSection() {
     }, 50);
   };
 
-  const executeGenerateClaim = async () => {
+  const executeGenerateClaim = async (action: ClaimAction) => {
     try {
       setIsGeneratingClaim(true);
-      const res = await api.generateClaim();
-      setClaimData(res);
-      await refetch();
+      setCleanupError("");
+      await api.generateClaim(action);
+      await Promise.all([refetch(), refetchAgent()]);
       toast("success", "Claim Link Generated", "Authorize with playit.gg to complete setup.");
     } catch (err: unknown) {
       if (isPasswordRequiredError(err)) {
-        setPendingAction(() => () => executeGenerateClaim());
+        setPendingAction(() => () => executeGenerateClaim(action));
         setIsCredentialsModalOpen(true);
         return;
       }
       const msg = err instanceof Error && err.message.trim() ? err.message : "Failed to generate claim link";
+      if (err instanceof ApiError && err.code === "CONFLICT") setCleanupError(msg);
       toast("error", "Claim Generation Failed", msg);
     } finally {
       setIsGeneratingClaim(false);
     }
   };
 
-  const handleGenerateClaim = async () => {
+  const handleGenerateClaim = async (action: ClaimAction) => {
     if (isLocalZeroLogin) {
-      setPendingAction(() => () => executeGenerateClaim());
+      setPendingAction(() => () => executeGenerateClaim(action));
       setIsCredentialsModalOpen(true);
       return;
     }
-    await executeGenerateClaim();
+    await executeGenerateClaim(action);
   };
 
   const handleResetAgent = async () => {
@@ -941,11 +940,12 @@ export function PanelExposureSection() {
         {draftMethod === "playit_http" && (
           <div className="space-y-4">
             <PlayitClaimCard
-              claimed={Boolean(agent?.claimed)}
-              claimActive={Boolean(!agent?.claimed && (agent?.claim_active || claimData?.claim_code))}
-              claimCode={!agent?.claimed ? claimData?.claim_code : undefined}
-              claimUrl={!agent?.claimed ? claimData?.claim_url : undefined}
-              claimExpiresAt={!agent?.claimed ? (claimData?.expires_at || agent?.claim_expires_at || undefined) : undefined}
+              claimed={Boolean(agent?.claimed) && !isReclaimRequired}
+              claimActive={Boolean(agent?.claim_active)}
+              claimCode={agent?.claim_code}
+              claimUrl={agent?.claim_url}
+              claimExpiresAt={agent?.claim_expires_at}
+              cleanupError={cleanupError}
               onGenerateClaim={handleGenerateClaim}
               isGenerating={isGeneratingClaim}
               onResetAgent={handleResetAgent}

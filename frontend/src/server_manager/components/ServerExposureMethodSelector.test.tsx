@@ -49,7 +49,6 @@ describe("ServerExposureMethodSelector modal behavior (FIX-3)", () => {
         onSaveExposure={vi.fn()}
         onGenerateClaim={vi.fn()}
         onResetAgent={vi.fn()}
-        claimData={null}
       />
     );
   }

@@ -174,6 +174,7 @@ export function usePanelExposure(draftMethod?: string) {
     refetch: panelQuery.refetch,
 
     agent: agentQuery.data,
+    refetchAgent: agentQuery.refetch,
     isLoadingAgent: agentQuery.isLoading,
 
     updateExposure: updateMutation.mutate,

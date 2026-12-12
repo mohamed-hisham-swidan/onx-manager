@@ -380,7 +380,7 @@ describe("ServerExposurePage", () => {
           status: "ACTIVE",
           error_code: null,
           error_message: null,
-          dashboard_url: "https://playit.gg/manage",
+          dashboard_url: "https://playit.gg/account/tunnels",
           setup_instructions: "Create a TCP tunnel pointing to 127.0.0.1:25565",
         },
       ],
@@ -392,7 +392,7 @@ describe("ServerExposurePage", () => {
     expect(screen.getByText(/Create a TCP tunnel pointing to 127\.0\.0\.1:25565/i)).toBeInTheDocument();
 
     const dashboardLink = screen.getByRole("link", { name: /Open Dashboard/i });
-    expect(dashboardLink).toHaveAttribute("href", "https://playit.gg/manage");
+    expect(dashboardLink).toHaveAttribute("href", "https://playit.gg/account/tunnels");
 
     // Click Paste / Enter Address to trigger manual address modal
     const setAddressBtn = screen.getByRole("button", { name: /Paste \/ Enter Address/i });

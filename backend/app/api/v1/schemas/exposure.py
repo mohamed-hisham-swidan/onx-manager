@@ -14,6 +14,8 @@ class AgentStatusResponse(BaseResponse):
     desired_agent_running: bool
     last_health_at: datetime | None = None
     claim_active: bool
+    claim_code: str | None = None
+    claim_url: str | None = None
     claim_expires_at: datetime | None = None
 
 

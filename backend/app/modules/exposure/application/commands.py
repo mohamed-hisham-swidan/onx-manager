@@ -82,6 +82,7 @@ from app.modules.exposure.infrastructure.playit_agent import (
 from app.modules.exposure.infrastructure.playit_api import (
     PlayitAllocationFullError,
     PlayitApiClient,
+    PlayitApiError,
     PlayitAuthError,
     PlayitInventoryDto,
     PlayitTunnelDto,
@@ -2141,28 +2142,51 @@ async def _snapshot_agent_secret(event_bus: EventBus | None) -> str | None:
             return None
 
 
-async def _clear_current_agent_tunnels(
-    secret_hex: str, api_client: PlayitApiClient | None = None
-) -> bool:
-    """Delete every tunnel belonging to the current agent and verify emptiness.
+async def _playit_reclaim_required() -> bool:
+    status = get_playit_supervisor().status
+    if status in (ExposureStatus.ACTIVE, ExposureStatus.RECLAIM_REQUIRED):
+        return status == ExposureStatus.RECLAIM_REQUIRED
+    async with UnitOfWork() as uow:
+        panel = await SQLPanelExposureRepository(uow.session).get()
+        exposures = await SQLServerExposureRepository(uow.session).list_playit_enabled()
+        states = {target.status for exposure in exposures for target in exposure.targets}
+        if panel.method == PanelExposureMethod.PLAYIT_HTTP:
+            states.add(panel.status)
+        return ExposureStatus.RECLAIM_REQUIRED in states and ExposureStatus.ACTIVE not in states
 
-    The host agent is dedicated to this installation, so every tunnel in
-    its inventory (allocated or pending) is removed. Returns True only
-    when a fresh inventory shows no remaining tunnels for this agent.
-    """
+
+async def _clear_current_agent_tunnels(
+    secret_hex: str, api_client: PlayitApiClient | None = None, *, reclaim: bool = False
+) -> bool:
+    """Only a new claim may replace credentials rejected by the provider."""
     client = api_client or PlayitApiClient()
+    reason = "PlayIt could not be reached."
     try:
         inventory = await _fetch_playit_inventory(client, secret_hex, include_list=True)
+        for tunnel in inventory.tunnels:
+            if tunnel.id and not await client.delete_tunnel(secret_hex, tunnel.id):
+                if client.last_delete_auth_failure:
+                    return reclaim
+                reason = client.last_delete_error or "PlayIt rejected tunnel deletion."
+                break
+        else:
+            refreshed = await _fetch_playit_inventory(client, secret_hex, include_list=True)
+            if not any(tunnel.id for tunnel in refreshed.tunnels):
+                return True
+            reason = "PlayIt still reports tunnels for this agent."
+    except PlayitAuthError:
+        return reclaim
+    except PlayitApiError as exc:
+        if exc.status_code in (401, 403):
+            return reclaim
+        reason = str(exc) or reason
+    except TimeoutError:
+        reason = "PlayIt timed out."
     except Exception:
-        return False
-    tunnel_ids = [tunnel.id for tunnel in inventory.tunnels if tunnel.id]
-    if tunnel_ids and not await _delete_playit_tunnel_ids(client, secret_hex, tunnel_ids):
-        return False
-    try:
-        refreshed = await _fetch_playit_inventory(client, secret_hex, include_list=True)
-    except Exception:
-        return False
-    return not any(tunnel.id for tunnel in refreshed.tunnels)
+        reason = "PlayIt inventory could not be verified."
+    if reclaim:
+        raise ConflictError(f"{_redact_secret_text(reason, secret_hex)} {_AGENT_CLEAR_CONFLICT}")
+    return False
 
 
 _AGENT_CLEAR_CONFLICT = (
@@ -2176,6 +2200,7 @@ class GenerateClaimCommand(Command):
     actor_id: str = ""
     claim_code: str = ""
     claim_url: str = ""
+    restart: bool = False
     force: bool = False
 
 
@@ -2186,19 +2211,23 @@ class GenerateClaimHandler(CommandHandler[GenerateClaimCommand]):
         self._event_bus = event_bus
 
     async def handle(self, command: GenerateClaimCommand) -> CommandResult:
+        async with _playit_supervisor_lock():
+            return await self._generate(command)
+
+    async def _generate(self, command: GenerateClaimCommand) -> CommandResult:
         # A new claim replaces the stored secret, so the current agent's
         # tunnels must be deleted first; otherwise they are abandoned on
         # the account with no usable secret left to remove them.
         if not command.force:
             existing_secret = await _snapshot_agent_secret(self._event_bus)
-            if existing_secret and not await _clear_current_agent_tunnels(existing_secret):
-                raise ConflictError(_AGENT_CLEAR_CONFLICT)
+            if existing_secret and not await _playit_reclaim_required():
+                await _clear_current_agent_tunnels(existing_secret, reclaim=True)
 
         async with UnitOfWork(self._event_bus) as uow:
             repo: HostAgentRepository = SQLHostAgentRepository(uow.session)
             agent = await repo.get()
 
-            if agent.has_active_claim and not command.force:
+            if agent.has_active_claim and not (command.restart or command.force):
                 raise ClaimActiveError()
 
             if command.claim_code:
@@ -2229,10 +2258,11 @@ class GenerateClaimHandler(CommandHandler[GenerateClaimCommand]):
             raise PlayitClaimGenerationError(code, message)
 
         try:
-            await _start_playit_supervisor_shared(
+            start = supervisor.restart if command.restart or command.force else supervisor.start
+            await start(
                 claim_code=claim_code,
                 on_status=_persist_playit_status,
-                on_secret=_handle_playit_claimed_secret,
+                on_secret=lambda secret: _handle_playit_claimed_secret(secret, claim_code),
                 on_reconcile=_reconcile_playit_tunnels,
             )
         except PlayitClaimGenerationError:
@@ -3869,7 +3899,7 @@ async def _persist_playit_status(status: ExposureStatus) -> None:
         logger.exception("Failed to persist playit status %s", status.value)
 
 
-async def _handle_playit_claimed_secret(secret: str) -> None:
+async def _handle_playit_claimed_secret(secret: str, expected_code: str | None = None) -> None:
     """Invoked when PlayitAgentSupervisor captures the secret key from claim exchange."""
     try:
         secret_bytes = secret.strip().encode("utf-8")
@@ -3886,6 +3916,8 @@ async def _handle_playit_claimed_secret(secret: str) -> None:
         async with UnitOfWork(event_bus) as uow:
             repo: HostAgentRepository = SQLHostAgentRepository(uow.session)
             agent = await repo.get()
+            if expected_code is not None and agent.claim_code != expected_code:
+                return
             agent.store_secret(ciphertext)
             agent.set_process_status(AgentProcessStatus.STARTING)
             await repo.save(agent)
@@ -4293,12 +4325,15 @@ async def reconcile_pending_exposure_on_start(
 
 
 def _agent_payload(agent: HostPlayitAgent) -> dict:
+    code = agent.claim_code if agent.has_active_claim else None
     return {
         "claimed": agent.is_claimed,
         "process_status": agent.process_status.value,
         "desired_agent_running": agent.desired_agent_running,
         "last_health_at": agent.last_health_at.isoformat() if agent.last_health_at else None,
-        "claim_active": agent.has_active_claim,
+        "claim_active": bool(code),
+        "claim_code": code,
+        "claim_url": f"https://playit.gg/claim/{code}" if code else None,
         "claim_expires_at": agent.claim_expires_at.isoformat() if agent.claim_expires_at else None,
     }
 
@@ -4394,7 +4429,7 @@ def _target_payload(
         and target.status in (ExposureStatus.STARTING, ExposureStatus.ACTIVE)
         and not target.public_address
     ):
-        dashboard_url = "https://playit.gg/manage"
+        dashboard_url = "https://playit.gg/account/tunnels"
         st_name = target.service_type.value.capitalize()
         proto_name = target.protocol.value.upper()
         setup_instructions = (

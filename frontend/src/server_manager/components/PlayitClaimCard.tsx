@@ -4,19 +4,22 @@ import { Icon } from "@/components/ui/Icon";
 import { SharedInstanceAgentNote } from "@/server_manager/components/exposure/ExposurePrimitives";
 import { parseServerDate } from "@/server_manager/utils/format";
 
+import type { ClaimAction } from "@/types";
+
 export interface PlayitClaimCardProps {
   /** True when the agent is already claimed and verified */
   claimed: boolean;
   /** True when a claim code exchange is currently active and awaiting user claim in playit.gg */
   claimActive: boolean;
-  /** The 6-character or token claim code from backend */
+  /** Short-lived pairing code */
   claimCode?: string | null;
   /** The full claim URL (e.g. https://playit.gg/claim/xxxx) */
   claimUrl?: string | null;
   /** Expiration timestamp ISO string */
   claimExpiresAt?: string | null;
   /** Handler to generate a new claim */
-  onGenerateClaim: () => void | Promise<void>;
+  onGenerateClaim: (action: ClaimAction) => void | Promise<void>;
+  cleanupError?: string;
   /** True while the claim creation API request is in-flight */
   isGenerating?: boolean;
   /** Optional handler to reset the host agent credentials */
@@ -38,6 +41,7 @@ export function PlayitClaimCard({
   claimUrl,
   claimExpiresAt,
   onGenerateClaim,
+  cleanupError,
   isGenerating = false,
   onResetAgent,
   isResetting = false,
@@ -97,10 +101,26 @@ export function PlayitClaimCard({
     return `${minutes.toString().padStart(2, "0")}:${seconds.toString().padStart(2, "0")}`;
   }, [remainingSeconds]);
 
+  const recovery = cleanupError && !claimActive && (
+    <div role="alert" className="space-y-2 text-xs text-status-warning">
+      <p>{cleanupError}</p>
+      <p>Forcing may leave public tunnels on your account. Remove them manually.</p>
+      <button
+        type="button"
+        disabled={isGenerating}
+        className="rounded-lg border border-status-warning-border bg-status-warning-bg px-3 py-2 font-medium"
+        onClick={() => onGenerateClaim("force")}
+      >
+        Force Re-Authorize
+      </button>
+    </div>
+  );
+
   // If already claimed
   if (claimed && !claimActive) {
     return (
       <div className="rounded-xl border border-status-success-border bg-status-success-bg p-5 space-y-3">
+        {recovery}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-status-success font-semibold text-sm">
             <Icon name="check" size={18} />
@@ -109,7 +129,7 @@ export function PlayitClaimCard({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onGenerateClaim}
+              onClick={() => onGenerateClaim("restart")}
               disabled={isGenerating || isResetting}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border-default bg-surface-card hover:bg-surface-hover text-text-secondary text-xs font-medium transition-colors shadow-xs disabled:opacity-50"
               title="Restart claiming to connect a different account or re-authorize"
@@ -215,11 +235,12 @@ export function PlayitClaimCard({
         </span>
       </div>
 
+      {recovery}
       {!claimActive ? (
         <div className="pt-2">
           <button
             type="button"
-            onClick={onGenerateClaim}
+            onClick={() => onGenerateClaim("authorize")}
             disabled={isGenerating}
             className="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-accent-primary hover:bg-accent-hover text-accent-contrast-text text-xs font-medium transition-colors disabled:opacity-50 shadow-xs"
           >
@@ -235,9 +256,9 @@ export function PlayitClaimCard({
           </div>
           <button
             type="button"
-            onClick={onGenerateClaim}
+            onClick={() => onGenerateClaim("restart")}
             disabled={isGenerating}
-            className="inline-flex items-center justify-center px-3 py-1.5 rounded-lg bg-status-danger hover:opacity-90 text-white text-xs font-medium transition-colors disabled:opacity-50 shadow-xs"
+            className="inline-flex items-center justify-center px-3 py-1.5 rounded-lg bg-status-danger hover:opacity-90 text-accent-contrast-text text-xs font-medium transition-colors disabled:opacity-50 shadow-xs"
           >
             {isGenerating ? "Generating..." : "Generate New Claim"}
           </button>
@@ -255,7 +276,7 @@ export function PlayitClaimCard({
                   className="font-mono text-base font-bold text-accent-primary tracking-wider select-all"
                   aria-label={`Claim code: ${claimCode ?? "none"}`}
                 >
-                  {claimCode || "------"}
+                  {claimCode || "Unavailable"}
                 </code>
                 {claimCode && (
                   <button
@@ -287,9 +308,9 @@ export function PlayitClaimCard({
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            {claimUrl && (
+            {(claimCode || claimUrl) && (
               <a
-                href={claimUrl}
+                href={claimCode ? `https://playit.gg/claim/${claimCode}` : claimUrl ?? undefined}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-accent-primary hover:bg-accent-hover text-accent-contrast-text text-xs font-medium transition-colors shadow-xs"
@@ -300,7 +321,7 @@ export function PlayitClaimCard({
             )}
             <button
               type="button"
-              onClick={onGenerateClaim}
+              onClick={() => onGenerateClaim("restart")}
               disabled={isGenerating}
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border-default bg-surface-card hover:bg-surface-hover text-text-secondary text-xs font-medium transition-colors shadow-xs disabled:opacity-50"
               title="Generate a new claim code and restart authorization"
@@ -309,7 +330,7 @@ export function PlayitClaimCard({
               <span>{isGenerating ? "Restarting..." : "Restart Claiming"}</span>
             </button>
             <a
-              href="https://playit.gg/manage"
+              href="https://playit.gg/account/tunnels"
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 text-xs text-text-secondary hover:text-text-primary underline underline-offset-2"

@@ -8,6 +8,8 @@ import { Icon } from "@/components/ui/Icon";
 import { BrandLogo } from "@/components/brand/BrandLogo";
 import { ConfigureCredentialsModal } from "@/components/auth/ConfigureCredentialsModal";
 import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
+import { createAuthenticatedApi } from "@/services/api";
+import type { ConnectivityStatus } from "@/types";
 import type { OperationDetail } from "@/operations/types";
 import { getOperationKindLabel } from "@/operations/hooks/useServerActiveOperation";
 
@@ -75,6 +77,71 @@ function isActiveStatus(status: string): boolean {
 
 function isFailedStatus(status: string): boolean {
   return status === "FAILED" || status === "TIMED_OUT" || status === "CANCELLED";
+}
+
+function InternetStatus() {
+  const api = useMemo(() => createAuthenticatedApi(), []);
+  const [status, setStatus] = useState<ConnectivityStatus>();
+  const [offline, setOffline] = useState(!navigator.onLine);
+  const sequence = useRef(0);
+
+  const check = useCallback(async (refresh = false) => {
+    const id = ++sequence.current;
+    try {
+      const result = await api.connectivity(refresh);
+      if (id === sequence.current) setStatus(result);
+    } catch {
+      if (id === sequence.current) setStatus(undefined);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    const disconnected = () => {
+      sequence.current++;
+      setOffline(true);
+      setStatus(undefined);
+    };
+    const connected = () => {
+      setOffline(false);
+      void check(true);
+    };
+    const poll = () => {
+      if (navigator.onLine) void check();
+    };
+    poll();
+    const timer = window.setInterval(poll, 50_000);
+    window.addEventListener("online", connected);
+    window.addEventListener("offline", disconnected);
+    return () => {
+      sequence.current++;
+      window.clearInterval(timer);
+      window.removeEventListener("online", connected);
+      window.removeEventListener("offline", disconnected);
+    };
+  }, [check]);
+
+  const online = offline ? false : status?.online;
+  const label = online === undefined ? "Unknown" : online ? "Online" : "Offline";
+  const title = online === undefined
+    ? "Internet status unavailable. Click to retry."
+    : online && status
+      ? `Internet: Online (${status.latency_ms} ms) · Checked ${new Date(status.checked_at).toLocaleTimeString()}`
+      : "No internet connection — external features (playit.gg, Marketplace) are unavailable";
+  const tone = online === undefined ? "text-text-muted" : online
+    ? "text-status-success" : "bg-status-warning-bg text-status-warning";
+
+  return (
+    <button
+      type="button"
+      title={title}
+      aria-label={`Internet: ${label}. Check again`}
+      onClick={() => void check(true)}
+      className={`inline-flex items-center gap-1.5 rounded-full px-2 py-1 text-xs font-medium hover:bg-surface-hover focus-visible:ring-2 focus-visible:ring-border-focus ${tone}`}
+    >
+      <span aria-hidden="true" className="size-2 rounded-full bg-current" />
+      <span className={online ? "hidden sm:inline" : undefined}>{label}</span>
+    </button>
+  );
 }
 
 export function TopBar() {
@@ -231,6 +298,7 @@ export function TopBar() {
 
       {(hasSessionAccess || desktopBridge) && (
         <div className="flex items-center gap-2">
+          {hasSessionAccess && <InternetStatus />}
           {desktopBridge && (
             <button
               type="button"

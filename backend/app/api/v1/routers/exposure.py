@@ -69,10 +69,14 @@ async def get_agent_status(
 
 @router.post("/exposure/agent/claim", response_model=ClaimResponse, status_code=201)
 async def generate_claim(
+    restart: bool = False,
+    force: bool = False,
     command_bus: CommandBus = Depends(get_command_bus),  # noqa: B008
     current_user: dict = Depends(require_owner()),  # noqa: B008
 ) -> ClaimResponse:
-    result = await command_bus.send(GenerateClaimCommand(actor_id=current_user.get("user_id", "")))
+    result = await command_bus.send(
+        GenerateClaimCommand(actor_id=current_user.get("user_id", ""), restart=restart, force=force)
+    )
     return ClaimResponse(**check_command_result(result))
 
 
