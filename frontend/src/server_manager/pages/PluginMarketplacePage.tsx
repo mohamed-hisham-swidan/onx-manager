@@ -424,13 +424,7 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
     : "Browse and install plugins, mods, and modpacks from Modrinth.";
 
   return (
-    <div
-      className={
-        isInServerShell
-          ? "space-y-5"
-          : "mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8 py-6 space-y-5"
-      }
-    >
+    <div className="w-full space-y-5">
       <PageHeader
         title="Marketplace"
         description={headerDescription}
@@ -663,7 +657,7 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
 
       {search.isError && (
         <ErrorState
-          message={search.error instanceof Error ? search.error.message : "Search failed"}
+          message="Could not search the marketplace. Check your connection and try again."
           onRetry={
             typeof (search as { refetch?: () => unknown }).refetch === "function"
               ? () => void (search as { refetch: () => unknown }).refetch()

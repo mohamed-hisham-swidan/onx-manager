@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { Link } from "react-router-dom";
+import { notice } from "@/server_manager/utils/notice";
 import { Modal } from "@/components/ui/Modal";
 import { Icon } from "@/components/ui/Icon";
 import { HashBadge } from "@/components/ui/HashBadge";
@@ -69,9 +71,11 @@ export function BackupDetailsModal({
       size="xl"
       title={
         <div className="flex flex-wrap items-center gap-2">
-          <span className={server.deleted ? "text-text-muted italic" : "text-text-primary"}>
-            {server.name}
-          </span>
+          {server.deleted ? <span className="italic text-text-muted">{server.name}</span> : (
+            <Link to={`/servers/${backup.server_id}/backups`} onClick={onClose} className="hover:text-text-accent hover:underline">
+              {server.name}
+            </Link>
+          )}
           <span
             className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold ${statusMeta.badgeClass}`}
           >
@@ -136,7 +140,7 @@ export function BackupDetailsModal({
                 <span>Failure Details</span>
               </div>
               <p className="font-mono text-xs text-text-primary whitespace-pre-wrap break-words">
-                {backup.error_message}
+                {notice(backup.error_message, "The backup failed. Check storage and try again.")}
               </p>
             </div>
           )}
@@ -236,7 +240,7 @@ export function BackupDetailsModal({
                 </div>
                 {verification.artifact_error && (
                   <div className="rounded-lg border border-status-danger-border bg-status-danger-bg/50 p-2.5 font-mono text-[11px] text-status-danger break-words">
-                    {verification.artifact_error}
+                    {notice(verification.artifact_error, "Check the backup file and try again.")}
                   </div>
                 )}
               </div>

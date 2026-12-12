@@ -88,7 +88,7 @@ export function ProjectCard({
         e.stopPropagation();
         onInstall(project);
       }}
-      className="inline-flex shrink-0 items-center gap-1.5 h-[30px] px-3 text-[12.5px] font-medium rounded-md border border-accent-primary/30 bg-accent-primary/12 text-accent-primary transition-colors hover:bg-accent-primary hover:text-accent-contrast-text cursor-pointer"
+      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-elevated px-3 text-xs font-medium text-text-accent transition-colors hover:bg-surface-hover hover:border-border-hover"
     >
       <Icon name="plus" size={13} />
       <span>Install</span>
@@ -122,7 +122,7 @@ export function ProjectCard({
               )}
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="truncate font-semibold text-[15px] text-text-primary group-hover/link:text-accent-primary transition-colors">
+                  <h3 className="truncate font-semibold text-[15px] text-text-primary group-hover/link:text-text-accent transition-colors">
                     {project.title}
                   </h3>
                   <p className="text-xs text-text-muted">by {project.author}</p>
@@ -217,7 +217,7 @@ export function ProjectCard({
               className="group/link block min-w-0"
             >
               <div className="flex items-center gap-1.5 min-w-0">
-                <h3 className="truncate font-semibold text-[15px] text-text-primary group-hover/link:text-accent-primary transition-colors">
+                <h3 className="truncate font-semibold text-[15px] text-text-primary group-hover/link:text-text-accent transition-colors">
                   {project.title}
                 </h3>
                 {isInstalled && (

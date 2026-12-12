@@ -100,6 +100,11 @@ describe("DashboardKpiStrip", () => {
     const sparkline = within(compute).getByRole("img", { name: "Server CPU trend sparkline" });
     expect(sparkline).toBeInTheDocument();
     expect(sparkline.getAttribute("class")).toContain("text-accent-primary");
+    const linePath = sparkline.querySelectorAll("path")[1]?.getAttribute("d") ?? "";
+    const yCoords = [...linePath.matchAll(/[ML] [\d.]+ ([\d.]+)/g)].map((match) =>
+      Number(match[1]),
+    );
+    expect(new Set(yCoords).size).toBeGreaterThan(1);
     expect(compute.innerHTML).not.toMatch(/\b(?:bg|text|border)-(?:gray|slate|zinc|red|green|blue|amber)-\d+/);
 
     const mem = screen.getByRole("region", { name: "Memory and Capacity" });
@@ -111,7 +116,14 @@ describe("DashboardKpiStrip", () => {
     const backups = screen.getByRole("region", { name: "Backups and Schedules" });
     expect(within(backups).getByText("2.0 GB")).toBeInTheDocument();
     expect(within(backups).getByText("3 saved")).toBeInTheDocument();
-    expect(within(backups).getByText("2 scheduled")).toBeInTheDocument();
+    expect(within(backups).getByRole("link", { name: "Backups" })).toHaveAttribute(
+      "href",
+      "/backups",
+    );
+    expect(within(backups).getByRole("link", { name: "2 scheduled" })).toHaveAttribute(
+      "href",
+      "/backups?tab=schedules",
+    );
     expect(within(backups).getByText("Last: 2h ago")).toBeInTheDocument();
     expect(
       within(backups).queryByRole("progressbar", { name: "Backup completion ratio" }),
@@ -276,6 +288,9 @@ describe("DashboardKpiStrip", () => {
     const compute = screen.getByRole("region", { name: "CPU & TPS" });
     expect(within(compute).getByText("100.0%")).toBeInTheDocument();
     expect(within(compute).queryByText("240.0%")).not.toBeInTheDocument();
+    expect(
+      within(compute).queryByRole("img", { name: "Server CPU trend sparkline" }),
+    ).not.toBeInTheDocument();
 
     const grid = container.querySelector('[class*="lg:grid-cols-4"]');
     expect(grid).not.toBeNull();

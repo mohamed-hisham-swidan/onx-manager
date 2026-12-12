@@ -171,7 +171,7 @@ export function ServerCard({
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-subtle bg-surface-muted/60 px-3 py-2">
           {cleanMotd && (
             <p
-              className="min-w-0 flex-1 truncate text-xs text-text-secondary"
+              className="min-w-0 grow basis-28 truncate text-xs text-text-secondary"
               title={cleanMotd}
             >
               {cleanMotd}
@@ -184,13 +184,13 @@ export function ServerCard({
             aria-label={`Copy join address ${address}`}
             title={`Copy join address: ${address}`}
             className={`inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-2 py-1 font-mono text-[11px] font-medium text-text-primary transition-colors hover:border-border-default hover:bg-surface-hover cursor-pointer ${
-              cleanMotd ? "shrink-0" : "w-full"
+              cleanMotd ? "max-w-full" : "w-full"
             }`}
           >
             {isPublic && (
               <Icon name="globe" size={11} className="text-status-success shrink-0" />
             )}
-            <span className={`truncate ${cleanMotd ? "max-w-[165px]" : "min-w-0 flex-1 text-left"}`}>
+            <span className="min-w-0 flex-1 truncate text-left">
               {address}
             </span>
             <Icon
@@ -301,12 +301,12 @@ export function ServerCard({
             )}
           </div>
         ) : (
-          <div className="grid grid-cols-3 divide-x divide-border-subtle rounded-xl bg-surface-muted/50 py-2.5 text-center">
+          <div className="grid grid-cols-2 gap-3 rounded-xl border border-border-subtle bg-surface-elevated/70 p-3">
             <div className="px-2">
               <div className="text-[11px] font-medium text-text-muted">
                 Gamemode
               </div>
-              <div className="mt-0.5 truncate font-mono text-xs capitalize text-text-primary">
+              <div className="mt-0.5 truncate font-mono text-sm font-semibold capitalize text-text-primary">
                 {s.gamemode || "survival"}
               </div>
             </div>
@@ -314,23 +314,28 @@ export function ServerCard({
               <div className="text-[11px] font-medium text-text-muted">
                 Max Players
               </div>
-              <div className="mt-0.5 font-mono text-xs tabular-nums text-text-primary">
+              <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-text-primary">
                 {s.max_players || 20}
               </div>
             </div>
-            <div className="px-2">
-              <div className="text-[11px] font-medium text-text-muted">
-                Memory
+            <div className="col-span-2 grid grid-cols-2 gap-3 border-t border-border-subtle pt-3 text-[11px] text-text-muted">
+              <div className="flex justify-between gap-2">
+                Memory <span className="font-mono text-text-secondary">{ramLimitMb ? formatMemoryMb(ramLimitMb) : "Auto"}</span>
               </div>
-              <div className="mt-0.5 font-mono text-xs tabular-nums text-text-primary">
-                {ramLimitMb ? formatMemoryMb(ramLimitMb) : "Auto"}
+              <div className="flex justify-between gap-2">
+                CPU <span className="font-mono text-text-secondary">{s.cpu_cores ? `${s.cpu_cores} cores` : "Auto"}</span>
               </div>
             </div>
           </div>
         )}
       </div>
 
-      {backupLabel && <span className="mt-2 text-xs text-text-muted">{backupLabel}</span>}
+      {backupLabel && (
+        <Link to={`/servers/${s.server_id}/backups`} onClick={(event) => event.stopPropagation()}
+          className="mt-auto w-fit pt-3 text-xs text-text-muted hover:text-text-accent hover:underline">
+          {backupLabel}
+        </Link>
+      )}
       <div
         className="mt-3 flex flex-wrap items-center justify-between gap-y-2 border-t border-border-subtle/70 pt-3"
         onClick={(e) => e.stopPropagation()}
@@ -406,7 +411,7 @@ export function ServerCard({
               disabled={isBusy || isStartCooldown}
               aria-label={`Start ${s.name}`}
               title="Start"
-              className="inline-flex h-8 items-center gap-1 rounded-lg bg-accent-primary px-3 text-xs font-semibold text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-50 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-elevated px-3 text-xs font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50"
             >
               <Icon name="play" size={12} />
               <span>{isBusy || isStartCooldown ? "Starting..." : "Start"}</span>
@@ -422,18 +427,19 @@ export function ServerCard({
                   disabled={isBusy}
                   aria-label={`Restart ${s.name}`}
                   title="Restart"
-                  className="rounded-lg p-1.5 text-status-warning transition-colors hover:bg-status-warning-bg disabled:opacity-40 disabled:hover:bg-transparent cursor-pointer"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border-subtle px-2.5 text-xs font-medium text-text-primary hover:bg-surface-hover disabled:opacity-40"
                 >
-                  <Icon name="restart" size={15} />
+                  <Icon name="restart" size={13} />
+                  Restart
                 </button>
               )}
               <InlineConfirmButton
                 label="Stop"
                 confirmLabel="Sure?"
-                variant="ghost"
+                variant="secondary"
                 size="sm"
                 icon="stop"
-                iconOnly
+                className="h-8"
                 stopPropagation
                 disabled={isBusy}
                 ariaLabel={`Stop ${s.name}`}

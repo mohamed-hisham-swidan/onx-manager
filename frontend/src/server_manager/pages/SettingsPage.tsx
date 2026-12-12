@@ -128,7 +128,7 @@ export function SettingsPage() {
   if (error && !isSettingsForbidden && usesPanelSettings) {
     return (
       <ErrorState
-        message={error instanceof Error ? error.message : "Failed to load settings"}
+        message="Could not load settings. Check your connection and try again."
         onRetry={() => refetch()}
       />
     );

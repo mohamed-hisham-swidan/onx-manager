@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { formatBytes, formatDateTime, formatRelativeTime, parseServerDate } from "./format";
 import { notice } from "./notice";
 
@@ -43,6 +43,53 @@ describe("formatRelativeTime", () => {
 
     const tenMinutesAgo = new Date(Date.now() - 10 * 60_000).toISOString();
     expect(formatRelativeTime(tenMinutesAgo)).toBe("10m ago");
+  });
+});
+
+describe("formatRelativeTime with frozen time", () => {
+  const frozenNow = new Date("2026-12-12T12:00:00Z");
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(frozenNow);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("formats future dates as upcoming relative time", () => {
+    const in30Seconds = new Date(frozenNow.getTime() + 30_000).toISOString();
+    expect(formatRelativeTime(in30Seconds)).toBe("in less than a minute");
+
+    const in35Minutes = new Date(frozenNow.getTime() + 35 * 60_000).toISOString();
+    expect(formatRelativeTime(in35Minutes)).toBe("in 35m");
+
+    const in12Hours = new Date(frozenNow.getTime() + 12 * 3_600_000).toISOString();
+    expect(formatRelativeTime(in12Hours)).toBe("in 12h");
+
+    const in1Day = new Date(frozenNow.getTime() + 86_400_000).toISOString();
+    expect(formatRelativeTime(in1Day)).toBe("in 1d");
+
+    const in2Days = new Date(frozenNow.getTime() + 2 * 86_400_000).toISOString();
+    expect(formatRelativeTime(in2Days)).toBe("in 2d");
+  });
+
+  it("keeps past dates as elapsed relative time", () => {
+    const tenMinutesAgo = new Date(frozenNow.getTime() - 10 * 60_000).toISOString();
+    expect(formatRelativeTime(tenMinutesAgo)).toBe("10m ago");
+
+    const twoHoursAgo = new Date(frozenNow.getTime() - 2 * 3_600_000).toISOString();
+    expect(formatRelativeTime(twoHoursAgo)).toBe("2h ago");
+
+    const threeDaysAgo = new Date(frozenNow.getTime() - 3 * 86_400_000).toISOString();
+    expect(formatRelativeTime(threeDaysAgo)).toBe("3d ago");
+  });
+
+  it("never reports a future date as just now", () => {
+    const tomorrow = new Date(frozenNow.getTime() + 86_400_000).toISOString();
+    expect(formatRelativeTime(tomorrow)).not.toBe("just now");
+    expect(formatRelativeTime(tomorrow)).toBe("in 1d");
   });
 });
 

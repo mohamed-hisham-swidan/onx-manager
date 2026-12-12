@@ -1,4 +1,5 @@
 import { Link } from "react-router-dom";
+import { isDatabaseReady } from "@/server_manager/utils/telemetryAdapter";
 import { formatUptime } from "@/server_manager/components/servers/serversUtils";
 import {
   isAttentionStatus,
@@ -19,16 +20,6 @@ export interface DashboardHeaderProps {
   };
 }
 
-function isDatabaseReady(dbStatus: string | undefined): boolean {
-  if (!dbStatus) return false;
-  const normalized = dbStatus.trim().toLowerCase();
-  return (
-    normalized === "ok" ||
-    normalized === "connected" ||
-    normalized === "healthy" ||
-    normalized === "ready"
-  );
-}
 
 export function DashboardHeader({
   health,
@@ -87,7 +78,7 @@ export function DashboardHeader({
   return (
     <header className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-text-secondary">
       <h1 className="text-2xl font-semibold tracking-tight text-text-primary">Dashboard</h1>
-      <div role="status" aria-label="Daemon status" className="flex flex-wrap items-center gap-3">
+      <div role="status" aria-label="Daemon status" className="order-last flex flex-wrap items-center gap-3 sm:order-none">
         {dockerKnown && <span className="flex items-center gap-1.5">
           <span className={`size-2 rounded-full ${dockerConnected ? "bg-status-success" : "bg-status-danger"}`} />
           {dockerConnected ? "Docker Connected" : "Docker Offline"}
@@ -96,12 +87,12 @@ export function DashboardHeader({
           <span className={`size-2 rounded-full ${dbReady ? "bg-status-success" : "bg-status-warning"}`} />
           {dbReady ? "Database Ready" : "Database Degraded"}
         </span>}
-        {versionLabel && <span className="text-text-muted">{versionLabel}</span>}
-        {panelUptime && <span className="text-text-muted">Panel {panelUptime}</span>}
+        {versionLabel && <Link to="/info" className="text-text-muted hover:text-text-accent">{versionLabel}</Link>}
+        {panelUptime && <Link to="/info" className="text-text-muted hover:text-text-accent">Panel {panelUptime}</Link>}
       </div>
       <div className="ml-auto flex items-center gap-4 font-medium">
         {permissions.canImport && <Link to="/servers/import" className="hover:underline">Import</Link>}
-        {permissions.canCreate && <Link to="/servers/create" className="rounded-lg bg-accent-primary px-3 py-2 text-accent-contrast-text hover:bg-accent-hover">New Server</Link>}
+        {permissions.canCreate && servers.length > 0 && <Link to="/servers/create" className="rounded-lg bg-accent-primary px-3 py-2 text-accent-contrast-text hover:bg-accent-hover">New Server</Link>}
       </div>
       {showAttentionBanner && <div role="alert" className="flex min-w-0 basis-full items-center gap-3">
         <span className="truncate">{health?.docker === false ? "Docker engine is offline. Start Docker to resume."

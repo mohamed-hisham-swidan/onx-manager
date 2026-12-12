@@ -116,7 +116,7 @@ export function SettingsShell({
   };
 
   return (
-    <div className="mx-auto w-full max-w-6xl xl:max-w-[78rem] 2xl:max-w-[86rem] px-6 py-6 lg:px-8">
+    <div className="w-full">
       <PageHeader
         title="Settings"
         icon="settings"
@@ -131,7 +131,7 @@ export function SettingsShell({
       />
       <div className="flex flex-col md:flex-row md:items-stretch gap-6 lg:gap-8">
         {/* Mobile Top Sticky Pill Bar */}
-        <div className="md:hidden sticky top-0 z-20 -mx-6 px-6 py-2.5 bg-surface-page/95 backdrop-blur-xs border-b border-border-subtle">
+        <div className="md:hidden sticky top-14 z-20 py-2 bg-surface-page/95 backdrop-blur-xs border-b border-border-subtle">
           <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5" role="tablist" aria-label="Settings sections">
             {visibleItems.map((item, idx) => {
               const isActive = activeTab === item.id;
@@ -247,7 +247,7 @@ export function SettingsShell({
           id="settings-tabpanel"
           role="tabpanel"
           aria-labelledby={`settings-tab-${activeTab}`}
-          className="min-w-0 flex-1 max-w-4xl 2xl:max-w-5xl"
+          className="min-w-0 flex-1"
         >
           {children}
         </div>

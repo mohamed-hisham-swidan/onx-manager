@@ -68,6 +68,7 @@ describe("ServerCard", () => {
     expect(card).toHaveTextContent("localhost:25565");
     expect(card).not.toHaveTextContent("172.17.0.2");
     expect(screen.queryByRole("button", { name: /Delete/i })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Restart Purpur Survival")).toHaveTextContent("Restart");
 
     // Uptime is placed in header metadata strip, not inside the Players label container
     const uptimeEl = screen.getByTestId("server-card-uptime");
@@ -81,7 +82,7 @@ describe("ServerCard", () => {
     expect(fallbackIcon).toHaveTextContent("");
   });
 
-  it("hides default MOTD filler and uses the Dashboard primary Start button", () => {
+  it("hides default MOTD filler and uses the secondary Start button", () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -120,9 +121,10 @@ describe("ServerCard", () => {
 
     const startButton = screen.getByLabelText("Start Stopped World");
     expect(startButton).toHaveTextContent("Start");
-    expect(startButton.className).toContain("bg-accent-primary");
-    expect(startButton.className).toContain("text-accent-contrast-text");
-    expect(startButton.className).toContain("hover:bg-accent-hover");
+    expect(startButton.className).toContain("border-border-subtle");
+    expect(startButton.className).toContain("bg-surface-elevated");
+    expect(startButton.className).toContain("text-text-primary");
+    expect(startButton.className).toContain("hover:bg-surface-hover");
   });
 
   function renderCard(extraProps: { backupLabel?: string; canExpose?: boolean }) {
@@ -159,10 +161,13 @@ describe("ServerCard", () => {
     );
   }
 
-  it("shows the latest backup label and an Exposure network link when permitted", () => {
+  it("shows the latest backup label linking to server backups and an Exposure network link when permitted", () => {
     renderCard({ backupLabel: "Backup 2h ago", canExpose: true });
 
-    expect(screen.getByText("Backup 2h ago")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Backup 2h ago" })).toHaveAttribute(
+      "href",
+      "/servers/srv-1/backups",
+    );
     const exposureLink = screen.getByRole("link", { name: "Exposure Purpur Survival" });
     expect(exposureLink).toHaveAttribute("href", "/servers/srv-1/network");
     expect(exposureLink.className).toContain("text-text-muted");

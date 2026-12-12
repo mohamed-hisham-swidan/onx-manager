@@ -540,15 +540,10 @@ export function ServersPage() {
             (() => {
               const showQuickDeploy =
                 serverList.length === 1 && !hasActiveFilters && permissions.canCreate;
-              const renderedCardCount = paginatedServers.length + (showQuickDeploy ? 1 : 0);
-              const cardsGridClass =
-                renderedCardCount <= 2
-                  ? "grid grid-cols-1 gap-5 md:grid-cols-2"
-                  : "grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3";
 
               return (
                 <div className="space-y-6">
-                  <div data-testid="servers-cards-grid" className={cardsGridClass}>
+                  <div data-testid="servers-cards-grid" className="grid grid-cols-1 gap-4 md:grid-cols-2 2xl:grid-cols-3">
                     {paginatedServers.map((s) => {
                       const isDeleting =
                         Boolean(deletingIds[s.server_id]) ||

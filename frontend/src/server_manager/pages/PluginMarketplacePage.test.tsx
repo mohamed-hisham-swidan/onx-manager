@@ -516,7 +516,10 @@ describe("PluginMarketplacePage & InstallModal", () => {
     });
     renderPage("/marketplace");
 
-    expect(screen.getByText("Modrinth timeout")).toBeInTheDocument();
+    expect(
+      screen.getByText("Could not search the marketplace. Check your connection and try again."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Modrinth timeout")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Try Again/i }));
     expect(refetch).toHaveBeenCalledTimes(1);
   });

@@ -1,8 +1,10 @@
 import { useDeferredValue, useMemo, useState } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import * as backupHooks from "@/server_manager/hooks/useBackups";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { FilterPopover } from "@/components/ui/FilterPopover";
+import { notice } from "@/server_manager/utils/notice";
 import {
   useBackupsList,
+  useSchedulesList,
   useDeleteBackup,
   useRestoreBackup,
   useVerifyBackup,
@@ -21,17 +23,18 @@ import { BackupStatsStrip } from "@/server_manager/components/backups/BackupStat
 import { CreateBackupModal } from "@/server_manager/components/backups/CreateBackupModal";
 import { BackupDetailsModal } from "@/server_manager/components/backups/BackupDetailsModal";
 import { SecretVaultBridgeModal } from "@/server_manager/components/backups/SecretVaultBridgeModal";
-import { BackupSchedulesTab } from "@/server_manager/components/backups/BackupSchedulesTab";
+import { BackupSchedulesTab, CreateScheduleModal } from "@/server_manager/components/backups/BackupSchedulesTab";
 import {
   formatShortDateTime,
   getScopeMeta,
   getStatusMeta,
   getTierMeta,
-  isBackupSchedule,
+  isActiveBackupSchedule,
+  isForbiddenError,
   resolveBackupServer,
   useBackupPermissions,
 } from "@/server_manager/components/backups/backupUtils";
-import type { BackupResponse, ScheduleResponse, VerifyBackupResponse } from "@/types";
+import type { BackupResponse, VerifyBackupResponse } from "@/types";
 
 const STATUS_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "all", label: "All statuses" },
@@ -49,7 +52,7 @@ const TIER_OPTIONS: Array<{ value: "all" | "tier_1" | "tier_2"; label: string }>
 ];
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Action failed";
+  return notice(error, "Could not complete the backup action. Try again.");
 }
 
 function restoreDescription(verification?: VerifyBackupResponse | null): string {
@@ -61,21 +64,6 @@ function restoreDescription(verification?: VerifyBackupResponse | null): string 
 
 function getBackupOrigin(b: BackupResponse): "user" | "system" {
   return b.origin ?? (b.pinned ? "system" : "user");
-}
-
-function useSafeSchedulesCount(scopedServerId?: string): number {
-  const fn = (backupHooks as Record<string, unknown>).useSchedulesList;
-  const hook =
-    typeof fn === "function"
-      ? (fn as () => { data?: ScheduleResponse[] })
-      : () => ({ data: undefined });
-  const schedules = hook()?.data ?? [];
-  return schedules.filter(
-    (s) =>
-      isBackupSchedule(s) &&
-      s.enabled &&
-      (!scopedServerId || String(s.params?.server_id ?? "") === scopedServerId),
-  ).length;
 }
 
 export function BackupListPage() {
@@ -111,7 +99,13 @@ export function BackupListPage() {
   const serverFilter = routeServerId ?? deepLinkedServerId ?? "all";
   const scopedFilterServerId =
     serverFilter !== "all" && serverFilter !== "deleted" ? serverFilter : undefined;
-  const activeSchedulesCount = useSafeSchedulesCount(scopedFilterServerId);
+  const schedulesQuery = useSchedulesList();
+  const activeSchedulesCount = schedulesQuery.data?.filter((job) =>
+    isActiveBackupSchedule(job) && (!scopedFilterServerId || job.params?.server_id === scopedFilterServerId),
+  ).length;
+  const [showSchedule, setShowSchedule] = useState(false);
+  const scheduling = activeTab === "schedules";
+  const canAdd = scheduling ? canManageSchedules && !isForbiddenError(schedulesQuery.error) : canCreate;
   const [statusFilter, setStatusFilter] = useState("all");
   const [tierFilter, setTierFilter] = useState("all");
   const [originFilter, setOriginFilter] = useState<"all" | "user" | "system">("all");
@@ -267,6 +261,10 @@ export function BackupListPage() {
   }
 
   function handleFilterFailed() {
+    if (scheduling) handleTabChange("list");
+    setSearchQuery("");
+    setTierFilter("all");
+    setOriginFilter("all");
     const hasPlainFailed = (serverScopedBackups ?? []).some((b) => b.status === "failed");
     setStatusFilter(hasPlainFailed ? "failed" : "failed_timeout");
   }
@@ -299,7 +297,7 @@ export function BackupListPage() {
       toast(
         result.valid ? "success" : "error",
         result.valid ? "Backup verified" : "Backup integrity failed",
-        result.artifact_error ?? undefined,
+        result.artifact_error ? notice(result.artifact_error, "Check the backup file and try again.") : undefined,
       );
     } catch (err) {
       toast("error", "Verification failed", errorMessage(err));
@@ -349,7 +347,7 @@ export function BackupListPage() {
     restoreTargetServer?.status === "running" || restoreTargetServer?.status === "starting";
 
   return (
-    <div className="w-full space-y-6">
+    <div className="w-full space-y-4">
       {/* Header Row */}
       <PageHeader
         title="Backups"
@@ -379,13 +377,13 @@ export function BackupListPage() {
 
             <button
               type="button"
-              onClick={() => setShowCreate(true)}
-              disabled={!canCreate}
-              title={!canCreate ? "You do not have permission to create backups" : undefined}
+              onClick={() => scheduling ? setShowSchedule(true) : setShowCreate(true)}
+              disabled={!canAdd}
+              title={!canAdd ? `You do not have permission to create ${scheduling ? "schedules" : "backups"}` : undefined}
               className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3.5 py-2 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-40 disabled:cursor-not-allowed shadow-2xs transition-colors cursor-pointer"
             >
               <Icon name="plus" size={14} />
-              <span>New Backup</span>
+              <span>{scheduling ? "New Schedule" : "New Backup"}</span>
             </button>
           </div>
         }
@@ -402,7 +400,7 @@ export function BackupListPage() {
           role="tab"
           aria-selected={activeTab === "list"}
           onClick={() => handleTabChange("list")}
-          className={`relative pb-3 text-sm font-medium transition-colors cursor-pointer inline-flex items-center gap-2 ${
+          className={`relative px-2 py-2.5 text-sm font-medium transition-colors cursor-pointer inline-flex items-center gap-2 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus ${
             activeTab === "list"
               ? "text-text-primary font-semibold"
               : "text-text-muted hover:text-text-primary"
@@ -427,7 +425,7 @@ export function BackupListPage() {
           role="tab"
           aria-selected={activeTab === "schedules"}
           onClick={() => handleTabChange("schedules")}
-          className={`relative pb-3 text-sm font-medium transition-colors cursor-pointer inline-flex items-center gap-2 ${
+          className={`relative px-2 py-2.5 text-sm font-medium transition-colors cursor-pointer inline-flex items-center gap-2 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus ${
             activeTab === "schedules"
               ? "text-text-primary font-semibold"
               : "text-text-muted hover:text-text-primary"
@@ -435,7 +433,7 @@ export function BackupListPage() {
         >
           <span>Schedules</span>
           <span className="rounded-full bg-surface-muted px-2 py-0.5 text-[11px] font-mono tabular-nums text-text-secondary">
-            {activeSchedulesCount}
+            {activeSchedulesCount ?? "—"}
           </span>
           {activeTab === "schedules" && (
             <span
@@ -446,18 +444,20 @@ export function BackupListPage() {
         </button>
       </div>
 
-      {activeTab !== "schedules" && !backupsQuery.isLoading && !backupsQuery.error && (
+      {!backupsQuery.isLoading && !backupsQuery.error && (
         <BackupStatsStrip
           backups={serverScopedBackups ?? []}
           serverMap={serverMap}
           serversResolved={serversResolved}
           onFilterFailed={handleFilterFailed}
+          activeSchedulesCount={activeSchedulesCount}
+          onSchedules={scheduling ? undefined : () => handleTabChange("schedules")}
         />
       )}
 
       {activeTab === "schedules" ? (
         <BackupSchedulesTab
-          servers={serverList}
+          schedulesQuery={schedulesQuery}
           serverMap={serverMap}
           canManageSchedules={canManageSchedules}
           scopedServerId={scopedFilterServerId}
@@ -466,11 +466,7 @@ export function BackupListPage() {
         <TableSkeleton rows={6} cols={6} />
       ) : backupsQuery.error ? (
         <ErrorState
-          message={
-            backupsQuery.error instanceof Error
-              ? backupsQuery.error.message
-              : "Failed to load backups"
-          }
+          message={notice(backupsQuery.error, "Could not load backups. Try again.")}
           onRetry={() => {
             backupsQuery.refetch?.();
             serversQuery.refetch?.();
@@ -481,44 +477,32 @@ export function BackupListPage() {
           icon="backup"
           title="No backups yet"
           description="Create your first quick snapshot or encrypted archive to protect your worlds."
-          action={
-            canCreate ? (
-              <button
-                type="button"
-                onClick={() => setShowCreate(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-xs font-semibold text-accent-contrast-text transition-colors hover:bg-accent-hover shadow-2xs cursor-pointer"
-              >
-                <Icon name="plus" size={14} />
-                <span>New Backup</span>
-              </button>
-            ) : undefined
-          }
         />
       ) : (
         <>
           {/* Filter Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2.5 flex-1">
+            <div className="relative flex min-w-0 basis-full flex-wrap items-center gap-2.5 sm:flex-1">
               {/* Search Input */}
               <SearchInput
                 size="sm"
                 aria-label="Search backups"
                 value={searchQuery}
                 onChange={setSearchQuery}
-                placeholder="Search server, ID, scope, error..."
-                containerClassName="min-w-[200px] max-w-xs flex-1"
+                placeholder="Search backups"
+                containerClassName="min-w-0 grow basis-56"
                 inputClassName="bg-surface-card text-sm focus:ring-2 shadow-2xs"
               />
 
               <div
                 role="group"
                 aria-label="Filter by backup origin"
-                className="inline-flex items-center rounded-lg border border-border-default bg-surface-card p-0.5 shadow-2xs"
+                className="inline-flex items-center rounded-lg border border-border-subtle bg-surface-elevated p-0.5"
               >
                 {(
                   [
                     { value: "all", label: "All", count: originCounts.totalCount },
-                    { value: "user", label: "User Backups", count: originCounts.userCount },
+                    { value: "user", label: "User", count: originCounts.userCount },
                     { value: "system", label: "System Safety", count: originCounts.systemCount },
                   ] as const
                 ).map((opt) => {
@@ -529,9 +513,9 @@ export function BackupListPage() {
                       type="button"
                       aria-pressed={active}
                       onClick={() => setOriginFilter(opt.value)}
-                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                      className={`whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
                         active
-                          ? "bg-accent-primary text-accent-contrast-text"
+                          ? "bg-surface-card text-text-primary shadow-2xs"
                           : "text-text-secondary hover:bg-surface-hover hover:text-text-primary"
                       }`}
                     >
@@ -541,53 +525,27 @@ export function BackupListPage() {
                 })}
               </div>
 
-              {!isServerScoped && (
-                <select
-                  id="backup-server-filter"
-                  aria-label="Filter by server"
-                  value={serverFilter}
-                  onChange={(e) => handleServerFilterChange(e.target.value)}
-                  className="rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-sm text-text-primary focus:border-border-focus focus:outline-hidden focus:ring-2 focus:ring-border-focus shadow-2xs"
-                >
-                  <option value="all">All servers</option>
-                  {serverList.map((s) => (
-                    <option key={s.server_id} value={s.server_id}>
-                      {s.name}
-                    </option>
-                  ))}
-                  {hasDeletedServerBackups && (
-                    <option value="deleted">Deleted servers</option>
-                  )}
-                </select>
-              )}
-
-              <select
-                id="backup-status-filter"
-                aria-label="Filter by status"
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                className="rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-sm text-text-primary focus:border-border-focus focus:outline-hidden focus:ring-2 focus:ring-border-focus shadow-2xs"
-              >
-                {STATUS_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                id="backup-tier-filter"
-                aria-label="Filter by type"
-                value={tierFilter}
-                onChange={(e) => setTierFilter(e.target.value)}
-                className="rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-sm text-text-primary focus:border-border-focus focus:outline-hidden focus:ring-2 focus:ring-border-focus shadow-2xs"
-              >
-                {TIER_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+              <FilterPopover count={Number(!isServerScoped && serverFilter !== "all") + Number(statusFilter !== "all") + Number(tierFilter !== "all")}>
+                {!isServerScoped && (
+                  <label>Server
+                    <select aria-label="Filter by server" value={serverFilter} onChange={(e) => handleServerFilterChange(e.target.value)}>
+                      <option value="all">All servers</option>
+                      {serverList.map((s) => <option key={s.server_id} value={s.server_id}>{s.name}</option>)}
+                      {hasDeletedServerBackups && <option value="deleted">Deleted servers</option>}
+                    </select>
+                  </label>
+                )}
+                <label>Status
+                  <select aria-label="Filter by status" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+                    {STATUS_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                  </select>
+                </label>
+                <label>Type
+                  <select aria-label="Filter by type" value={tierFilter} onChange={(e) => setTierFilter(e.target.value)}>
+                    {TIER_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                  </select>
+                </label>
+              </FilterPopover>
             </div>
 
             <div className="flex items-center gap-3 text-xs text-text-muted">
@@ -626,10 +584,10 @@ export function BackupListPage() {
           ) : (
             <>
               {/* Desktop Table */}
-              <div className="hidden md:block overflow-hidden rounded-xl border border-border-subtle bg-surface-card shadow-2xs">
-                <table className="w-full text-sm text-text-primary border-collapse">
+              <div className="hidden md:block overflow-x-auto rounded-xl border border-border-subtle bg-surface-card shadow-2xs">
+                <table className="w-full border-collapse text-sm text-text-primary max-xl:[&_td]:px-2 max-xl:[&_th]:px-2 [&_td:nth-child(3)]:whitespace-nowrap [&_td:nth-child(4)]:whitespace-nowrap [&_td:nth-child(5)]:whitespace-nowrap">
                   <thead>
-                    <tr className="border-b border-border-subtle bg-surface-muted/40 text-xs font-semibold uppercase tracking-wider text-text-secondary">
+                    <tr className="border-b border-border-subtle bg-surface-muted/40 text-xs font-medium text-text-muted">
                       <th className="px-4 py-3 text-left">Server</th>
                       <th className="px-4 py-3 text-left">Backup</th>
                       <th className="px-4 py-3 text-left">Status</th>
@@ -666,9 +624,10 @@ export function BackupListPage() {
                                   Deleted Server
                                 </span>
                               ) : (
-                                <span className="font-semibold text-text-primary">
+                                <Link to={`/servers/${b.server_id}/backups`} onClick={(e) => e.stopPropagation()}
+                                  className="font-semibold text-text-primary hover:text-text-accent hover:underline">
                                   {server.name}
-                                </span>
+                                </Link>
                               )}
                               <HashBadge hash={b.backup_id} />
                             </div>
@@ -677,7 +636,7 @@ export function BackupListPage() {
                           <td className="px-4 py-3">
                             <div className="flex flex-wrap items-center gap-2">
                               <span
-                                className={`rounded-full px-2.5 py-0.5 text-xs font-medium border ${
+                                className={`whitespace-nowrap rounded-full px-2.5 py-0.5 text-xs font-medium border ${
                                   b.tier === "tier_2"
                                     ? "bg-surface-elevated text-text-primary border-border-default"
                                     : "bg-surface-muted text-text-secondary border-border-subtle"
@@ -724,7 +683,7 @@ export function BackupListPage() {
                               </span>
                               {b.error_message && (
                                 <div className="flex items-center gap-1.5 text-xs text-text-muted max-w-[220px]">
-                                  <span className="truncate">{b.error_message}</span>
+                                  <span className="truncate">{notice(b.error_message, "Check backup details.")}</span>
                                 </div>
                               )}
                             </div>
@@ -760,7 +719,7 @@ export function BackupListPage() {
                                   disabled={restoreBackup.isPending}
                                   aria-label={`Restore ${b.backup_id}`}
                                   title="Restore Backup"
-                                  className="inline-flex items-center gap-1 rounded-md border border-status-warning-border bg-status-warning-bg px-2.5 py-1 text-xs font-semibold text-status-warning transition-colors hover:opacity-90 disabled:opacity-40 cursor-pointer"
+                                  className="inline-flex items-center gap-1 rounded-md border border-border-subtle px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary disabled:opacity-40 cursor-pointer"
                                 >
                                   <Icon name="restart" size={13} />
                                   <span>Restore</span>
@@ -899,9 +858,10 @@ export function BackupListPage() {
                               Deleted Server
                             </span>
                           ) : (
-                            <div className="font-semibold text-sm text-text-primary truncate">
+                            <Link to={`/servers/${b.server_id}/backups`} onClick={(e) => e.stopPropagation()}
+                              className="block truncate text-sm font-semibold text-text-primary hover:text-text-accent hover:underline">
                               {server.name}
-                            </div>
+                            </Link>
                           )}
                           <HashBadge hash={b.backup_id} />
                         </div>
@@ -948,7 +908,7 @@ export function BackupListPage() {
 
                       {b.error_message && (
                         <p className="rounded-lg border border-status-danger-border bg-status-danger-bg/40 px-2.5 py-1.5 font-mono text-[11px] text-status-danger line-clamp-2">
-                          {b.error_message}
+                          {notice(b.error_message, "Check backup details.")}
                         </p>
                       )}
 
@@ -961,7 +921,7 @@ export function BackupListPage() {
                             type="button"
                             onClick={() => setRestoreTarget(b)}
                             disabled={restoreBackup.isPending}
-                            className="inline-flex items-center gap-1 rounded-md border border-status-warning-border bg-status-warning-bg px-2.5 py-1 text-xs font-semibold text-status-warning disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                            className="inline-flex items-center gap-1 rounded-md border border-border-subtle px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-surface-hover disabled:opacity-40 cursor-pointer"
                           >
                             <Icon name="restart" size={12} />
                             <span>Restore</span>
@@ -1036,6 +996,11 @@ export function BackupListPage() {
             </>
           )}
         </>
+      )}
+
+      {showSchedule && (
+        <CreateScheduleModal servers={serverList} serverMap={serverMap}
+          scopedServerId={scopedFilterServerId} onClose={() => setShowSchedule(false)} />
       )}
 
       {/* Create Backup Modal */}

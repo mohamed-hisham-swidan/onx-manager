@@ -1,18 +1,45 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { describe, expect, it, vi, beforeEach } from "vitest";
 import { InfoPage } from "./InfoPage";
 import { DISCORD_URL, DOCUMENTATION_URL, GITHUB_URL } from "./communityLinks";
 import type { SystemStatusResponse } from "@/types";
 
-const { getSetupStatus } = vi.hoisted(() => ({ getSetupStatus: vi.fn() }));
-vi.mock("@/services/api", () => ({ createAuthenticatedApi: () => ({ getSetupStatus }) }));
+const { getSetupStatus, health, getHostResources } = vi.hoisted(() => ({
+  getSetupStatus: vi.fn(),
+  health: vi.fn(),
+  getHostResources: vi.fn(),
+}));
+vi.mock("@/services/api", () => ({
+  createAuthenticatedApi: () => ({ getSetupStatus, health, getHostResources }),
+}));
+
+const HEALTH = {
+  status: "ok",
+  version: "0.1.1",
+  database: "connected",
+  uptime_seconds: 3900,
+  docker: true,
+};
+
+const HOST = {
+  total_cpus: 8,
+  total_ram_mb: 16384,
+  disk_total_bytes: 100 * 1024 * 1024 * 1024,
+  disk_free_bytes: 40 * 1024 * 1024 * 1024,
+  disk_used_bytes: 60 * 1024 * 1024 * 1024,
+  disk_path: "/srv/onx/private-data",
+  allocations: [{ id: "srv-1", name: "SecretServerName" }],
+};
 
 function renderInfoPage(props?: { supportDonationUrl?: string | null }) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <InfoPage {...props} />
+      <MemoryRouter>
+        <InfoPage {...props} />
+      </MemoryRouter>
     </QueryClientProvider>,
   );
 }
@@ -33,6 +60,12 @@ function expectSafeExternalLink(link: HTMLElement, href: string) {
 }
 
 describe("InfoPage", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    health.mockResolvedValue(HEALTH);
+    getHostResources.mockResolvedValue(HOST);
+  });
+
   it("shows live panel details and the project resource destinations", async () => {
     getSetupStatus.mockResolvedValue(STATUS);
     renderInfoPage();
@@ -112,11 +145,55 @@ describe("InfoPage", () => {
     expect(await screen.findByRole("heading", { name: "ONX Manager" })).toBeInTheDocument();
   });
 
-  it("shows the unofficial-project notice", async () => {
+  it("does not duplicate the unofficial-project notice shown in the sidebar", async () => {
     getSetupStatus.mockResolvedValue(STATUS);
     renderInfoPage();
+    expect(await screen.findByRole("heading", { name: "ONX Manager" })).toBeInTheDocument();
     expect(
-      await screen.findByText(/not affiliated with or endorsed by Mojang or Microsoft/),
-    ).toBeInTheDocument();
+      screen.queryByText(/not affiliated with or endorsed by Mojang or Microsoft/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("copies only validated display fields without paths, server names, or untrusted values", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    getSetupStatus.mockResolvedValue({
+      ...STATUS,
+      version: "0.1.1",
+      deployment_profile: "local",
+    } as SystemStatusResponse);
+    renderInfoPage();
+
+    expect(await screen.findByText("v0.1.1")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Copy diagnostics/i }));
+
+    expect(writeText).toHaveBeenCalled();
+    const copied = String(writeText.mock.calls[0][0]);
+    expect(copied).toContain("Panel version: v0.1.1");
+    expect(copied).toContain("Deployment: Local Panel");
+    expect(copied).toContain("License: AGPL-3.0");
+    expect(copied).not.toContain("/srv/onx/private-data");
+    expect(copied).not.toContain("SecretServerName");
+    expect(copied).not.toContain("disk_path");
+  });
+
+  it("shows panel shortcuts linking to settings, backups, and servers", async () => {
+    getSetupStatus.mockResolvedValue(STATUS);
+    renderInfoPage();
+
+    expect(await screen.findByRole("heading", { name: "ONX Manager" })).toBeInTheDocument();
+    const shortcuts = screen.getByRole("navigation", { name: "Panel shortcuts" });
+    expect(within(shortcuts).getByRole("link", { name: /Appearance & Settings/i })).toHaveAttribute(
+      "href",
+      "/settings?tab=appearance",
+    );
+    expect(within(shortcuts).getByRole("link", { name: /Backups/i })).toHaveAttribute(
+      "href",
+      "/backups",
+    );
+    expect(within(shortcuts).getByRole("link", { name: /Servers/i })).toHaveAttribute(
+      "href",
+      "/servers",
+    );
   });
 });

@@ -66,13 +66,13 @@ export function PageHeader({
           )}
           <div className="min-w-0">
             <div className="flex items-center gap-2.5">
-              <Heading className="truncate text-xl font-bold tracking-tight text-text-primary">
+              <Heading className="text-2xl font-semibold tracking-tight text-text-primary">
                 {title}
               </Heading>
               {badge}
             </div>
             {description && (
-              <p className="mt-0.5 truncate text-xs text-text-muted sm:text-sm">
+              <p className="mt-0.5 text-xs text-text-muted sm:text-sm">
                 {description}
               </p>
             )}

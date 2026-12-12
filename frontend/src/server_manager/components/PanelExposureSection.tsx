@@ -538,7 +538,7 @@ export function PanelExposureSection() {
                 type="button"
                 onClick={() => handleSelectMethod("cloudflare_tunnel")}
                 disabled={isUpdating}
-                className="px-3 py-1.5 rounded-lg border border-accent-primary/40 bg-accent-primary/10 hover:bg-accent-primary/20 text-accent-primary text-xs font-medium transition-colors disabled:opacity-50"
+                className="px-3 py-1.5 rounded-lg border border-accent-primary/40 bg-accent-primary/10 hover:bg-accent-primary/20 text-text-accent text-xs font-medium transition-colors disabled:opacity-50"
               >
                 Use Cloudflare Tunnel
               </button>
@@ -557,9 +557,9 @@ export function PanelExposureSection() {
 
       {/* Active Public Address Card */}
       {isCurrentlyActive && publicUrl && (
-        <div className="p-4 rounded-xl bg-status-success-bg border border-status-success-border space-y-3">
+        <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-status-success uppercase tracking-wider">
+            <span className="text-xs font-medium text-text-secondary">
               Provider-reported Panel Address
             </span>
             <div className="flex items-center gap-2">
@@ -586,7 +586,7 @@ export function PanelExposureSection() {
               href={publicUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="font-mono text-sm font-semibold text-accent-primary hover:underline flex items-center gap-1.5 break-all"
+              className="font-mono text-sm font-semibold text-text-accent hover:underline flex items-center gap-1.5 break-all"
             >
               <span>{publicUrl}</span>
               <Icon name="external" size={14} />
@@ -716,7 +716,7 @@ export function PanelExposureSection() {
                 onClick={() => setCloudflareMode("token")}
                 className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
                   cloudflareMode === "token"
-                    ? "bg-accent-primary text-accent-contrast-text shadow-xs"
+                    ? "bg-surface-card text-text-accent shadow-xs"
                     : "text-text-secondary hover:text-text-primary"
                 }`}
               >
@@ -729,7 +729,7 @@ export function PanelExposureSection() {
                 onClick={() => setCloudflareMode("quick")}
                 className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
                   cloudflareMode === "quick"
-                    ? "bg-accent-primary text-accent-contrast-text shadow-xs"
+                    ? "bg-surface-card text-text-accent shadow-xs"
                     : "text-text-secondary hover:text-text-primary"
                 }`}
               >
@@ -761,7 +761,7 @@ export function PanelExposureSection() {
                     href="https://one.dash.cloudflare.com/"
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-accent-primary hover:underline"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-text-accent hover:underline"
                   >
                     <span>Open Cloudflare Tunnels</span>
                     <Icon name="external" size={13} />
@@ -862,7 +862,7 @@ export function PanelExposureSection() {
               <div className="space-y-4">
                 <div
                   role="note"
-                  className="p-3.5 rounded-lg bg-status-warning-bg border border-status-warning-border flex items-start gap-2.5 text-xs text-status-warning"
+                  className="flex items-start gap-2.5 text-xs text-text-secondary"
                 >
                   <Icon name="info" size={16} className="shrink-0 mt-0.5" />
                   <span>
@@ -885,7 +885,7 @@ export function PanelExposureSection() {
 
                 {isQuickActive && isEnabled && panel?.status === "ACTIVE" && publicUrl && (
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-lg bg-surface-card border border-status-success-border">
-                    <span className="font-mono text-xs text-accent-primary break-all">{publicUrl}</span>
+                    <span className="font-mono text-xs text-text-accent break-all">{publicUrl}</span>
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
@@ -899,7 +899,7 @@ export function PanelExposureSection() {
                         href={publicUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="px-2.5 py-1 rounded border border-border-default text-xs text-accent-primary hover:bg-surface-hover inline-flex items-center gap-1"
+                        className="px-2.5 py-1 rounded border border-border-default text-xs text-text-accent hover:bg-surface-hover inline-flex items-center gap-1"
                       >
                         <span>Open</span>
                         <Icon name="external" size={12} />

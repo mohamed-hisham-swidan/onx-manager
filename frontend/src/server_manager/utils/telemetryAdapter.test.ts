@@ -194,6 +194,39 @@ describe("telemetryAdapter (honest telemetry math)", () => {
     expect(result.activeSchedulesCount).not.toBe(3);
   });
 
+  it("excludes backup schedules whose enabled flag is missing instead of counting them as active", () => {
+    const schedules = [
+      {
+        id: "sch-backup-missing-enabled",
+        name: "Unflagged backup",
+        cron_expression: "0 3 * * *",
+        task_name: "run_backup_task",
+        params: { server_id: "srv-1" },
+        enabled: undefined,
+        last_run_at: null,
+        created_at: null,
+      },
+      {
+        id: "sch-backup-enabled",
+        name: "Nightly backup",
+        cron_expression: "0 3 * * *",
+        task_name: "run_backup_task",
+        params: { server_id: "srv-1" },
+        enabled: true,
+        last_run_at: null,
+        created_at: null,
+      },
+    ] as unknown as ScheduleResponse[];
+
+    const result = getHostTelemetry({
+      servers: [makeServer()],
+      snapshotsByServerId: {},
+      schedules,
+    });
+
+    expect(result.activeSchedulesCount).toBe(1);
+  });
+
   it("folds pending upgrades into attention without double-counting crashed servers", () => {
     const servers = [
       makeServer({ server_id: "s1", status: "running", has_pending_upgrade: true }),

@@ -57,7 +57,7 @@ export function AppearanceSettingsSection() {
   };
 
   return (
-    <div className="space-y-6" data-testid="appearance-settings-section">
+    <div className="space-y-4" data-testid="appearance-settings-section">
       {/* Unified Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
@@ -244,7 +244,7 @@ export function AppearanceSettingsSection() {
           </p>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {THEME_SKINS.map((s) => {
             const isSelected = skin === s.id;
             return (
@@ -303,7 +303,6 @@ export function AppearanceSettingsSection() {
         <div className="flex flex-wrap items-center gap-2">
           {accentOptions.map((item) => {
             const isSelected = accent === item.id;
-            const useDarkCheck = item.id === "theme" && skin === "amber" && theme === "dark";
             return (
               <button
                 key={item.id}
@@ -325,7 +324,7 @@ export function AppearanceSettingsSection() {
                     <Icon
                       name="check"
                       size={9}
-                      className={useDarkCheck ? "text-text-inverse" : "text-white"}
+                      className="text-accent-contrast-text"
                     />
                   )}
                 </span>
@@ -342,15 +341,15 @@ export function AppearanceSettingsSection() {
           <span className="text-xs font-semibold uppercase tracking-wider text-text-muted">
             Preview
           </span>
-          <span className="text-[11px] font-mono text-text-muted">
-            {theme} · {skin} · {accent} · {cornerStyle}
+          <span className="text-xs text-text-muted">
+            {activeSkinMeta.name} · {theme === "dark" ? "Dark" : "Light"} · {accentOptions.find((item) => item.id === accent)?.name} · {cornerStyle === "sharp" ? "Sharp" : "Rounded"}
           </span>
         </div>
 
         <div className="rounded-lg border border-border-subtle bg-surface-page p-3.5 flex flex-wrap items-center justify-between gap-3 pointer-events-none select-none">
           <div className="flex items-center gap-3 min-w-0">
             <span className="h-2.5 w-2.5 rounded-full bg-status-success shrink-0" />
-            <div className="min-w-0 font-mono text-xs text-text-primary truncate">
+            <div className="min-w-0 text-xs text-text-primary">
               survival-main · Online · 20.0 TPS · 2.4 / 6 GB
             </div>
           </div>

@@ -184,4 +184,25 @@ describe("AppearanceSettingsSection - Corner Style Setting", () => {
     expect(document.documentElement).toHaveAttribute("data-accent", "rose");
     expect(localStorage.getItem("onx_theme")).toBe("light");
   });
+
+  it("shows human-readable preview names and a semantic checkmark on the selected accent", () => {
+    useUIStore.setState({
+      theme: "dark",
+      skin: "graphite",
+      accent: "theme",
+      cornerStyle: "rounded",
+    });
+    render(<AppearanceSettingsSection />);
+
+    expect(
+      screen.getByText("Obsidian Graphite · Dark · Skin Default · Rounded"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/dark · graphite · theme · rounded/i)).not.toBeInTheDocument();
+
+    const selectedAccent = screen.getByRole("button", { name: /Skin Default/i });
+    const checkIcon = selectedAccent.querySelector("svg");
+    expect(checkIcon).not.toBeNull();
+    expect(checkIcon?.getAttribute("class") ?? "").toContain("text-accent-contrast-text");
+    expect(checkIcon?.getAttribute("class") ?? "").not.toContain("text-white");
+  });
 });

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { SearchInput } from "@/components/ui/SearchInput";
+import { FilterPopover } from "@/components/ui/FilterPopover";
 import { ViewModeToggle, type ViewMode } from "@/components/ui/ViewModeToggle";
 import { STATUS_MAP } from "@/server_manager/types";
 import {
@@ -75,7 +76,7 @@ function FilterMenu<T extends string>({
         <div
           role="menu"
           aria-label={`${label} options`}
-          className="absolute left-0 z-30 mt-1.5 min-w-[180px] max-h-64 overflow-y-auto rounded-xl border border-border-default bg-surface-elevated p-1 shadow-xl"
+          className="absolute right-0 z-30 mt-1.5 min-w-[180px] max-h-64 overflow-y-auto rounded-xl border border-border-default bg-surface-elevated p-1 shadow-xl"
         >
           {options.map((opt) => {
             const selected = opt.value === value;
@@ -173,7 +174,7 @@ export function ServersToolbar({
         ? "All Statuses"
         : s === "attention"
           ? "Needs Attention"
-          : STATUS_MAP[s]?.label ?? s,
+          : STATUS_MAP[s]?.label ?? "Unknown",
   }));
 
   const loaderOptions: MenuOption<string>[] = [
@@ -186,56 +187,55 @@ export function ServersToolbar({
 
   return (
     <div className="space-y-2.5">
-      <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
+      <div className="relative flex flex-wrap items-center gap-2">
         {/* Search Input */}
         <SearchInput
           value={search}
           onChange={onSearchChange}
-          placeholder="Search servers, branches or addresses"
+          placeholder="Search servers"
+          title="Search by server, branch or address"
           aria-label="Search servers"
-          containerClassName="flex-1 min-w-0"
+          containerClassName="min-w-0 grow basis-56"
           inputClassName="rounded-xl bg-surface-card focus:ring-2"
         />
 
-        {/* Inline Filters, Sort & View Toggle */}
+        <div role="group" aria-label="Server status" className="inline-flex items-center rounded-lg border border-border-subtle bg-surface-elevated p-0.5">
+          {[["all", "All"], ["running", "Online"], ["stopped", "Offline"]].map(([value, label]) => (
+            <button key={value} type="button" aria-pressed={statusFilter === value}
+              onClick={() => onStatusFilterChange(value)}
+              className="rounded-md px-3 py-1.5 text-xs font-medium text-text-muted hover:text-text-primary aria-pressed:bg-surface-card aria-pressed:text-text-primary aria-pressed:shadow-2xs">
+              {label}
+            </button>
+          ))}
+        </div>
+        <FilterPopover count={
+          [loaderFilter, modeFilter, exposureFilter].filter((value) => value !== "all").length +
+          Number(!["all", "running", "stopped"].includes(statusFilter))
+        }>
+          <label>Status
+            <select value={statusFilter} onChange={(event) => onStatusFilterChange(event.target.value)}>
+              {statusOptions.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </label>
+          <label>Loader
+            <select value={loaderFilter} onChange={(event) => onLoaderFilterChange(event.target.value)}>
+              {loaderOptions.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </label>
+          <label>Mode
+            <select value={modeFilter} onChange={(event) => onModeFilterChange(event.target.value)}>
+              {MODE_OPTIONS.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </label>
+          <label>Exposure
+            <select value={exposureFilter} onChange={(event) => onExposureFilterChange(event.target.value)}>
+              <option value="all">All routes</option>
+              <option value="public">Public address</option>
+              <option value="local">No public address</option>
+            </select>
+          </label>
+        </FilterPopover>
         <div className="flex flex-wrap items-center gap-2">
-          <FilterMenu
-            label="Status"
-            value={statusFilter}
-            options={statusOptions}
-            onChange={onStatusFilterChange}
-            active={statusFilter !== "all"}
-          />
-
-          {availableLoaders.length > 0 && (
-            <FilterMenu
-              label="Loader"
-              value={loaderFilter}
-              options={loaderOptions}
-              onChange={onLoaderFilterChange}
-              active={loaderFilter !== "all"}
-            />
-          )}
-
-          <FilterMenu
-            label="Mode"
-            value={modeFilter}
-            options={MODE_OPTIONS}
-            onChange={onModeFilterChange}
-            active={modeFilter !== "all"}
-          />
-
-          <FilterMenu
-            label="Exposure"
-            value={exposureFilter}
-            options={[
-              { value: "all", label: "All routes" },
-              { value: "public", label: "Public address" },
-              { value: "local", label: "No public address" },
-            ]}
-            onChange={onExposureFilterChange}
-            active={exposureFilter !== "all"}
-          />
           <FilterMenu
             label="Sort"
             value={sortKey}

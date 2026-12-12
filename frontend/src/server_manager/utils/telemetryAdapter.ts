@@ -2,7 +2,7 @@ import type { ServerResponse } from "@/server_manager/types";
 import type { BackupResponse, HostResourceBudget, ScheduleResponse } from "@/types";
 import type { MetricsSnapshot } from "@/services/api";
 import type { ServerLiveTelemetry } from "@/server_manager/components/servers/serversUtils";
-import { isBackupSchedule } from "@/server_manager/components/backups/backupUtils";
+import { isActiveBackupSchedule } from "@/server_manager/components/backups/backupUtils";
 import { formatRelativeTime, parseServerDate } from "@/server_manager/utils/format";
 
 export interface ServerStatusCounts {
@@ -56,6 +56,10 @@ function roundTo1(value: number): number {
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+export function isDatabaseReady(status?: string): boolean {
+  return Boolean(status && ["ok", "connected", "healthy", "ready"].includes(status.trim().toLowerCase()));
 }
 
 export function formatRamGb(mb: number): string {
@@ -305,7 +309,7 @@ export function getHostTelemetry({
   }
 
   const activeSchedulesCount = Array.isArray(schedules)
-    ? schedules.filter((sch) => sch.enabled !== false && isBackupSchedule(sch)).length
+    ? schedules.filter(isActiveBackupSchedule).length
     : null;
 
   return {

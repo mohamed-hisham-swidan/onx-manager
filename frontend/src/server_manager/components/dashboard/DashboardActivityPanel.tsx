@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Icon, type IconName } from "@/components/ui/Icon";
 import { createAuthenticatedApi } from "@/services/api";
@@ -32,6 +33,12 @@ interface UnifiedFeedItem {
   subtitle?: string;
   statusBadge?: { label: string; className: string };
   operationId?: string;
+  href?: string;
+}
+
+function eventDestination(serverId: string, eventType: string) {
+  const section = /backup/i.test(eventType) ? "backups" : /exposure/i.test(eventType) ? "network" : "activity";
+  return `/servers/${serverId}/${section}`;
 }
 
 function presentEventType(
@@ -360,6 +367,7 @@ export function DashboardActivityPanel({
 
       items.push({
         key: `ws-${ev.id}`,
+        href: ev.server_id && serverNames[ev.server_id] ? eventDestination(ev.server_id, ev.event_type) : undefined,
         category: "event",
         timestampMs: ms,
         icon: pres.icon,
@@ -422,6 +430,7 @@ export function DashboardActivityPanel({
           const pres = presentEventType(log.event_type, resolvedName);
           items.push({
             key: `act-${log.id}`,
+            href: resolvedName ? eventDestination(log.server_id, log.event_type) : undefined,
             category: "event",
             timestampMs: ms,
             icon: pres.icon,
@@ -500,6 +509,10 @@ export function DashboardActivityPanel({
             setHistoryOpen(false);
             void handleOpenOperation(item.operationId!);
           }}>{content}</button>
+        ) : item.href ? (
+          <Link to={item.href} className="block rounded-lg hover:bg-surface-hover" onClick={() => setHistoryOpen(false)}>
+            {content}
+          </Link>
         ) : content}</li>;
       })}
     </ul>

@@ -1,4 +1,6 @@
 import { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
+import { notice } from "@/server_manager/utils/notice";
 import { Icon } from "@/components/ui/Icon";
 import { Modal } from "@/components/ui/Modal";
 import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
@@ -7,10 +9,9 @@ import { TableSkeleton } from "@/components/Skeleton";
 import {
   useCreateSchedule,
   useDeleteSchedule,
-  useSchedulesList,
 } from "@/server_manager/hooks/useBackups";
+import type { UseQueryResult } from "@tanstack/react-query";
 import { toast } from "@/stores/toastStore";
-import { ApiError } from "@/services/api";
 import { formatDateTime, formatRelativeTime } from "@/server_manager/utils/format";
 import {
   BACKUP_SCOPES,
@@ -18,6 +19,7 @@ import {
   getScopeMeta,
   getTierMeta,
   isBackupSchedule,
+  isForbiddenError,
   isValidCronExpression,
 } from "./backupUtils";
 import { SchedulePicker } from "./SchedulePicker";
@@ -25,106 +27,25 @@ import type { ServerResponse } from "@/server_manager/types";
 import type { ScheduleResponse } from "@/types";
 
 export interface BackupSchedulesTabProps {
-  servers: ServerResponse[];
   serverMap: Map<string, string>;
   canManageSchedules: boolean;
   scopedServerId?: string;
-}
-
-function isForbiddenError(err: unknown): boolean {
-  if (err instanceof ApiError && err.status === 403) return true;
-  if (err instanceof Error && /\b403\b|forbidden|permission/i.test(err.message)) return true;
-  return false;
+  schedulesQuery: Pick<UseQueryResult<ScheduleResponse[]>, "data" | "error" | "isLoading" | "refetch">;
 }
 
 export function BackupSchedulesTab({
-  servers,
   serverMap,
   canManageSchedules,
   scopedServerId,
+  schedulesQuery,
 }: BackupSchedulesTabProps) {
-  const schedulesQuery = useSchedulesList();
-  const createSchedule = useCreateSchedule();
   const deleteSchedule = useDeleteSchedule();
-
-  const [createOpen, setCreateOpen] = useState(false);
-
-  const [selectedServerId, setSelectedServerId] = useState("");
-  const [scheduleName, setScheduleName] = useState("");
-  const [nameEdited, setNameEdited] = useState(false);
-  const [cronExpression, setCronExpression] = useState("0 4 * * *");
-  const [tier, setTier] = useState<"tier_1" | "tier_2">("tier_1");
-  const [backupType, setBackupType] = useState("full");
-  const [formError, setFormError] = useState<string | null>(null);
-
   const backupSchedules = useMemo(
-    () =>
-      (schedulesQuery.data ?? []).filter(
-        (s) =>
-          isBackupSchedule(s) &&
-          (!scopedServerId || String(s.params?.server_id ?? "") === scopedServerId),
-      ),
+    () => (schedulesQuery.data ?? []).filter((job) =>
+      isBackupSchedule(job) && (!scopedServerId || job.params?.server_id === scopedServerId),
+    ),
     [schedulesQuery.data, scopedServerId],
   );
-
-  const openCreateModal = () => {
-    const preferredServer = scopedServerId
-      ? servers.find((s) => s.server_id === scopedServerId)
-      : servers[0];
-    const defaultSrv = preferredServer?.server_id ?? scopedServerId ?? "";
-    const defaultName = preferredServer?.name
-      ? `${preferredServer.name} Daily Backup`
-      : "Automated Daily Backup";
-    setSelectedServerId(defaultSrv);
-    setScheduleName(defaultName);
-    setNameEdited(false);
-    setCronExpression("0 4 * * *");
-    setTier("tier_1");
-    setBackupType("full");
-    setFormError(null);
-    setCreateOpen(true);
-  };
-
-  const handleServerChange = (nextId: string) => {
-    setSelectedServerId(nextId);
-    if (!nameEdited) {
-      const srvName = serverMap.get(nextId);
-      setScheduleName(srvName ? `${srvName} Daily Backup` : "Automated Daily Backup");
-    }
-  };
-
-  const activeCron = cronExpression.trim();
-
-  const handleCreateSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    setFormError(null);
-    if (!selectedServerId) {
-      setFormError("Please select a target server.");
-      return;
-    }
-    if (!isValidCronExpression(activeCron)) {
-      setFormError("Please enter a valid 5-field cron expression.");
-      return;
-    }
-
-    try {
-      await createSchedule.mutateAsync({
-        name: scheduleName.trim() || undefined,
-        cron_expression: activeCron,
-        task_name: "run_backup_task",
-        params: {
-          server_id: selectedServerId,
-          backup_type: backupType,
-          tier,
-        },
-        enabled: true,
-      });
-      toast("success", "Schedule created", "Automated backup schedule saved.");
-      setCreateOpen(false);
-    } catch (err) {
-      setFormError(err instanceof Error ? err.message : "Failed to create schedule");
-    }
-  };
 
   const handleDeleteSchedule = (sched: ScheduleResponse) => {
     deleteSchedule.mutate(sched.id, {
@@ -132,7 +53,7 @@ export function BackupSchedulesTab({
         toast("success", "Schedule deleted", `Removed schedule "${sched.name}".`);
       },
       onError: (err) => {
-        toast("error", "Delete failed", err instanceof Error ? err.message : "Could not delete schedule");
+        toast("error", "Delete failed", notice(err, "Could not delete schedule."));
       },
     });
   };
@@ -141,22 +62,6 @@ export function BackupSchedulesTab({
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-sm text-text-muted">
-          Run automatic backups on a recurring schedule.
-        </p>
-        <button
-          type="button"
-          onClick={openCreateModal}
-          disabled={readOnlyMode}
-          title={readOnlyMode ? "Settings permission required to manage schedules" : undefined}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3.5 py-2 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shadow-2xs"
-        >
-          <Icon name="plus" size={14} />
-          <span>New Schedule</span>
-        </button>
-      </div>
-
       {readOnlyMode && (
         <div className="rounded-xl border border-status-info-border bg-status-info-bg/40 px-4 py-2.5 text-xs text-status-info flex items-center gap-2">
           <Icon name="lock" size={14} className="shrink-0" />
@@ -168,11 +73,7 @@ export function BackupSchedulesTab({
         <TableSkeleton rows={3} cols={6} />
       ) : schedulesQuery.error && !isForbiddenError(schedulesQuery.error) ? (
         <ErrorState
-          message={
-            schedulesQuery.error instanceof Error
-              ? schedulesQuery.error.message
-              : "Failed to load schedules"
-          }
+          message={notice(schedulesQuery.error, "Could not load schedules. Try again.")}
           onRetry={() => schedulesQuery.refetch()}
         />
       ) : backupSchedules.length === 0 ? (
@@ -180,32 +81,20 @@ export function BackupSchedulesTab({
           icon="clock"
           title="No backup schedules yet"
           description="Set up recurring snapshots or encrypted archives so your worlds stay protected automatically."
-          action={
-            !readOnlyMode ? (
-              <button
-                type="button"
-                onClick={openCreateModal}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer shadow-2xs"
-              >
-                <Icon name="plus" size={14} />
-                <span>Create First Schedule</span>
-              </button>
-            ) : undefined
-          }
         />
       ) : (
         <>
           {/* Desktop Table */}
-          <div className="hidden md:block overflow-hidden rounded-xl border border-border-subtle bg-surface-card shadow-2xs">
-            <table className="w-full text-sm text-text-primary border-collapse">
+          <div className="hidden lg:block overflow-x-auto rounded-xl border border-border-subtle bg-surface-card shadow-2xs">
+            <table className="w-full border-collapse text-sm text-text-primary [&_td]:px-3 [&_th]:px-3 [&_th]:whitespace-nowrap [&_td:nth-child(6)]:whitespace-nowrap">
               <thead>
-                <tr className="border-b border-border-subtle bg-surface-muted/40 text-xs font-semibold uppercase tracking-wider text-text-secondary">
+                <tr className="border-b border-border-subtle bg-surface-muted/40 text-xs font-medium text-text-muted">
                   <th className="px-4 py-3 text-left">Schedule</th>
                   <th className="px-4 py-3 text-left">Server</th>
                   <th className="px-4 py-3 text-left">Frequency</th>
                   <th className="px-4 py-3 text-left">Backup Type</th>
                   <th className="px-4 py-3 text-left">Next Run</th>
-                  <th className="px-4 py-3 text-left">Last Dispatched</th>
+                  <th className="px-4 py-3 text-left">Last run</th>
                   <th className="px-4 py-3 text-left">Status</th>
                   <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
@@ -222,18 +111,21 @@ export function BackupSchedulesTab({
                   return (
                     <tr key={sched.id} className="hover:bg-surface-hover/40 transition-colors">
                       <td className="px-4 py-3 font-semibold text-text-primary">{sched.name}</td>
-                      <td className="px-4 py-3 text-text-secondary">{srvName}</td>
-                      <td className="px-4 py-3">
-                        <div className="text-xs font-medium text-text-primary">
-                          {describeCronExpression(sched.cron_expression)}
-                        </div>
-                        <span className="inline-block mt-0.5 rounded bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-text-muted">
-                          {sched.cron_expression}
-                        </span>
+                      <td className="px-4 py-3 text-text-secondary">
+                        {serverMap.has(srvId) ? <Link className="hover:text-text-accent hover:underline" to={`/servers/${srvId}/backups`}>{srvName}</Link> : srvName}
                       </td>
                       <td className="px-4 py-3">
-                        <div className="flex items-center gap-2">
-                          <span className="rounded-full border border-border-subtle bg-surface-muted px-2.5 py-0.5 text-xs font-medium text-text-primary">
+                        <div className="whitespace-nowrap text-xs font-medium text-text-primary">
+                          {describeCronExpression(sched.cron_expression)}
+                        </div>
+                        <span className="mt-1 block whitespace-nowrap font-mono text-[11px] text-text-muted">
+                          {sched.cron_expression}
+                        </span>
+                        {sched.timezone && <span className="text-[11px] text-text-muted">{sched.timezone}</span>}
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex flex-col items-start gap-1">
+                          <span className="whitespace-nowrap rounded-full border border-border-subtle bg-surface-muted px-2.5 py-0.5 text-xs font-medium text-text-primary">
                             {tierMeta.label}
                           </span>
                           <span className="text-xs text-text-muted">{scopeMeta.shortLabel}</span>
@@ -252,9 +144,8 @@ export function BackupSchedulesTab({
                             <div className="font-medium text-text-primary">
                               {formatRelativeTime(sched.next_run_at) || "soon"}
                             </div>
-                            <div className="text-[11px] text-text-muted">
+                            <div className="whitespace-nowrap text-[11px] text-text-muted">
                               {formatDateTime(sched.next_run_at)}
-                              {sched.timezone ? ` · ${sched.timezone}` : ""}
                             </div>
                           </div>
                         ) : (
@@ -304,7 +195,7 @@ export function BackupSchedulesTab({
           </div>
 
           {/* Mobile Cards */}
-          <div className="md:hidden space-y-3">
+          <div className="lg:hidden space-y-3">
             {backupSchedules.map((sched) => {
               const params = sched.params ?? {};
               const srvId = typeof params.server_id === "string" ? params.server_id : "";
@@ -321,7 +212,9 @@ export function BackupSchedulesTab({
                   <div className="flex items-start justify-between gap-2">
                     <div>
                       <div className="font-semibold text-sm text-text-primary">{sched.name}</div>
-                      <div className="text-xs text-text-muted">{srvName}</div>
+                      <div className="text-xs text-text-muted">
+                        {serverMap.has(srvId) ? <Link className="text-text-accent hover:underline" to={`/servers/${srvId}/backups`}>{srvName}</Link> : srvName}
+                      </div>
                     </div>
                     <span
                       className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold border ${
@@ -334,12 +227,12 @@ export function BackupSchedulesTab({
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 text-xs text-text-secondary">
-                    <span>{describeCronExpression(sched.cron_expression)}</span>
+                    <span>{describeCronExpression(sched.cron_expression)} {sched.timezone}</span>
                     <span className="font-mono text-[11px] bg-surface-muted px-1.5 py-0.5 rounded">
                       {sched.cron_expression}
                     </span>
                     <span>·</span>
-                    <span>{tierMeta.label}</span>
+                    <span className="whitespace-nowrap">{tierMeta.label}</span>
                     <span>·</span>
                     <span>{scopeMeta.shortLabel}</span>
                   </div>
@@ -348,7 +241,7 @@ export function BackupSchedulesTab({
                       {sched.next_run_at && (
                         <div>
                           Next run: {formatRelativeTime(sched.next_run_at) || "soon"}
-                          {sched.timezone ? ` (${sched.timezone})` : ""}
+                          <div>{formatDateTime(sched.next_run_at)}</div>
                         </div>
                       )}
                       <div>
@@ -373,10 +266,51 @@ export function BackupSchedulesTab({
         </>
       )}
 
-      {/* Create Schedule Modal */}
+    </div>
+  );
+}
+
+export function CreateScheduleModal({ servers, scopedServerId, serverMap, onClose }: {
+  servers: ServerResponse[];
+  scopedServerId?: string;
+  serverMap: Map<string, string>;
+  onClose: () => void;
+}) {
+  const createSchedule = useCreateSchedule();
+  const [selectedServerId, setSelectedServerId] = useState(scopedServerId ?? servers[0]?.server_id ?? "");
+  const [customName, setCustomName] = useState<string | null>(null);
+  const serverName = serverMap.get(selectedServerId);
+  const scheduleName = customName ?? (serverName ? `${serverName} Daily Backup` : "Automated Daily Backup");
+  const [cronExpression, setCronExpression] = useState("0 4 * * *");
+  const [tier, setTier] = useState<"tier_1" | "tier_2">("tier_1");
+  const [backupType, setBackupType] = useState("full");
+  const [formError, setFormError] = useState<string | null>(null);
+  const activeCron = cronExpression.trim();
+
+  const handleCreateSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!selectedServerId) return setFormError("Please select a target server.");
+    if (!isValidCronExpression(activeCron)) return setFormError("Please enter a valid 5-field cron expression.");
+    setFormError(null);
+    try {
+      await createSchedule.mutateAsync({
+        name: scheduleName.trim() || undefined,
+        cron_expression: activeCron,
+        task_name: "run_backup_task",
+        params: { server_id: selectedServerId, backup_type: tier === "tier_2" ? "full" : backupType, tier },
+        enabled: true,
+      });
+      toast("success", "Schedule created", "Automated backup schedule saved.");
+      onClose();
+    } catch (err) {
+      setFormError(notice(err, "Could not create schedule. Try again."));
+    }
+  };
+
+  return (
       <Modal
-        open={createOpen}
-        onClose={() => setCreateOpen(false)}
+        open
+        onClose={onClose}
         title="New Backup Schedule"
         description="Automate recurring snapshots or encrypted archives."
         size="lg"
@@ -397,7 +331,7 @@ export function BackupSchedulesTab({
                 id="schedule-server"
                 aria-label="Target server"
                 value={scopedServerId ?? selectedServerId}
-                onChange={(e) => handleServerChange(e.target.value)}
+                onChange={(e) => setSelectedServerId(e.target.value)}
                 disabled={Boolean(scopedServerId) || createSchedule.isPending}
                 aria-readonly={Boolean(scopedServerId) || undefined}
                 className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:border-border-focus focus:outline-hidden focus:ring-2 focus:ring-border-focus disabled:opacity-50"
@@ -436,10 +370,7 @@ export function BackupSchedulesTab({
                 id="schedule-name"
                 type="text"
                 value={scheduleName}
-                onChange={(e) => {
-                  setNameEdited(true);
-                  setScheduleName(e.target.value);
-                }}
+                onChange={(e) => setCustomName(e.target.value)}
                 placeholder="Survival Daily Backup"
                 disabled={createSchedule.isPending}
                 className="w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 text-sm text-text-primary focus:border-border-focus focus:outline-hidden focus:ring-2 focus:ring-border-focus"
@@ -516,7 +447,7 @@ export function BackupSchedulesTab({
           <div className="flex justify-end gap-2 pt-2 border-t border-border-subtle">
             <button
               type="button"
-              onClick={() => setCreateOpen(false)}
+              onClick={onClose}
               disabled={createSchedule.isPending}
               className="rounded-lg border border-border-default bg-surface-page px-3.5 py-2 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer"
             >
@@ -532,7 +463,5 @@ export function BackupSchedulesTab({
           </div>
         </form>
       </Modal>
-
-    </div>
   );
 }

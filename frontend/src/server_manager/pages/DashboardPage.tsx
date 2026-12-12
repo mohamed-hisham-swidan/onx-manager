@@ -10,6 +10,9 @@ import {
   useStopServer,
 } from "@/server_manager/hooks/useServers";
 import { useHostResources } from "@/server_manager/hooks/useHostResources";
+import { useSchedulesList } from "@/server_manager/hooks/useBackups";
+import { isActiveBackupSchedule } from "@/server_manager/components/backups/backupUtils";
+import { formatDateTime, formatRelativeTime, parseServerDate } from "@/server_manager/utils/format";
 import { useFleetMetrics } from "@/server_manager/components/servers/useFleetMetrics";
 import { useFleetPermissions } from "@/server_manager/components/servers/serversUtils";
 import { DashboardHeader } from "@/server_manager/components/dashboard/DashboardHeader";
@@ -117,14 +120,20 @@ export function DashboardPage() {
     retry: false,
   });
 
-  const canFetchSchedules = typeof api?.listSchedules === "function";
-  const schedulesQuery = useQuery({
-    queryKey: queryKeys.schedules.list(),
-    queryFn: () => api.listSchedules(),
-    enabled: canFetchSchedules,
-    staleTime: 30_000,
-    retry: false,
-  });
+  const schedulesQuery = useSchedulesList();
+  const nextBackup = useMemo(() => {
+    let next;
+    let earliest = Infinity;
+    for (const job of schedulesQuery.data ?? []) {
+      if (!isActiveBackupSchedule(job)) continue;
+      const time = parseServerDate(job.next_run_at)?.getTime();
+      if (time && time > nowMs && time < earliest) {
+        earliest = time;
+        next = job;
+      }
+    }
+    return next;
+  }, [schedulesQuery.data, nowMs]);
 
   const serverNames = useMemo(() => {
     const map: Record<string, string> = {};
@@ -370,7 +379,24 @@ export function DashboardPage() {
                 onRestart={handleRestart}
                 onRetryProvisioning={handleRetryProvisioning}
                 onCopyAddress={handleCopyAddress}
-              />
+              >
+                {nextBackup && (
+                  <Link
+                    to="/backups?tab=schedules"
+                    className="mt-4 flex items-center gap-3 rounded-xl border border-border-subtle bg-surface-card px-4 py-3 hover:border-border-hover"
+                  >
+                    <Icon name="clock" size={18} className="shrink-0 text-text-accent" />
+                    <div className="min-w-0 flex-1">
+                      <h2 className="text-xs text-text-muted">Next backup</h2>
+                      <div className="truncate text-sm font-medium">{nextBackup.name}</div>
+                    </div>
+                    <span className="text-xs text-text-accent" title={formatDateTime(nextBackup.next_run_at)}>
+                      {formatRelativeTime(nextBackup.next_run_at)}
+                    </span>
+                    <Icon name="chevron-right" size={14} className="text-text-muted" />
+                  </Link>
+                )}
+              </DashboardFleetPanel>
             </section>
 
             <section className="flex min-h-0 min-w-0 flex-col">

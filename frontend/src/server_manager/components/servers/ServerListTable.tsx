@@ -122,7 +122,7 @@ export function ServerListTable({
                       size={40}
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <Link
                           to={`/servers/${s.server_id}/console`}
                           title={s.name}
@@ -130,7 +130,7 @@ export function ServerListTable({
                             e.stopPropagation();
                             if (isDeleting) e.preventDefault();
                           }}
-                          className="truncate font-semibold text-text-primary hover:text-text-accent hover:underline"
+                          className="break-words font-semibold text-text-primary hover:text-text-accent hover:underline"
                         >
                           {s.name}
                         </Link>
@@ -145,7 +145,12 @@ export function ServerListTable({
                           {cleanMotd}
                         </p>
                       )}
-                      {backupLabel(s.server_id) && <p className="text-[11px] text-text-muted">{backupLabel(s.server_id)}</p>}
+                      {backupLabel(s.server_id) && (
+                        <Link to={`/servers/${s.server_id}/backups`} onClick={(event) => event.stopPropagation()}
+                          className="block text-[11px] text-text-muted hover:text-text-accent hover:underline">
+                          {backupLabel(s.server_id)}
+                        </Link>
+                      )}
                       {isRunning && <p className="mt-1 text-[11px] text-text-secondary lg:hidden">
                         {telemetry?.players ?? "—"} players · {telemetry?.tps?.toFixed(1) ?? "—"} TPS · {formatMemoryMb(telemetry?.ramUsedMb)} RAM · {telemetry?.cpuPercent?.toFixed(1) ?? "—"}% CPU
                       </p>}
@@ -202,7 +207,7 @@ export function ServerListTable({
                 {/* Live Telemetry or Static Specs */}
                 <td className="hidden px-3 py-3 lg:table-cell">
                   {isRunning ? (
-                    <div className="space-y-1 font-mono text-xs tabular-nums">
+                    <div className="space-y-1 whitespace-nowrap text-xs tabular-nums">
                       <div className="flex items-center gap-2.5 text-text-primary">
                         <span>
                           {telemetry?.players ?? "—"}/{s.max_players || 20} players
@@ -212,12 +217,11 @@ export function ServerListTable({
                           {telemetry?.tps != null ? `${telemetry.tps.toFixed(1)} TPS` : "— TPS"}
                         </span>
                       </div>
+                      <div className="text-[11px] text-text-muted">
+                        RAM {telemetry?.ramUsedMb != null ? formatRamGb(telemetry.ramUsedMb) : "—"}
+                        {ramLimitMb ? ` / ${formatRamGb(ramLimitMb)}` : ""}
+                      </div>
                       <div className="flex items-center gap-2 text-[11px] text-text-muted">
-                        <span>
-                          RAM {telemetry?.ramUsedMb != null ? formatRamGb(telemetry.ramUsedMb) : "—"}
-                          {ramLimitMb ? ` / ${formatRamGb(ramLimitMb)}` : ""}
-                        </span>
-                        <span>·</span>
                         <span>
                           CPU {telemetry?.cpuPercent != null ? `${telemetry.cpuPercent.toFixed(1)}%` : "—"}
                         </span>
@@ -230,9 +234,9 @@ export function ServerListTable({
                       </div>
                     </div>
                   ) : (
-                    <div className="font-mono text-xs text-text-muted capitalize">
-                      {s.gamemode || "survival"} · {s.max_players || 20} slots ·{" "}
-                      {ramLimitMb ? formatMemoryMb(ramLimitMb) : "Auto"}
+                    <div className="space-y-1 whitespace-nowrap text-xs text-text-muted capitalize">
+                      <div>{s.gamemode || "survival"} · {s.max_players || 20} slots</div>
+                      <div>RAM {ramLimitMb ? formatMemoryMb(ramLimitMb) : "Auto"}</div>
                     </div>
                   )}
                 </td>
@@ -262,7 +266,7 @@ export function ServerListTable({
 
                 {/* Actions */}
                 <td className="px-3 py-3 max-md:col-span-2 max-md:pt-0" onClick={(e) => e.stopPropagation()}>
-                  <div className="flex flex-wrap items-center justify-end gap-1">
+                  <div className="flex flex-wrap items-center justify-end gap-1 md:min-w-36">
                     {allowPower && ["stopped", "created", "crashed"].includes(s.status) && (
                       <button
                         type="button"
@@ -270,7 +274,7 @@ export function ServerListTable({
                         disabled={isBusy || isCooldown}
                         aria-label={`Start ${s.name}`}
                         title="Start"
-                        className="inline-flex h-8 items-center gap-1 rounded-lg bg-accent-primary px-3 text-xs font-semibold text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-50 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-border-subtle bg-surface-elevated px-3 text-xs font-semibold text-text-primary hover:bg-surface-hover disabled:opacity-50"
                       >
                         <Icon name="play" size={12} />
                         <span>{isBusy || isCooldown ? "Starting..." : "Start"}</span>

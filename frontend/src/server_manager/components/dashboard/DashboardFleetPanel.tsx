@@ -17,6 +17,7 @@ import type { ServerResponse } from "@/server_manager/types";
 import type { HostResourceBudget } from "@/types";
 
 export interface DashboardFleetPanelProps {
+  children?: React.ReactNode;
   servers: ServerResponse[];
   onRefresh: () => void;
   metricsByServerId: Record<string, ServerLiveTelemetry>;
@@ -43,6 +44,7 @@ function isStartable(server: ServerResponse): boolean {
 }
 
 export function DashboardFleetPanel({
+  children,
   servers,
   onRefresh,
   metricsByServerId,
@@ -82,13 +84,14 @@ export function DashboardFleetPanel({
     estimatedStartAllRamMb > hostBudget.available_ram_mb;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col rounded-xl border border-border-subtle bg-surface-card">
-      <div className="flex flex-wrap items-center gap-3 border-b border-border-subtle px-4 py-3 text-xs">
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex min-h-[51px] flex-wrap items-center gap-3 rounded-t-xl border border-border-subtle bg-surface-card px-4 py-3 text-xs">
         <h2 className="mr-auto text-sm font-semibold">Fleet Overview</h2>
         {startableServers.length > 1 && <button type="button" className="text-text-secondary hover:underline" onClick={() => setConfirmStartAllOpen(true)}>Start All</button>}
         <Link to="/servers" className="inline-flex items-center gap-1 text-text-accent hover:underline">All Servers <Icon name="chevron-right" size={13} /></Link>
       </div>
       <div ref={ref} className="min-h-0 flex-1">
+        <div className="rounded-b-xl border-x border-b border-border-subtle bg-surface-card">
         {servers.slice(0, limit).map((s) => {
           const id = s.server_id;
           const metrics = metricsByServerId[id];
@@ -106,7 +109,7 @@ export function DashboardFleetPanel({
                   <StatusBadge status={s.status} />
                   {s.active_branch && s.active_branch !== "main" && <span className="max-w-24 truncate text-[11px] text-text-muted">{s.active_branch}</span>}
                 </div>
-                <div className="flex items-center gap-2 text-[11px] text-text-muted">
+                <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-text-muted @lg:flex-nowrap">
                   <span className="shrink-0 capitalize">{s.server_type} {s.minecraft_version}</span>
                   {s.provisioning_error && <span className="truncate">{notice(s.provisioning_error, "Check the install settings.")}</span>}
                   <button type="button" className={`relative truncate hover:underline ${isPublic ? "text-text-accent" : ""}`} title={address} aria-label={`Copy join address ${address}`} onClick={(event) => onCopyAddress(address, id, event)}>
@@ -131,6 +134,8 @@ export function DashboardFleetPanel({
             </article>
           );
         })}
+        </div>
+        {servers.length < limit && children}
       </div>
       <ConfirmDialog
         open={confirmStartAllOpen}

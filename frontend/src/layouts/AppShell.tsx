@@ -62,11 +62,11 @@ export function AppShell() {
       <main
         id="main-content"
         tabIndex={-1}
-        className={`min-h-[calc(100vh-3.5rem)] pt-14 lg:[@media(min-height:40rem)]:has-[.dashboard-workspace]:pb-0 lg:[@media(min-height:40rem)]:has-[.dashboard-workspace]:h-dvh lg:[@media(min-height:40rem)]:has-[.dashboard-workspace]:flex-none overflow-y-auto [scrollbar-gutter:stable] pb-16 transition-all duration-200 outline-hidden flex flex-col flex-1 min-h-0 ${
+        className={`pt-14 lg:[@media(min-height:40rem)]:has-[.dashboard-workspace]:pb-0 lg:[@media(min-height:40rem)]:has-[.dashboard-workspace]:h-dvh lg:[@media(min-height:40rem)]:has-[.dashboard-workspace]:flex-none overflow-y-auto [scrollbar-gutter:stable] pb-16 transition-[padding-left] duration-200 outline-hidden flex flex-col flex-1 min-h-0 ${
           sidebarOpen ? "lg:pl-[var(--sidebar-width,14rem)]" : "lg:pl-0"
         }`}
       >
-        <div className="mx-auto w-full max-w-[1880px] p-4 sm:p-6 lg:px-8 lg:py-6 pb-16 flex flex-col flex-1 min-h-0">
+        <div className="mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 flex-col p-4 sm:p-6 lg:px-8">
           <ErrorBoundary>
             <Suspense fallback={<RouteFallback />}>
               <Outlet />

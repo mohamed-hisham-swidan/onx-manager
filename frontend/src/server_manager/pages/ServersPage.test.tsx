@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -430,7 +430,7 @@ describe("ServersPage", () => {
     expect(screen.getByRole("button", { name: "Import Existing Server" })).toBeInTheDocument();
   });
 
-  it("renders quick-deploy card when exactly 1 server exists and uses 2-column grid", () => {
+  it("renders quick-deploy card when exactly 1 server exists and uses the md two-column grid", () => {
     vi.mocked(useServersList).mockReturnValue({
       data: [mockServers[0]],
       isLoading: false,
@@ -443,10 +443,11 @@ describe("ServersPage", () => {
     expect(screen.getByText("Deploy Another Instance")).toBeInTheDocument();
     const grid = screen.getByTestId("servers-cards-grid");
     expect(grid.className).toContain("md:grid-cols-2");
-    expect(grid.className).not.toContain("xl:grid-cols-3");
+    expect(grid.className).toContain("2xl:grid-cols-3");
+    expect(grid.className.split(" ")).not.toContain("xl:grid-cols-3");
   });
 
-  it("adapts cards grid dynamically between 2-column (<= 2 cards) and 3-column (>= 3 cards)", () => {
+  it("uses a static md two-column and 2xl three-column cards grid regardless of card count", () => {
     vi.mocked(useServersList).mockReturnValue({
       data: [mockServers[0], mockServers[1]],
       isLoading: false,
@@ -457,7 +458,8 @@ describe("ServersPage", () => {
     const { unmount } = renderPage();
     const twoCardGrid = screen.getByTestId("servers-cards-grid");
     expect(twoCardGrid.className).toContain("md:grid-cols-2");
-    expect(twoCardGrid.className).not.toContain("xl:grid-cols-3");
+    expect(twoCardGrid.className).toContain("2xl:grid-cols-3");
+    expect(twoCardGrid.className.split(" ")).not.toContain("xl:grid-cols-3");
     unmount();
 
     vi.mocked(useServersList).mockReturnValue({
@@ -470,7 +472,8 @@ describe("ServersPage", () => {
     renderPage();
     const threeCardGrid = screen.getByTestId("servers-cards-grid");
     expect(threeCardGrid.className).toContain("md:grid-cols-2");
-    expect(threeCardGrid.className).toContain("xl:grid-cols-3");
+    expect(threeCardGrid.className).toContain("2xl:grid-cols-3");
+    expect(threeCardGrid.className.split(" ")).not.toContain("xl:grid-cols-3");
   });
 
   it("filters by search, status, loader, mode, sort, and resets via Clear filters", async () => {
@@ -556,23 +559,64 @@ describe("ServersPage", () => {
     expect(screen.queryByLabelText("Start Restoring World")).not.toBeInTheDocument();
   });
 
-  it("uses the Dashboard primary Start button styling in Cards and List views", async () => {
+  it("uses the secondary Start button styling in Cards and List views", async () => {
     const user = userEvent.setup();
     renderPage();
 
     const cardStart = screen.getByLabelText("Start Beta Plot");
     expect(cardStart).toHaveTextContent("Start");
-    expect(cardStart.className).toContain("bg-accent-primary");
-    expect(cardStart.className).toContain("text-accent-contrast-text");
-    expect(cardStart.className).toContain("hover:bg-accent-hover");
+    expect(cardStart.className).toContain("border-border-subtle");
+    expect(cardStart.className).toContain("bg-surface-elevated");
+    expect(cardStart.className).toContain("text-text-primary");
+    expect(cardStart.className).toContain("hover:bg-surface-hover");
 
     await user.click(screen.getByRole("button", { name: "Compact list view" }));
 
     const listStart = screen.getByLabelText("Start Beta Plot");
     expect(listStart).toHaveTextContent("Start");
-    expect(listStart.className).toContain("bg-accent-primary");
-    expect(listStart.className).toContain("text-accent-contrast-text");
-    expect(listStart.className).toContain("hover:bg-accent-hover");
+    expect(listStart.className).toContain("border-border-subtle");
+    expect(listStart.className).toContain("bg-surface-elevated");
+    expect(listStart.className).toContain("text-text-primary");
+    expect(listStart.className).toContain("hover:bg-surface-hover");
+  });
+
+  it("filters by status pills and native filter selects with badge and Escape dismissal", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    const search = screen.getByLabelText("Search servers");
+    expect(search).toHaveAttribute("placeholder", "Search servers");
+    expect(search).toHaveAttribute("title", "Search by server, branch or address");
+
+    const pills = screen.getByRole("group", { name: "Server status" });
+    expect(screen.getByRole("button", { name: /Sort:/ })).toBeInTheDocument();
+    await user.click(within(pills).getByRole("button", { name: "Online" }));
+    expect(screen.getByText("Alpha World")).toBeInTheDocument();
+    expect(screen.queryByText("Beta Plot")).not.toBeInTheDocument();
+
+    await user.click(within(pills).getByRole("button", { name: "Offline" }));
+    expect(screen.getByText("Beta Plot")).toBeInTheDocument();
+    expect(screen.queryByText("Alpha World")).not.toBeInTheDocument();
+
+    await user.click(within(pills).getByRole("button", { name: "All" }));
+    expect(screen.getByText("Alpha World")).toBeInTheDocument();
+    expect(screen.getByText("Beta Plot")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Filters/ }));
+    expect(screen.getByLabelText("Status")).toBeInTheDocument();
+    expect(screen.getByLabelText("Loader")).toBeInTheDocument();
+    expect(screen.getByLabelText("Mode")).toBeInTheDocument();
+    expect(screen.getByLabelText("Exposure")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Loader"), {
+      target: { value: "paper" },
+    });
+    expect(screen.getByText("Beta Plot")).toBeInTheDocument();
+    expect(screen.queryByText("Alpha World")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Filters/ })).toHaveTextContent("1");
+
+    fireEvent.keyDown(screen.getByLabelText("Loader"), { key: "Escape" });
+    expect(screen.queryByLabelText("Loader")).not.toBeInTheDocument();
   });
 
   it("hides default/empty MOTD filler in Cards and List views", async () => {

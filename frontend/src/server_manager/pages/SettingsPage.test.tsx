@@ -216,7 +216,10 @@ describe("SettingsPage", () => {
   it("shows error on initial fetch failure and ForbiddenState on 403", () => {
     mockError = new Error("Settings failed to load");
     const { unmount } = renderPage();
-    expect(screen.getByText("Settings failed to load")).toBeInTheDocument();
+    expect(
+      screen.getByText("Could not load settings. Check your connection and try again."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Settings failed to load")).not.toBeInTheDocument();
     unmount();
 
     mockError = new Error("403 Forbidden - permission 'settings:read' required");
@@ -459,12 +462,14 @@ describe("SettingsPage", () => {
     }));
   });
 
-  it("applies wider 2xl max-width classes on SettingsShell without changing xl laptop widths", () => {
+  it("uses the full-width SettingsShell frame without page-level max-width classes", () => {
     const { container } = renderPage();
     const outerWrapper = container.firstElementChild;
-    expect(outerWrapper).toHaveClass("max-w-6xl", "xl:max-w-[78rem]", "2xl:max-w-[86rem]");
+    expect(outerWrapper).toHaveClass("w-full");
+    expect(outerWrapper?.className ?? "").not.toContain("max-w-");
     const tabPanel = screen.getByRole("tabpanel");
-    expect(tabPanel).toHaveClass("max-w-4xl", "2xl:max-w-5xl");
+    expect(tabPanel).toHaveClass("min-w-0", "flex-1");
+    expect(tabPanel.className).not.toContain("max-w-");
   });
 
   it("shows the exact current session and refetches after revoking other devices", async () => {

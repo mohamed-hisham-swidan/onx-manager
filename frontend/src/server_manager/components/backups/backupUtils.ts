@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { useAuthPermissions } from "@/hooks/useAuthPermissions";
-import { createAuthenticatedApi } from "@/services/api";
+import { ApiError, createAuthenticatedApi } from "@/services/api";
 import { formatDateTime } from "@/server_manager/utils/format";
 import type { BackupResponse, ScheduleResponse } from "@/types";
 
@@ -49,8 +49,8 @@ export function getScopeMeta(scope: string): ScopeMeta {
   return (
     SCOPE_MAP.get(scope) ?? {
       value: scope,
-      label: scope.charAt(0).toUpperCase() + scope.slice(1),
-      shortLabel: scope.charAt(0).toUpperCase() + scope.slice(1),
+      label: "Custom selection",
+      shortLabel: "Custom",
     }
   );
 }
@@ -98,7 +98,7 @@ export function getStatusMeta(status: string): StatusMeta {
     return STATUS_META[normalized];
   }
   return {
-    label: status.charAt(0).toUpperCase() + status.slice(1).replace(/_/g, " "),
+    label: "Unknown",
     badgeClass: "bg-surface-elevated text-text-secondary border border-border-subtle",
     pulse: false,
   };
@@ -441,8 +441,17 @@ export function formatCronPreview(expr: string): string | null {
   return `Runs ${description.charAt(0).toLowerCase()}${description.slice(1)}`;
 }
 
+export function isForbiddenError(err: unknown): boolean {
+  if (err instanceof ApiError && err.status === 403) return true;
+  return err instanceof Error && /\b403\b|forbidden|permission/i.test(err.message);
+}
+
 export function isBackupSchedule(schedule: ScheduleResponse): boolean {
   return schedule.task_name === "run_backup_task" || schedule.task_name === "backup";
+}
+
+export function isActiveBackupSchedule(schedule: ScheduleResponse): boolean {
+  return schedule.enabled && isBackupSchedule(schedule);
 }
 
 export function useBackupPermissions(serverId?: string) {

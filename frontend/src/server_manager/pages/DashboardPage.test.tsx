@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor, within, act } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within, act, renderHook } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { DashboardPage } from "./DashboardPage";
@@ -232,6 +232,8 @@ import {
   useStopServer,
 } from "@/server_manager/hooks/useServers";
 import { useHostResources } from "@/server_manager/hooks/useHostResources";
+import { useSchedulesList } from "@/server_manager/hooks/useBackups";
+import { queryKeys } from "@/services/queryClient";
 
 function makeQueryClient(seedAdmin = true) {
   const qc = new QueryClient({
@@ -409,7 +411,14 @@ describe("DashboardPage", () => {
     const backupRegion = screen.getByRole("region", { name: "Backups and Schedules" });
     expect(await within(backupRegion).findByText("1.5 GB")).toBeInTheDocument();
     expect(within(backupRegion).getByText("1 saved")).toBeInTheDocument();
-    expect(within(backupRegion).getByText("2 scheduled")).toBeInTheDocument();
+    expect(within(backupRegion).getByRole("link", { name: "Backups" })).toHaveAttribute(
+      "href",
+      "/backups",
+    );
+    expect(within(backupRegion).getByRole("link", { name: "2 scheduled" })).toHaveAttribute(
+      "href",
+      "/backups?tab=schedules",
+    );
     expect(screen.queryByText("0.5 GB")).not.toBeInTheDocument();
   });
 
@@ -680,9 +689,12 @@ describe("DashboardPage", () => {
 
     // Fleet panel fills the measured slot with min-h-0 instead of forcing h-full.
     const fleetHeading = screen.getByRole("heading", { name: "Fleet Overview" });
-    const fleetCard = fleetHeading.closest(".rounded-xl");
-    expect(fleetCard?.className).not.toContain("h-full");
-    expect(fleetCard?.className).toContain("min-h-0");
+    const fleetHeader = fleetHeading.closest(".rounded-t-xl");
+    expect(fleetHeader).not.toBeNull();
+    const fleetPanel = fleetHeader?.parentElement;
+    expect(fleetPanel?.className).toContain("min-h-0");
+    expect(fleetPanel?.className).toContain("flex-1");
+    expect(fleetPanel?.className).not.toContain("h-full");
   });
 
   it("hides attention banner once the crashed server console has been opened and re-shows on a new crash", async () => {
@@ -783,5 +795,98 @@ describe("DashboardPage", () => {
     const fleetRegion = await screen.findByRole("region", { name: "Fleet and Players" });
     expect(within(fleetRegion).queryByText(/health warn/i)).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("refreshes a previously cached empty schedule list to one active backup schedule", async () => {
+    const qc = makeQueryClient();
+    qc.setQueryData(queryKeys.schedules.list(), []);
+    mockApi.listSchedules.mockResolvedValue([
+      {
+        id: "sch-run",
+        name: "Nightly",
+        cron_expression: "0 3 * * *",
+        task_name: "run_backup_task",
+        params: { server_id: "srv-1" },
+        enabled: true,
+        last_run_at: null,
+        created_at: null,
+      },
+      {
+        id: "sch-paused",
+        name: "Paused",
+        cron_expression: "0 6 * * *",
+        task_name: "run_backup_task",
+        params: { server_id: "srv-1" },
+        enabled: false,
+        last_run_at: null,
+        created_at: null,
+      },
+      {
+        id: "sch-metrics",
+        name: "Metrics",
+        cron_expression: "*/5 * * * *",
+        task_name: "metrics_collect",
+        params: {},
+        enabled: true,
+        last_run_at: null,
+        created_at: null,
+      },
+    ] as ScheduleResponse[]);
+
+    renderPage(qc);
+
+    const backupRegion = screen.getByRole("region", { name: "Backups and Schedules" });
+    expect(
+      await within(backupRegion).findByRole("link", { name: "1 scheduled" }),
+    ).toHaveAttribute("href", "/backups?tab=schedules");
+    expect(within(backupRegion).queryByText("0 scheduled")).not.toBeInTheDocument();
+    expect(within(backupRegion).queryByText("3 scheduled")).not.toBeInTheDocument();
+  });
+
+  it("shows the next enabled backup run as a shortcut to schedules", async () => {
+    const nextRun = new Date(Date.now() + 35 * 60_000).toISOString();
+    mockApi.listSchedules.mockResolvedValue([
+      {
+        id: "sch-next",
+        name: "Tomorrow Nightly",
+        cron_expression: "0 3 * * *",
+        task_name: "run_backup_task",
+        params: { server_id: "srv-1" },
+        enabled: true,
+        last_run_at: null,
+        next_run_at: nextRun,
+        created_at: null,
+      },
+    ] as ScheduleResponse[]);
+
+    renderPage();
+
+    expect(await screen.findByText("Next backup")).toBeInTheDocument();
+    const card = screen.getByText("Next backup").closest("a");
+    expect(card).not.toBeNull();
+    expect(card).toHaveAttribute("href", "/backups?tab=schedules");
+    expect(screen.getByText("Tomorrow Nightly")).toBeInTheDocument();
+    expect(card?.textContent ?? "").toMatch(/in \d+m/);
+    expect(card?.textContent ?? "").not.toContain("just now");
+  });
+
+  it("shares a fresh schedules query on mount, focus, and a minute interval", async () => {
+    const qc = makeQueryClient();
+    renderHook(() => useSchedulesList(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      ),
+    });
+
+    await waitFor(() => {
+      expect(mockApi.listSchedules).toHaveBeenCalled();
+    });
+    const query = qc.getQueryCache().find({ queryKey: queryKeys.schedules.list() });
+    const options = query?.options as
+      | { staleTime?: unknown; refetchOnWindowFocus?: unknown; refetchInterval?: unknown }
+      | undefined;
+    expect(options?.staleTime).toBe(0);
+    expect(options?.refetchOnWindowFocus).toBe(true);
+    expect(options?.refetchInterval).toBe(60_000);
   });
 });

@@ -454,6 +454,60 @@ describe("DashboardActivityPanel", () => {
     expect(screen.queryByText(/03b2ea67c4db450faac98f39f021b318/)).not.toBeInTheDocument();
   });
 
+  it("links activity events to the matching server section", async () => {
+    const baseSec = Math.floor(Date.now() / 1000) - 60;
+    mockApi.getServerActivity.mockResolvedValue({
+      items: [
+        {
+          id: "act-backup-link",
+          server_id: "srv-1",
+          timestamp: baseSec + 30,
+          event_type: "backup.completed",
+          actor_type: "system",
+          actor_id: null,
+          summary: "Backup completed",
+          details: {},
+        },
+        {
+          id: "act-exposure-link",
+          server_id: "srv-1",
+          timestamp: baseSec + 20,
+          event_type: "exposure.changed",
+          actor_type: "user",
+          actor_id: "u1",
+          summary: "Exposure changed",
+          details: {},
+        },
+        {
+          id: "act-start-link",
+          server_id: "srv-1",
+          timestamp: baseSec + 10,
+          event_type: "server.started",
+          actor_type: "user",
+          actor_id: "u1",
+          summary: "Server started",
+          details: {},
+        },
+      ],
+      total: 3,
+      limit: 5,
+      offset: 0,
+    });
+
+    renderPanel();
+
+    const backupLink = await screen.findByRole("link", {
+      name: /Backup completed/i,
+    });
+    expect(backupLink).toHaveAttribute("href", "/servers/srv-1/backups");
+
+    const exposureLink = screen.getByRole("link", { name: /Exposure changed/i });
+    expect(exposureLink).toHaveAttribute("href", "/servers/srv-1/network");
+
+    const activityLink = screen.getByRole("link", { name: /Server started/i });
+    expect(activityLink).toHaveAttribute("href", "/servers/srv-1/activity");
+  });
+
   it("deduplicates live PascalCase WebSocket events against persisted dot-case activity logs", async () => {
     const baseSec = Math.floor(Date.now() / 1000) - 4;
     mockApi.getServerActivity.mockResolvedValue({
