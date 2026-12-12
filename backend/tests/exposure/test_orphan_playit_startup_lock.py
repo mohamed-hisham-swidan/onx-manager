@@ -163,7 +163,12 @@ async def test_orphan_reconciliation_releases_db_before_network(tmp_path: Path, 
     # connection may be checked out while the reconciler is in its network
     # phase: its read session must already be closed.
     assert client.pool_checked_out == 0
-    assert counts == {"exposure_rows_deleted": 1, "remote_tunnels_deleted": 1}
+    assert counts["exposure_rows_deleted"] == 1
+    assert counts["remote_tunnels_deleted"] == 1
+    assert counts["deleted_count"] == 1
+    assert counts["remote_tunnels_failed"] == 0
+    assert counts["failed_count"] == 0
+    assert counts["failures"] == []
     assert client.deleted_ids == ["tun-orphan"]
 
     async with UnitOfWork() as uow:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import gc
 import os
 from pathlib import Path
@@ -57,6 +58,7 @@ from app.modules.exposure.infrastructure.playit_agent import (
 from app.modules.exposure.infrastructure.playit_api import (
     PlayitAllocationFullError,
     PlayitApiClient,
+    PlayitApiError,
     PlayitAuthError,
     PlayitRateLimitError,
     PlayitRundataDto,
@@ -135,6 +137,195 @@ async def _seed_claimed_agent() -> None:
         await uow.commit()
 
 
+def _raw_playit_tunnel(
+    tunnel_id: str,
+    name: str,
+    *,
+    local_port: int = 25565,
+    address: str | None = None,
+    pending: bool = False,
+) -> dict:
+    raw: dict = {
+        "id": tunnel_id,
+        "name": name,
+        "port_type": "tcp",
+        "proto": "tcp",
+        "local_ip": "127.0.0.1",
+        "local_port": local_port,
+        "agent_id": "agent-1",
+        "origin": {
+            "type": "agent",
+            "data": {"agent_id": "agent-1", "local_ip": "127.0.0.1", "local_port": local_port},
+        },
+    }
+    if pending:
+        raw.update(
+            {
+                "is_disabled": True,
+                "disabled_reason": "over-port-limit",
+                "alloc": {"status": "disabled", "data": {"reason": "over-port-limit"}},
+            }
+        )
+    else:
+        addr = address or f"{tunnel_id}.tun.ply.gg"
+        raw.update(
+            {
+                "display_address": addr,
+                "assigned_domain": addr,
+                "is_disabled": False,
+                "alloc": {
+                    "status": "allocated",
+                    "data": {"assigned_domain": addr, "port_start": 20000, "port_end": 20001},
+                },
+            }
+        )
+    return raw
+
+
+class _RouterResponse:
+    def __init__(self, status: int, payload: dict | None = None, text: str = "") -> None:
+        self.status = status
+        self._payload = payload
+        self._text = text
+
+    async def json(self) -> dict:
+        return copy.deepcopy(self._payload)
+
+    async def text(self) -> str:
+        return self._text
+
+
+class _RouterContext:
+    def __init__(self, response: _RouterResponse) -> None:
+        self._response = response
+
+    async def __aenter__(self) -> _RouterResponse:
+        return self._response
+
+    async def __aexit__(self, *args: object) -> bool:
+        return False
+
+
+class _PlayitRouter:
+    """Stateful in-memory stand-in for the provider HTTP endpoints."""
+
+    def __init__(self, *, fail_deletes: bool = False) -> None:
+        self.fail_deletes = fail_deletes
+        self.allocated: list[dict] = [
+            _raw_playit_tunnel(
+                "tun-live", "onx-route-live-target-1", address="live.tun.ply.gg"
+            ),
+            _raw_playit_tunnel("tun-stale-alloc-1", "onx-c11a55-java", local_port=25567),
+            _raw_playit_tunnel("tun-stale-alloc-2", "mcs-minecraft-java", local_port=25568),
+            _raw_playit_tunnel("tun-foreign", "custom-tunnel", local_port=9999),
+        ]
+        self.pending: list[dict] = [
+            _raw_playit_tunnel("tun-stale-pending", "onx-route-dead-target-9", pending=True)
+        ]
+        self.delete_payloads: list[dict] = []
+        self.create_calls = 0
+
+    def request(self, method: str, url: str, headers: dict, json: dict) -> _RouterContext:
+        _ = (method, headers)
+        if url.endswith("/agents/rundata"):
+            payload = {
+                "status": "success",
+                "data": {
+                    "agent_id": "agent-1",
+                    "agent_type": "self-managed",
+                    "account_status": "ready",
+                    "tunnels": copy.deepcopy(self.allocated),
+                    "pending": copy.deepcopy(self.pending),
+                },
+            }
+            return _RouterContext(_RouterResponse(200, payload))
+        if url.endswith("/tunnels/list"):
+            payload = {
+                "status": "success",
+                "data": {
+                    "tcp_alloc": {
+                        "allowed": 4,
+                        "claimed": len(self.allocated),
+                        "desired": 7,
+                    },
+                    "udp_alloc": {"allowed": 4, "claimed": 0, "desired": 0},
+                    "tunnels": copy.deepcopy([*self.allocated, *self.pending]),
+                },
+            }
+            return _RouterContext(_RouterResponse(200, payload))
+        if url.endswith("/tunnels/create"):
+            self.create_calls += 1
+            if len(self.allocated) >= 4:
+                return _RouterContext(
+                    _RouterResponse(
+                        400,
+                        {
+                            "status": "error",
+                            "data": {
+                                "type": "over_limit",
+                                "message": "Maximum free tier allocation reached",
+                            },
+                        },
+                    )
+                )
+            origin = (json.get("origin") or {}).get("data") or {}
+            new_raw = _raw_playit_tunnel(
+                "tun-new-retry",
+                str(json.get("name") or ""),
+                local_port=int(origin.get("local_port") or 25565),
+                address="new.tun.ply.gg",
+            )
+            self.allocated.append(new_raw)
+            return _RouterContext(
+                _RouterResponse(
+                    200,
+                    {
+                        "status": "success",
+                        "data": {"id": "tun-new-retry", "name": json.get("name")},
+                    },
+                )
+            )
+        if url.endswith("/tunnels/delete"):
+            self.delete_payloads.append(dict(json))
+            if self.fail_deletes:
+                return _RouterContext(
+                    _RouterResponse(403, {"status": "fail", "data": "Forbidden"})
+                )
+            tunnel_id = json.get("tunnel_id") or json.get("id")
+            self.allocated = [t for t in self.allocated if t["id"] != tunnel_id]
+            self.pending = [t for t in self.pending if t["id"] != tunnel_id]
+            return _RouterContext(_RouterResponse(200, {"status": "success", "data": {}}))
+        return _RouterContext(_RouterResponse(404, None, "not found"))
+
+
+async def _seed_live_playit_exposure(tmp_path: Path) -> None:
+    from app.modules.exposure.domain.aggregate import (
+        ServerExposure,
+        ServerExposureTarget,
+    )
+    from app.modules.exposure.domain.value_objects import DesiredState, ExposureMethod
+
+    await seed_server("srv-live", "Live", tmp_path / "live", port=25565, status="running")
+    async with UnitOfWork() as uow:
+        live_exp = ServerExposure(
+            server_id="srv-live",
+            method=ExposureMethod.PLAYIT,
+            id="exp-live",
+            desired_state=DesiredState.ENABLED,
+            targets=[
+                ServerExposureTarget(
+                    id="live-target-1",
+                    exposure_id="exp-live",
+                    local_port=25565,
+                    status=ExposureStatus.ACTIVE,
+                    playit_tunnel_id="tun-live",
+                )
+            ],
+        )
+        await SQLServerExposureRepository(uow.session).save(live_exp)
+        await uow.commit()
+
+
 # ===========================================================================
 # PlayitApiClient Infrastructure
 # ===========================================================================
@@ -146,6 +337,15 @@ class TestPlayitApiClient:
         mock_resp.status = status
         if body is not None:
             mock_resp.json = AsyncMock(return_value=body)
+        mock_client = MagicMock()
+        mock_client.request.return_value.__aenter__.return_value = mock_resp
+        return mock_client
+
+    def _html_http(self, status: int, text: str) -> MagicMock:
+        mock_resp = MagicMock()
+        mock_resp.status = status
+        mock_resp.json = AsyncMock(side_effect=ValueError("no json body"))
+        mock_resp.text = AsyncMock(return_value=text)
         mock_client = MagicMock()
         mock_client.request.return_value.__aenter__.return_value = mock_resp
         return mock_client
@@ -192,7 +392,7 @@ class TestPlayitApiClient:
         assert len(rundata.tunnels) == 2
         assert rundata.tunnels[0].display_address == "onx-panel.at.ply.gg:12345"
 
-    async def test_create_and_delete_tunnel_and_404_treated_as_deleted(self) -> None:
+    async def test_create_and_delete_tunnel_and_generic_404_is_failure(self) -> None:
         create_http = self._mock_http(
             200,
             {
@@ -233,8 +433,9 @@ class TestPlayitApiClient:
             "app.modules.exposure.infrastructure.playit_api.get_http_client",
             return_value=missing_del,
         ):
-            # 404 means the tunnel is already gone: idempotent success.
-            assert await PlayitApiClient().delete_tunnel(SECRET_HEX, "tun-missing") is True
+            # A generic 404 without the typed missing-tunnel code is a
+            # failure, not an idempotent success.
+            assert await PlayitApiClient().delete_tunnel(SECRET_HEX, "tun-missing") is False
 
     async def test_get_rundata_parses_pending_tunnels(self) -> None:
         http = self._mock_http(
@@ -495,6 +696,111 @@ class TestPlayitApiClient:
             pytest.raises(PlayitRateLimitError),
         ):
             await PlayitApiClient().list_tunnels(SECRET_HEX)
+
+    async def test_delete_tunnel_sends_tunnel_id_payload(self) -> None:
+        http = self._mock_http(200, {"status": "ok", "data": {}})
+        with patch(
+            "app.modules.exposure.infrastructure.playit_api.get_http_client", return_value=http
+        ):
+            assert await PlayitApiClient().delete_tunnel(SECRET_HEX, "tun-123") is True
+
+        call = http.request.call_args
+        assert call.kwargs["url"].endswith("/tunnels/delete")
+        assert call.kwargs["method"] == "POST"
+        assert call.kwargs["json"] == {"tunnel_id": "tun-123"}
+        assert "id" not in call.kwargs["json"]
+
+    async def test_delete_tunnel_typed_missing_code_vs_generic_404(self) -> None:
+        typed_cases = [
+            (200, {"status": "fail", "data": "TunnelNotFound"}),
+            (404, {"status": "fail", "data": {"type": "TunnelNotFound", "message": "missing"}}),
+        ]
+        for status, body in typed_cases:
+            http = self._mock_http(status, body)
+            client = PlayitApiClient()
+            with patch(
+                "app.modules.exposure.infrastructure.playit_api.get_http_client",
+                return_value=http,
+            ):
+                assert await client.delete_tunnel(SECRET_HEX, "tun-gone") is True
+            assert client.last_delete_error == ""
+
+        generic_cases = [
+            self._mock_http(404, {"status": "error", "data": "not found"}),
+            self._mock_http(404, {"status": "fail", "data": "SomethingElse"}),
+            self._html_http(404, "<html><body>404 Not Found</body></html>"),
+        ]
+        for http in generic_cases:
+            client = PlayitApiClient()
+            with patch(
+                "app.modules.exposure.infrastructure.playit_api.get_http_client",
+                return_value=http,
+            ):
+                assert await client.delete_tunnel(SECRET_HEX, "tun-gone") is False
+            assert "404" in client.last_delete_error
+            assert SECRET_HEX not in client.last_delete_error
+
+    async def test_auth_and_fail_envelopes_preserve_status_and_code(self) -> None:
+        # HTTP 401 surfaces as an auth failure and never as a delete success.
+        http_401 = self._mock_http(401, {"status": "error", "data": "Unauthorized"})
+        client_401 = PlayitApiClient()
+        with patch(
+            "app.modules.exposure.infrastructure.playit_api.get_http_client",
+            return_value=http_401,
+        ):
+            assert await client_401.delete_tunnel(SECRET_HEX, "tun-123") is False
+        assert "401" in client_401.last_delete_error
+        assert "Unauthorized" in client_401.last_delete_error
+        assert SECRET_HEX not in client_401.last_delete_error
+
+        with (
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.get_http_client",
+                return_value=self._mock_http(401, {"status": "error", "data": "Unauthorized"}),
+            ),
+            pytest.raises(PlayitAuthError) as auth_exc,
+        ):
+            await PlayitApiClient().get_rundata(SECRET_HEX)
+        assert auth_exc.value.status_code == 401
+        assert auth_exc.value.provider_code == "Unauthorized"
+        assert SECRET_HEX not in str(auth_exc.value)
+
+        # HTTP 403 is a plain failure preserving status and provider code.
+        http_403 = self._mock_http(403, {"status": "fail", "data": "Forbidden"})
+        client_403 = PlayitApiClient()
+        with patch(
+            "app.modules.exposure.infrastructure.playit_api.get_http_client",
+            return_value=http_403,
+        ):
+            assert await client_403.delete_tunnel(SECRET_HEX, "tun-123") is False
+        assert "403" in client_403.last_delete_error
+        assert "Forbidden" in client_403.last_delete_error
+        assert SECRET_HEX not in client_403.last_delete_error
+
+        # A 2xx fail envelope is rejected, preserving HTTP status and code.
+        http_fail = self._mock_http(200, {"status": "fail", "data": "Unauthorized"})
+        with (
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.get_http_client",
+                return_value=http_fail,
+            ),
+            pytest.raises(PlayitApiError) as fail_exc,
+        ):
+            await PlayitApiClient().get_rundata(SECRET_HEX)
+        assert fail_exc.value.status_code == 200
+        assert fail_exc.value.provider_code == "Unauthorized"
+        assert SECRET_HEX not in str(fail_exc.value)
+
+        http_fail_del = self._mock_http(200, {"status": "fail", "data": "Unauthorized"})
+        client_fail = PlayitApiClient()
+        with patch(
+            "app.modules.exposure.infrastructure.playit_api.get_http_client",
+            return_value=http_fail_del,
+        ):
+            assert await client_fail.delete_tunnel(SECRET_HEX, "tun-123") is False
+        assert "200" in client_fail.last_delete_error
+        assert "Unauthorized" in client_fail.last_delete_error
+        assert SECRET_HEX not in client_fail.last_delete_error
 
 
 # ===========================================================================
@@ -2503,7 +2809,13 @@ class TestPlayitRecoveryClaimAndOrphans:
         # The orphan route and the stale panel tunnel (panel exposure is not
         # playit_http ENABLED) are swept; the live route and the foreign
         # custom tunnel are preserved.
-        assert counts == {"exposure_rows_deleted": 1, "remote_tunnels_deleted": 2}
+        assert counts["exposure_rows_deleted"] == 1
+        assert counts["remote_tunnels_deleted"] == 2
+        assert counts["deleted_count"] == 2
+        assert counts["remote_tunnels_failed"] == 0
+        assert counts["failed_count"] == 0
+        assert counts["failures"] == []
+        assert counts["failure_reasons"] == []
         assert deleted_ids == ["tun-orphan", "tun-panel"]
         async with UnitOfWork() as uow:
             repo = SQLServerExposureRepository(uow.session)
@@ -2511,6 +2823,153 @@ class TestPlayitRecoveryClaimAndOrphans:
             live = await repo.get("srv-live")
             assert live is not None
             assert live.targets[0].playit_tunnel_id == "tun-live"
+
+    async def test_orphan_reconciler_counts_failed_deletes(self, tmp_path: Path) -> None:
+        from app.modules.exposure.domain.aggregate import (
+            ServerExposure,
+            ServerExposureTarget,
+        )
+        from app.modules.exposure.domain.value_objects import DesiredState, ExposureMethod
+
+        await seed_server("srv-live2", "Live2", tmp_path / "live2", port=25565, status="running")
+        async with UnitOfWork() as uow:
+            live_exp = ServerExposure(
+                server_id="srv-live2",
+                method=ExposureMethod.PLAYIT,
+                id="exp-live2",
+                desired_state=DesiredState.ENABLED,
+                targets=[
+                    ServerExposureTarget(
+                        id="live-target-2",
+                        exposure_id="exp-live2",
+                        local_port=25565,
+                        status=ExposureStatus.ACTIVE,
+                        playit_tunnel_id="tun-live2",
+                    )
+                ],
+            )
+            await SQLServerExposureRepository(uow.session).save(live_exp)
+            await uow.commit()
+
+        class _MixedClient:
+            def __init__(self) -> None:
+                self.last_delete_error = ""
+
+            async def get_rundata(self, _secret: str) -> PlayitRundataDto:
+                return PlayitRundataDto(
+                    agent_id="a",
+                    agent_type="self-managed",
+                    account_status="ready",
+                    tunnels=[
+                        PlayitTunnelDto(
+                            id="tun-stale-ok",
+                            name="onx-c11a55-java",
+                            display_address="stale.tun.ply.gg",
+                            port_type="tcp",
+                            local_ip="127.0.0.1",
+                            local_port=25567,
+                        ),
+                        PlayitTunnelDto(
+                            id="tun-stale-bad",
+                            name="mcs-minecraft-java",
+                            display_address="bad.tun.ply.gg",
+                            port_type="tcp",
+                            local_ip="127.0.0.1",
+                            local_port=25568,
+                        ),
+                        PlayitTunnelDto(
+                            id="tun-live2",
+                            name="onx-route-live-target-2",
+                            display_address="live2.tun.ply.gg",
+                            port_type="tcp",
+                            local_ip="127.0.0.1",
+                            local_port=25565,
+                        ),
+                    ],
+                )
+
+            async def delete_tunnel(self, _secret: str, tunnel_id: str) -> bool:
+                if tunnel_id == "tun-stale-bad":
+                    self.last_delete_error = (
+                        "playit.gg API error (HTTP 403, type=, code=Forbidden): Forbidden"
+                    )
+                    return False
+                self.last_delete_error = ""
+                return True
+
+        counts = await reconcile_orphan_playit_tunnels(
+            secret_hex="valid-agent-secret", api_client=_MixedClient()  # type: ignore[arg-type]
+        )
+        assert counts["deleted_count"] == 1
+        assert counts["remote_tunnels_deleted"] == 1
+        assert counts["failed_count"] == 1
+        assert counts["remote_tunnels_failed"] == 1
+        assert len(counts["failures"]) == 1
+        assert "tun-stale-bad" in counts["failures"][0]
+        assert "403" in counts["failures"][0]
+        assert "Forbidden" in counts["failures"][0]
+        assert "valid-agent-secret" not in counts["failures"][0]
+
+    async def test_allocation_full_sweep_then_retry_succeeds(self, tmp_path: Path) -> None:
+        await _seed_claimed_agent()
+        await _seed_live_playit_exposure(tmp_path)
+        await seed_server("srv-new", "New", tmp_path / "new", port=25565, status="running")
+        router = _PlayitRouter(fail_deletes=False)
+
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.get_http_client",
+                return_value=router,
+            ),
+        ):
+            res = await EnableServerExposureHandler(EventBus()).handle(
+                EnableServerExposureCommand(server_id="srv-new")
+            )
+
+        assert res.data["targets"][0]["status"] == "ACTIVE"
+        assert res.data["targets"][0]["public_address"] == "new.tun.ply.gg"
+        assert router.create_calls == 2
+        deleted_keys = {payload.get("tunnel_id") for payload in router.delete_payloads}
+        assert deleted_keys == {"tun-stale-alloc-1", "tun-stale-alloc-2", "tun-stale-pending"}
+        assert all(set(payload.keys()) == {"tunnel_id"} for payload in router.delete_payloads)
+        remaining = {tunnel["id"] for tunnel in router.allocated}
+        assert remaining == {"tun-live", "tun-foreign", "tun-new-retry"}
+        assert router.pending == []
+
+    async def test_allocation_full_surfaces_sweep_failures(self, tmp_path: Path) -> None:
+        await _seed_claimed_agent()
+        await _seed_live_playit_exposure(tmp_path)
+        await seed_server("srv-stuck", "Stuck", tmp_path / "stuck", port=25565, status="running")
+        router = _PlayitRouter(fail_deletes=True)
+
+        with (
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.get_http_client",
+                return_value=router,
+            ),
+        ):
+            res = await EnableServerExposureHandler(EventBus()).handle(
+                EnableServerExposureCommand(server_id="srv-stuck")
+            )
+
+        assert res.data["targets"][0]["status"] == "ERROR"
+        assert res.data["targets"][0]["error_code"] == "PLAYIT_ALLOCATION_FULL"
+        message = res.data["targets"][0]["error_message"]
+        assert "claimed 4 of 4" in message
+        assert "Stale-tunnel cleanup failed" in message
+        assert "403" in message
+        assert "Forbidden" in message
+        assert "tun-stale-alloc-1" in message
+        assert "valid-agent-secret" not in message
+        assert router.create_calls == 1
+        deleted_keys = {payload.get("tunnel_id") for payload in router.delete_payloads}
+        assert deleted_keys == {"tun-stale-alloc-1", "tun-stale-alloc-2", "tun-stale-pending"}
+        assert all(set(payload.keys()) == {"tunnel_id"} for payload in router.delete_payloads)
+        remaining = {tunnel["id"] for tunnel in router.allocated}
+        assert "tun-live" in remaining
+        assert "tun-stale-alloc-1" in remaining
 
 
 async def _wait_for_status_in_list(

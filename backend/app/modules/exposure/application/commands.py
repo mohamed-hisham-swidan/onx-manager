@@ -398,6 +398,80 @@ def _alloc_counts_suffix(inventory: PlayitInventoryDto | None, protocol: str) ->
     )
 
 
+def _allocation_shows_room(inventory: Any, protocol: str) -> bool | None:
+    """True when counters show spare capacity, False when full, None when unknown."""
+    if inventory is None:
+        return None
+    alloc = inventory.udp_alloc if str(protocol).lower() == "udp" else inventory.tcp_alloc
+    if alloc is None or not getattr(alloc, "allowed", 0):
+        return None
+    return bool(alloc.claimed < alloc.allowed)
+
+
+def _redact_secret_text(text: str, secret: str | None) -> str:
+    redacted = text or ""
+    for candidate in {secret or "", (secret or "").strip()}:
+        if candidate:
+            redacted = redacted.replace(candidate, "***")
+    return redacted
+
+
+def _sweep_failure_reasons(sweep_result: Any) -> list[str]:
+    if not isinstance(sweep_result, dict):
+        return []
+    reasons = sweep_result.get("failures") or sweep_result.get("failure_reasons") or []
+    if not isinstance(reasons, list):
+        return []
+    return [str(item) for item in reasons if str(item).strip()]
+
+
+def _sweep_failed_count(sweep_result: Any) -> int:
+    if not isinstance(sweep_result, dict):
+        return 0
+    for key in ("remote_tunnels_failed", "failed_count"):
+        value = sweep_result.get(key)
+        if isinstance(value, int) and value > 0:
+            return value
+    return len(_sweep_failure_reasons(sweep_result))
+
+
+def _sweep_failure_suffix(sweep_result: Any) -> str:
+    """Compact user-facing summary of stale-tunnel cleanup failures."""
+    failed = _sweep_failed_count(sweep_result)
+    reasons = _sweep_failure_reasons(sweep_result)
+    if not failed and not reasons:
+        return ""
+    detail = "; ".join(reasons[:5]) if reasons else "delete failed"
+    count = failed or len(reasons)
+    return f" Stale-tunnel cleanup failed for {count} tunnel(s): {detail}."
+
+
+def _delete_failure_reason(
+    exc: BaseException | None, client: Any, tunnel_id: str, secret: str | None
+) -> str:
+    """Build a compact sanitized delete-failure reason without credentials."""
+    if exc is not None:
+        status_code = getattr(exc, "status_code", None)
+        code = str(
+            getattr(exc, "provider_code", "") or getattr(exc, "provider_type", "") or ""
+        ).strip()
+        if status_code is not None or code:
+            status_label = f"HTTP {status_code}" if status_code is not None else "HTTP ?"
+            base = f"{status_label} {code}".strip() if code else status_label
+            message = _redact_secret_text(str(exc).strip(), secret)
+            if message and code and code.lower() not in message.lower():
+                base = f"{base}: {message[:160]}"
+            elif message and status_code is not None and f"HTTP {status_code}" not in message:
+                base = f"{status_label}: {message[:180]}"
+            return _redact_secret_text(f"{tunnel_id}: {base}"[:260], secret)
+        base = _redact_secret_text(str(exc).strip()[:180], secret) or type(exc).__name__
+        return f"{tunnel_id}: {base}"
+    last_error = _redact_secret_text(str(getattr(client, "last_delete_error", "") or ""), secret)
+    if last_error.strip():
+        return f"{tunnel_id}: {last_error.strip()}"[:260]
+    return f"{tunnel_id}: delete failed"
+
+
 async def _delete_playit_tunnel_ids(
     client: PlayitApiClient, secret: str, tunnel_ids: list[str]
 ) -> bool:
@@ -828,9 +902,13 @@ async def _sync_server_playit_targets(
                 target.mark_active(new_t.display_address)
                 continue
         except PlayitAllocationFullError:
-            # Stale tunnels from deleted servers may be holding the
-            # allocation; sweep them once and retry creation a single time.
-            await reconcile_orphan_playit_tunnels(secret_hex=secret_hex, api_client=client)
+            # Stale tunnels may be holding the allocation; sweep them once,
+            # refresh the inventory, adopt an owned tunnel when present, and
+            # retry creation once when capacity shows room or the sweep
+            # itself succeeded. Cleanup failures stay visible in the error.
+            sweep_result = await reconcile_orphan_playit_tunnels(
+                secret_hex=secret_hex, api_client=client
+            )
             try:
                 refreshed = await _fetch_playit_inventory(client, secret_hex, include_list=True)
                 inventory = refreshed
@@ -853,6 +931,22 @@ async def _sync_server_playit_targets(
                     target.playit_tunnel_id = retry_match.id
                     target.mark_active(retry_match.display_address)
                     continue
+                sweep_failed = _sweep_failed_count(sweep_result)
+                sweep_deleted = 0
+                if isinstance(sweep_result, dict):
+                    sweep_deleted = int(sweep_result.get("remote_tunnels_deleted") or 0)
+                shows_room = _allocation_shows_room(refreshed, target.protocol.value)
+                if shows_room is False and sweep_failed and not sweep_deleted:
+                    target.mark_error(
+                        code="PLAYIT_ALLOCATION_FULL",
+                        message=(
+                            "playit.gg tunnel allocation limit reached."
+                            + _alloc_suffix(target)
+                            + _sweep_failure_suffix(sweep_result)
+                            + " Manage tunnels on playit.gg or remove stale tunnels, then retry."
+                        ),
+                    )
+                    continue
                 new_t = await _create_owned_tunnel()
                 if new_t.id:
                     target.playit_tunnel_id = new_t.id
@@ -873,6 +967,7 @@ async def _sync_server_playit_targets(
                     message=(
                         "playit.gg tunnel allocation limit reached."
                         + _alloc_suffix(target)
+                        + _sweep_failure_suffix(sweep_result)
                         + " Manage tunnels on playit.gg or remove stale tunnels, then retry."
                     ),
                 )
@@ -2940,26 +3035,62 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
                     try:
                         tunnel_obj = await _create_panel_tunnel()
                     except PlayitAllocationFullError:
-                        await reconcile_orphan_playit_tunnels(
+                        sweep_result = await reconcile_orphan_playit_tunnels(
                             secret_hex=s_hex, api_client=api_client
                         )
-                        try:
-                            panel_inventory = await _fetch_playit_inventory(api_client, s_hex)
-                        except Exception:
-                            panel_inventory = panel_inventory
-                        try:
-                            tunnel_obj = await _create_panel_tunnel()
-                        except PlayitAllocationFullError:
-                            panel.set_status(ExposureStatus.ERROR)
-                            panel.set_public_address(None)
-                            panel.set_error(
-                                "PLAYIT_ALLOCATION_FULL",
-                                "playit.gg tunnel allocation limit reached."
-                                + _alloc_counts_suffix(panel_inventory, "tcp")
-                                + " Manage tunnels in playit.gg dashboard, then retry.",
+                        with contextlib.suppress(Exception):
+                            panel_inventory = await _fetch_playit_inventory(
+                                api_client, s_hex, include_list=True
                             )
-                            await _save_panel_state()
-                            return
+                        adopted_panel = None
+                        if panel_inventory is not None:
+                            adopted_panel = next(
+                                (
+                                    route
+                                    for route in panel_inventory.tunnels
+                                    if _panel_matches(route)
+                                    and not route.is_pending
+                                    and not route.is_disabled
+                                    and route.display_address
+                                ),
+                                None,
+                            )
+                        if adopted_panel is not None:
+                            tunnel_obj = adopted_panel
+                        else:
+                            sweep_failed = _sweep_failed_count(sweep_result)
+                            sweep_deleted = 0
+                            if isinstance(sweep_result, dict):
+                                sweep_deleted = int(
+                                    sweep_result.get("remote_tunnels_deleted") or 0
+                                )
+                            shows_room = _allocation_shows_room(panel_inventory, "tcp")
+                            if shows_room is False and sweep_failed and not sweep_deleted:
+                                panel.set_status(ExposureStatus.ERROR)
+                                panel.set_public_address(None)
+                                panel.set_error(
+                                    "PLAYIT_ALLOCATION_FULL",
+                                    "playit.gg tunnel allocation limit reached."
+                                    + _alloc_counts_suffix(panel_inventory, "tcp")
+                                    + _sweep_failure_suffix(sweep_result)
+                                    + " Manage tunnels in playit.gg dashboard, then retry.",
+                                )
+                                await _save_panel_state()
+                                return
+                            try:
+                                tunnel_obj = await _create_panel_tunnel()
+                            except PlayitAllocationFullError:
+                                panel.set_status(ExposureStatus.ERROR)
+                                panel.set_public_address(None)
+                                panel.set_error(
+                                    "PLAYIT_ALLOCATION_FULL",
+                                    "playit.gg tunnel allocation limit reached."
+                                    + _alloc_counts_suffix(panel_inventory, "tcp")
+                                    + _sweep_failure_suffix(sweep_result)
+                                    + " Manage tunnels in playit.gg dashboard, then retry.",
+                                )
+                                await _save_panel_state()
+                                return
                     except PlayitAuthError:
                         panel.set_status(ExposureStatus.RECLAIM_REQUIRED)
                         panel.set_public_address(None)
@@ -3188,7 +3319,7 @@ async def reconcile_orphan_playit_tunnels(
     *,
     secret_hex: str | None = None,
     api_client: PlayitApiClient | None = None,
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Delete orphan exposure rows and stale managed remote tunnels.
 
     Best-effort self-healing pass, safe to run on startup, during periodic
@@ -3200,9 +3331,20 @@ async def reconcile_orphan_playit_tunnels(
     exposure (existing server) or by an ENABLED playit panel exposure are
     protected; tunnels of deleted servers, disabled exposures, and
     exposures switched to another method are swept. Unmanaged custom
-    tunnel names are never touched.
+    tunnel names are never touched. Confirmed deletions and failed
+    deletions are counted separately, with a compact sanitized failure
+    list, so callers can surface cleanup failures instead of hiding them.
     """
-    counts = {"exposure_rows_deleted": 0, "remote_tunnels_deleted": 0}
+    failure_reasons: list[str] = []
+    counts: dict[str, Any] = {
+        "exposure_rows_deleted": 0,
+        "remote_tunnels_deleted": 0,
+        "remote_tunnels_failed": 0,
+        "deleted_count": 0,
+        "failed_count": 0,
+        "failures": failure_reasons,
+        "failure_reasons": failure_reasons,
+    }
     client = api_client or PlayitApiClient()
     try:
         from sqlalchemy import delete as _sa_delete
@@ -3314,28 +3456,53 @@ async def reconcile_orphan_playit_tunnels(
                             name,
                         )
                         continue
+                    delete_exc: BaseException | None = None
+                    deleted_ok = False
                     try:
-                        if await client.delete_tunnel(resolved_secret, tunnel.id):
-                            counts["remote_tunnels_deleted"] += 1
-                            if tunnel.is_pending:
-                                deleted_pending += 1
-                            else:
-                                deleted_allocated += 1
+                        deleted_ok = bool(await client.delete_tunnel(resolved_secret, tunnel.id))
                     except Exception as exc:
-                        logger.debug(
-                            "Orphan playit tunnel %s delete skipped: %s", tunnel.id, exc
+                        delete_exc = exc
+                        deleted_ok = False
+                    if deleted_ok:
+                        counts["remote_tunnels_deleted"] += 1
+                        counts["deleted_count"] = counts["remote_tunnels_deleted"]
+                        if tunnel.is_pending:
+                            deleted_pending += 1
+                        else:
+                            deleted_allocated += 1
+                    else:
+                        reason = _delete_failure_reason(
+                            delete_exc, client, str(tunnel.id), resolved_secret
                         )
-                if counts["remote_tunnels_deleted"] or untracked_left:
+                        counts["remote_tunnels_failed"] += 1
+                        counts["failed_count"] = counts["remote_tunnels_failed"]
+                        if len(failure_reasons) < 10:
+                            failure_reasons.append(reason)
+                        logger.warning(
+                            "Orphan playit tunnel %s delete failed: %s", tunnel.id, reason
+                        )
+                failed_total = int(counts["remote_tunnels_failed"])
+                if counts["remote_tunnels_deleted"] or untracked_left or failed_total:
                     logger.info(
                         "Orphan playit sweep deleted %d allocated and %d pending tunnels "
-                        "(%d total); %d untracked custom tunnels left untouched",
+                        "(%d total, %d failed); %d untracked custom tunnels left untouched",
                         deleted_allocated,
                         deleted_pending,
                         counts["remote_tunnels_deleted"],
+                        failed_total,
                         untracked_left,
                     )
+                if failed_total:
+                    logger.warning(
+                        "Orphan playit sweep finished with %d failed delete(s): %s",
+                        failed_total,
+                        "; ".join(failure_reasons[:5]),
+                    )
             except Exception as exc:
-                logger.debug("Orphan playit remote sweep skipped: %s", exc)
+                logger.warning(
+                    "Orphan playit remote sweep skipped: %s",
+                    _redact_secret_text(str(exc)[:200], resolved_secret),
+                )
 
         # Phase 3 (single short write transaction): re-verify orphans still
         # have no server row, delete their rows, and commit once.
@@ -3380,7 +3547,13 @@ async def reconcile_orphan_playit_tunnels(
                         counts["exposure_rows_deleted"] = int(deleted.rowcount or 0)
     except Exception:
         logger.warning("Orphan playit reconciliation failed", exc_info=True)
-    if counts["exposure_rows_deleted"] or counts["remote_tunnels_deleted"]:
+    counts["deleted_count"] = counts["remote_tunnels_deleted"]
+    counts["failed_count"] = counts["remote_tunnels_failed"]
+    if (
+        counts["exposure_rows_deleted"]
+        or counts["remote_tunnels_deleted"]
+        or counts["remote_tunnels_failed"]
+    ):
         logger.info("Orphan playit reconciliation cleaned up: %s", counts)
     return counts
 
