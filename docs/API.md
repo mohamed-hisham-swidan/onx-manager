@@ -500,6 +500,7 @@ Prefix `/api/v1/servers/{server_id}/files`. Sensitive files (e.g. `.env`) are re
 | `POST` | `/api/v1/servers/{server_id}/files/upload` | `server.{id}.files` | `multipart/form-data` (`file`) | `path` (default `""`) | `201 FileEntryResponse` | Upload file |
 | `GET` | `/api/v1/servers/{server_id}/files/download` | `server.{id}.files.read` | — | `path` (required) | `200 FileResponse` | Download file |
 | `POST` | `/api/v1/servers/{server_id}/files/mkdir` | `server.{id}.files` | — | `path` (required) | `201 FileEntryResponse` | Create directory |
+| `POST` | `/api/v1/servers/{server_id}/files/resolve-addon-config` | `server.{id}.files.read` | `ResolveAddonConfigRequest` | — | `200 ResolveAddonConfigResponse` | Resolve a plugin/mod config directory or file; on a writable branch, imports missing generated Class-B files from the live root |
 | `GET` | `/api/v1/servers/{server_id}/files/live-state` | `server.{id}.files.read` | — | `path` (optional) | `200 list[FileEntryResponse]` | List live-state directory entries |
 | `GET` | `/api/v1/servers/{server_id}/files/live-state/content` | `server.{id}.files.read` | — | `path` (required) | `200 FileContentResponse` | Read live-state file content |
 | `PUT` | `/api/v1/servers/{server_id}/files/live-state/content` | `server.{id}.files` | `WriteFileContentRequest` | `path` (required) | `200 FileContentResponse` | Write live-state file content |

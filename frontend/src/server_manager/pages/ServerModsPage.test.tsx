@@ -9,6 +9,7 @@ import { toast } from "@/stores/toastStore";
 import { CUSTOM_MOD_ICONS_STORAGE_KEY } from "@/server_manager/utils/customModIcons";
 
 const mockNavigate = vi.fn();
+const mockResolveAddonConfig = vi.fn();
 
 vi.mock("react-router-dom", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
@@ -21,6 +22,15 @@ vi.mock("react-router-dom", async () => {
 vi.mock("@/stores/toastStore", () => ({
   toast: vi.fn(),
 }));
+
+vi.mock("@/services/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/services/api")>();
+  const client = actual.createApiClient("http://localhost:8000");
+  return {
+    ...actual,
+    createAuthenticatedApi: () => ({ ...client, resolveAddonConfig: mockResolveAddonConfig }),
+  };
+});
 
 const mockMods = [
   {
@@ -148,6 +158,14 @@ describe("ServerModsPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockUploadMutateAsync.mockResolvedValue({ name: "uploaded" });
+    mockResolveAddonConfig.mockResolvedValue({
+      status: "found",
+      path: "config",
+      file: "config/sodium.toml",
+      highlight: "sodium.toml",
+      imported_files: 0,
+      message: null,
+    });
     localStorage.clear();
     mockModsData = mockMods;
     mockServersData = [{ server_id: "srv-mc-100", name: "Modded Server" }];
@@ -343,7 +361,7 @@ describe("ServerModsPage", () => {
 
   it("filters mods by search query", () => {
     renderServerModsPage();
-    const searchInput = screen.getByPlaceholderText("Search mods by name, ID, or file...");
+    const searchInput = screen.getByPlaceholderText("Filter installed mods...");
     fireEvent.change(searchInput, { target: { value: "Sodium" } });
 
     expect(screen.getByText("Sodium")).toBeInTheDocument();
@@ -367,7 +385,7 @@ describe("ServerModsPage", () => {
     expect(screen.getByText("Lithium")).toBeInTheDocument();
 
     const searchInput = screen.getByRole("searchbox", {
-      name: "Search mods by name, ID, or file",
+      name: "Filter installed mods",
     }) as HTMLInputElement;
 
     // Trimmed, case-insensitive match on description
@@ -394,7 +412,7 @@ describe("ServerModsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Page 2" }));
     fireEvent.change(searchInput, { target: { value: "lithium-mc1.21.jar" } });
     expect(screen.getByText("Lithium")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
     expect(searchInput.value).toBe("");
     expect(screen.getByText("Mod Item 1")).toBeInTheDocument();
   });
@@ -640,6 +658,116 @@ describe("ServerModsPage", () => {
       HTMLCanvasElement.prototype.getContext = origGetContext;
       HTMLCanvasElement.prototype.toDataURL = origToDataURL;
     }
+  });
+
+  it("renders the Installed Mods pill with Config and Uninstall actions and no toggle text label on cards", () => {
+    renderServerModsPage();
+    expect(screen.getByText("Installed Mods")).toBeInTheDocument();
+    expect(screen.getByText("Installed Mods").parentElement?.textContent).toContain("3");
+    expect(screen.getAllByRole("button", { name: "Config" })).toHaveLength(3);
+    expect(screen.getAllByLabelText(/Uninstall/)).toHaveLength(3);
+    expect(screen.queryByText("Enabled")).not.toBeInTheDocument();
+    expect(screen.queryByText("Disabled")).not.toBeInTheDocument();
+  });
+
+  it("resolves config on Config click and navigates to the resolved file", async () => {
+    renderServerModsPage();
+    fireEvent.click(screen.getByTitle("Configure Sodium"));
+    await waitFor(() => {
+      expect(mockResolveAddonConfig).toHaveBeenCalledWith(
+        "srv-mc-100",
+        expect.objectContaining({
+          addon_kind: "mod",
+          candidates: expect.arrayContaining(["sodium", "Sodium"]),
+        }),
+      );
+      expect(mockNavigate).toHaveBeenCalledWith(
+        "/servers/srv-mc-100/files?path=config&file=config%2Fsodium.toml&highlight=sodium.toml",
+      );
+    });
+  });
+
+  it("shows the protected-branch message without navigating on Config click", async () => {
+    mockResolveAddonConfig.mockResolvedValue({
+      status: "protected_branch",
+      path: null,
+      file: null,
+      highlight: null,
+      imported_files: 0,
+      message:
+        "Config was generated on the live server. Switch to a branch or unprotect main to import and edit it.",
+    });
+    renderServerModsPage();
+    fireEvent.click(screen.getByTitle("Configure Sodium"));
+    await waitFor(() => {
+      expect(toast).toHaveBeenCalledWith(
+        "info",
+        "Config is on the live server",
+        expect.stringContaining("Config was generated on the live server"),
+      );
+    });
+    expect(mockNavigate).not.toHaveBeenCalled();
+  });
+
+  it("reveals the mod jar on card and list-title clicks while inner controls do not reveal", () => {
+    renderServerModsPage();
+    fireEvent.click(screen.getByRole("switch", { name: "Disable Sodium" }));
+    expect(mockNavigate).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Set custom icon for Sodium" }));
+    expect(mockNavigate).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("heading", { name: "Sodium" }));
+    expect(mockNavigate).toHaveBeenCalledWith(
+      "/servers/srv-mc-100/files?path=mods&highlight=sodium-fabric-0.5.8.jar",
+    );
+
+    mockNavigate.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Compact list view" }));
+    fireEvent.click(screen.getByText("Sodium"));
+    expect(mockNavigate).toHaveBeenCalledWith(
+      "/servers/srv-mc-100/files?path=mods&highlight=sodium-fabric-0.5.8.jar",
+    );
+  });
+
+  it("reveals the lockfile on a working branch for committed mods", async () => {
+    mockModsData = [
+      { ...mockMods[0], is_committed: true } as unknown as (typeof mockMods)[number],
+    ];
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["auth", "me"], {
+      user_id: "u1",
+      username: "admin",
+      email: null,
+      display_name: "Admin",
+      is_active: true,
+      roles: ["owner"],
+      permissions: ["admin:full"],
+      created_at: "",
+      last_login_at: null,
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-mc-100/mods"]}>
+          <ServerBranchContext.Provider
+            value={{ branch: "dev", setBranch: vi.fn(), gitBacked: true }}
+          >
+            <Routes>
+              <Route path="/servers/:serverId/mods" element={<ServerModsPage />} />
+            </Routes>
+          </ServerBranchContext.Provider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("heading", { name: "Sodium" }));
+    expect(toast).toHaveBeenCalledWith(
+      "info",
+      "Tracked in lockfile",
+      expect.stringContaining("onx-jars.lock.json"),
+    );
+    expect(mockNavigate).toHaveBeenCalledWith(
+      "/servers/srv-mc-100/files?highlight=onx-jars.lock.json&branch=dev",
+    );
   });
 });
 

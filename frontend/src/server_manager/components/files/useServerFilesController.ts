@@ -60,6 +60,7 @@ export function useServerFilesController() {
   );
   const currentPath = searchParams.get("path") || "";
   const fileParam = searchParams.get("file") || searchParams.get("edit");
+  const highlightParam = searchParams.get("highlight");
   const tabParam = searchParams.get("tab");
   const viewParam = searchParams.get("view") || searchParams.get("mode");
   const requestedViewMode: FilesViewMode =
@@ -113,6 +114,8 @@ export function useServerFilesController() {
   const [sortField, setSortField] = useState<SortField>("name");
   const [sortDirection, setSortDirection] = useState<SortDirection>("asc");
   const [currentPage, setCurrentPage] = useState(1);
+  const [highlightedFilePath, setHighlightedFilePath] = useState<string | null>(null);
+  const [prevHighlightKey, setPrevHighlightKey] = useState<string | null>(null);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [fileToDelete, setFileToDeleteState] = useState<{
     row: UnifiedFileRow;
@@ -178,6 +181,7 @@ export function useServerFilesController() {
   if (currentPath !== prevPath) {
     setPrevPath(currentPath);
     setSelectedPaths(new Set());
+    setHighlightedFilePath(null);
     setCurrentPage(1);
     setFileToDeleteState(null);
     setBulkDeleteTarget(null);
@@ -790,6 +794,58 @@ export function useServerFilesController() {
     return filteredAndSorted.slice(startIdx, startIdx + FILES_PAGE_SIZE);
   }, [filteredAndSorted, effectivePage]);
 
+  const highlightKey = highlightParam
+    ? `${serverId ?? ""}::${currentPath}::${highlightParam}`
+    : null;
+  if (!highlightParam && prevHighlightKey !== null) {
+    setPrevHighlightKey(null);
+  }
+  if (highlightParam && !isLogsView && highlightKey !== prevHighlightKey) {
+    const activeSuccess = isLiveState ? liveStateQuery.isSuccess : filesQuery.isSuccess;
+    if (activeSuccess) {
+      setPrevHighlightKey(highlightKey);
+      const target = highlightParam.toLowerCase();
+      const index = filteredAndSorted.findIndex((row) => {
+        const basename = row.name || row.path.split("/").pop() || "";
+        return basename.toLowerCase() === target || row.path.toLowerCase() === target;
+      });
+      if (index >= 0) {
+        setCurrentPage(Math.floor(index / FILES_PAGE_SIZE) + 1);
+        setHighlightedFilePath(filteredAndSorted[index].path);
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (!highlightParam || isLogsView) return;
+    const activeSuccess = isLiveState ? liveStateQuery.isSuccess : filesQuery.isSuccess;
+    if (!activeSuccess) return;
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("highlight");
+        return next;
+      },
+      { replace: true },
+    );
+  }, [highlightParam, isLogsView, isLiveState, liveStateQuery.isSuccess, filesQuery.isSuccess, setSearchParams]);
+
+  useEffect(() => {
+    if (!highlightedFilePath) return;
+    const timer = window.setTimeout(() => setHighlightedFilePath(null), 3500);
+    const rowElement = Array.from(document.querySelectorAll("tr[data-file-path]")).find(
+      (node) => node.getAttribute("data-file-path") === highlightedFilePath,
+    );
+    if (rowElement) {
+      try {
+        (rowElement as HTMLElement).scrollIntoView({ behavior: "smooth", block: "center" });
+      } catch {
+        // Scrolling is a progressive enhancement only.
+      }
+    }
+    return () => window.clearTimeout(timer);
+  }, [highlightedFilePath, paginatedRows]);
+
   const allSelectablePaths = useMemo(() => paginatedRows.map((f) => f.path), [paginatedRows]);
   const isAllSelected = allSelectablePaths.length > 0 && allSelectablePaths.every((p) => selectedPaths.has(p));
 
@@ -846,6 +902,7 @@ export function useServerFilesController() {
     setSortDirection,
     currentPage: effectivePage,
     setCurrentPage,
+    highlightedFilePath,
     selectedPaths,
     setSelectedPaths,
     allSelectablePaths,

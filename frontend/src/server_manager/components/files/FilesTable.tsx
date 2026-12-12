@@ -28,6 +28,7 @@ export interface FilesTableProps {
   activeBranch?: string;
   dropBlockedReason?: string | null;
   activeFilePath?: string | null;
+  highlightedFilePath?: string | null;
   embedded?: boolean;
   selectedPaths: Set<string>;
   onToggleSelect: (path: string) => void;
@@ -65,6 +66,7 @@ export const FilesTable: React.FC<FilesTableProps> = ({
   activeBranch,
   dropBlockedReason,
   activeFilePath,
+  highlightedFilePath,
   embedded = false,
   selectedPaths,
   onToggleSelect,
@@ -261,14 +263,21 @@ export const FilesTable: React.FC<FilesTableProps> = ({
                   (isLiveState ? file.writable === false : file.editable === false);
 
                 const isRowSelectedInSplit = Boolean(activeFilePath && activeFilePath === file.path);
+                const isHighlighted = Boolean(
+                  highlightedFilePath && highlightedFilePath === file.path,
+                );
 
                 return (
                   <tr
                     key={file.path}
+                    data-file-path={file.path}
+                    data-highlighted={isHighlighted ? "true" : undefined}
                     className={`transition-colors ${
-                      isRowSelectedInSplit
-                        ? "bg-accent-primary/10"
-                        : "hover:bg-surface-hover/50"
+                      isHighlighted
+                        ? "bg-accent-primary/15"
+                        : isRowSelectedInSplit
+                          ? "bg-accent-primary/10"
+                          : "hover:bg-surface-hover/50"
                     }`}
                   >
                     {canMutateInTable && (
@@ -285,6 +294,13 @@ export const FilesTable: React.FC<FilesTableProps> = ({
 
                     <td className="px-4 py-2.5 min-w-0">
                       <div className="flex items-center gap-2.5 min-w-0">
+                        {isHighlighted && (
+                          <span
+                            aria-hidden="true"
+                            data-testid="files-highlight-indicator"
+                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent-primary"
+                          />
+                        )}
                         <button
                           type="button"
                           className="flex items-center gap-2.5 cursor-pointer text-left focus:outline-hidden focus-visible:ring-1 focus-visible:ring-border-focus rounded min-w-0"

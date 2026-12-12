@@ -449,6 +449,28 @@ export interface FileContentResponse {
   is_compressed?: boolean;
 }
 
+export type ResolveAddonConfigStatus =
+  | "found"
+  | "imported"
+  | "not_generated"
+  | "protected_branch";
+
+export interface ResolveAddonConfigRequest {
+  addon_kind: "plugin" | "mod";
+  candidates: string[];
+  branch?: string | null;
+  import_if_missing?: boolean;
+}
+
+export interface ResolveAddonConfigResponse {
+  status: ResolveAddonConfigStatus;
+  path?: string | null;
+  file?: string | null;
+  highlight?: string | null;
+  imported_files?: number;
+  message?: string | null;
+}
+
 export interface CrashReportSummary {
   filename: string;
   timestamp: string;

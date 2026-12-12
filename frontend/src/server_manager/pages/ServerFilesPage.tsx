@@ -319,6 +319,7 @@ export function ServerFilesPage() {
               : c.dropBlockedReason
           }
           activeFilePath={c.splitView ? (c.editingFile?.path ?? null) : null}
+          highlightedFilePath={c.highlightedFilePath}
           embedded={embedded}
           selectedPaths={c.selectedPaths}
           onToggleSelect={(path) => {

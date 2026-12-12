@@ -70,6 +70,7 @@ interface InstalledAddonProps {
   metadata: Metadata;
   status: ReactNode;
   actions: ReactNode;
+  onReveal?: () => void;
 }
 
 export function InstalledAddon({
@@ -82,6 +83,7 @@ export function InstalledAddon({
   metadata: [primary, secondary],
   status,
   actions,
+  onReveal,
 }: InstalledAddonProps) {
   if (mode === "list") {
     return (
@@ -91,11 +93,38 @@ export function InstalledAddon({
             {icon}
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <p className="font-medium text-text-primary">{title}</p>
+                {onReveal ? (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onReveal();
+                    }}
+                    className="cursor-pointer text-left font-medium text-text-primary transition-colors hover:text-text-accent"
+                    title={`Show ${title} in Files`}
+                  >
+                    {title}
+                  </button>
+                ) : (
+                  <p className="font-medium text-text-primary">{title}</p>
+                )}
                 {badges}
               </div>
               {description && <p title={description} className="mt-0.5 line-clamp-1 text-xs text-text-muted">{description}</p>}
-              {filename && <p title={filename} className="mt-0.5 truncate font-mono text-xs text-text-muted opacity-80">{filename}</p>}
+              {filename && onReveal ? (
+                <button
+                  type="button"
+                  title={filename}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onReveal();
+                  }}
+                  className="mt-0.5 block max-w-full cursor-pointer truncate text-left font-mono text-xs text-text-muted opacity-80 transition-colors hover:text-text-accent"
+                >
+                  {filename}
+                </button>
+              ) : null}
+              {filename && !onReveal && <p title={filename} className="mt-0.5 truncate font-mono text-xs text-text-muted opacity-80">{filename}</p>}
             </div>
           </div>
         </td>
@@ -110,7 +139,29 @@ export function InstalledAddon({
   }
 
   return (
-    <li className="flex min-w-0 flex-col justify-between rounded-lg border border-border-subtle bg-surface-card p-4 transition-colors hover:border-border-default">
+    <li
+      onClick={onReveal}
+      tabIndex={onReveal ? 0 : undefined}
+      role={onReveal ? "button" : undefined}
+      aria-label={onReveal ? `Show ${title} in Files` : undefined}
+      title={onReveal ? `Show ${title} in Files` : undefined}
+      onKeyDown={
+        onReveal
+          ? (e) => {
+              if (e.target !== e.currentTarget) return;
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onReveal();
+              }
+            }
+          : undefined
+      }
+      className={`flex min-w-0 flex-col justify-between rounded-lg border border-border-subtle bg-surface-card p-4 transition-colors hover:border-border-default ${
+        onReveal
+          ? "cursor-pointer focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus"
+          : ""
+      }`}
+    >
       <div>
         <div className="flex items-start gap-3">
           {icon}
@@ -131,8 +182,10 @@ export function InstalledAddon({
         )}
       </div>
       <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-3">
-        {status}
-        <div className="ml-auto flex items-center gap-1.5">{actions}</div>
+        <div onClick={(e) => e.stopPropagation()}>{status}</div>
+        <div className="ml-auto flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+          {actions}
+        </div>
       </div>
     </li>
   );
@@ -162,7 +215,10 @@ export function InstalledAddonToggle({
         aria-label={label}
         title={label}
         disabled={disabled}
-        onClick={onToggle}
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggle();
+        }}
         className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-border-focus disabled:cursor-not-allowed disabled:opacity-40 ${
           enabled ? "bg-status-success" : "bg-border-strong"
         }`}
@@ -205,6 +261,7 @@ export function InstalledAddonUninstall({
       icon="trash"
       iconOnly={iconOnly}
       disabled={disabled}
+      stopPropagation
       ariaLabel={label}
       title={label}
       onConfirm={onUninstall}

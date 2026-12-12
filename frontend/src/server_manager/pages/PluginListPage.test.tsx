@@ -9,6 +9,7 @@ import { toast } from "@/stores/toastStore";
 import type { PluginResponse } from "@/types";
 
 const mockNavigate = vi.fn();
+const mockResolveAddonConfig = vi.fn();
 
 vi.mock("react-router-dom", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
@@ -77,6 +78,15 @@ vi.mock("@/stores/toastStore", () => ({
   useToastStore: vi.fn(() => ({ toasts: [], dismiss: vi.fn() })),
 }));
 
+vi.mock("@/services/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/services/api")>();
+  const client = actual.createApiClient("http://localhost:8000");
+  return {
+    ...actual,
+    createAuthenticatedApi: () => ({ ...client, resolveAddonConfig: mockResolveAddonConfig }),
+  };
+});
+
 vi.mock("@/server_manager/hooks/useServers", () => ({
   useServersList: vi.fn(() => ({
     data: [{ server_id: "srv-1", name: "Test Server", server_type: "paper" }],
@@ -134,6 +144,14 @@ describe("PluginListPage", () => {
       plugin_id: "plg-new",
       name: "DroppedPlugin",
       version: "1.0.0",
+    });
+    mockResolveAddonConfig.mockResolvedValue({
+      status: "found",
+      path: "plugins/Essentials",
+      file: null,
+      highlight: null,
+      imported_files: 0,
+      message: null,
     });
     useLastUsedServerStore.setState({ lastUsedServerId: "" });
     localStorage.removeItem("onx_last_used_server");
@@ -427,7 +445,7 @@ describe("PluginListPage", () => {
       expect(screen.queryByRole("table", { name: "Installed plugins" })).not.toBeInTheDocument();
     });
 
-    it.each(["Cards", "List"])("can toggle and configure installed plugins in %s", (view) => {
+    it.each(["Cards", "List"])("can toggle and configure installed plugins in %s", async (view) => {
       renderPage();
       selectServer();
       if (view === "List") fireEvent.click(screen.getByRole("button", { name: "Compact list view" }));
@@ -437,7 +455,146 @@ describe("PluginListPage", () => {
       fireEvent.click(screen.getByRole("switch", { name: "Enable WorldGuard" }));
       expect(mockEnableMutate).toHaveBeenCalledWith("plg-2", expect.any(Object));
       fireEvent.click(screen.getByTitle("Configure Essentials"));
-      expect(mockNavigate).toHaveBeenCalledWith("/servers/srv-1/files?path=plugins");
+      await waitFor(() => {
+        expect(mockResolveAddonConfig).toHaveBeenCalledWith(
+          "srv-1",
+          expect.objectContaining({
+            addon_kind: "plugin",
+            candidates: expect.arrayContaining(["Essentials"]),
+          }),
+        );
+        expect(mockNavigate).toHaveBeenCalledWith("/servers/srv-1/files?path=plugins%2FEssentials");
+      });
+    });
+  });
+
+  describe("smart config and reveal navigation", () => {
+    it("resolves config and navigates on Config click without revealing the jar", async () => {
+      renderPage();
+      selectServer();
+      fireEvent.click(screen.getByTitle("Configure Essentials"));
+      await waitFor(() => {
+        expect(mockNavigate).toHaveBeenCalledWith("/servers/srv-1/files?path=plugins%2FEssentials");
+      });
+      expect(
+        mockNavigate.mock.calls.every(([dest]) => !String(dest).includes("highlight=")),
+      ).toBe(true);
+    });
+
+    it("shows the not-generated message without navigating on Config click", async () => {
+      mockResolveAddonConfig.mockResolvedValue({
+        status: "not_generated",
+        path: null,
+        file: null,
+        highlight: null,
+        imported_files: 0,
+        message: "No config files yet — start the server once to generate them.",
+      });
+      renderPage();
+      selectServer();
+      fireEvent.click(screen.getByTitle("Configure Essentials"));
+      await waitFor(() => {
+        expect(toast).toHaveBeenCalledWith(
+          "info",
+          "No config yet",
+          expect.stringContaining("No config files yet"),
+        );
+      });
+      expect(mockNavigate).not.toHaveBeenCalled();
+    });
+
+    it("reveals the jar on card and list-title clicks while Toggle does not reveal", () => {
+      renderPage();
+      selectServer();
+      fireEvent.click(screen.getByRole("switch", { name: "Disable Essentials" }));
+      expect(mockDisableMutate).toHaveBeenCalledWith("plg-1", expect.any(Object));
+      expect(mockNavigate).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole("heading", { name: "Essentials" }));
+      expect(mockNavigate).toHaveBeenCalledWith(
+        "/servers/srv-1/files?path=plugins&highlight=Essentials-2.0.0.jar",
+      );
+
+      mockNavigate.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: "Compact list view" }));
+      fireEvent.click(screen.getByText("Essentials"));
+      expect(mockNavigate).toHaveBeenCalledWith(
+        "/servers/srv-1/files?path=plugins&highlight=Essentials-2.0.0.jar",
+      );
+    });
+
+    it("handles imported config toast and branch-aware reveals on a working branch", async () => {
+      mockResolveAddonConfig.mockResolvedValue({
+        status: "imported",
+        path: "plugins/Essentials",
+        file: null,
+        highlight: null,
+        imported_files: 2,
+        message: null,
+      });
+      mockPluginsData = [
+        { ...mockPlugins[0], is_committed: true },
+        { ...mockPlugins[1], is_committed: false },
+      ];
+      const qc = new QueryClient();
+      qc.setQueryData(["auth", "me"], {
+        user_id: "u1",
+        username: "admin",
+        email: null,
+        display_name: "Admin",
+        is_active: true,
+        roles: ["owner"],
+        permissions: ["admin:full"],
+        created_at: "",
+        last_login_at: null,
+      });
+      render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter initialEntries={["/servers/srv-1/plugins"]}>
+            <ServerBranchContext.Provider
+              value={{ branch: "dev", setBranch: vi.fn(), gitBacked: true }}
+            >
+              <Routes>
+                <Route path="/servers/:serverId/plugins" element={<PluginListPage />} />
+              </Routes>
+            </ServerBranchContext.Provider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      expect(await screen.findByText("Essentials")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByTitle("Configure Essentials"));
+      await waitFor(() => {
+        expect(mockResolveAddonConfig).toHaveBeenCalledWith(
+          "srv-1",
+          expect.objectContaining({ branch: "dev" }),
+        );
+        expect(toast).toHaveBeenCalledWith(
+          "info",
+          "Config imported",
+          expect.stringContaining("Imported 2 generated config file(s) into dev"),
+        );
+        expect(mockNavigate).toHaveBeenCalledWith(
+          "/servers/srv-1/files?path=plugins%2FEssentials&branch=dev",
+        );
+      });
+
+      mockNavigate.mockClear();
+      fireEvent.click(screen.getByRole("heading", { name: "Essentials" }));
+      expect(toast).toHaveBeenCalledWith(
+        "info",
+        "Tracked in lockfile",
+        expect.stringContaining("onx-jars.lock.json"),
+      );
+      expect(mockNavigate).toHaveBeenCalledWith(
+        "/servers/srv-1/files?highlight=onx-jars.lock.json&branch=dev",
+      );
+
+      mockNavigate.mockClear();
+      fireEvent.click(screen.getByRole("heading", { name: "WorldGuard" }));
+      expect(mockNavigate).toHaveBeenCalledWith(
+        "/servers/srv-1/files?path=plugins&highlight=WorldGuard-1.0.0.jar&branch=dev",
+      );
     });
   });
 

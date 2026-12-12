@@ -220,6 +220,7 @@ route_permissions:
   "GET /api/v1/servers/{server_id}/files/download": {permission: "server.{id}.files.read", status: enforced, note: "server.properties download denied for all (holds rcon.password); scope=logs uses files.logs"}
 
   "POST /api/v1/servers/{server_id}/files/mkdir": {permission: "server.{id}.files", status: enforced}
+  "POST /api/v1/servers/{server_id}/files/resolve-addon-config": {permission: "server.{id}.files.read", status: enforced, note: "smart plugin/mod config lookup; imports generated Class-B files into a writable branch worktree only when the caller holds files write permission"}
 
   # versioning
   "POST /api/v1/servers/{server_id}/versioning/branches": {permission: "server:version:commit", status: enforced}

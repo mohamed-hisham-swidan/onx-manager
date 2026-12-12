@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, waitFor, within, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Routes, Route } from "react-router-dom";
+import { MemoryRouter, Routes, Route, useLocation } from "react-router-dom";
+import { useEffect } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerFilesPage } from "./ServerFilesPage";
 import { ServerBranchContext } from "@/server_manager/context/ServerBranchContext";
@@ -1071,5 +1072,57 @@ describe("ServerFilesPage", () => {
     });
     expect(screen.getByRole("checkbox", { name: "Select server.properties" })).not.toBeChecked();
     expect(screen.getByRole("checkbox", { name: "Select world" })).toBeChecked();
+  });
+
+  it("jumps to the highlighted entry page, marks the row, and strips highlight from the URL", async () => {
+    currentFileList = [
+      ...Array.from({ length: 55 }, (_, i) => ({
+        name: `a-mod-${String(i).padStart(2, "0")}.jar`,
+        path: `mods/a-mod-${String(i).padStart(2, "0")}.jar`,
+        is_dir: false,
+        size: 100,
+        modified_at: new Date(Date.now() - 60_000).toISOString(),
+        editable: false,
+      })),
+      {
+        name: "z-mod.jar",
+        path: "mods/z-mod.jar",
+        is_dir: false,
+        size: 100,
+        modified_at: new Date(Date.now() - 60_000).toISOString(),
+        editable: false,
+      },
+    ];
+    let capturedSearch = "";
+    function LocationProbe() {
+      const { search } = useLocation();
+      useEffect(() => {
+        capturedSearch = search;
+      }, [search]);
+      return null;
+    }
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    qc.setQueryData(["auth", "me"], filesUser);
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-1/files?path=mods&highlight=z-mod.jar"]}>
+          <LocationProbe />
+          <Routes>
+            <Route path="/servers/:serverId/files" element={<ServerFilesPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const row = await screen.findByRole("row", { name: /z-mod\.jar/ });
+    expect(row).toHaveAttribute("data-highlighted", "true");
+    expect(within(row).getByTestId("files-highlight-indicator")).toBeInTheDocument();
+    expect(screen.queryByText("a-mod-00.jar")).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(capturedSearch).not.toContain("highlight=");
+      expect(capturedSearch).toContain("path=mods");
+    });
   });
 });

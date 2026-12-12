@@ -34,6 +34,7 @@ import {
   useInstalledAddonViewMode,
 } from "@/server_manager/components/addons/installedAddonState";
 import { toast } from "@/stores/toastStore";
+import { createAuthenticatedApi } from "@/services/api";
 import { useLastUsedServerStore } from "@/stores/lastUsedServerStore";
 import type { PluginResponse } from "@/types";
 
@@ -306,10 +307,82 @@ export function PluginListPage() {
     navigate(`/marketplace?server=${encodeURIComponent(effectiveServerId)}${branchSuffix}`);
   }
 
-  function handleOpenConfig() {
+  const api = useMemo(() => createAuthenticatedApi(), []);
+
+  async function handleOpenConfig(plugin: PluginResponse, title: string, filename: string) {
+    if (!effectiveServerId) return;
+    const filenameStem = filename
+      ? filename.replace(/\.disabled$/i, "").replace(/\.jar$/i, "")
+      : "";
+    const candidates = Array.from(
+      new Set(
+        [plugin.mod_id, plugin.name, title, filenameStem].filter(
+          (value): value is string => Boolean(value),
+        ),
+      ),
+    );
+    try {
+      const res = await api.resolveAddonConfig(effectiveServerId, {
+        addon_kind: "plugin",
+        candidates,
+        branch: activeBranch,
+      });
+      if (res.status === "found" || res.status === "imported") {
+        if (res.status === "imported" && (res.imported_files ?? 0) > 0) {
+          toast(
+            "info",
+            "Config imported",
+            `Imported ${res.imported_files} generated config file(s) into ${activeBranch ?? "working branch"}`,
+          );
+        }
+        if (!res.path) {
+          toast("info", "Config", res.message ?? "No config files found.");
+          return;
+        }
+        const params: string[] = [`path=${encodeURIComponent(res.path)}`];
+        if (res.file) params.push(`file=${encodeURIComponent(res.file)}`);
+        if (res.highlight) params.push(`highlight=${encodeURIComponent(res.highlight)}`);
+        if (isWorkingBranch && activeBranch) {
+          params.push(`branch=${encodeURIComponent(activeBranch)}`);
+        }
+        navigate(
+          `/servers/${encodeURIComponent(effectiveServerId)}/files?${params.join("&")}`,
+        );
+        return;
+      }
+      if (res.status === "protected_branch") {
+        toast(
+          "info",
+          "Config is on the live server",
+          res.message ??
+            "Config was generated on the live server. Switch to a branch or unprotect main to import and edit it.",
+        );
+        return;
+      }
+      toast(
+        "info",
+        "No config yet",
+        res.message ?? "No config files yet — start the server once to generate them.",
+      );
+    } catch (err) {
+      toast("error", "Config unavailable", errorMessage(err));
+    }
+  }
+
+  function handleReveal(plugin: PluginResponse, filename: string) {
+    if (!effectiveServerId || !filename) return;
     const branchSuffix =
       isWorkingBranch && activeBranch ? `&branch=${encodeURIComponent(activeBranch)}` : "";
-    navigate(`/servers/${encodeURIComponent(effectiveServerId)}/files?path=plugins${branchSuffix}`);
+    if (gitBacked && plugin.is_committed !== false) {
+      toast("info", "Tracked in lockfile", `${filename} is tracked in onx-jars.lock.json`);
+      navigate(
+        `/servers/${encodeURIComponent(effectiveServerId)}/files?highlight=onx-jars.lock.json${branchSuffix}`,
+      );
+      return;
+    }
+    navigate(
+      `/servers/${encodeURIComponent(effectiveServerId)}/files?path=plugins&highlight=${encodeURIComponent(filename)}${branchSuffix}`,
+    );
   }
 
   function handleToggle(plugin: PluginResponse) {
@@ -665,6 +738,7 @@ export function PluginListPage() {
               return (
                 <InstalledAddon
                   key={plugin.plugin_id}
+                  onReveal={() => handleReveal(plugin, filename)}
                   mode={viewMode}
                   title={meta.title}
                   description={plugin.description}
@@ -723,7 +797,10 @@ export function PluginListPage() {
                     <>
                       <button
                         type="button"
-                        onClick={handleOpenConfig}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleOpenConfig(plugin, meta.title, filename);
+                        }}
                         className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border-subtle bg-surface-elevated px-2.5 py-1 text-xs font-medium text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary"
                         title={`Configure ${meta.title}`}
                       >

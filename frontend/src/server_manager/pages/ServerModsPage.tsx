@@ -32,6 +32,7 @@ import { RescanInstalledAddonsButton } from "@/server_manager/components/addons/
 import { AddonBranchBanner } from "@/server_manager/components/addons/AddonBranchBanner";
 import { useAddonBranchActions } from "@/server_manager/components/addons/useAddonBranchActions";
 import { toast } from "@/stores/toastStore";
+import { createAuthenticatedApi } from "@/services/api";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { useLastUsedServerStore } from "@/stores/lastUsedServerStore";
 import { LoaderBadge } from "@/components/ui/LoaderBadge";
@@ -133,6 +134,7 @@ const ModIcon = memo(function ModIcon({
             type="file"
             accept="image/png,image/jpeg,image/webp,image/gif"
             aria-label={`Upload custom icon for ${name}`}
+            onClick={(e) => e.stopPropagation()}
             className="hidden"
             onChange={(e) => {
               handleFile(e.target.files?.[0]);
@@ -143,7 +145,10 @@ const ModIcon = memo(function ModIcon({
             type="button"
             title="Drop or click to set custom icon"
             aria-label={`Set custom icon for ${name}`}
-            onClick={() => fileInputRef.current?.click()}
+            onClick={(e) => {
+              e.stopPropagation();
+              fileInputRef.current?.click();
+            }}
             className={`absolute inset-0 flex items-center justify-center rounded-lg bg-surface-overlay text-text-inverse transition-opacity cursor-pointer ${
               isDragOver
                 ? "opacity-100"
@@ -196,6 +201,8 @@ const InstalledMod = memo(function InstalledMod({
   isUninstallPending,
   onToggle,
   onRequestUninstall,
+  onOpenConfig,
+  onReveal,
   onSelectCustomIcon,
   onClearCustomIcon,
 }: {
@@ -207,6 +214,8 @@ const InstalledMod = memo(function InstalledMod({
   isUninstallPending: boolean;
   onToggle: (mod: PluginResponse) => void;
   onRequestUninstall: (mod: PluginResponse) => void;
+  onOpenConfig: (mod: PluginResponse) => void;
+  onReveal: (mod: PluginResponse) => void;
   onSelectCustomIcon: (mod: PluginResponse, file: File) => void;
   onClearCustomIcon: (mod: PluginResponse) => void;
 }) {
@@ -219,9 +228,13 @@ const InstalledMod = memo(function InstalledMod({
     [mod, onClearCustomIcon],
   );
 
+  const isList = mode === "list";
+  const isEnabled = isInstalledAddonEnabled(mod);
+
   return (
     <InstalledAddon
       mode={mode}
+      onReveal={() => onReveal(mod)}
       title={mod.name}
       description={mod.description}
       filename={mod.filename}
@@ -249,21 +262,48 @@ const InstalledMod = memo(function InstalledMod({
         <span className="font-mono text-xs">{mod.version || "—"}</span>,
       ]}
       status={
-        <InstalledAddonToggle
-          name={mod.name}
-          enabled={isInstalledAddonEnabled(mod)}
-          disabled={isActionDisabled || isTogglePending}
-          showLabel
-          onToggle={() => onToggle(mod)}
-        />
+        <div className="flex flex-wrap items-center gap-2">
+          {isList && (
+            <span
+              className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium ${
+                isEnabled
+                  ? "border-status-success/30 bg-status-success-bg text-status-success"
+                  : "border-border-default bg-surface-page text-text-muted"
+              }`}
+            >
+              <span aria-hidden="true" className="mr-1.5 h-1.5 w-1.5 rounded-full bg-current opacity-70" />
+              {mod.status}
+            </span>
+          )}
+          <InstalledAddonToggle
+            name={mod.name}
+            enabled={isEnabled}
+            disabled={isActionDisabled || isTogglePending}
+            onToggle={() => onToggle(mod)}
+          />
+        </div>
       }
       actions={
-        <InstalledAddonUninstall
-          name={mod.name}
-          disabled={isActionDisabled || isUninstallPending}
-          iconOnly
-          onUninstall={() => onRequestUninstall(mod)}
-        />
+        <>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenConfig(mod);
+            }}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border-subtle bg-surface-elevated px-2.5 py-1 text-xs font-medium text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary"
+            title={`Configure ${mod.name}`}
+          >
+            <Icon name="settings" size={13} />
+            <span>Config</span>
+          </button>
+          <InstalledAddonUninstall
+            name={mod.name}
+            disabled={isActionDisabled || isUninstallPending}
+            iconOnly={isList}
+            onUninstall={() => onRequestUninstall(mod)}
+          />
+        </>
       }
     />
   );
@@ -370,6 +410,85 @@ export function ServerModsPage() {
     }
     const branchSuffix = isWorkingBranch && activeBranch ? `&branch=${encodeURIComponent(activeBranch)}` : "";
     navigate(`/marketplace?server=${encodeURIComponent(effectiveServerId)}&type=mod${branchSuffix}`);
+  }
+
+  const api = useMemo(() => createAuthenticatedApi(), []);
+
+  async function handleOpenConfig(mod: PluginResponse) {
+    if (!effectiveServerId) return;
+    const filename = mod.filename || "";
+    const filenameStem = filename
+      ? filename.replace(/\.disabled$/i, "").replace(/\.jar$/i, "")
+      : "";
+    const candidates = Array.from(
+      new Set(
+        [mod.mod_id, mod.name, filenameStem].filter(
+          (value): value is string => Boolean(value),
+        ),
+      ),
+    );
+    try {
+      const res = await api.resolveAddonConfig(effectiveServerId, {
+        addon_kind: "mod",
+        candidates,
+        branch: activeBranch,
+      });
+      if (res.status === "found" || res.status === "imported") {
+        if (res.status === "imported" && (res.imported_files ?? 0) > 0) {
+          toast(
+            "info",
+            "Config imported",
+            `Imported ${res.imported_files} generated config file(s) into ${activeBranch ?? "working branch"}`,
+          );
+        }
+        if (!res.path) {
+          toast("info", "Config", res.message ?? "No config files found.");
+          return;
+        }
+        const params: string[] = [`path=${encodeURIComponent(res.path)}`];
+        if (res.file) params.push(`file=${encodeURIComponent(res.file)}`);
+        if (res.highlight) params.push(`highlight=${encodeURIComponent(res.highlight)}`);
+        if (isWorkingBranch && activeBranch) {
+          params.push(`branch=${encodeURIComponent(activeBranch)}`);
+        }
+        navigate(
+          `/servers/${encodeURIComponent(effectiveServerId)}/files?${params.join("&")}`,
+        );
+        return;
+      }
+      if (res.status === "protected_branch") {
+        toast(
+          "info",
+          "Config is on the live server",
+          res.message ??
+            "Config was generated on the live server. Switch to a branch or unprotect main to import and edit it.",
+        );
+        return;
+      }
+      toast(
+        "info",
+        "No config yet",
+        res.message ?? "No config files yet — start the server once to generate them.",
+      );
+    } catch (err) {
+      toast("error", "Config unavailable", errorMessage(err));
+    }
+  }
+
+  function handleReveal(mod: PluginResponse) {
+    if (!effectiveServerId || !mod.filename) return;
+    const branchSuffix =
+      isWorkingBranch && activeBranch ? `&branch=${encodeURIComponent(activeBranch)}` : "";
+    if (gitBacked && mod.is_committed !== false) {
+      toast("info", "Tracked in lockfile", `${mod.filename} is tracked in onx-jars.lock.json`);
+      navigate(
+        `/servers/${encodeURIComponent(effectiveServerId)}/files?highlight=onx-jars.lock.json${branchSuffix}`,
+      );
+      return;
+    }
+    navigate(
+      `/servers/${encodeURIComponent(effectiveServerId)}/files?path=mods&highlight=${encodeURIComponent(mod.filename)}${branchSuffix}`,
+    );
   }
 
   async function handleJarFiles(files: File[]) {
@@ -612,6 +731,14 @@ export function ServerModsPage() {
         }
       />
 
+      {!isDropDisabled && (
+        <p className="text-xs text-text-muted">
+          {canDropModpack
+            ? "Drop .jar mods or a .mrpack / .zip modpack anywhere on this page."
+            : "Drop .jar mods anywhere on this page to upload."}
+        </p>
+      )}
+
       {uploadBatchState && (
         <div
           data-testid="mods-upload-progress"
@@ -635,6 +762,31 @@ export function ServerModsPage() {
           </div>
         </div>
       )}
+
+      <AddonBranchBanner
+        testIds={{
+          protected: "mods-main-protected-banner",
+          switchBranch: "mods-switch-working-branch-btn",
+          createBranch: "mods-create-working-branch-btn",
+          uncommitted: "mods-uncommitted-banner",
+          commit: "mods-commit-btn",
+        }}
+        isMainProtected={isMainProtected && Boolean(effectiveServerId)}
+        protectedDescription="Mod uploads, toggles, and removals cannot mutate main directly. Switch to or create a working branch to edit mods."
+        firstWorkingBranch={firstWorkingBranch}
+        onSwitchToWorkingBranch={() => branchCtx?.setBranch(firstWorkingBranch!)}
+        showCreateBranchControls={canManagePlugins}
+        quickBranchName={quickBranchName}
+        onQuickBranchNameChange={setQuickBranchName}
+        onCreateWorkingBranch={() => createBranchMutation.mutate(quickBranchName.trim())}
+        isCreatingBranch={createBranchMutation.isPending}
+        quickBranchPlaceholder="mod-test"
+        hasUncommitted={hasUncommitted && Boolean(effectiveServerId)}
+        activeBranch={activeBranch}
+        onCommit={() => commitLockfileMutation.mutate()}
+        isCommitting={commitLockfileMutation.isPending}
+        commitDisabled={!canManagePlugins || isServerLocked}
+      />
 
       {!routeServerId && (
         <div className="max-w-xs">
@@ -693,78 +845,59 @@ export function ServerModsPage() {
             </div>
           )}
 
-          <AddonBranchBanner
-            testIds={{
-              protected: "mods-main-protected-banner",
-              switchBranch: "mods-switch-working-branch-btn",
-              createBranch: "mods-create-working-branch-btn",
-              uncommitted: "mods-uncommitted-banner",
-              commit: "mods-commit-btn",
-            }}
-            isMainProtected={isMainProtected}
-            protectedDescription="Mod uploads, toggles, and removals cannot mutate main directly. Switch to or create a working branch to edit mods."
-            firstWorkingBranch={firstWorkingBranch}
-            onSwitchToWorkingBranch={() => branchCtx?.setBranch(firstWorkingBranch!)}
-            showCreateBranchControls={canManagePlugins}
-            quickBranchName={quickBranchName}
-            onQuickBranchNameChange={setQuickBranchName}
-            onCreateWorkingBranch={() => createBranchMutation.mutate(quickBranchName.trim())}
-            isCreatingBranch={createBranchMutation.isPending}
-            quickBranchPlaceholder="mod-test"
-            hasUncommitted={hasUncommitted}
-            activeBranch={activeBranch}
-            onCommit={() => commitLockfileMutation.mutate()}
-            isCommitting={commitLockfileMutation.isPending}
-            commitDisabled={!canManagePlugins || isServerLocked}
-          />
+          {!isNonModdedServer && (
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-3">
+              <div className="flex items-center gap-1 rounded-lg border border-border-subtle bg-surface-page p-1">
+                <div className="inline-flex items-center gap-1.5 rounded-md bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary shadow-2xs border border-border-subtle">
+                  <Icon name="mod" size={14} className="text-accent-primary" />
+                  <span>Installed Mods</span>
+                  {mods && (
+                    <span className="rounded-full bg-surface-elevated px-1.5 py-0.2 text-[10px] font-mono text-text-secondary border border-border-subtle">
+                      {mods.length}
+                    </span>
+                  )}
+                </div>
+              </div>
 
-          {!isDropDisabled && (
-            <p className="text-xs text-text-muted">
-              {canDropModpack
-                ? "Drop .jar mods or a .mrpack / .zip modpack anywhere on this page."
-                : "Drop .jar mods anywhere on this page to upload."}
-            </p>
-          )}
-          {/* Search and Filters */}
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex flex-wrap items-center gap-3 flex-1">
-              {canManagePlugins && activeServer?.mode === "simple" && !gitBacked && !isServerLocked && (
-                <RescanInstalledAddonsButton
-                  key={effectiveServerId}
-                  serverId={effectiveServerId}
-                  disabled={isMainProtected}
+              <div className="flex flex-wrap items-center gap-2">
+                {canManagePlugins && activeServer?.mode === "simple" && !gitBacked && !isServerLocked && (
+                  <RescanInstalledAddonsButton
+                    key={effectiveServerId}
+                    serverId={effectiveServerId}
+                    disabled={isMainProtected}
+                  />
+                )}
+                {trimmedSearchQuery && mods && (
+                  <span
+                    data-testid="mods-search-count"
+                    className="text-xs font-medium text-text-muted tabular-nums"
+                  >
+                    Showing {filteredMods.length} of {mods.length}{" "}
+                    {mods.length === 1 ? "mod" : "mods"}
+                  </span>
+                )}
+                <SearchInput
+                  size="sm"
+                  value={searchQuery}
+                  onChange={(val) => {
+                    setSearchQuery(val);
+                    setCurrentPage(1);
+                  }}
+                  onClear={() => setCurrentPage(1)}
+                  placeholder="Filter installed mods..."
+                  aria-label="Filter installed mods"
+                  clearAriaLabel="Clear filter"
+                  containerClassName="min-w-[200px] sm:min-w-[260px]"
+                  inputClassName="h-8.5"
                 />
-              )}
-              <SearchInput
-                value={searchQuery}
-                onChange={(val) => {
-                  setSearchQuery(val);
-                  setCurrentPage(1);
-                }}
-                onClear={() => setCurrentPage(1)}
-                placeholder="Search mods by name, ID, or file..."
-                aria-label="Search mods by name, ID, or file"
-                containerClassName="max-w-sm flex-1 min-w-[220px]"
-              />
-              {trimmedSearchQuery && mods && (
-                <span
-                  data-testid="mods-search-count"
-                  className="text-xs font-medium text-text-muted tabular-nums"
-                >
-                  Showing {filteredMods.length} of {mods.length}{" "}
-                  {mods.length === 1 ? "mod" : "mods"}
-                </span>
-              )}
+                <ViewModeToggle
+                  mode={viewMode}
+                  onChange={setViewMode}
+                  storageKey={VIEW_MODE_STORAGE_KEY}
+                />
+              </div>
             </div>
-            {!isNonModdedServer && (
-              <ViewModeToggle
-                mode={viewMode}
-                onChange={setViewMode}
-                storageKey={VIEW_MODE_STORAGE_KEY}
-                className="self-start sm:self-auto"
-              />
-            )}
-          </div>
+          )}
 
           {/* Content */}
           {isLoading ? (
@@ -792,6 +925,8 @@ export function ServerModsPage() {
                   isUninstallPending={uninstallMod.isPending}
                   onToggle={handleToggle}
                   onRequestUninstall={handleUninstall}
+                  onOpenConfig={(m) => void handleOpenConfig(m)}
+                  onReveal={handleReveal}
                   onSelectCustomIcon={handleSelectCustomIconVoid}
                   onClearCustomIcon={handleClearCustomIcon}
                 />

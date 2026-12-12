@@ -1,9 +1,11 @@
 import contextlib
 import gzip
 import os
+import re
 import stat
 import tempfile
 import zlib
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
@@ -21,6 +23,8 @@ from app.api.v1.schemas.files import (
     LiveStateFileListResponse,
     LiveStateWriteRequest,
     LiveStateWriteResponse,
+    ResolveAddonConfigRequest,
+    ResolveAddonConfigResponse,
     WriteFileContentRequest,
 )
 from app.core.allowlist import (
@@ -30,6 +34,7 @@ from app.core.allowlist import (
     resolve_safe_disk_path,
     validate_canonical_relpath,
 )
+from app.core.authorization import authorize_server_action, is_admin_or_owner_context
 from app.core.config import AppSettings
 from app.core.exceptions import MCSError
 from app.core.query_bus import QueryBus
@@ -1338,6 +1343,411 @@ async def create_directory(
         is_dir=True,
         size=0,
     )
+
+
+# --- Addon config resolution ---
+
+_ADDON_CONFIG_NOT_GENERATED_MESSAGE = (
+    "No config files yet — start the server once to generate them."
+)
+_ADDON_CONFIG_PROTECTED_MESSAGE = (
+    "Config was generated on the live server. "
+    "Switch to a branch or unprotect main to import and edit it."
+)
+_ADDON_CONFIG_GENERIC_PLUGIN_DIRS: frozenset[str] = frozenset(
+    {"bstats", ".paper-remapped", "update"}
+)
+_ADDON_CONFIG_MOD_ROOTS: tuple[str, ...] = ("config", "defaultconfigs")
+_ADDON_CONFIG_MAX_IMPORT_FILES: int = 500
+_ADDON_CONFIG_MAX_IMPORT_BYTES: int = 10 * 1024 * 1024
+_ADDON_CONFIG_STRIPPED_EXTENSIONS: tuple[str, ...] = (
+    ".jar.disabled",
+    ".disabled",
+    ".jar",
+    ".toml",
+    ".json5",
+    ".json",
+    ".yml",
+    ".yaml",
+    ".properties",
+    ".cfg",
+    ".conf",
+    ".snbt",
+    ".mcmeta",
+    ".txt",
+    ".xml",
+)
+_ADDON_CONFIG_VERSION_SUFFIX_RE = re.compile(r"[-_ ]v?\d+(?:\.\d+)+.*$", re.IGNORECASE)
+_ADDON_CONFIG_PLATFORM_SUFFIX_RE = re.compile(
+    r"[-_](?:paper|spigot|bukkit|purpur|fabric|forge|neoforge|quilt|velocity|bungee)$",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class _AddonConfigMatch:
+    open_path: str
+    matched_rel: str
+    is_dir: bool
+    file_rel: str | None = None
+    highlight: str | None = None
+
+
+def _normalize_addon_name(raw: str) -> str | None:
+    """Normalize an addon name candidate or directory name for matching.
+
+    Strips file extensions, version suffixes, and platform suffixes, then
+    removes punctuation so variants like ``veinminer-paper-2.14.1``,
+    ``Chunky-Bukkit-1.4.40``, and ``VeinMiner`` compare equal. Names with
+    path separators are rejected outright.
+    """
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    if not value or len(value) > 256:
+        return None
+    if "/" in value or "\\" in value or "\x00" in value:
+        return None
+    lowered = value.casefold()
+    for _ in range(3):
+        stripped = False
+        for ext in _ADDON_CONFIG_STRIPPED_EXTENSIONS:
+            if lowered.endswith(ext):
+                lowered = lowered[: -len(ext)]
+                stripped = True
+                break
+        if not stripped:
+            break
+    lowered = _ADDON_CONFIG_VERSION_SUFFIX_RE.sub("", lowered)
+    while True:
+        trimmed = _ADDON_CONFIG_PLATFORM_SUFFIX_RE.sub("", lowered)
+        if trimmed == lowered:
+            break
+        lowered = trimmed
+    normalized = re.sub(r"[^a-z0-9]+", "", lowered)
+    if not normalized or normalized in {".", ".."}:
+        return None
+    return normalized
+
+
+def _normalized_addon_candidates(candidates: list[str]) -> list[str]:
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates[:20]:
+        key = _normalize_addon_name(candidate)
+        if key is None or key in seen:
+            continue
+        seen.add(key)
+        normalized.append(key)
+    return normalized
+
+
+def _list_addon_entry_names(root: Path, rel_dir: str) -> list[str]:
+    parent = root / rel_dir
+    if parent.is_symlink() or not parent.is_dir():
+        return []
+    try:
+        parent.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return []
+    try:
+        entries = sorted(parent.iterdir(), key=lambda p: p.name.casefold())
+    except OSError:
+        return []
+    names: list[str] = []
+    for entry in entries:
+        if _is_protected_name(entry.name) or _is_sensitive_name(entry.name):
+            continue
+        if entry.is_symlink():
+            continue
+        names.append(entry.name)
+    return names
+
+
+def _addon_prefix_match(candidate: str, entry_normalized: str) -> bool:
+    if entry_normalized == candidate:
+        return True
+    if len(candidate) < 3 or len(entry_normalized) < 3:
+        return False
+    return entry_normalized.startswith(candidate) or candidate.startswith(entry_normalized)
+
+
+def _find_addon_entry(
+    names: list[str], normalized_candidates: list[str], *, prefix: bool
+) -> str | None:
+    normalized_names = [(name, _normalize_addon_name(name)) for name in names]
+    for candidate in normalized_candidates:
+        for name, key in normalized_names:
+            if key is None:
+                continue
+            if key == candidate or (prefix and _addon_prefix_match(candidate, key)):
+                return name
+    return None
+
+
+def _match_plugin_config_dir(
+    root: Path, normalized_candidates: list[str]
+) -> _AddonConfigMatch | None:
+    plugins_root = root / "plugins"
+    names = [
+        name
+        for name in _list_addon_entry_names(root, "plugins")
+        if (plugins_root / name).is_dir()
+        and name.casefold() not in _ADDON_CONFIG_GENERIC_PLUGIN_DIRS
+        and not name.startswith(".")
+    ]
+    matched = _find_addon_entry(names, normalized_candidates, prefix=False) or _find_addon_entry(
+        names, normalized_candidates, prefix=True
+    )
+    if matched is None:
+        return None
+    rel = f"plugins/{matched}"
+    return _AddonConfigMatch(open_path=rel, matched_rel=rel, is_dir=True)
+
+
+def _match_mod_config(
+    root: Path, normalized_candidates: list[str]
+) -> _AddonConfigMatch | None:
+    dirs_by_root: dict[str, list[str]] = {}
+    files_by_root: dict[str, list[str]] = {}
+    for rel_root in _ADDON_CONFIG_MOD_ROOTS:
+        base = root / rel_root
+        all_names = _list_addon_entry_names(root, rel_root)
+        dirs_by_root[rel_root] = [n for n in all_names if (base / n).is_dir()]
+        files_by_root[rel_root] = [
+            n for n in all_names if (base / n).is_file() and not n.startswith(".")
+        ]
+
+    for use_prefix in (False, True):
+        for rel_root in _ADDON_CONFIG_MOD_ROOTS:
+            matched = _find_addon_entry(
+                dirs_by_root[rel_root], normalized_candidates, prefix=use_prefix
+            )
+            if matched is not None:
+                rel = f"{rel_root}/{matched}"
+                return _AddonConfigMatch(open_path=rel, matched_rel=rel, is_dir=True)
+
+    for use_prefix in (False, True):
+        for rel_root in _ADDON_CONFIG_MOD_ROOTS:
+            matched = _find_addon_entry(
+                files_by_root[rel_root], normalized_candidates, prefix=use_prefix
+            )
+            if matched is not None:
+                rel = f"{rel_root}/{matched}"
+                return _AddonConfigMatch(
+                    open_path=rel_root,
+                    matched_rel=rel,
+                    is_dir=False,
+                    file_rel=rel,
+                    highlight=matched,
+                )
+    return None
+
+
+def _match_addon_config(
+    root: Path, addon_kind: str, normalized_candidates: list[str]
+) -> _AddonConfigMatch | None:
+    if addon_kind == "plugin":
+        return _match_plugin_config_dir(root, normalized_candidates)
+    return _match_mod_config(root, normalized_candidates)
+
+
+def _collect_class_b_files(live_root: Path, match: _AddonConfigMatch) -> list[str]:
+    collected: list[str] = []
+    total_bytes = 0
+    if not match.is_dir:
+        rel = match.matched_rel
+        try:
+            validate_canonical_relpath(rel)
+        except ValueError:
+            return []
+        if classify(rel) != "B":
+            return []
+        target = live_root.joinpath(*rel.split("/"))
+        if target.is_symlink() or not target.is_file():
+            return []
+        try:
+            size = target.stat().st_size
+        except OSError:
+            return []
+        if size > _ADDON_CONFIG_MAX_IMPORT_BYTES:
+            return []
+        return [rel]
+
+    start = live_root.joinpath(*match.matched_rel.split("/"))
+    if start.is_symlink() or not start.is_dir():
+        return []
+    for dirpath, dirnames, filenames in os.walk(start, followlinks=False):
+        dirnames[:] = sorted(
+            (d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))),
+            key=str.casefold,
+        )
+        for filename in sorted(filenames, key=str.casefold):
+            if len(collected) >= _ADDON_CONFIG_MAX_IMPORT_FILES:
+                return collected
+            file_path = Path(dirpath) / filename
+            if file_path.is_symlink() or not file_path.is_file():
+                continue
+            try:
+                rel = file_path.relative_to(live_root).as_posix()
+                validate_canonical_relpath(rel)
+            except (ValueError, RuntimeError):
+                continue
+            if classify(rel) != "B":
+                continue
+            try:
+                size = file_path.stat().st_size
+            except OSError:
+                continue
+            if total_bytes + size > _ADDON_CONFIG_MAX_IMPORT_BYTES:
+                continue
+            total_bytes += size
+            collected.append(rel)
+    return collected
+
+
+def _user_can_write_files(
+    current_user: dict, server_id: str, server_owner_id: str | None
+) -> bool:
+    if is_admin_or_owner_context(current_user):
+        return True
+    try:
+        return authorize_server_action(
+            current_user, server_id, "files", server_owner_id=server_owner_id
+        )
+    except Exception:
+        return False
+
+
+def _import_class_b_files(live_root: Path, worktree_root: Path, rel_paths: list[str]) -> int:
+    imported = 0
+    for rel in rel_paths:
+        destination = worktree_root.joinpath(*rel.split("/"))
+        if os.path.lexists(destination):
+            continue
+        try:
+            safe_destination = _safe_resolve_path(
+                str(worktree_root), rel, allow_create_parents=True
+            )
+        except (SymlinkEscapeError, ValueError):
+            continue
+        dest_path = Path(safe_destination)
+        if os.path.lexists(dest_path):
+            continue
+        try:
+            src_fd = _safe_open_file_fd(str(live_root), rel, flags=os.O_RDONLY)
+        except (SymlinkEscapeError, OSError, ValueError):
+            continue
+        try:
+            with os.fdopen(src_fd, "rb") as src:
+                data = src.read()
+        except OSError:
+            continue
+        try:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(data)
+        except OSError:
+            continue
+        imported += 1
+    return imported
+
+
+def _addon_config_response(
+    match: _AddonConfigMatch,
+    status: Literal["found", "imported", "not_generated", "protected_branch"],
+    imported_files: int = 0,
+    message: str | None = None,
+) -> ResolveAddonConfigResponse:
+    return ResolveAddonConfigResponse(
+        status=status,
+        path=match.open_path,
+        file=match.file_rel,
+        highlight=match.highlight,
+        imported_files=imported_files,
+        message=message,
+    )
+
+
+@router.post("/resolve-addon-config", response_model=ResolveAddonConfigResponse)
+async def resolve_addon_config(
+    server_id: str,
+    body: ResolveAddonConfigRequest,
+    query_bus: QueryBus = Depends(get_query_bus),  # noqa: B008
+    current_user: dict = Depends(require_files_read_permission()),  # noqa: B008
+) -> ResolveAddonConfigResponse:
+    server = await query_bus.ask(GetServerQuery(server_id=server_id))
+    if server is None:
+        raise HTTPException(status_code=404, detail="Server not found")  # noqa: B904
+
+    live_root_str = getattr(server, "root_path", None)
+    if not live_root_str and hasattr(server, "deployment") and server.deployment:
+        live_root_str = getattr(server.deployment, "root_path", None)
+    if not live_root_str:
+        raise HTTPException(  # noqa: B904
+            status_code=400,
+            detail="Server deployment root path is not configured",
+        )
+    live_root = Path(live_root_str).resolve()
+
+    not_generated = ResolveAddonConfigResponse(
+        status="not_generated", message=_ADDON_CONFIG_NOT_GENERATED_MESSAGE
+    )
+    normalized_candidates = _normalized_addon_candidates(body.candidates)
+    if not normalized_candidates:
+        return not_generated
+
+    branch_root = await query_bus.ask(
+        GetBranchFilesRootQuery(server_id=server_id, branch=body.branch or None)
+    )
+    if branch_root is None:
+        match = _match_addon_config(live_root, body.addon_kind, normalized_candidates)
+        if match is None:
+            return not_generated
+        return _addon_config_response(match, "found")
+
+    worktree_root = Path(branch_root.root_path).resolve()
+    worktree_match = _match_addon_config(worktree_root, body.addon_kind, normalized_candidates)
+    if worktree_match is not None:
+        return _addon_config_response(worktree_match, "found")
+
+    live_match = _match_addon_config(live_root, body.addon_kind, normalized_candidates)
+    if live_match is None:
+        return not_generated
+
+    owner_id = getattr(server, "owner_id", None)
+    can_import = (
+        body.import_if_missing
+        and not branch_root.read_only
+        and _user_can_write_files(
+            current_user, server_id, str(owner_id) if owner_id else None
+        )
+    )
+    if not can_import:
+        return ResolveAddonConfigResponse(
+            status="protected_branch", message=_ADDON_CONFIG_PROTECTED_MESSAGE
+        )
+
+    class_b_files = _collect_class_b_files(live_root, live_match)
+    if not class_b_files:
+        if not live_match.is_dir:
+            return ResolveAddonConfigResponse(
+                status="protected_branch", message=_ADDON_CONFIG_PROTECTED_MESSAGE
+            )
+        try:
+            safe_dir = _safe_resolve_path(
+                str(worktree_root), live_match.matched_rel, allow_create_parents=True
+            )
+            Path(safe_dir).mkdir(parents=True, exist_ok=True)
+        except (SymlinkEscapeError, ValueError, OSError):
+            return ResolveAddonConfigResponse(
+                status="protected_branch", message=_ADDON_CONFIG_PROTECTED_MESSAGE
+            )
+        return _addon_config_response(live_match, "found")
+
+    imported_files = _import_class_b_files(live_root, worktree_root, class_b_files)
+    if imported_files == 0:
+        return _addon_config_response(live_match, "found")
+    return _addon_config_response(live_match, "imported", imported_files=imported_files)
 
 
 # --- Live State endpoints ---

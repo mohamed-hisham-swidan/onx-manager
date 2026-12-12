@@ -135,6 +135,8 @@ import type {
   PrepareUpgradeTestRequest,
   PrepareUpgradeTestResponse,
   RollbackUpgradeRequest,
+  ResolveAddonConfigRequest,
+  ResolveAddonConfigResponse,
   SaveBranchDataTemplateRequest,
   ScanLiveChangesResponse,
   ScanResult,
@@ -1350,6 +1352,12 @@ export function createApiClient(
         params: { path: fullPath, branch },
       });
     },
+
+    resolveAddonConfig: (serverId: string, body: ResolveAddonConfigRequest) =>
+      request<ResolveAddonConfigResponse>(`/api/v1/servers/${serverId}/files/resolve-addon-config`, {
+        method: "POST",
+        body,
+      }),
 
     // Live State Files (Class C)
     listLiveStateFiles: (serverId: string, path: string = "/") =>

@@ -48,7 +48,7 @@ The [offline docs gate](testing.md#quality-gates) checks these values against so
 |---|---|
 | Development version | `0.1.1` |
 | DB revision floor | `b1e2100000039` |
-| HTTP routes | `221` |
+| HTTP routes | `222` |
 | WebSocket routes | `1` |
 | Desktop Electron (locked) | `45.6.1` |
 | Backend Python requirement | `>=3.12` |
