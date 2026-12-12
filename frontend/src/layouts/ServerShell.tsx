@@ -1144,7 +1144,7 @@ export function ServerShell() {
                       <span className="font-mono">
                         <strong className="text-text-secondary">MC:</strong> {server.minecraft_version}
                       </span>
-                      {serverAddress && (
+                      {serverAddress && currentSubPath !== "network" && (
                         <>
                           <span className="text-border-subtle">•</span>
                           <button

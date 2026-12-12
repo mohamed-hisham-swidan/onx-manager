@@ -114,6 +114,7 @@ async def probe_minecraft_slp(
     *,
     timeout_seconds: float = DEFAULT_SLP_TIMEOUT_SECONDS,
     protocol_version: int = DEFAULT_SLP_PROTOCOL_VERSION,
+    handshake_host: str | None = None,
 ) -> SlpProbeResult:
     """Perform a bounded Minecraft SLP status + ping/pong probe."""
     writer: asyncio.StreamWriter | None = None
@@ -123,7 +124,7 @@ async def probe_minecraft_slp(
         connect_start = time.monotonic()
         reader, writer = await asyncio.open_connection(host, int(port))
 
-        host_bytes = host.encode("utf-8")
+        host_bytes = (handshake_host or host).encode("utf-8")
         handshake_payload = (
             _encode_varint(protocol_version)
             + _encode_varint(len(host_bytes))

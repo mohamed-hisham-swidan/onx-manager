@@ -195,7 +195,7 @@ describe("PlayitClaimCard Component", () => {
     expect(screen.getByText("Shared Instance Agent")).toBeInTheDocument();
     expect(
       screen.getByRole("link", { name: /Manage in Settings/i }),
-    ).toHaveAttribute("href", "/settings?tab=integrations");
+    ).toHaveAttribute("href", "/settings?tab=access");
   });
 
   it("T-74-18: clicking restart claiming triggers onGenerateClaim from claimed and active states", () => {

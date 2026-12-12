@@ -562,7 +562,7 @@ class TestPlayitApiClient:
         assert listed.udp_alloc.claimed == 1
         assert len(listed.tunnels) == 2
         first = listed.tunnels[0]
-        assert first.display_address == "stallion.tun.ply.gg"
+        assert first.display_address == "stallion.tun.ply.gg:12982"
         assert first.local_port == 25567
         assert first.agent_id == "agent-9"
         assert first.alloc_status == "allocated"
@@ -571,6 +571,30 @@ class TestPlayitApiClient:
         assert over.alloc_status == "disabled"
         assert over.disabled_reason == "over-port-limit"
         assert over.is_disabled is True
+
+    def test_parse_tunnel_appends_port_start_only_to_bare_non_http_addresses(self) -> None:
+        client = PlayitApiClient()
+        base = {
+            "id": "tun-bare",
+            "name": "onx-bare",
+            "tunnel_type": "minecraft-java",
+            "port_type": "tcp",
+            "alloc": {
+                "status": "allocated",
+                "data": {"assigned_domain": "bare.tun.ply.gg", "port_start": 20001},
+            },
+            "origin": {"type": "agent", "data": {"agent_id": "agent-1", "local_port": 25565}},
+        }
+        assert client._parse_tunnel(base).display_address == "bare.tun.ply.gg:20001"
+
+        explicit = {
+            **base,
+            "display_address": "bare.tun.ply.gg:12345",
+        }
+        assert client._parse_tunnel(explicit).display_address == "bare.tun.ply.gg:12345"
+
+        http_tunnel = {**base, "tunnel_type": "http"}
+        assert client._parse_tunnel(http_tunnel).display_address == "bare.tun.ply.gg"
 
     async def test_agent_inventory_unions_and_filters_by_agent(self) -> None:
         client = PlayitApiClient()
@@ -2975,7 +2999,7 @@ class TestPlayitRecoveryClaimAndOrphans:
             )
 
         assert res.data["targets"][0]["status"] == "ACTIVE"
-        assert res.data["targets"][0]["public_address"] == "new.tun.ply.gg"
+        assert res.data["targets"][0]["public_address"] == "new.tun.ply.gg:20000"
         assert router.create_calls == 2
         deleted_keys = {payload.get("tunnel_id") for payload in router.delete_payloads}
         assert deleted_keys == {"tun-stale-alloc-1", "tun-stale-alloc-2", "tun-stale-pending"}

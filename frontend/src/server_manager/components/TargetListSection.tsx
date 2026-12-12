@@ -54,12 +54,12 @@ export function TargetListSection({
   };
 
   return (
-    <section aria-label="Service Targets & Port Mappings" className="space-y-3 rounded-xl border border-border-subtle bg-surface-card p-4 sm:p-5">
+    <section aria-label="Ports & Targets" className="space-y-3 rounded-xl border border-border-subtle bg-surface-card p-4 sm:p-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <Icon name="network" size={16} className="shrink-0 text-text-accent" />
           <h3 className="text-sm font-semibold text-text-primary">
-            Service Targets & Port Mappings
+            Ports &amp; Targets
           </h3>
           <span className="rounded-full border border-border-subtle bg-surface-muted px-2 py-0.5 text-xs font-medium tabular-nums text-text-secondary">
             {targets.length} {targets.length === 1 ? "Target" : "Targets"}
@@ -88,7 +88,10 @@ export function TargetListSection({
               onEditAddress={(t) => setEditingTarget(t)}
               onRemoveTarget={(targetId) => onDeleteTarget(targetId)}
               isDeleting={isDeletingTarget}
-              isReadOnly={isReadOnly}
+              isReadOnly={isReadOnly || (
+                target.service_type === "java" && exposure?.method === "port_forward" &&
+                exposure.upnp_status !== "MANUAL" && Boolean(target.public_address)
+              )}
             />
           ))}
         </div>

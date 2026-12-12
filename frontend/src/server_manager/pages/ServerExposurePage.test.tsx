@@ -209,7 +209,13 @@ describe("ServerExposurePage", () => {
   it("renders not-exposed default state cleanly", async () => {
     renderServerExposurePage();
 
-    expect(await screen.findByText("Network & Public Exposure")).toBeInTheDocument();
+    expect(await screen.findByText("Connection Status")).toBeInTheDocument();
+    expect(screen.getByTestId("tunnel-status-pill")).toHaveTextContent("Offline");
+    expect(screen.queryByTestId("server-status-pill")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("exposure-branch-badge")).not.toBeInTheDocument();
+    expect(screen.getByTestId("connection-summary")).toHaveTextContent(
+      "No managed route. LAN, VPN or manual forwarding may still work.",
+    );
     expect(screen.getByRole("button", { name: /Not Exposed/i, pressed: true })).toBeInTheDocument();
     expect(screen.getByText("No active targets configured")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Add Companion Target" })).not.toBeInTheDocument();
@@ -218,11 +224,12 @@ describe("ServerExposurePage", () => {
   it("updates draft method without autosaving when switching method cards", async () => {
     renderServerExposurePage();
 
-    expect(await screen.findByText("Network & Public Exposure")).toBeInTheDocument();
+    expect(await screen.findByText("Connection Status")).toBeInTheDocument();
     const playitCard = screen.getByRole("button", { name: /playit\.gg/i });
     fireEvent.click(playitCard);
 
     expect(await screen.findByText("playit.gg Game Server Tunnel")).toBeInTheDocument();
+    expect(screen.getByText("Shared agent: Not claimed")).toBeInTheDocument();
     expect(mockSetServerExposure).not.toHaveBeenCalled(); // No auto-save on card select
   });
 
@@ -582,7 +589,7 @@ describe("ServerExposurePage", () => {
     });
   });
 
-  it("updates status badge from Starting to Active when exposure state transitions", async () => {
+  it("updates the single Connection Status pill from Starting to Active when exposure state transitions", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -592,7 +599,8 @@ describe("ServerExposurePage", () => {
 
     const { queryClient } = renderServerExposurePage();
 
-    expect((await screen.findAllByText("Starting...")).length).toBeGreaterThan(0);
+    expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent("Starting");
+    expect(screen.queryByTestId("server-status-pill")).not.toBeInTheDocument();
 
     // Transition to ACTIVE
     act(() => {
@@ -604,7 +612,9 @@ describe("ServerExposurePage", () => {
       });
     });
 
-    expect(await screen.findByText("Active")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId("tunnel-status-pill")).toHaveTextContent("Active");
+    });
   });
 
   it("hides mutation buttons and forms for view-only users", async () => {
@@ -652,7 +662,7 @@ describe("ServerExposurePage", () => {
   it("does not render instance-wide exposure controls on the per-server page", async () => {
     renderServerExposurePage();
 
-    expect(await screen.findByText("Network & Public Exposure")).toBeInTheDocument();
+    expect(await screen.findByText("Connection Status")).toBeInTheDocument();
     expect(
       screen.queryByText("Instance Exposure Controls (Owner-Only)")
     ).not.toBeInTheDocument();
@@ -808,7 +818,7 @@ describe("ServerExposurePage", () => {
     expect(screen.getByRole("button", { name: "Authorize with playit.gg" })).toBeInTheDocument();
   });
 
-  it("hides playit claim card once host agent is claimed", async () => {
+  it("hides playit claim card once host agent is claimed and shows Shared agent: running", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -818,14 +828,18 @@ describe("ServerExposurePage", () => {
     mockGetAgentStatus.mockResolvedValue({
       ...defaultAgentResponse,
       claimed: true,
+      process_status: "RUNNING",
     });
 
     renderServerExposurePage();
 
-    expect(
-      await screen.findByText("Host playit.gg agent is claimed and active.")
-    ).toBeInTheDocument();
+    expect(await screen.findByText("Shared agent: running")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Host Agent Settings/i })).toHaveAttribute(
+      "href",
+      "/settings?tab=access",
+    );
     expect(screen.queryByText("Authorize with playit.gg")).not.toBeInTheDocument();
+    expect(screen.queryByText("playit.gg Game Server Tunnel")).not.toBeInTheDocument();
   });
 
   it("renders Network & Exposure link in ServerShell navigation", async () => {
@@ -1118,7 +1132,7 @@ describe("ServerExposurePage", () => {
     });
   });
 
-  describe("Live SLP reachability and topology status", () => {
+  describe("Live SLP reachability and Connection Status", () => {
     it("runs live SLP probe via Test Reachability button and displays version/latency/players", async () => {
       mockGetServerExposure
         .mockResolvedValueOnce({
@@ -1148,12 +1162,16 @@ describe("ServerExposurePage", () => {
       fireEvent.click(testBtn);
 
       const resultBanner = await screen.findByTestId("reachability-result");
-      expect(resultBanner).toHaveTextContent(
-        "Java TCP Reachable from this panel host · 54ms · Purpur 1.21.11 · 0/20 players"
-      );
+      expect(resultBanner).toHaveTextContent("Reachable (54 ms)");
+      expect(resultBanner).toHaveTextContent("Purpur 1.21.11");
+      expect(resultBanner).toHaveTextContent("0/20 players");
+      expect(resultBanner).toHaveTextContent("play.example.com:25565");
+      expect((resultBanner as HTMLDetailsElement).open).toBe(false);
+      fireEvent.click(within(resultBanner).getByText(/Reachable \(54 ms\)/));
+      expect((resultBanner as HTMLDetailsElement).open).toBe(true);
     });
 
-    it("does not display fake green Tunnel active when aggregate_status is ERROR", async () => {
+    it("does not display an active status when aggregate_status is ERROR", async () => {
       mockGetServerExposure.mockResolvedValue({
         ...defaultExposureResponse,
         method: "playit",
@@ -1165,13 +1183,13 @@ describe("ServerExposurePage", () => {
 
       renderServerExposurePage();
 
-      expect(await screen.findByTestId("topology-node-engine-status")).toHaveTextContent(
-        "Tunnel error",
-      );
+      expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent("Error");
+      expect(screen.queryByTestId("topology-node-engine-status")).not.toBeInTheDocument();
       expect(screen.queryByText("Tunnel active")).not.toBeInTheDocument();
+      expect(screen.getByText("Agent disconnected")).toBeInTheDocument();
     });
 
-    it("shows separate tunnel and Minecraft server status pills", async () => {
+    it("shows one Connection Status pill and one public address", async () => {
       mockGetServerExposure.mockResolvedValue({
         ...defaultExposureResponse,
         method: "playit",
@@ -1196,18 +1214,16 @@ describe("ServerExposurePage", () => {
 
       renderServerExposurePage();
 
-      expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent(
-        "Tunnel: Active"
-      );
-      expect(screen.getByTestId("server-status-pill")).toHaveTextContent(
-        "Minecraft Server: Online"
-      );
-      expect(screen.getByTestId("connection-summary")).toHaveTextContent(
-        "Players can connect at survival.ply.gg:12345"
-      );
+      expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent("Active");
+      expect(screen.queryByTestId("server-status-pill")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("exposure-branch-badge")).not.toBeInTheDocument();
+      const summary = screen.getByTestId("connection-summary");
+      expect(summary).toHaveTextContent("Connection Status");
+      expect(summary).toHaveTextContent("playit.gg");
+      expect(within(summary).getAllByText("survival.ply.gg:12345")).toHaveLength(1);
     });
 
-    it("shows the Minecraft server as Offline separately from an active tunnel", async () => {
+    it("collapses an offline Minecraft server into the single Offline status", async () => {
       mockGetServer.mockResolvedValue({ ...defaultServerDetail, status: "stopped" });
       mockGetServerExposure.mockResolvedValue({
         ...defaultExposureResponse,
@@ -1234,10 +1250,11 @@ describe("ServerExposurePage", () => {
 
       renderServerExposurePage();
 
-      expect(await screen.findByTestId("server-status-pill")).toHaveTextContent(
-        "Minecraft Server: Offline"
+      expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent("Offline");
+      expect(screen.queryByTestId("server-status-pill")).not.toBeInTheDocument();
+      expect(screen.getByTestId("connection-summary")).toHaveTextContent(
+        "survival.ply.gg:12345",
       );
-      expect(screen.getByTestId("tunnel-status-pill")).toHaveTextContent("Tunnel: Active");
       const testBtn = screen.getByTestId("test-reachability-btn");
       expect(testBtn).toBeDisabled();
       expect(testBtn).toHaveAttribute("title", expect.stringContaining("Server is offline"));
@@ -1259,9 +1276,7 @@ describe("ServerExposurePage", () => {
         "title",
         "Tunnel is still starting — wait a moment and try again."
       );
-      expect(screen.getByTestId("tunnel-status-pill")).toHaveTextContent(
-        "Tunnel: Starting..."
-      );
+      expect(screen.getByTestId("tunnel-status-pill")).toHaveTextContent("Starting");
     });
 
     it("renders tunnel-starting probe state in plain language instead of Java TCP Unknown", async () => {
@@ -1300,16 +1315,16 @@ describe("ServerExposurePage", () => {
       expect(banner).not.toHaveTextContent("Java TCP Unknown");
     });
 
-    it("collapses technical diagnostics by default and expands on click", async () => {
+    it("collapses Routing details by default and expands on click", async () => {
       renderServerExposurePage();
 
-      expect(await screen.findByText("Network & Public Exposure")).toBeInTheDocument();
+      expect(await screen.findByText("Connection Status")).toBeInTheDocument();
       const diagnostics = screen.getByTestId("technical-diagnostics") as HTMLDetailsElement;
       expect(diagnostics.open).toBe(false);
-      expect(screen.getByText("Technical Diagnostics")).toBeInTheDocument();
+      expect(screen.getByText("Routing details")).toBeInTheDocument();
       // The plain summary is visible at the top; raw diagnostics stay collapsed.
       expect(screen.getByTestId("connection-summary")).toBeInTheDocument();
-      fireEvent.click(screen.getByText("Technical Diagnostics"));
+      fireEvent.click(screen.getByText("Routing details"));
       expect(diagnostics.open).toBe(true);
       expect(screen.getByText(/Service bind:/)).toBeInTheDocument();
     });
@@ -1317,14 +1332,16 @@ describe("ServerExposurePage", () => {
     it("renders brand images for playit and Cloudflare method cards", async () => {
       const { container } = renderServerExposurePage();
 
-      expect(await screen.findByText("Network & Public Exposure")).toBeInTheDocument();
-      expect(container.querySelector('img[alt="playit.gg"]')).not.toBeNull();
-      expect(container.querySelector('img[alt="Cloudflare"]')).not.toBeNull();
+      expect(await screen.findByText("Connection Status")).toBeInTheDocument();
+      expect(container.querySelector('img[alt="playit.gg"]')?.getAttribute("src")).toContain(
+        "assets/providers/playit.png",
+      );
+      expect(container.querySelector('img[alt="Cloudflare"]')?.getAttribute("src")).toContain(
+        "assets/providers/cloudflare.png",
+      );
 
-      // Port Forward uses the bidirectional port glyph, not the generic network dots.
       const portForwardCard = screen.getByRole("button", { name: /Port Forward/i });
-      expect(portForwardCard.innerHTML).toContain("M4 4v16");
-      expect(portForwardCard.innerHTML).not.toContain('cx="12" cy="5"');
+      expect(portForwardCard.querySelector("svg")).not.toBeNull();
     });
 
     it("shows the deferred pending-start state with calm saved copy", async () => {
@@ -1354,13 +1371,9 @@ describe("ServerExposurePage", () => {
 
       renderServerExposurePage();
 
-      const banner = await screen.findByTestId("exposure-pending-start-banner");
-      expect(banner).toHaveTextContent(
-        "Saved — tunnel will activate automatically when this server starts.",
-      );
-      expect(screen.getByTestId("tunnel-status-pill")).toHaveTextContent(
-        "Tunnel: Waiting to start",
-      );
+      expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent("Offline");
+      expect(screen.queryByTestId("exposure-pending-start-banner")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("server-status-pill")).not.toBeInTheDocument();
       expect(screen.getByTestId("connection-summary")).toHaveTextContent(
         "Saved — tunnel will activate automatically when this server starts.",
       );

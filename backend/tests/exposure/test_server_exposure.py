@@ -5,13 +5,19 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import dns.exception
+import dns.rdataclass
+import dns.rdatatype
+import dns.resolver
 import pytest
 
 from app.api.v1.routers.exposure import (
     _classify_probe_prerequisite,
     _is_blocked_ssrf_probe_host,
+    _java_endpoint,
     _parse_probe_host_port,
     delete_server_port,
     remove_server_exposure,
@@ -19,7 +25,7 @@ from app.api.v1.routers.exposure import (
 from app.core.command_bus import CommandBus, CommandResult
 from app.core.config import init_active_panel_bind
 from app.core.event_bus import EventBus
-from app.core.exceptions import InvalidValueError, MCSError, NotFoundError
+from app.core.exceptions import InvalidValueError, MCSError, NotFoundError, ValidationError
 from app.core.persistence.db import database
 from app.core.persistence.unit_of_work import UnitOfWork
 from app.modules.exposure.application import commands as exposure_commands
@@ -1143,6 +1149,195 @@ class TestMultiTargetCompanionPorts:
         assert res.data["aggregate_status"] == ExposureStatus.ERROR.value
 
 
+class TestJavaEndpointSrvResolution:
+    """Hermetic SRV resolution for bare Java probe addresses (all DNS mocked)."""
+
+    def _srv(self, priority: int, target: str, port: int) -> SimpleNamespace:
+        return SimpleNamespace(priority=priority, target=target, port=port)
+
+    def test_parse_probe_host_port_bare_explicit_and_invalid(self) -> None:
+        base = {
+            "desired_state": "ENABLED",
+            "method": "playit",
+            "targets": [
+                {
+                    "service_type": "java",
+                    "protocol": "tcp",
+                    "status": "ACTIVE",
+                    "public_address": "play.example.com",
+                }
+            ],
+        }
+        assert _parse_probe_host_port(base) == ("play.example.com", None)
+        base["targets"][0]["public_address"] = "play.example.com:25599"
+        assert _parse_probe_host_port(base) == ("play.example.com", 25599)
+        base["targets"][0]["public_address"] = "play.example.com:notaport"
+        assert _parse_probe_host_port(base) is None
+        base["targets"][0]["public_address"] = "play.example.com:0"
+        assert _parse_probe_host_port(base) is None
+
+    async def test_explicit_port_and_ip_literal_skip_dns_lookup(self) -> None:
+        with patch(
+            "app.api.v1.routers.exposure.dns.asyncresolver.resolve",
+            new_callable=AsyncMock,
+        ) as mock_resolve:
+            assert await _java_endpoint("play.example.com", 25599) == (
+                "play.example.com",
+                25599,
+            )
+            assert await _java_endpoint("93.184.216.34", None) == ("93.184.216.34", 25565)
+            assert await _java_endpoint("2001:4860:4860::8888", None) == (
+                "2001:4860:4860::8888",
+                25565,
+            )
+        mock_resolve.assert_not_awaited()
+
+    async def test_srv_lowest_priority_target_and_port_win(self) -> None:
+        records = [
+            self._srv(20, "backup.example.com.", 25566),
+            self._srv(10, "srv.example.com.", 25599),
+            self._srv(30, "last.example.com.", 25567),
+        ]
+        with patch(
+            "app.api.v1.routers.exposure.dns.asyncresolver.resolve",
+            new_callable=AsyncMock,
+            return_value=records,
+        ) as mock_resolve:
+            assert await _java_endpoint("play.example.com", None) == (
+                "srv.example.com",
+                25599,
+            )
+        mock_resolve.assert_awaited_once_with(
+            "_minecraft._tcp.play.example.com.", "SRV", lifetime=2.0, search=False
+        )
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            dns.resolver.NXDOMAIN("_minecraft._tcp.play.example.com."),
+            dns.resolver.NoAnswer(
+                "_minecraft._tcp.play.example.com.", dns.rdatatype.SRV, dns.rdataclass.IN
+            ),
+        ],
+    )
+    async def test_srv_nxdomain_and_noanswer_fall_back_to_default_port(
+        self, error: Exception
+    ) -> None:
+        with patch(
+            "app.api.v1.routers.exposure.dns.asyncresolver.resolve",
+            new_callable=AsyncMock,
+            side_effect=error,
+        ):
+            assert await _java_endpoint("play.example.com", None) == (
+                "play.example.com",
+                25565,
+            )
+
+    async def test_srv_timeout_propagates_for_diagnostic_mapping(self) -> None:
+        with (
+            patch(
+                "app.api.v1.routers.exposure.dns.asyncresolver.resolve",
+                new_callable=AsyncMock,
+                side_effect=dns.exception.Timeout("timed out"),
+            ),
+            pytest.raises(dns.exception.Timeout),
+        ):
+            await _java_endpoint("play.example.com", None)
+
+    async def test_srv_invalid_record_raises_dns_exception(self) -> None:
+        with (
+            patch(
+                "app.api.v1.routers.exposure.dns.asyncresolver.resolve",
+                new_callable=AsyncMock,
+                return_value=[self._srv(10, "srv.example.com.", 0)],
+            ),
+            pytest.raises(dns.exception.DNSException),
+        ):
+            await _java_endpoint("play.example.com", None)
+
+    async def test_slp_dials_pinned_ip_with_original_handshake_host(self) -> None:
+        import json as _json
+
+        from app.modules.versioning.infrastructure.mc_slp import (
+            _encode_varint,
+            _pack_packet,
+            probe_minecraft_slp,
+        )
+
+        payload = _json.dumps(
+            {
+                "version": {"name": "Purpur 1.21.11", "protocol": 770},
+                "players": {"max": 20, "online": 2},
+                "description": {"text": "Hi"},
+            }
+        ).encode("utf-8")
+        buffered = _pack_packet(0x00, _encode_varint(len(payload)) + payload) + _pack_packet(
+            0x01, b"12345678"
+        )
+
+        class _FakeReader:
+            def __init__(self, data: bytes) -> None:
+                self._buf = bytearray(data)
+
+            async def readexactly(self, n: int) -> bytes:
+                chunk = bytes(self._buf[:n])
+                del self._buf[:n]
+                if len(chunk) < n:
+                    raise EOFError("short read")
+                return chunk
+
+        class _FakeWriter:
+            def __init__(self) -> None:
+                self.writes: list[bytes] = []
+
+            def write(self, data: bytes) -> None:
+                self.writes.append(bytes(data))
+
+            async def drain(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+            async def wait_closed(self) -> None:
+                return None
+
+        writer = _FakeWriter()
+        with patch(
+            "asyncio.open_connection",
+            new_callable=AsyncMock,
+            return_value=(_FakeReader(buffered), writer),
+        ) as mock_open:
+            res = await probe_minecraft_slp(
+                "93.184.216.34", 25599, timeout_seconds=2.0, handshake_host="play.example.com"
+            )
+
+        mock_open.assert_awaited_once_with("93.184.216.34", 25599)
+        joined = b"".join(writer.writes)
+        assert b"play.example.com" in joined
+        assert b"93.184.216.34" not in joined
+        assert res.reachable is True
+        assert res.version_name == "Purpur 1.21.11"
+
+    async def test_slp_connection_reset_is_diagnosed_with_pinned_target(self) -> None:
+        from app.modules.versioning.infrastructure.mc_slp import probe_minecraft_slp
+
+        with patch(
+            "asyncio.open_connection",
+            new_callable=AsyncMock,
+            side_effect=ConnectionResetError("reset by peer"),
+        ) as mock_open:
+            res = await probe_minecraft_slp(
+                "93.184.216.34", 25599, timeout_seconds=2.0, handshake_host="play.example.com"
+            )
+
+        mock_open.assert_awaited_once_with("93.184.216.34", 25599)
+        assert res.reachable is False
+        assert res.error is not None
+        assert "93.184.216.34:25599" in res.error
+        assert "reset by peer" in res.error
+
+
 class TestReachabilityProbeStates:
     """Probe prerequisites must be explicit instead of an opaque unknown result."""
 
@@ -1378,6 +1573,208 @@ class TestReachabilityProbeStates:
                 assert reach["probe_reason"] == "address_not_public"
                 assert reach["reachable"] is None
             mock_slp_ssrf.assert_not_awaited()
+
+    async def test_probe_api_bare_host_uses_srv_and_original_handshake_host(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.versioning.infrastructure.mc_slp import SlpProbeResult
+
+        await seed_system_state()
+        await seed_user("u-owner", "owner", role="owner")
+        seeded = await self._seed_probe_server(
+            tmp_path,
+            "srv-probe-srv",
+            server_status="running",
+            method=ExposureMethod.PLAYIT,
+            target_status=ExposureStatus.ACTIVE,
+            public_address="play.example.com",
+        )
+        headers = seeded["headers"]
+        records = [
+            SimpleNamespace(priority=20, target="backup.example.com.", port=25566),
+            SimpleNamespace(priority=10, target="srv.example.com.", port=25599),
+        ]
+        with (
+            patch(
+                "app.api.v1.routers.exposure.dns.asyncresolver.resolve",
+                new_callable=AsyncMock,
+                return_value=records,
+            ) as mock_resolve,
+            patch(
+                "app.api.v1.routers.exposure._resolve_public_probe_ip",
+                return_value="93.184.216.34",
+            ) as mock_resolve_ip,
+            patch(
+                "app.modules.versioning.infrastructure.mc_slp.probe_minecraft_slp",
+                new_callable=AsyncMock,
+                return_value=SlpProbeResult(reachable=True, latency_ms=9),
+            ) as mock_slp,
+        ):
+            async with open_test_client() as ac:
+                resp = await ac.get(
+                    "/api/v1/servers/srv-probe-srv/exposure?probe=true", headers=headers
+                )
+            assert resp.status_code == 200
+            reach = resp.json()["reachability"]
+            assert reach["state"] == "reachable"
+            assert reach["target_address"] == "srv.example.com:25599"
+            assert reach["resolved_ip"] == "93.184.216.34"
+        mock_resolve.assert_awaited_once_with(
+            "_minecraft._tcp.play.example.com.", "SRV", lifetime=2.0, search=False
+        )
+        mock_resolve_ip.assert_called_once_with("srv.example.com")
+        mock_slp.assert_awaited_once_with(
+            "93.184.216.34", 25599, timeout_seconds=4.0, handshake_host="play.example.com"
+        )
+
+    async def test_probe_api_explicit_port_skips_srv_lookup(self, tmp_path: Path) -> None:
+        from app.modules.versioning.infrastructure.mc_slp import SlpProbeResult
+
+        await seed_system_state()
+        await seed_user("u-owner", "owner", role="owner")
+        seeded = await self._seed_probe_server(
+            tmp_path,
+            "srv-probe-explicit",
+            server_status="running",
+            method=ExposureMethod.PLAYIT,
+            target_status=ExposureStatus.ACTIVE,
+            public_address="mc.example.com:25565",
+        )
+        headers = seeded["headers"]
+        with (
+            patch(
+                "app.api.v1.routers.exposure.dns.asyncresolver.resolve",
+                new_callable=AsyncMock,
+            ) as mock_resolve,
+            patch(
+                "app.api.v1.routers.exposure._resolve_public_probe_ip",
+                return_value="93.184.216.34",
+            ),
+            patch(
+                "app.modules.versioning.infrastructure.mc_slp.probe_minecraft_slp",
+                new_callable=AsyncMock,
+                return_value=SlpProbeResult(reachable=True, latency_ms=5),
+            ) as mock_slp,
+        ):
+            async with open_test_client() as ac:
+                resp = await ac.get(
+                    "/api/v1/servers/srv-probe-explicit/exposure?probe=true", headers=headers
+                )
+            assert resp.status_code == 200
+            assert resp.json()["reachability"]["state"] == "reachable"
+        mock_resolve.assert_not_awaited()
+        mock_slp.assert_awaited_once_with(
+            "93.184.216.34", 25565, timeout_seconds=4.0, handshake_host="mc.example.com"
+        )
+
+    async def test_probe_api_srv_timeout_and_invalid_record_diagnostics(
+        self, tmp_path: Path
+    ) -> None:
+        await seed_system_state()
+        await seed_user("u-owner", "owner", role="owner")
+        seeded = await self._seed_probe_server(
+            tmp_path,
+            "srv-probe-srv-fail",
+            server_status="running",
+            method=ExposureMethod.PLAYIT,
+            target_status=ExposureStatus.ACTIVE,
+            public_address="play.example.com",
+        )
+        headers = seeded["headers"]
+
+        with (
+            patch(
+                "app.api.v1.routers.exposure.dns.asyncresolver.resolve",
+                new_callable=AsyncMock,
+                side_effect=dns.exception.Timeout("timed out"),
+            ),
+            patch(
+                "app.modules.versioning.infrastructure.mc_slp.probe_minecraft_slp",
+                new_callable=AsyncMock,
+            ) as mock_slp,
+        ):
+            async with open_test_client() as ac:
+                resp = await ac.get(
+                    "/api/v1/servers/srv-probe-srv-fail/exposure?probe=true", headers=headers
+                )
+            assert resp.status_code == 200
+            reach = resp.json()["reachability"]
+            assert reach["state"] == "error"
+            assert reach["probe_reason"] == "dns_lookup_failed"
+            assert reach["summary"] == "DNS lookup timed out. No connection was made."
+            assert reach["target_address"] == "play.example.com"
+            assert reach["reachable"] is None
+        mock_slp.assert_not_awaited()
+
+        with (
+            patch(
+                "app.api.v1.routers.exposure.dns.asyncresolver.resolve",
+                new_callable=AsyncMock,
+                return_value=[
+                    SimpleNamespace(priority=10, target="srv.example.com.", port=0)
+                ],
+            ),
+            patch(
+                "app.modules.versioning.infrastructure.mc_slp.probe_minecraft_slp",
+                new_callable=AsyncMock,
+            ) as mock_slp2,
+        ):
+            async with open_test_client() as ac:
+                resp = await ac.get(
+                    "/api/v1/servers/srv-probe-srv-fail/exposure?probe=true", headers=headers
+                )
+            assert resp.status_code == 200
+            reach = resp.json()["reachability"]
+            assert reach["state"] == "error"
+            assert reach["probe_reason"] == "dns_lookup_failed"
+            assert reach["summary"] == (
+                "Minecraft service lookup failed. No connection was made."
+            )
+        mock_slp2.assert_not_awaited()
+
+    async def test_probe_api_nonpublic_srv_target_is_rejected_without_slp(
+        self, tmp_path: Path
+    ) -> None:
+        await seed_system_state()
+        await seed_user("u-owner", "owner", role="owner")
+        seeded = await self._seed_probe_server(
+            tmp_path,
+            "srv-probe-srv-private",
+            server_status="running",
+            method=ExposureMethod.PLAYIT,
+            target_status=ExposureStatus.ACTIVE,
+            public_address="play.example.com",
+        )
+        headers = seeded["headers"]
+        with (
+            patch(
+                "app.api.v1.routers.exposure.dns.asyncresolver.resolve",
+                new_callable=AsyncMock,
+                return_value=[
+                    SimpleNamespace(priority=10, target="internal.example.com.", port=25565)
+                ],
+            ),
+            patch(
+                "app.api.v1.routers.exposure._resolve_public_probe_ip",
+                return_value=None,
+            ) as mock_resolve_ip,
+            patch(
+                "app.modules.versioning.infrastructure.mc_slp.probe_minecraft_slp",
+                new_callable=AsyncMock,
+            ) as mock_slp,
+        ):
+            async with open_test_client() as ac:
+                resp = await ac.get(
+                    "/api/v1/servers/srv-probe-srv-private/exposure?probe=true", headers=headers
+                )
+            assert resp.status_code == 200
+            reach = resp.json()["reachability"]
+            assert reach["state"] == "unreachable"
+            assert reach["probe_reason"] == "address_not_public"
+            assert reach["target_address"] == "internal.example.com:25565"
+            assert reach["reachable"] is None
+        mock_resolve_ip.assert_called_once_with("internal.example.com")
+        mock_slp.assert_not_awaited()
 
     async def test_probe_api_cloudflare_tcp_is_unsupported(self, tmp_path: Path) -> None:
         await seed_system_state()
@@ -1803,3 +2200,301 @@ def _mock_subprocess_dup() -> AsyncMock:
     proc.stdout = AsyncMock(readline=AsyncMock(side_effect=_readline))
     proc.stderr = AsyncMock(readline=AsyncMock(side_effect=_readline))
     return proc
+
+
+class TestPortForwardManualAndUpnp:
+    """Manual port_forward hosts skip UPnP for Java; blank hosts use mock IGD only."""
+
+    async def _seed_owner(self, tmp_path: Path, server_id: str, *, status: str = "running") -> dict:
+        await seed_system_state()
+        await seed_user("u-owner", "owner", role="owner")
+        await seed_server(
+            server_id,
+            f"PF {server_id}",
+            tmp_path / server_id,
+            port=25565,
+            owner_id="u-owner",
+            status=status,
+        )
+        return {"headers": await seed_api_key("u-owner", ["admin:full", "global:*"])}
+
+    async def test_api_put_manual_ipv4_save_get_probe_and_disable_without_upnp(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.versioning.infrastructure.mc_slp import SlpProbeResult
+
+        seeded = await self._seed_owner(tmp_path, "srv-pf-manual-ip")
+        headers = seeded["headers"]
+        with (
+            patch(
+                "app.modules.exposure.application.commands.AsyncUPnPService.attempt_mapping",
+                new_callable=AsyncMock,
+            ) as mock_attempt,
+            patch(
+                "app.modules.exposure.application.commands.AsyncUPnPService.delete_mapping",
+                new_callable=AsyncMock,
+                return_value=True,
+            ) as mock_delete,
+        ):
+            async with open_test_client() as ac:
+                resp = await ac.put(
+                    "/api/v1/servers/srv-pf-manual-ip/exposure",
+                    json={
+                        "method": "port_forward",
+                        "desired_state": "ENABLED",
+                        "hostname": "93.184.216.34",
+                        "external_port": 25599,
+                    },
+                    headers=headers,
+                )
+                assert resp.status_code == 200
+                body = resp.json()
+                assert body["upnp_status"] == "MANUAL"
+                assert body["base_domain"] == "93.184.216.34"
+                assert body["subdomain_prefix"] == ""
+                assert body["targets"][0]["public_address"] == "93.184.216.34:25599"
+                assert body["targets"][0]["status"] == "ACTIVE"
+                assert body["targets"][0]["local_port"] == 25565
+
+                got = await ac.get("/api/v1/servers/srv-pf-manual-ip/exposure", headers=headers)
+                assert got.status_code == 200
+                assert got.json()["upnp_status"] == "MANUAL"
+                assert got.json()["targets"][0]["public_address"] == "93.184.216.34:25599"
+            mock_attempt.assert_not_awaited()
+
+            with (
+                patch(
+                    "app.api.v1.routers.exposure.dns.asyncresolver.resolve",
+                    new_callable=AsyncMock,
+                ) as mock_resolve,
+                patch(
+                    "app.api.v1.routers.exposure._resolve_public_probe_ip",
+                    return_value="93.184.216.34",
+                ),
+                patch(
+                    "app.modules.versioning.infrastructure.mc_slp.probe_minecraft_slp",
+                    new_callable=AsyncMock,
+                    return_value=SlpProbeResult(reachable=True, latency_ms=4),
+                ) as mock_slp,
+            ):
+                async with open_test_client() as ac:
+                    probed = await ac.get(
+                        "/api/v1/servers/srv-pf-manual-ip/exposure?probe=true", headers=headers
+                    )
+                assert probed.status_code == 200
+                reach = probed.json()["reachability"]
+                assert reach["state"] == "reachable"
+                assert reach["target_address"] == "93.184.216.34:25599"
+                assert reach["resolved_ip"] == "93.184.216.34"
+            mock_resolve.assert_not_awaited()
+            mock_slp.assert_awaited_once_with(
+                "93.184.216.34", 25599, timeout_seconds=4.0, handshake_host="93.184.216.34"
+            )
+
+            async with open_test_client() as ac:
+                dis = await ac.patch(
+                    "/api/v1/servers/srv-pf-manual-ip/exposure",
+                    json={"desired_state": "DISABLED"},
+                    headers=headers,
+                )
+                assert dis.status_code == 200
+                assert dis.json()["desired_state"] == "DISABLED"
+            mock_delete.assert_not_awaited()
+
+    async def test_api_put_manual_domain_isolates_java_external_port_from_companion(
+        self, tmp_path: Path
+    ) -> None:
+        seeded = await self._seed_owner(tmp_path, "srv-pf-manual-domain")
+        headers = seeded["headers"]
+        bus = EventBus()
+        await RegisterServerPortHandler(bus).handle(
+            RegisterServerPortCommand(
+                server_id="srv-pf-manual-domain",
+                service_type="bedrock",
+                protocol="udp",
+                port=19132,
+            )
+        )
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-pf-manual-domain", service_type="bedrock")
+        )
+        fake_upnp = _FakeUPnPService()
+        with patch.object(exposure_commands, "AsyncUPnPService", lambda: fake_upnp):
+            async with open_test_client() as ac:
+                resp = await ac.put(
+                    "/api/v1/servers/srv-pf-manual-domain/exposure",
+                    json={
+                        "method": "port_forward",
+                        "desired_state": "ENABLED",
+                        "hostname": "manual.example.com",
+                        "external_port": 25599,
+                    },
+                    headers=headers,
+                )
+                assert resp.status_code == 200
+                body = resp.json()
+                assert body["upnp_status"] == "MANUAL"
+                by_service = {t["service_type"]: t for t in body["targets"]}
+                assert by_service["java"]["public_address"] == "manual.example.com:25599"
+                assert by_service["java"]["local_port"] == 25565
+                assert by_service["bedrock"]["local_port"] == 19132
+                assert by_service["bedrock"]["public_address"] == "198.51.100.1:19132"
+        assert len(fake_upnp.attempts) == 1
+        assert fake_upnp.attempts[0]["internal_port"] == 19132
+        assert fake_upnp.attempts[0]["requested_external_port"] == 19132
+        assert fake_upnp.attempts[0]["protocol"] == "UDP"
+
+    async def test_api_put_blank_hostname_uses_upnp_with_alias_and_external_port(
+        self, tmp_path: Path
+    ) -> None:
+        seeded = await self._seed_owner(tmp_path, "srv-pf-blank-alias")
+        headers = seeded["headers"]
+        fake_upnp = _FakeUPnPService()
+        with patch.object(exposure_commands, "AsyncUPnPService", lambda: fake_upnp):
+            async with open_test_client() as ac:
+                resp = await ac.put(
+                    "/api/v1/servers/srv-pf-blank-alias/exposure",
+                    json={
+                        "method": "port_forward",
+                        "desired_state": "ENABLED",
+                        "external_port": 25599,
+                        "subdomain_prefix": "play",
+                        "base_domain": "example.com",
+                        "srv_record_enabled": True,
+                    },
+                    headers=headers,
+                )
+                assert resp.status_code == 200
+                body = resp.json()
+                assert body["upnp_status"] != "MANUAL"
+                assert body["targets"][0]["public_address"] == "play.example.com:25599"
+                assert body["srv_record_hint"] == (
+                    "_minecraft._tcp.play.example.com 300 IN SRV 0 5 25599 play.example.com"
+                )
+        assert len(fake_upnp.attempts) == 1
+        assert fake_upnp.attempts[0]["internal_port"] == 25565
+        assert fake_upnp.attempts[0]["requested_external_port"] == 25599
+
+    async def test_manual_target_edit_recovers_after_upnp_failure(self, tmp_path: Path) -> None:
+        seeded = await self._seed_owner(tmp_path, "srv-pf-recover")
+        headers = seeded["headers"]
+        failing = UPnPResult(
+            success=False,
+            error_code="UPNP_DISCOVERY_TIMEOUT",
+            error_message="Gateway device did not respond within timeout",
+        )
+        with patch(
+            "app.modules.exposure.application.commands.AsyncUPnPService.attempt_mapping",
+            AsyncMock(return_value=failing),
+        ):
+            async with open_test_client() as ac:
+                resp = await ac.put(
+                    "/api/v1/servers/srv-pf-recover/exposure",
+                    json={"method": "port_forward", "desired_state": "ENABLED"},
+                    headers=headers,
+                )
+                assert resp.status_code == 200
+                target = resp.json()["targets"][0]
+                assert target["status"] == "ERROR"
+                target_id = target["id"]
+
+                patched = await ac.put(
+                    f"/api/v1/servers/srv-pf-recover/exposure/targets/{target_id}",
+                    json={"public_address": "manual.example.com:25599"},
+                    headers=headers,
+                )
+                assert patched.status_code == 200
+                assert patched.json()["public_address"] == "manual.example.com:25599"
+                assert patched.json()["status"] == "ACTIVE"
+
+                got = await ac.get("/api/v1/servers/srv-pf-recover/exposure", headers=headers)
+                assert got.status_code == 200
+                assert got.json()["upnp_status"] == "MANUAL"
+                assert got.json()["base_domain"] == "manual.example.com"
+                assert got.json()["targets"][0]["public_address"] == "manual.example.com:25599"
+
+    async def test_manual_save_while_stopped_is_pending_then_activates_on_start(
+        self, tmp_path: Path
+    ) -> None:
+        await seed_server("srv-pf-pending", "Pending PF", tmp_path / "pfp", port=25565)
+        bus = EventBus()
+        fake_upnp = _FakeUPnPService()
+        with patch.object(exposure_commands, "AsyncUPnPService", lambda: fake_upnp):
+            res = await SetServerExposureHandler(bus).handle(
+                SetServerExposureCommand(
+                    server_id="srv-pf-pending",
+                    method="port_forward",
+                    desired_state="ENABLED",
+                    hostname="manual.example.com",
+                    external_port=25599,
+                )
+            )
+            assert res.success is True
+            assert res.data["pending_start"] is True
+            assert res.data["aggregate_status"] == "PENDING_START"
+            assert res.data["upnp_status"] == "MANUAL"
+            assert res.data["targets"][0]["status"] == "PENDING_START"
+            assert res.data["targets"][0]["public_address"] == "manual.example.com:25599"
+            assert fake_upnp.attempts == []
+
+            async with database.session_factory() as session:
+                from app.modules.server.infrastructure.models import ServerModel
+
+                row = await session.get(ServerModel, "srv-pf-pending")
+                assert row is not None
+                row.status = "running"
+                await session.commit()
+
+            assert (
+                await exposure_commands.reconcile_pending_exposure_on_start(
+                    "srv-pf-pending", "main", event_bus=bus
+                )
+                is True
+            )
+            assert fake_upnp.attempts == []
+
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-pf-pending")
+            assert exp is not None
+            java = next(t for t in exp.targets if t.service_type == ServiceType.JAVA)
+            assert java.status == ExposureStatus.ACTIVE
+            assert java.public_address == "manual.example.com:25599"
+
+    async def test_invalid_manual_host_and_reserved_external_port_rejected(
+        self, tmp_path: Path
+    ) -> None:
+        await seed_server(
+            "srv-pf-invalid", "Invalid PF", tmp_path / "pfi", port=25565, status="running"
+        )
+        bus = EventBus()
+        handler = SetServerExposureHandler(bus)
+
+        with pytest.raises(ValidationError, match="public IPv4 address"):
+            await handler.handle(
+                SetServerExposureCommand(
+                    server_id="srv-pf-invalid",
+                    method="port_forward",
+                    desired_state="ENABLED",
+                    hostname="192.168.1.10",
+                    external_port=25599,
+                )
+            )
+        with pytest.raises(ValidationError, match="Invalid or reserved external port"):
+            await handler.handle(
+                SetServerExposureCommand(
+                    server_id="srv-pf-invalid",
+                    method="port_forward",
+                    desired_state="ENABLED",
+                    hostname="manual.example.com",
+                    external_port=25575,
+                )
+            )
+        with pytest.raises(ValidationError, match="Invalid or reserved external port"):
+            await handler.handle(
+                SetServerExposureCommand(
+                    server_id="srv-pf-invalid",
+                    method="port_forward",
+                    desired_state="ENABLED",
+                    external_port=70000,
+                )
+            )

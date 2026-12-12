@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import re
 import uuid
@@ -490,6 +491,47 @@ async def _delete_playit_tunnel_ids(
     return all_deleted
 
 
+def _forward_host(value: str) -> str:
+    host = value.strip().lower()
+    if re.fullmatch(r"[0-9.]+", host):
+        try:
+            address = ipaddress.IPv4Address(host)
+        except ValueError as exc:
+            raise ValidationError("Invalid IPv4 address") from exc
+        if not address.is_global or address.is_multicast:
+            raise ValidationError("Enter a public IPv4 address")
+    elif len(host) > 253 or not re.fullmatch(
+        r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host
+    ):
+        raise ValidationError("Enter a public IPv4 address or domain")
+    return host
+
+
+def _manual_java_host(exposure: ServerExposure) -> str | None:
+    # An explicit root label distinguishes a manual host from legacy UPnP
+    # configurations with an omitted (NULL) DNS prefix.
+    if exposure.method == ExposureMethod.PORT_FORWARD and exposure.subdomain_prefix == "":
+        return exposure.base_domain
+    return None
+
+
+async def _activate_forward(
+    exposure: ServerExposure, target: ServerExposureTarget, external_port: int | None = None
+) -> None:
+    port = external_port or _extract_target_external_port(target)
+    alias = None
+    if target.service_type == ServiceType.JAVA:
+        host = _manual_java_host(exposure)
+        if host:
+            target.mark_active(f"{host}:{port}")
+            return
+        if exposure.subdomain_prefix and exposure.base_domain:
+            alias = f"{exposure.subdomain_prefix}.{exposure.base_domain}"
+    await _attempt_server_upnp_mapping(
+        exposure.server_id, target, external_port=port, subdomain_host=alias
+    )
+
+
 async def _attempt_server_upnp_mapping(
     _server_id: str,
     target: ServerExposureTarget,
@@ -746,7 +788,8 @@ async def _disable_server_route(
     for target in exposure.targets:
         if exposure.method != ExposureMethod.CLOUDFLARE_TCP:
             try:
-                detached = await _detach_target(exposure.method, target, agent)
+                manual = target.service_type == ServiceType.JAVA and _manual_java_host(exposure)
+                detached = bool(manual) or await _detach_target(exposure.method, target, agent)
             except Exception:
                 detached = False
         if detached:
@@ -1040,6 +1083,18 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
             )
             return CommandResult(success=True, data=await handler.handle(query))
         method = ExposureMethod(raw_method)
+        manual_host = None
+        if method == ExposureMethod.PORT_FORWARD:
+            if command.external_port is not None and (
+                not 1 <= command.external_port <= 65535 or command.external_port in DENY_LIST_PORTS
+            ):
+                raise ValidationError("Invalid or reserved external port")
+            if command.hostname.strip():
+                manual_host = _forward_host(command.hostname)
+            elif command.subdomain_prefix and command.base_domain:
+                _forward_host(f"{command.subdomain_prefix.strip()}.{command.base_domain.strip()}")
+            elif command.subdomain_prefix or command.base_domain:
+                raise ValidationError("Provide both a DNS prefix and base domain")
 
         post_commit: list[Callable[[], Awaitable[None]]] = []
 
@@ -1064,6 +1119,16 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                 command.server_id, branch_name=ctx_info["branch_name"]
             )
 
+        if method == ExposureMethod.PORT_FORWARD and command.external_port and (
+            ctx_info["game_port"] is None
+            or (
+                not _is_runtime_up(ctx_info)
+                and not manual_host
+                and command.external_port != ctx_info["game_port"]
+            )
+        ):
+            raise ValidationError("Start the server before requesting a custom router mapping")
+
         if desired == DesiredState.ENABLED and previous is not None:
             _require_routes_detached(previous)
 
@@ -1076,10 +1141,15 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
             )
             or (
                 method == ExposureMethod.PORT_FORWARD
-                and command.external_port is not None
-                and any(
-                    t.public_address and _extract_target_external_port(t) != command.external_port
-                    for t in previous.targets
+                and (
+                    bool(manual_host) != bool(_manual_java_host(previous))
+                    or any(
+                        t.service_type == ServiceType.JAVA
+                        and t.public_address
+                        and _extract_target_external_port(t)
+                        != (command.external_port or t.local_port)
+                        for t in previous.targets
+                    )
                 )
             )
         ):
@@ -1119,8 +1189,8 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                         cloudflare_mode=cf_mode_d
                         if method == ExposureMethod.CLOUDFLARE_TCP
                         else None,
-                        subdomain_prefix=sub_prefix_d,
-                        base_domain=base_dom_d,
+                        subdomain_prefix="" if manual_host else sub_prefix_d,
+                        base_domain=manual_host or base_dom_d,
                         srv_record_enabled=(
                             bool(command.srv_record_enabled)
                             if method != ExposureMethod.PLAYIT
@@ -1159,6 +1229,9 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                                 service_type=t.service_type,
                                 registered_port=reg_port,
                             )
+                            if manual_host and t.service_type == ServiceType.JAVA:
+                                port = command.external_port or t.local_port
+                                t.set_public_address(f"{manual_host}:{port}")
                             t.mark_pending_start(message)
                     else:
                         for t in exposure.targets:
@@ -1231,30 +1304,18 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                 if method == ExposureMethod.PORT_FORWARD:
                     exposure.set_branch_routing(
                         cloudflare_mode=None,
-                        subdomain_prefix=sub_prefix,
-                        base_domain=base_dom,
+                        subdomain_prefix="" if manual_host else sub_prefix,
+                        base_domain=manual_host or base_dom,
                         srv_record_enabled=bool(command.srv_record_enabled),
                         ephemeral=False,
                     )
                     for target in exposure.targets:
                         target.mark_starting()
 
-                    ext_port_req = command.external_port
-                    sub_fqdn = f"{sub_prefix}.{base_dom}" if (sub_prefix and base_dom) else None
-
-                    async def _run_server_upnp(
-                        exp_ref=exposure,
-                        ep_req=ext_port_req,
-                        fqdn=sub_fqdn,
-                        sid=command.server_id,
-                    ):
+                    async def _run_server_upnp(exp_ref=exposure, ep_req=command.external_port):
                         for target in exp_ref.targets:
-                            await _attempt_server_upnp_mapping(
-                                sid,
-                                target,
-                                external_port=ep_req,
-                                subdomain_host=fqdn,
-                            )
+                            port = ep_req if target.service_type == ServiceType.JAVA else None
+                            await _activate_forward(exp_ref, target, port)
                         _fold_aggregate(exp_ref)
                         async with UnitOfWork() as post_uow:
                             p_repo = SQLServerExposureRepository(post_uow.session)
@@ -1613,7 +1674,7 @@ class EnableServerExposureHandler(CommandHandler[EnableServerExposureCommand]):
 
                 async def _run_enable_upnp():
                     for t in exposure.targets:
-                        await _attempt_server_upnp_mapping(command.server_id, t)
+                        await _activate_forward(exposure, t)
                     _fold_aggregate(exposure)
                     async with UnitOfWork() as post_uow:
                         p_repo = SQLServerExposureRepository(post_uow.session)
@@ -1889,13 +1950,35 @@ class UpdateExposureTargetHandler(CommandHandler[UpdateExposureTargetCommand]):
                     f"Target {command.target_id} not found on server {command.server_id}"
                 )
 
-            if command.public_address:
-                val = command.public_address.strip()
-                if not re.match(r"^[a-zA-Z0-9.-]+(:\d{1,5})?$", val):
-                    raise ValidationError("Invalid public address format")
-                target.set_public_address(val)
-            else:
-                target.set_public_address(None)
+            val = (command.public_address or "").strip()
+            if val and not re.fullmatch(r"[a-zA-Z0-9.-]+(:[0-9]{1,5})?", val):
+                raise ValidationError("Invalid public address format")
+            host, _, raw_port = val.partition(":")
+            if raw_port and not 1 <= int(raw_port) <= 65535:
+                raise ValidationError("Invalid public port")
+            if exposure.method == ExposureMethod.PORT_FORWARD:
+                _require_routes_detached(exposure)
+                host = _forward_host(host)
+                port = int(raw_port) if raw_port else _extract_target_external_port(target)
+                if port in DENY_LIST_PORTS:
+                    raise ValidationError("Reserved external port")
+                if target.service_type == ServiceType.JAVA:
+                    if target.public_address and not _manual_java_host(exposure):
+                        raise ConflictError("Use Port Forward settings to change a router mapping")
+                    exposure.set_branch_routing(
+                        subdomain_prefix="",
+                        base_domain=host,
+                        srv_record_enabled=exposure.srv_record_enabled,
+                    )
+                elif port != _extract_target_external_port(target):
+                    raise ValidationError("Keep the mapped companion port")
+                val = f"{host}:{port}"
+                if (
+                    exposure.desired_state == DesiredState.ENABLED
+                    and target.status != ExposureStatus.PENDING_START
+                ):
+                    target.mark_active(val)
+            target.set_public_address(val or None)
 
             _fold_aggregate(exposure)
             await repo.save(exposure)
@@ -3967,11 +4050,8 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
                     def _make_reconcile_upnp(exp=exposure):
                         async def _act():
                             for target in exp.targets:
-                                await _attempt_server_upnp_mapping(
-                                    exp.server_id,
-                                    target,
-                                    external_port=_extract_target_external_port(target),
-                                )
+                                if target.status != ExposureStatus.PENDING_START:
+                                    await _activate_forward(exp, target)
                             _fold_aggregate(exp)
                             async with UnitOfWork() as post_uow:
                                 p_repo = SQLServerExposureRepository(post_uow.session)
@@ -4272,11 +4352,12 @@ async def reconcile_pending_exposure_on_start(
                 )
             except Exception:
                 cf_token = ""
-        hostname = ""
-        for t in exposure.targets:
-            if t.public_address:
-                hostname = t.public_address
-                break
+        java = next((t for t in exposure.targets if t.service_type == ServiceType.JAVA), None)
+        hostname = (
+            _manual_java_host(exposure) or ""
+            if method == ExposureMethod.PORT_FORWARD
+            else next((t.public_address for t in exposure.targets if t.public_address), "")
+        )
         cmd = SetServerExposureCommand(
             server_id=server_id,
             branch_name=eff_branch,
@@ -4290,7 +4371,11 @@ async def reconcile_pending_exposure_on_start(
             subdomain_prefix=exposure.subdomain_prefix,
             base_domain=exposure.base_domain,
             srv_record_enabled=exposure.srv_record_enabled,
-            external_port=None,
+            external_port=(
+                _extract_target_external_port(java)
+                if method == ExposureMethod.PORT_FORWARD and java and java.public_address
+                else None
+            ),
             acknowledged_warning=True,
             actor_id="container-start",
         )
@@ -4458,8 +4543,9 @@ def _exposure_payload(
 ) -> dict:
     ctx = branch_context or {}
     allocated_port = ctx.get("game_port")
-    if allocated_port is None and exposure.targets:
-        allocated_port = exposure.targets[0].local_port
+    java = next((t for t in exposure.targets if t.service_type == ServiceType.JAVA), None)
+    if allocated_port is None and java:
+        allocated_port = java.local_port
 
     upnp_status = None
     detected_wan_ip = None
@@ -4477,7 +4563,9 @@ def _exposure_payload(
                 if m:
                     detected_wan_ip = m.group(0)
             break
-    if upnp_status is None and exposure.method == ExposureMethod.PORT_FORWARD:
+    if _manual_java_host(exposure):
+        upnp_status = "MANUAL"
+    elif upnp_status is None and exposure.method == ExposureMethod.PORT_FORWARD:
         if exposure.aggregate_status == ExposureStatus.ACTIVE:
             upnp_status = "ACTIVE"
         elif exposure.aggregate_status == ExposureStatus.ERROR:
@@ -4486,11 +4574,11 @@ def _exposure_payload(
             upnp_status = "IDLE"
 
     srv_hint = None
-    if exposure.subdomain_prefix and exposure.base_domain and (allocated_port is not None):
-        ext_port = allocated_port
-        if exposure.targets:
-            ext_port = _extract_target_external_port(exposure.targets[0])
+    fqdn = _manual_java_host(exposure)
+    if exposure.subdomain_prefix and exposure.base_domain:
         fqdn = f"{exposure.subdomain_prefix}.{exposure.base_domain}"
+    if fqdn and exposure.srv_record_enabled and not fqdn[-1].isdigit() and java:
+        ext_port = _extract_target_external_port(java)
         srv_hint = f"_minecraft._tcp.{fqdn} 300 IN SRV 0 5 {ext_port} {fqdn}"
 
     reported_method = (

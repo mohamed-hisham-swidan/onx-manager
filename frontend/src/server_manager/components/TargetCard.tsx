@@ -38,10 +38,9 @@ export function TargetCard({
   const publicAddress = target.public_address;
 
   return (
-    <div className="rounded-xl border border-border-default bg-surface-card p-5 shadow-xs space-y-4">
-      {/* Target Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-border-subtle pb-3">
-        <div className="flex items-center gap-2.5">
+    <div className="space-y-2 border-t border-border-subtle pt-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2.5">
           <span className="font-semibold text-sm text-text-primary">
             {meta.label}
           </span>
@@ -50,13 +49,19 @@ export function TargetCard({
           </span>
           {isPrimary && (
             <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-accent-primary/10 text-accent-primary border border-accent-primary/20">
-              Primary Game Target
+              Primary
             </span>
           )}
         </div>
 
         <div className="flex items-center gap-2">
-          <StatusBadge status={target.status} />
+          {isPrimary && !isReadOnly && (
+            <button type="button" onClick={() => onEditAddress(target)}
+              className="text-xs font-medium text-text-accent hover:underline">
+              {publicAddress ? "Edit address" : "Set Address"}
+            </button>
+          )}
+          {!isPrimary && <StatusBadge status={target.status} />}
 
           {/* Secondary Target Delete Button (Never shown for primary Java target - F-75-13) */}
           {!isPrimary && !isReadOnly && (
@@ -73,11 +78,8 @@ export function TargetCard({
         </div>
       </div>
 
-      {/* Target Address & Connection Display */}
+      {!isPrimary && (
       <div className="space-y-2">
-        <span className="text-[11px] font-medium uppercase tracking-wider text-text-muted">
-          Public Connection Address
-        </span>
 
         {publicAddress ? (
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-lg bg-surface-muted border border-border-default">
@@ -125,6 +127,7 @@ export function TargetCard({
         )}
       </div>
 
+      )}
       {/* playit Assisted Setup 3-Step Numbered Scaffold (F-75-19) */}
       {hasAssistedSetup && (
         <div
@@ -196,7 +199,7 @@ export function TargetCard({
       )}
 
       {/* Target Error Message Banner */}
-      {target.error_message && (
+      {!isPrimary && target.error_message && (
         <div
           role="alert"
           className="p-3 rounded-lg bg-status-danger-bg border border-status-danger-border text-xs text-status-danger flex items-center justify-between"

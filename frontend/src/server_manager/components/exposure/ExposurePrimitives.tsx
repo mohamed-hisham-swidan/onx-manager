@@ -26,7 +26,7 @@ export function PasswordVisibilityToggle({
  * administration surface.
  */
 export function SharedInstanceAgentNote({
-  settingsHref = "/settings?tab=integrations",
+  settingsHref = "/settings?tab=access",
 }: {
   settingsHref?: string;
 }) {

@@ -7,7 +7,6 @@ import { useClipboard } from "@/hooks/useClipboard";
 import { ServerExposureMethodSelector } from "@/server_manager/components/ServerExposureMethodSelector";
 import { useSyncedDraft } from "@/server_manager/components/exposure/useSyncedDraft";
 import { TargetListSection } from "@/server_manager/components/TargetListSection";
-import { StatusBadge } from "@/components/ui/StatusBadge";
 import { Modal } from "@/components/ui/Modal";
 import { ErrorState, ForbiddenState } from "@/components/ui/States";
 import { Skeleton } from "@/components/Skeleton";
@@ -273,30 +272,14 @@ export function ServerExposurePage() {
   const isServerStarting = serverStatusValue === "starting";
   const isServerOfflineKnown =
     serverStatusValue !== "" && !isServerOnline && !isServerStarting;
-  const serverStatusLabel = isServerOnline
-    ? "Online"
-    : isServerStarting
-      ? "Starting..."
-      : isServerOfflineKnown
-        ? "Offline"
-        : "Unknown";
-  const tunnelStatusLabel =
-    aggregateStatus === "ACTIVE"
-      ? "Active"
-      : isPendingStart
-        ? "Waiting to start"
-        : aggregateStatus === "STARTING"
-          ? "Starting..."
-        : aggregateStatus === "ERROR"
-          ? "Error"
-          : aggregateStatus === "CLAIM_REQUIRED"
-            ? "Claim required"
-            : aggregateStatus === "RECLAIM_REQUIRED"
-              ? "Action required"
-              : aggregateStatus === "DEGRADED"
-                ? "Degraded"
-                : "Off";
   const isTunnelStarting = aggregateStatus === "STARTING";
+  const methodLabel = !isEnabled ? "Not Exposed"
+    : exposure.method === "playit" ? "playit.gg"
+    : exposure.method === "cloudflare_tcp" ? "Cloudflare TCP" : "Port Forward";
+  const status = teardownPending || (isEnabled && ["ERROR", "RECLAIM_REQUIRED", "DEGRADED"].includes(aggregateStatus))
+    ? "Error" : !isEnabled || isServerOfflineKnown || isPendingStart ? "Offline"
+    : isServerStarting || isTunnelStarting ? "Starting"
+    : aggregateStatus === "ACTIVE" ? "Active" : "Offline";
   const probeDisabledReason = isPendingStart
     ? "Tunnel will activate when the server starts — start the server before testing reachability."
     : isTunnelStarting
@@ -304,146 +287,108 @@ export function ServerExposurePage() {
       : isServerOfflineKnown
         ? "Server is offline — start the server before testing reachability."
         : null;
-  const publicJavaAddress = javaRoute?.public_address ?? null;
-  const connectionSummary = (() => {
-    if (isEnabled && aggregateStatus === "ACTIVE" && publicJavaAddress) {
-      return `Players can connect at ${publicJavaAddress}.`;
-    }
-    if (isPendingStart) {
-      return pendingStartMessage;
-    }
-    if (isTunnelStarting) {
-      return "Tunnel is still starting — the public address will appear here once it is assigned.";
-    }
-    if (!isEnabled) {
-      return "Public exposure is off. Players can still connect over LAN, VPN, or a manually forwarded port.";
-    }
-    if (isServerOfflineKnown) {
-      return publicJavaAddress
-        ? `The tunnel is on, but the Minecraft server is offline — start the server so players can join at ${publicJavaAddress}.`
-        : "The tunnel is on, but the Minecraft server is offline — start the server so players can join.";
-    }
-    return publicJavaAddress
-      ? `Players can connect at ${publicJavaAddress} once the server is running.`
-      : "Public exposure is on. The public address is still being assigned.";
-  })();
-  const probeState =
-    reachabilityResult?.state ??
-    (reachabilityResult?.reachable === true
-      ? "reachable"
-      : reachabilityResult?.reachable === false
-        ? "unreachable"
-        : null);
-  const probeTone =
-    probeState === "reachable"
-      ? "success"
-      : probeState === "unreachable"
-        ? "danger"
-        : "warning";
-
+  const publicJavaAddress = isEnabled ? javaRoute?.public_address : null;
+  const testResult = reachabilityResult?.reachable === true ? "Reachable"
+    : reachabilityResult?.reachable === false ? "Unreachable" : "Not tested";
+  const actionClass = "inline-flex items-center gap-1.5 rounded-lg border border-border-default px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover disabled:opacity-50";
   return (
     <div className="@container mx-auto w-full max-w-6xl space-y-4">
-      <header className="flex flex-col justify-between gap-3 rounded-xl border border-border-subtle bg-surface-card p-4 @3xl:flex-row @3xl:items-center sm:p-5">
-        <div className="flex min-w-0 items-start gap-3">
-          <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-accent-primary/10 text-text-accent">
-            <Icon name="globe" size={18} />
-          </span>
-          <div className="min-w-0 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-base font-semibold text-text-primary">Network & Public Exposure</h2>
-              <StatusBadge status={aggregateStatus} />
-              {gitBacked && activeBranch && (
-                <span
-                  data-testid="exposure-branch-badge"
-                  className="inline-flex min-w-0 items-center gap-1 break-all rounded-md border border-accent-primary/30 bg-accent-primary/10 px-2.5 py-0.5 font-mono text-xs font-semibold text-accent-primary"
-                >
-                  <Icon name="version-branch" size={12} className="shrink-0" />
-                  Branch: {activeBranch}
-                </span>
-              )}
-            </div>
-            <p className="text-xs text-text-muted">
-              {isEnabled
-                ? "Manage how players connect to this server over the internet."
-                : "Managed provider route is off. Direct, LAN, VPN, or router ingress may still exist."}
-            </p>
-            <div className="flex flex-wrap items-center gap-2 pt-0.5">
-              <span
-                data-testid="tunnel-status-pill"
-                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
-                  tunnelStatusLabel === "Active"
-                    ? "border-status-success-border bg-status-success-bg text-status-success"
-                    : tunnelStatusLabel === "Error"
-                      ? "border-status-danger-border bg-status-danger-bg text-status-danger"
-                      : isTunnelStarting ||
-                          isPendingStart ||
-                          ["Claim required", "Action required", "Degraded"].includes(
-                            tunnelStatusLabel,
-                          )
-                        ? "border-status-warning-border bg-status-warning-bg text-status-warning"
-                        : "border-border-default bg-surface-page text-text-secondary"
-                }`}
-              >
-                Tunnel: {tunnelStatusLabel}
-              </span>
-              <span
-                data-testid="server-status-pill"
-                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
-                  isServerOnline
-                    ? "border-status-success-border bg-status-success-bg text-status-success"
-                    : isServerStarting
-                      ? "border-status-warning-border bg-status-warning-bg text-status-warning"
-                      : isServerOfflineKnown
-                        ? "border-status-danger-border bg-status-danger-bg text-status-danger"
-                        : "border-border-default bg-surface-page text-text-secondary"
-                }`}
-              >
-                Minecraft Server: {serverStatusLabel}
-              </span>
-            </div>
-          </div>
+      <section aria-label="Connection summary" data-testid="connection-summary"
+        className="space-y-3 rounded-xl border border-border-subtle bg-surface-card p-4 sm:p-5">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-sm font-semibold text-text-primary">Connection Status</h2>
+          <span className="text-xs text-text-secondary">{methodLabel}</span>
+          <span data-testid="tunnel-status-pill" className={`rounded-full px-2 py-0.5 text-xs font-medium ${
+            status === "Active" ? "bg-status-success-bg text-status-success"
+              : status === "Error" ? "bg-status-danger-bg text-status-danger"
+              : status === "Starting" ? "bg-status-warning-bg text-status-warning"
+              : "bg-surface-muted text-text-secondary"
+          }`}>{status}</span>
+          <button type="button" onClick={() => void refetch()} aria-label="Refresh status"
+            className="ml-auto rounded p-1 text-text-muted hover:bg-surface-hover">
+            <Icon name="restart" size={15} />
+          </button>
         </div>
-
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <button
-            type="button"
-            data-testid="test-reachability-btn"
+        <div className="flex flex-wrap items-center gap-2">
+          {publicJavaAddress ? (
+            <>
+              <code className="min-w-0 select-all break-all text-lg font-semibold text-text-primary sm:text-xl">
+                {publicJavaAddress}
+              </code>
+              <button type="button" className={actionClass} aria-label="Copy Java Edition public address to clipboard"
+                onClick={() => copy(publicJavaAddress, "Public address copied to clipboard")}>
+                <Icon name="copy" size={14} /> Copy
+              </button>
+            </>
+          ) : (
+            <p className="text-sm text-text-secondary">
+              {!isEnabled ? "No managed route. LAN, VPN or manual forwarding may still work."
+                : isPendingStart ? pendingStartMessage : "No public address yet."}
+            </p>
+          )}
+          <button type="button" data-testid="test-reachability-btn" className={actionClass}
             disabled={isProbingReachability || probeDisabledReason !== null}
-            title={probeDisabledReason ?? undefined}
-            aria-label={
-              probeDisabledReason
-                ? `Test Reachability unavailable: ${probeDisabledReason}`
-                : "Test Reachability"
-            }
-            onClick={() => void handleTestReachability()}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border-default bg-surface-card text-xs font-medium text-text-primary hover:bg-surface-hover disabled:opacity-50 transition-colors cursor-pointer"
-          >
-            <Icon name="globe" size={14} />
-            <span>{isProbingReachability ? "Testing..." : "Test Reachability"}</span>
+            title={probeDisabledReason ?? "Test from this host"}
+            aria-label={probeDisabledReason ? `Test Reachability unavailable: ${probeDisabledReason}` : "Test Reachability"}
+            onClick={() => void handleTestReachability()}>
+            <Icon name="activity" size={14} /> {isProbingReachability ? "Testing…" : "Test"}
           </button>
-
-          <button
-            type="button"
-            onClick={() => refetch()}
-            className="p-2 rounded-lg border border-border-default bg-surface-page text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
-            title="Refresh status"
-            aria-label="Refresh status"
-          >
-            <Icon name="restart" size={16} />
-          </button>
-
+          {reachabilityResult && (
+            <details data-testid="reachability-result" data-probe-state={reachabilityResult.state}
+              className="min-w-0 text-xs text-text-secondary open:basis-full">
+              <summary className={`w-fit cursor-pointer rounded-full px-2.5 py-1 font-medium ${
+                reachabilityResult.reachable ? "bg-status-success-bg text-status-success"
+                  : reachabilityResult.reachable === false ? "bg-status-danger-bg text-status-danger"
+                  : "bg-status-warning-bg text-status-warning"
+              }`}>
+                {testResult}{reachabilityResult.reachable && reachabilityResult.latency_ms != null
+                  ? ` (${reachabilityResult.latency_ms} ms)` : ""}
+              </summary>
+              <div className="mt-2 space-y-1 break-words">
+                <p>{reachabilityResult.summary || "Java TCP test from this host"}</p>
+                <p>{reachabilityResult.detail || reachabilityResult.error}</p>
+                <p className="font-mono">
+                  {reachabilityResult.target_address} {reachabilityResult.resolved_ip}
+                  {reachabilityResult.observed_at && ` · ${new Date(reachabilityResult.observed_at).toLocaleString()}`}
+                </p>
+                <p>{reachabilityResult.version_name}
+                  {reachabilityResult.players_online != null && reachabilityResult.players_max != null
+                    ? ` · ${reachabilityResult.players_online}/${reachabilityResult.players_max} players` : ""}
+                </p>
+              </div>
+            </details>
+          )}
           {!isReadOnly && (isEnabled || teardownPending) && (
-            <button
-              ref={disableButtonRef}
-              type="button"
-              onClick={() => setIsConfirmDisableOpen(true)}
-              className="px-3.5 py-2 rounded-lg border border-status-danger/40 bg-status-danger-bg text-xs font-semibold text-status-danger hover:bg-status-danger-bg/80 transition-colors shadow-xs cursor-pointer"
-            >
-              {teardownPending ? "Retry Route Removal" : "Disable Exposure"}
+            <button ref={disableButtonRef} type="button" onClick={() => setIsConfirmDisableOpen(true)}
+              aria-label={teardownPending ? "Retry Route Removal" : "Disable Exposure"}
+              disabled={isSettingExposureState || isSettingExposure}
+              className="ml-auto rounded-lg px-3 py-1.5 text-xs font-medium text-status-danger hover:bg-status-danger-bg">
+              {teardownPending ? "Retry removal" : "Disable"}
             </button>
           )}
         </div>
-      </header>
+        {isEnabled && probeDisabledReason && (!isPendingStart || publicJavaAddress) && (
+          <p role="status" className="text-xs text-text-muted">{isPendingStart ? pendingStartMessage : probeDisabledReason}</p>
+        )}
+        {isReclaimRequired && (
+          <p role="alert" className="text-xs text-status-danger">Exposure Credentials Revoked or Invalidated</p>
+        )}
+        {(aggregateStatus === "ERROR" || teardownPending) && exposure?.upnp_status !== "CGNAT_DETECTED" && (
+          <p role="alert" className="break-words text-xs text-status-danger">
+            {exposure?.error_message || "Route unavailable"} <code>{exposure?.error_code}</code>
+          </p>
+        )}
+        {!!exposure?.game_security_warnings?.length && (
+          <aside className="flex flex-wrap items-center gap-2 text-xs text-text-secondary">
+            <Icon name="alert" size={14} className="text-status-warning" />
+            {exposure.game_security_warnings.join(" ")}
+            <a className="font-medium text-text-accent hover:underline"
+              href={`/servers/${serverId}/settings?tab=rules${activeBranch ? `&branch=${encodeURIComponent(activeBranch)}` : ""}`}>
+              Settings
+            </a>
+          </aside>
+        )}
+      </section>
 
       {isNonMainBranch && (
         <div
@@ -471,17 +416,6 @@ export function ServerExposurePage() {
               </p>
             )}
           </div>
-        </div>
-      )}
-
-      {isPendingStart && (
-        <div
-          data-testid="exposure-pending-start-banner"
-          role="status"
-          className="flex flex-wrap items-center gap-2 rounded-xl border border-status-warning-border bg-status-warning-bg p-4 text-xs"
-        >
-          <Icon name="info" size={16} className="shrink-0 text-status-warning" />
-          <p className="font-medium text-text-secondary">{pendingStartMessage}</p>
         </div>
       )}
 
@@ -524,297 +458,16 @@ export function ServerExposurePage() {
         </div>
       )}
 
-      {!!exposure?.game_security_warnings?.length && (
-        <aside className="rounded-xl border border-status-warning-border bg-status-warning-bg p-4 text-xs">
-          <p className="font-semibold text-status-warning">Minecraft access warnings</p>
-          <ul className="mt-1 list-inside list-disc text-text-secondary">
-            {exposure.game_security_warnings.map((warning) => <li key={warning}>{warning}</li>)}
-          </ul>
-        </aside>
-      )}
-
-      <section
-        aria-label="Connection summary"
-        data-testid="connection-summary"
-        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-subtle bg-surface-card p-4 text-xs"
-      >
-        <p className="min-w-0 text-text-secondary">
-          <span className="font-semibold text-text-primary">Connection: </span>
-          {connectionSummary}
+      {isLocal && !showFullControls && (
+        <p data-testid="local-quick-share-banner" className="text-xs text-text-secondary">
+          Share without router changes using playit.gg.{" "}
+          <button type="button" className="text-text-accent hover:underline" onClick={toggleShowFullVpsControls}>
+            More details
+          </button>
         </p>
-        {isEnabled && aggregateStatus === "ACTIVE" && publicJavaAddress && (
-          <button
-            type="button"
-            onClick={() => copy(publicJavaAddress, "Public address copied to clipboard")}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-border-default bg-surface-card px-2.5 py-1 text-xs font-medium text-text-primary hover:bg-surface-hover cursor-pointer"
-          >
-            <Icon name="copy" size={12} />
-            Copy address
-          </button>
-        )}
-      </section>
-
-      {reachabilityResult && (
-        <div
-          data-testid="reachability-result"
-          data-probe-state={probeState ?? undefined}
-          role="status"
-          className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3 text-xs ${
-            probeTone === "success"
-              ? "border-status-success-border bg-status-success-bg text-status-success"
-              : probeTone === "danger"
-                ? "border-status-danger-border bg-status-danger-bg text-status-danger"
-                : "border-status-warning-border bg-status-warning-bg text-status-warning"
-          }`}
-        >
-          <div className="flex flex-wrap items-center gap-2 font-medium">
-            <Icon
-              name={probeTone === "success" ? "check" : probeTone === "danger" ? "alert" : "info"}
-              size={15}
-            />
-            {reachabilityResult.summary ? (
-              <span>
-                {reachabilityResult.summary}
-                {reachabilityResult.reachable && reachabilityResult.latency_ms != null
-                  ? ` · ${reachabilityResult.latency_ms}ms`
-                  : ""}
-                {reachabilityResult.reachable && reachabilityResult.version_name
-                  ? ` · ${reachabilityResult.version_name}`
-                  : ""}
-                {reachabilityResult.reachable &&
-                reachabilityResult.players_online != null &&
-                reachabilityResult.players_max != null
-                  ? ` · ${reachabilityResult.players_online}/${reachabilityResult.players_max} players`
-                  : ""}
-                {reachabilityResult.detail && reachabilityResult.detail !== reachabilityResult.summary
-                  ? ` ${reachabilityResult.detail}`
-                  : ""}
-              </span>
-            ) : reachabilityResult.reachable ? (
-              <span>
-                Java TCP Reachable from this panel host
-                {reachabilityResult.latency_ms != null ? ` · ${reachabilityResult.latency_ms}ms` : ""}
-                {reachabilityResult.version_name ? ` · ${reachabilityResult.version_name}` : ""}
-                {reachabilityResult.players_online != null && reachabilityResult.players_max != null
-                  ? ` · ${reachabilityResult.players_online}/${reachabilityResult.players_max} players`
-                  : ""}
-              </span>
-            ) : (
-              <span>
-                {reachabilityResult.reachable === null
-                  ? "Reachability could not be tested"
-                  : "Java TCP did not respond from this panel host"}
-                {reachabilityResult.error ? ` — ${reachabilityResult.error}` : ""}
-              </span>
-            )}
-          </div>
-          <span className="font-mono text-[11px] opacity-80">
-            {reachabilityResult.target_address}
-            {reachabilityResult.resolved_ip && ` (${reachabilityResult.resolved_ip})`}
-            {reachabilityResult.observed_at && ` · ${new Date(reachabilityResult.observed_at).toLocaleString()}`}
-          </span>
-        </div>
       )}
-
-      {/* Quick-Share Guidance in Local Mode vs Full Topology in VPS Mode */}
-      {isLocal && !showFullControls ? (
-        <div
-          data-testid="local-quick-share-banner"
-          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-border-default bg-surface-card p-4 shadow-2xs"
-        >
-          <div className="space-y-1">
-            <div className="flex items-center gap-2 text-sm font-semibold text-text-primary">
-              <Icon name="globe" size={16} className="text-accent-primary" />
-              <span>Quick Share with Friends (Local Mode)</span>
-            </div>
-            <p className="text-xs text-text-secondary">
-              Use <strong>Playit.gg</strong> or a <strong>Cloudflare Tunnel</strong> below to share this server without router port forwarding.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={toggleShowFullVpsControls}
-            className="shrink-0 rounded-lg border border-border-default bg-surface-elevated px-3 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover transition-colors cursor-pointer"
-          >
-            Show VPS / routing topology details
-          </button>
-        </div>
-      ) : (
-        <details
-          className="group rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs"
-          open={isEnabled || aggregateStatus !== "DISABLED"}
-        >
-          <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus">
-            <span className="flex items-center gap-2">
-              <Icon name="chevron-right" size={14} className="shrink-0 text-text-muted transition-transform group-open:rotate-90" />
-              <Icon name="activity" size={14} className="shrink-0 text-text-accent" />
-              <span className="text-xs font-semibold text-text-secondary">
-                Connection Flow &amp; Routing Topology
-              </span>
-            </span>
-            <span className="font-mono text-xs text-text-muted">
-              {server?.provider === "docker" ? "Container Port" : "Host Port"}:{" "}
-              {exposure?.allocated_game_port || server?.port || 25565}
-            </span>
-          </summary>
-
-        <div className="mt-3 grid grid-cols-1 items-center gap-3 @3xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)]">
-          {/* Node 1: Server Runtime */}
-          <div className="flex items-center gap-3 rounded-lg border border-border-subtle bg-surface-page p-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent-primary/10 text-accent-primary">
-              <Icon name="server" size={18} />
-            </div>
-            <div className="min-w-0">
-              <p className="text-xs font-bold text-text-primary" data-testid="topology-node-runtime">
-                {server?.provider === "docker" ? "Docker Container" : "Host Process"}
-              </p>
-              <p className="font-mono text-[11px] text-text-muted">
-                :{exposure?.allocated_game_port || server?.port || 25565} / TCP
-              </p>
-            </div>
-          </div>
-
-          {/* Connector 1 */}
-          <div className="hidden items-center justify-center @3xl:flex">
-            <div className="flex items-center gap-1 text-text-muted">
-              <div className="h-0.5 w-6 bg-border-default" />
-              <Icon name="chevron-right" size={14} />
-            </div>
-          </div>
-
-          {/* Node 2: Exposure Engine */}
-          <div className="flex items-center gap-3 rounded-lg border border-border-subtle bg-surface-page p-3">
-            <div
-              data-testid="topology-node-engine-icon"
-              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
-                isEnabled && aggregateStatus === "ACTIVE"
-                  ? "bg-status-success-bg text-status-success border border-status-success/30"
-                  : aggregateStatus === "ERROR"
-                    ? "bg-status-danger-bg text-status-danger border border-status-danger/30"
-                    : isEnabled &&
-                        ["STARTING", "CLAIM_REQUIRED", "RECLAIM_REQUIRED", "DEGRADED"].includes(
-                          aggregateStatus,
-                        )
-                      ? "bg-status-warning-bg text-status-warning border border-status-warning/30"
-                      : "bg-surface-elevated text-text-muted border border-border-subtle"
-              }`}
-            >
-              <Icon name="external" size={18} />
-            </div>
-            <div className="min-w-0">
-              <p className="text-xs font-bold text-text-primary capitalize">
-                {exposure?.method === "none" ? "Local Host" : exposure?.method || "None"}
-              </p>
-              <p className="truncate text-[11px] text-text-muted" data-testid="topology-node-engine-status">
-                {isEnabled && aggregateStatus === "ACTIVE"
-                  ? "Tunnel active"
-                  : aggregateStatus === "ERROR"
-                    ? "Tunnel error"
-                    : isEnabled && aggregateStatus === "CLAIM_REQUIRED"
-                      ? "Claim required"
-                      : isEnabled && isPendingStart
-                        ? "Waiting to start"
-                        : isEnabled && aggregateStatus === "STARTING"
-                          ? "Starting..."
-                        : isEnabled && aggregateStatus === "DEGRADED"
-                          ? "Degraded"
-                          : teardownPending
-                            ? "Removal unconfirmed"
-                            : "No managed route"}
-              </p>
-            </div>
-          </div>
-
-          {/* Connector 2 */}
-          <div className="hidden items-center justify-center @3xl:flex">
-            <div className="flex items-center gap-1 text-text-muted">
-              <div className="h-0.5 w-6 bg-border-default" />
-              <Icon name="chevron-right" size={14} />
-            </div>
-          </div>
-
-          {/* Node 3: Public Internet Endpoint */}
-          <div className="flex items-center gap-3 rounded-lg border border-border-subtle bg-surface-page p-3">
-            <div
-              className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
-                isEnabled && aggregateStatus === "ACTIVE"
-                  ? "bg-status-success-bg text-status-success border border-status-success/30"
-                  : aggregateStatus === "ERROR"
-                    ? "bg-status-danger-bg text-status-danger border border-status-danger/30"
-                    : isEnabled &&
-                        ["STARTING", "CLAIM_REQUIRED", "RECLAIM_REQUIRED", "DEGRADED"].includes(
-                          aggregateStatus,
-                        )
-                      ? "bg-status-warning-bg text-status-warning border border-status-warning/30"
-                      : "bg-surface-elevated text-text-muted border border-border-subtle"
-              }`}
-            >
-              <Icon name="globe" size={18} />
-              {isEnabled && aggregateStatus === "ACTIVE" && (
-                <span className="absolute -top-0.5 -right-0.5 flex h-2 w-2">
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-status-success opacity-75" />
-                  <span className="relative inline-flex h-2 w-2 rounded-full bg-status-success" />
-                </span>
-              )}
-            </div>
-            <div className="min-w-0">
-              <p className="text-xs font-bold text-text-primary">Provider Address</p>
-              <p className="truncate font-mono text-[11px] text-text-muted" data-testid="topology-node-endpoint-status">
-                {isEnabled && aggregateStatus === "ACTIVE" && exposure?.targets?.[0]?.public_address
-                  ? `Reported: ${exposure.targets[0].public_address}`
-                  : isEnabled && aggregateStatus === "ERROR"
-                    ? "Unavailable"
-                    : isEnabled
-                      ? "Resolving..."
-                      : teardownPending
-                        ? "Removal unconfirmed"
-                        : "No managed address"}
-              </p>
-            </div>
-          </div>
-        </div>
-        </details>
-      )}
-
-      {/* Aggregate Error Banner */}
-      {(aggregateStatus === "ERROR" || teardownPending) && (
-        <div
-          role="alert"
-          className="p-4 rounded-xl bg-status-danger-bg border border-status-danger/30 space-y-2"
-        >
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-status-danger font-semibold text-xs">
-              <Icon name="alert" size={16} />
-              <span>{exposure?.error_message || "Exposure service encountered an error"}</span>
-            </div>
-            {exposure?.error_code && (
-              <span className="font-mono text-[10px] bg-surface-card text-status-danger border border-status-danger/30 px-2 py-0.5 rounded">
-                {exposure.error_code}
-              </span>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Token Reclaim Notice Banner */}
-      {isReclaimRequired && (
-        <div
-          role="alert"
-          className="p-4 rounded-xl bg-status-warning-bg border border-status-warning/30 space-y-1"
-        >
-          <div className="flex items-center gap-2 text-status-warning font-semibold text-xs">
-            <Icon name="alert" size={16} />
-            <span>Exposure Credentials Revoked or Invalidated</span>
-          </div>
-          <p className="text-xs text-text-secondary pl-6">
-            The stored Cloudflare token or playit authorization is no longer valid. Please enter a fresh token or re-authorize to restore public access.
-          </p>
-        </div>
-      )}
-
-      {/* 1. Method Selector Card Grid & Form Panel */}
       <ServerExposureMethodSelector
-        key={scopeKey}
+        key={`${scopeKey}:${exposure?.method}:${exposure?.desired_state}:${exposure?.method === "port_forward" ? publicJavaAddress : ""}`}
         exposure={exposure}
         agent={agent}
         draftMethod={draftMethod}
@@ -852,6 +505,7 @@ export function ServerExposurePage() {
         isReadOnly={isReadOnly}
       />
 
+      {(!isLocal || showFullControls) && (
       <details
         data-testid="technical-diagnostics"
         className="group rounded-xl border border-border-subtle bg-surface-card p-4 shadow-2xs"
@@ -862,7 +516,7 @@ export function ServerExposurePage() {
             size={14}
             className="shrink-0 text-text-muted transition-transform group-open:rotate-90"
           />
-          Technical Diagnostics
+          Routing details
         </summary>
         <div className="mt-3 space-y-1 text-xs text-text-muted">
           <p>Service bind: Unknown (a configured port is not proof that Minecraft is listening).</p>
@@ -882,6 +536,7 @@ export function ServerExposurePage() {
         </div>
       </details>
 
+      )}
       {/* Disable Exposure Confirmation Modal */}
       <Modal
         open={isConfirmDisableOpen}

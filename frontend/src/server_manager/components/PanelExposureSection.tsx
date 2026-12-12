@@ -1,4 +1,6 @@
 import { useState, useMemo, useRef, type KeyboardEvent } from "react";
+import cloudflareLogo from "@/assets/providers/cloudflare.png";
+import playitLogo from "@/assets/providers/playit.png";
 import { usePanelExposure } from "@/server_manager/hooks/usePanelExposure";
 import { PlayitClaimCard } from "@/server_manager/components/PlayitClaimCard";
 import {
@@ -62,14 +64,14 @@ const PANEL_EXPOSURE_METHODS: ReadonlyArray<ExposureMethodCardItem> = [
   },
   {
     id: "cloudflare_tunnel",
-    icon: { kind: "image", src: "/images/cloudflare.png", alt: "Cloudflare" },
+    icon: { kind: "image", src: cloudflareLogo, alt: "Cloudflare" },
     title: "Cloudflare",
     description: "Encrypted HTTPS tunnel, works behind CGNAT.",
     badge: { label: "Recommended", className: "bg-accent-primary/12 text-text-accent shrink-0" },
   },
   {
     id: "playit_http",
-    icon: { kind: "image", src: "/images/playit.png", alt: "playit.gg" },
+    icon: { kind: "image", src: playitLogo, alt: "playit.gg" },
     title: "playit.gg",
     description: "Panel tunnel via the shared playit agent.",
   },

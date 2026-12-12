@@ -552,9 +552,8 @@ const PATHS: Record<IconName, JSX.Element> = {
   ),
   "port-forward": (
     <>
-      <path d="M4 4v16M20 4v16" />
-      <path d="M8 8h8M13 5l3 3-3 3" />
-      <path d="M16 16H8M11 13l-3 3 3 3" />
+      <rect x="2" y="13" width="20" height="8" rx="2" />
+      <path d="M6 17h.01M10 17h.01M16 17h2M12 13V9M8.5 7a5 5 0 0 1 7 0M5.5 4a9.3 9.3 0 0 1 13 0" />
     </>
   ),
   "version-branch": (

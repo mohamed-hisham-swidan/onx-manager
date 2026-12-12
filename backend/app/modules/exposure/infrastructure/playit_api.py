@@ -387,6 +387,14 @@ class PlayitApiClient:
             or alloc_data.get("assigned_domain")
             or ""
         )
+        public_port = self._coerce_port(alloc_data.get("port_start") or t.get("port_start"))
+        if (
+            display_address
+            and ":" not in display_address
+            and 0 < public_port <= 65535
+            and t.get("tunnel_type") not in ("http", "https")
+        ):
+            display_address = f"{display_address}:{public_port}"
         port_type = str(t.get("port_type") or t.get("proto") or "tcp").lower()
         local_ip = str(
             t.get("local_ip")
@@ -400,7 +408,6 @@ class PlayitApiClient:
             or self._coerce_port(origin_data.get("local_port"))
             or self._coerce_port(agent_config_fields.get("local_port"))
             or self._coerce_port(t.get("port"))
-            or self._coerce_port(alloc_data.get("port_start"))
         )
         disabled_reason = t.get("disabled_reason") or alloc_data.get("reason") or None
         alloc_status = str(alloc.get("status") or "")
@@ -507,7 +514,11 @@ class PlayitApiClient:
             by_id[tunnel.id] = PlayitTunnelDto(
                 id=tunnel.id,
                 name=tunnel.name or existing.name,
-                display_address=tunnel.display_address or existing.display_address,
+                display_address=(
+                    existing.display_address
+                    if ":" in existing.display_address and ":" not in tunnel.display_address
+                    else tunnel.display_address or existing.display_address
+                ),
                 port_type=tunnel.port_type or existing.port_type,
                 local_ip=tunnel.local_ip or existing.local_ip,
                 local_port=tunnel.local_port or existing.local_port,

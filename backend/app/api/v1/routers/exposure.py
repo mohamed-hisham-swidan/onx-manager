@@ -1,9 +1,11 @@
 import asyncio
-import contextlib
 import ipaddress
 import socket
 from datetime import UTC, datetime
 
+import dns.asyncresolver
+import dns.exception
+import dns.resolver
 from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import (
@@ -196,7 +198,7 @@ def _is_blocked_ssrf_probe_host(host: str) -> bool:
     return _resolve_public_probe_ip(host) is None
 
 
-def _parse_probe_host_port(result: dict) -> tuple[str, int] | None:
+def _parse_probe_host_port(result: dict) -> tuple[str, int | None] | None:
     """Resolve the (host, port) target for a live Minecraft SLP reachability probe."""
     targets = result.get("targets") or []
     if result.get("desired_state") == "ENABLED" and result.get("method") != "cloudflare_tcp":
@@ -218,21 +220,43 @@ def _parse_probe_host_port(result: dict) -> tuple[str, int] | None:
                 clean = clean.split("://", 1)[1]
             clean = clean.split("/", 1)[0].strip()
             if clean:
-                host_part = clean
-                port_val = 25565
                 if clean.startswith("[") and "]" in clean:
-                    host_part, _, rest = clean[1:].partition("]")
-                    if rest.startswith(":") and rest[1:].isdigit():
-                        port_val = int(rest[1:])
-                elif ":" in clean:
-                    h, p = clean.rsplit(":", 1)
-                    if h and p.isdigit():
-                        host_part = h
-                        port_val = int(p)
-                if not (1 <= port_val <= 65535):
+                    host, _, suffix = clean[1:].partition("]")
+                elif clean.count(":") == 1:
+                    host, _, port = clean.partition(":")
+                    suffix = f":{port}"
+                else:
+                    host, suffix = clean, ""
+                if not host:
                     return None
-                return host_part, port_val
+                if not suffix:
+                    return host, None
+                if not suffix.startswith(":") or not suffix[1:].isdecimal() or len(suffix) > 6:
+                    return None
+                port_val = int(suffix[1:])
+                if 1 <= port_val <= 65535:
+                    return host, port_val
     return None
+
+
+async def _java_endpoint(host: str, port: int | None) -> tuple[str, int]:
+    if port is not None:
+        return host, port
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            answer = await dns.asyncresolver.resolve(
+                f"_minecraft._tcp.{host.rstrip('.')}.", "SRV", lifetime=2.0, search=False
+            )
+        except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+            return host, 25565
+        record = min(answer, key=lambda srv: srv.priority)
+        target = str(record.target).rstrip(".")
+        if not target or not 1 <= record.port <= 65535:
+            raise dns.exception.DNSException("Minecraft service unavailable") from None
+        return target, record.port
+    return host, 25565
 
 
 _RUNNING_SERVER_STATUSES = {"running", "online"}
@@ -387,12 +411,28 @@ async def get_server_exposure(
         else:
             parsed = _parse_probe_host_port(result)
             probe_ip = None
+            lookup_error = None
             if parsed is not None:
-                with contextlib.suppress(TimeoutError):
+                handshake_host = parsed[0]
+                try:
+                    host, port = await _java_endpoint(*parsed)
+                    # Pin the final destination, never the pre-SRV name.
                     probe_ip = await asyncio.wait_for(
-                        asyncio.to_thread(_resolve_public_probe_ip, parsed[0]), timeout=2
+                        asyncio.to_thread(_resolve_public_probe_ip, host), timeout=2
                     )
-            if parsed is None:
+                except (TimeoutError, dns.exception.Timeout):
+                    lookup_error = "DNS lookup timed out. No connection was made."
+                except dns.exception.DNSException:
+                    lookup_error = "Minecraft service lookup failed. No connection was made."
+            if lookup_error:
+                observation.update(
+                    state="error",
+                    probe_reason="dns_lookup_failed",
+                    summary=lookup_error,
+                    error=lookup_error,
+                    target_address=handshake_host,
+                )
+            elif parsed is None:
                 observation.update(
                     state="not_configured",
                     probe_reason="not_configured",
@@ -401,7 +441,6 @@ async def get_server_exposure(
                     error="No eligible public Java/TCP endpoint could be tested.",
                 )
             elif probe_ip is None:
-                host, port = parsed
                 observation.update(
                     state="unreachable",
                     probe_reason="address_not_public",
@@ -420,8 +459,9 @@ async def get_server_exposure(
                     target_address=f"[{host}]:{port}" if ":" in host else f"{host}:{port}",
                 )
             else:
-                host, port = parsed
-                slp = await probe_minecraft_slp(probe_ip, port, timeout_seconds=4.0)
+                slp = await probe_minecraft_slp(
+                    probe_ip, port, timeout_seconds=4.0, handshake_host=handshake_host
+                )
                 live_state = "reachable" if slp.reachable else "unreachable"
                 observation.update(
                     reachable=slp.reachable,

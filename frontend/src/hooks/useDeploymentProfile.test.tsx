@@ -236,7 +236,7 @@ describe("Deployment Profile UX adaptation (local vs vps)", () => {
     });
   });
 
-  it("ServerExposurePage shows Quick Share banner in local mode and toggles full routing topology", async () => {
+  it("ServerExposurePage shows Quick Share banner in local mode and reveals closed Routing details via More details", async () => {
     const localStatus: SystemStatusResponse = {
       initialized: true,
       access_mode: "LOCAL",
@@ -249,10 +249,13 @@ describe("Deployment Profile UX adaptation (local vs vps)", () => {
     renderWithQuery(<ServerExposurePage />, localStatus);
 
     expect(screen.getByTestId("local-quick-share-banner")).toBeInTheDocument();
-    expect(screen.queryByText(/Connection Flow & Routing Topology/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Routing details/i)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("technical-diagnostics")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /Show VPS \/ routing topology details/i }));
+    fireEvent.click(screen.getByRole("button", { name: /More details/i }));
 
-    expect(await screen.findByText(/Connection Flow & Routing Topology/i)).toBeInTheDocument();
+    expect(await screen.findByText("Routing details")).toBeInTheDocument();
+    const diagnostics = screen.getByTestId("technical-diagnostics") as HTMLDetailsElement;
+    expect(diagnostics.open).toBe(false);
   });
 });

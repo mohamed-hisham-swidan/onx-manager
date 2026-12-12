@@ -1,4 +1,6 @@
 import { useState, useRef } from "react";
+import cloudflareLogo from "@/assets/providers/cloudflare.png";
+import playitLogo from "@/assets/providers/playit.png";
 import { Icon } from "@/components/ui/Icon";
 import { Modal } from "@/components/ui/Modal";
 import { PlayitClaimCard } from "@/server_manager/components/PlayitClaimCard";
@@ -6,10 +8,7 @@ import {
   ExposureMethodCards,
   type ExposureMethodCardItem,
 } from "@/server_manager/components/exposure/ExposureMethodCards";
-import {
-  PasswordVisibilityToggle,
-  SharedInstanceAgentNote,
-} from "@/server_manager/components/exposure/ExposurePrimitives";
+import { PasswordVisibilityToggle } from "@/server_manager/components/exposure/ExposurePrimitives";
 import { useSyncedDraft } from "@/server_manager/components/exposure/useSyncedDraft";
 import type {
   ExposureMethodType,
@@ -23,27 +22,25 @@ const EXPOSURE_METHODS: ReadonlyArray<ExposureMethodCardItem> = [
     id: "none",
     icon: { kind: "icon", name: "lock" },
     title: "Not Exposed",
-    description: "Players connect on your local network only.",
+    description: "LAN or private VPN",
   },
   {
     id: "playit",
-    icon: { kind: "image", src: "/images/playit.png", alt: "playit.gg" },
+    icon: { kind: "image", src: playitLogo, alt: "playit.gg" },
     title: "playit.gg",
-    description: "Works behind CGNAT with a public address.",
-    badge: { label: "Recommended", className: "bg-accent-primary/12 text-text-accent" },
+    description: "Works behind CGNAT",
   },
   {
     id: "port_forward",
     icon: { kind: "icon", name: "port-forward" },
     title: "Port Forward",
-    description: "Direct access via your router's public IP.",
+    description: "Manual or UPnP",
   },
   {
     id: "cloudflare_tcp",
-    icon: { kind: "image", src: "/images/cloudflare.png", alt: "Cloudflare" },
+    icon: { kind: "image", src: cloudflareLogo, alt: "Cloudflare" },
     title: "Cloudflare TCP",
-    description: "Encrypted tunnel; players need extra software.",
-    badge: { label: "Advanced", className: "bg-status-warning-bg text-status-warning" },
+    description: "Requires a player client",
   },
 ];
 
@@ -102,6 +99,21 @@ export function ServerExposureMethodSelector({
   );
   const [cloudflareToken, setCloudflareToken] = useState("");
   const [hostname, setHostname] = useState("");
+  const [forwardHost, setForwardHost] = useState("");
+  const [externalPort, setExternalPort] = useState("");
+  const [forwardAlias, setForwardAlias] = useState("");
+  const java = exposure?.targets.find((target) => target.service_type === "java");
+  const hostPort = exposure?.allocated_game_port ?? java?.local_port;
+  const publicHost = forwardHost.trim();
+  const validHost = !publicHost || isValidFQDN(publicHost) || (
+    /^\d{1,3}(\.\d{1,3}){3}$/.test(publicHost) &&
+    publicHost.split(".").every((part) => Number(part) <= 255)
+  );
+  const alias = publicHost ? "" : forwardAlias.trim();
+  const validAlias = !alias || (isValidFQDN(alias) && alias.split(".").length >= 3);
+  const validPort = !externalPort || (
+    /^\d{1,5}$/.test(externalPort) && Number(externalPort) > 0 && Number(externalPort) <= 65535
+  );
   const [subdomainPrefix, setSubdomainPrefix] = useState(exposure?.subdomain_prefix ?? "");
   const [baseDomain, setBaseDomain] = useState(exposure?.base_domain ?? "");
   const [srvRecordEnabled, setSrvRecordEnabled] = useState(Boolean(exposure?.srv_record_enabled));
@@ -131,8 +143,14 @@ export function ServerExposureMethodSelector({
     if (syncedExposure.srv_record_enabled !== undefined) {
       setSrvRecordEnabled(Boolean(syncedExposure.srv_record_enabled));
     }
-    if (syncedExposure.targets && syncedExposure.targets[0]?.public_address && !hostname) {
-      const cleanHost = syncedExposure.targets[0].public_address
+    if (syncedExposure.method === "port_forward") {
+      setForwardHost(syncedExposure.upnp_status === "MANUAL" ? syncedExposure.base_domain ?? "" : "");
+      setExternalPort(java?.public_address?.split(":")[1] ?? "");
+      setForwardAlias(syncedExposure.subdomain_prefix && syncedExposure.base_domain
+        ? `${syncedExposure.subdomain_prefix}.${syncedExposure.base_domain}` : "");
+    }
+    if (syncedExposure.method === "cloudflare_tcp" && java?.public_address && !hostname) {
+      const cleanHost = java.public_address
         .replace(/^https?:\/\//, "")
         .split(":")[0];
       setHostname(cleanHost);
@@ -192,9 +210,11 @@ export function ServerExposureMethodSelector({
       onSaveExposure({
         method: "port_forward",
         desired_state: "ENABLED",
-        subdomain_prefix: subdomainPrefix.trim() || undefined,
-        base_domain: baseDomain.trim() || undefined,
-        srv_record_enabled: srvRecordEnabled || undefined,
+        hostname: publicHost || undefined,
+        external_port: externalPort ? Number(externalPort) : undefined,
+        subdomain_prefix: alias ? alias.split(".")[0] : undefined,
+        base_domain: alias ? alias.slice(alias.indexOf(".") + 1) : undefined,
+        srv_record_enabled: srvRecordEnabled && Boolean(alias || isValidFQDN(publicHost)),
       });
       return;
     }
@@ -245,7 +265,7 @@ export function ServerExposureMethodSelector({
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-semibold text-text-primary">
-            Network Exposure Method
+            Exposure Method
           </h3>
           {isReadOnly && (
             <span className="text-[11px] text-text-muted italic">
@@ -259,13 +279,13 @@ export function ServerExposureMethodSelector({
           selectedId={draftMethod}
           disabled={isReadOnly}
           onSelect={(id) => handleCardClick(id as ExposureMethodType)}
-          gridClassName="grid grid-cols-1 gap-3 @lg:grid-cols-2 @5xl:grid-cols-4"
+          gridClassName="grid grid-cols-1 gap-2 @xs:grid-cols-2 @3xl:grid-cols-4"
         />
       </div>
 
       {/* Configuration Panel for Selected Draft Method */}
       {!isReadOnly && (draftMethod !== "none" || isCurrentEnabled) && (
-        <div className="space-y-4 rounded-xl border border-border-subtle bg-surface-page/70 p-4 sm:p-5">
+        <div className="space-y-3 border-t border-border-subtle pt-3">
           {draftMethod === "none" && (
             <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-text-secondary">
@@ -285,7 +305,22 @@ export function ServerExposureMethodSelector({
           {/* playit.gg Form */}
           {draftMethod === "playit" && (
             <div className="space-y-4">
-              {/* Mount PlayitClaimCard when unclaimed OR when RECLAIM_REQUIRED */}
+              <div className="flex flex-wrap items-center gap-3 text-xs text-text-secondary">
+                <span>Shared agent: {isReclaimRequired ? "Reauthorize" : agent?.claimed
+                  ? agent.process_status.toLowerCase() : "Not claimed"}</span>
+                {canManageHostAgent && agent?.claimed && !isReclaimRequired && (
+                  <a className="font-medium text-text-accent hover:underline" href="/settings?tab=access">
+                    Host Agent Settings →
+                  </a>
+                )}
+                {agent?.claimed && !isReclaimRequired && (
+                  <button type="button" onClick={handleSave} disabled={isUpdating}
+                    aria-label="Save & Apply playit.gg Exposure"
+                    className="ml-auto rounded-lg bg-accent-primary px-3 py-2 font-medium text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50">
+                    {isUpdating ? "Applying…" : exposure?.method === "playit" && isCurrentEnabled ? "Reapply" : "Enable"}
+                  </button>
+                )}
+              </div>
               {(!agent?.claimed || isReclaimRequired) && (
                 canManageHostAgent ? (
                   <PlayitClaimCard
@@ -324,87 +359,55 @@ export function ServerExposureMethodSelector({
                 )
               )}
 
-              {agent?.claimed && !isReclaimRequired && (
-                <div className="space-y-3">
-                  <div className="rounded-lg border border-status-success-border bg-status-success-bg p-4">
-                    <div className="flex items-center gap-2 text-status-success font-semibold text-xs">
-                      <Icon name="check" size={16} />
-                      <span>Host playit.gg agent is claimed and active.</span>
-                    </div>
-                    <p className="text-xs text-text-secondary mt-1">
-                      Applying playit exposure will establish tunnels for your configured server targets.
-                    </p>
-                  </div>
-
-                  <SharedInstanceAgentNote />
-
-                  <button
-                    type="button"
-                    onClick={handleSave}
-                    disabled={isUpdating}
-                    className="px-4 py-2 rounded-lg bg-accent-primary hover:bg-accent-hover text-accent-contrast-text text-xs font-medium transition-colors disabled:opacity-50 shadow-xs"
-                  >
-                    {isUpdating ? "Applying..." : "Save & Apply playit.gg Exposure"}
-                  </button>
-                </div>
-              )}
             </div>
           )}
 
-          {/* Port Forward Form */}
           {draftMethod === "port_forward" && (
-            <div className="space-y-4">
-              <p className="text-xs text-text-secondary">
-                Port Forwarding requests automatic port mapping on your local router via UPnP IGD. Your router must have UPnP enabled and be assigned a public IP (no carrier-grade NAT).
-              </p>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label htmlFor="upnp-subdomain" className="block text-xs font-medium text-text-secondary">
-                    Optional Subdomain Prefix
-                  </label>
-                  <input
-                    id="upnp-subdomain"
-                    type="text"
-                    value={subdomainPrefix}
-                    onChange={(e) => {
-                      setHasDirtyFields(true);
-                      setSubdomainPrefix(e.target.value);
-                    }}
-                    placeholder="play"
-                    className="w-full px-3 py-1.5 rounded-lg border border-border-default bg-surface-card text-text-primary text-xs font-mono"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor="upnp-base-domain" className="block text-xs font-medium text-text-secondary">
-                    Optional Base Domain
-                  </label>
-                  <input
-                    id="upnp-base-domain"
-                    type="text"
-                    value={baseDomain}
-                    onChange={(e) => setBaseDomain(e.target.value)}
-                    placeholder="example.com"
-                    className="w-full px-3 py-1.5 rounded-lg border border-border-default bg-surface-card text-text-primary text-xs font-mono"
-                  />
-                </div>
+            <div className="space-y-3 text-xs text-text-secondary">
+              <div className="flex flex-wrap items-end gap-3">
+                <label className="min-w-0 flex-1 basis-48 space-y-1">
+                  <span>Public address</span>
+                  <input ref={firstInputRef} value={forwardHost} maxLength={253}
+                    placeholder="Auto-detect via UPnP" aria-invalid={!validHost}
+                    onChange={(e) => { setHasDirtyFields(true); setForwardHost(e.target.value); }}
+                    className="block w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 font-mono text-text-primary" />
+                </label>
+                <label className="space-y-1">
+                  <span>External port</span>
+                  <input inputMode="numeric" value={externalPort} maxLength={5}
+                    placeholder={hostPort ? String(hostPort) : "Auto"} aria-invalid={!validPort}
+                    onChange={(e) => { setHasDirtyFields(true); setExternalPort(e.target.value); }}
+                    className="block w-28 rounded-lg border border-border-default bg-surface-page px-3 py-2 font-mono text-text-primary" />
+                </label>
+                <button type="button" onClick={handleSave} disabled={isUpdating || !validHost || !validPort || !validAlias}
+                  className="rounded-lg bg-accent-primary px-4 py-2 font-medium text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50">
+                  {isUpdating ? "Saving…" : "Save"}
+                </button>
               </div>
-              <label className="flex items-center gap-2 text-xs text-text-secondary cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={srvRecordEnabled}
-                  onChange={(e) => setSrvRecordEnabled(e.target.checked)}
-                  className="h-4 w-4 rounded border-border-default text-accent-primary"
-                />
-                <span>Generate Minecraft SRV DNS Record Helper</span>
-              </label>
-              <button
-                type="button"
-                onClick={handleSave}
-                disabled={isUpdating}
-                className="px-4 py-2 rounded-lg bg-accent-primary hover:bg-accent-hover text-accent-contrast-text text-xs font-medium transition-colors disabled:opacity-50 shadow-xs"
-              >
-                {isUpdating ? "Applying..." : "Save & Enable Port Forwarding"}
-              </button>
+              {!validHost && <p role="alert">Enter an IPv4 address or domain without a port.</p>}
+              {!validPort && <p role="alert">Use a port from 1 to 65535.</p>}
+              <p>
+                {publicHost ? "Manual setup." : "Leave the address blank for UPnP, or enter a public IPv4 address or domain."}{" "}
+                {hostPort ? <>Forward TCP <strong>{externalPort || hostPort}</strong> on your router to the server host’s LAN IP, port <strong>{hostPort}</strong>.</>
+                  : "Start the server to allocate a host port."}
+              </p>
+              {!publicHost && (
+                <details>
+                  <summary className="cursor-pointer text-text-accent">DNS alias</summary>
+                  <input aria-label="DNS alias" value={forwardAlias} placeholder="play.example.com"
+                    aria-invalid={!validAlias} maxLength={253}
+                    onChange={(e) => { setHasDirtyFields(true); setForwardAlias(e.target.value); }}
+                    className="mt-2 w-full rounded-lg border border-border-default bg-surface-page px-3 py-2 font-mono text-text-primary" />
+                  {!validAlias && <p role="alert">Enter a subdomain such as play.example.com.</p>}
+                </details>
+              )}
+              {(isValidFQDN(publicHost) || (alias && validAlias)) && (
+                <label className="flex items-center gap-2">
+                  <input type="checkbox" checked={srvRecordEnabled}
+                    onChange={(e) => { setHasDirtyFields(true); setSrvRecordEnabled(e.target.checked); }} />
+                  SRV helper
+                </label>
+              )}
             </div>
           )}
 

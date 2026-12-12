@@ -425,7 +425,7 @@ describe("Multi-Tab Branch Isolation", () => {
     expect(screen.getByTestId("server-settings-tab-general")).toBeInTheDocument();
   });
 
-  it("ServerExposurePage displays branch Host Port Set, CGNAT warning, and SRV helper", async () => {
+  it("ServerExposurePage displays branch Host Port Set without a branch pill, CGNAT warning, and SRV helper", async () => {
     mockApi.getServerExposure.mockResolvedValue({
       server_id: "srv-1",
       branch_name: "feat-a",
@@ -460,7 +460,12 @@ describe("Multi-Tab Branch Isolation", () => {
       </QueryClientProvider>,
     );
 
-    expect(await screen.findByTestId("exposure-branch-badge")).toHaveTextContent("Branch: feat-a");
+    expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent("Error");
+    expect(screen.queryByTestId("exposure-branch-badge")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("server-status-pill")).not.toBeInTheDocument();
+    expect(screen.getByTestId("branch-exposure-port-set-banner")).toHaveTextContent(
+      "Isolated Exposure for Branch",
+    );
     expect(screen.getByTestId("branch-exposure-port-set-banner")).toHaveTextContent("Game 25665");
     expect(screen.getByTestId("server-cgnat-detected-banner")).toHaveTextContent("100.64.10.2");
     expect(screen.getByTestId("server-srv-record-helper")).toHaveTextContent("_minecraft._tcp.play.example.com");
