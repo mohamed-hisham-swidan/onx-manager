@@ -11,6 +11,7 @@ import { useDeploymentProfile } from "@/hooks/useDeploymentProfile";
 import { createAuthenticatedApi } from "@/services/api";
 import type { ConnectivityStatus } from "@/types";
 import type { OperationDetail } from "@/operations/types";
+import { operationFailureReason } from "@/operations/failureReason";
 import { getOperationKindLabel } from "@/operations/hooks/useServerActiveOperation";
 
 const OPERATION_LABELS: Record<string, string> = {
@@ -51,7 +52,7 @@ function formatOperationLabel(op: OperationDetail): string {
     .join(" ");
 }
 
-function getOperationSubtitle(op: OperationDetail): string {
+function getOperationSubtitle(op: OperationDetail): string | null {
   const serverName =
     typeof op.metadata?.server_name === "string" && op.metadata.server_name.trim()
       ? op.metadata.server_name.trim()
@@ -62,7 +63,7 @@ function getOperationSubtitle(op: OperationDetail): string {
       : null;
   const parts = [serverName, branch ? `branch ${branch}` : null].filter(Boolean);
   if (parts.length > 0) return parts.join(" · ");
-  if (op.error_message && op.error_message.trim()) return op.error_message.trim();
+  if (isFailedStatus(op.status)) return null;
   return op.status.replace(/_/g, " ").toLowerCase();
 }
 
@@ -351,7 +352,7 @@ export function TopBar() {
                   role="menu"
                   aria-label="Operation Inbox"
                   data-testid="operation-inbox-popover"
-                  className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-border-subtle bg-surface-card shadow-xl z-50 overflow-hidden"
+                  className="fixed inset-x-3 mt-2 rounded-xl border border-border-subtle bg-surface-card shadow-xl z-50 overflow-hidden sm:absolute sm:left-auto sm:right-0 sm:w-[28rem]"
                 >
                   <div className="flex items-center justify-between border-b border-border-subtle px-3.5 py-2.5">
                     <span className="text-xs font-semibold text-text-primary">
@@ -381,6 +382,8 @@ export function TopBar() {
                         {items.map((op) => {
                           const active = isActiveStatus(op.status);
                           const title = formatOperationLabel(op);
+                          const subtitle = getOperationSubtitle(op);
+                          const reason = isFailedStatus(op.status) ? operationFailureReason(op) : null;
                           const badge = active ? "bg-status-info-bg border-status-info-border text-status-info"
                             : op.status === "COMPLETED" ? "bg-status-success-bg border-status-success-border text-status-success"
                               : "bg-status-danger-bg border-status-danger-border text-status-danger";
@@ -392,7 +395,12 @@ export function TopBar() {
                                 }`}>
                                 <div className="min-w-0">
                                   <div className="truncate text-xs font-semibold text-text-primary">{title}</div>
-                                  <div className="truncate text-[11px] text-text-muted">{getOperationSubtitle(op)}</div>
+                                  {subtitle && <div className="truncate text-[11px] text-text-muted">{subtitle}</div>}
+                                  {reason && (
+                                    <div className="truncate text-xs text-text-secondary" title={reason}>
+                                      {reason}
+                                    </div>
+                                  )}
                                 </div>
                                 <span className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${badge}`}>
                                   {op.status === "COMPLETED" ? "Done" : op.status.replace(/_/g, " ").toLowerCase().replace(/^./, (c) => c.toUpperCase())}

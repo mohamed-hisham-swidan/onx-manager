@@ -211,11 +211,8 @@ export const LogsTabView: React.FC<LogsTabViewProps> = ({
       {isBlockedDragOver && (
         <div
           data-testid="logs-drop-blocked-notice"
-          className={`flex items-center gap-2 shrink-0 bg-status-warning-bg text-xs font-medium text-status-warning ${
-            embedded
-              ? "border-b border-status-warning-border px-3 py-2"
-              : "rounded-xl border border-status-warning-border px-4 py-2"
-          }`}
+          role="status"
+          className="notice-warning flex items-center gap-2 shrink-0"
         >
           <Icon name="lock" size={14} />
           <span>Logs &amp; Crashes is read-only — file upload is disabled here.</span>

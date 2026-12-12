@@ -102,10 +102,10 @@ const { useMarketplaceSearch, useMarketplaceSearchGlobal, usePluginsList, useMin
   const empty: SearchMock = { data: null, isLoading: false, isError: false, error: null, refetch: vi.fn() };
   return {
     useMarketplaceSearch: vi.fn<
-      (serverId: string, query: string, options?: { enabled?: boolean; projectType?: string; offset?: number; loader?: string; sort?: string; gameVersion?: string; compatibleOnly?: boolean }) => SearchMock
+      (serverId: string, query: string, options?: { enabled?: boolean; projectType?: string; offset?: number; loader?: string; sort?: string; gameVersion?: string; compatibleOnly?: boolean; branch?: string; facets?: { category?: string; serverSide?: string } }) => SearchMock
     >(() => empty),
     useMarketplaceSearchGlobal: vi.fn<
-      (query: string, options?: { enabled?: boolean; projectType?: string; offset?: number; loader?: string; sort?: string; gameVersion?: string }) => SearchMock
+      (query: string, options?: { enabled?: boolean; projectType?: string; offset?: number; loader?: string; sort?: string; gameVersion?: string; facets?: { category?: string; serverSide?: string } }) => SearchMock
     >(() => empty),
     usePluginsList: vi.fn(() => ({ data: undefined as unknown })),
     useMinecraftVersions: vi.fn(() => ({ data: undefined as string[] | undefined })),
@@ -419,6 +419,7 @@ describe("PluginMarketplacePage & InstallModal", () => {
       fireEvent.change(screen.getByRole("combobox", { name: /Sort results/i }), {
         target: { value: "downloads" },
       });
+      fireEvent.click(screen.getByRole("button", { name: "Filters" }));
       fireEvent.change(screen.getByRole("combobox", { name: /Filter by Minecraft version/i }), {
         target: { value: "1.21.1" },
       });
@@ -526,11 +527,13 @@ describe("PluginMarketplacePage & InstallModal", () => {
 
   it("includes 26.x and 1.21.11 MC versions by default and prefers live Mojang release list when loaded", () => {
     renderPage("/marketplace");
+    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
     expect(screen.getByRole("option", { name: "MC 26.3" })).toBeInTheDocument();
     expect(screen.getByRole("option", { name: "MC 1.21.11" })).toBeInTheDocument();
 
     useMinecraftVersions.mockReturnValue({ data: ["26.4", "26.3", "26.2", "1.21.11"] });
     renderPage("/marketplace");
+    fireEvent.click(screen.getAllByRole("button", { name: "Filters" })[1]);
     expect(screen.getAllByRole("option", { name: "MC 26.4" }).length).toBeGreaterThan(0);
 
     const mcSelects = screen.getAllByRole("combobox", { name: /Filter by Minecraft version/i });
@@ -590,6 +593,121 @@ describe("PluginMarketplacePage & InstallModal", () => {
     fireEvent.click(screen.getByTestId("project-card-essentialsx"));
     expect(mockNavigate).toHaveBeenCalledWith(
       "/servers/srv-1/plugins/marketplace/essentialsx?branch=dev",
+    );
+  });
+
+  it("selects category and server environment via Filters, sends facets to search, and removes each chip", () => {
+    useMarketplaceSearchGlobal.mockReturnValue({
+      data: { items: mockResults, total_hits: 1, offset: 0, limit: 20 },
+      isLoading: false,
+      isError: false,
+      error: null,
+    });
+    renderPage("/marketplace");
+    const lastFacets = () => useMarketplaceSearchGlobal.mock.lastCall?.[1]?.facets;
+
+    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
+    fireEvent.change(screen.getByLabelText("Category"), {
+      target: { value: "economy" },
+    });
+
+    expect(lastFacets()?.category).toBe("economy");
+    expect(lastFacets()?.serverSide).toBeUndefined();
+    expect(useMarketplaceSearchGlobal).toHaveBeenLastCalledWith(
+      "",
+      expect.objectContaining({
+        enabled: true,
+        projectType: "plugin",
+        offset: 0,
+        facets: { category: "economy", serverSide: undefined },
+      }),
+    );
+    const categoryChip = screen.getByTestId("category-filter-tag");
+    expect(categoryChip).toHaveTextContent("Economy");
+    expect(
+      screen.getByRole("button", { name: "Remove Economy filter" }),
+    ).toBe(categoryChip);
+
+    fireEvent.change(screen.getByLabelText("Server environment"), {
+      target: { value: "required" },
+    });
+
+    expect(lastFacets()?.category).toBe("economy");
+    expect(lastFacets()?.serverSide).toBe("required");
+    expect(screen.getByTestId("environment-filter-tag")).toHaveTextContent(
+      "Required on server",
+    );
+    expect(screen.getByRole("button", { name: /Filters 2/ })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove Economy filter" }));
+
+    expect(lastFacets()?.category).toBeUndefined();
+    expect(lastFacets()?.serverSide).toBe("required");
+    expect(screen.queryByTestId("category-filter-tag")).not.toBeInTheDocument();
+    expect(screen.getByTestId("environment-filter-tag")).toHaveTextContent(
+      "Required on server",
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Remove Required on server filter" }),
+    );
+
+    expect(lastFacets()).toBeUndefined();
+    expect(screen.queryByTestId("category-filter-tag")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("environment-filter-tag")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Clear filters" })).not.toBeInTheDocument();
+  });
+
+  it("passes category and environment facets to the server-scoped search and preserves scope when a chip is removed", () => {
+    useMarketplaceSearch.mockReturnValue({
+      data: mockSearchResults,
+      isLoading: false,
+      isError: false,
+      error: null,
+    });
+    renderPage("/marketplace?serverId=srv-1&category=magic&environment=optional");
+
+    expect(screen.getByText(/Browsing for Paper Server 1/)).toBeInTheDocument();
+    expect(useMarketplaceSearchGlobal).toHaveBeenLastCalledWith(
+      "",
+      expect.objectContaining({ enabled: false }),
+    );
+    expect(useMarketplaceSearch).toHaveBeenLastCalledWith(
+      "srv-1",
+      "",
+      expect.objectContaining({
+        enabled: true,
+        projectType: "plugin",
+        facets: { category: "magic", serverSide: "optional" },
+      }),
+    );
+    const scopedFacets = () => useMarketplaceSearch.mock.lastCall?.[2]?.facets;
+    expect(scopedFacets()?.category).toBe("magic");
+    expect(scopedFacets()?.serverSide).toBe("optional");
+    expect(screen.getByTestId("category-filter-tag")).toHaveTextContent("Magic");
+    expect(screen.getByTestId("environment-filter-tag")).toHaveTextContent(
+      "Optional on server",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove Magic filter" }));
+
+    expect(scopedFacets()?.category).toBeUndefined();
+    expect(scopedFacets()?.serverSide).toBe("optional");
+    expect(useMarketplaceSearch).toHaveBeenLastCalledWith(
+      "srv-1",
+      "",
+      expect.objectContaining({
+        enabled: true,
+        facets: { category: undefined, serverSide: "optional" },
+      }),
+    );
+    expect(useMarketplaceSearchGlobal).toHaveBeenLastCalledWith(
+      "",
+      expect.objectContaining({ enabled: false }),
+    );
+    expect(screen.queryByTestId("category-filter-tag")).not.toBeInTheDocument();
+    expect(screen.getByTestId("environment-filter-tag")).toHaveTextContent(
+      "Optional on server",
     );
   });
 });

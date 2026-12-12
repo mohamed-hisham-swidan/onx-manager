@@ -18,6 +18,7 @@ import type {
   LogoutResponse,
   PluginResponse,
   PluginProjectResponse,
+  MarketplaceFacets,
   PluginSearchResultsResponse,
   PluginVersionsResponse,
   RefreshResponse,
@@ -1143,6 +1144,7 @@ export function createApiClient(
       gameVersion?: string,
       compatibleOnly?: boolean,
       branch?: string,
+      facets?: MarketplaceFacets,
     ) =>
       request<PluginSearchResultsResponse>(`/api/v1/servers/${serverId}/plugins/marketplace/search`, {
         params: {
@@ -1153,6 +1155,8 @@ export function createApiClient(
           loader,
           sort: sort && sort !== "relevance" ? sort : undefined,
           game_version: gameVersion || undefined,
+          category: facets?.category,
+          server_side: facets?.serverSide,
           compatible_only: compatibleOnly ? "true" : undefined,
           branch: branch || undefined,
         },
@@ -1166,6 +1170,7 @@ export function createApiClient(
       loader?: string,
       sort?: string,
       gameVersion?: string,
+      facets?: MarketplaceFacets,
     ) =>
       request<PluginSearchResultsResponse>(`/api/v1/marketplace/search`, {
         params: {
@@ -1176,6 +1181,8 @@ export function createApiClient(
           loader,
           sort: sort && sort !== "relevance" ? sort : undefined,
           game_version: gameVersion || undefined,
+          category: facets?.category,
+          server_side: facets?.serverSide,
         },
       }),
     getMarketplaceProject: (projectId: string) =>

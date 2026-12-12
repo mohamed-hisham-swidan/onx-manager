@@ -343,7 +343,7 @@ Prefix `/api/v1/servers/{server_id}/plugins`.
 | Method | Path | Auth / Contract | Request body | Query params | Response | Notes |
 |---|---|---|---|---|---|---|
 | `GET` | `/api/v1/servers/{server_id}/plugins` | `server.{id}.plugins.view` | — | — | `200 list[PluginResponse]` | Reconciles on-disk `.jar` files before returning |
-| `GET` | `/api/v1/servers/{server_id}/plugins/marketplace/search` | `server.{id}.plugins` | — | `query`, `limit`, `offset`, `loader` | `200 PluginSearchResultsResponse` | Paginated Modrinth search `{items, total_hits, offset, limit}` |
+| `GET` | `/api/v1/servers/{server_id}/plugins/marketplace/search` | `server.{id}.plugins` | — | `query`, `limit`, `offset`, `project_type`, `loader`, `game_version`, `category`, `server_side`, `sort`, `compatible_only`, `branch` | `200 PluginSearchResultsResponse` | Paginated Modrinth search. Set `server_side` to `required` or `optional` to filter by server environment. |
 | `GET` | `/api/v1/servers/{server_id}/plugins/marketplace/projects/{project_id}/versions` | `server.{id}.plugins` | — | `limit`, `offset` | `200 PluginVersionsResponse` | Versions + best-version selection (`selected`, `notice`, `notice_kind`) |
 | `POST` | `/api/v1/servers/{server_id}/plugins/marketplace/install` | `server.{id}.plugins` | `InstallModrinthPluginRequest` | — | `201 InstallModrinthPluginResponse` | Downloads `.jar` (SHA-1/SHA-512 verified) |
 | `GET` | `/api/v1/servers/{server_id}/plugins/{plugin_id}` | `server.{id}.plugins.view` | — | — | `200 PluginResponse` | Single plugin detail |
@@ -371,7 +371,7 @@ Prefix `/api/v1/marketplace`. Global catalog routes with no `server_id` context.
 
 | Method | Path | Auth / Contract | Request body | Query params | Response | Notes |
 |---|---|---|---|---|---|---|
-| `GET` | `/api/v1/marketplace/search` | Contract: `plugin:manage`; runtime: `plugin:manage`, `admin:full`, or `server_admin` with server access and no `plugins` denial | — | `query`, `limit`, `offset`, `project_type`, `loader` | `200 PluginSearchResultsResponse` | Paginated Modrinth search `{items, total_hits, offset, limit}`. Use `project_type=modpack` for server-installable packs. |
+| `GET` | `/api/v1/marketplace/search` | Contract: `plugin:manage`; runtime: `plugin:manage`, `admin:full`, or `server_admin` with server access and no `plugins` denial | — | `query`, `limit`, `offset`, `project_type`, `loader`, `game_version`, `category`, `server_side`, `sort` | `200 PluginSearchResultsResponse` | Paginated Modrinth search `{items, total_hits, offset, limit}`. Use `project_type=modpack` for server-installable packs. Set `server_side` to `required` or `optional` to filter by server environment. |
 | `GET` | `/api/v1/marketplace/projects/{project_id}` | Contract: `plugin:manage`; runtime: same guard as search | — | — | `200 PluginProjectResponse` | Full project detail (`description`, `body`, `game_versions`, `loaders`, nullable URLs) |
 | `GET` | `/api/v1/marketplace/projects/{project_id}/versions` | Contract: `plugin:manage`; runtime: same guard as search | — | `limit` (default 20, max 50), `offset` (default 0) | `200 PluginVersionsResponse` | All versions (`selected` is always `null`; `total` = full count) |
 
@@ -677,7 +677,7 @@ Defined in `backend/app/api/v1/routers/exposure.py`.
 | Method | Path | Auth / Contract | Request body | Response | Notes |
 |---|---|---|---|---|---|
 | `GET` | `/api/v1/servers/{server_id}/versioning/refresh` | `server:version:read` | — | `200 dict` | Get refresh/pin status |
-| `POST` | `/api/v1/servers/{server_id}/versioning/refresh` | `server:version:commit` | `dict` (optional) | `200 dict` | Refresh live state from Git |
+| `POST` | `/api/v1/servers/{server_id}/versioning/refresh` | `server:version:commit` | `dict` (optional) | `200 dict` | Apply the reviewed files with `edit_selection`. Use `start_after_apply` to restart and `run_health_gate` to verify startup. With `background=true`, follow `operation_id` for the final outcome. |
 | `POST` | `/api/v1/servers/{server_id}/versioning/refresh/release-pins` | `server:version:commit` | — | `200 dict` | Release refresh recovery pins |
 | `POST` | `/api/v1/servers/{server_id}/versioning/rollback` | `server:version:commit` | `dict` | `200 dict` | Rollback to target commit/snapshot |
 | `POST` | `/api/v1/servers/{server_id}/versioning/upgrade/confirm` | `server:version:commit` | `dict` | `200 dict` | Confirm staged versioning upgrade |

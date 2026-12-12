@@ -1,7 +1,7 @@
 import { keepPreviousData, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
-import type { InstallModrinthPluginRequest } from "@/types";
+import type { InstallModrinthPluginRequest, MarketplaceFacets } from "@/types";
 
 function useApi() {
   return createAuthenticatedApi();
@@ -19,6 +19,7 @@ export function usePluginsList(serverId: string, branch?: string) {
 export const MARKETPLACE_PAGE_SIZE = 20;
 
 export interface MarketplaceSearchOptions {
+  facets?: MarketplaceFacets;
   enabled?: boolean;
   projectType?: string;
   offset?: number;
@@ -54,6 +55,7 @@ export function useMarketplaceSearch(
       gameVersion,
       compatibleOnly,
       branch,
+      options?.facets,
     ),
     queryFn: () =>
       api.searchMarketplace(
@@ -67,6 +69,7 @@ export function useMarketplaceSearch(
         gameVersion,
         compatibleOnly,
         branch,
+        options?.facets,
       ),
     enabled: (options?.enabled ?? true) && !!serverId,
     placeholderData: keepPreviousData,
@@ -91,6 +94,7 @@ export function useMarketplaceSearchGlobal(
       loader,
       sort ?? "relevance",
       gameVersion,
+      options?.facets,
     ),
     queryFn: () =>
       api.searchMarketplaceGlobal(
@@ -101,6 +105,7 @@ export function useMarketplaceSearchGlobal(
         loader,
         sort,
         gameVersion,
+        options?.facets,
       ),
     enabled: options?.enabled ?? true,
     placeholderData: keepPreviousData,

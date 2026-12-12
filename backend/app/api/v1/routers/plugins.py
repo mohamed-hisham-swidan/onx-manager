@@ -373,6 +373,8 @@ async def search_marketplace(
         default="relevance"
     ),
     game_version: str | None = Query(default=None, max_length=32),
+    category: str | None = Query(default=None, pattern="^[a-z0-9-]{1,50}$"),
+    server_side: Literal["required", "optional"] | None = None,
     compatible_only: bool = Query(default=False),
     branch: str | None = Query(default=None, max_length=128),
 ) -> PluginSearchResultsResponse:
@@ -428,6 +430,8 @@ async def search_marketplace(
             loader=effective_loader,
             sort=sort,
             game_version=effective_game_version,
+            category=category,
+            server_side=server_side,
         )
     except DownloadError as e:
         _translate_provider_download_error(e, not_found_msg="Marketplace search failed")

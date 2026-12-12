@@ -328,7 +328,7 @@ export function ServerExposureMethodSelector({
                     showSharedInstanceLabel
                   />
                 ) : (
-                  <div className="rounded-lg border border-status-warning-border bg-status-warning-bg/50 p-4 text-xs text-text-secondary space-y-1">
+                  <div role="status" className="notice-warning text-text-secondary space-y-1">
                     <div className="flex items-center gap-2 font-semibold text-status-warning">
                       <Icon name="lock" size={14} />
                       <span>Host Owner Authorization Required</span>

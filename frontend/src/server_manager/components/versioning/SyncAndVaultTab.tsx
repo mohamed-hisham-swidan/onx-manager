@@ -372,7 +372,7 @@ export function SyncAndVaultTab({
         {vaultError && (
           <div
             role="alert"
-            className="rounded-lg border border-status-danger-border bg-status-danger-bg p-2.5 text-xs text-status-danger"
+            className="notice-danger"
           >
             {vaultError}
           </div>

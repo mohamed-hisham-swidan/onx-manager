@@ -241,7 +241,7 @@ export function CreateCommitModal({
     >
       <div className="space-y-4">
         {isBranchProtected && isDirectCommitBlocked && (
-          <div className="flex items-start gap-2 rounded-lg border border-status-warning-border bg-status-warning-bg p-3 text-xs text-status-warning">
+          <div role="status" className="notice-warning flex items-start gap-2">
             <Icon name="alert" size={14} className="mt-0.5 shrink-0" />
             <span>
               Direct commits to{" "}
@@ -261,7 +261,7 @@ export function CreateCommitModal({
         )}
 
         {isDirectCommitBlocked && (
-          <div className="p-3 bg-status-warning-bg border border-status-warning/40 rounded-lg text-xs space-y-2">
+          <div role="status" className="notice-warning space-y-2">
             <div className="flex items-center gap-1.5 font-semibold text-status-warning">
               <Icon name="alert" size={14} />
               <span>Direct Commits Blocked by Protection Policy</span>
@@ -347,6 +347,8 @@ export interface DeployLiveModalProps {
   serverRunning?: boolean;
   initialBootCheck?: boolean;
   conflictMode?: boolean;
+  operationError?: string;
+  trackingOperation?: boolean;
   onRestoreConfirm?: (
     targetCommitSha: string,
     options: { restart: boolean; start: boolean },
@@ -369,6 +371,8 @@ export function DeployLiveModal({
   serverRunning = false,
   initialBootCheck = false,
   conflictMode = false,
+  operationError,
+  trackingOperation = false,
   onRestoreConfirm,
   onConfirm,
   onClose,
@@ -397,19 +401,9 @@ export function DeployLiveModal({
   }
 
   const displaySha = targetCommit?.id ?? mainHeadSha ?? null;
-  const unresolvedConflicts = (review.preview?.entries ?? []).filter(
-    (entry) => entry.action === "conflict" && !review.choices[entry.path],
-  );
-  const deployDisabledReason = !showPreview
-    ? null
-    : unresolvedConflicts.length > 0
-      ? `Resolve ${unresolvedConflicts.length} file conflict${unresolvedConflicts.length === 1 ? "" : "s"} above (or click 'Use merged files for all') to continue.`
-      : !review.preview && !review.error
-        ? "Checking changes before deploying…"
-        : null;
   const confirmDisabled = cleanRestore
     ? isPending
-    : isPending || !review.selection;
+    : isPending || !review.selection || !review.preview?.saved_sha;
 
   const handleConfirm = async () => {
     setError(null);
@@ -428,8 +422,7 @@ export function DeployLiveModal({
     let applyToLive = true;
     let startAfterApply = false;
     if (conflictMode) {
-      applyToLive = true;
-      startAfterApply = true;
+      startAfterApply = serverRunning || runHealthGate;
     } else if (serverRunning) {
       if (isRestore) {
         applyToLive = restartChecked;
@@ -454,11 +447,12 @@ export function DeployLiveModal({
 
   const confirmLabel = conflictMode
     ? serverRunning
-      ? "Resolve & Restart"
-      : "Resolve & Start"
+      ? "Apply & Restart"
+      : runHealthGate ? "Apply & Start" : "Apply Resolution"
     : isRestore
       ? "Restore"
       : "Sync";
+  const submitting = isPending && !trackingOperation;
   const pendingLabel = conflictMode
     ? "Resolving..."
     : isRestore
@@ -468,7 +462,8 @@ export function DeployLiveModal({
   return (
     <Modal
       open={isOpen}
-      onClose={isPending ? () => undefined : onClose}
+      onClose={onClose}
+      disableClose={submitting}
       title={
         conflictMode
           ? "Resolve conflicts"
@@ -477,28 +472,24 @@ export function DeployLiveModal({
             : "Sync main to Live Server"
       }
       description={
-        displaySha
-          ? `Target snapshot: ${displaySha.slice(0, 8)}${targetCommit?.message ? ` — ${targetCommit.message}` : ""}`
-          : "Exports main branch files safely onto your live server."
+        conflictMode
+          ? "Some live files differ from main. Choose which version to keep for each file."
+          : displaySha
+            ? `Target snapshot: ${displaySha.slice(0, 8)}${targetCommit?.message ? ` — ${targetCommit.message}` : ""}`
+            : "Exports main branch files safely onto your live server."
       }
-      size="lg"
-      closeOnBackdrop={!isPending}
-      closeOnEscape={!isPending}
+      size={conflictMode ? "xl" : "lg"}
+      ariaBusy={isPending}
       footer={
         <div className="space-y-2">
-          {deployDisabledReason && (
-            <p role="status" className="text-right text-xs text-status-warning">
-              {deployDisabledReason}
-            </p>
-          )}
           <div className="flex justify-end gap-2">
             <button
               type="button"
               onClick={onClose}
-              disabled={isPending}
+              disabled={submitting}
               className="rounded-lg border border-border-default bg-surface-page px-3.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover cursor-pointer disabled:opacity-50"
             >
-              Cancel
+              {trackingOperation ? "Continue in background" : "Cancel"}
             </button>
             <button
               type="button"
@@ -514,22 +505,21 @@ export function DeployLiveModal({
       }
     >
       <div className="space-y-4">
-        {error && (
-          <div
-            role="alert"
-            className="rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger"
-          >
-            {error}
+        {(error || operationError) && (
+          <div role="alert" className="notice-danger flex flex-wrap items-center justify-between gap-2">
+            {error || operationError}
+            {showPreview && !isPending && (
+              <button type="button" className="text-text-accent underline" onClick={review.reload}>Reload preview</button>
+            )}
           </div>
         )}
-
-        <p className="text-xs text-text-secondary">
-          {conflictMode
-            ? "Live files conflict with main. Choose which version to keep for each file."
-            : isRestore
+        {!conflictMode && (
+          <p className="text-xs text-text-secondary">
+            {isRestore
               ? "Restores the selected snapshot to main. Worlds and player data are preserved."
               : "Syncs merged changes from main to the live server with automatic backup protection. Worlds and player data are preserved."}
-        </p>
+          </p>
+        )}
 
         {!conflictMode &&
           (serverRunning ? (
@@ -568,6 +558,9 @@ export function DeployLiveModal({
           </label>
         ))}
 
+        {showPreview && (
+          <EditPreviewReview review={review} disabled={isPending} isRestore={isRestore} />
+        )}
         {!cleanRestore && (
         <label
           htmlFor="deploy-run-health-gate"
@@ -583,12 +576,11 @@ export function DeployLiveModal({
             disabled={isPending}
             className="h-3.5 w-3.5 rounded border-border-default accent-accent-primary cursor-pointer"
           />
-          <span className="text-xs font-medium text-text-primary">Boot check</span>
+          <span className="text-xs font-medium text-text-primary">
+            {conflictMode ? (serverRunning ? "Verify startup after restarting" : "Start the server and verify startup") : "Boot check"}
+            <span className="mt-0.5 block font-normal text-text-secondary">Restore the previous files if the server fails to start cleanly.</span>
+          </span>
         </label>
-        )}
-
-        {showPreview && (
-          <EditPreviewReview review={review} disabled={isPending} isRestore={isRestore} />
         )}
       </div>
     </Modal>
@@ -1193,7 +1185,7 @@ export function MergeBranchModal({
           </div>
 
           {completedLiveSyncReason && completedLiveSync === "pending" && (
-            <p className="rounded-lg border border-status-warning-border bg-status-warning-bg p-3 text-xs text-status-warning">
+            <p role="status" className="notice-warning">
               {completedLiveSyncReason}
             </p>
           )}
@@ -1201,14 +1193,14 @@ export function MergeBranchModal({
           {branchDeleteNotice && (
             <div
               role="status"
-              className="rounded-lg border border-status-warning-border bg-status-warning-bg p-3 text-xs text-status-warning"
+              className="notice-warning"
             >
               {branchDeleteNotice}
             </div>
           )}
 
           {warnings.length > 0 && (
-            <div className="rounded-lg border border-status-warning-border bg-status-warning-bg p-3 text-xs text-status-warning space-y-1">
+            <div role="status" className="notice-warning space-y-1">
               <div className="font-semibold">Merge Warnings</div>
               <ul className="list-disc pl-4 space-y-0.5 text-text-primary">
                 {warnings.map((w, i) => (
@@ -1478,7 +1470,7 @@ export function MergeBranchModal({
           {branchDeleteNotice && (
             <div
               role="status"
-              className="rounded-lg border border-status-warning-border bg-status-warning-bg p-3 text-xs text-status-warning"
+              className="notice-warning"
             >
               {branchDeleteNotice}
             </div>
@@ -1522,7 +1514,7 @@ export function MergeBranchModal({
           </div>
 
           {requiresForceForCustomProtected && (
-            <div className="rounded-lg border border-status-warning-border bg-status-warning-bg p-3 text-xs space-y-2">
+            <div role="status" className="notice-warning space-y-2">
               <label className="flex items-center gap-2 font-semibold text-status-warning cursor-pointer">
                 <input
                   type="checkbox"
@@ -1545,7 +1537,7 @@ export function MergeBranchModal({
           {conflicts.length > 0 && (
             <div
               role="alert"
-              className="rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs space-y-2"
+              className="notice-danger space-y-2"
             >
               <div className="font-semibold text-status-danger">
                 Merge Conflicts Detected ({conflicts.length})
@@ -1587,7 +1579,7 @@ export function MergeBranchModal({
           {findings.length > 0 && (
             <div
               role="alert"
-              className="rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs space-y-2"
+              className="notice-danger space-y-2"
             >
               <div className="font-semibold text-status-danger">
                 Secret Scan Blocked Merge ({findings.length} finding
@@ -1616,7 +1608,7 @@ export function MergeBranchModal({
             <div
               role="alert"
               data-testid="merge-dirty-worktree-panel"
-              className="rounded-lg border border-status-warning-border bg-status-warning-bg p-3.5 text-xs space-y-2.5"
+              className="notice-warning space-y-2.5"
             >
               <div className="flex items-start gap-2 font-semibold text-status-warning">
                 <Icon name="alert" size={15} className="mt-0.5 shrink-0" />
@@ -1698,7 +1690,8 @@ export function MergeBranchModal({
                   {confirmDiscardOpen && (
                     <div
                       data-testid="merge-discard-confirm-box"
-                      className="rounded-lg border border-status-danger-border bg-status-danger-bg p-2.5 space-y-2"
+                      role="alert"
+                      className="notice-danger space-y-2"
                     >
                       <p className="text-text-primary">
                         This permanently discards the uncommitted edits listed above on{" "}
@@ -1739,7 +1732,7 @@ export function MergeBranchModal({
           {error && (
             <div
               role="alert"
-              className="rounded-lg border border-status-danger-border bg-status-danger-bg p-2.5 text-xs text-status-danger"
+              className="notice-danger"
             >
               {error}
             </div>
@@ -1864,7 +1857,7 @@ export function ClassCVaultModal({
           <div
             role="alert"
             data-testid="vault-load-error"
-            className="flex items-center justify-between gap-3 rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-xs text-status-danger"
+            className="notice-danger flex items-center justify-between gap-3"
           >
             <span>
               Could not load vault data: {loadError}

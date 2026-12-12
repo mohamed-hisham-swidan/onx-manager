@@ -104,7 +104,7 @@ export function CreateTagModal({
       <div className="space-y-4">
         {/* Error Alert */}
         {error && (
-          <div role="alert" className="flex items-center gap-2 rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger">
+          <div role="alert" className="notice-danger flex items-center gap-2">
             <Icon name="alert" size={16} className="shrink-0" />
             <span className="flex-1">{error}</span>
           </div>

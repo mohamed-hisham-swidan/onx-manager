@@ -3013,24 +3013,7 @@ class LiveRefreshService:
             session_factory=repo_sf,
         )
 
-        if not request.run_health_gate:
-            health = HealthGateResult(passed=True, reason="Skipped by user")
-            if request.start_after_apply:
-                try:
-                    started = await run_thread_shielded(runtime.start)
-                except BaseException:
-                    await _restore_server_metadata_snapshot(
-                        repo_sf, segment, prev_server_metadata
-                    )
-                    raise
-                if not started:
-                    await _restore_server_metadata_snapshot(
-                        repo_sf, segment, prev_server_metadata
-                    )
-                    raise ConflictError(
-                        f"Server '{segment}' failed to start after applying changes"
-                    )
-        else:
+        if request.run_health_gate:
             journal = await self._transition(
                 journal.journal_id, guard=guard, token=token, phase="STARTING"
             )
@@ -3039,6 +3022,9 @@ class LiveRefreshService:
             mark_refresh_start = getattr(runtime, "mark_refresh_start", None)
             if callable(mark_refresh_start):
                 mark_refresh_start(self._now())
+
+        if request.run_health_gate or request.start_after_apply:
+            # The start guard must recognize our active swap even without a health check.
             prepare_start = getattr(runtime, "prepare_start", None)
             if callable(prepare_start):
                 prepare_start(journal.journal_id)
@@ -3050,6 +3036,10 @@ class LiveRefreshService:
             if not started:
                 await _restore_server_metadata_snapshot(repo_sf, segment, prev_server_metadata)
                 raise ConflictError(f"Server '{segment}' failed to start after the swap")
+
+        if not request.run_health_gate:
+            health = HealthGateResult(passed=True, reason="Skipped by user")
+        else:
             journal = await self._transition(
                 journal.journal_id, guard=guard, token=token, phase="VERIFYING_HEALTH"
             )

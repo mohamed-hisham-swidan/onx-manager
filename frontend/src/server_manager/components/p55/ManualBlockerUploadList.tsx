@@ -181,7 +181,7 @@ export function ManualBlockerUploadList({
       description="Files are matched automatically to the required downloads below."
       containerTestId={testId}
       overlayTestId={`${testId}-drop-overlay`}
-      className="rounded-xl border border-status-warning-border bg-status-warning-bg/40 p-4 space-y-3"
+      className="notice-warning space-y-2"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">

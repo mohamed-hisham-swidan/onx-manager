@@ -365,7 +365,7 @@ export function GitHubSyncPanel({
         <div
           role="alert"
           data-testid="github-reauth-banner"
-          className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger"
+          className="notice-danger flex flex-wrap items-start justify-between gap-3"
         >
           <div className="flex items-start gap-2">
             <Icon name="alert" size={14} className="mt-0.5 shrink-0" />
@@ -399,7 +399,7 @@ export function GitHubSyncPanel({
         <div
           role="alert"
           data-testid="github-nff-conflict-alert"
-          className="flex items-start justify-between gap-3 rounded-lg border border-status-warning-border bg-status-warning-bg p-3 text-xs text-status-warning"
+          className="notice-warning flex items-start justify-between gap-3"
         >
           <div className="flex items-start gap-2">
             <Icon name="alert" size={14} className="mt-0.5 shrink-0" />
@@ -432,7 +432,7 @@ export function GitHubSyncPanel({
         <div
           role="alert"
           data-testid="github-push-rejected-alert"
-          className="flex items-start justify-between gap-3 rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger"
+          className="notice-danger flex items-start justify-between gap-3"
         >
           <div className="flex items-start gap-2">
             <Icon name="alert" size={14} className="mt-0.5 shrink-0" />
@@ -488,7 +488,7 @@ export function GitHubSyncPanel({
         <div
           role="alert"
           data-testid="github-generic-error-alert"
-          className="flex items-start justify-between gap-3 rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger"
+          className="notice-danger flex items-start justify-between gap-3"
         >
           <div className="flex items-start gap-2">
             <Icon name="alert" size={14} className="mt-0.5 shrink-0" />

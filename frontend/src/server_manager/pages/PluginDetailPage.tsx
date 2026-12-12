@@ -1,7 +1,9 @@
 import { useMemo, useState } from "react";
 import { useParams, useLocation, Link } from "react-router-dom";
 import * as pluginHooks from "@/server_manager/hooks/usePlugins";
-import { useMarketplaceProject } from "@/server_manager/hooks/usePlugins";
+import { useMarketplaceProject, useProjectVersions } from "@/server_manager/hooks/usePlugins";
+import { useServersList } from "@/server_manager/hooks/useServers";
+import { getLoaderDisplay } from "@/server_manager/utils/compatibility";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { ApiError } from "@/services/api";
 import { Icon } from "@/components/ui/Icon";
@@ -41,6 +43,21 @@ function useSafePluginsList(serverId: string, branch?: string): PluginResponse[]
   return hook(serverId, branch)?.data;
 }
 
+function ServerCompatibility({ serverId, projectId, branch }: { serverId: string; projectId: string; branch?: string }) {
+  const server = useServersList().data?.find((item) => item.server_id === serverId);
+  const { data, isLoading, error } = useProjectVersions(serverId, projectId, { branch });
+  const target = branch && branch !== "main" ? `branch ${branch}` : server
+    ? `${getLoaderDisplay(server.server_type).label} ${server.minecraft_version}` : "this server";
+  const compatible = data?.selected && data.notice_kind !== "version_mismatch" && data.notice_kind !== "incompatible";
+  return (
+    <p role="status" className={`mt-2 inline-flex items-center gap-1.5 text-xs font-medium ${compatible ? "text-status-success" : "text-text-secondary"}`}>
+      <Icon name={compatible ? "check" : "info"} size={14} className="shrink-0" />
+      {isLoading ? "Checking compatibility…" : error ? "Could not check compatibility."
+        : compatible ? `Compatible with ${target}` : data?.notice || `No matching build for ${target}.`}
+    </p>
+  );
+}
+
 function DetailRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="flex items-start justify-between gap-4 py-2.5">
@@ -52,8 +69,8 @@ function DetailRow({ label, children }: { label: string; children: React.ReactNo
 
 function DetailSection({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <section className="p-5 sm:p-6">
-      <h3 className="mb-3 text-xs font-semibold uppercase tracking-wide text-text-muted">
+    <section className="p-4 sm:p-5">
+      <h3 className="mb-2 text-sm font-semibold text-text-primary">
         {title}
       </h3>
       <dl className="divide-y divide-border-subtle">{children}</dl>
@@ -188,9 +205,7 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
       ? "mod"
       : "plugin";
 
-  const containerClass = isInServerShell
-    ? "space-y-6"
-    : "mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8 py-6 space-y-6";
+  const containerClass = "mx-auto w-full max-w-[1440px] space-y-5";
 
   function buildPlatformHref(loader: string): string {
     const params = new URLSearchParams(location.search);
@@ -219,7 +234,7 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
   if (!projectId) {
     return (
       <div className={containerClass}>
-        <div className="rounded-xl border border-status-danger-border bg-status-danger-bg p-6 text-sm text-status-danger">
+        <div role="alert" className="notice-danger">
           No project ID specified.
         </div>
       </div>
@@ -336,7 +351,7 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
           Back to Marketplace
         </Link>
 
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+        <div className="flex flex-col gap-4 border-b border-border-subtle pb-5 sm:flex-row sm:items-start sm:justify-between">
           <div className="flex items-start gap-4 min-w-0">
             {project.icon_url ? (
               <img
@@ -351,9 +366,9 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
             )}
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="truncate text-2xl font-bold text-text-primary">
+                <h1 className="text-2xl font-semibold tracking-tight text-text-primary [overflow-wrap:anywhere]">
                   {project.title}
-                </h2>
+                </h1>
                 {effectiveTypes.map((type) => {
                   const isActiveShellRole = isInServerShell && type === effectiveSection;
                   return (
@@ -383,53 +398,32 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
               {project.description && (
                 <p
                   data-testid="hero-summary"
-                  className="mt-1.5 text-sm text-text-secondary leading-relaxed"
+                  className="mt-1.5 max-w-prose text-sm text-text-secondary leading-relaxed [overflow-wrap:anywhere]"
                 >
                   {project.description}
                 </p>
               )}
-              <p className="mt-1 text-xs text-text-muted">
-                By <span className="font-medium text-text-primary">{project.author}</span>
-              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-text-muted">
+                <span>By <span className="font-medium text-text-primary">{project.author}</span></span>
+                {project.wiki_url && <a className="hover:text-text-accent hover:underline" href={project.wiki_url} target="_blank" rel="noopener noreferrer">Wiki</a>}
+                {project.source_url && <a className="hover:text-text-accent hover:underline" href={project.source_url} target="_blank" rel="noopener noreferrer">Source Code</a>}
+                <a href={modrinthUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 hover:text-text-accent hover:underline">
+                  <Icon name="modrinth" size={13} />Modrinth
+                </a>
+              </div>
+              {effectiveServerId && !isModpack && (
+                <ServerCompatibility serverId={effectiveServerId} projectId={project.project_id} branch={effectiveBranch} />
+              )}
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            {project.wiki_url && (
-              <a
-                href={project.wiki_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-3 py-2 text-xs font-medium text-text-secondary shadow-2xs transition-colors hover:border-border-hover hover:bg-surface-hover hover:text-text-primary"
-              >
-                Wiki
-              </a>
-            )}
-            {project.source_url && (
-              <a
-                href={project.source_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-3 py-2 text-xs font-medium text-text-secondary shadow-2xs transition-colors hover:border-border-hover hover:bg-surface-hover hover:text-text-primary"
-              >
-                Source Code
-              </a>
-            )}
-            <a
-              href={modrinthUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-card px-3 py-2 text-xs font-medium text-text-secondary shadow-2xs transition-colors hover:border-border-hover hover:bg-surface-hover hover:text-text-primary"
-            >
-              <Icon name="modrinth" size={14} />
-              Modrinth
-            </a>
+          <div className="shrink-0">
             <button
               type="button"
               disabled={installDisabled && !isModpack}
               title={!isModpack ? installDisabledReason : undefined}
               onClick={() => openInstallModal()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-sm font-medium text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-accent-primary px-5 py-2.5 text-sm font-semibold text-accent-contrast-text transition-colors hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
               <Icon name="plus" size={16} />
               {isModpack ? "Create Server" : "Install"}
@@ -438,8 +432,8 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        <div className="lg:col-span-2 space-y-6 min-w-0">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_19rem]">
+        <div className="min-w-0 space-y-4">
           <DetailTabs activeTab={activeTab} onTabChange={setActiveTab} />
 
           {activeTab === "description" && (
@@ -447,7 +441,7 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
               id="detail-panel-description"
               role="tabpanel"
               aria-labelledby="detail-tab-description"
-              className="rounded-xl border border-border-subtle bg-surface-card p-6"
+              className="min-w-0 rounded-xl border border-border-subtle bg-surface-card p-4 sm:p-6 [&_p]:max-w-prose"
               data-testid="description-section"
             >
               {project.body ? (
@@ -489,7 +483,7 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
           )}
         </div>
 
-        <div className="space-y-6">
+        <div className="min-w-0 space-y-4 [overflow-wrap:anywhere]">
           <CompatibilityCard
             gameVersions={project.game_versions}
             loaders={project.loaders}

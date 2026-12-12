@@ -377,7 +377,7 @@ export function ServerExposurePage() {
           </p>
         )}
         {!!exposure?.game_security_warnings?.length && (
-          <aside className="flex flex-wrap items-center gap-2 text-xs text-text-secondary">
+          <aside role="status" className="notice-warning flex flex-wrap items-center gap-2">
             <Icon name="alert" size={14} className="text-status-warning" />
             {exposure.game_security_warnings.join(" ")}
             <a className="font-medium text-text-accent hover:underline"

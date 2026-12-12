@@ -863,7 +863,7 @@ export function ProvisioningProgress({
         <div
           data-testid="provisioning-failure-summary"
           role="alert"
-          className="rounded-xl border border-status-danger-border bg-status-danger-bg p-4 space-y-3"
+          className="notice-danger space-y-3"
         >
           <div className="flex items-start gap-2.5 text-status-danger">
             <Icon name="alert" size={16} className="mt-0.5 shrink-0" />

@@ -318,7 +318,7 @@ export function ServerDetailPage() {
 
   if (!serverId) {
     return (
-      <div className="rounded-xl border border-status-danger-border bg-status-danger-bg p-6 text-sm text-status-danger">
+      <div role="alert" className="notice-danger">
         No server ID specified.
       </div>
     );
@@ -429,13 +429,13 @@ export function ServerDetailPage() {
           <div
             data-testid="provisioning-failed-banner"
             role="alert"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-danger-border bg-status-danger-bg px-4 py-3 text-sm"
+            className="notice-danger flex flex-wrap items-center justify-between gap-3"
           >
-            <div className="flex items-start gap-2.5 min-w-0">
-              <Icon name="alert" size={18} className="mt-0.5 shrink-0 text-status-danger" />
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <Icon name="alert" size={15} className="shrink-0" />
               <div className="min-w-0">
-                <p className="font-semibold text-status-danger">Server Installation Failed</p>
-                <p className="text-xs text-text-secondary break-words">
+                <strong className="text-text-primary">Server Installation Failed</strong>{" "}
+                <p className="inline">
                   {server.provisioning_error ||
                     "The server installer did not finish cleanly. Retry provisioning to resume setup."}
                 </p>
@@ -477,7 +477,7 @@ export function ServerDetailPage() {
           <div
             data-testid="incomplete-install-banner"
             role="status"
-            className="flex items-center justify-between gap-3 rounded-xl border border-status-warning-border bg-status-warning-bg px-3.5 py-2.5 text-xs text-text-primary"
+            className="notice-warning flex items-center justify-between gap-3"
           >
             <div className="flex items-center gap-2 min-w-0">
               <Icon name="alert" size={14} className="shrink-0 text-status-warning" />

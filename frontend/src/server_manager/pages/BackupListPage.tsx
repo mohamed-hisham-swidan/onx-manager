@@ -1070,7 +1070,7 @@ export function BackupListPage() {
         onCancel={() => setRestoreTarget(null)}
       >
         {restoreTargetRunning && (
-          <div className="rounded-lg border border-status-warning-border bg-status-warning-bg/50 p-3 text-xs text-status-warning flex items-start gap-2">
+          <div role="status" className="notice-warning flex items-start gap-2">
             <Icon name="alert" size={14} className="shrink-0 mt-0.5" />
             <span>
               This server is currently running. Restoring now will queue the restore to apply automatically on the next server start or restart.

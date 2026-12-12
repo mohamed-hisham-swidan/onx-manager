@@ -19,7 +19,7 @@ export const OperationFailure: React.FC<OperationFailureProps> = ({
     <div
       role="alert"
       data-testid="operation-failure-card"
-      className="rounded-lg border border-status-danger-border bg-status-danger-bg p-4"
+      className="notice-danger"
     >
       <div className="flex items-start gap-3">
         <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-status-danger-bg text-status-danger">
@@ -43,7 +43,7 @@ export const OperationFailure: React.FC<OperationFailureProps> = ({
           </div>
           <p
             data-testid="failure-error-message"
-            className="mt-1 text-sm text-status-danger break-words"
+            className="mt-1 text-xs text-text-secondary break-words"
           >
             {errorMessage || "An unexpected error occurred during execution."}
           </p>

@@ -16,6 +16,7 @@ import type { OperationDetail } from "@/operations/types";
 import { useAuthPermissions } from "@/hooks/useAuthPermissions";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import type { EditSelection } from "@/server_manager/types/editPreview";
+import { ConflictResolutionModal } from "@/server_manager/components/versioning/ConflictResolutionModal";
 import { isLiveSyncConflictError } from "@/server_manager/utils/liveSync";
 import {
   invalidateVersioningScope,
@@ -811,17 +812,14 @@ function ServerVersioningPageInner() {
               Git &amp; Versioning
             </h1>
             {refreshState && (
-              <span
-                data-testid="live-deployment-pill"
-                className="inline-flex items-center gap-1.5 rounded-full border border-border-default bg-surface-card px-2.5 py-0.5 font-mono text-[11px] text-text-secondary"
-              >
+              <div data-testid="live-deployment-pill" className="text-xs text-text-secondary">
                 {liveCommitSha ? (
-                  <>
-                    <span className="h-1.5 w-1.5 rounded-full bg-status-success" />
-                    Live: {liveCommitSha.slice(0, 8)}
-                  </>
+                  <details>
+                    <summary className="cursor-pointer">Live snapshot</summary>
+                    <code>Live: {liveCommitSha.slice(0, 8)}</code>
+                  </details>
                 ) : "Not deployed"}
-              </span>
+              </div>
             )}
             {mainHeadSha && liveCommitSha && (
               <span
@@ -1004,7 +1002,7 @@ function ServerVersioningPageInner() {
       {(error || loadErrorMsg) && (
         <div
           role="alert"
-          className="rounded-xl bg-status-danger-bg border border-status-danger-border p-3.5 text-xs text-status-danger flex items-center justify-between gap-2"
+          className="notice-danger flex items-center justify-between gap-2"
         >
           <div className="flex items-center gap-2">
             <Icon name="alert" size={15} className="shrink-0" />
@@ -1052,7 +1050,7 @@ function ServerVersioningPageInner() {
         <div
           role="alert"
           data-testid="uncommitted-changes-warning"
-          className="flex items-start justify-between gap-3 rounded-xl border border-status-warning-border bg-status-warning-bg p-3 text-xs text-status-warning"
+          className="notice-warning flex items-start justify-between gap-3"
         >
           <div className="flex items-start gap-2">
             <Icon name="alert" size={14} className="mt-0.5 shrink-0" />
@@ -1061,8 +1059,7 @@ function ServerVersioningPageInner() {
               <code className="font-mono font-semibold">
                 {uncommittedWarning.branchName}
               </code>{" "}
-              were not included. The sandbox is running the last committed snapshot (
-              {uncommittedWarning.commitSha.slice(0, 8)}).
+              were not included. The sandbox is running the last committed snapshot.
             </span>
           </div>
           <button
@@ -1150,7 +1147,10 @@ function ServerVersioningPageInner() {
             (serverDetail?.status ?? "").toLowerCase(),
           )}
           onRestartMain={() => void handleUnifiedRestart()}
-          onResolveLiveConflict={() => { setLiveConflictWasRestart(false); setLiveConflictOpen(true); }}
+          onResolveLiveConflict={() => {
+            setLiveConflictWasRestart(["running", "starting", "online"].includes((serverDetail?.status ?? "").toLowerCase()));
+            setLiveConflictOpen(true);
+          }}
           onNewBranch={() => {
             setNewBranchSourceCommit(null);
             setIsNewBranchOpen(true);
@@ -1584,17 +1584,13 @@ function ServerVersioningPageInner() {
         }}
       />
 
-      <DeployLiveModal
-        serverId={serverId}
-        isOpen={liveConflictOpen}
-        targetCommit={null}
-        mainHeadSha={mainBranchObj?.head_commit_id}
-        isPending={mutations.refreshServer.isPending}
-        serverRunning={liveConflictWasRestart}
-        conflictMode
-        onConfirm={handleDeployOrRestore}
-        onClose={() => setLiveConflictOpen(false)}
-      />
+      {liveConflictOpen && canEdit && (
+        <ConflictResolutionModal
+          serverId={serverId}
+          serverRunning={liveConflictWasRestart}
+          onClose={() => setLiveConflictOpen(false)}
+        />
+      )}
 
       <MergeBranchModal
         isOpen={isMergeBranchOpen}

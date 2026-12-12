@@ -793,7 +793,7 @@ describe("VersioningModals accessibility and migration contracts", () => {
 
       const deployBtn = await screen.findByRole("button", { name: "Sync" });
       await waitFor(() => expect(deployBtn).toBeDisabled());
-      expect(screen.getByText(/Resolve 1 file conflict above/)).toBeInTheDocument();
+      expect(screen.getByText("0 of 1 resolved")).toBeInTheDocument();
 
       const details = dialog.querySelector("details");
       expect(details).not.toBeNull();
@@ -803,7 +803,8 @@ describe("VersioningModals accessibility and migration contracts", () => {
       expect(within(details as HTMLElement).getByText(/bukkit\.yml/)).toBeInTheDocument();
       expect(within(dialog).getByText(/plugins\/new\.jar/)).toBeInTheDocument();
 
-      await user.click(screen.getByRole("button", { name: "Use merged files for all" }));
+      await user.click(screen.getByRole("button", { name: "Use All Branch" }));
+      expect(screen.getByText("1 of 1 resolved")).toBeInTheDocument();
       await waitFor(() => expect(deployBtn).not.toBeDisabled());
       await user.click(deployBtn);
       expect(onConfirm).toHaveBeenCalledWith(

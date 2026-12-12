@@ -55,13 +55,12 @@ export function AddonBranchBanner({
       {isMainProtected && (
         <div
           data-testid={testIds.protected}
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning-border bg-status-warning-bg px-4 py-3 text-xs text-text-primary"
+          role="status"
+          className="notice-warning flex flex-wrap items-center justify-between gap-3"
         >
-          <div className="space-y-0.5">
-            <p className="font-semibold text-status-warning">
-              Branch &ldquo;main&rdquo; is protected
-            </p>
-            <p className="text-text-secondary">{protectedDescription}</p>
+          <div className="min-w-0 flex-1">
+            <strong className="text-text-primary">Branch &ldquo;main&rdquo; is protected</strong>{" "}
+            {protectedDescription}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {firstWorkingBranch && (

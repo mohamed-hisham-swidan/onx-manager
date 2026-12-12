@@ -30,7 +30,7 @@ const primaryButtonClass =
 const dangerButtonClass =
   "inline-flex items-center gap-1.5 rounded-lg border border-status-danger-border bg-status-danger-bg px-3.5 py-1.5 text-xs font-semibold text-status-danger hover:bg-status-danger/10 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed";
 const errorAlertClass =
-  "rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger";
+  "notice-danger";
 const badgeClass =
   "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold";
 
@@ -234,7 +234,7 @@ function OneTimeWebhookSecretPanel({
       <div
         role="status"
         data-testid="one-time-webhook-secret-banner"
-        className="space-y-3 rounded-lg border border-status-warning-border bg-status-warning-bg p-4 text-xs text-status-warning"
+        className="notice-warning space-y-3"
       >
         <div className="flex items-start gap-2">
           <Icon name="alert" size={16} className="mt-0.5 shrink-0" />
@@ -1488,7 +1488,7 @@ function GitHubWebhookDeliveriesBody({
               </div>
 
               {delivery.error_message && (
-                <p className="rounded border border-status-danger-border bg-status-danger-bg p-2 text-[11px] text-status-danger">
+                <p role="alert" className="notice-danger text-[11px]">
                   {delivery.error_message}
                 </p>
               )}

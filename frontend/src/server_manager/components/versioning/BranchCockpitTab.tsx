@@ -172,11 +172,6 @@ export function BranchCockpitTab({
                     Protected
                   </span>
                 )}
-                {mainHeadSha && (
-                  <span className="rounded-md border border-border-default bg-surface-page px-2 py-0.5 font-mono text-[11px] text-text-secondary">
-                    HEAD {mainHeadSha.slice(0, 8)}
-                  </span>
-                )}
                 {mainBranch.server_type && (
                   <LoaderBadge loader={mainBranch.server_type} />
                 )}
@@ -204,10 +199,13 @@ export function BranchCockpitTab({
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-muted">
-                {liveSha ? (
-                  <span>Live: <code className="font-mono text-text-primary">{liveSha.slice(0, 8)}</code></span>
-                ) : (
-                  <span>Not deployed</span>
+                {!liveSha && <span>Not deployed</span>}
+                {(liveSha || mainHeadSha) && (
+                  <details>
+                    <summary className="cursor-pointer">Snapshot details</summary>
+                    {liveSha && <code className="block">Live: {liveSha.slice(0, 8)}</code>}
+                    {mainHeadSha && <code className="block">Main: {mainHeadSha.slice(0, 8)}</code>}
+                  </details>
                 )}
                 {syncState === "sync" && (
                   <span className="font-medium text-status-warning">Pending changes on main.</span>
@@ -422,11 +420,6 @@ export function BranchCockpitTab({
                             ? capitalize(runtimeStatus)
                             : "No Container"}
                         </span>
-                        {branch.head_commit_id && (
-                          <span className="rounded-md border border-border-default bg-surface-page px-2 py-0.5 font-mono text-[11px] text-text-secondary">
-                            HEAD {branch.head_commit_id.slice(0, 8)}
-                          </span>
-                        )}
                         {branch.server_type && (
                           <LoaderBadge loader={branch.server_type} />
                         )}
@@ -490,10 +483,12 @@ export function BranchCockpitTab({
 
                       {/* Sandbox Ports & Commit Strip */}
                       <div className="flex flex-wrap items-center gap-2 text-[11px] text-text-muted">
-                        {activeCommitSha && (
-                          <span className="font-mono text-text-secondary">
-                            Serving {activeCommitSha.slice(0, 8)}
-                          </span>
+                        {(branch.head_commit_id || activeCommitSha) && (
+                          <details>
+                            <summary className="cursor-pointer">Snapshot details</summary>
+                            {branch.head_commit_id && <code className="block">Branch: {branch.head_commit_id.slice(0, 8)}</code>}
+                            {activeCommitSha && <code className="block">Running: {activeCommitSha.slice(0, 8)}</code>}
+                          </details>
                         )}
                         {isActive && (
                           <span>
@@ -817,9 +812,10 @@ export function BranchCockpitTab({
                       Archived
                     </span>
                     {branch.head_commit_id && (
-                      <span className="font-mono text-text-muted">
-                        {branch.head_commit_id.slice(0, 8)}
-                      </span>
+                      <details className="text-text-muted">
+                        <summary className="cursor-pointer">Snapshot details</summary>
+                        <code>{branch.head_commit_id.slice(0, 8)}</code>
+                      </details>
                     )}
                     {branch.created_at && (
                       <span className="text-text-muted">

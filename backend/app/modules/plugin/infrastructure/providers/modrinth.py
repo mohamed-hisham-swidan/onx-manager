@@ -174,6 +174,8 @@ class ModrinthProvider(PluginCatalogProvider):
         loader: str | None = None,
         sort: str = "relevance",
         game_version: str | None = None,
+        category: str | None = None,
+        server_side: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> PluginSearchPage:
@@ -217,7 +219,11 @@ class ModrinthProvider(PluginCatalogProvider):
             )
 
         facet_groups = [facet_type, facet_loaders]
-        if target_type in ("mod", "modpack"):
+        if category and re.fullmatch(r"[a-z0-9-]{1,50}", category):
+            facet_groups.append(f'["categories:{category}"]')
+        if server_side in ("required", "optional"):
+            facet_groups.append(f'["server_side:{server_side}"]')
+        elif target_type in ("mod", "modpack"):
             facet_groups.append('["server_side:required","server_side:optional"]')
         gv_token = (game_version or "").strip()
         if gv_token and _GAME_VERSION_RE.fullmatch(gv_token):

@@ -101,7 +101,8 @@ export function TargetContextBanner({
       {isServerRunning && !isAdvancedBranch && (
         <p
           data-testid="target-context-running-notice"
-          className="flex items-center gap-2 rounded-lg border border-status-warning-border bg-status-warning-bg/50 px-3 py-2 text-xs text-text-secondary"
+          role="status"
+          className="notice-warning flex items-center gap-2 text-text-secondary"
         >
           <Icon name="info" size={14} className="shrink-0 text-status-warning" />
           <span>
@@ -113,7 +114,8 @@ export function TargetContextBanner({
       {(showMainBlocker || isWorktreeLocked) && (
         <div
           data-testid="target-context-blocker"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-status-warning-border bg-status-warning-bg/60 px-3.5 py-2.5 text-xs"
+          role="status"
+          className="notice-warning flex flex-wrap items-center justify-between gap-2"
         >
           <div className="flex items-center gap-2 min-w-0 text-text-primary">
             <Icon name="alert" size={15} className="shrink-0 text-status-warning" />

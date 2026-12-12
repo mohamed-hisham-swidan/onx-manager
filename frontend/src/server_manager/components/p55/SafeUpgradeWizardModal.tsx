@@ -2576,7 +2576,8 @@ function SafeUpgradeWizardModalInner({
           {needsResolution && (
             <div
               data-testid="upgrade-conflict-picker"
-              className="rounded-xl border border-status-warning-border bg-status-warning-bg/40 p-4 space-y-3"
+              role="status"
+              className="notice-warning space-y-3"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -3202,7 +3203,8 @@ function SafeUpgradeWizardModalInner({
           ) : (
             <div
               data-testid="upgrade-auto-rollback-alert"
-              className="rounded-xl border border-status-danger-border bg-status-danger-bg p-4 space-y-3"
+              role="alert"
+              className="notice-danger space-y-3"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-status-danger">

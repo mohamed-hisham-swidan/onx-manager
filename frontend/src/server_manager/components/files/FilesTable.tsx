@@ -150,7 +150,8 @@ export const FilesTable: React.FC<FilesTableProps> = ({
       {!isDraggingOver && isBlockedDragOver && dropBlockedReason && (
         <div
           data-testid="files-drop-blocked-notice"
-          className="pointer-events-none flex items-center justify-center gap-2 border-b border-status-warning-border bg-status-warning-bg px-4 py-2 text-xs font-medium text-status-warning"
+          role="status"
+          className="notice-warning pointer-events-none flex items-center gap-2"
         >
           <Icon name="lock" size={14} />
           <span>{dropBlockedReason}</span>

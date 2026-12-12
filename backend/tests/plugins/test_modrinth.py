@@ -253,6 +253,17 @@ class TestModrinthProvider:
         assert ["categories:paper", "categories:spigot", "categories:bukkit"] in facets
         assert ["versions:1.21.1"] in facets
 
+        await provider.search("shop", loader="paper", category="economy", server_side="required")
+        facets = json.loads(captured_params["facets"])
+        assert ["categories:economy"] in facets
+        assert ["categories:paper", "categories:spigot", "categories:bukkit"] in facets
+        assert ["server_side:required"] in facets
+        assert ["server_side:required", "server_side:optional"] not in facets
+
+        await provider.search("shop", category='economy"],["evil', server_side="unsupported")
+        assert "evil" not in captured_params["facets"]
+        assert "server_side:unsupported" not in captured_params["facets"]
+
         await provider.search(
             "worldedit", loader='"categories:paper"],["evil', game_version='1.21"]'
         )

@@ -132,7 +132,7 @@ function CreateBackupModalForm({
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
       {hasNoServers && (
-        <div className="rounded-lg border border-status-warning-border bg-status-warning-bg/60 p-3 text-xs text-status-warning flex items-center gap-2">
+        <div role="status" className="notice-warning flex items-center gap-2">
           <Icon name="alert" size={14} className="shrink-0" />
           <span>No servers available. Create a server before starting a backup.</span>
         </div>
@@ -313,7 +313,7 @@ function CreateBackupModalForm({
       )}
 
       {error && (
-        <p role="alert" className="rounded-lg border border-status-danger-border bg-status-danger-bg/60 px-3 py-2 text-xs text-status-danger">
+        <p role="alert" className="notice-danger">
           {error}
         </p>
       )}

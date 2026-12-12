@@ -377,7 +377,7 @@ export function ServerActivityPage() {
 
       {/* Error alert */}
       {error && (
-        <div className="p-4 rounded-xl bg-status-danger-bg border border-status-danger-border text-status-danger flex items-center justify-between">
+        <div role="alert" className="notice-danger flex items-center justify-between">
           <div className="flex items-center gap-2 text-sm">
             <Icon name="alert" size={16} />
             <span>{error}</span>

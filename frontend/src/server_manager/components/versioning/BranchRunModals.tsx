@@ -282,7 +282,7 @@ function StartBranchRunBody({
       {error && (
         <div
           role="alert"
-          className="rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger"
+          className="notice-danger"
         >
           {error}
         </div>
@@ -631,7 +631,7 @@ function StopBranchRunBody({
       {error && (
         <div
           role="alert"
-          className="rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger"
+          className="notice-danger"
         >
           {error}
         </div>
@@ -910,7 +910,7 @@ function BranchPortSetBody({
       {error && (
         <div
           role="alert"
-          className="rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger"
+          className="notice-danger"
         >
           {error}
         </div>
@@ -1278,7 +1278,7 @@ function DataTemplatesBody({
       {error && (
         <div
           role="alert"
-          className="rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger"
+          className="notice-danger"
         >
           {error}
         </div>
@@ -1697,7 +1697,7 @@ function BranchConsoleActivityBody({
       {error && (
         <div
           role="alert"
-          className="rounded-lg border border-status-danger-border bg-status-danger-bg p-3 text-xs text-status-danger"
+          className="notice-danger"
         >
           {error}
         </div>

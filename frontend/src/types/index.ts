@@ -131,6 +131,11 @@ export interface PluginSearchResultResponse {
   color: number | null;
 }
 
+export interface MarketplaceFacets {
+  category?: string;
+  serverSide?: "required" | "optional";
+}
+
 export interface PluginSearchResultsResponse {
   items: PluginSearchResultResponse[];
   total_hits: number;

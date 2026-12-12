@@ -7,12 +7,10 @@ import { queryKeys } from "@/services/queryClient";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import {
   useVersioningBranches,
-  useVersioningMutations,
   useVersioningRefreshState,
 } from "@/server_manager/hooks/useVersioning";
-import type { EditSelection } from "@/server_manager/types/editPreview";
 import { isLiveSyncConflictError, resolveMainSyncState } from "@/server_manager/utils/liveSync";
-import { DeployLiveModal } from "./VersioningModals";
+import { ConflictResolutionModal } from "./ConflictResolutionModal";
 
 export interface LiveSyncBannerProps {
   serverId: string;
@@ -31,7 +29,6 @@ export function LiveSyncBanner({ serverId, serverRunning = false }: LiveSyncBann
 
   const branchesQuery = useVersioningBranches(serverId, enabled);
   const refreshStateQuery = useVersioningRefreshState(serverId, enabled);
-  const mutations = useVersioningMutations(serverId);
 
   const restartMutation = useMutation({
     mutationFn: (id: string) => createAuthenticatedApi().restartServer(id),
@@ -62,34 +59,11 @@ export function LiveSyncBanner({ serverId, serverRunning = false }: LiveSyncBann
     liveCommitSha,
   );
 
-  if (!enabled || !syncState || syncState === "current") {
+  if (!enabled || (!conflictOpen && (!syncState || syncState === "current"))) {
     return null;
   }
 
   const canEdit = canVersioning(serverId);
-
-  const handleResolve = async (
-    selection: EditSelection,
-    targetCommitSha: string,
-    runHealthGate: boolean,
-    options?: { applyToLive: boolean; startAfterApply: boolean },
-  ) => {
-    await mutations.refreshServer.mutateAsync({
-      edit_selection: selection,
-      background: true,
-      run_health_gate: runHealthGate,
-      target_main_sha: targetCommitSha,
-      ...(options && !options.applyToLive ? { apply_to_live: false } : {}),
-      ...(options?.startAfterApply ? { start_after_apply: true } : {}),
-    });
-    setConflictOpen(false);
-    void queryClient.invalidateQueries({
-      queryKey: queryKeys.versioning.refresh(serverId),
-    });
-    void queryClient.invalidateQueries({
-      queryKey: queryKeys.versioning.branches(serverId),
-    });
-  };
 
   const bannerText =
     syncState === "sync"
@@ -104,10 +78,10 @@ export function LiveSyncBanner({ serverId, serverRunning = false }: LiveSyncBann
 
   return (
     <>
-      <div
+      {syncState && syncState !== "current" && <div
         role="status"
         data-testid="live-sync-banner"
-        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning-border bg-status-warning-bg px-4 py-2.5 text-xs"
+        className="notice-warning flex flex-wrap items-center justify-between gap-3"
       >
         <div className="flex items-center gap-2 text-text-primary">
           <Icon name="alert" size={15} className="text-status-warning shrink-0" />
@@ -137,19 +111,15 @@ export function LiveSyncBanner({ serverId, serverRunning = false }: LiveSyncBann
             Resolve
           </button>
         )}
-      </div>
+      </div>}
 
-      <DeployLiveModal
-        serverId={serverId}
-        isOpen={conflictOpen}
-        targetCommit={null}
-        mainHeadSha={mainHeadSha}
-        isPending={mutations.refreshServer.isPending}
-        serverRunning={serverRunning}
-        conflictMode
-        onConfirm={handleResolve}
-        onClose={() => setConflictOpen(false)}
-      />
+      {conflictOpen && canEdit && (
+        <ConflictResolutionModal
+          serverId={serverId}
+          serverRunning={serverRunning}
+          onClose={() => setConflictOpen(false)}
+        />
+      )}
     </>
   );
 }

@@ -109,7 +109,7 @@ export function UpgradesModeTab({
         <div
           data-testid="change-version-blocked-notice"
           role="status"
-          className="flex items-start gap-3 rounded-xl border border-status-warning-border bg-status-warning-bg p-4 shadow-xs"
+          className="notice-warning flex items-start gap-3"
         >
           <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-surface-card text-status-warning border border-status-warning-border">
             <Icon name="alert" size={18} />

@@ -28,9 +28,13 @@ export function CompatibilityCard({
     () => groupReleaseVersions(gameVersions),
     [gameVersions],
   );
+  const versions = releasePills.length ? releasePills : snapshots;
+  const [showVersions, setShowVersions] = useState(false);
+  const [showPlatforms, setShowPlatforms] = useState(false);
+  const disclosure = "text-xs font-medium text-text-accent hover:underline cursor-pointer";
   const envs = environmentLabels(clientSide, serverSide);
   const platformPillClasses =
-    "inline-flex items-center gap-1.5 rounded-md border border-border-subtle bg-surface-muted px-2.5 py-1 text-xs font-medium text-text-primary transition-colors";
+    "inline-flex items-center gap-1.5 rounded-md py-0.5 text-xs font-medium text-text-secondary transition-colors";
 
   function renderPlatformPill(loader: string) {
     const { label, icon } = getLoaderDisplay(loader);
@@ -57,7 +61,7 @@ export function CompatibilityCard({
 
   return (
     <div
-      className="rounded-xl border border-border-subtle bg-surface-card p-5 sm:p-6 shadow-xs space-y-5"
+      className="rounded-xl border border-border-subtle bg-surface-card p-4 sm:p-5 space-y-4"
       data-testid="compatibility-card"
     >
       <h3 className="text-base font-semibold text-text-primary">
@@ -67,11 +71,11 @@ export function CompatibilityCard({
       {/* Minecraft: Java Edition */}
       {gameVersions.length > 0 && (
         <div className="space-y-2">
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-text-muted">
+          <h4 className="text-xs font-medium text-text-muted">
             Minecraft: Java Edition
           </h4>
           <div className="flex flex-wrap gap-1.5" data-testid="game-versions-pills">
-            {(releasePills.length > 0 ? releasePills : snapshots).map((gv) => (
+            {(showVersions ? versions : versions.slice(0, 6)).map((gv) => (
               <span
                 key={gv}
                 className="rounded-md bg-surface-muted px-2 py-0.5 text-xs font-medium text-text-secondary"
@@ -79,6 +83,11 @@ export function CompatibilityCard({
                 {gv}
               </span>
             ))}
+            {versions.length > 6 && (
+              <button type="button" aria-expanded={showVersions} className={disclosure} onClick={() => setShowVersions(!showVersions)}>
+                {showVersions ? "Show fewer versions" : "Show all versions"}
+              </button>
+            )}
             {releasePills.length > 0 &&
               showSnapshots &&
               snapshots.map((snap) => (
@@ -106,19 +115,24 @@ export function CompatibilityCard({
       {/* Platforms */}
       {loaders.length > 0 && (
         <div className="space-y-2">
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-text-muted">
+          <h4 className="text-xs font-medium text-text-muted">
             Platforms
           </h4>
-          <div className="flex flex-wrap gap-1.5" data-testid="platforms-pills">
-            {loaders.map(renderPlatformPill)}
+          <div className="grid grid-cols-2 gap-1.5" data-testid="platforms-pills">
+            {(showPlatforms ? loaders : loaders.slice(0, 6)).map(renderPlatformPill)}
           </div>
+          {loaders.length > 6 && (
+            <button type="button" className={disclosure} aria-expanded={showPlatforms} onClick={() => setShowPlatforms(!showPlatforms)}>
+              {showPlatforms ? "Show fewer platforms" : "Show all platforms"}
+            </button>
+          )}
         </div>
       )}
 
       {/* Supported environments */}
       {envs.length > 0 && (
         <div className="space-y-2" data-testid="supported-environments-section">
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-text-muted">
+          <h4 className="text-xs font-medium text-text-muted">
             Supported environments
           </h4>
           <div className="flex flex-wrap gap-1.5">

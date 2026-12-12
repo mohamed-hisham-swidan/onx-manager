@@ -213,7 +213,7 @@ export function ServerSettingsPage() {
 
   if (error || !server || !form || !baseline) {
     return (
-      <div className="rounded-xl border border-status-danger-border bg-status-danger-bg p-6">
+      <div role="alert" className="notice-danger">
         <p className="text-sm text-status-danger">
           {error instanceof Error
             ? error.message
@@ -442,7 +442,7 @@ export function ServerSettingsPage() {
         <div
           data-testid="worktree-locked-banner"
           role="status"
-          className="flex items-center gap-2 rounded-xl border border-status-warning-border bg-status-warning-bg px-4 py-2.5 text-xs font-medium text-status-warning"
+          className="notice-warning flex items-center gap-2 font-medium"
         >
           <Icon name="lock" size={14} className="shrink-0" />
           <span>

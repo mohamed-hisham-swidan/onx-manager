@@ -261,4 +261,58 @@ describe("TopBar", () => {
     });
     expect(switchConnection).toHaveBeenCalledTimes(1);
   });
+
+  it("shows Disk full failure reason separately when failed operation metadata names server and branch", () => {
+    setAuth();
+    useOperationStore.setState({
+      operations: {
+        "op-disk-full": {
+          id: "op-disk-full",
+          type: "SERVER_UPGRADE",
+          target_type: "server",
+          target_id: "srv-1",
+          actor_id: null,
+          status: "FAILED",
+          idempotency_key: null,
+          current_step_id: "STAGE_FILES",
+          last_event_seq: 7,
+          failure_code: "DISK_FULL",
+          error_message: "Disk full",
+          cancellation_requested: false,
+          timeout_seconds: 600,
+          created_at: "2026-12-12T17:35:56Z",
+          started_at: "2026-12-12T17:35:56Z",
+          finished_at: "2026-12-12T17:36:56Z",
+          elapsed_ms: 60000,
+          steps: [],
+          metadata: {
+            kind: "live_refresh",
+            server_name: "Survival",
+            branch: "main",
+          },
+        },
+      },
+    });
+    renderTopBar();
+
+    const opBtn = screen.getByLabelText("Background Operations");
+    expect(opBtn).toHaveTextContent("Failed (1)");
+    fireEvent.click(opBtn);
+
+    const popover = screen.getByTestId("operation-inbox-popover");
+    const menuItem = screen.getByRole("menuitem", { name: /^Syncing main/ });
+    expect(menuItem).toHaveTextContent("Syncing main");
+    expect(screen.queryByText("GitHub Sync")).not.toBeInTheDocument();
+
+    const subtitle = screen.getByText("Survival · branch main");
+    expect(subtitle).toBeInTheDocument();
+
+    const reason = screen.getByText("Disk full");
+    expect(reason).toHaveAttribute("title", "Disk full");
+    expect(reason).not.toBe(subtitle);
+    expect(menuItem).toHaveTextContent("Survival · branch main");
+    expect(menuItem).toHaveTextContent("Disk full");
+    expect(menuItem).toHaveTextContent("Failed");
+    expect(popover).toHaveTextContent("Disk full");
+  });
 });

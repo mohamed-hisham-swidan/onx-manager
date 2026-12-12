@@ -133,7 +133,7 @@ export function BackupDetailsModal({
           {backup.error_message && (
             <div
               role="alert"
-              className="rounded-xl border border-status-danger-border bg-status-danger-bg/50 p-3.5 space-y-1.5"
+              className="notice-danger space-y-1.5"
             >
               <div className="flex items-center gap-1.5 text-xs font-semibold text-status-danger">
                 <Icon name="alert" size={14} />
@@ -239,7 +239,7 @@ export function BackupDetailsModal({
                   </span>
                 </div>
                 {verification.artifact_error && (
-                  <div className="rounded-lg border border-status-danger-border bg-status-danger-bg/50 p-2.5 font-mono text-[11px] text-status-danger break-words">
+                  <div role="alert" className="notice-danger font-mono text-[11px] break-words">
                     {notice(verification.artifact_error, "Check the backup file and try again.")}
                   </div>
                 )}

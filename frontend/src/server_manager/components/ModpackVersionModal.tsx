@@ -195,7 +195,7 @@ export function ModpackVersionModal({ project, onClose }: ModpackVersionModalPro
         {loadError && (
           <div
             role="alert"
-            className="rounded-xl border border-status-danger/30 bg-status-danger-bg px-4 py-3 text-xs text-status-danger"
+            className="notice-danger"
           >
             {loadError}
           </div>

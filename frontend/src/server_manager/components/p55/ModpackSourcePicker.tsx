@@ -371,7 +371,7 @@ export function ModpackSourcePicker({
               {versionsError && (
                 <div
                   role="alert"
-                  className="rounded-lg border border-status-danger/30 bg-status-danger-bg px-3 py-2 text-xs text-status-danger"
+                  className="notice-danger"
                 >
                   {versionsError}
                 </div>
@@ -543,7 +543,7 @@ export function ModpackSourcePicker({
               {searchError && (
                 <div
                   role="status"
-                  className="rounded-lg border border-status-warning/30 bg-status-warning-bg px-3 py-2 text-xs text-status-warning"
+                  className="notice-warning"
                 >
                   Could not load Modrinth modpacks ({searchError}). You can switch to Local File
                   instead.

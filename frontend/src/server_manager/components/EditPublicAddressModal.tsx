@@ -141,7 +141,7 @@ export function EditPublicAddressModal({
         </div>
 
         {submitError && (
-          <p role="alert" className="rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-xs text-status-danger">
+          <p role="alert" className="notice-danger">
             {submitError}
           </p>
         )}

@@ -177,7 +177,7 @@ export function ServerModeConversionCard({
             </div>
 
             {!isConvertible && (
-              <div className="rounded-lg border border-status-warning-border bg-status-warning-bg px-3 py-2 text-xs text-status-warning flex items-center gap-2">
+              <div role="status" className="notice-warning flex items-center gap-2">
                 <Icon name="alert" size={14} />
                 <span>Server must be stopped before converting to Advanced mode.</span>
               </div>
@@ -202,7 +202,7 @@ export function ServerModeConversionCard({
             )}
 
             {error && (
-              <div className="rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-xs text-status-danger">
+              <div role="alert" className="notice-danger">
                 {error}
               </div>
             )}
@@ -274,12 +274,12 @@ export function ServerModeConversionCard({
             </div>
 
             {simpleValidationError && (
-              <div className="rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-xs text-status-danger">
+              <div role="alert" className="notice-danger">
                 {simpleValidationError}
               </div>
             )}
             {error && (
-              <div className="rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-xs text-status-danger">
+              <div role="alert" className="notice-danger">
                 {error}
               </div>
             )}

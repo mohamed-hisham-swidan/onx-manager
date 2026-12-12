@@ -433,8 +433,8 @@ describe("ServerConsole Component", () => {
     const banner = await screen.findByTestId("crash-alert-banner");
     expect(banner).toBeInTheDocument();
     expect(banner).toHaveTextContent("Crash Detected:");
-    expect(banner).toHaveTextContent("MOD_CRASH");
-    expect(screen.getByTestId("crash-banner-blamed-mod")).toHaveTextContent("Blamed: create");
+    expect(banner).toHaveTextContent("mod crash");
+    expect(screen.getByTestId("crash-banner-blamed-mod")).toHaveTextContent("Possible cause: create");
 
     await user.click(screen.getByTestId("crash-banner-view-btn"));
 

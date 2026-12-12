@@ -29,6 +29,7 @@ export function FilterPopover({ count, children }: { count: number; children: Re
       }
     }}>
       <button ref={trigger} type="button" aria-expanded={open} aria-controls={open ? id : undefined}
+        aria-label={count > 0 ? `Filters ${count} active` : "Filters"}
         onClick={() => setOpen(!open)}
         className="inline-flex h-9 items-center gap-2 rounded-lg border border-border-default bg-surface-card px-3 text-xs font-medium text-text-primary hover:bg-surface-hover">
         Filters

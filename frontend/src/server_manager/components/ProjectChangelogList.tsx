@@ -133,15 +133,15 @@ export function ProjectChangelogList({
             <article
               key={v.version_id}
               data-testid={`changelog-entry-${v.version_id}`}
-              className="relative pl-10"
+              className="relative pl-7 sm:pl-10"
             >
               <span
                 aria-hidden="true"
                 className="absolute left-[11px] top-5 h-2.5 w-2.5 rounded-full border-2 border-accent-primary bg-surface-card"
               />
-              <div className="rounded-xl border border-border-subtle bg-surface-card p-5 shadow-2xs space-y-3">
+              <div className="space-y-3 rounded-xl border border-border-subtle bg-surface-card p-4 [overflow-wrap:anywhere] sm:p-5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0 space-y-1.5">
+                  <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="inline-flex items-center rounded-md border border-accent-primary/30 bg-accent-primary/10 px-2 py-0.5 font-mono text-xs font-semibold text-accent-primary">
                         {v.version_number}
@@ -163,7 +163,7 @@ export function ProjectChangelogList({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {v.loaders.map((loader) => {
+                      {v.loaders.slice(0, 3).map((loader) => {
                         const display = getLoaderDisplay(loader);
                         return (
                           <span
@@ -196,7 +196,7 @@ export function ProjectChangelogList({
                       type="button"
                       onClick={() => onInstallVersion(v)}
                       aria-label={`Install version ${v.version_number}`}
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-accent-primary/30 bg-accent-primary/10 px-3 py-1.5 text-xs font-semibold text-accent-primary transition-colors hover:bg-accent-primary hover:text-accent-contrast-text cursor-pointer"
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text transition-colors hover:bg-accent-hover cursor-pointer"
                     >
                       <Icon name="plus" size={13} />
                       Install

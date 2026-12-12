@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -122,6 +123,7 @@ class _FakeOpService:
         self.started_steps: list[str] = []
         self.op_status: str | None = None
         self.failure_code: str | None = None
+        self.error_message: str | None = None
 
     async def start_step(self, op_id: str, step_id: str, *a: Any, **k: Any) -> None:
         self.started_steps.append(step_id)
@@ -149,7 +151,8 @@ class _FakeOpService:
     async def complete_operation(self, op_id: str, *a: Any, **k: Any) -> None:
         self.op_status = "COMPLETED"
 
-    async def fail_operation(self, op_id: str, code: str, *a: Any, **k: Any) -> None:
+    async def fail_operation(self, op_id: str, code: str, message: str, **k: Any) -> None:
+        self.error_message = message
         self.op_status = "FAILED"
         self.failure_code = code
 
@@ -296,8 +299,137 @@ class TestTrackedRefreshPipeline:
         assert any("Cached (local CAS)" in line for line in ops.logs)
         assert "FINALIZE" in ops.completed_steps
 
+    @pytest.mark.parametrize("legacy_order", [True, False], ids=["missing-lifecycle", "factory"])
+    async def test_resolve_and_restart_running_server(
+        self,
+        refresh_env: RefreshTestEnv,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch,
+        legacy_order: bool,
+    ) -> None:
+        from functools import partial
+        from hashlib import sha256
+        from unittest.mock import AsyncMock
+
+        from app import registration
+        from app.core.event_bus import EventBus
+        from app.modules.server.application.lifecycle_lock import get_lifecycle_lease_manager
+        from app.modules.versioning.application import refresh_orchestrator
+        from app.modules.versioning.application.edit_preview import (
+            EditPreview,
+            EditRow,
+            EditSelection,
+        )
+        from app.modules.versioning.infrastructure import runtime_adapters
+        from app.modules.versioning.infrastructure.refresh_journal import (
+            assert_no_unresolved_refresh,
+        )
+        from tests.versioning.test_refresh_rollback import (
+            _adapter_with_docker,
+            _FakeDockerCli,
+            _write,
+        )
+
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        _populate_live_minimal(live)
+        path = "plugins/Veinminer/metrics-server.json"
+        content = '{"enabled":true}'
+        _write(live, path, content)
+        await seed_server(SERVER_ID, "Survival", live, mode="advanced", status="running")
+        lock = await self._seed_cache(env)
+        request = self._request(env, lock)
+        preview = EditPreview(
+            SERVER_ID,
+            "deploy",
+            request.target_main_sha,
+            request.previous_main_sha,
+            None,
+            "c" * 64,
+            "d" * 64,
+            (
+                EditRow(
+                    path, "B", "modify", "modify", "conflict", sha256(content.encode()).hexdigest()
+                ),
+            ),
+        )
+        monkeypatch.setattr(
+            refresh_orchestrator, "preview_server_edit", AsyncMock(return_value=preview)
+        )
+        container = f"onx-{SERVER_ID}"
+        docker = _FakeDockerCli({container: True})
+        lifecycle = get_lifecycle_lease_manager()
+        starts: list[str | None] = []
+
+        async def stop(command: Any) -> CommandResult:
+            async with lifecycle.acquire(SERVER_ID, holder="stop"):
+                assert await command.pinned_docker_stop.stop()
+            return CommandResult(success=True, data={"stop_confirmed": True})
+
+        async def start(command: Any) -> CommandResult:
+            async with lifecycle.acquire(SERVER_ID, holder="start"):
+                await assert_no_unresolved_refresh(
+                    SERVER_ID, repository=env.repository, allow_journal_id=command.allow_journal_id
+                )
+                starts.append(command.allow_journal_id)
+                docker.state[container] = True
+            return CommandResult(success=True)
+
+        adapter = _adapter_with_docker(docker, start_handler=start, stop_handler=stop)
+        monkeypatch.setattr("app.core.host_state.ensure_host_state_layout", lambda: env.layout)
+        monkeypatch.setattr(runtime_adapters, "DockerServerRuntimeAdapter", lambda **_kw: adapter)
+        monkeypatch.setattr(
+            runtime_adapters, "CleanExportStageAdapter", lambda *_a, **_kw: _FakeExporter()
+        )
+        monkeypatch.setattr(registration, "Tier1BackupServiceAdapter", _FakeBackupService)
+        monkeypatch.setattr(
+            registration,
+            "LiveRefreshService",
+            partial(
+                refresh_orchestrator.LiveRefreshService,
+                servers_data_dir=env.servers_root,
+                repository=env.repository,
+            ),
+        )
+        if legacy_order:
+            # Reproduce the previous factory's missing outer lease, with both guards intact.
+            monkeypatch.setattr(registration, "get_lifecycle_lease_manager", lambda: None)
+        service = await registration._build_live_refresh_service(SERVER_ID, event_bus=EventBus())
+        ops = _FakeOpService()
+        result = await run_tracked_refresh(
+            op_service=ops,
+            op_id="resolve",
+            service=service,
+            layout=env.layout,
+            request=replace(
+                request,
+                run_health_gate=False,
+                start_after_apply=True,
+                edit_selection=EditSelection(preview_id=preview.preview_id, choices={path: "live"}),
+            ),
+            target_label="Purpur 1.21.4",
+            target_short_sha="bbbbbbbb",
+        )
+        if legacy_order:
+            assert result is None
+            assert ops.op_status == "FAILED"
+            assert ops.failed_steps == ["STAGE_FILES"]
+            assert ops.failure_code == "INTERNAL_ERROR"
+            assert ops.error_message == (
+                "Lock order violation: lifecycle lease must be acquired before repo lease"
+            )
+            assert starts == []
+        else:
+            assert ops.op_status == "COMPLETED", ops.error_message
+            assert result is not None and result.journal.phase == "COMPLETED"
+            assert starts == [result.journal.journal_id]
+            assert ops.skipped_steps == ["HEALTH_GATE"]
+            assert (live / "server.properties").read_text() == f"motd={request.target_main_sha}\n"
+        assert docker.state[container] is True
+        assert (live / path).read_text() == content
+
     async def test_missing_cache_fails_at_verify_cache_before_touching_live(
-        self, refresh_env: RefreshTestEnv  # noqa: F811
+        self,
+        refresh_env: RefreshTestEnv,  # noqa: F811
     ) -> None:
         env = refresh_env
         _populate_live_minimal(env.servers_root / SERVER_ID)

@@ -52,8 +52,7 @@ import { queryKeys } from "@/services/queryClient";
 import { ServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { UpgradePinnedBanner } from "@/server_manager/components/p55/UpgradePinnedBanner";
 import { LiveSyncBanner } from "@/server_manager/components/versioning/LiveSyncBanner";
-import { DeployLiveModal } from "@/server_manager/components/versioning/VersioningModals";
-import type { EditSelection } from "@/server_manager/types/editPreview";
+import { ConflictResolutionModal } from "@/server_manager/components/versioning/ConflictResolutionModal";
 import { isLiveSyncConflictError } from "@/server_manager/utils/liveSync";
 import { useServerExposure } from "@/server_manager/hooks/useServerExposure";
 import { toast } from "@/stores/toastStore";
@@ -821,33 +820,6 @@ export function ServerShell() {
     [doRestartMain, doStartMain, isNonMainBranch, mainHasDirtyChanges],
   );
 
-  const conflictResolveMutation = useMutation({
-    mutationFn: (body: {
-      edit_selection: EditSelection;
-      target_main_sha: string;
-      run_health_gate: boolean;
-    }) =>
-      api.refreshServer(serverId!, {
-        edit_selection: body.edit_selection,
-        target_main_sha: body.target_main_sha,
-        run_health_gate: body.run_health_gate,
-        background: true,
-        start_after_apply: true,
-      }),
-    onSuccess: () => {
-      setConflictOpen(false);
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.refresh(serverId ?? ""),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branches(serverId ?? ""),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.servers.detail(serverId ?? ""),
-      });
-    },
-  });
-
   const handlePendingPowerConfirm = useCallback(async () => {
     if (!pendingPowerKind || !serverId) return;
     setPendingPowerBusy(true);
@@ -1344,13 +1316,13 @@ export function ServerShell() {
           {hasPendingSettings && (
             <div
               data-testid="pending-settings-banner"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning-border bg-status-warning-bg px-4 py-2.5 text-xs"
+              role="status"
+              className="notice-warning flex flex-wrap items-center justify-between gap-3"
             >
               <div className="flex items-center gap-2 text-text-primary">
                 <Icon name="alert" size={15} className="text-status-warning shrink-0" />
                 <span>
-                  <strong className="font-semibold">Settings changes pending restart.</strong>{" "}
-                  Restart the server to apply queued configuration updates.
+                  Settings changes pending restart.
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -1405,22 +1377,10 @@ export function ServerShell() {
           onRetry={canWriteServer ? handleRetryOperation : undefined}
         />
       )}
-      {serverId && (
-        <DeployLiveModal
+      {serverId && conflictOpen && (
+        <ConflictResolutionModal
           serverId={serverId}
-          isOpen={conflictOpen}
-          targetCommit={null}
-          mainHeadSha={mainHeadSha}
-          isPending={conflictResolveMutation.isPending}
           serverRunning={conflictWasRestart}
-          conflictMode
-          onConfirm={async (selection, targetSha, runHealthGate) => {
-            await conflictResolveMutation.mutateAsync({
-              edit_selection: selection,
-              target_main_sha: targetSha,
-              run_health_gate: runHealthGate,
-            });
-          }}
           onClose={() => setConflictOpen(false)}
         />
       )}

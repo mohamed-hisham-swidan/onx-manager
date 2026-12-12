@@ -1429,7 +1429,25 @@
   outline-offset: 2px;
 }
 
+/* Notices use a quiet surface; the leading rule carries severity. */
+.notice-warning,
+.notice-danger {
+  @apply min-w-0 rounded-lg border border-border-subtle bg-surface-card px-3 py-2 text-xs leading-relaxed text-text-secondary;
+  border-inline-start: 2px solid var(--status-warning);
+  overflow-wrap: anywhere;
+}
+
+.notice-danger {
+  border-inline-start-color: var(--status-danger);
+}
+
+.notice-warning :where(svg:first-child:not(button *, a *)) { color: var(--status-warning); }
+.notice-danger :where(svg:first-child:not(button *, a *)) { color: var(--status-danger); }
+
 .onx-markdown {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.75;
   --tw-prose-body: var(--text-secondary);
   --tw-prose-headings: var(--text-primary);
   --tw-prose-lead: var(--text-secondary);
@@ -1452,6 +1470,18 @@
 .onx-markdown code::before,
 .onx-markdown code::after {
   content: none !important;
+}
+
+.onx-markdown :is(img, video, picture) {
+  max-width: 100%;
+  height: auto;
+  object-fit: contain;
+}
+
+.onx-markdown :is(pre, table) {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .onx-markdown table {

@@ -10,7 +10,8 @@ interface EditReview {
   error?: string;
   reload: () => void;
   reset: () => void;
-  choose: (path: string, choice: EditChoice | "") => void;
+  choose: (path: string, choice: EditChoice) => void;
+  chooseAll: (choice: EditChoice) => void;
 }
 
 export function useEditPreview(serverId: string, operation: EditOperation, open: boolean, target?: string): EditReview {
@@ -34,11 +35,15 @@ export function useEditPreview(serverId: string, operation: EditOperation, open:
     error: query.error?.message,
     reload,
     reset: () => setDraft(null),
-    choose: (path: string, choice: EditChoice | "") => {
+    choose: (path, choice) => {
+      if (preview) setDraft({ preview_id: preview.preview_id, choices: { ...choices, [path]: choice } });
+    },
+    chooseAll: (choice) => {
       if (!preview) return;
-      const next = { ...choices };
-      if (choice) next[path] = choice;
-      else delete next[path];
+      const next: Record<string, EditChoice> = {};
+      for (const entry of preview.entries) {
+        if (entry.action === "conflict") next[entry.path] = choice;
+      }
       setDraft({ preview_id: preview.preview_id, choices: next });
     },
   };
@@ -62,7 +67,8 @@ export function EditPreviewReview({ review, disabled, isRestore = false }: {
   if (review.error) {
     return (
       <section aria-label="Saved, deployed, and live source review" className="space-y-2 text-xs">
-        <p role="alert">{review.error}</p>
+        <p role="alert" className="notice-danger">{review.error}</p>
+        <button type="button" onClick={review.reload} disabled={disabled} className="text-text-accent underline">Reload preview</button>
       </section>
     );
   }
@@ -88,79 +94,56 @@ export function EditPreviewReview({ review, disabled, isRestore = false }: {
         entry.action !== "saved" &&
         entry.action !== "conflict"),
   );
-  const unresolved = conflicts.filter((entry) => !review.choices[entry.path]);
-  const useMergedForAll = () => {
-    for (const entry of conflicts) {
-      review.choose(entry.path, "saved");
-    }
-  };
+  const resolved = conflicts.filter((entry) => review.choices[entry.path]).length;
+  const branch = preview.operation === "deploy";
+  const bulkClass = "rounded-md border border-border-subtle px-2.5 py-1.5 font-medium text-text-secondary hover:bg-surface-hover disabled:opacity-50 cursor-pointer";
 
   return (
     <section aria-label="Saved, deployed, and live source review" className="space-y-3 text-xs">
       {conflicts.length > 0 && (
-        <div
-          data-testid="edit-preview-conflicts"
-          className="space-y-2 rounded-lg border border-status-warning-border bg-status-warning-bg p-3"
-        >
+        <div data-testid="edit-preview-conflicts" className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="font-semibold text-status-warning">
-              {conflicts.length} file conflict{conflicts.length === 1 ? "" : "s"} to resolve
+            <p role="status" className="font-semibold tabular-nums text-text-primary">
+              {resolved} of {conflicts.length} resolved
             </p>
-            <button
-              type="button"
-              onClick={useMergedForAll}
-              disabled={disabled}
-              className="rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              Use merged files for all
-            </button>
+            <div className="flex gap-1.5">
+              <button type="button" className={bulkClass} disabled={disabled} onClick={() => review.chooseAll("live")}>Keep All Live</button>
+              <button type="button" className={bulkClass} disabled={disabled} onClick={() => review.chooseAll("saved")}>{branch ? "Use All Branch" : "Use All Saved"}</button>
+            </div>
           </div>
-          <p className="text-text-secondary">
-            Pick which version to keep for each file, or use the merged files for all of them.
-          </p>
-          <ul className="space-y-2">
+          <ul className="space-y-3">
             {conflicts.map((entry) => (
-              <li
-                key={entry.path}
-                className="flex flex-wrap items-center justify-between gap-2 rounded border border-status-warning-border/60 bg-surface-card px-2.5 py-2"
-              >
-                <code className="break-all font-medium text-text-primary">{entry.path}</code>
-                <span className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    aria-pressed={review.choices[entry.path] === "saved"}
-                    disabled={disabled}
-                    onClick={() => review.choose(entry.path, "saved")}
-                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold cursor-pointer disabled:opacity-50 ${
-                      review.choices[entry.path] === "saved"
-                        ? "bg-accent-primary text-accent-contrast-text"
-                        : "border border-border-default bg-surface-page text-text-primary hover:bg-surface-hover"
-                    }`}
-                  >
-                    Use merged
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={review.choices[entry.path] === "live"}
-                    disabled={disabled}
-                    onClick={() => review.choose(entry.path, "live")}
-                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold cursor-pointer disabled:opacity-50 ${
-                      review.choices[entry.path] === "live"
-                        ? "bg-accent-primary text-accent-contrast-text"
-                        : "border border-border-default bg-surface-page text-text-primary hover:bg-surface-hover"
-                    }`}
-                  >
-                    Keep live
-                  </button>
-                </span>
+              <li key={entry.path} className="space-y-2">
+                <code className="block break-all font-medium text-text-primary">{entry.path}</code>
+                <div role="group" aria-label={entry.path} className="grid gap-2 sm:grid-cols-2">
+                  {(["saved", "live"] as const).map((choice) => {
+                    const saved = choice === "saved";
+                    const change = saved ? entry.saved_change : entry.live_change;
+                    const source = saved ? (branch ? "main" : "the saved snapshot") : "the live server";
+                    const selected = review.choices[entry.path] === choice;
+                    return (
+                      <button key={choice} type="button" aria-pressed={selected} disabled={disabled}
+                        onClick={() => review.choose(entry.path, choice)}
+                        className={`flex items-start gap-2 rounded-lg border p-3 text-left cursor-pointer disabled:opacity-60 ${selected
+                          ? "border-accent-primary bg-accent-primary/10"
+                          : "border-border-subtle bg-surface-page hover:border-border-hover"}`}>
+                        <span aria-hidden="true" className={`mt-0.5 size-3 shrink-0 rounded-full ${selected ? "border-4 border-accent-primary" : "border border-border-default"}`} />
+                        <span>
+                          <span className="block font-semibold text-text-primary">
+                            {saved ? (branch ? "Use Branch Version" : "Use Saved Version") : "Keep Current Live File"}
+                          </span>
+                          <span className="mt-1 block leading-relaxed text-text-secondary">
+                            {change === "delete" ? `Removed on ${source}. Delete this file.`
+                              : `Use the file ${changeLabel(change)} on ${source}.`}
+                          </span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </li>
             ))}
           </ul>
-          {unresolved.length > 0 && (
-            <p role="status" className="text-text-secondary">
-              {unresolved.length} conflict{unresolved.length === 1 ? "" : "s"} still to resolve.
-            </p>
-          )}
         </div>
       )}
 

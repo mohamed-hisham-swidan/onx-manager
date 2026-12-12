@@ -168,7 +168,7 @@ export function CrashReportViewerModal({
               <div
                 role="alert"
                 data-testid="blamed-mod-callout"
-                className="p-3.5 bg-status-danger-bg border border-status-danger-border rounded-xl flex items-start gap-3 text-status-danger"
+                className="notice-danger flex items-start gap-3"
               >
                 <div className="p-1.5 rounded-md bg-status-danger-bg text-status-danger border border-status-danger-border shrink-0 mt-0.5">
                   <Icon name="alert" size={16} />

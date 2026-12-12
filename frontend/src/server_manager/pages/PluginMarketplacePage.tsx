@@ -10,6 +10,7 @@ import * as serverHooks from "@/server_manager/hooks/useServers";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { Pagination } from "@/components/ui/Pagination";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { FilterPopover } from "@/components/ui/FilterPopover";
 import { Icon } from "@/components/ui/Icon";
 import { SearchInput } from "@/components/ui/SearchInput";
 import { EmptyState, ErrorState, Skeleton } from "@/components/ui/States";
@@ -27,6 +28,8 @@ import type {
   PluginResponse,
   PluginSearchResultResponse,
 } from "@/types";
+
+const CATEGORIES = ["adventure", "decoration", "economy", "magic", "management", "optimization", "technology", "utility", "worldgen"];
 
 const PLUGIN_LOADER_OPTIONS = [
   "paper",
@@ -80,6 +83,18 @@ function useSafeMinecraftVersions(): string[] | undefined {
       ? (fn as () => { data?: string[] })
       : () => ({ data: undefined });
   return hook()?.data;
+}
+
+function MinecraftVersionOptions({ selected, server }: { selected: string; server?: string }) {
+  const versions = useSafeMinecraftVersions();
+  const options = new Set<string>();
+  if (selected.trim()) options.add(selected.trim());
+  if (server?.trim()) options.add(server.trim());
+  for (const version of versions?.length ? versions : COMMON_MC_VERSIONS) {
+    const value = version.trim();
+    if (value) options.add(value);
+  }
+  return Array.from(options, (mc) => <option key={mc} value={mc}>MC {mc}</option>);
 }
 
 function useSafeServersList(): ServerResponse[] | undefined {
@@ -225,7 +240,12 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
   const loader = urlLoader || undefined;
   const gameVersion = urlMc || undefined;
 
+  const rawCategory = searchParams.get("category") ?? "";
+  const category = CATEGORIES.includes(rawCategory) ? rawCategory : "";
+  const environment = searchParams.get("environment");
+  const serverSide: "required" | "optional" | "" = environment === "required" || environment === "optional" ? environment : "";
   const extraFilterOpts = {
+    ...(category || serverSide ? { facets: { category: category || undefined, serverSide: serverSide || undefined } } : {}),
     ...(loader ? { loader } : {}),
     ...(urlSort !== "relevance" ? { sort: urlSort } : {}),
     ...(gameVersion ? { gameVersion } : {}),
@@ -269,31 +289,15 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
     projectType === "mod" || projectType === "modpack"
       ? MOD_LOADER_OPTIONS
       : PLUGIN_LOADER_OPTIONS;
-  const liveMcVersions = useSafeMinecraftVersions();
-  const scopedMcVersion = scopedServer?.minecraft_version;
-  const mcVersionOptions = useMemo(() => {
-    const base =
-      Array.isArray(liveMcVersions) && liveMcVersions.length > 0
-        ? liveMcVersions
-        : [...COMMON_MC_VERSIONS];
-    const list: string[] = [];
-    const seen = new Set<string>();
-    const add = (v: string | undefined) => {
-      const trimmed = v?.trim();
-      if (trimmed && !seen.has(trimmed)) {
-        seen.add(trimmed);
-        list.push(trimmed);
-      }
-    };
-    add(urlMc);
-    add(scopedMcVersion);
-    for (const v of base) add(v);
-    return list;
-  }, [liveMcVersions, scopedMcVersion, urlMc]);
 
-  const hasActiveFilters = Boolean(
-    urlQuery || urlLoader || urlMc || urlSort !== "relevance" || (serverId && !compatibleOnly),
-  );
+  const chips = [
+    { key: "loader", label: urlLoader && getLoaderDisplay(urlLoader).label },
+    { key: "mc", label: urlMc && `MC ${urlMc}` },
+    { key: "category", label: category && category[0].toUpperCase() + category.slice(1) },
+    { key: "environment", label: serverSide && (serverSide === "required" ? "Required on server" : "Optional on server") },
+    { key: "compat", label: serverId && !compatibleOnly ? "Including incompatible builds" : "" },
+  ].filter(({ label }) => label);
+  const hasActiveFilters = Boolean(urlQuery || urlSort !== "relevance" || chips.length);
 
   function handleSearch(e: React.FormEvent) {
     e.preventDefault();
@@ -337,37 +341,12 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
     setSearchParams(newParams);
   }
 
-  function handleLoaderChange(nextLoader: string) {
-    const newParams = new URLSearchParams(searchParams);
-    if (nextLoader) {
-      newParams.set("loader", nextLoader);
-    } else {
-      newParams.delete("loader");
-    }
-    newParams.delete("page");
-    setSearchParams(newParams);
-  }
-
-  function handleSortChange(nextSort: MarketplaceSortOption) {
-    const newParams = new URLSearchParams(searchParams);
-    if (nextSort === "relevance") {
-      newParams.delete("sort");
-    } else {
-      newParams.set("sort", nextSort);
-    }
-    newParams.delete("page");
-    setSearchParams(newParams);
-  }
-
-  function handleMcVersionChange(nextMc: string) {
-    const newParams = new URLSearchParams(searchParams);
-    if (nextMc) {
-      newParams.set("mc", nextMc);
-    } else {
-      newParams.delete("mc");
-    }
-    newParams.delete("page");
-    setSearchParams(newParams);
+  function updateFilter(key: string, value: string) {
+    const next = new URLSearchParams(searchParams);
+    if (value) next.set(key, value);
+    else next.delete(key);
+    next.delete("page");
+    setSearchParams(next);
   }
 
   function handleToggleCompatibleOnly() {
@@ -388,6 +367,8 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
     newParams.delete("q");
     newParams.delete("loader");
     newParams.delete("mc");
+    newParams.delete("category");
+    newParams.delete("environment");
     newParams.delete("sort");
     newParams.delete("compat");
     newParams.delete("page");
@@ -424,9 +405,14 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
     : "Browse and install plugins, mods, and modpacks from Modrinth.";
 
   return (
-    <div className="w-full space-y-5">
+    <div className="mx-auto w-full max-w-[1440px] space-y-4">
       <PageHeader
         title="Marketplace"
+        badge={search.data && (
+          <span role="status" className="text-xs tabular-nums text-text-muted">
+            {totalHits.toLocaleString()} {totalHits === 1 ? "result" : "results"}
+          </span>
+        )}
         description={headerDescription}
         icon="store"
         className="mb-0"
@@ -450,7 +436,8 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
         serverId && (
           <div
             data-testid="marketplace-main-protected-banner"
-            className="rounded-xl border border-status-warning-border bg-status-warning-bg px-4 py-2.5 text-xs text-text-primary"
+            role="status"
+            className="notice-warning"
           >
             <strong className="font-semibold text-status-warning">
               Branch &ldquo;main&rdquo; is protected.
@@ -459,201 +446,81 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
           </div>
         )}
 
-      {/* Row 1: Type Switcher, Live Debounced Search, Sort, View Mode */}
-      <div className="space-y-3">
-        <div className="flex flex-wrap items-center gap-3">
-          {!isProjectTypeLocked && (
-            <div
-              role="group"
-              aria-label="Discover type"
-              className="inline-flex shrink-0 items-center rounded-lg border border-border-subtle bg-surface-elevated p-0.5"
-            >
-              <button
-                type="button"
-                onClick={() => handleProjectTypeChange("plugin")}
-                aria-pressed={projectType === "plugin"}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                  projectType === "plugin"
-                    ? "bg-surface-card text-text-primary shadow-2xs font-semibold"
-                    : "text-text-muted hover:text-text-primary"
-                }`}
-              >
-                Plugins
+      <div className="relative flex flex-wrap items-center gap-2">
+        {!isProjectTypeLocked && (
+          <div role="group" aria-label="Discover type" className="inline-flex w-full rounded-lg border border-border-subtle bg-surface-elevated p-0.5 sm:w-auto">
+            {(["plugin", "mod", "modpack"] as const).map((kind) => (
+              <button key={kind} type="button" data-testid={`marketplace-tab-${kind}s`}
+                onClick={() => handleProjectTypeChange(kind)} aria-pressed={projectType === kind}
+                className={`flex-1 rounded-md px-3 py-1.5 text-xs font-medium capitalize cursor-pointer ${projectType === kind
+                  ? "bg-surface-card text-text-primary shadow-2xs" : "text-text-muted hover:text-text-primary"}`}>
+                {kind[0].toUpperCase() + kind.slice(1)}s
               </button>
-              <button
-                type="button"
-                onClick={() => handleProjectTypeChange("mod")}
-                aria-pressed={projectType === "mod"}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                  projectType === "mod"
-                    ? "bg-surface-card text-text-primary shadow-2xs font-semibold"
-                    : "text-text-muted hover:text-text-primary"
-                }`}
-              >
-                Mods
-              </button>
-              <button
-                type="button"
-                data-testid="marketplace-tab-modpacks"
-                onClick={() => handleProjectTypeChange("modpack")}
-                aria-pressed={projectType === "modpack"}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                  projectType === "modpack"
-                    ? "bg-surface-card text-text-primary shadow-2xs font-semibold"
-                    : "text-text-muted hover:text-text-primary"
-                }`}
-              >
-                Modpacks
-              </button>
-            </div>
-          )}
-
-          <form onSubmit={handleSearch} className="flex-1 min-w-[220px]">
-            <SearchInput
-              allowFormSubmit
-              value={query}
-              onChange={setQuery}
-              onClear={handleClearQuery}
-              isLoading={Boolean((search as { isFetching?: boolean }).isFetching)}
-              placeholder={`Search ${nounPlural}...`}
-              aria-label={`Search ${nounPlural}`}
-              inputClassName="bg-surface-card"
-            />
-          </form>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <div className="relative">
-              <label htmlFor="marketplace-sort" className="sr-only">
-                Sort results
-              </label>
-              <select
-                id="marketplace-sort"
-                aria-label="Sort results"
-                value={urlSort}
-                onChange={(e) => handleSortChange(e.target.value as MarketplaceSortOption)}
-                className="h-9 appearance-none rounded-lg border border-border-default bg-surface-card pl-3 pr-8 text-xs font-medium text-text-primary focus:border-border-focus focus:outline-none focus:ring-1 focus:ring-border-focus cursor-pointer"
-              >
-                {SORT_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    Sort: {opt.label}
-                  </option>
-                ))}
-              </select>
-              <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-text-muted">
-                <Icon name="chevron-down" size={13} />
-              </div>
-            </div>
-
-            <ViewModeToggle
-              mode={viewMode}
-              onChange={setViewMode}
-              storageKey="onx_marketplace_view_mode"
-            />
+            ))}
           </div>
-        </div>
-
-        {/* Row 2: Compact Filter Chips Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            {serverId && (
-              <button
-                type="button"
-                data-testid="compatible-only-toggle"
-                aria-pressed={compatibleOnly}
-                onClick={handleToggleCompatibleOnly}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                  compatibleOnly
-                    ? "border-accent-primary/40 bg-accent-primary/12 text-accent-primary"
-                    : "border-border-default bg-surface-card text-text-secondary hover:bg-surface-hover"
-                }`}
-              >
-                <Icon name={compatibleOnly ? "check" : "filter"} size={12} />
-                <span>Compatible with {scopedServer?.name ?? "this server"}</span>
-              </button>
-            )}
-
-            <div className="relative">
-              <label htmlFor="marketplace-loader-filter" className="sr-only">
-                Filter by loader
-              </label>
-              <select
-                id="marketplace-loader-filter"
-                aria-label="Filter by loader"
-                value={urlLoader}
-                onChange={(e) => handleLoaderChange(e.target.value)}
-                className="h-8 appearance-none rounded-lg border border-border-default bg-surface-card pl-2.5 pr-7 text-xs font-medium text-text-secondary focus:border-border-focus focus:outline-none cursor-pointer"
-              >
-                <option value="">All Loaders</option>
-                {loaderOptions.map((ldr) => (
-                  <option key={ldr} value={ldr}>
-                    {getLoaderDisplay(ldr).label}
-                  </option>
-                ))}
-              </select>
-              <div className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-text-muted">
-                <Icon name="chevron-down" size={12} />
-              </div>
-            </div>
-
-            <div className="relative">
-              <label htmlFor="marketplace-mc-filter" className="sr-only">
-                Filter by Minecraft version
-              </label>
-              <select
-                id="marketplace-mc-filter"
-                aria-label="Filter by Minecraft version"
-                value={urlMc}
-                onChange={(e) => handleMcVersionChange(e.target.value)}
-                className="h-8 appearance-none rounded-lg border border-border-default bg-surface-card pl-2.5 pr-7 text-xs font-medium text-text-secondary focus:border-border-focus focus:outline-none cursor-pointer"
-              >
-                <option value="">All MC Versions</option>
-                {mcVersionOptions.map((mc) => (
-                  <option key={mc} value={mc}>
-                    MC {mc}
-                  </option>
-                ))}
-              </select>
-              <div className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-text-muted">
-                <Icon name="chevron-down" size={12} />
-              </div>
-            </div>
-
-            {urlLoader && (
-              <span
-                className="inline-flex items-center gap-1.5 rounded-md border border-status-info-border bg-status-info-bg px-2.5 py-1 text-xs font-medium text-status-info"
-                data-testid="loader-filter-tag"
-              >
-                <Icon name={getLoaderDisplay(urlLoader).icon} size={12} className="shrink-0" />
-                {getLoaderDisplay(urlLoader).label}
-                <button
-                  type="button"
-                  onClick={() => handleLoaderChange("")}
-                  aria-label={`Remove ${getLoaderDisplay(urlLoader).label} platform filter`}
-                  className="text-status-info transition-colors hover:text-text-primary cursor-pointer"
-                >
-                  <Icon name="x" size={12} />
-                </button>
-              </span>
-            )}
-
-            {hasActiveFilters && (
-              <button
-                type="button"
-                onClick={handleClearAllFilters}
-                className="text-xs font-medium text-text-muted hover:text-text-primary underline-offset-2 hover:underline cursor-pointer"
-              >
-                Clear filters
-              </button>
-            )}
-          </div>
-
-          {search.data && (
-            <span className="text-xs font-medium text-text-muted tabular-nums">
-              {totalHits.toLocaleString()} {totalHits === 1 ? "result" : "results"}
-            </span>
+        )}
+        <form onSubmit={handleSearch} className="min-w-36 flex-1">
+          <SearchInput allowFormSubmit value={query} onChange={setQuery} onClear={handleClearQuery}
+            isLoading={search.isFetching} placeholder={`Search ${nounPlural}…`}
+            aria-label={`Search ${nounPlural}`} inputClassName="bg-surface-card" />
+        </form>
+        <FilterPopover count={chips.length}>
+          {serverId && (
+            <button type="button" data-testid="compatible-only-toggle" aria-pressed={compatibleOnly}
+              onClick={handleToggleCompatibleOnly}
+              className="flex items-center gap-2 text-left text-text-secondary aria-pressed:text-text-accent cursor-pointer">
+              <Icon name={compatibleOnly ? "check" : "filter"} size={14} />
+              Compatible with {scopedServer?.name ?? "this server"}
+            </button>
           )}
+          <label>Loader
+            <select aria-label="Filter by loader" value={urlLoader} onChange={(e) => updateFilter("loader", e.target.value)}>
+              <option value="">All loaders</option>
+              {loaderOptions.map((value) => <option key={value} value={value}>{getLoaderDisplay(value).label}</option>)}
+            </select>
+          </label>
+          <label>Minecraft version
+            <select aria-label="Filter by Minecraft version" value={urlMc} onChange={(e) => updateFilter("mc", e.target.value)}>
+              <option value="">All versions</option>
+              <MinecraftVersionOptions selected={urlMc} server={scopedServer?.minecraft_version} />
+            </select>
+          </label>
+          <label>Category
+            <select value={category} onChange={(e) => updateFilter("category", e.target.value)}>
+              <option value="">All categories</option>
+              {CATEGORIES.map((value) => <option key={value} value={value}>{value[0].toUpperCase() + value.slice(1)}</option>)}
+            </select>
+          </label>
+          <label>Server environment
+            <select value={serverSide} onChange={(e) => updateFilter("environment", e.target.value)}>
+              <option value="">All environments</option>
+              <option value="required">Required on server</option>
+              <option value="optional">Optional on server</option>
+            </select>
+          </label>
+        </FilterPopover>
+        <div className="flex w-full items-center justify-between gap-2 sm:w-auto">
+          <select aria-label="Sort results" value={urlSort}
+            onChange={(e) => updateFilter("sort", e.target.value === "relevance" ? "" : e.target.value)}
+            className="h-9 min-w-0 flex-1 rounded-lg border border-border-default bg-surface-card px-2 text-xs font-medium text-text-secondary cursor-pointer">
+            {SORT_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>Sort: {opt.label}</option>)}
+          </select>
+          <ViewModeToggle mode={viewMode} onChange={setViewMode} storageKey="onx_marketplace_view_mode" />
         </div>
       </div>
+      {hasActiveFilters && (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {chips.map(({ key, label }) => (
+            <button type="button" key={key} data-testid={`${key}-filter-tag`}
+              aria-label={`Remove ${label}${key === "loader" ? " platform" : ""} filter`}
+              onClick={() => updateFilter(key, "")}
+              className="inline-flex items-center gap-1.5 rounded-md border border-border-subtle bg-surface-card px-2 py-1 text-text-secondary hover:text-text-primary cursor-pointer">
+              {label}<Icon name="x" size={12} />
+            </button>
+          ))}
+          <button type="button" onClick={handleClearAllFilters} className="text-text-muted hover:text-text-primary hover:underline cursor-pointer">Clear filters</button>
+        </div>
+      )}
 
       {search.isError && (
         <ErrorState
@@ -670,7 +537,7 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
         <div
           className={
             viewMode === "grid"
-              ? "grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"
+              ? "grid grid-cols-[repeat(auto-fit,minmax(min(100%,20rem),1fr))] gap-4"
               : "space-y-3"
           }
           data-testid="marketplace-cards-loading"
@@ -699,7 +566,7 @@ export function PluginMarketplacePage({ lockedProjectType }: PluginMarketplacePa
           <ul
             className={
               viewMode === "grid"
-                ? "grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"
+                ? "grid grid-cols-[repeat(auto-fit,minmax(min(100%,20rem),1fr))] gap-4"
                 : "space-y-3"
             }
             data-testid="project-card-list"

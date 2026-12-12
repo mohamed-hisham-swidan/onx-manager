@@ -162,7 +162,7 @@ export function BranchProtectionModal({
         {error && (
           <div
             role="alert"
-            className="rounded-lg bg-status-danger-bg border border-status-danger-border p-3 text-sm text-status-danger"
+            className="notice-danger"
           >
             {error}
           </div>

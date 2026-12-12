@@ -1,4 +1,5 @@
 import { QueryClient } from "@tanstack/react-query";
+import type { MarketplaceFacets } from "@/types";
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -44,6 +45,7 @@ export const queryKeys = {
         gameVersion?: string,
         compatibleOnly = false,
         branch?: string,
+        facets?: MarketplaceFacets,
       ) =>
         [
           "plugins",
@@ -56,6 +58,7 @@ export const queryKeys = {
           loader ?? "all",
           sort,
           gameVersion ?? "all",
+          facets,
           compatibleOnly,
           branch ?? null,
         ] as const,
@@ -67,6 +70,7 @@ export const queryKeys = {
         loader?: string,
         sort = "relevance",
         gameVersion?: string,
+        facets?: MarketplaceFacets,
       ) =>
         [
           "plugins",
@@ -78,6 +82,7 @@ export const queryKeys = {
           loader ?? "all",
           sort,
           gameVersion ?? "all",
+          facets,
         ] as const,
       project: (projectId: string) => ["plugins", "marketplace", "project", projectId] as const,
       projectVersions: (projectId: string, offset = 0) => ["plugins", "marketplace", "project-versions", projectId, offset] as const,

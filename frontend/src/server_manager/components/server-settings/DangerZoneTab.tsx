@@ -25,7 +25,7 @@ export function DangerZoneTab({
 
       <section
         data-testid="server-danger-zone"
-        className="rounded-xl border border-status-danger-border/60 bg-status-danger-bg/30 p-5"
+        className="rounded-xl border border-border-subtle bg-surface-card p-4"
       >
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">

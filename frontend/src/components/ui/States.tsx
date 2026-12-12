@@ -70,15 +70,15 @@ export const ErrorState: React.FC<ErrorStateProps> = ({
   return (
     <div
       role="alert"
-      className={`flex flex-col items-center justify-center rounded-2xl border border-status-danger-border bg-status-danger-bg/50 p-8 text-center ${className}`}
+      className={`notice-danger flex flex-wrap items-center gap-2 ${className}`}
     >
-      <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-status-danger-bg text-status-danger border border-status-danger-border">
-        <Icon name="alert" size={24} />
+      <Icon name="alert" size={15} className="shrink-0" />
+      <div className="min-w-0 flex-1">
+        <h3 className="inline font-semibold text-text-primary">{title}</h3>{" "}
+        <span>{message}</span>
       </div>
-      <h3 className="text-base font-semibold text-text-primary">{title}</h3>
-      <p className="mt-1 max-w-md text-sm text-text-muted">{message}</p>
       {onRetry && (
-        <div className="mt-5">
+        <div>
           <Button onClick={onRetry} icon="restart" variant="secondary" size="sm">
             Try Again
           </Button>

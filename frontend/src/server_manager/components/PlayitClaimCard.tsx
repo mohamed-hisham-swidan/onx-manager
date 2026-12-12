@@ -108,7 +108,7 @@ export function PlayitClaimCard({
       <button
         type="button"
         disabled={isGenerating}
-        className="rounded-lg border border-status-warning-border bg-status-warning-bg px-3 py-2 font-medium"
+        className="notice-warning font-medium"
         onClick={() => onGenerateClaim("force")}
       >
         Force Re-Authorize

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, within } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { PluginDetailPage } from "./PluginDetailPage";
@@ -109,7 +109,7 @@ const {
           date_published: "2026-01-01T00:00:00Z",
         },
       ],
-      selected: null,
+      selected: null as unknown,
       notice: "",
       notice_kind: "",
       total: 1,
@@ -526,5 +526,164 @@ describe("PluginDetailPage", () => {
 
     fireEvent.error(img);
     expect(screen.getByTestId("markdown-image-fallback")).toHaveTextContent("Emote Wheel");
+  });
+
+  it("derives server compatibility from the selected server version and hides long compatibility lists behind disclosures", () => {
+    const selectedVersion = {
+      version_id: "v-selected-paper-1-21-1",
+      project_id: "essentialsx",
+      name: "EssentialsX 2.21.0",
+      version_number: "2.21.0",
+      game_versions: ["1.21.1"],
+      loaders: ["paper"],
+      files: [
+        {
+          url: "https://example.com/p.jar",
+          filename: "p.jar",
+          size_bytes: 1024,
+          sha1: "",
+          sha512: "",
+          primary: true,
+        },
+      ],
+      dependencies: [],
+      required_dependencies: [],
+      date_published: "2026-01-01T00:00:00Z",
+    };
+    useServersList.mockReturnValue({
+      data: [
+        {
+          server_id: "srv-paper",
+          name: "Paper 1",
+          server_type: "paper",
+          minecraft_version: "1.21.1",
+        },
+      ],
+      isLoading: false,
+      error: null,
+    });
+    useProjectVersions.mockReturnValue({
+      data: {
+        project_id: "essentialsx",
+        versions: [selectedVersion],
+        selected: selectedVersion,
+        notice: "",
+        notice_kind: "",
+        total: 1,
+      },
+      isLoading: false,
+      isError: false,
+      error: null,
+    });
+    useMarketplaceProject.mockReturnValue({
+      data: {
+        ...mockProject,
+        game_versions: [
+          "1.21.1",
+          "1.20.4",
+          "1.20.1",
+          "1.19.4",
+          "1.18.2",
+          "1.17.1",
+          "1.16.5",
+          "1.12.2",
+          "1.8.9",
+          "24w14potato",
+          "25w03a",
+        ],
+        loaders: ["paper", "purpur", "spigot", "bukkit", "folia", "fabric", "forge", "quilt"],
+      },
+      isLoading: false,
+      isError: false,
+      error: null,
+      refetch: vi.fn(),
+    });
+    renderDetailPage("/marketplace/essentialsx?serverId=srv-paper");
+
+    expect(useProjectVersions).toHaveBeenCalledWith("srv-paper", "essentialsx", {
+      branch: undefined,
+    });
+    const compatibilityStatus = screen.getByText("Compatible with Paper 1.21.1");
+    expect(compatibilityStatus.tagName.toLowerCase()).toBe("p");
+    expect(compatibilityStatus).toHaveAttribute("role", "status");
+    expect(compatibilityStatus).toHaveClass("text-status-success");
+    expect(compatibilityStatus).not.toHaveClass("text-text-secondary");
+
+    const card = screen.getByTestId("compatibility-card");
+    // Long version list starts collapsed behind a disclosure button.
+    expect(within(card).queryByText("1.8.9")).not.toBeInTheDocument();
+    expect(within(card).queryByText("24w14potato")).not.toBeInTheDocument();
+    const showVersions = within(card).getByRole("button", { name: "Show all versions" });
+    expect(showVersions).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(showVersions);
+    expect(within(card).getByText("1.8.9")).toBeInTheDocument();
+    expect(within(card).getByText("1.12.2")).toBeInTheDocument();
+    const hideVersions = within(card).getByRole("button", { name: "Show fewer versions" });
+    expect(hideVersions).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(hideVersions);
+    expect(within(card).queryByText("1.8.9")).not.toBeInTheDocument();
+
+    // Snapshot versions stay behind their own toggle.
+    const snapshotsButton = within(card).getByRole("button", { name: "+2 snapshots" });
+    fireEvent.click(snapshotsButton);
+    expect(within(card).getByText("24w14potato")).toBeInTheDocument();
+    expect(within(card).getByText("25w03a")).toBeInTheDocument();
+    fireEvent.click(within(card).getByRole("button", { name: "Hide snapshots" }));
+    expect(within(card).queryByText("24w14potato")).not.toBeInTheDocument();
+
+    // Long platform list likewise starts with only the first six platforms.
+    expect(within(card).queryByRole("link", { name: "Forge" })).not.toBeInTheDocument();
+    expect(within(card).queryByRole("link", { name: "Quilt" })).not.toBeInTheDocument();
+    const showPlatforms = within(card).getByRole("button", { name: "Show all platforms" });
+    expect(showPlatforms).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(showPlatforms);
+    expect(within(card).getByRole("link", { name: "Forge" })).toBeInTheDocument();
+    expect(within(card).getByRole("link", { name: "Quilt" })).toBeInTheDocument();
+    expect(
+      within(card).getByRole("button", { name: "Show fewer platforms" }),
+    ).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("does not claim compatibility when the server-matched hook returns no selected version", () => {
+    useServersList.mockReturnValue({
+      data: [
+        {
+          server_id: "srv-paper",
+          name: "Paper 1",
+          server_type: "paper",
+          minecraft_version: "1.21.1",
+        },
+      ],
+      isLoading: false,
+      error: null,
+    });
+    useProjectVersions.mockReturnValue({
+      data: {
+        project_id: "essentialsx",
+        versions: [],
+        selected: null,
+        notice: "No matching build for branch dev.",
+        notice_kind: "incompatible",
+        total: 0,
+      },
+      isLoading: false,
+      isError: false,
+      error: null,
+    });
+    renderDetailPage("/marketplace/essentialsx?serverId=srv-paper&branch=dev");
+
+    expect(useProjectVersions).toHaveBeenCalledWith("srv-paper", "essentialsx", {
+      branch: "dev",
+    });
+    const compatibilityStatus = screen.getByText("No matching build for branch dev.");
+    expect(compatibilityStatus).toHaveAttribute("role", "status");
+    expect(compatibilityStatus).toHaveClass("text-text-secondary");
+    expect(compatibilityStatus).not.toHaveClass("text-status-success");
+    expect(screen.queryByText(/Compatible with/)).not.toBeInTheDocument();
+
+    // The project's broad platform list alone must not override the hook result.
+    const card = screen.getByTestId("compatibility-card");
+    const paperLink = within(card).getByRole("link", { name: "Paper" });
+    expect(paperLink.getAttribute("href")).toContain("loader=paper");
   });
 });

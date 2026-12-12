@@ -316,7 +316,8 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
     return (
       <div
         data-testid="upgrade-outcome-banner"
-        className="mb-3 rounded-xl border border-status-danger-border bg-status-danger-bg p-4 shadow-xs"
+        role="alert"
+        className="notice-danger mb-3"
       >
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex items-start gap-3 min-w-0">
@@ -537,11 +538,8 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
     return (
       <div
         data-testid="upgrade-pinned-banner"
-        className={`mb-3 rounded-xl border p-4 shadow-xs ${
-          needsAttention
-            ? "border-status-warning-border bg-status-warning-bg"
-            : "border-status-info-border bg-status-info-bg"
-        }`}
+        role="status"
+        className={`mb-3 ${needsAttention ? "notice-warning" : "rounded-lg border border-border-subtle bg-surface-card px-3 py-2"}`}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-start gap-3 min-w-0">
@@ -760,11 +758,8 @@ export function UpgradePinnedBanner({ serverId }: UpgradePinnedBannerProps) {
   return (
     <div
       data-testid="upgrade-pinned-banner"
-      className={`mb-3 rounded-xl border p-4 shadow-xs ${
-        overdue || hasHealthWarning
-          ? "border-status-warning-border bg-status-warning-bg"
-          : "border-status-info-border bg-status-info-bg"
-      }`}
+      role="status"
+      className={`mb-3 ${overdue || hasHealthWarning ? "notice-warning" : "rounded-lg border border-border-subtle bg-surface-card px-3 py-2"}`}
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex items-start gap-3 min-w-0">

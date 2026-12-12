@@ -43,15 +43,15 @@ describe("ProjectCard", () => {
     expect(screen.getByText("Essential commands")).toBeInTheDocument();
   });
 
-  it("caps the tag pills and renders a +N overflow linking to the detail page", () => {
+  it("keeps the platform summary short and links the title to details", () => {
     renderCard();
     expect(screen.getByText("Paper")).toBeInTheDocument();
     expect(screen.getByText("Spigot")).toBeInTheDocument();
     expect(screen.getByText("Server-side")).toBeInTheDocument();
     expect(screen.queryByText("management")).not.toBeInTheDocument();
 
-    const overflow = screen.getByRole("link", { name: "2 more tags" });
-    expect(overflow).toHaveAttribute("href", "/marketplace/essentialsx");
+    expect(screen.queryByRole("link", { name: /more tags/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "EssentialsX" })).toHaveAttribute("href", "/marketplace/essentialsx");
   });
 
   it("shows all pills when the tag count is under the cap", () => {
@@ -62,12 +62,14 @@ describe("ProjectCard", () => {
     expect(screen.queryByRole("link", { name: /more tags/ })).not.toBeInTheDocument();
   });
 
-  it("renders a larger overflow count for tag-heavy projects", () => {
+  it("summarizes three platforms without an overflow counter", () => {
     renderCard({
       ...mockProject,
       loaders: ["paper", "spigot", "purpur", "folia", "bukkit"],
     });
-    expect(screen.getByText("+5")).toBeInTheDocument();
+    expect(screen.getByText("Purpur")).toBeInTheDocument();
+    expect(screen.queryByText("Folia")).not.toBeInTheDocument();
+    expect(screen.queryByText(/^\+\d+/)).not.toBeInTheDocument();
   });
 
   it("renders formatted downloads, follows and relative updated time", () => {

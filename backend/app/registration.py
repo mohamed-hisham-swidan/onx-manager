@@ -372,6 +372,8 @@ async def _build_live_refresh_service(
 
     return LiveRefreshService(
         layout,
+        # Pinned stop/start handlers re-enter this lease while the repo is fenced.
+        lifecycle_lease=get_lifecycle_lease_manager(),
         repo_lease=RepoLeaseManager(locks_dir=layout.locks),
         backup_service=Tier1BackupServiceAdapter(),
         runtime=runtime,

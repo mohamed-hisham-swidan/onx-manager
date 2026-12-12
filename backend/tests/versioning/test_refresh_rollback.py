@@ -3061,6 +3061,7 @@ class TestLiveRefreshAndRollback:
         assert result.health.passed is True
         assert runtime.events == ["stop", "start"]
         assert runtime.running is True
+        assert runtime.start_hooks == [f"prepare:{result.journal.journal_id}", "start"]
         assert (live / "server.properties").read_text(encoding="utf-8") == f"motd={TARGET_SHA}\n"
         assert backup.pinned[BACKUP_ID] is False
         assert _snapshot_manifest(env, result.journal.class_c_snapshot_id)["pinned"] is False

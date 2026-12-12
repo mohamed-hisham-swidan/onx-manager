@@ -228,7 +228,7 @@ export const OperationDetailsModal: React.FC<OperationDetailsModalProps> = ({
     >
       <div data-testid="operation-details-modal" className="space-y-5">
         {loadFailed && (
-          <div role="alert" className="rounded-lg border border-status-warning-border bg-status-warning-bg p-4 text-xs text-text-primary">
+          <div role="alert" className="notice-warning flex items-center justify-between gap-2">
             <p>{storeOp ? "Could not refresh. Showing last known operation state." : "Could not load operation state."}</p>
             <button type="button" onClick={retryLoad} className="mt-2 font-semibold underline">
               Retry loading status

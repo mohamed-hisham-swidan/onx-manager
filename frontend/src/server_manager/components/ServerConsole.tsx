@@ -531,41 +531,22 @@ export function ServerConsole({
       data-testid="server-console-container"
       className="flex flex-col min-w-0 min-h-[360px] h-[clamp(360px,calc(100dvh-22rem),600px)]"
     >
-      {/* Smart Crash Detected Alert Banner (loud only when crashed or recent crash) */}
       {showLoudCrashBanner && latestCrash && (
-        <div
-          data-testid="crash-alert-banner"
-          className="mb-3 p-3 rounded-xl bg-status-danger-bg border border-status-danger-border text-status-danger flex items-center justify-between gap-3 shadow-xs animate-fade-in"
-        >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="p-1.5 rounded-lg bg-status-danger-bg text-status-danger border border-status-danger-border shrink-0">
-              <Icon name="alert" size={16} />
-            </div>
-            <div className="min-w-0 text-xs">
-              <div className="font-semibold text-text-primary flex items-center gap-2 flex-wrap">
-                <span>Crash Detected:</span>
-                <span className="font-mono text-[11px] bg-status-danger-bg px-1.5 py-0.5 rounded border border-status-danger-border">
-                  {latestCrash.failure_code}
-                </span>
-                {latestCrash.blamed_mod && (
-                  <span
-                    data-testid="crash-banner-blamed-mod"
-                    className="font-mono text-[11px] bg-status-warning-bg text-status-warning px-1.5 py-0.5 rounded border border-status-warning-border font-bold"
-                  >
-                    Blamed: {latestCrash.blamed_mod}
-                  </span>
-                )}
-              </div>
-              <p className="text-text-secondary text-[11px] truncate mt-0.5">
-                {latestCrash.filename} • {latestCrash.suggested_remediation}
-              </p>
-            </div>
+        <div data-testid="crash-alert-banner" role="alert" className="notice-danger mb-3 flex flex-wrap items-center gap-2">
+          <Icon name="alert" size={15} />
+          <div className="min-w-0 flex-1">
+            <strong className="text-text-primary">Crash Detected:</strong>{" "}
+            {latestCrash.failure_code.replaceAll("_", " ").toLowerCase()}
+            {latestCrash.blamed_mod && (
+              <span data-testid="crash-banner-blamed-mod"> · Possible cause: {latestCrash.blamed_mod}</span>
+            )}
+            {latestCrash.suggested_remediation && <span> — {latestCrash.suggested_remediation}</span>}
           </div>
           <button
             type="button"
             data-testid="crash-banner-view-btn"
             onClick={() => setIsCrashModalOpen(true)}
-            className="px-3 py-1.5 rounded-lg bg-status-danger-solid hover:bg-status-danger-solid-hover text-white text-xs font-semibold shrink-0 transition-colors shadow-xs cursor-pointer"
+            className="rounded-md border border-border-default px-2.5 py-1 font-semibold text-text-primary hover:bg-surface-hover cursor-pointer"
           >
             View Crash Report
           </button>

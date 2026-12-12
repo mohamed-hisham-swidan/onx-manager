@@ -238,7 +238,8 @@ export function ServerFilesPage() {
             {c.isNonMainLiveStateReadOnly && (
               <p
                 data-testid="files-non-main-class-c-banner"
-                className="rounded-lg border border-status-warning-border bg-status-warning-bg px-3 py-2 text-xs font-medium text-status-warning"
+                role="status"
+                className="notice-warning font-medium"
               >
                 Live Data belongs to <code className="font-mono">main</code>. Viewing branch &ldquo;{c.activeBranch}&rdquo; is read-only here; switch to <code className="font-mono">main</code> to modify live world files.
               </p>

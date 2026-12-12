@@ -157,6 +157,7 @@ describe("PluginMarketplacePage Modpacks tab", () => {
         undefined,
         undefined,
         undefined,
+        undefined,
       ),
     );
 

@@ -21,6 +21,7 @@ from app.modules.plugin.infrastructure.providers import build_plugin_catalog_pro
 from app.modules.plugin.infrastructure.providers.base import PluginVersionInfo
 
 router = APIRouter(prefix="/api/v1/marketplace", tags=["marketplace"])
+_marketplace_access = Depends(require_marketplace_access("plugin:manage"))
 
 __all__ = ["router"]
 
@@ -50,7 +51,9 @@ async def search_marketplace(
         default="relevance"
     ),
     game_version: str | None = Query(default=None, max_length=32),
-    _current_user: dict = Depends(require_marketplace_access("plugin:manage")),
+    category: str | None = Query(default=None, pattern="^[a-z0-9-]{1,50}$"),
+    server_side: Literal["required", "optional"] | None = None,
+    _current_user: dict = _marketplace_access,
 ) -> PluginSearchResultsResponse:
     provider = build_plugin_catalog_provider()
     cleaned_gv = game_version.strip() if game_version and game_version.strip() else None
@@ -63,6 +66,8 @@ async def search_marketplace(
             loader=loader or None,
             sort=sort,
             game_version=cleaned_gv,
+            category=category,
+            server_side=server_side,
         )
     except DownloadError as e:
         _translate_download_error(e, not_found_msg="Marketplace search failed")
@@ -77,7 +82,7 @@ async def search_marketplace(
 @router.get("/projects/{project_id}", response_model=PluginProjectResponse)
 async def get_marketplace_project(
     project_id: str,
-    _current_user: dict = Depends(require_marketplace_access("plugin:manage")),
+    _current_user: dict = _marketplace_access,
 ) -> PluginProjectResponse:
     provider = build_plugin_catalog_provider()
     try:
@@ -111,7 +116,7 @@ async def get_marketplace_project_versions(
     project_id: str,
     limit: int = Query(default=20, ge=1, le=50),
     offset: int = Query(default=0, ge=0),
-    _current_user: dict = Depends(require_marketplace_access("plugin:manage")),
+    _current_user: dict = _marketplace_access,
 ) -> PluginVersionsResponse:
     provider = build_plugin_catalog_provider()
     try:
