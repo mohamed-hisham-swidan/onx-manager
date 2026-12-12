@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { formatBytes, formatDateTime, formatRelativeTime, parseServerDate } from "./format";
+import { notice } from "./notice";
 
 describe("formatBytes", () => {
   it("formats zero as 0 B", () => {
@@ -107,5 +108,31 @@ describe("parseServerDate", () => {
     const original = new Date("2026-10-03T11:00:00Z");
     const d = parseServerDate(original);
     expect(d).toBe(original);
+  });
+});
+
+describe("notice", () => {
+  it("preserves short human messages and trims them", () => {
+    expect(notice("Port registration failed")).toBe("Port registration failed");
+    expect(notice(new Error("Saved cleanly"))).toBe("Saved cleanly");
+    expect(notice("  padded message  ")).toBe("padded message");
+  });
+
+  it("falls back for empty or non-string input", () => {
+    expect(notice("")).toBe("Check the server and try again.");
+    expect(notice("   ")).toBe("Check the server and try again.");
+    expect(notice(null)).toBe("Check the server and try again.");
+    expect(notice(42)).toBe("Check the server and try again.");
+    expect(notice("", "Custom fallback.")).toBe("Custom fallback.");
+  });
+
+  it("falls back for diagnostic codes, class-name errors, multiline traces, and long text", () => {
+    expect(notice("PROVIDER_CODE_BROKEN happened", "Custom fallback.")).toBe("Custom fallback.");
+    expect(notice(new Error("ServerStartedEvent blew up"), "Custom fallback.")).toBe(
+      "Custom fallback.",
+    );
+    expect(notice("line one\nline two", "Custom fallback.")).toBe("Custom fallback.");
+    expect(notice("x".repeat(151), "Custom fallback.")).toBe("Custom fallback.");
+    expect(notice("y".repeat(150))).toBe("y".repeat(150));
   });
 });

@@ -81,11 +81,7 @@ export function StartingMonitorBanner({
     <div
       data-testid="starting-monitor-banner"
       data-status={isOverdue ? "warning" : "starting"}
-      className={`rounded-xl border p-4 transition-all shadow-sm ${
-        isOverdue
-          ? "border-status-warning-border bg-status-warning-bg text-text-primary"
-          : "border-status-info-border bg-status-info-bg text-text-primary"
-      } ${className}`}
+      className={`rounded-lg border border-border-subtle bg-surface-card px-3 py-2 text-text-primary ${className}`}
       role="region"
       aria-label="Starting monitor"
       aria-live="polite"
@@ -122,10 +118,10 @@ export function StartingMonitorBanner({
 
             <p className="text-xs mt-0.5 text-text-secondary">
               {isOverdue
-                ? "Startup is taking longer than configured timeout. World generation or mod downloads may still be progressing."
+                ? "Startup is taking longer than configured timeout. Check the console."
                 : isTestRun
                 ? "Waiting for isolated container log-marker confirmation before executing bot drivers..."
-                : "Gating active post-boot interactions until log-marker boot confirmation is received..."}
+                : "Waiting for the server to finish starting."}
             </p>
           </div>
         </div>
@@ -164,7 +160,7 @@ export function StartingMonitorBanner({
       </div>
 
       {/* Progress Track */}
-      <div className="mt-3 w-full bg-surface-muted rounded-full h-1.5 overflow-hidden">
+      <div className="mt-2 w-full bg-surface-muted rounded-full h-1 overflow-hidden">
         <div
           className={`h-full transition-all duration-500 ${
             isOverdue

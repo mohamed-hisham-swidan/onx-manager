@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { createAuthenticatedApi, ApiError } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
+import { notice } from "@/server_manager/utils/notice";
 import { toast } from "@/stores/toastStore";
 import type {
   ServerExposureResponse,
@@ -108,111 +109,43 @@ export function useServerExposure(
   });
 
   // 4. Mutations
+  const routeKey = queryKeys.exposure.server(serverId, branch);
+  const routeCallbacks = {
+    onSuccess: (updated: ServerExposureResponse) => {
+      queryClient.setQueryData(routeKey, updated);
+      if (updated.error_code === "EXPOSURE_TEARDOWN_PENDING" ||
+          updated.targets.some((t) => t.error_code === "EXPOSURE_TEARDOWN_PENDING")) {
+        toast("info", "Removal pending", "Retry removal in a moment.");
+      } else if (updated.aggregate_status === "ERROR") {
+        toast("error", "Route unavailable", "Check your connection settings and try again.");
+      } else if (["CLAIM_REQUIRED", "RECLAIM_REQUIRED"].includes(updated.aggregate_status)) {
+        toast("info", "Authorization needed", "Reconnect the provider to continue.");
+      } else if (updated.pending_start || updated.aggregate_status === "PENDING_START") {
+        toast("success", "Exposure Saved", "Saved — tunnel will activate automatically when this server starts.");
+      } else if (updated.aggregate_status === "STARTING") {
+        toast("info", "Exposure Starting", "Waiting for a public address.");
+      } else {
+        toast("success", updated.desired_state === "ENABLED" ? "Exposure enabled" : "Exposure disabled");
+      }
+    },
+    onError: (error: Error) => {
+      toast("error", "Route not updated", error instanceof ApiError && error.status === 409
+        ? "Retry removal before changing methods." : "Check the route settings and try again.");
+    },
+    // A rejected switch may already have committed the old route's removal.
+    onSettled: async () => {
+      await Promise.all([routeKey, queryKeys.exposure.agent(), queryKeys.servers.list()].map(
+        (queryKey) => queryClient.invalidateQueries({ queryKey }),
+      ));
+    },
+  };
   const setExposureMutation = useMutation({
     mutationFn: (body: ServerExposureUpdateRequest) => api.setServerExposure(serverId, body, branch),
-    onSuccess: (updated) => {
-      queryClient.setQueryData(queryKeys.exposure.server(serverId, branch), updated);
-      queryClient.invalidateQueries({ queryKey: queryKeys.exposure.server(serverId, branch) });
-      if (updated.method === "playit") {
-        queryClient.invalidateQueries({ queryKey: queryKeys.exposure.agent() });
-      }
-      if (updated.aggregate_status === "ERROR") {
-        toast(
-          "error",
-          "Exposure Configuration Error",
-          updated.error_message || `Exposure failed (${updated.error_code || "ERROR"}).`,
-        );
-        return;
-      }
-      if (
-        updated.aggregate_status === "CLAIM_REQUIRED" ||
-        updated.aggregate_status === "RECLAIM_REQUIRED"
-      ) {
-        toast(
-          "info",
-          "Action Required",
-          updated.error_message || "Authorization or token replacement is required to continue.",
-        );
-        return;
-      }
-      if (updated.pending_start || updated.aggregate_status === "PENDING_START") {
-        toast(
-          "success",
-          "Exposure Saved",
-          "Saved — tunnel will activate automatically when this server starts.",
-        );
-        return;
-      }
-      if (updated.aggregate_status === "STARTING") {
-        toast(
-          "info",
-          "Exposure Starting",
-          "Exposure starting — waiting for public address...",
-        );
-        return;
-      }
-      const action = updated.desired_state === "ENABLED" ? "enabled" : "disabled";
-      toast(
-        "success",
-        "Server Exposure Updated",
-        `Network exposure successfully ${action} (${updated.method}).`,
-      );
-    },
-    onError: (err: Error) => {
-      toast("error", "Exposure Update Failed", err.message || "Failed to update server exposure.");
-    },
+    ...routeCallbacks,
   });
-
   const setExposureStateMutation = useMutation({
     mutationFn: (body: ServerExposureStateUpdateRequest) => api.setServerExposureState(serverId, body, branch),
-    onSuccess: (updated) => {
-      queryClient.setQueryData(queryKeys.exposure.server(serverId, branch), updated);
-      queryClient.invalidateQueries({ queryKey: queryKeys.exposure.server(serverId, branch) });
-      if (updated.aggregate_status === "ERROR") {
-        toast(
-          "error",
-          "Exposure Configuration Error",
-          updated.error_message || `Exposure failed (${updated.error_code || "ERROR"}).`,
-        );
-        return;
-      }
-      if (
-        updated.aggregate_status === "CLAIM_REQUIRED" ||
-        updated.aggregate_status === "RECLAIM_REQUIRED"
-      ) {
-        toast(
-          "info",
-          "Action Required",
-          updated.error_message || "Authorization or token replacement is required to continue.",
-        );
-        return;
-      }
-      if (updated.pending_start || updated.aggregate_status === "PENDING_START") {
-        toast(
-          "success",
-          "Exposure Saved",
-          "Saved — tunnel will activate automatically when this server starts.",
-        );
-        return;
-      }
-      if (updated.aggregate_status === "STARTING") {
-        toast(
-          "info",
-          "Exposure Starting",
-          "Exposure starting — waiting for public address...",
-        );
-        return;
-      }
-      const action = updated.desired_state === "ENABLED" ? "enabled" : "disabled";
-      toast(
-        "success",
-        "Exposure State Updated",
-        `Server exposure successfully ${action}.`,
-      );
-    },
-    onError: (err: Error) => {
-      toast("error", "State Update Failed", err.message || "Failed to update exposure state.");
-    },
+    ...routeCallbacks,
   });
 
   const removeExposureMutation = useMutation({
@@ -221,8 +154,8 @@ export function useServerExposure(
       queryClient.invalidateQueries({ queryKey: queryKeys.exposure.server(serverId, branch) });
       toast("success", "Exposure Removed", "Server network exposure has been cleared.");
     },
-    onError: (err: Error) => {
-      toast("error", "Removal Failed", err.message || "Failed to remove exposure.");
+    onError: () => {
+      toast("error", "Removal Failed", "Failed to remove exposure.");
     },
   });
 
@@ -250,8 +183,8 @@ export function useServerExposure(
       queryClient.invalidateQueries({ queryKey: queryKeys.exposure.ports(serverId) });
       toast("success", "Target Added", `Companion target '${newTarget.service_type}' created.`);
     },
-    onError: (err: Error) => {
-      toast("error", "Target Creation Failed", err.message || "Failed to create target.");
+    onError: (error: Error) => {
+      toast("error", "Target Creation Failed", notice(error, "Check the service port and try again."));
     },
   });
 
@@ -263,8 +196,8 @@ export function useServerExposure(
       queryClient.invalidateQueries({ queryKey: queryKeys.exposure.targets(serverId, branch) });
       toast("success", "Address Updated", "Public address saved successfully.");
     },
-    onError: (err: Error) => {
-      toast("error", "Update Failed", err.message || "Failed to update public address.");
+    onError: () => {
+      toast("error", "Update Failed", "Failed to update public address.");
     },
   });
 
@@ -276,8 +209,8 @@ export function useServerExposure(
       queryClient.invalidateQueries({ queryKey: queryKeys.exposure.ports(serverId) });
       toast("success", "Target Removed", "Companion target removed successfully.");
     },
-    onError: (err: Error) => {
-      toast("error", "Deletion Failed", err.message || "Failed to delete target.");
+    onError: () => {
+      toast("error", "Deletion Failed", "Failed to delete target.");
     },
   });
 
@@ -287,8 +220,8 @@ export function useServerExposure(
       queryClient.invalidateQueries({ queryKey: queryKeys.exposure.ports(serverId) });
       toast("success", "Port Registered", "Companion port registered successfully.");
     },
-    onError: (err: Error) => {
-      toast("error", "Registration Failed", err.message || "Failed to register port.");
+    onError: () => {
+      toast("error", "Registration Failed", "Failed to register port.");
     },
   });
 
@@ -299,8 +232,8 @@ export function useServerExposure(
       queryClient.invalidateQueries({ queryKey: queryKeys.exposure.server(serverId) });
       toast("success", "Port Deleted", "Registered port removed successfully.");
     },
-    onError: (err: Error) => {
-      toast("error", "Deletion Failed", err.message || "Failed to delete port.");
+    onError: () => {
+      toast("error", "Deletion Failed", "Failed to delete port.");
     },
   });
 

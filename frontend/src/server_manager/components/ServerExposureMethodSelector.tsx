@@ -122,12 +122,8 @@ export function ServerExposureMethodSelector({
   const [isRotatingToken, setIsRotatingToken] = useState(false);
   const [hasDirtyFields, setHasDirtyFields] = useState(false);
 
-  // Method switch confirmation state (F-75-17)
-  const [pendingMethod, setPendingMethod] = useState<ExposureMethodType | null>(null);
-  const [switchConfirmInput, setSwitchConfirmInput] = useState("");
-
+  const [confirmSwitch, setConfirmSwitch] = useState(false);
   const firstInputRef = useRef<HTMLInputElement>(null);
-  const switchInputRef = useRef<HTMLInputElement>(null);
 
   // Sync draft state from server exposure only when user has not dirtied the form
   useSyncedDraft(exposure, hasDirtyFields, (syncedExposure) => {
@@ -162,34 +158,19 @@ export function ServerExposureMethodSelector({
     exposure?.targets?.some((t) => t.status === "ACTIVE")
   );
 
-  // Method card click with safety guard (F-75-17)
   const handleCardClick = (method: ExposureMethodType) => {
-    if (isReadOnly || method === draftMethod) return;
-
-    // Check if live active tunnels exist on current method
-    if (isCurrentEnabled && hasActiveTargets && exposure?.method !== method && exposure?.method !== "none") {
-      setPendingMethod(method);
-      setSwitchConfirmInput("");
-      return;
-    }
-
+    if (isReadOnly || isUpdating || method === draftMethod) return;
     onSelectMethod(method);
     setTimeout(() => firstInputRef.current?.focus(), 50);
   };
 
-  const handleConfirmSwitch = () => {
-    if (!pendingMethod) return;
-    onSelectMethod(pendingMethod);
-    setPendingMethod(null);
-    setSwitchConfirmInput("");
-    setTimeout(() => firstInputRef.current?.focus(), 50);
-  };
-
-
-
   const handleSave = () => {
     if (isReadOnly || isUpdating) return;
-
+    if (isCurrentEnabled && hasActiveTargets && exposure.method !== draftMethod && !confirmSwitch) {
+      setConfirmSwitch(true);
+      return;
+    }
+    setConfirmSwitch(false);
     if (draftMethod === "none") {
       onSaveExposure({
         method: "none",
@@ -277,7 +258,7 @@ export function ServerExposureMethodSelector({
         <ExposureMethodCards
           methods={EXPOSURE_METHODS}
           selectedId={draftMethod}
-          disabled={isReadOnly}
+          disabled={isReadOnly || isUpdating}
           onSelect={(id) => handleCardClick(id as ExposureMethodType)}
           gridClassName="grid grid-cols-1 gap-2 @xs:grid-cols-2 @3xl:grid-cols-4"
         />
@@ -441,31 +422,14 @@ export function ServerExposureMethodSelector({
                 <div
                   data-testid="cf-quick-tcp-blocked"
                   role="alert"
-                  className="space-y-2.5 rounded-xl border border-status-warning-border bg-status-warning-bg p-4"
-                >
-                  <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-status-warning">
-                    <Icon name="alert" size={16} />
-                    <span>Quick Tunnels Do Not Support Raw TCP Minecraft</span>
-                  </div>
-                  <p className="text-xs text-text-secondary leading-relaxed">
-                    Quick Tunnels only carry web traffic, not Minecraft. Use <strong>Playit.gg</strong> or a named Cloudflare tunnel instead.
-                  </p>
+                  className="text-xs text-text-secondary">
+                  Quick Tunnels only carry web traffic. Use playit.gg or a named tunnel for Minecraft.
                 </div>
               ) : (
                 <>
-              {/* Amber Player Warning Banner */}
-              <div
-                role="alert"
-                className="p-4 rounded-xl bg-status-warning-bg border border-status-warning-border space-y-2"
-              >
-                <div className="flex items-center gap-2 text-status-warning font-semibold text-xs uppercase tracking-wider">
-                  <Icon name="alert" size={16} />
-                  <span>Mandatory Player Software Requirement</span>
-                </div>
-                <p className="text-xs text-status-warning leading-relaxed">
-                  Players must install the <strong>Modflared</strong> client mod or run <code>cloudflared access tcp</code> to connect.
-                </p>
-              </div>
+              <p role="alert" className="text-xs text-text-secondary">
+                Players must install the <strong>Modflared</strong> client mod or run <code>cloudflared access tcp</code> to connect.
+              </p>
 
               {cloudflareMode === "subdomain" && (
                 <div
@@ -640,73 +604,16 @@ export function ServerExposureMethodSelector({
         </div>
       )}
 
-      {/* Method Switch Typed Confirmation Modal (F-75-17) */}
-      <Modal
-        open={Boolean(pendingMethod)}
-        onClose={() => {
-          setPendingMethod(null);
-          setSwitchConfirmInput("");
-        }}
-        title={
-          <div className="flex items-center gap-2 text-status-warning">
-            <Icon name="alert" size={20} />
-            <span>Switch Exposure Method?</span>
-          </div>
-        }
-        description="Changing exposure method will disconnect active tunnels and re-provision targets under the new method. Active player connections will be dropped."
-        size="md"
-        closeOnBackdrop={false}
-        closeOnEscape={true}
-        closeButtonAriaLabel="Close dialog"
-        initialFocusRef={switchInputRef}
-      >
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (switchConfirmInput.trim() === "SWITCH") {
-              handleConfirmSwitch();
-            }
-          }}
-          className="space-y-4"
-        >
-          <div className="space-y-2 rounded-lg bg-status-warning-bg p-3.5 border border-status-warning-border">
-            <label
-              htmlFor="switch-typed-input"
-              className="block text-xs font-semibold text-text-primary"
-            >
-              Type <span className="font-mono underline">SWITCH</span> to confirm:
-            </label>
-            <input
-              ref={switchInputRef}
-              id="switch-typed-input"
-              type="text"
-              value={switchConfirmInput}
-              onChange={(e) => setSwitchConfirmInput(e.target.value)}
-              placeholder='Type "SWITCH"'
-              className="w-full px-3 py-2 rounded-lg border border-status-warning-border bg-surface-card text-text-primary text-xs font-mono focus:ring-2 focus:ring-status-warning focus:border-transparent outline-none transition-all"
-            />
-          </div>
-
-          <div className="flex justify-end gap-3 pt-2">
-            <button
-              type="button"
-              onClick={() => {
-                setPendingMethod(null);
-                setSwitchConfirmInput("");
-              }}
-              className="px-4 py-2 rounded-lg border border-border-default text-xs font-medium text-text-secondary hover:bg-surface-hover transition-colors"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={switchConfirmInput.trim() !== "SWITCH"}
-              className="px-4 py-2 rounded-lg bg-status-warning hover:opacity-90 text-white text-xs font-medium transition-colors disabled:opacity-40 shadow-xs"
-            >
-              Switch Method
-            </button>
-          </div>
-        </form>
+      <Modal open={confirmSwitch} onClose={() => setConfirmSwitch(false)} size="sm"
+        title={draftMethod === "none" ? "Disable exposure?" : "Switch exposure method?"}
+        description="This removes the current public route and disconnects players using it.">
+        <div className="flex justify-end gap-3 text-sm">
+          <button type="button" onClick={() => setConfirmSwitch(false)}>Cancel</button>
+          <button type="button" disabled={isUpdating} onClick={handleSave}
+            className="rounded-lg bg-accent-primary px-3 py-2 text-accent-contrast-text">
+            {draftMethod === "none" ? "Disable" : "Switch method"}
+          </button>
+        </div>
       </Modal>
     </section>
   );

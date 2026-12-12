@@ -44,6 +44,13 @@ class PlayitApiError(Exception):
         self.provider_type: str = provider_type or ""
         self.provider_status: str = provider_status or ""
 
+    @property
+    def transient_read_failure(self) -> bool:
+        """Only transport and server failures warrant immediate inventory retries."""
+        return not isinstance(self, (PlayitAuthError, PlayitRateLimitError)) and (
+            self.status_code is None or self.status_code >= 500
+        )
+
 
 class PlayitAuthError(PlayitApiError):
     """Authentication failure (e.g. invalid/revoked agent secret)."""

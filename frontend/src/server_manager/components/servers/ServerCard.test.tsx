@@ -124,4 +124,55 @@ describe("ServerCard", () => {
     expect(startButton.className).toContain("text-accent-contrast-text");
     expect(startButton.className).toContain("hover:bg-accent-hover");
   });
+
+  function renderCard(extraProps: { backupLabel?: string; canExpose?: boolean }) {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    return render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <ServerCard
+            server={runningServer}
+            telemetry={{
+              players: 0,
+              tps: 20.0,
+              ramUsedMb: 1024,
+              ramLimitMb: 4096,
+              cpuPercent: 12.5,
+              hasLiveMetrics: true,
+            }}
+            {...extraProps}
+            isDeleting={false}
+            isBusy={false}
+            isStartCooldown={false}
+            copiedAddressId={null}
+            canPower={true}
+            onStart={vi.fn()}
+            onStop={vi.fn()}
+            onRestart={vi.fn()}
+            onRetryProvisioning={vi.fn()}
+            onCopyAddress={vi.fn()}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+  }
+
+  it("shows the latest backup label and an Exposure network link when permitted", () => {
+    renderCard({ backupLabel: "Backup 2h ago", canExpose: true });
+
+    expect(screen.getByText("Backup 2h ago")).toBeInTheDocument();
+    const exposureLink = screen.getByRole("link", { name: "Exposure Purpur Survival" });
+    expect(exposureLink).toHaveAttribute("href", "/servers/srv-1/network");
+    expect(exposureLink.className).toContain("text-text-muted");
+    expect(exposureLink.className).toContain("hover:text-text-primary");
+  });
+
+  it("omits the backup label and Exposure link when not permitted", () => {
+    renderCard({ canExpose: false });
+
+    expect(screen.queryByText(/^Backup /)).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Exposure Purpur Survival" })).not.toBeInTheDocument();
+  });
 });

@@ -159,7 +159,7 @@ export function PlayitClaimCard({
         {onResetAgent && isResetConfirmOpen && (
           <div
             role="alert"
-            className="space-y-3 rounded-lg border border-status-danger-border bg-status-danger-bg p-4"
+            className="space-y-3 border-t border-border-subtle pt-3"
           >
             <p className="text-xs font-semibold text-status-danger">
               This resets the shared playit.gg agent for the panel and all servers.
@@ -249,7 +249,7 @@ export function PlayitClaimCard({
         </div>
       ) : isExpired ? (
         /* Expired State - Explicit user regeneration required (F-74-09) */
-        <div className="rounded-lg border border-status-danger-border bg-status-danger-bg p-4 space-y-3">
+        <div className="flex flex-wrap items-center gap-3 text-text-secondary">
           <div className="flex items-center gap-2 text-xs font-medium text-status-danger">
             <Icon name="alert" size={16} />
             <span>Claim code expired. Please generate a new claim to continue.</span>

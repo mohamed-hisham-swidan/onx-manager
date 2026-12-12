@@ -6,9 +6,11 @@ import { queryKeys } from "@/services/queryClient";
 import { useActivityStore, type ActivityEvent } from "@/stores/activityStore";
 import { useEffectiveConnectionState, useIsChannelDegraded } from "@/stores/wsStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
-import { toast } from "@/stores/toastStore";
+import { Modal } from "@/components/ui/Modal";
+import { activityLabel, activitySummary } from "@/server_manager/utils/activityLabel";
+import { useVisibleRows } from "./useVisibleRows";
 import type { OperationStatus, OperationSummary } from "@/operations/types";
-import { formatBytes, formatRelativeTime, parseServerDate } from "@/server_manager/utils/format";
+import { formatRelativeTime, parseServerDate } from "@/server_manager/utils/format";
 import type { ServerActivityLog, ServerResponse } from "@/server_manager/types";
 import type { HostResourceBudget } from "@/types";
 
@@ -39,6 +41,9 @@ function presentEventType(
   const name = serverName || "Server";
   const lower = eventType.toLowerCase();
 
+  if (lower.includes("exposure")) {
+    return { icon: "network", toneClass: "bg-surface-muted text-text-secondary", message: activityLabel(eventType) };
+  }
   if (lower.includes("crashed")) {
     return {
       icon: "alert",
@@ -53,7 +58,7 @@ function presentEventType(
       message: `Backup failed on ${name}`,
     };
   }
-  if (lower.includes("backup")) {
+  if (lower.includes("backup") && /completed|created|succeeded/.test(lower)) {
     return {
       icon: "backup",
       toneClass: "bg-status-success-bg text-status-success",
@@ -67,14 +72,14 @@ function presentEventType(
       message: `Plugin removed from ${name}`,
     };
   }
-  if (lower.includes("plugin")) {
+  if (lower.includes("plugin") && lower.includes("install")) {
     return {
       icon: "plugin",
       toneClass: "bg-status-info-bg text-status-info",
       message: `Plugin installed on ${name}`,
     };
   }
-  if (lower.includes("started")) {
+  if (lower === "serverstarted" || lower === "server.started" || lower === "serverstartedevent") {
     return {
       icon: "play",
       toneClass: "bg-status-success-bg text-status-success",
@@ -155,7 +160,7 @@ function presentEventType(
   return {
     icon: "activity",
     toneClass: "bg-surface-muted text-text-secondary",
-    message: `${eventType.replace(/Event$/i, "")} on ${name}`,
+    message: `${activityLabel(eventType)} on ${name}`,
   };
 }
 
@@ -178,7 +183,7 @@ function formatOperationTitle(opType: string): string {
   if (OPERATION_TITLE_MAP[key]) {
     return OPERATION_TITLE_MAP[key];
   }
-  return opType
+  return activityLabel(opType)
     .trim()
     .toLowerCase()
     .replace(/[_.-]+/g, " ")
@@ -188,7 +193,7 @@ function formatOperationTitle(opType: string): string {
 const SUMMARY_HEX_PLUGIN_RE = /'([0-9a-f]{32})'/i;
 
 function formatActivitySummary(log: ServerActivityLog, fallback: string): string {
-  const raw = log.summary?.trim();
+  const raw = activitySummary(log.summary?.trim() ?? "", log.event_type);
   if (!raw) return fallback;
 
   if (SUMMARY_HEX_PLUGIN_RE.test(raw) && log.details && typeof log.details === "object") {
@@ -298,12 +303,12 @@ function recordSeenEvent(
 export function DashboardActivityPanel({
   servers,
   serverNames,
-  hostBudget,
 }: DashboardActivityPanelProps) {
   const api = useMemo(() => createAuthenticatedApi(), []);
   const queryClient = useQueryClient();
   const [filter, setFilter] = useState<ActivityFilter>("all");
-  const [copiedEndpointId, setCopiedEndpointId] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const { ref, limit } = useVisibleRows(56);
   const liveEvents = useActivityStore((s) => s.events);
   const clearedBeforeMs = useActivityStore((s) => s.clearedBeforeMs);
   const dismissBefore = useActivityStore((s) => s.dismissBefore);
@@ -360,6 +365,7 @@ export function DashboardActivityPanel({
         icon: pres.icon,
         toneClass: pres.toneClass,
         title: pres.message,
+        subtitle: ev.event_type.toLowerCase().includes("exposure") ? resolvedName : undefined,
       });
     }
 
@@ -473,66 +479,36 @@ export function DashboardActivityPanel({
       ? "bg-status-warning"
       : "bg-text-muted";
 
-  const diskTotalBytes =
-    typeof hostBudget?.disk_total_bytes === "number" && hostBudget.disk_total_bytes > 0
-      ? hostBudget.disk_total_bytes
-      : null;
-  const diskFreeBytes =
-    diskTotalBytes !== null &&
-    typeof hostBudget?.disk_free_bytes === "number" &&
-    hostBudget.disk_free_bytes >= 0
-      ? Math.min(hostBudget.disk_free_bytes, diskTotalBytes)
-      : null;
-  const diskUsedBytes =
-    diskTotalBytes !== null &&
-    typeof hostBudget?.disk_used_bytes === "number" &&
-    hostBudget.disk_used_bytes >= 0
-      ? Math.min(hostBudget.disk_used_bytes, diskTotalBytes)
-      : diskTotalBytes !== null && diskFreeBytes !== null
-        ? diskTotalBytes - diskFreeBytes
-        : null;
-  const diskUsedPct =
-    diskTotalBytes !== null && diskUsedBytes !== null
-      ? Math.min(100, Math.max(0, Math.round((diskUsedBytes / diskTotalBytes) * 100)))
-      : null;
-
-  const endpointServers = useMemo(
-    () => servers.filter((s) => Boolean(s.public_address?.trim())),
-    [servers],
+  const feed = (items: UnifiedFeedItem[]) => (
+    <ul role="list" className="divide-y divide-border-subtle px-4">
+      {items.map((item) => {
+        const content = (
+          <div className="flex h-[55px] w-full items-center gap-2.5 text-left">
+            <div className={`flex size-7 shrink-0 items-center justify-center rounded-lg ${item.toneClass}`}><Icon name={item.icon} size={14} /></div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate text-xs font-medium" title={item.title}>{item.title}</span>
+                {item.statusBadge && <span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] ${item.statusBadge.className}`}>{item.statusBadge.label}</span>}
+              </div>
+              {item.subtitle && <p className="truncate text-[11px] text-text-muted">{item.subtitle}</p>}
+            </div>
+            <span className="shrink-0 text-[11px] text-text-muted">{item.timestampMs ? formatRelativeTime(item.timestampMs) || "just now" : ""}</span>
+          </div>
+        );
+        return <li key={item.key}>{item.operationId ? (
+          <button type="button" className="w-full rounded-lg hover:bg-surface-hover" onClick={() => {
+            setHistoryOpen(false);
+            void handleOpenOperation(item.operationId!);
+          }}>{content}</button>
+        ) : content}</li>;
+      })}
+    </ul>
   );
-
-  function endpointDotClass(status: string): string {
-    if (status === "running") return "bg-status-success";
-    if (
-      status === "starting" ||
-      status === "provisioning" ||
-      status === "stopping" ||
-      status === "restoring"
-    ) {
-      return "bg-status-warning";
-    }
-    if (
-      status === "crashed" ||
-      status === "broken" ||
-      status === "provisioning_failed"
-    ) {
-      return "bg-status-danger";
-    }
-    return "bg-text-muted";
-  }
-
-  function handleCopyEndpoint(address: string, serverId: string) {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(address).catch(() => {});
-    }
-    setCopiedEndpointId(serverId);
-    toast("info", "Address copied", `Copied ${address}`);
-  }
 
   return (
     <section
       aria-label="Activity and Tasks"
-      className="flex h-full min-h-[280px] max-h-[520px] flex-col overflow-hidden rounded-xl border border-border-subtle bg-surface-card"
+      className="flex min-h-0 flex-1 flex-col rounded-xl border border-border-subtle bg-surface-card"
     >
       {/* Panel Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle px-4 py-3">
@@ -587,186 +563,18 @@ export function DashboardActivityPanel({
         </div>
       </div>
 
-      {clearedBeforeMs !== null && (
-        <div className="flex items-center justify-between gap-2 border-b border-border-subtle bg-surface-muted/40 px-4 py-2">
-          <span className="text-[11px] font-medium text-text-muted">
-            Activity cleared earlier
-          </span>
-          <button
-            type="button"
-            onClick={resetClearedHistory}
-            className="rounded-md px-2 py-1 text-[11px] font-semibold text-text-accent transition-colors hover:bg-surface-hover hover:underline cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
-          >
-            Show History
-          </button>
-        </div>
-      )}
-
-      {/* Feed Content */}
-      <div className="flex-1 overflow-y-auto px-4">
-        {feedItems.length === 0 ? (
-          <div className="flex h-full min-h-[160px] flex-col items-center justify-center py-6 text-center">
-            <div className="mb-2 flex h-9 w-9 items-center justify-center rounded-xl bg-surface-muted text-text-muted">
-              <Icon name="activity" size={16} />
-            </div>
-            <p className="text-xs text-text-muted max-w-[230px]">
-              No recent activity yet. Server actions, backups, and tasks appear here.
-            </p>
-          </div>
-        ) : (
-          <ul role="list" className="divide-y divide-border-subtle/70">
-            {feedItems.map((item) => {
-              const relTime = item.timestampMs
-                ? formatRelativeTime(item.timestampMs) || "just now"
-                : "";
-              const content = (
-                <div className="flex items-center gap-2.5 py-2.5 text-left w-full">
-                  <div
-                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${item.toneClass}`}
-                  >
-                    <Icon name={item.icon} size={13} />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="truncate text-xs font-medium text-text-primary">
-                        {item.title}
-                      </span>
-                      {item.statusBadge && (
-                        <span
-                          className={`inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${item.statusBadge.className}`}
-                        >
-                          {item.statusBadge.label}
-                        </span>
-                      )}
-                    </div>
-                    {item.subtitle && (
-                      <p className="truncate text-[11px] text-text-muted">
-                        {item.subtitle}
-                      </p>
-                    )}
-                  </div>
-                  {relTime && (
-                    <span className="shrink-0 text-[11px] font-mono tabular-nums text-text-muted whitespace-nowrap">
-                      {relTime}
-                    </span>
-                  )}
-                </div>
-              );
-
-              return (
-                <li key={item.key}>
-                  {item.operationId ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void handleOpenOperation(item.operationId!);
-                      }}
-                      className="w-full rounded-lg transition-colors hover:bg-surface-hover/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus cursor-pointer"
-                    >
-                      {content}
-                    </button>
-                  ) : (
-                    content
-                  )}
-                </li>
-              );
-            })}
-          </ul>
+      <div ref={ref} className="min-h-0 flex-1">
+        {feedItems.length ? feed(feedItems.slice(0, limit)) : (
+          <p className="mx-auto max-w-56 py-6 text-center text-xs text-text-muted">No recent activity yet. Server actions, backups, and tasks appear here.</p>
         )}
       </div>
-
-      {/* Host Storage & Active Endpoints (derived from already-loaded data) */}
-      <div className="space-y-3 border-t border-border-subtle bg-surface-muted/40 px-4 py-3">
-        {diskTotalBytes !== null && (
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-text-muted">
-                <Icon name="hard-drive" size={12} />
-                <span>Host Storage</span>
-              </div>
-              <span className="font-mono text-[11px] tabular-nums text-text-secondary whitespace-nowrap">
-                {diskUsedPct}% used
-              </span>
-            </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-muted">
-              <div
-                className={`h-full transition-all duration-300 ${
-                  (diskUsedPct ?? 0) >= 90
-                    ? "bg-status-danger"
-                    : (diskUsedPct ?? 0) >= 75
-                      ? "bg-status-warning"
-                      : "bg-accent-primary"
-                }`}
-                style={{ width: `${diskUsedPct ?? 0}%` }}
-              />
-            </div>
-            <div className="flex items-center justify-between gap-2 text-[11px]">
-              <span className="truncate text-text-muted">
-                Disk Free: {formatBytes(diskFreeBytes)} free of{" "}
-                {formatBytes(diskTotalBytes)}
-              </span>
-              {hostBudget?.disk_path && (
-                <span
-                  className="max-w-[45%] truncate font-mono text-text-muted"
-                  title={hostBudget.disk_path}
-                >
-                  {hostBudget.disk_path}
-                </span>
-              )}
-            </div>
-          </div>
-        )}
-
-        <div className="space-y-1.5">
-          <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-text-muted">
-            <Icon name="globe" size={12} />
-            <span>Active Endpoints</span>
-          </div>
-
-          {endpointServers.length === 0 ? (
-            <p className="text-[11px] text-text-muted">No public tunnels active</p>
-          ) : (
-            <ul role="list" className="space-y-1">
-              {endpointServers.map((s) => {
-                const address = s.public_address!.trim();
-                const isCopied = copiedEndpointId === s.server_id;
-                return (
-                  <li
-                    key={s.server_id}
-                    className="flex items-center justify-between gap-2"
-                  >
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span
-                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${endpointDotClass(s.status)}`}
-                        aria-hidden="true"
-                      />
-                      <span className="truncate text-xs font-medium text-text-primary">
-                        {s.name}
-                      </span>
-                      <span className="truncate font-mono text-[11px] text-text-muted">
-                        {address}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleCopyEndpoint(address, s.server_id)}
-                      aria-label={`Copy public address ${address}`}
-                      title={`Copy public address: ${address}`}
-                      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-surface-hover hover:text-text-primary cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
-                    >
-                      <Icon
-                        name={isCopied ? "check" : "copy"}
-                        size={12}
-                        className={isCopied ? "text-status-success" : undefined}
-                      />
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </div>
+      <div className="flex justify-end gap-4 border-t border-border-subtle px-4 py-3 text-xs text-text-accent">
+        {clearedBeforeMs !== null && <button type="button" onClick={resetClearedHistory}>Show History</button>}
+        {feedItems.length > 0 && <button type="button" onClick={() => setHistoryOpen(true)}>View history</button>}
       </div>
+      <Modal open={historyOpen} title="Activity history" onClose={() => setHistoryOpen(false)}>
+        {historyOpen && feed(feedItems)}
+      </Modal>
     </section>
   );
 }

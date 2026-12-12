@@ -271,3 +271,37 @@ describe("ServerActivityPage", () => {
     expect(mockApi.getServerBranches).not.toHaveBeenCalled();
   });
 });
+
+describe("activityLabel humanization", () => {
+  // Imported lazily so the pure-util assertions stay next to the page that renders them.
+  it("humanizes PascalCase, dot-case, and snake-case event names", async () => {
+    const { activityLabel } = await import("@/server_manager/utils/activityLabel");
+    expect(activityLabel("ServerStartedEvent")).toBe("Server started");
+    expect(activityLabel("server.stopped")).toBe("Server stopped");
+    expect(activityLabel("server.crashed")).toBe("Server crashed");
+    expect(activityLabel("plugin.disabled")).toBe("Plugin disabled");
+    expect(activityLabel("EXPOSURE_TEARDOWN_PENDING")).toBe("Exposure teardown pending");
+    expect(activityLabel("")).toBe("Server updated");
+  });
+
+  it("drops the redundant leading Server on exposure events", async () => {
+    const { activityLabel } = await import("@/server_manager/utils/activityLabel");
+    expect(activityLabel("ServerExposureMethodChangedEvent")).toBe("Exposure method changed");
+  });
+
+  it("humanizes raw event names embedded in summaries", async () => {
+    const { activitySummary } = await import("@/server_manager/utils/activityLabel");
+    expect(activitySummary("ServerStartedEvent happened", "ServerStartedEvent")).toBe(
+      "Server started happened",
+    );
+    expect(
+      activitySummary("Removal failed with EXPOSURE_TEARDOWN_PENDING code", "server.stopped"),
+    ).toBe("Removal failed with Exposure teardown pending code");
+    expect(activitySummary("BackupCompletedEvent recorded", "backup.completed")).toBe(
+      "Backup completed recorded",
+    );
+    expect(activitySummary("Alpha SMP started cleanly", "server.started")).toBe(
+      "Alpha SMP started cleanly",
+    );
+  });
+});

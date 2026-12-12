@@ -1,6 +1,4 @@
 import { Link } from "react-router-dom";
-import { Icon } from "@/components/ui/Icon";
-import { PageHeader } from "@/components/ui/PageHeader";
 import { formatUptime } from "@/server_manager/components/servers/serversUtils";
 import {
   isAttentionStatus,
@@ -11,8 +9,6 @@ import type { ServerResponse } from "@/server_manager/types";
 import type { HealthDashboardResponse, HealthResponse } from "@/types";
 
 export interface DashboardHeaderProps {
-  isLocal: boolean;
-  showFullControls: boolean;
   health?: HealthResponse | null;
   setupVersion?: string | null;
   healthDashboard?: HealthDashboardResponse | null;
@@ -35,8 +31,6 @@ function isDatabaseReady(dbStatus: string | undefined): boolean {
 }
 
 export function DashboardHeader({
-  isLocal,
-  showFullControls,
   health,
   setupVersion,
   healthDashboard,
@@ -91,119 +85,32 @@ export function DashboardHeader({
     : "/servers?status=attention";
 
   return (
-    <header className="space-y-4">
-      <PageHeader
-        title="Dashboard"
-        icon="dashboard"
-        className="mb-0!"
-        description={isLocal && !showFullControls
-          ? "Local fleet health, resources, and quick sharing."
-          : "Live fleet health, resources, and recent activity."}
-        actions={(permissions.canImport || permissions.canCreate) && (
-          <>
-            {permissions.canImport && (
-              <Link
-                to="/servers/import"
-                className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3.5 text-xs font-semibold text-text-primary transition-colors hover:border-border-strong hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
-              >
-                <Icon name="upload" size={14} />
-                <span>Import</span>
-              </Link>
-            )}
-            {permissions.canCreate && (
-              <Link
-                to="/servers/create"
-                className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-accent-primary px-4 text-xs font-semibold text-accent-contrast-text shadow-xs transition-colors hover:bg-accent-hover active:bg-accent-active focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
-              >
-                <Icon name="plus" size={14} />
-                <span>New Server</span>
-              </Link>
-            )}
-          </>
-        )}
-      />
-
-      {(dockerKnown || dbKnown || versionLabel || panelUptime) && (
-        <div
-          role="status"
-          aria-label="Daemon status"
-          className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pl-0.5 text-xs text-text-secondary"
-        >
-          {dockerKnown && (
-            <span className="inline-flex items-center gap-1.5 font-medium whitespace-nowrap">
-              <span
-                className={`h-2 w-2 rounded-full ${dockerConnected ? "bg-status-success" : "bg-status-danger"}`}
-                aria-hidden="true"
-              />
-              <span className={dockerConnected ? "text-status-success" : "text-status-danger"}>
-                {dockerConnected ? "Docker Connected" : "Docker Offline"}
-              </span>
-            </span>
-          )}
-
-          {dockerKnown && dbKnown && <span className="text-text-muted" aria-hidden="true">·</span>}
-
-          {dbKnown && (
-            <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${dbReady ? "bg-status-success" : "bg-status-warning"}`}
-                aria-hidden="true"
-              />
-              <span className={dbReady ? "text-text-secondary" : "text-status-warning"}>
-                {dbReady ? "Database Ready" : "Database Degraded"}
-              </span>
-            </span>
-          )}
-
-          {versionLabel && (
-            <>
-              {(dockerKnown || dbKnown) && <span className="text-text-muted" aria-hidden="true">·</span>}
-              <span className="font-mono text-text-muted whitespace-nowrap">{versionLabel}</span>
-            </>
-          )}
-
-          {panelUptime && (
-            <>
-              <span className="text-text-muted" aria-hidden="true">·</span>
-              <span className="font-mono text-text-muted whitespace-nowrap tabular-nums">
-                Panel {panelUptime.replace(/^Up\s+/i, "up ")}
-              </span>
-            </>
-          )}
-        </div>
-      )}
-
-      {/* Actionable Attention Banner */}
-      {showAttentionBanner && (
-        <div
-          role="alert"
-          className="flex flex-col gap-3 rounded-xl border border-status-danger/40 bg-status-danger-bg px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
-        >
-          <div className="flex items-start sm:items-center gap-2.5 min-w-0">
-            <Icon name="alert" size={16} className="mt-0.5 sm:mt-0 shrink-0 text-status-danger" />
-            <p className="text-xs sm:text-sm font-medium text-text-primary">
-              {health?.docker === false
-                ? "Docker engine is offline. Containers cannot start until Docker recovers."
-                : attentionServers.length === 1
-                  ? `${attentionServers[0].name} needs attention (${attentionServers[0].status.replace(/_/g, " ")}).`
-                  : attentionServers.length > 1
-                    ? `${attentionServers.length} servers require attention.`
-                    : `${criticalCount} server health check${criticalCount === 1 ? "" : "s"} reported critical.`}
-            </p>
-          </div>
-          {(attentionServers.length > 0 || criticalCount > 0) && (
-            <Link
-              to={targetHref}
-              className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-status-danger/40 bg-surface-card px-3 text-xs font-semibold text-status-danger transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
-            >
-              <Icon name="terminal" size={13} />
-              <span>
-                {singleTargetServerId ? "Open Console" : "Inspect Servers"}
-              </span>
-            </Link>
-          )}
-        </div>
-      )}
+    <header className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-text-secondary">
+      <h1 className="text-2xl font-semibold tracking-tight text-text-primary">Dashboard</h1>
+      <div role="status" aria-label="Daemon status" className="flex flex-wrap items-center gap-3">
+        {dockerKnown && <span className="flex items-center gap-1.5">
+          <span className={`size-2 rounded-full ${dockerConnected ? "bg-status-success" : "bg-status-danger"}`} />
+          {dockerConnected ? "Docker Connected" : "Docker Offline"}
+        </span>}
+        {dbKnown && <span className="flex items-center gap-1.5">
+          <span className={`size-2 rounded-full ${dbReady ? "bg-status-success" : "bg-status-warning"}`} />
+          {dbReady ? "Database Ready" : "Database Degraded"}
+        </span>}
+        {versionLabel && <span className="text-text-muted">{versionLabel}</span>}
+        {panelUptime && <span className="text-text-muted">Panel {panelUptime}</span>}
+      </div>
+      <div className="ml-auto flex items-center gap-4 font-medium">
+        {permissions.canImport && <Link to="/servers/import" className="hover:underline">Import</Link>}
+        {permissions.canCreate && <Link to="/servers/create" className="rounded-lg bg-accent-primary px-3 py-2 text-accent-contrast-text hover:bg-accent-hover">New Server</Link>}
+      </div>
+      {showAttentionBanner && <div role="alert" className="flex min-w-0 basis-full items-center gap-3">
+        <span className="truncate">{health?.docker === false ? "Docker engine is offline. Start Docker to resume."
+          : attentionServers.length === 1 ? `${attentionServers[0].name} needs attention (${attentionServers[0].status.replace(/_/g, " ")}).`
+          : `${attentionServers.length || criticalCount} servers need attention.`}</span>
+        {(attentionServers.length > 0 || criticalCount > 0) && <Link className="shrink-0 text-text-accent hover:underline" to={targetHref}>
+          {singleTargetServerId ? "Open Console" : "Inspect Servers"}
+        </Link>}
+      </div>}
     </header>
   );
 }

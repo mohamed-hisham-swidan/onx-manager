@@ -670,7 +670,7 @@ describe("ServerExposurePage", () => {
     expect(screen.queryByRole("button", { name: /Reset playit Agent/i })).not.toBeInTheDocument();
   });
 
-  it("requires typed confirmation when switching methods with active targets", async () => {
+  it("requires confirmation on Apply, not on card selection, when switching methods with active targets", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "playit",
@@ -695,25 +695,40 @@ describe("ServerExposurePage", () => {
 
     renderServerExposurePage();
 
-    // Click Port Forward method card while playit is ENABLED and ACTIVE
+    // Click Port Forward method card while playit is ENABLED and ACTIVE:
+    // selection only changes the draft, confirmation happens on Apply.
     const portForwardCard = await screen.findByRole("button", { name: /Port Forward/i });
     fireEvent.click(portForwardCard);
 
-    expect(screen.getByText("Switch Exposure Method?")).toBeInTheDocument();
-    const typedInput = screen.getByLabelText(/Type SWITCH to confirm/i);
-    const confirmSwitchBtn = screen.getByRole("button", { name: "Switch Method" });
+    expect(screen.queryByText("Switch exposure method?")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Type SWITCH to confirm/i)).not.toBeInTheDocument();
+    expect(mockSetServerExposure).not.toHaveBeenCalled();
 
-    // Blocked until exact string "SWITCH" typed (F-75-17)
-    expect(confirmSwitchBtn).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: /^Save$/ }));
 
-    fireEvent.change(typedInput, { target: { value: "switch" } }); // Case sensitive
-    expect(confirmSwitchBtn).toBeDisabled();
+    expect(screen.getByText("Switch exposure method?")).toBeInTheDocument();
+    expect(
+      screen.getByText("This removes the current public route and disconnects players using it."),
+    ).toBeInTheDocument();
+    const confirmSwitchBtn = screen.getByRole("button", { name: "Switch method" });
+    expect(confirmSwitchBtn).not.toBeDisabled();
+    expect(mockSetServerExposure).not.toHaveBeenCalled();
 
-    fireEvent.change(typedInput, { target: { value: "SWITCH" } });
-    expect(confirmSwitchBtn).toBeEnabled();
-
+    mockSetServerExposure.mockResolvedValueOnce({
+      ...defaultExposureResponse,
+      method: "port_forward",
+      desired_state: "ENABLED",
+      aggregate_status: "STARTING",
+    });
     fireEvent.click(confirmSwitchBtn);
-    expect(screen.queryByText("Switch Exposure Method?")).not.toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(mockSetServerExposure).toHaveBeenCalledWith(
+        "srv-123",
+        expect.objectContaining({ method: "port_forward", desired_state: "ENABLED" }),
+      );
+    });
+    expect(screen.queryByText("Switch exposure method?")).not.toBeInTheDocument();
   });
 
   it("opens disable confirmation modal and patches DISABLED state", async () => {
@@ -762,7 +777,7 @@ describe("ServerExposurePage", () => {
     });
   });
 
-  it("renders token-revoked prompt on RECLAIM_REQUIRED status", async () => {
+  it("renders reconnect prompt on RECLAIM_REQUIRED status without the raw error code", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "cloudflare_tcp",
@@ -776,11 +791,13 @@ describe("ServerExposurePage", () => {
     renderServerExposurePage();
 
     expect(
-      await screen.findByText("Exposure Credentials Revoked or Invalidated")
+      await screen.findByText("Reconnect your provider to restore access.")
     ).toBeInTheDocument();
+    expect(screen.queryByText("Exposure Credentials Revoked or Invalidated")).not.toBeInTheDocument();
+    expect(screen.queryByText("TOKEN_REVOKED")).not.toBeInTheDocument();
   });
 
-  it("renders error banner with error code on ERROR status", async () => {
+  it("renders a humanized error banner without raw codes or provider messages on ERROR status", async () => {
     mockGetServerExposure.mockResolvedValue({
       ...defaultExposureResponse,
       method: "port_forward",
@@ -793,9 +810,12 @@ describe("ServerExposurePage", () => {
     renderServerExposurePage();
 
     expect(
-      await screen.findByText("Router failed to respond to UPnP IGD request")
+      await screen.findByText("Check the address and provider settings, then try again.")
     ).toBeInTheDocument();
-    expect(screen.getByText("UPNP_TIMEOUT")).toBeInTheDocument();
+    expect(screen.queryByText("UPNP_TIMEOUT")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Router failed to respond to UPnP IGD request"),
+    ).not.toBeInTheDocument();
   });
 
   it("mounts playit claim card when host agent is unclaimed", async () => {
@@ -905,8 +925,17 @@ describe("ServerExposurePage", () => {
     fireEvent.click(saveBtn);
 
     await waitFor(() => {
-      expect(mockToast).toHaveBeenCalledWith("error", "Exposure Update Failed", "Cloudflare API error (401 Unauthorized)");
+      expect(mockToast).toHaveBeenCalledWith(
+        "error",
+        "Route not updated",
+        "Check the route settings and try again.",
+      );
     });
+    expect(mockToast).not.toHaveBeenCalledWith(
+      "error",
+      "Exposure Update Failed",
+      "Cloudflare API error (401 Unauthorized)",
+    );
 
     // Form inputs remain editable
     expect(hostnameInput).toBeEnabled();
@@ -1186,7 +1215,11 @@ describe("ServerExposurePage", () => {
       expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent("Error");
       expect(screen.queryByTestId("topology-node-engine-status")).not.toBeInTheDocument();
       expect(screen.queryByText("Tunnel active")).not.toBeInTheDocument();
-      expect(screen.getByText("Agent disconnected")).toBeInTheDocument();
+      expect(
+        screen.getByText("Check the address and provider settings, then try again."),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("Agent disconnected")).not.toBeInTheDocument();
+      expect(screen.queryByText("TUNNEL_DOWN")).not.toBeInTheDocument();
     });
 
     it("shows one Connection Status pill and one public address", async () => {

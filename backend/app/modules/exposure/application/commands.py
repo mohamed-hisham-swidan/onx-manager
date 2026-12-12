@@ -692,8 +692,19 @@ async def _delete_owned_playit_route(
         api_client, secret, [route.id for route in matches]
     ):
         return False
-    refreshed = await _fetch_playit_inventory(api_client, secret)
-    return not any(_matches(route) for route in refreshed.tunnels)
+    # Rundata may lag a confirmed delete. Retry reads only, never replay the delete.
+    for delay in (0, 0.3, 0.7, 1.2):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            refreshed = await _fetch_playit_inventory(api_client, secret)
+        except PlayitApiError as exc:
+            if not exc.transient_read_failure:
+                raise
+            continue
+        if not any(_matches(route) for route in refreshed.tunnels):
+            return True
+    return False
 
 
 async def _detach_target(
@@ -763,19 +774,22 @@ async def _disable_server_route(
         exposure = await repo.get(server_id, branch_name=branch_name)
         if exposure is None:
             return None
-        if exposure.desired_state == DesiredState.DISABLED and not any(
-            target.error_code == TEARDOWN_PENDING for target in exposure.targets
-        ):
-            return exposure
-        exposure.disable()
-        for target in exposure.targets:
-            target.set_error(TEARDOWN_PENDING, "Managed route removal is not yet confirmed.")
-        await repo.save(exposure)
-        for event in exposure.collect_events():
-            uow.add_event(event)
+        if exposure.desired_state == DesiredState.DISABLED:
+            targets = [t for t in exposure.targets if t.error_code == TEARDOWN_PENDING]
+            if not targets:
+                return exposure
+        else:
+            exposure.disable()
+            targets = exposure.targets
+            for target in targets:
+                target.set_error(TEARDOWN_PENDING, "Managed route removal is not yet confirmed.")
+            await repo.save(exposure)
+            for event in exposure.collect_events():
+                uow.add_event(event)
         agent = await SQLHostAgentRepository(uow.session).get()
         await uow.commit()
 
+    detached = False
     if exposure.method == ExposureMethod.CLOUDFLARE_TCP:
         try:
             await get_server_cloudflared_supervisor(
@@ -785,7 +799,7 @@ async def _disable_server_route(
         except Exception:
             logger.warning("Could not stop owned tunnel for %s:%s", server_id, branch_name)
             detached = False
-    for target in exposure.targets:
+    for target in targets:
         if exposure.method != ExposureMethod.CLOUDFLARE_TCP:
             try:
                 manual = target.service_type == ServiceType.JAVA and _manual_java_host(exposure)
@@ -1129,7 +1143,7 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
         ):
             raise ValidationError("Start the server before requesting a custom router mapping")
 
-        if desired == DesiredState.ENABLED and previous is not None:
+        if previous is not None and previous.desired_state == DesiredState.ENABLED:
             _require_routes_detached(previous)
 
         if previous is not None and (
@@ -1610,9 +1624,22 @@ class EnableServerExposureHandler(CommandHandler[EnableServerExposureCommand]):
                 uow.session, server, command.branch_name
             )
 
+            previous = await SQLServerExposureRepository(uow.session).get(
+                command.server_id, branch_name=ctx["branch_name"]
+            )
+
+        if previous and previous.desired_state == DesiredState.DISABLED and any(
+            t.error_code == TEARDOWN_PENDING for t in previous.targets
+        ):
+            _require_routes_detached(
+                await _disable_server_route(
+                    command.server_id, ctx["branch_name"], event_bus=self._event_bus
+                )
+            )
+
+        async with UnitOfWork(self._event_bus) as uow:
             repo: ServerExposureRepository = SQLServerExposureRepository(uow.session)
             agent_repo: HostAgentRepository = SQLHostAgentRepository(uow.session)
-
             exposure = await repo.get(command.server_id, branch_name=ctx["branch_name"])
             _require_routes_detached(exposure)
             if exposure is None:

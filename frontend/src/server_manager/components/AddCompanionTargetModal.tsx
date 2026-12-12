@@ -1,4 +1,5 @@
 import { useState, useRef } from "react";
+import { notice } from "@/server_manager/utils/notice";
 import { Icon } from "@/components/ui/Icon";
 import { Modal } from "@/components/ui/Modal";
 import {
@@ -94,7 +95,7 @@ export function AddCompanionTargetModal({
         local_port: port,
       });
     } catch (err: unknown) {
-      setSubmitError(err instanceof Error ? err.message : "Failed to add companion target.");
+      setSubmitError(notice(err, "Check the service port and try again."));
     }
   };
 

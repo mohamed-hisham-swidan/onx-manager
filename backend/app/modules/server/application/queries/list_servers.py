@@ -38,7 +38,7 @@ class ListServersHandler(QueryHandler[ListServersQuery]):
             server_ids = [m.server_id for m in models]
 
             # Batch lookup of active exposure public addresses (zero N+1)
-            public_addresses: dict[str, str] = {}
+            public_addresses: dict[tuple[str, str], str] = {}
             with contextlib.suppress(Exception):
                 from app.modules.exposure.infrastructure.models import (
                     ServerExposureModel,
@@ -48,7 +48,7 @@ class ListServersHandler(QueryHandler[ListServersQuery]):
                 exp_stmt = (
                     select(
                         ServerExposureModel.server_id,
-                        ServerExposureTargetModel.service_type,
+                        ServerExposureModel.branch_name,
                         ServerExposureTargetModel.public_address,
                     )
                     .join(
@@ -57,18 +57,17 @@ class ListServersHandler(QueryHandler[ListServersQuery]):
                     )
                     .where(
                         ServerExposureModel.server_id.in_(server_ids),
-                        ServerExposureModel.branch_name == "main",
                         ServerExposureModel.desired_state == "ENABLED",
-                        ServerExposureModel.aggregate_status == "ACTIVE",
+                        ServerExposureTargetModel.service_type == "java",
+                        ServerExposureTargetModel.protocol == "tcp",
+                        ServerExposureTargetModel.status == "ACTIVE",
                         ServerExposureTargetModel.public_address.is_not(None),
                     )
                 )
                 exp_rows = (await session.execute(exp_stmt)).all()
-                for sid, svc_type, pub_addr in exp_rows:
-                    if not pub_addr:
-                        continue
-                    if sid not in public_addresses or svc_type == "java":
-                        public_addresses[sid] = pub_addr
+                for sid, branch_name, pub_addr in exp_rows:
+                    if pub_addr:
+                        public_addresses[sid, branch_name] = pub_addr
 
             # Batch lookup of active non-main branch for Advanced servers
             advanced_ids = [m.server_id for m in models if m.mode == "advanced"]
@@ -155,10 +154,9 @@ class ListServersHandler(QueryHandler[ListServersQuery]):
                 }
 
             for m in models:
-                if m.server_id in public_addresses:
-                    m.public_address = public_addresses[m.server_id]
                 if m.mode == "advanced":
                     m.active_branch = active_branches.get(m.server_id, "main")
+                m.public_address = public_addresses.get((m.server_id, m.active_branch or "main"))
                 m.has_pending_upgrade = m.server_id in pending_upgrade_server_ids
 
             return models

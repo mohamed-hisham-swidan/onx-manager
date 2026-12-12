@@ -2152,6 +2152,339 @@ class TestDeferredExposureActivation:
             assert exp.targets[0].error_code == "EXPOSURE_TEARDOWN_PENDING"
             assert exp.targets[0].status == ExposureStatus.ACTIVE
 
+    async def _seed_teardown_pending_exposure(
+        self,
+        tmp_path: Path,
+        server_id: str,
+        *,
+        desired_state: DesiredState,
+        tunnel_id: str = "tun-pending",
+        extra_target: bool = False,
+    ) -> None:
+        await seed_server(server_id, server_id, tmp_path / server_id, port=25565)
+        targets = [
+            ServerExposureTarget(
+                id=f"tgt-{server_id}",
+                exposure_id=f"exp-{server_id}",
+                local_port=25565,
+                protocol=TargetProtocol.TCP,
+                service_type=ServiceType.JAVA,
+                status=ExposureStatus.ACTIVE,
+                public_address="mc.example.com:25565",
+                playit_tunnel_id=tunnel_id,
+                error_code="EXPOSURE_TEARDOWN_PENDING",
+                error_message="Managed route removal is not yet confirmed.",
+            )
+        ]
+        if extra_target:
+            targets.append(
+                ServerExposureTarget(
+                    id=f"tgt-{server_id}-other",
+                    exposure_id=f"exp-{server_id}",
+                    local_port=19132,
+                    protocol=TargetProtocol.UDP,
+                    service_type=ServiceType.BEDROCK,
+                    status=ExposureStatus.DISABLED,
+                    public_address="other.example.com:19132",
+                    playit_tunnel_id="tun-other",
+                )
+            )
+        async with UnitOfWork() as uow:
+            await SQLServerExposureRepository(uow.session).save(
+                ServerExposure(
+                    server_id=server_id,
+                    method=ExposureMethod.PLAYIT,
+                    id=f"exp-{server_id}",
+                    desired_state=desired_state,
+                    targets=targets,
+                )
+            )
+            await uow.commit()
+
+    async def test_disable_retries_only_pending_target_and_clears_it(self, tmp_path: Path) -> None:
+        await self._seed_teardown_pending_exposure(
+            tmp_path,
+            "srv-teardown-disable-ok",
+            desired_state=DesiredState.DISABLED,
+            extra_target=True,
+        )
+        mock_delete = AsyncMock(return_value=True)
+        with (
+            patch.object(exposure_commands, "_delete_owned_playit_route", mock_delete),
+            patch.object(
+                exposure_commands,
+                "_stop_playit_supervisor_if_idle",
+                AsyncMock(return_value=None),
+            ),
+        ):
+            res = await DisableServerExposureHandler(EventBus()).handle(
+                DisableServerExposureCommand(server_id="srv-teardown-disable-ok")
+            )
+
+        assert res.success is True
+        mock_delete.assert_awaited_once()
+        assert mock_delete.call_args.kwargs["tunnel_id"] == "tun-pending"
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-teardown-disable-ok")
+            assert exp is not None
+            by_id = {t.id: t for t in exp.targets}
+            cleared = by_id["tgt-srv-teardown-disable-ok"]
+            assert cleared.status == ExposureStatus.DISABLED
+            assert cleared.error_code is None
+            assert cleared.playit_tunnel_id is None
+            assert cleared.public_address is None
+            untouched = by_id["tgt-srv-teardown-disable-ok-other"]
+            assert untouched.status == ExposureStatus.DISABLED
+            assert untouched.playit_tunnel_id == "tun-other"
+            assert untouched.public_address == "other.example.com:19132"
+
+    async def test_disable_unconfirmed_delete_keeps_teardown_pending(self, tmp_path: Path) -> None:
+        await self._seed_teardown_pending_exposure(
+            tmp_path, "srv-teardown-disable-fail", desired_state=DesiredState.DISABLED
+        )
+        mock_delete = AsyncMock(return_value=False)
+        with (
+            patch.object(exposure_commands, "_delete_owned_playit_route", mock_delete),
+            patch.object(
+                exposure_commands,
+                "_stop_playit_supervisor_if_idle",
+                AsyncMock(return_value=None),
+            ),
+        ):
+            res = await DisableServerExposureHandler(EventBus()).handle(
+                DisableServerExposureCommand(server_id="srv-teardown-disable-fail")
+            )
+
+        assert res.success is True
+        mock_delete.assert_awaited_once()
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-teardown-disable-fail")
+            assert exp is not None
+            assert exp.targets[0].error_code == "EXPOSURE_TEARDOWN_PENDING"
+            assert exp.targets[0].status == ExposureStatus.ACTIVE
+            assert exp.targets[0].playit_tunnel_id == "tun-pending"
+
+    async def test_disable_retries_stale_rundata_with_mocked_playit(self, tmp_path: Path) -> None:
+        import asyncio
+
+        from app.modules.exposure.infrastructure.playit_api import (
+            PlayitApiClient,
+            PlayitApiError,
+            PlayitRundataDto,
+            PlayitTunnelDto,
+        )
+
+        await _seed_claimed_agent()
+        await self._seed_teardown_pending_exposure(
+            tmp_path,
+            "srv-teardown-stale",
+            desired_state=DesiredState.ENABLED,
+            tunnel_id="tun-stale-1",
+        )
+        tun = PlayitTunnelDto(
+            id="tun-stale-1",
+            name="stale-owner",
+            display_address="x.ply.gg:25565",
+            port_type="tcp",
+            local_ip="127.0.0.1",
+            local_port=25565,
+        )
+
+        def _rundata(tunnels: list[PlayitTunnelDto]) -> PlayitRundataDto:
+            return PlayitRundataDto(
+                agent_id="agent-1",
+                agent_type="java",
+                account_status="active",
+                tunnels=tunnels,
+            )
+
+        mock_reads = AsyncMock(
+            side_effect=[
+                _rundata([tun]),  # initial inventory
+                _rundata([tun]),  # stale rundata right after confirmed delete
+                PlayitApiError("upstream", status_code=503),  # transient read
+                _rundata([]),  # caught up
+            ]
+        )
+        mock_delete_tunnel = AsyncMock(return_value=True)
+        sleeps: list[float] = []
+
+        async def _record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        with (
+            patch.object(PlayitApiClient, "get_rundata", mock_reads),
+            patch.object(PlayitApiClient, "delete_tunnel", mock_delete_tunnel),
+            patch.object(asyncio, "sleep", _record_sleep),
+            patch.object(
+                exposure_commands,
+                "_stop_playit_supervisor_if_idle",
+                AsyncMock(return_value=None),
+            ),
+        ):
+            res = await DisableServerExposureHandler(EventBus()).handle(
+                DisableServerExposureCommand(server_id="srv-teardown-stale")
+            )
+
+        assert res.success is True
+        assert mock_delete_tunnel.await_count == 1
+        assert mock_delete_tunnel.call_args.args[1] == "tun-stale-1"
+        assert mock_reads.await_count == 4
+        assert sleeps == [0.3, 0.7]
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-teardown-stale")
+            assert exp is not None
+            assert exp.desired_state == DesiredState.DISABLED
+            assert exp.targets[0].status == ExposureStatus.DISABLED
+            assert exp.targets[0].error_code is None
+            assert exp.targets[0].playit_tunnel_id is None
+
+    async def test_set_recovers_disabled_pending_after_successful_detach(
+        self, tmp_path: Path
+    ) -> None:
+        await self._seed_teardown_pending_exposure(
+            tmp_path, "srv-teardown-set-ok", desired_state=DesiredState.DISABLED
+        )
+        mock_delete = AsyncMock(return_value=True)
+        with (
+            patch.object(exposure_commands, "_delete_owned_playit_route", mock_delete),
+            patch.object(
+                exposure_commands,
+                "_stop_playit_supervisor_if_idle",
+                AsyncMock(return_value=None),
+            ),
+        ):
+            res = await SetServerExposureHandler(EventBus()).handle(
+                SetServerExposureCommand(
+                    server_id="srv-teardown-set-ok", method="playit", desired_state="ENABLED"
+                )
+            )
+
+        assert res.success is True
+        mock_delete.assert_awaited_once()
+        assert res.data["desired_state"] == "ENABLED"
+        assert res.data["pending_start"] is True
+        assert res.data["targets"][0]["error_code"] == "PENDING_START"
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-teardown-set-ok")
+            assert exp is not None
+            assert exp.desired_state == DesiredState.ENABLED
+            assert exp.targets[0].error_code == "PENDING_START"
+
+    async def test_set_fails_closed_when_disabled_pending_detach_unconfirmed(
+        self, tmp_path: Path
+    ) -> None:
+        from app.core.exceptions import ConflictError
+
+        await self._seed_teardown_pending_exposure(
+            tmp_path, "srv-teardown-set-fail", desired_state=DesiredState.DISABLED
+        )
+        mock_delete = AsyncMock(return_value=False)
+        with (
+            patch.object(exposure_commands, "_delete_owned_playit_route", mock_delete),
+            patch.object(
+                exposure_commands,
+                "_stop_playit_supervisor_if_idle",
+                AsyncMock(return_value=None),
+            ),
+            pytest.raises(ConflictError),
+        ):
+            await SetServerExposureHandler(EventBus()).handle(
+                SetServerExposureCommand(
+                    server_id="srv-teardown-set-fail", method="playit", desired_state="ENABLED"
+                )
+            )
+
+        mock_delete.assert_awaited_once()
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-teardown-set-fail")
+            assert exp is not None
+            assert exp.desired_state == DesiredState.DISABLED
+            assert exp.targets[0].error_code == "EXPOSURE_TEARDOWN_PENDING"
+            assert exp.targets[0].playit_tunnel_id == "tun-pending"
+
+    async def test_enable_recovers_disabled_pending_after_successful_detach(
+        self, tmp_path: Path
+    ) -> None:
+        await self._seed_teardown_pending_exposure(
+            tmp_path, "srv-teardown-enable-ok", desired_state=DesiredState.DISABLED
+        )
+        mock_delete = AsyncMock(return_value=True)
+        with (
+            patch.object(exposure_commands, "_delete_owned_playit_route", mock_delete),
+            patch.object(
+                exposure_commands,
+                "_stop_playit_supervisor_if_idle",
+                AsyncMock(return_value=None),
+            ),
+        ):
+            res = await EnableServerExposureHandler(EventBus()).handle(
+                EnableServerExposureCommand(server_id="srv-teardown-enable-ok")
+            )
+
+        assert res.success is True
+        mock_delete.assert_awaited_once()
+        assert mock_delete.call_args.kwargs["tunnel_id"] == "tun-pending"
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-teardown-enable-ok")
+            assert exp is not None
+            assert exp.desired_state == DesiredState.ENABLED
+            assert exp.targets[0].error_code == "PENDING_START"
+
+    async def test_enable_fails_closed_when_disabled_pending_detach_unconfirmed(
+        self, tmp_path: Path
+    ) -> None:
+        from app.core.exceptions import ConflictError
+
+        await self._seed_teardown_pending_exposure(
+            tmp_path, "srv-teardown-enable-fail", desired_state=DesiredState.DISABLED
+        )
+        mock_delete = AsyncMock(return_value=False)
+        with (
+            patch.object(exposure_commands, "_delete_owned_playit_route", mock_delete),
+            patch.object(
+                exposure_commands,
+                "_stop_playit_supervisor_if_idle",
+                AsyncMock(return_value=None),
+            ),
+            pytest.raises(ConflictError),
+        ):
+            await EnableServerExposureHandler(EventBus()).handle(
+                EnableServerExposureCommand(server_id="srv-teardown-enable-fail")
+            )
+
+        mock_delete.assert_awaited_once()
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-teardown-enable-fail")
+            assert exp is not None
+            assert exp.desired_state == DesiredState.DISABLED
+            assert exp.targets[0].error_code == "EXPOSURE_TEARDOWN_PENDING"
+
+    async def test_enable_active_pending_guard_unchanged_without_detach_attempt(
+        self, tmp_path: Path
+    ) -> None:
+        from app.core.exceptions import ConflictError
+
+        await self._seed_teardown_pending_exposure(
+            tmp_path, "srv-teardown-enable-active", desired_state=DesiredState.ENABLED
+        )
+        mock_delete = AsyncMock(return_value=True)
+        with (
+            patch.object(exposure_commands, "_delete_owned_playit_route", mock_delete),
+            pytest.raises(ConflictError),
+        ):
+            await EnableServerExposureHandler(EventBus()).handle(
+                EnableServerExposureCommand(server_id="srv-teardown-enable-active")
+            )
+
+        mock_delete.assert_not_awaited()
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-teardown-enable-active")
+            assert exp is not None
+            assert exp.desired_state == DesiredState.ENABLED
+            assert exp.targets[0].error_code == "EXPOSURE_TEARDOWN_PENDING"
+            assert exp.targets[0].status == ExposureStatus.ACTIVE
+
     async def test_reconcile_activation_failure_records_readable_last_error(
         self, tmp_path: Path
     ) -> None:

@@ -21,7 +21,7 @@ export const STATUS_FILTERS = [
   "restoring",
 ] as const;
 
-export type SortKey = "name" | "status" | "players" | "memory" | "version" | "created";
+export type SortKey = "name" | "status" | "players" | "memory" | "cpu" | "usage" | "version" | "created";
 
 export interface ServerLiveTelemetry {
   players: number | null;
@@ -129,6 +129,7 @@ export function filterAndSortServers(
     statusFilter: string;
     loaderFilter: string;
     modeFilter: string;
+    exposureFilter?: string;
     sortKey: SortKey;
     metricsByServerId?: Record<string, ServerLiveTelemetry>;
   },
@@ -151,6 +152,8 @@ export function filterAndSortServers(
     if (loaderFilter !== "all" && (s.server_type ?? "").toLowerCase() !== loaderFilter.toLowerCase()) {
       return false;
     }
+    if (options.exposureFilter === "public" && !s.public_address?.trim()) return false;
+    if (options.exposureFilter === "local" && s.public_address?.trim()) return false;
     if (modeFilter !== "all" && resolveServerMode(s.mode) !== modeFilter) {
       return false;
     }
@@ -161,13 +164,20 @@ export function filterAndSortServers(
         (s.server_type ?? "").toLowerCase().includes(query) ||
         (s.minecraft_version ?? "").toLowerCase().includes(query) ||
         String(s.port).includes(query) ||
+        s.public_address?.toLowerCase().includes(query) ||
+        s.active_branch?.toLowerCase().includes(query) ||
         cleanMotd.includes(query);
       if (!matches) return false;
     }
     return true;
   });
 
-  return [...list].sort((a, b) => {
+  return list.sort((a, b) => {
+    if (sortKey === "cpu" || sortKey === "usage") {
+      const field = sortKey === "cpu" ? "cpuPercent" : "ramUsedMb";
+      return (metricsByServerId?.[b.server_id]?.[field] ?? -1) -
+        (metricsByServerId?.[a.server_id]?.[field] ?? -1) || a.name.localeCompare(b.name);
+    }
     if (sortKey === "status") {
       const rankDiff =
         (STATUS_SORT_RANK[a.status] ?? 99) - (STATUS_SORT_RANK[b.status] ?? 99);

@@ -10,6 +10,7 @@ import { TargetListSection } from "@/server_manager/components/TargetListSection
 import { Modal } from "@/components/ui/Modal";
 import { ErrorState, ForbiddenState } from "@/components/ui/States";
 import { Skeleton } from "@/components/Skeleton";
+import { notice } from "@/server_manager/utils/notice";
 import { Icon } from "@/components/ui/Icon";
 import { ApiError, createAuthenticatedApi } from "@/services/api";
 import { useAuthPermissions } from "@/hooks/useAuthPermissions";
@@ -126,9 +127,9 @@ export function ServerExposurePage() {
           error: "No Java TCP status observation was returned.",
         },
       });
-    } catch (err: unknown) {
+    } catch {
       if (seq !== probeSeqRef.current) return;
-      const msg = err instanceof Error ? err.message : "Reachability probe failed";
+      const msg = "Could not test the route. Try again.";
       setProbeSnapshot({
         routeKey,
         result: { reachable: null, target_address: "", error: msg },
@@ -148,7 +149,7 @@ export function ServerExposurePage() {
       await Promise.all([refetch(), refetchAgent?.()]);
       toast("success", "Claim Link Generated", "Authorize with playit.gg to complete setup.");
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Failed to generate claim link";
+      const msg = "Check the host agent and try again.";
       if (err instanceof ApiError && err.code === "CONFLICT") setCleanupError(msg);
       toast("error", "Claim Generation Failed", msg);
     } finally {
@@ -162,8 +163,8 @@ export function ServerExposurePage() {
       await api.resetAgent();
       await Promise.all([refetch(), refetchAgent?.()]);
       toast("success", "Agent Reset", "Playit agent credentials cleared.");
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Failed to reset agent";
+    } catch {
+      const msg = "Check for active routes before resetting the agent.";
       toast("error", "Reset Failed", msg);
     } finally {
       setIsResettingAgent(false);
@@ -223,7 +224,7 @@ export function ServerExposurePage() {
       return (
         <ForbiddenState
           title="Exposure Access Denied"
-          message={exposureError.message || "You do not have permission to view network exposure for this server."}
+          message={"You do not have permission to view network exposure for this server."}
         />
       );
     }
@@ -237,11 +238,7 @@ export function ServerExposurePage() {
         </div>
         <ErrorState
           title="Exposure Status Unavailable"
-          message={
-            exposureError instanceof Error
-              ? exposureError.message
-              : "Could not load server network exposure status."
-          }
+          message="Could not load network status. Try again."
           onRetry={() => {
             void refetch();
             void refetchAgent?.();
@@ -251,7 +248,7 @@ export function ServerExposurePage() {
     );
   }
 
-  const isEnabled = exposure?.desired_state === "ENABLED";
+  const isEnabled = exposure?.desired_state === "ENABLED" && exposure.method !== "none";
   const aggregateStatus = exposure?.aggregate_status || "DISABLED";
   const isPendingStart =
     Boolean(exposure?.pending_start) || aggregateStatus === "PENDING_START";
@@ -259,7 +256,8 @@ export function ServerExposurePage() {
     ? `Saved — tunnel will activate automatically when branch "${activeBranch}" starts.`
     : "Saved — tunnel will activate automatically when this server starts.";
   const isReclaimRequired = aggregateStatus === "RECLAIM_REQUIRED";
-  const teardownPending = exposure?.error_code === "EXPOSURE_TEARDOWN_PENDING";
+  const teardownPending = exposure?.error_code === "EXPOSURE_TEARDOWN_PENDING" ||
+    exposure?.targets.some((t) => t.error_code === "EXPOSURE_TEARDOWN_PENDING");
   const network = exposure?.network_observation;
   const canManageHostAgent = !auth.user || auth.isOwner || auth.isAdmin;
 
@@ -277,10 +275,10 @@ export function ServerExposurePage() {
     : exposure.method === "playit" ? "playit.gg"
     : exposure.method === "cloudflare_tcp" ? "Cloudflare TCP" : "Port Forward";
   const status = teardownPending || (isEnabled && ["ERROR", "RECLAIM_REQUIRED", "DEGRADED"].includes(aggregateStatus))
-    ? "Error" : !isEnabled || isServerOfflineKnown || isPendingStart ? "Offline"
+    ? teardownPending ? "Removing" : "Error" : !isEnabled || isServerOfflineKnown || isPendingStart ? "Offline"
     : isServerStarting || isTunnelStarting ? "Starting"
     : aggregateStatus === "ACTIVE" ? "Active" : "Offline";
-  const probeDisabledReason = isPendingStart
+  const probeDisabledReason = !isEnabled ? "Enable a public route to test it." : isPendingStart
     ? "Tunnel will activate when the server starts — start the server before testing reachability."
     : isTunnelStarting
       ? "Tunnel is still starting — wait a moment and try again."
@@ -322,12 +320,12 @@ export function ServerExposurePage() {
             </>
           ) : (
             <p className="text-sm text-text-secondary">
-              {!isEnabled ? "No managed route. LAN, VPN or manual forwarding may still work."
+              {teardownPending ? "The provider hasn’t confirmed removal yet." : !isEnabled ? "No managed route. LAN, VPN or manual forwarding may still work."
                 : isPendingStart ? pendingStartMessage : "No public address yet."}
             </p>
           )}
           <button type="button" data-testid="test-reachability-btn" className={actionClass}
-            disabled={isProbingReachability || probeDisabledReason !== null}
+            disabled={!isEnabled || teardownPending || isProbingReachability || probeDisabledReason !== null}
             title={probeDisabledReason ?? "Test from this host"}
             aria-label={probeDisabledReason ? `Test Reachability unavailable: ${probeDisabledReason}` : "Test Reachability"}
             onClick={() => void handleTestReachability()}>
@@ -345,8 +343,8 @@ export function ServerExposurePage() {
                   ? ` (${reachabilityResult.latency_ms} ms)` : ""}
               </summary>
               <div className="mt-2 space-y-1 break-words">
-                <p>{reachabilityResult.summary || "Java TCP test from this host"}</p>
-                <p>{reachabilityResult.detail || reachabilityResult.error}</p>
+                <p>{notice(reachabilityResult.summary, "Java TCP test from this host")}</p>
+                <p>{notice(reachabilityResult.detail, reachabilityResult.error ? "Check the address and try again." : "")}</p>
                 <p className="font-mono">
                   {reachabilityResult.target_address} {reachabilityResult.resolved_ip}
                   {reachabilityResult.observed_at && ` · ${new Date(reachabilityResult.observed_at).toLocaleString()}`}
@@ -359,7 +357,7 @@ export function ServerExposurePage() {
             </details>
           )}
           {!isReadOnly && (isEnabled || teardownPending) && (
-            <button ref={disableButtonRef} type="button" onClick={() => setIsConfirmDisableOpen(true)}
+            <button ref={disableButtonRef} type="button" onClick={teardownPending ? handleConfirmDisable : () => setIsConfirmDisableOpen(true)}
               aria-label={teardownPending ? "Retry Route Removal" : "Disable Exposure"}
               disabled={isSettingExposureState || isSettingExposure}
               className="ml-auto rounded-lg px-3 py-1.5 text-xs font-medium text-status-danger hover:bg-status-danger-bg">
@@ -371,11 +369,11 @@ export function ServerExposurePage() {
           <p role="status" className="text-xs text-text-muted">{isPendingStart ? pendingStartMessage : probeDisabledReason}</p>
         )}
         {isReclaimRequired && (
-          <p role="alert" className="text-xs text-status-danger">Exposure Credentials Revoked or Invalidated</p>
+          <p role="alert" className="text-xs text-status-danger">Reconnect your provider to restore access.</p>
         )}
-        {(aggregateStatus === "ERROR" || teardownPending) && exposure?.upnp_status !== "CGNAT_DETECTED" && (
+        {aggregateStatus === "ERROR" && !teardownPending && exposure?.upnp_status !== "CGNAT_DETECTED" && (
           <p role="alert" className="break-words text-xs text-status-danger">
-            {exposure?.error_message || "Route unavailable"} <code>{exposure?.error_code}</code>
+            Check the address and provider settings, then try again.
           </p>
         )}
         {!!exposure?.game_security_warnings?.length && (
@@ -423,16 +421,9 @@ export function ServerExposurePage() {
         <div
           data-testid="server-cgnat-detected-banner"
           role="alert"
-          className="rounded-xl border border-status-warning-border bg-status-warning-bg p-4 text-xs space-y-1"
+          className="text-xs text-text-secondary"
         >
-          <div className="flex items-center gap-2 font-semibold text-status-warning">
-            <Icon name="alert" size={16} />
-            <span>CGNAT Detected — Router Port Forwarding Unavailable</span>
-          </div>
-          <p className="text-text-secondary">
-            Router reported private/CGNAT WAN IP{" "}
-            <code className="font-mono">{exposure.detected_wan_ip || "unknown"}</code>. External traffic will be dropped by your ISP; switch to <strong>playit.gg</strong> or <strong>Cloudflare Tunnel</strong>.
-          </p>
+          Your router is behind CGNAT{exposure.detected_wan_ip ? ` (${exposure.detected_wan_ip})` : ""}. Choose playit.gg or Cloudflare instead.
         </div>
       )}
 
@@ -528,7 +519,7 @@ export function ServerExposurePage() {
               {address?.includes(":") ? `[${address}]` : address ?? "Unknown address"}:{host_port} → :{container_port}/{protocol}
             </p>
           ))}
-          <p>Provider route: {teardownPending ? "Removal unconfirmed" : isEnabled ? aggregateStatus : "Off"} (desired: {isEnabled ? "On" : "Off"}).</p>
+          <p>Provider route: {teardownPending ? "Removal unconfirmed" : isEnabled ? status : "Off"} (desired: {isEnabled ? "On" : "Off"}).</p>
           <p>Public protocol verification: Unknown without a test from a separate network.</p>
           <p>Java uses TCP; this panel-host status probe only tests one address. Bedrock and voice require separate UDP tests; maps require a separate HTTP(S) test.</p>
           <p>UPnP reports router state only. IPv4 and IPv6 reachability differ; private/CGNAT WAN addresses do not establish a public IPv4 route.</p>

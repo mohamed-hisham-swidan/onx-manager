@@ -68,4 +68,46 @@ describe("TargetCard removal modal", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     });
   });
+
+  it("shows retry-removal guidance for teardown-pending companions without raw codes", () => {
+    render(
+      <TargetCard
+        target={{
+          ...mockTarget,
+          error_code: "EXPOSURE_TEARDOWN_PENDING",
+          error_message: "Managed route removal is not yet confirmed.",
+        }}
+        onEditAddress={vi.fn()}
+        onRemoveTarget={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Retry removal to finish disconnecting this route.",
+    );
+    expect(screen.queryByText("EXPOSURE_TEARDOWN_PENDING")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Managed route removal is not yet confirmed."),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows generic service guidance for other companion errors without raw codes", () => {
+    render(
+      <TargetCard
+        target={{
+          ...mockTarget,
+          error_code: "TUNNEL_FAILED",
+          error_message: "Failed to establish UDP tunnel",
+        }}
+        onEditAddress={vi.fn()}
+        onRemoveTarget={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Check this service’s address and try again.",
+    );
+    expect(screen.queryByText("TUNNEL_FAILED")).not.toBeInTheDocument();
+    expect(screen.queryByText("Failed to establish UDP tunnel")).not.toBeInTheDocument();
+  });
 });

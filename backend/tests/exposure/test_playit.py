@@ -7,6 +7,8 @@ import copy
 import gc
 import os
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -31,6 +33,7 @@ from app.modules.exposure.application.commands import (
     SetPanelExposureHandler,
     UpdateExposureTargetCommand,
     UpdateExposureTargetHandler,
+    _delete_owned_playit_route,
     _handle_playit_claimed_secret,
     _panel_encryption,
     _persist_playit_status,
@@ -3059,3 +3062,193 @@ async def _wait_for_status(sup: PlayitAgentSupervisor, wanted: ExposureStatus) -
             return
         await asyncio.sleep(0.01)
     raise AssertionError(f"status stayed {sup.status}, expected {wanted}")
+
+
+def _teardown_tunnel(tunnel_id: str = "tun-1", name: str = "owner-1") -> PlayitTunnelDto:
+    return PlayitTunnelDto(
+        id=tunnel_id,
+        name=name,
+        display_address="x.ply.gg:25565",
+        port_type="tcp",
+        local_ip="127.0.0.1",
+        local_port=25565,
+    )
+
+
+def _rundata_with(
+    tunnels: list[PlayitTunnelDto] | None = None,
+    pending: list[PlayitTunnelDto] | None = None,
+) -> PlayitRundataDto:
+    return PlayitRundataDto(
+        agent_id="agent-1",
+        agent_type="java",
+        account_status="active",
+        tunnels=tunnels or [],
+        pending=pending or [],
+    )
+
+
+class _StaleRundataClient:
+    """Deterministic PlayIt client: scripted rundata reads, recorded deletes."""
+
+    def __init__(self, reads: list[Any]) -> None:
+        self._reads = list(reads)
+        self.delete_calls: list[str] = []
+        self.read_calls = 0
+
+    async def get_rundata(self, _secret: str) -> PlayitRundataDto:
+        self.read_calls += 1
+        item = self._reads.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    async def delete_tunnel(self, _secret: str, tunnel_id: str) -> bool:
+        self.delete_calls.append(tunnel_id)
+        return True
+
+
+class TestPlayitTeardownVerificationRetries:
+    """Post-delete rundata may lag: retry reads only, never replay the delete."""
+
+    def test_transient_read_failure_classification(self) -> None:
+        # Transport failures (no status) and provider 5xx are transient.
+        assert PlayitApiError("boom").transient_read_failure is True
+        assert PlayitApiError("boom", status_code=500).transient_read_failure is True
+        assert PlayitApiError("boom", status_code=503).transient_read_failure is True
+        # Client errors are not retried as inventory reads.
+        assert PlayitApiError("boom", status_code=403).transient_read_failure is False
+        assert PlayitApiError("boom", status_code=404).transient_read_failure is False
+        assert PlayitApiError("boom", status_code=429).transient_read_failure is False
+        # Auth / rate-limit subclasses never count as transient, even on 5xx.
+        assert PlayitAuthError("denied", status_code=401).transient_read_failure is False
+        assert PlayitAuthError("denied", status_code=500).transient_read_failure is False
+        assert PlayitRateLimitError("slow down", status_code=429).transient_read_failure is False
+        assert PlayitRateLimitError("slow down", status_code=500).transient_read_failure is False
+
+    async def test_stale_rundata_after_confirmed_delete_retries_reads_only(self) -> None:
+        tun = _teardown_tunnel()
+        client = _StaleRundataClient(
+            [
+                _rundata_with(tunnels=[tun]),  # initial inventory
+                _rundata_with(pending=[tun]),  # stale: still pending after delete
+                _rundata_with(tunnels=[tun]),  # stale again
+                _rundata_with(),  # rundata catches up
+            ]
+        )
+        sleeps: list[float] = []
+
+        async def _record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        with patch.object(asyncio, "sleep", _record_sleep):
+            result = await _delete_owned_playit_route(
+                SimpleNamespace(secret_ciphertext=None),  # type: ignore[arg-type]
+                owner="owner-1",
+                tunnel_id="tun-1",
+                client=client,  # type: ignore[arg-type]
+                secret="test-secret",
+            )
+
+        assert result is True
+        assert client.delete_calls == ["tun-1"]  # delete replayed never
+        assert client.read_calls == 4
+        assert sleeps == [0.3, 0.7]
+
+    async def test_transient_verification_reads_retry_then_succeed(self) -> None:
+        tun = _teardown_tunnel()
+        client = _StaleRundataClient(
+            [
+                _rundata_with(tunnels=[tun]),
+                PlayitApiError("upstream", status_code=503),
+                PlayitApiError("transport down"),
+                _rundata_with(),
+            ]
+        )
+        sleeps: list[float] = []
+
+        async def _record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        with patch.object(asyncio, "sleep", _record_sleep):
+            result = await _delete_owned_playit_route(
+                SimpleNamespace(secret_ciphertext=None),  # type: ignore[arg-type]
+                tunnel_id="tun-1",
+                client=client,  # type: ignore[arg-type]
+                secret="test-secret",
+            )
+
+        assert result is True
+        assert client.delete_calls == ["tun-1"]
+        assert client.read_calls == 4
+        assert sleeps == [0.3, 0.7]
+
+    async def test_auth_rejection_on_verification_fails_closed_without_retry(self) -> None:
+        tun = _teardown_tunnel()
+        client = _StaleRundataClient(
+            [
+                _rundata_with(tunnels=[tun]),
+                PlayitAuthError("denied", status_code=403),
+                _rundata_with(),  # must never be consumed
+            ]
+        )
+        sleeps: list[float] = []
+
+        async def _record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        with (
+            patch.object(asyncio, "sleep", _record_sleep),
+            pytest.raises(PlayitAuthError),
+        ):
+            await _delete_owned_playit_route(
+                SimpleNamespace(secret_ciphertext=None),  # type: ignore[arg-type]
+                tunnel_id="tun-1",
+                client=client,  # type: ignore[arg-type]
+                secret="test-secret",
+            )
+
+        assert client.delete_calls == ["tun-1"]
+        assert client.read_calls == 2
+        assert sleeps == []
+
+    async def test_route_still_visible_after_all_retries_fails_closed(self) -> None:
+        tun = _teardown_tunnel()
+        client = _StaleRundataClient([_rundata_with(tunnels=[tun])] * 5)
+        sleeps: list[float] = []
+
+        async def _record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        with patch.object(asyncio, "sleep", _record_sleep):
+            result = await _delete_owned_playit_route(
+                SimpleNamespace(secret_ciphertext=None),  # type: ignore[arg-type]
+                tunnel_id="tun-1",
+                client=client,  # type: ignore[arg-type]
+                secret="test-secret",
+            )
+
+        assert result is False
+        assert client.delete_calls == ["tun-1"]
+        assert client.read_calls == 5  # initial + 4 verification reads (0/0.3/0.7/1.2s)
+        assert sleeps == [0.3, 0.7, 1.2]
+
+    async def test_route_absent_initially_skips_delete_and_verification(self) -> None:
+        client = _StaleRundataClient([_rundata_with()])
+        sleeps: list[float] = []
+
+        async def _record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        with patch.object(asyncio, "sleep", _record_sleep):
+            result = await _delete_owned_playit_route(
+                SimpleNamespace(secret_ciphertext=None),  # type: ignore[arg-type]
+                tunnel_id="tun-1",
+                client=client,  # type: ignore[arg-type]
+                secret="test-secret",
+            )
+
+        assert result is True
+        assert client.delete_calls == []
+        assert client.read_calls == 1
+        assert sleeps == []

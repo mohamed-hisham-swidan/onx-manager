@@ -11,6 +11,8 @@ import type {
   ServerBranch,
 } from "@/server_manager/types";
 
+import { activityLabel, activitySummary } from "@/server_manager/utils/activityLabel";
+
 function getCategoryBadge(eventType: string): { label: string; color: string; icon: IconName } {
   if (eventType.startsWith("server.crashed")) {
     return {
@@ -503,11 +505,11 @@ export function ServerActivityPage() {
 
                     {/* Summary */}
                     <div className="text-sm font-bold text-text-primary">
-                      {log.summary}
+                      {activitySummary(log.summary, log.event_type)}
                     </div>
 
                     <div className="text-xs text-text-muted font-mono">
-                      Event: {log.event_type} • {formatDateTime(log.timestamp)}
+                      Event: {activityLabel(log.event_type)} • {formatDateTime(log.timestamp)}
                     </div>
                   </div>
 

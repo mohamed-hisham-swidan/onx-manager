@@ -202,14 +202,11 @@ export function TargetCard({
       {!isPrimary && target.error_message && (
         <div
           role="alert"
-          className="p-3 rounded-lg bg-status-danger-bg border border-status-danger-border text-xs text-status-danger flex items-center justify-between"
+          className="text-xs text-text-secondary"
         >
-          <span>{target.error_message}</span>
-          {target.error_code && (
-            <span className="font-mono text-[10px] bg-status-danger/20 px-1.5 py-0.5 rounded">
-              {target.error_code}
-            </span>
-          )}
+          {target.error_code === "EXPOSURE_TEARDOWN_PENDING"
+            ? "Retry removal to finish disconnecting this route."
+            : "Check this service’s address and try again."}
         </div>
       )}
 

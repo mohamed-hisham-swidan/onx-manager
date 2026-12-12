@@ -1,4 +1,5 @@
 import { Link, useNavigate } from "react-router-dom";
+import { notice } from "@/server_manager/utils/notice";
 import { Icon } from "@/components/ui/Icon";
 import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
 import { StatusBadge } from "@/components/ui/StatusBadge";
@@ -20,6 +21,8 @@ import {
 export interface ServerCardProps {
   server: ServerResponse;
   telemetry?: ServerLiveTelemetry;
+  backupLabel?: string;
+  canExpose?: boolean;
   isDeleting: boolean;
   isBusy: boolean;
   isStartCooldown: boolean;
@@ -45,6 +48,8 @@ function tpsColorClass(tps: number | null): string {
 export function ServerCard({
   server: s,
   telemetry,
+  backupLabel,
+  canExpose,
   isDeleting,
   isBusy,
   isStartCooldown,
@@ -95,10 +100,10 @@ export function ServerCard({
         if (isDeleting) return;
         navigate(`/servers/${s.server_id}/console`);
       }}
-      className={`group relative flex flex-col justify-between rounded-2xl border border-border-subtle bg-surface-card p-5 shadow-2xs transition-all duration-150 ${
+      className={`group relative flex flex-col justify-between min-w-0 rounded-xl border border-border-subtle bg-surface-card p-4 transition-colors duration-150 ${
         isDeleting
           ? "opacity-60 pointer-events-none"
-          : "hover:-translate-y-0.5 hover:border-border-default hover:bg-surface-hover/25 hover:shadow-md cursor-pointer"
+          : "hover:border-border-default cursor-pointer"
       }`}
     >
       <div className="space-y-4">
@@ -112,7 +117,7 @@ export function ServerCard({
                 serverType={s.server_type}
                 status={s.status}
                 iconDataUrl={s.icon_data_url}
-                size={48}
+                size={40}
               />
               <div className="min-w-0">
                 <Link
@@ -145,10 +150,10 @@ export function ServerCard({
             <span className="whitespace-nowrap rounded-md border border-border-subtle bg-surface-elevated px-1.5 py-0.5 text-[11px] font-medium text-text-muted">
               {serverModeLabel(serverMode)}
             </span>
-            {s.active_branch && s.active_branch !== "main" && (
-              <span className="inline-flex whitespace-nowrap items-center gap-1 rounded-md border border-accent-primary/25 bg-accent-primary/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-text-accent">
+            {s.active_branch && (
+              <span className="inline-flex max-w-full items-center gap-1 rounded-md border border-accent-primary/25 bg-accent-primary/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-text-accent">
                 <Icon name="version-branch" size={11} />
-                <span>{s.active_branch}</span>
+                <span className="truncate">{s.active_branch}</span>
               </span>
             )}
             {uptimeText && (
@@ -203,7 +208,7 @@ export function ServerCard({
               <div>
                 <div className="text-[11px] text-text-muted">Players</div>
                 <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-text-primary">
-                  {telemetry?.players != null ? telemetry.players : 0}{" "}
+                  {telemetry?.players ?? "—"}{" "}
                   <span className="text-xs font-normal text-text-muted">
                     / {s.max_players || 20}
                   </span>
@@ -227,7 +232,7 @@ export function ServerCard({
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-text-muted">Memory</span>
                   <span className="font-mono tabular-nums text-text-secondary">
-                    {ramUsedMb != null ? formatRamGb(ramUsedMb) : "0.0 GB"}
+                    {ramUsedMb != null ? formatRamGb(ramUsedMb) : "—"}
                     {ramLimitMb ? ` / ${formatRamGb(ramLimitMb)}` : ""}
                   </span>
                 </div>
@@ -245,7 +250,7 @@ export function ServerCard({
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-text-muted">CPU</span>
                   <span className="font-mono tabular-nums text-text-secondary">
-                    {cpuPercent != null ? `${cpuPercent.toFixed(1)}%` : "0.0%"}
+                    {cpuPercent != null ? `${cpuPercent.toFixed(1)}%` : "—"}
                   </span>
                 </div>
                 <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-surface-muted">
@@ -270,15 +275,12 @@ export function ServerCard({
         ) : isProvisioningFailed || isBroken ? (
           <div
             role="status"
-            className="flex flex-col gap-2 rounded-xl border border-status-danger-border bg-status-danger-bg/60 p-3 text-xs"
+            className="flex flex-wrap items-center justify-between gap-2 text-xs"
           >
             <div className="flex items-start gap-2 text-status-danger">
               <Icon name="alert" size={14} className="mt-0.5 shrink-0" />
-              <span className="line-clamp-2">
-                {s.provisioning_error ||
-                  (isBroken
-                    ? "Server files require repair before starting."
-                    : "Provisioning failed.")}
+              <span className="truncate">
+                {notice(s.provisioning_error, isBroken ? "Check the server files before starting." : "Check the install settings and retry.")}
               </span>
             </div>
             {(isProvisioningFailed || isBroken) && canRetry && canPower && (
@@ -301,7 +303,7 @@ export function ServerCard({
         ) : (
           <div className="grid grid-cols-3 divide-x divide-border-subtle rounded-xl bg-surface-muted/50 py-2.5 text-center">
             <div className="px-2">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+              <div className="text-[11px] font-medium text-text-muted">
                 Gamemode
               </div>
               <div className="mt-0.5 truncate font-mono text-xs capitalize text-text-primary">
@@ -309,7 +311,7 @@ export function ServerCard({
               </div>
             </div>
             <div className="px-2">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+              <div className="text-[11px] font-medium text-text-muted">
                 Max Players
               </div>
               <div className="mt-0.5 font-mono text-xs tabular-nums text-text-primary">
@@ -317,7 +319,7 @@ export function ServerCard({
               </div>
             </div>
             <div className="px-2">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+              <div className="text-[11px] font-medium text-text-muted">
                 Memory
               </div>
               <div className="mt-0.5 font-mono text-xs tabular-nums text-text-primary">
@@ -328,9 +330,9 @@ export function ServerCard({
         )}
       </div>
 
-      {/* Zone 4: Footer Action Bar */}
+      {backupLabel && <span className="mt-2 text-xs text-text-muted">{backupLabel}</span>}
       <div
-        className="mt-4 flex items-center justify-between border-t border-border-subtle/70 pt-3"
+        className="mt-3 flex flex-wrap items-center justify-between gap-y-2 border-t border-border-subtle/70 pt-3"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-1">
@@ -358,6 +360,8 @@ export function ServerCard({
               <Icon name="files" size={15} />
             </Link>
           )}
+          {canExpose && <Link to={`/servers/${s.server_id}/network`} title="Exposure" aria-label={`Exposure ${s.name}`}
+            className="rounded-lg p-1.5 text-text-muted hover:bg-surface-hover hover:text-text-primary"><Icon name="network" size={15} /></Link>}
           <Link
             to={`/servers/${s.server_id}/backups`}
             onClick={(e) => {

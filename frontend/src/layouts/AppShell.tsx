@@ -62,7 +62,7 @@ export function AppShell() {
       <main
         id="main-content"
         tabIndex={-1}
-        className={`min-h-[calc(100vh-3.5rem)] pt-14 overflow-y-auto [scrollbar-gutter:stable] pb-16 transition-all duration-200 outline-hidden flex flex-col flex-1 min-h-0 ${
+        className={`min-h-[calc(100vh-3.5rem)] pt-14 lg:[@media(min-height:40rem)]:has-[.dashboard-workspace]:pb-0 lg:[@media(min-height:40rem)]:has-[.dashboard-workspace]:h-dvh lg:[@media(min-height:40rem)]:has-[.dashboard-workspace]:flex-none overflow-y-auto [scrollbar-gutter:stable] pb-16 transition-all duration-200 outline-hidden flex flex-col flex-1 min-h-0 ${
           sidebarOpen ? "lg:pl-[var(--sidebar-width,14rem)]" : "lg:pl-0"
         }`}
       >

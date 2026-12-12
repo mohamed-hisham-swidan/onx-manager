@@ -467,7 +467,15 @@ describe("Multi-Tab Branch Isolation", () => {
       "Isolated Exposure for Branch",
     );
     expect(screen.getByTestId("branch-exposure-port-set-banner")).toHaveTextContent("Game 25665");
+    expect(screen.getByTestId("server-cgnat-detected-banner")).toHaveTextContent(
+      "Your router is behind CGNAT",
+    );
     expect(screen.getByTestId("server-cgnat-detected-banner")).toHaveTextContent("100.64.10.2");
+    expect(screen.getByTestId("server-cgnat-detected-banner")).toHaveTextContent(
+      "Choose playit.gg or Cloudflare instead.",
+    );
+    expect(screen.queryByText("CGNAT_DETECTED")).not.toBeInTheDocument();
+    expect(screen.queryByText("CGNAT IP 100.64.10.2 detected")).not.toBeInTheDocument();
     expect(screen.getByTestId("server-srv-record-helper")).toHaveTextContent("_minecraft._tcp.play.example.com");
   });
 });

@@ -76,6 +76,7 @@ describe("DashboardFleetPanel", () => {
         <MemoryRouter>
           <DashboardFleetPanel
             servers={servers}
+            onRefresh={vi.fn()}
             metricsByServerId={{}}
             hostBudget={tightBudget}
             busyServerIds={new Set()}
@@ -96,7 +97,7 @@ describe("DashboardFleetPanel", () => {
 
     expect(screen.getByText("release-2")).toBeInTheDocument();
     expect(screen.queryByText("A Minecraft Server")).not.toBeInTheDocument();
-    expect(screen.getByText("Welcome to Survival")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Survival" })).toHaveAttribute("href", "/servers/s2/console");
     const pubCopy = screen.getByRole("button", { name: "Copy join address play.example.net:25565" });
     fireEvent.click(pubCopy);
     expect(onCopyAddress).toHaveBeenCalledWith("play.example.net:25565", "s2", expect.any(Object));
@@ -105,5 +106,46 @@ describe("DashboardFleetPanel", () => {
     expect(screen.getByText(/exceeds 6 GB currently free host memory/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Start All Servers" }));
     expect(onStartAll).toHaveBeenCalledWith(servers);
+  });
+
+  it("shows each public address once, with no search/filter controls and only semantic tokens", () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <DashboardFleetPanel
+            servers={servers}
+            onRefresh={vi.fn()}
+            metricsByServerId={{}}
+            hostBudget={tightBudget}
+            busyServerIds={new Set()}
+            startCooldowns={{}}
+            nowMs={Date.now()}
+            copiedAddressId={null}
+            canPower={() => true}
+            onStart={vi.fn()}
+            onStartAll={vi.fn()}
+            onStop={vi.fn()}
+            onRestart={vi.fn()}
+            onRetryProvisioning={vi.fn()}
+            onCopyAddress={vi.fn()}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByRole("heading", { name: "Fleet Overview" })).toBeInTheDocument();
+    expect(container.textContent?.match(/play\.example\.net:25565/g)).toHaveLength(1);
+    expect(screen.queryByText("Active Endpoints")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Search servers")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Offline \(\d+\)/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /All Servers/i })).toHaveAttribute("href", "/servers");
+    expect(container.innerHTML).not.toMatch(
+      /\b(?:bg|text|border)-(?:gray|slate|zinc|red|green|blue|amber)-\d+/,
+    );
+    expect(container.innerHTML).toContain("text-text-secondary");
   });
 });

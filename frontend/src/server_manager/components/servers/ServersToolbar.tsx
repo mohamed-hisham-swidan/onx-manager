@@ -115,6 +115,8 @@ export interface ServersToolbarProps {
   onLoaderFilterChange: (value: string) => void;
   availableLoaders: string[];
   modeFilter: string;
+  exposureFilter: string;
+  onExposureFilterChange: (value: string) => void;
   onModeFilterChange: (value: string) => void;
   sortKey: SortKey;
   onSortKeyChange: (value: SortKey) => void;
@@ -130,6 +132,8 @@ const SORT_OPTIONS: MenuOption<SortKey>[] = [
   { value: "name", label: "Name (A–Z)" },
   { value: "status", label: "Status" },
   { value: "players", label: "Players Online" },
+  { value: "cpu", label: "CPU usage" },
+  { value: "usage", label: "RAM usage" },
   { value: "memory", label: "Allocated RAM" },
   { value: "version", label: "MC Version" },
   { value: "created", label: "Newest" },
@@ -150,6 +154,8 @@ export function ServersToolbar({
   onLoaderFilterChange,
   availableLoaders,
   modeFilter,
+  exposureFilter,
+  onExposureFilterChange,
   onModeFilterChange,
   sortKey,
   onSortKeyChange,
@@ -180,12 +186,12 @@ export function ServersToolbar({
 
   return (
     <div className="space-y-2.5">
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+      <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
         {/* Search Input */}
         <SearchInput
           value={search}
           onChange={onSearchChange}
-          placeholder="Search by name, loader, version, port, or MOTD..."
+          placeholder="Search servers, branches or addresses"
           aria-label="Search servers"
           containerClassName="flex-1 min-w-0"
           inputClassName="rounded-xl bg-surface-card focus:ring-2"
@@ -219,6 +225,17 @@ export function ServersToolbar({
             active={modeFilter !== "all"}
           />
 
+          <FilterMenu
+            label="Exposure"
+            value={exposureFilter}
+            options={[
+              { value: "all", label: "All routes" },
+              { value: "public", label: "Public address" },
+              { value: "local", label: "No public address" },
+            ]}
+            onChange={onExposureFilterChange}
+            active={exposureFilter !== "all"}
+          />
           <FilterMenu
             label="Sort"
             value={sortKey}

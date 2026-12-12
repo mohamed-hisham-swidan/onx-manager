@@ -354,7 +354,7 @@ describe("DashboardPage", () => {
     expect(await screen.findByText("Docker Connected")).toBeInTheDocument();
     expect(screen.getByText("Database Ready")).toBeInTheDocument();
     expect(screen.getByText("v1.4.2")).toBeInTheDocument();
-    expect(screen.getByText(/Panel up 1h 5m/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Panel Up 1h 5m/i)).toBeInTheDocument();
 
     expect(mockApi.getServer).not.toHaveBeenCalled();
   });
@@ -390,13 +390,19 @@ describe("DashboardPage", () => {
     const computeRegion = screen.getByRole("region", { name: "CPU & TPS" });
     expect(await within(computeRegion).findByText("34.5%")).toBeInTheDocument();
     expect(within(computeRegion).getByText("19.8 TPS")).toBeInTheDocument();
-    expect(within(computeRegion).getByText("ONX Servers CPU").parentElement).toHaveTextContent("34.5%");
-    expect(within(computeRegion).getByText("Host System CPU").parentElement).toHaveTextContent("12.5%");
+    expect(within(computeRegion).getByText("Server CPU")).toBeInTheDocument();
+    expect(within(computeRegion).getByText(/Host 12\.5%/)).toBeInTheDocument();
 
     const memRegion = screen.getByRole("region", { name: "Memory and Capacity" });
-    expect(within(memRegion).getByText("Host System RAM").parentElement).toHaveTextContent("6.0 GB / 16.0 GB used");
-    expect(within(memRegion).getByText("ONX Servers allocation").parentElement).toHaveTextContent("4.0 GB/ 12.0 GB budget");
-    expect(within(memRegion).getByText("ONX Servers RAM in use").parentElement).toHaveTextContent("2.4 GB");
+    expect(within(memRegion).getByText("Host memory")).toBeInTheDocument();
+    expect(within(memRegion).getByText("6.0 GB")).toBeInTheDocument();
+    expect(within(memRegion).getByText(/16\.0 GB/)).toBeInTheDocument();
+    expect(within(memRegion).getByText("Servers use 2.4 GB")).toBeInTheDocument();
+    expect(within(memRegion).getByTitle("4.0 GB allocated / 12.0 GB budget")).toBeInTheDocument();
+
+    const storageRegion = screen.getByRole("region", { name: "Host Storage" });
+    expect(within(storageRegion).getByText("20.0 GB")).toBeInTheDocument();
+    expect(within(storageRegion).getByText(/100\.0 GB total/)).toBeInTheDocument();
 
     expect(screen.queryByRole("region", { name: "Host Resource Budget" })).not.toBeInTheDocument();
 
@@ -447,7 +453,7 @@ describe("DashboardPage", () => {
     expect(screen.queryByRole("button", { name: "Restart" })).not.toBeInTheDocument();
   });
 
-  it("renders StartingMonitorBanner when a server is starting", () => {
+  it("shows Check now on the starting server row instead of a StartingMonitorBanner", () => {
     vi.mocked(useServersList).mockReturnValue({
       data: [{ ...mockServers[1], status: "starting" }],
       isLoading: false,
@@ -456,9 +462,10 @@ describe("DashboardPage", () => {
     } as unknown as ReturnType<typeof useServersList>);
 
     renderPage();
-    const banner = screen.getByLabelText("Starting monitor");
-    expect(banner).toHaveTextContent(/Stopped Server/i);
-    expect(screen.getByRole("button", { name: /Check now/i })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Starting monitor")).not.toBeInTheDocument();
+    expect(screen.getByText("Stopped Server")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Check now/i }));
+    expect(refetchServersMock).toHaveBeenCalledTimes(1);
   });
 
   it("supports ErrorState with Retry and 0-server EmptyState with both Create and Import CTAs", () => {
@@ -558,45 +565,40 @@ describe("DashboardPage", () => {
     expect(startMutateMock).toHaveBeenCalledTimes(3);
   });
 
-  it("uses two-click inline Sure? confirmation for Stop without opening a blocking modal", () => {
+  it("stops a running server with one click on the dashboard without a blocking modal", () => {
     renderPage();
     const stopBtn = screen.getByRole("button", { name: "Stop" });
+    expect(stopBtn).toHaveTextContent("Stop");
 
-    // First click arms "Sure?" without opening a modal or calling mutate
     fireEvent.click(stopBtn);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(stopBtn).toHaveTextContent("Sure?");
-    expect(stopMutateMock).not.toHaveBeenCalled();
 
-    // Second click triggers stop immediately without blocking modal
-    fireEvent.click(stopBtn);
+    expect(stopMutateMock).toHaveBeenCalledTimes(1);
     expect(stopMutateMock).toHaveBeenCalledWith("srv-1", expect.any(Object));
+    expect(screen.queryByText("Sure?")).not.toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("filters servers by search text, status pills including crashed under Offline, and clears filters", () => {
+  it("shows every server on the dashboard with no search or status filters (filtering lives on Servers)", () => {
     renderPage();
 
-    const searchInput = screen.getByPlaceholderText("Search name, port, loader...");
-    fireEvent.change(searchInput, { target: { value: "paper" } });
-    expect(screen.getByText("Stopped Server")).toBeInTheDocument();
-    expect(screen.queryByText("Online Server")).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
     expect(screen.getByText("Online Server")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Offline (2)" }));
     expect(screen.getByText("Stopped Server")).toBeInTheDocument();
     expect(screen.getByText("Crashed Server")).toBeInTheDocument();
-    expect(screen.queryByText("Online Server")).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText("Search name, port, loader...")).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText("Search servers, branches or addresses")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Search servers")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Offline \(\d+\)/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Clear filters" })).not.toBeInTheDocument();
 
-    fireEvent.change(searchInput, { target: { value: "nonexistent-node" } });
-    expect(screen.getByText("No servers match your current filter.")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
-    expect(screen.getByText("Online Server")).toBeInTheDocument();
+    // Dedicated Servers page is one click away, and KPI links deep-link its filters.
+    expect(screen.getByRole("link", { name: /All Servers/i })).toHaveAttribute("href", "/servers");
+    expect(screen.getByRole("link", { name: "1 Offline" })).toHaveAttribute(
+      "href",
+      "/servers?status=stopped",
+    );
   });
 
-  it("renders no fake daemon logs, replaces Quick Console with Host Storage and Active Endpoints", () => {
+  it("renders no fake daemon logs, puts Host Storage on the KPI strip, and has no endpoint footer", () => {
     renderPage();
 
     expect(screen.getByRole("heading", { name: "Activity & Tasks" })).toBeInTheDocument();
@@ -607,10 +609,12 @@ describe("DashboardPage", () => {
 
     expect(screen.queryByText("Quick Console")).not.toBeInTheDocument();
     expect(screen.queryByRole("combobox", { name: "Select server console" })).not.toBeInTheDocument();
-    expect(screen.getByText("Host Storage")).toBeInTheDocument();
-    expect(screen.getByText(/Disk Free: 20\.0 GB free of 100\.0 GB/i)).toBeInTheDocument();
-    expect(screen.getByText("Active Endpoints")).toBeInTheDocument();
-    expect(screen.getByText("No public tunnels active")).toBeInTheDocument();
+    const storageRegion = screen.getByRole("region", { name: "Host Storage" });
+    expect(within(storageRegion).getByText("20.0 GB")).toBeInTheDocument();
+    expect(within(storageRegion).getByText(/100\.0 GB total/)).toBeInTheDocument();
+    expect(screen.queryByText("Active Endpoints")).not.toBeInTheDocument();
+    expect(screen.queryByText("No public tunnels active")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Disk Free:/i)).not.toBeInTheDocument();
   });
 
   it("degrades cleanly for viewer roles when host resources are unavailable", () => {
@@ -622,12 +626,15 @@ describe("DashboardPage", () => {
 
     renderPage();
 
-    expect(screen.queryByText("Host Storage")).not.toBeInTheDocument();
-    expect(screen.getByText("No public tunnels active")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Host Storage" })).not.toBeInTheDocument();
+    expect(screen.queryByText("No public tunnels active")).not.toBeInTheDocument();
     expect(screen.queryByText(/NaN/i)).not.toBeInTheDocument();
-    const memory = within(screen.getByRole("region", { name: "Memory and Capacity" }));
-    expect(memory.getByText("Host System RAM").parentElement).toHaveTextContent("Unavailable");
-    expect(memory.getByText("ONX Servers allocation").parentElement).toHaveTextContent("4.0 GB");
+    const memoryRegion = screen.getByRole("region", { name: "Memory and Capacity" });
+    const memory = within(memoryRegion);
+    expect(memory.getByText("Host memory")).toBeInTheDocument();
+    expect(memory.getByText("Unavailable")).toBeInTheDocument();
+    expect(memory.getByTitle(/4\.0 GB allocated/)).toBeInTheDocument();
+    expect(memory.queryByTitle(/budget/)).not.toBeInTheDocument();
     expect(memory.queryByText(/budget/)).not.toBeInTheDocument();
   });
 
@@ -671,10 +678,11 @@ describe("DashboardPage", () => {
     expect(within(fleetRegion).queryByText(/health warn/i)).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
-    // Left Servers panel does not force h-full stretch
-    const serversHeading = screen.getByRole("heading", { name: "Servers" });
-    const serversCard = serversHeading.closest(".rounded-xl.border.bg-surface-card");
-    expect(serversCard?.className).not.toContain("h-full");
+    // Fleet panel fills the measured slot with min-h-0 instead of forcing h-full.
+    const fleetHeading = screen.getByRole("heading", { name: "Fleet Overview" });
+    const fleetCard = fleetHeading.closest(".rounded-xl");
+    expect(fleetCard?.className).not.toContain("h-full");
+    expect(fleetCard?.className).toContain("min-h-0");
   });
 
   it("hides attention banner once the crashed server console has been opened and re-shows on a new crash", async () => {

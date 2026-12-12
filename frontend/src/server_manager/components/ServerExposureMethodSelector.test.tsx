@@ -1,7 +1,8 @@
+import { useState } from "react";
 import { describe, it, expect, vi } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { ServerExposureMethodSelector } from "./ServerExposureMethodSelector";
-import type { ServerExposureResponse, AgentStatusResponse } from "@/types";
+import type { ExposureMethodType, ServerExposureResponse, AgentStatusResponse } from "@/types";
 
 const mockExposure: ServerExposureResponse = {
   server_id: "srv-123",
@@ -65,63 +66,116 @@ describe("ServerExposureMethodSelector modal behavior (FIX-3)", () => {
     );
   });
 
-  it("renders dialog with accessible title, focuses inside, and supports Escape", async () => {
-    renderSelector();
-    const cfCard = screen.getByText("Cloudflare TCP");
-    fireEvent.click(cfCard);
+  function renderSelectorHarness(
+    onSelectMethod = vi.fn(),
+    onSaveExposure = vi.fn(),
+  ) {
+    function Harness() {
+      const [draftMethod, setDraftMethod] = useState<ExposureMethodType>("playit");
+      return (
+        <ServerExposureMethodSelector
+          exposure={mockExposure}
+          agent={mockAgent}
+          draftMethod={draftMethod}
+          onSelectMethod={(method) => {
+            setDraftMethod(method);
+            onSelectMethod(method);
+          }}
+          onSaveExposure={onSaveExposure}
+          onGenerateClaim={vi.fn()}
+          onResetAgent={vi.fn()}
+        />
+      );
+    }
+    const utils = render(<Harness />);
+    return { onSelectMethod, onSaveExposure, ...utils };
+  }
 
-    const dialog = screen.getByRole("dialog");
+  function openApplyConfirmation() {
+    fireEvent.click(screen.getByText("Not Exposed"));
+    fireEvent.click(screen.getByRole("button", { name: "Save & Disable Exposure" }));
+    return screen.getByRole("dialog");
+  }
+
+  it("selecting a method card applies immediately without a confirmation dialog", () => {
+    const { onSelectMethod, onSaveExposure } = renderSelectorHarness();
+
+    fireEvent.click(screen.getByText("Cloudflare TCP"));
+
+    expect(onSelectMethod).toHaveBeenCalledWith("cloudflare_tcp");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Switch exposure method/i)).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText('Type "SWITCH"')).not.toBeInTheDocument();
+    expect(onSaveExposure).not.toHaveBeenCalled();
+  });
+
+  it("asks for confirmation on Apply, focuses inside the dialog, and supports Escape", async () => {
+    const { onSaveExposure } = renderSelectorHarness();
+
+    const dialog = openApplyConfirmation();
     expect(dialog).toBeInTheDocument();
-    expect(screen.getByText("Switch Exposure Method?")).toBeInTheDocument();
+    expect(screen.getByText("Disable exposure?")).toBeInTheDocument();
+    expect(
+      screen.getByText("This removes the current public route and disconnects players using it."),
+    ).toBeInTheDocument();
+    expect(onSaveExposure).not.toHaveBeenCalled();
 
-    const input = screen.getByPlaceholderText('Type "SWITCH"');
     await waitFor(() => {
-      expect(document.activeElement).toBe(input);
+      expect(dialog.contains(document.activeElement)).toBe(true);
     });
 
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     });
+    expect(onSaveExposure).not.toHaveBeenCalled();
   });
 
-  it("does not close on backdrop click or content click", async () => {
-    renderSelector();
-    const cfCard = screen.getByText("Cloudflare TCP");
-    fireEvent.click(cfCard);
+  it("does not close on content click, but closes on backdrop click without saving", async () => {
+    const { onSaveExposure } = renderSelectorHarness();
 
-    const dialog = screen.getByRole("dialog");
+    const dialog = openApplyConfirmation();
     expect(dialog).toBeInTheDocument();
+
+    fireEvent.click(dialog);
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
 
     const backdrop = document.querySelector(".fixed.inset-0.bg-surface-overlay")!;
     expect(backdrop).toBeInTheDocument();
     fireEvent.click(backdrop);
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
-
-    fireEvent.click(dialog);
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
-  });
-
-  it("enables switch button only when SWITCH is typed, and Cancel button closes dialog", async () => {
-    const onSelectMethod = vi.fn();
-    renderSelector(onSelectMethod);
-    const cfCard = screen.getByText("Cloudflare TCP");
-    fireEvent.click(cfCard);
-
-    const input = screen.getByPlaceholderText('Type "SWITCH"');
-    const switchBtn = screen.getByRole("button", { name: "Switch Method" });
-    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
-
-    expect(switchBtn).toBeDisabled();
-
-    fireEvent.change(input, { target: { value: "SWITCH" } });
-    expect(switchBtn).not.toBeDisabled();
-
-    fireEvent.click(cancelBtn);
     await waitFor(() => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     });
-    expect(onSelectMethod).not.toHaveBeenCalled();
+    expect(onSaveExposure).not.toHaveBeenCalled();
+  });
+
+  it("Cancel closes without saving and Disable confirms immediately without typed text", async () => {
+    const { onSelectMethod, onSaveExposure } = renderSelectorHarness();
+
+    openApplyConfirmation();
+    const disableBtn = screen.getByRole("button", { name: "Disable" });
+    expect(disableBtn).not.toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    // Selection already applied as the draft; only the save was cancelled.
+    expect(onSelectMethod).toHaveBeenCalledWith("none");
+    expect(onSaveExposure).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save & Disable Exposure" }));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Disable" }));
+
+    expect(onSaveExposure).toHaveBeenCalledTimes(1);
+    expect(onSaveExposure).toHaveBeenCalledWith({
+      method: "none",
+      desired_state: "DISABLED",
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
   });
 
   it("shows the shared playit agent running state with Host Agent Settings link", () => {

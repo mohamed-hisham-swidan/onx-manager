@@ -1,4 +1,5 @@
 import { Link, useNavigate } from "react-router-dom";
+import { notice } from "@/server_manager/utils/notice";
 import { Icon } from "@/components/ui/Icon";
 import { InlineConfirmButton } from "@/components/ui/InlineConfirmButton";
 import { StatusBadge } from "@/components/ui/StatusBadge";
@@ -19,6 +20,8 @@ import {
 
 export interface ServerListTableProps {
   servers: ServerResponse[];
+  backupLabel: (id: string) => string | undefined;
+  canExpose: (id: string) => boolean;
   metricsByServerId: Record<string, ServerLiveTelemetry>;
   deletingIds: Record<string, boolean>;
   deleteTargetId: string | null;
@@ -39,6 +42,8 @@ export interface ServerListTableProps {
 
 export function ServerListTable({
   servers,
+  backupLabel,
+  canExpose,
   metricsByServerId,
   deletingIds,
   deleteTargetId,
@@ -60,18 +65,18 @@ export function ServerListTable({
 
   return (
     <div className="overflow-x-auto rounded-2xl border border-border-subtle bg-surface-card shadow-2xs">
-      <table className="w-full text-sm text-text-primary border-collapse">
-        <thead>
-          <tr className="border-b border-border-subtle bg-surface-muted/40 text-xs font-semibold uppercase tracking-wider text-text-secondary">
-            <th scope="col" className="px-4 py-3 text-left">Server</th>
-            <th scope="col" className="hidden px-4 py-3 text-left sm:table-cell">Software</th>
-            <th scope="col" className="hidden px-4 py-3 text-left md:table-cell">Join Address</th>
-            <th scope="col" className="hidden px-4 py-3 text-left lg:table-cell">Telemetry</th>
-            <th scope="col" className="px-4 py-3 text-left">Status</th>
-            <th scope="col" className="px-4 py-3 text-right">Actions</th>
+      <table className="w-full text-sm text-text-primary border-collapse max-md:block">
+        <thead className="max-md:sr-only">
+          <tr className="border-b border-border-subtle bg-surface-muted/40 text-xs font-semibold text-text-secondary">
+            <th scope="col" className="px-3 py-3 text-left">Server</th>
+            <th scope="col" className="hidden px-3 py-3 text-left md:table-cell">Software</th>
+            <th scope="col" className="hidden px-3 py-3 text-left md:table-cell">Join Address</th>
+            <th scope="col" className="hidden px-3 py-3 text-left lg:table-cell">Telemetry</th>
+            <th scope="col" className="px-3 py-3 text-left">Status</th>
+            <th scope="col" className="px-3 py-3 text-right">Actions</th>
           </tr>
         </thead>
-        <tbody className="divide-y divide-border-subtle">
+        <tbody className="divide-y divide-border-subtle max-md:block">
           {servers.map((s) => {
             const isDeleting =
               Boolean(deletingIds[s.server_id]) || deleteTargetId === s.server_id;
@@ -99,14 +104,14 @@ export function ServerListTable({
                   if (isDeleting) return;
                   navigate(`/servers/${s.server_id}/console`);
                 }}
-                className={`transition-colors ${
+                className={`max-md:grid max-md:grid-cols-[minmax(0,1fr)_auto] transition-colors ${
                   isDeleting
                     ? "opacity-60 pointer-events-none"
                     : "hover:bg-surface-hover/50 cursor-pointer"
                 }`}
               >
                 {/* Server Identity (+ mobile metadata fallback) */}
-                <td className="px-4 py-3">
+                <td className="px-3 py-3">
                   <div className="flex items-center gap-3 min-w-0">
                     <ServerIcon
                       serverId={s.server_id}
@@ -129,8 +134,8 @@ export function ServerListTable({
                         >
                           {s.name}
                         </Link>
-                        {s.active_branch && s.active_branch !== "main" && (
-                          <span className="hidden sm:inline-flex items-center gap-1 rounded bg-accent-primary/10 px-1.5 py-0.5 font-mono text-[10px] text-text-accent">
+                        {s.active_branch && (
+                          <span className="max-w-24 truncate rounded bg-accent-primary/10 px-1.5 py-0.5 font-mono text-[10px] text-text-accent">
                             {s.active_branch}
                           </span>
                         )}
@@ -140,9 +145,14 @@ export function ServerListTable({
                           {cleanMotd}
                         </p>
                       )}
+                      {backupLabel(s.server_id) && <p className="text-[11px] text-text-muted">{backupLabel(s.server_id)}</p>}
+                      {isRunning && <p className="mt-1 text-[11px] text-text-secondary lg:hidden">
+                        {telemetry?.players ?? "—"} players · {telemetry?.tps?.toFixed(1) ?? "—"} TPS · {formatMemoryMb(telemetry?.ramUsedMb)} RAM · {telemetry?.cpuPercent?.toFixed(1) ?? "—"}% CPU
+                      </p>}
                       {/* Mobile-only summary so loader, version, and address remain visible */}
-                      <div className="mt-1 flex flex-wrap items-center gap-1.5 sm:hidden">
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 md:hidden">
                         <LoaderBadge loader={s.server_type} />
+                        <span className="text-[11px] text-text-muted">{serverModeLabel(serverMode)}</span>
                         <span className="font-mono text-[11px] text-text-secondary">
                           {s.minecraft_version}
                         </span>
@@ -150,9 +160,9 @@ export function ServerListTable({
                           type="button"
                           onClick={(e) => onCopyAddress(address, s.server_id, e)}
                           aria-label={`Copy join address ${address}`}
-                          className="inline-flex items-center gap-1 rounded border border-border-subtle bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-text-primary"
+                          className="inline-flex max-w-full items-center gap-1 rounded border border-border-subtle bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-text-primary"
                         >
-                          <span>{address}</span>
+                          <span className="truncate">{address}</span>
                         </button>
                       </div>
                     </div>
@@ -160,7 +170,7 @@ export function ServerListTable({
                 </td>
 
                 {/* Software / Version / Mode */}
-                <td className="hidden px-4 py-3 text-text-secondary sm:table-cell">
+                <td className="hidden px-3 py-3 text-text-secondary md:table-cell">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <LoaderBadge loader={s.server_type} />
                     <span className="font-mono text-xs">{s.minecraft_version}</span>
@@ -171,7 +181,7 @@ export function ServerListTable({
                 </td>
 
                 {/* Copyable Join Address */}
-                <td className="hidden px-4 py-3 md:table-cell" onClick={(e) => e.stopPropagation()}>
+                <td className="hidden px-3 py-3 md:table-cell" onClick={(e) => e.stopPropagation()}>
                   <button
                     type="button"
                     onClick={(e) => onCopyAddress(address, s.server_id, e)}
@@ -190,12 +200,12 @@ export function ServerListTable({
                 </td>
 
                 {/* Live Telemetry or Static Specs */}
-                <td className="hidden px-4 py-3 lg:table-cell">
+                <td className="hidden px-3 py-3 lg:table-cell">
                   {isRunning ? (
                     <div className="space-y-1 font-mono text-xs tabular-nums">
                       <div className="flex items-center gap-2.5 text-text-primary">
                         <span>
-                          {telemetry?.players ?? 0}/{s.max_players || 20} players
+                          {telemetry?.players ?? "—"}/{s.max_players || 20} players
                         </span>
                         <span className="text-text-muted">·</span>
                         <span>
@@ -204,12 +214,12 @@ export function ServerListTable({
                       </div>
                       <div className="flex items-center gap-2 text-[11px] text-text-muted">
                         <span>
-                          RAM {telemetry?.ramUsedMb != null ? formatRamGb(telemetry.ramUsedMb) : "0.0 GB"}
+                          RAM {telemetry?.ramUsedMb != null ? formatRamGb(telemetry.ramUsedMb) : "—"}
                           {ramLimitMb ? ` / ${formatRamGb(ramLimitMb)}` : ""}
                         </span>
                         <span>·</span>
                         <span>
-                          CPU {telemetry?.cpuPercent != null ? `${telemetry.cpuPercent.toFixed(1)}%` : "0.0%"}
+                          CPU {telemetry?.cpuPercent != null ? `${telemetry.cpuPercent.toFixed(1)}%` : "—"}
                         </span>
                         {uptimeText && (
                           <>
@@ -228,7 +238,7 @@ export function ServerListTable({
                 </td>
 
                 {/* Status / Provisioning */}
-                <td className="px-4 py-3">
+                <td className="px-3 py-3">
                   <div className="flex flex-col items-start gap-1">
                     <StatusBadge status={s.status} />
                     {isProvisioning && (
@@ -241,18 +251,18 @@ export function ServerListTable({
                     )}
                     {s.status === "provisioning_failed" && s.provisioning_error && (
                       <span
-                        title={s.provisioning_error}
+                        title={notice(s.provisioning_error, "Check the install settings and retry.")}
                         className="max-w-[180px] truncate text-[11px] text-status-danger"
                       >
-                        {s.provisioning_error}
+                        {notice(s.provisioning_error, "Check the install settings and retry.")}
                       </span>
                     )}
                   </div>
                 </td>
 
                 {/* Actions */}
-                <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
-                  <div className="flex items-center justify-end gap-1">
+                <td className="px-3 py-3 max-md:col-span-2 max-md:pt-0" onClick={(e) => e.stopPropagation()}>
+                  <div className="flex flex-wrap items-center justify-end gap-1">
                     {allowPower && ["stopped", "created", "crashed"].includes(s.status) && (
                       <button
                         type="button"
@@ -345,6 +355,8 @@ export function ServerListTable({
                       </Link>
                     )}
 
+                    {canExpose(s.server_id) && <Link to={`/servers/${s.server_id}/network`} title="Exposure" aria-label={`Exposure ${s.name}`}
+                      className="rounded-lg p-1.5 text-text-muted hover:bg-surface-hover hover:text-text-primary"><Icon name="network" size={16} /></Link>}
                     <Link
                       to={`/servers/${s.server_id}/backups`}
                       onClick={(e) => {

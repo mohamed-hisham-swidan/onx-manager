@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { notice } from "@/server_manager/utils/notice";
 import { Modal } from "@/components/ui/Modal";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
@@ -12,7 +13,7 @@ const outcomeLabels = {
   busy: "Busy; not stopped",
 } as const;
 
-export function RuntimeDrainCard() {
+export function RuntimeDrainCard({ runningCount }: { runningCount: number }) {
   const api = createAuthenticatedApi();
   const queryClient = useQueryClient();
   const { data: currentUser } = useQuery({ queryKey: ["currentUser"], queryFn: () => api.getMe() });
@@ -37,27 +38,16 @@ export function RuntimeDrainCard() {
   const error = preview.error ?? drain.error;
 
   return (
-    <section className="space-y-3 rounded-xl border border-border-subtle bg-surface-card p-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-sm font-semibold text-text-primary">Safe Drain / Stop All</h2>
-          <p className="text-sm text-text-muted">
-            Save and stop selected main Minecraft runtimes without forcing termination.
-            Branch test runtimes and the panel are not included.
-          </p>
-        </div>
-        <button
-          type="button"
-          className="rounded-md border border-border-subtle px-3 py-2 text-sm text-text-primary"
-          onClick={openPreview}
-        >
-          Preview Safe Drain
-        </button>
-      </div>
+    <>
+      {runningCount > 1 && <button type="button" onClick={openPreview}
+        className="rounded-lg border border-border-default bg-surface-card px-3 py-2 text-sm font-medium text-text-secondary hover:bg-surface-hover">
+        Stop All Running
+      </button>}
       <Modal
         open={showPreview}
         onClose={() => setShowPreview(false)}
-        title="Safe Drain / Stop All"
+        title="Stop all running servers?"
+        description="Save and stop main servers across all filters. Branch tests and the panel stay online."
         disableClose={drain.isPending}
         footer={
           targets && targets.length > 0 && !results && !error ? (
@@ -78,14 +68,14 @@ export function RuntimeDrainCard() {
       >
         {preview.isPending && <p role="status">Finding eligible main runtimes…</p>}
         {drain.isPending && <p role="status">Waiting for each runtime's save and exit evidence…</p>}
-        {error && <p role="alert">{error.message}. Preview again before retrying.</p>}
+        {error && <p role="alert">Could not confirm the server list. Preview again before retrying.</p>}
         {results ? (
           <div aria-live="polite" className="space-y-3">
             <ul className="space-y-2">
               {results.map((result) => (
                 <li key={result.server_id} className="break-words text-sm">
                   <strong>{result.server_name}</strong>: {outcomeLabels[result.outcome]}
-                  {result.detail && <p className="text-text-muted">{result.detail}</p>}
+                  {result.detail && <p className="text-text-muted">{notice(result.detail, "Check the console before retrying.")}</p>}
                 </li>
               ))}
             </ul>
@@ -115,6 +105,6 @@ export function RuntimeDrainCard() {
           </div>
         ) : targets ? <p>No eligible main runtimes.</p> : null}
       </Modal>
-    </section>
+    </>
   );
 }

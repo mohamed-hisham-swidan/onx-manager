@@ -1,6 +1,6 @@
 import { useId } from "react";
 import { Link } from "react-router-dom";
-import { Icon } from "@/components/ui/Icon";
+import type { HostResourceBudget } from "@/types";
 import { formatBytes } from "@/server_manager/utils/format";
 import {
   formatRamGb,
@@ -11,6 +11,7 @@ import type { ServerResponse } from "@/server_manager/types";
 import type { HealthDashboardResponse } from "@/types";
 
 export interface DashboardKpiStripProps {
+  hostBudget?: HostResourceBudget | null;
   counts: ServerStatusCounts;
   totalServers: number;
   telemetry: HostTelemetryMetrics;
@@ -100,6 +101,7 @@ function CpuSparkline({ points, isCollecting }: { points: number[]; isCollecting
 }
 
 export function DashboardKpiStrip({
+  hostBudget,
   counts,
   totalServers,
   telemetry,
@@ -107,14 +109,11 @@ export function DashboardKpiStrip({
   activeServerIds,
   servers,
 }: DashboardKpiStripProps) {
-  const safeTotal = Math.max(1, totalServers);
-  const onlinePct = (counts.onlineCount / safeTotal) * 100;
-  const attentionPct = (counts.attentionCount / safeTotal) * 100;
-
   const { allocatableRamMb, hostCpuPercent, hostRamUsedMb, hostTotalRamMb } = telemetry;
-  const allocatedPct = allocatableRamMb && allocatableRamMb > 0
-    ? Math.round((telemetry.activeAllocatedMb / allocatableRamMb) * 100)
-    : null;
+  const total = hostBudget?.disk_total_bytes;
+  const free = hostBudget?.disk_free_bytes;
+  const diskUsed = hostBudget?.disk_used_bytes ?? (total && free != null ? total - free : null);
+  const showDisk = total != null && total > 0 && diskUsed != null && diskUsed >= 0 && diskUsed <= total;
   const hasRunningServers = counts.onlineCount > 0;
 
   const serverById = servers ? new Map(servers.map((s) => [s.server_id, s])) : null;
@@ -131,198 +130,49 @@ export function DashboardKpiStrip({
         }).length
       : (healthDashboard?.warning ?? 0) + (healthDashboard?.critical ?? 0);
 
+  const value = "text-xl font-semibold tracking-tight text-text-primary tabular-nums";
+  const cell = "flex min-w-0 flex-col gap-1.5 px-4 py-3 text-xs text-text-secondary";
   return (
-    <div className="grid grid-cols-1 gap-4 @[640px]:grid-cols-2 @[1120px]:grid-cols-4">
-      {/* Card 1: Fleet & Players */}
-      <section
-        aria-label="Fleet and Players"
-        className="flex h-full flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0 overflow-hidden"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-text-secondary truncate">
-            Fleet &amp; Players
-          </span>
-          <span className="inline-flex h-6 items-center gap-1 rounded-full bg-surface-muted px-2 text-[11px] font-mono tabular-nums text-text-secondary whitespace-nowrap shrink-0">
-            <Icon name="users" size={11} className="text-text-muted shrink-0" />
-            {counts.onlineCount > 0
-              ? `${telemetry.onlinePlayers} / ${telemetry.maxPlayers} players`
-              : "Idle"}
-          </span>
+    <div className={`grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-border-subtle bg-border-subtle sm:grid-cols-2 [&>section]:bg-surface-card ${showDisk ? "lg:grid-cols-[1.25fr_1fr_1.1fr_1fr_1fr]" : "lg:grid-cols-4"}`}>
+      <section aria-label="Fleet and Players" className={cell}>
+        <h2>Fleet &amp; Players</h2>
+        <div className="flex flex-wrap items-baseline gap-x-3">
+          <span className={value}>{counts.onlineCount} / {totalServers}</span>
+          <span>{telemetry.onlinePlayers} / {telemetry.maxPlayers} players</span>
         </div>
-
-        <div className="flex items-baseline justify-between gap-2">
-          <div className="text-xl 2xl:text-2xl font-semibold tracking-tight text-text-primary font-mono tabular-nums whitespace-nowrap shrink-0">
-            {counts.onlineCount} / {totalServers}
-            <span className="ml-1.5 text-xs font-sans font-normal text-text-muted">
-              online
-            </span>
-          </div>
-          {healthAlertsCount > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-status-warning-bg px-2 py-0.5 text-[10px] font-semibold text-status-warning whitespace-nowrap">
-              {healthAlertsCount} health warn
-            </span>
-          )}
-        </div>
-
-        <div className="h-2 w-full overflow-hidden rounded-full bg-surface-muted flex">
-          {onlinePct > 0 && (
-            <div
-              className="h-full bg-status-success transition-[width] duration-300"
-              style={{ width: `${onlinePct}%` }}
-            />
-          )}
-          {attentionPct > 0 && (
-            <div
-              className="h-full bg-status-danger transition-[width] duration-300"
-              style={{ width: `${attentionPct}%` }}
-            />
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-          <Link
-            to="/servers?status=running"
-            className="font-medium text-text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus rounded whitespace-nowrap"
-          >
-            {counts.onlineCount} Online
-          </Link>
-          <Link
-            to="/servers?status=stopped"
-            className="text-text-muted hover:text-text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus rounded whitespace-nowrap"
-          >
-            {counts.offlineCount} Offline
-          </Link>
-          <Link
-            to="/servers?status=attention"
-            className={`hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus rounded whitespace-nowrap ${
-              counts.attentionCount > 0
-                ? "font-semibold text-status-danger"
-                : "text-text-muted hover:text-text-primary"
-            }`}
-          >
-            {counts.attentionCount} Attention
-          </Link>
+        <div className="flex flex-wrap gap-x-2 text-[11px]">
+          <Link to="/servers?status=running" className="text-text-accent hover:underline">{counts.onlineCount} Online</Link>
+          <Link to="/servers?status=stopped" className="hover:underline">{counts.offlineCount} Offline</Link>
+          <Link to="/servers?status=attention" className="hover:underline">{counts.attentionCount} Attention</Link>
+          {healthAlertsCount > 0 && <span>{healthAlertsCount} health warn</span>}
         </div>
       </section>
-
-      <section
-        aria-label="CPU & TPS"
-        className="flex h-full min-w-0 flex-col justify-between gap-2.5 rounded-xl border border-border-subtle bg-surface-card p-4"
-      >
-        <h2 className="text-xs font-semibold text-text-secondary">CPU &amp; TPS</h2>
-
-        <dl className="grid grid-cols-2 divide-x divide-border-subtle">
-          <div className="min-w-0 pr-2">
-            <dt className="text-xs text-text-muted">Host System CPU</dt>
-            <dd className="font-mono text-xl font-semibold tracking-tight text-text-primary tabular-nums">
-              {hostCpuPercent === null ? "—" : `${hostCpuPercent.toFixed(1)}%`}
-            </dd>
-          </div>
-          <div className="min-w-0 pl-3">
-            <dt className="text-xs text-text-muted">ONX Servers CPU</dt>
-            <dd className="font-mono text-xl font-semibold tracking-tight text-text-primary tabular-nums">
-              {hasRunningServers
-                ? `${Math.min(100, Math.max(0, telemetry.cpuPercent)).toFixed(1)}%`
-                : "Idle"}
-            </dd>
-          </div>
-        </dl>
-
-        <CpuSparkline
-          points={telemetry.cpuHistory}
-          isCollecting={hasRunningServers && telemetry.cpuHistory.length < 2}
-        />
-
-        <dl className="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <dt className="text-text-muted">Avg TPS</dt>
-          <dd className={`inline-flex min-h-6 items-center rounded-full px-2 font-mono text-[11px] font-semibold tabular-nums ${getTpsToneClass(
-            hasRunningServers ? telemetry.tpsAvg : null,
-          )}`}>
-            {!hasRunningServers ? "Idle" : telemetry.tpsAvg === null ? "No data" : `${telemetry.tpsAvg.toFixed(1)} TPS`}
-          </dd>
-        </dl>
-      </section>
-
-      {/* Card 3: Memory & Capacity */}
-      <section
-        aria-label="Memory and Capacity"
-        className="flex h-full flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0 overflow-hidden"
-      >
-        <h2 className="text-xs font-semibold text-text-secondary">Memory &amp; Capacity</h2>
-
-        <dl className="space-y-2.5">
-          <div className="flex flex-wrap items-baseline justify-between gap-x-2 text-xs">
-            <dt className="text-text-muted">Host System RAM</dt>
-            <dd className="font-mono font-medium text-text-primary tabular-nums">
-              {hostRamUsedMb !== null && hostTotalRamMb !== null
-                ? `${formatRamGb(hostRamUsedMb)} / ${formatRamGb(hostTotalRamMb)} used`
-                : "Unavailable"}
-            </dd>
-          </div>
-          <div className="space-y-1 border-t border-border-subtle pt-2">
-            <dt className="text-xs text-text-muted">ONX Servers allocation</dt>
-            <dd className="space-y-1.5">
-              <div className="flex flex-wrap items-baseline gap-x-1.5 font-mono tabular-nums">
-                <span className="text-xl font-semibold tracking-tight text-text-primary">{formatRamGb(telemetry.activeAllocatedMb)}</span>
-                <span className="text-xs text-text-muted">
-                  {allocatableRamMb === null ? "allocated" : `/ ${formatRamGb(allocatableRamMb)} budget`}
-                </span>
-              </div>
-              {allocatedPct !== null && (
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-muted" aria-hidden="true">
-                  <div
-                    className={`h-full transition-[width] duration-300 ${allocatedPct >= 85 ? "bg-status-warning" : "bg-accent-primary"}`}
-                    style={{ width: `${Math.min(100, allocatedPct)}%` }}
-                  />
-                </div>
-              )}
-            </dd>
-          </div>
-          <div className="flex flex-wrap items-baseline justify-between gap-x-2 text-xs">
-            <dt className="text-text-muted">ONX Servers RAM in use</dt>
-            <dd className="font-mono font-medium text-text-primary tabular-nums">{formatRamGb(telemetry.liveRssMb)}</dd>
-          </div>
-        </dl>
-      </section>
-
-      {/* Card 4: Backups & Schedules */}
-      <section
-        aria-label="Backups and Schedules"
-        className="flex h-full flex-col justify-between rounded-xl border border-border-subtle bg-surface-card p-4 space-y-3 min-w-0 overflow-hidden"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-text-secondary truncate">
-            Backups &amp; Schedules
-          </span>
-          <Link
-            to="/backups"
-            className="inline-flex items-center gap-0.5 text-xs font-medium text-text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus rounded whitespace-nowrap shrink-0"
-          >
-            <span>Manage</span>
-            <Icon name="chevron-right" size={12} />
-          </Link>
+      <section aria-label="CPU & TPS" className={cell}>
+        <div className="flex justify-between"><h2>Server CPU</h2><span>Host {hostCpuPercent === null ? "—" : `${hostCpuPercent.toFixed(1)}%`}</span></div>
+        <div className="flex items-center gap-3">
+          <span className={value}>{hasRunningServers ? `${Math.min(100, Math.max(0, telemetry.cpuPercent)).toFixed(1)}%` : "Idle"}</span>
+          <div className="min-w-0 flex-1"><CpuSparkline points={telemetry.cpuHistory} isCollecting={hasRunningServers && telemetry.cpuHistory.length < 2} /></div>
         </div>
-
-        <div className="flex items-baseline justify-between gap-2">
-          <span className="text-xl 2xl:text-2xl font-semibold tracking-tight text-text-primary font-mono tabular-nums whitespace-nowrap shrink-0">
-            {formatBytes(telemetry.backupTotalBytes)}
-          </span>
-          <span className="inline-flex h-6 items-center rounded-full bg-surface-muted px-2 text-[11px] font-mono tabular-nums text-text-secondary whitespace-nowrap shrink-0">
-            {telemetry.backupCompletedCount} saved
-          </span>
+        <div>Avg TPS <span className={`rounded px-1 ${getTpsToneClass(telemetry.tpsAvg)}`}>{!hasRunningServers ? "Idle" : telemetry.tpsAvg == null ? "No data" : `${telemetry.tpsAvg.toFixed(1)} TPS`}</span></div>
+      </section>
+      <section aria-label="Memory and Capacity" className={cell}>
+        <h2>Host memory</h2>
+        <div>{hostRamUsedMb !== null && hostTotalRamMb !== null ? <><span className={value}>{formatRamGb(hostRamUsedMb)}</span> / {formatRamGb(hostTotalRamMb)}</> : <span className={value}>Unavailable</span>}</div>
+        <span title={`${formatRamGb(telemetry.activeAllocatedMb)} allocated${allocatableRamMb == null ? "" : ` / ${formatRamGb(allocatableRamMb)} budget`}`}>Servers use {formatRamGb(telemetry.liveRssMb)}</span>
+      </section>
+      {showDisk && <section aria-label="Host Storage" className={cell}>
+        <h2>Host Storage</h2>
+        <div><span className={value}>{formatBytes(total - diskUsed)}</span> free</div>
+        <div className="flex items-center gap-2">
+          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-muted"><div className="h-full bg-accent-primary" style={{width: `${100 * diskUsed / total}%`}} /></div>
+          {formatBytes(total)} total
         </div>
-
-        <div className="flex items-center justify-between gap-2 text-xs">
-          <span className="text-text-muted truncate">
-            Last: {telemetry.lastBackupRelative}
-          </span>
-          {telemetry.activeSchedulesCount !== null && (
-            <span className="font-medium text-text-secondary whitespace-nowrap">
-              {telemetry.activeSchedulesCount > 0
-                ? `${telemetry.activeSchedulesCount} scheduled`
-                : "No schedules"}
-            </span>
-          )}
+      </section>}
+      <section aria-label="Backups and Schedules" className={cell}>
+        <h2>Backups</h2>
+        <div className="flex flex-wrap items-baseline gap-x-2"><span className={value}>{formatBytes(telemetry.backupTotalBytes)}</span><span>{telemetry.backupCompletedCount} saved</span></div>
+        <div className="flex flex-wrap gap-x-2 text-[11px]"><span>Last: {telemetry.lastBackupRelative}</span>
+          {telemetry.activeSchedulesCount !== null && <span>{telemetry.activeSchedulesCount} scheduled</span>}
         </div>
       </section>
     </div>

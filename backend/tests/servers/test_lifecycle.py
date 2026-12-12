@@ -1558,3 +1558,108 @@ class TestProvisioningAndJarResolution:
             "1.21.1",
             startup_jar="fabric-server-mc.1.21.1-loader.0.16.9.jar",
         ) == LoaderRef(id="fabric", version="0.16.9")
+
+
+class TestListServersPublicAddress:
+    async def test_public_address_joins_active_java_tcp_target_for_active_branch(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.server.application.queries.list_servers import (
+            ListServersHandler,
+            ListServersQuery,
+        )
+        from app.modules.versioning.infrastructure.models import ServerBranchModel
+
+        async def _add_exposure(
+            session: object,
+            *,
+            exp_id: str,
+            server_id: str,
+            branch_name: str,
+            targets: list[tuple[str, str, str, str]],
+        ) -> None:
+            session.add(  # type: ignore[attr-defined]
+                ServerExposureModel(
+                    id=exp_id,
+                    server_id=server_id,
+                    branch_name=branch_name,
+                    method="playit",
+                    desired_state="ENABLED",
+                    aggregate_status="ACTIVE",
+                )
+            )
+            await session.flush()  # type: ignore[attr-defined]
+            for idx, (service_type, protocol, status, address) in enumerate(targets):
+                session.add(  # type: ignore[attr-defined]
+                    ServerExposureTargetModel(
+                        id=f"{exp_id}-t{idx}",
+                        exposure_id=exp_id,
+                        service_type=service_type,
+                        protocol=protocol,
+                        local_port=25565,
+                        public_address=address,
+                        status=status,
+                    )
+                )
+
+        await seed_server("srv-addr-simple", "SimpleAddr", tmp_path / "simple")
+        await seed_server(
+            "srv-addr-adv", "AdvAddr", tmp_path / "adv", mode="advanced"
+        )
+        await seed_server("srv-addr-none", "NoAddr", tmp_path / "none")
+
+        async with database.session_factory() as session:
+            session.add(
+                ServerBranchModel(
+                    id="br-addr-adv",
+                    server_id="srv-addr-adv",
+                    name="exp",
+                    runtime_status="running",
+                )
+            )
+            await session.flush()
+            await _add_exposure(
+                session,
+                exp_id="exp-simple-main",
+                server_id="srv-addr-simple",
+                branch_name="main",
+                targets=[
+                    ("java", "tcp", "ACTIVE", "simple-main.example:25565"),
+                    ("bedrock", "udp", "ACTIVE", "bedrock.example:19132"),
+                    ("java", "udp", "ACTIVE", "java-udp.example:25565"),
+                    ("voice", "udp", "STARTING", "starting.example:25565"),
+                ],
+            )
+            await _add_exposure(
+                session,
+                exp_id="exp-simple-test",
+                server_id="srv-addr-simple",
+                branch_name="test",
+                targets=[("java", "tcp", "ACTIVE", "simple-test.example:25565")],
+            )
+            await _add_exposure(
+                session,
+                exp_id="exp-adv-main",
+                server_id="srv-addr-adv",
+                branch_name="main",
+                targets=[("java", "tcp", "ACTIVE", "adv-main.example:25565")],
+            )
+            await _add_exposure(
+                session,
+                exp_id="exp-adv-exp",
+                server_id="srv-addr-adv",
+                branch_name="exp",
+                targets=[("java", "tcp", "ACTIVE", "adv-exp.example:25565")],
+            )
+            await session.commit()
+
+        models = await ListServersHandler().handle(ListServersQuery())
+        by_id = {m.server_id: m for m in models}
+
+        # Simple mode always resolves against main, and only the ACTIVE
+        # java/tcp target qualifies (bedrock/udp/starting rows are ignored).
+        assert by_id["srv-addr-simple"].public_address == "simple-main.example:25565"
+        # Advanced mode resolves against the running non-main branch, not main.
+        assert by_id["srv-addr-adv"].active_branch == "exp"
+        assert by_id["srv-addr-adv"].public_address == "adv-exp.example:25565"
+        assert by_id["srv-addr-none"].public_address is None

@@ -1,4 +1,5 @@
 import { useState, useRef } from "react";
+import { notice } from "@/server_manager/utils/notice";
 import { Icon } from "@/components/ui/Icon";
 import { Modal } from "@/components/ui/Modal";
 import type { TargetResponse } from "@/types";
@@ -81,7 +82,7 @@ export function EditPublicAddressModal({
     try {
       await onSubmit(address.trim());
     } catch (err: unknown) {
-      setSubmitError(err instanceof Error ? err.message : "Failed to save public address.");
+      setSubmitError(notice(err, "Check the address and try again."));
     }
   };
 
