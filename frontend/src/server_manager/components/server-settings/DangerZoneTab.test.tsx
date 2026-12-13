@@ -47,9 +47,9 @@ describe("DangerZoneTab network isolation", () => {
 
     expect(screen.getByTestId("server-danger-zone")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Delete Server" })).toBeInTheDocument();
-    expect(screen.queryByText("Network access")).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Kill Switch" })).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: "Isolate Server (Kill Network)" }),
+      screen.queryByRole("button", { name: "Kill Switch" }),
     ).not.toBeInTheDocument();
     expect(mockGetServerIsolation).not.toHaveBeenCalled();
     expect(mockIsolateServer).not.toHaveBeenCalled();
@@ -60,17 +60,17 @@ describe("DangerZoneTab network isolation", () => {
     renderTab();
 
     expect(
-      await screen.findByRole("button", { name: "Isolate Server (Kill Network)" }),
+      await screen.findByRole("button", { name: "Kill Switch" }),
     ).toBeInTheDocument();
     expect(mockGetServerIsolation).toHaveBeenCalledTimes(1);
     expect(mockGetServerIsolation).toHaveBeenCalledWith("srv-1");
-    expect(screen.getByText("Network access")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Kill Switch" })).toBeInTheDocument();
     expect(
-      screen.getByText(/Force stop this server and its branches/),
+      screen.getByText("Stops this server and cuts all managed public routes immediately."),
     ).toBeInTheDocument();
 
     await user.click(
-      screen.getByRole("button", { name: "Isolate Server (Kill Network)" }),
+      screen.getByRole("button", { name: "Kill Switch" }),
     );
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(screen.getByText("Isolate this server?")).toBeInTheDocument();
@@ -89,7 +89,7 @@ describe("DangerZoneTab network isolation", () => {
     renderTab();
 
     await user.click(
-      await screen.findByRole("button", { name: "Isolate Server (Kill Network)" }),
+      await screen.findByRole("button", { name: "Kill Switch" }),
     );
     await user.click(screen.getByRole("button", { name: "Isolate Server" }));
 
@@ -112,7 +112,7 @@ describe("DangerZoneTab network isolation", () => {
     renderTab();
 
     await user.click(
-      await screen.findByRole("button", { name: "Isolate Server (Kill Network)" }),
+      await screen.findByRole("button", { name: "Kill Switch" }),
     );
     await user.click(screen.getByRole("button", { name: "Isolate Server" }));
 

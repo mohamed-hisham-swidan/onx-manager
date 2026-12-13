@@ -75,6 +75,7 @@ export type IconName =
   | "palette"
   | "key"
   | "shield"
+  | "kill-switch"
   | "eye"
   | "eye-off"
   | "columns"
@@ -615,6 +616,12 @@ const PATHS: Record<IconName, JSX.Element> = {
       <circle cx="7.5" cy="15.5" r="5.5" />
       <path d="m21 2-9.6 9.6" />
       <path d="m15.5 7.5 3 3L22 7l-3-3" />
+    </>
+  ),
+  "kill-switch": (
+    <>
+      <path d="M12 2v8M7.5 5.2a9 9 0 1 0 9 0" />
+      <path d="M3 3l18 18" />
     </>
   ),
   shield: (

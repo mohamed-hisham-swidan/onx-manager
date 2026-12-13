@@ -507,7 +507,7 @@ describe("ServerSettingsPage Overhaul & ServerSettingsShell", () => {
 
     fireEvent.click(document.getElementById("server-settings-tab-danger")!);
     expect(
-      await screen.findByRole("button", { name: "Isolate Server (Kill Network)" }),
+      await screen.findByRole("button", { name: "Kill Switch" }),
     ).toBeInTheDocument();
     expect(mockApi.getServerIsolation).toHaveBeenCalledWith("srv-1");
   });
@@ -520,7 +520,7 @@ describe("ServerSettingsPage Overhaul & ServerSettingsShell", () => {
     fireEvent.click(document.getElementById("server-settings-tab-danger")!);
     expect(screen.getByTestId("server-danger-zone")).toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: "Isolate Server (Kill Network)" }),
+      screen.queryByRole("button", { name: "Kill Switch" }),
     ).not.toBeInTheDocument();
     expect(mockApi.getServerIsolation).not.toHaveBeenCalled();
     expect(mockApi.isolateServer).not.toHaveBeenCalled();

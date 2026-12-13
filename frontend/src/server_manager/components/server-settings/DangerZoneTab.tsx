@@ -36,21 +36,26 @@ function NetworkIsolation({ serverId }: { serverId: string }) {
   return (
     <section className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border-subtle bg-surface-card p-4">
       <div className="min-w-0 flex-1 space-y-1">
-        <h3 className="text-sm font-semibold text-text-primary">Network access</h3>
+        <div className="flex items-center gap-2">
+          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-status-danger-bg text-status-danger">
+            <Icon name="kill-switch" size={15} />
+          </span>
+          <h3 className="text-sm font-semibold text-text-primary">Kill Switch</h3>
+        </div>
         {isolated ? (
           <p className="text-xs text-text-secondary">
             <strong className="text-status-warning">Isolated</strong> · Review manual forwarding before starting the server.
             Restore managed access in Network &amp; Exposure.
           </p>
         ) : (
-          <p className="text-xs text-text-muted">Force stop this server and its branches and disable all managed public routes.</p>
+          <p className="text-xs text-text-muted">Stops this server and cuts all managed public routes immediately.</p>
         )}
         {(isolate.isError || status.isError) && (
           <p role="alert" className="text-xs text-status-danger">Isolation unconfirmed. Check runtime and managed routes, then retry.</p>
         )}
       </div>
-      <Button variant="danger" icon="lock" disabled={isolate.isPending} onClick={() => setConfirm(true)}>
-        {isolate.isPending ? "Isolating…" : "Isolate Server (Kill Network)"}
+      <Button type="button" variant="danger" icon="kill-switch" disabled={isolate.isPending} onClick={() => setConfirm(true)}>
+        {isolate.isPending ? "Isolating…" : "Kill Switch"}
       </Button>
       <ConfirmDialog open={confirm} title="Isolate this server?" variant="danger"
         description="Disconnects everyone and force stops this server and its branches. Unsaved progress may be lost. ONX will disable PlayIt, managed port forwarding and Cloudflare TCP. Manual router rules remain in place. Other servers and the panel stay online."

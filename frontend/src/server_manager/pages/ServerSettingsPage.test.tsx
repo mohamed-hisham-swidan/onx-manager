@@ -165,10 +165,10 @@ describe("ServerSettingsPage", () => {
 
       await user.click(document.getElementById("server-settings-tab-danger")!);
       expect(
-        await screen.findByRole("button", { name: "Isolate Server (Kill Network)" }),
+        await screen.findByRole("button", { name: "Kill Switch" }),
       ).toBeInTheDocument();
       expect(mockGetServerIsolation).toHaveBeenCalledWith("srv-settings-1");
-      expect(screen.getByText("Network access")).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Kill Switch" })).toBeInTheDocument();
       expect(screen.getByTestId("server-danger-zone")).toHaveTextContent("Delete Server");
     },
   );
@@ -181,9 +181,9 @@ describe("ServerSettingsPage", () => {
 
       await user.click(document.getElementById("server-settings-tab-danger")!);
       expect(screen.getByTestId("server-danger-zone")).toBeInTheDocument();
-      expect(screen.queryByText("Network access")).not.toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Kill Switch" })).not.toBeInTheDocument();
       expect(
-        screen.queryByRole("button", { name: "Isolate Server (Kill Network)" }),
+        screen.queryByRole("button", { name: "Kill Switch" }),
       ).not.toBeInTheDocument();
       expect(mockGetServerIsolation).not.toHaveBeenCalled();
       expect(mockIsolateServer).not.toHaveBeenCalled();
