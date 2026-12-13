@@ -274,8 +274,7 @@ async def _resolve_api_key(
         "server_memberships": live_ctx["server_memberships"],
         "owned_server_ids": live_ctx["owned_server_ids"],
         "is_owner_db": is_owner_key,
-        "api_key_had_explicit_scope": had_explicit_scope
-        and (_has_explicit_server_scope(set(raw_permissions)) or not perm_set),
+        "api_key_had_explicit_scope": had_explicit_scope,
         "scope": ",".join(filtered_permissions),
         "auth_type": "api_key",
         "auth_mode": "api_key",

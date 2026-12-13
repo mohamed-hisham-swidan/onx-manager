@@ -49,6 +49,8 @@ Browser authentication uses host-only `HttpOnly; Secure; SameSite=Lax` cookies.
 
 Machine callers use `Authorization: Bearer onx_…` API keys, scoped to the presented key and live account. Keys are shown once at creation and stored hashed; `mcs_` keys must be reissued. The RS256 browser access token lives only in its cookie and is not accepted as an API bearer token.
 
+For a bot, open **Settings → API Keys** (on Local Panel, enable **VPS & Team Controls**). New keys from this screen include `server:read` for `GET /api/v1/servers` and `GET /api/v1/servers/{server_id}`. Check **Start**, **Stop** or **Restart** individually for `POST /api/v1/servers/{server_id}/start`, `/stop` or `/restart`. Each needs the matching `server:start`, `server:stop` or `server:restart` scope; `server:write` covers all three. Key scopes do not grant server membership. Use the panel origin, keep the key in your bot's secret store, and honor `Retry-After` on `429` (default 60 requests per minute per client IP and path).
+
 Browser clients can list their own active sessions (`GET /api/v1/auth/sessions`), revoke one (`DELETE /api/v1/auth/sessions/{session_id}`), or revoke the others (`POST /api/v1/auth/sessions/revoke-others`). The list marks the current session explicitly. Successful bootstrap creates the Owner without signing in.
 
 ### Scope of authentication

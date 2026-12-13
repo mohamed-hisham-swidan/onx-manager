@@ -170,14 +170,7 @@ def _has_global_wildcard(permissions: set[str] | list[str]) -> bool:
 
 
 def _api_key_has_explicit_server_scope(user_perms: set[str]) -> bool:
-    """Return True when an API key explicitly declares server-action scopes.
-
-    Keys with no server-action scopes (e.g. unscoped personal keys or keys carrying
-    only fleet-level permissions like ``settings:read`` / ``server:create``) defer to
-    the user's live server ownership and membership roles. Keys that explicitly declare
-    server-action scopes (e.g. ``server:read`` or ``server.{id}.view``) are strictly
-    capped to those declared actions even when the caller owns the server.
-    """
+    """Recognize explicit server grants in contexts without stored scope metadata."""
     return any(
         p != "server:create"
         and p.startswith(("server.", "server:", "backup:", "plugin:", "exposure:"))

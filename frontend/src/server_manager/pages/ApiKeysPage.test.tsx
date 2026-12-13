@@ -21,6 +21,7 @@ const mockKeys = [
 let mockData = mockKeys;
 let mockIsLoading = false;
 let mockError: Error | null = null;
+const createKey = vi.fn();
 
 vi.mock("@/server_manager/hooks/useApiKeys", () => ({
   useApiKeys: vi.fn(() => ({
@@ -28,7 +29,7 @@ vi.mock("@/server_manager/hooks/useApiKeys", () => ({
     isLoading: mockIsLoading,
     error: mockError,
   })),
-  useCreateApiKey: vi.fn(() => ({ mutateAsync: vi.fn(), isPending: false })),
+  useCreateApiKey: vi.fn(() => ({ mutateAsync: createKey, isPending: false })),
   useRevokeApiKey: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
 }));
 
@@ -102,6 +103,31 @@ describe("ApiKeysPage", () => {
     renderPage("owner");
     await user.click(screen.getByRole("button", { name: "Create Key" }));
     expect(screen.getByPlaceholderText(/Key name/i)).toBeInTheDocument();
+  });
+
+  it("copies credential-free commands for the current panel", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(screen.getByText("How to use API keys"));
+    for (const action of ["List", "Start", "Stop", "Restart"]) {
+      const list = action === "List";
+      await user.click(screen.getByRole("button", { name: `Copy ${action} server${list ? "s" : ""}` }));
+      const path = list ? "" : `/$SERVER_ID/${action.toLowerCase()}`;
+      expect(await navigator.clipboard.readText()).toBe(
+        `curl -fsS ${list ? "" : "-X POST "}-H "Authorization: Bearer $ONX_API_KEY" "${window.location.origin}/api/v1/servers${path}"`,
+      );
+    }
+  });
+
+  it("requests only selected power actions in addition to read access", async () => {
+    const user = userEvent.setup();
+    createKey.mockResolvedValueOnce({});
+    renderPage();
+    await user.click(screen.getByRole("button", { name: "Create Key" }));
+    await user.type(screen.getByLabelText("Key Name"), "Bot");
+    await user.click(screen.getByRole("checkbox", { name: /^start$/i }));
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(createKey).toHaveBeenCalledWith({ name: "Bot", permissions: ["server:read", "server:start"] });
   });
 
   it("disables Create Key for read-only users", () => {

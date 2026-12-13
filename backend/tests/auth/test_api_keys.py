@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -17,6 +19,9 @@ from app.core.security import generate_api_key, hash_api_key, verify_api_key
 from app.modules.auth.domain.aggregate import ApiKey
 from app.modules.auth.domain.events import ApiKeyRevokedEvent
 from app.modules.auth.infrastructure.models import ApiKeyModel
+from app.modules.server.application.commands.restart_server import RestartServerCommand
+from app.modules.server.application.commands.start_server import StartServerCommand
+from app.modules.server.application.commands.stop_server import StopServerCommand
 from app.modules.shared.value_objects import ApiKeyId
 from tests.helpers import (
     bootstrap_and_login_owner,
@@ -364,3 +369,133 @@ async def test_api_key_crud_and_missing_key_returns_404() -> None:
             api_key_id="missing", command_bus=mock_bus, current_user={"user_id": "u1"}
         )
     assert exc_info.value.http_status == 404
+
+
+class _RecordingPowerHandler:
+    """Power-boundary stub: records actions, performs no Minecraft/process side effects."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def handle(
+        self, command: StartServerCommand | StopServerCommand | RestartServerCommand
+    ) -> CommandResult:
+        action = {
+            StartServerCommand: "start",
+            StopServerCommand: "stop",
+            RestartServerCommand: "restart",
+        }[type(command)]
+        self.calls.append(action)
+        status = "stopped" if action == "stop" else "running"
+        return CommandResult(success=True, data={"server_id": command.server_id, "status": status})
+
+
+@asynccontextmanager
+async def _external_bot_clients(tmp_path: Path):
+    app, command_bus, _, _ = build_test_app()
+    recorder = _RecordingPowerHandler()
+    # Real auth/router/buses/tracked operations stay wired; only the three power
+    # command handlers are replaced so no Minecraft/Docker side effects occur.
+    for cmd_type in (StartServerCommand, StopServerCommand, RestartServerCommand):
+        command_bus.register(cmd_type, recorder)
+
+    # External client: fresh AsyncClient, empty cookie jar, no browser headers.
+    async with (
+        open_test_client(app) as owner_client,
+        open_test_client(app, include_browser_headers=False, cookies={}) as external,
+    ):
+        owner = await bootstrap_and_login_owner(
+            owner_client,
+            username="e2eowner",
+            password="owner-password-123",
+            access_mode="GLOBAL",
+        )
+        server_id = "srv-key-e2e"
+        await seed_server(
+            server_id,
+            "Key E2E",
+            tmp_path / server_id,
+            owner_id=owner["user_id"],
+            status="stopped",
+        )
+
+        async def issue(name: str, perms: list[str]) -> tuple[dict[str, str], str]:
+            res = await owner_client.post(
+                "/api/v1/auth/api-keys", json={"name": name, "permissions": perms}
+            )
+            assert res.status_code == 201
+            body = res.json()
+            return {"Authorization": f"Bearer {body['key']}"}, body["api_key_id"]
+
+        yield owner_client, external, server_id, issue, recorder
+
+
+@pytest.mark.asyncio
+async def test_api_key_bearer_external_client_read_scopes_and_auth_denials(tmp_path: Path) -> None:
+    async with _external_bot_clients(tmp_path) as clients:
+        owner_client, external, server_id, issue, recorder = clients
+        read_hdr, _ = await issue("e2e-read", ["server:read"])
+        listed = await external.get("/api/v1/servers", headers=read_hdr)
+        assert listed.status_code == 200
+        matches = [s for s in listed.json() if s["server_id"] == server_id]
+        assert len(matches) == 1 and matches[0]["status"] == "stopped"
+        detail = await external.get(f"/api/v1/servers/{server_id}", headers=read_hdr)
+        assert detail.status_code == 200
+        assert detail.json()["server_id"] == server_id
+        assert detail.json()["status"] == "stopped"
+
+        # Explicit server:read alone never reaches the power handler.
+        for ep in ("start", "stop", "restart"):
+            res = await external.post(f"/api/v1/servers/{server_id}/{ep}", headers=read_hdr)
+            assert res.status_code == 403
+        assert recorder.calls == []
+
+        settings_hdr, _ = await issue("e2e-settings", ["settings:read"])
+        res = await external.get("/api/v1/servers", headers=settings_hdr)
+        assert res.status_code == 403
+        res = await external.get(f"/api/v1/servers/{server_id}", headers=settings_hdr)
+        assert res.status_code == 403
+
+        bogus_hdr = {"Authorization": "Bearer onx_invalid_key_for_e2e_0000"}
+        res = await external.get("/api/v1/servers", headers=bogus_hdr)
+        assert res.status_code == 401
+        res = await external.get(f"/api/v1/servers/{server_id}", headers=bogus_hdr)
+        assert res.status_code == 401
+
+        revoke_hdr, revoke_id = await issue("e2e-revoke", ["server:read"])
+        res = await external.get("/api/v1/servers", headers=revoke_hdr)
+        assert res.status_code == 200
+        res = await owner_client.delete(f"/api/v1/auth/api-keys/{revoke_id}")
+        assert res.status_code == 204
+        res = await external.get("/api/v1/servers", headers=revoke_hdr)
+        assert res.status_code == 401
+        res = await external.get(f"/api/v1/servers/{server_id}", headers=revoke_hdr)
+        assert res.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_api_key_bearer_power_scopes_are_granular(tmp_path: Path) -> None:
+    async with _external_bot_clients(tmp_path) as clients:
+        _, external, server_id, issue, recorder = clients
+        full_hdr, _ = await issue(
+            "e2e-power",
+            ["server:read", "server:start", "server:stop", "server:restart"],
+        )
+        for ep, expected_status in (
+            ("start", "running"),
+            ("stop", "stopped"),
+            ("restart", "running"),
+        ):
+            res = await external.post(f"/api/v1/servers/{server_id}/{ep}", headers=full_hdr)
+            assert res.status_code == 200
+            assert res.json()["status"] == expected_status
+        assert recorder.calls == ["start", "stop", "restart"]
+
+        start_hdr, _ = await issue("e2e-start-only", ["server:read", "server:start"])
+        res = await external.post(f"/api/v1/servers/{server_id}/start", headers=start_hdr)
+        assert res.status_code == 200
+        res = await external.post(f"/api/v1/servers/{server_id}/stop", headers=start_hdr)
+        assert res.status_code == 403
+        res = await external.post(f"/api/v1/servers/{server_id}/restart", headers=start_hdr)
+        assert res.status_code == 403
+        assert recorder.calls == ["start", "stop", "restart", "start"]

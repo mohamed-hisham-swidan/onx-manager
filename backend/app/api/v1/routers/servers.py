@@ -42,7 +42,7 @@ from app.core.authorization import accessible_server_ids_for_user
 from app.core.command_bus import CommandBus, CommandResult
 from app.core.config import AppSettings
 from app.core.event_bus import EventBus
-from app.core.exceptions import MCSError
+from app.core.exceptions import MCSError, PermissionDenied
 from app.core.persistence.db import database
 from app.core.query_bus import QueryBus
 from app.modules.health.application import GetServerCrashReportsQuery
@@ -87,6 +87,20 @@ async def get_available_port(
     return {"port": port}
 
 
+def _require_server_key_action(
+    user: dict, action: Literal["read", "start", "stop", "restart"]
+) -> None:
+    """Narrow fleet listing and shared RBAC power permission to the issued key action."""
+    if user.get("auth_type") != "api_key" or not user.get("api_key_had_explicit_scope"):
+        return
+    allowed = {
+        "global:*", "global.*", "admin:full", "server:*", "global.servers.manage",
+        "server:write", f"server:{action}",
+    }
+    if allowed.isdisjoint(user["permissions"]):
+        raise PermissionDenied(f"API key lacks server:{action}")
+
+
 @router.get("", response_model=list[ServerResponse])
 async def list_servers(
     query_bus: Annotated[QueryBus, Depends(get_query_bus)],
@@ -96,6 +110,7 @@ async def list_servers(
     name_search: str | None = Query(None),
     minecraft_version: str | None = Query(None),
 ) -> list[ServerResponse]:
+    _require_server_key_action(current_user, "read")
     allowed = accessible_server_ids_for_user(current_user)
     if allowed is not None and not allowed:
         return []
@@ -499,6 +514,7 @@ async def start_server(
 ) -> dict:
     from app.modules.operations.domain.enums import OperationType
 
+    _require_server_key_action(_current_user, "start")
     return await _send_tracked_power_command(
         event_bus,
         op_type=OperationType.START_SERVER.value,
@@ -520,6 +536,7 @@ async def stop_server(
 ) -> dict:
     from app.modules.operations.domain.enums import OperationType
 
+    _require_server_key_action(_current_user, "stop")
     reason = body.reason if body is not None else ""
     return await _send_tracked_power_command(
         event_bus,
@@ -534,7 +551,6 @@ async def stop_server(
 
 def _require_isolation_role(user: dict) -> None:
     from app.core.authorization import is_owner_context
-    from app.core.exceptions import PermissionDenied
 
     if user.get("auth_type") == "api_key" and not {
         "admin:full", "global:*", "global.*"
@@ -585,6 +601,7 @@ async def restart_server(
 ) -> dict:
     from app.modules.operations.domain.enums import OperationType
 
+    _require_server_key_action(_current_user, "restart")
     return await _send_tracked_power_command(
         event_bus,
         op_type=OperationType.RESTART_SERVER.value,

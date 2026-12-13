@@ -11,6 +11,41 @@ import { toast } from "@/stores/toastStore";
 import { parseServerDate } from "@/server_manager/utils/format";
 import { useSettingsPermissions } from "@/server_manager/components/settings/settingsModel";
 
+const powerActions = ["start", "stop", "restart"];
+
+function ApiKeyGuide() {
+  const { copy } = useClipboard();
+  const base = window.location.origin;
+  return (
+    <details className="rounded-xl border border-border-subtle bg-surface-card text-sm text-text-primary">
+      <summary className="cursor-pointer px-4 py-3 font-medium">How to use API keys</summary>
+      <div className="space-y-3 px-4 pb-4 text-xs leading-relaxed text-text-secondary">
+        <p>Base URL: <code className="break-all">{base}</code><br />
+          Header: <code>Authorization: Bearer &lt;API_KEY&gt;</code>
+        </p>
+        <p>Store the full key in <code>ONX_API_KEY</code> on your bot host. Set <code>SERVER_ID</code> from the list response.
+          Select each power action you need when creating the key. Use HTTPS outside localhost.</p>
+        {["list", ...powerActions].map((action) => {
+          const list = action === "list";
+          const label = list ? "List servers" : `${action[0].toUpperCase()}${action.slice(1)} server`;
+          const path = list ? "" : `/$SERVER_ID/${action}`;
+          const command = `curl -fsS ${list ? "" : "-X POST "}-H "Authorization: Bearer $ONX_API_KEY" "${base}/api/v1/servers${path}"`;
+          return (
+            <div key={action} className="flex items-center gap-3 rounded-lg bg-surface-page px-3 py-2">
+              <div className="min-w-0 flex-1">
+                <p className="font-medium text-text-primary">{label}</p>
+                <code className="break-all">{command}</code>
+              </div>
+              <Button type="button" icon="copy" size="xs" variant="secondary" aria-label={`Copy ${label}`}
+                onClick={() => void copy(command, "Command copied")}>Copy</Button>
+            </div>
+          );
+        })}
+      </div>
+    </details>
+  );
+}
+
 export function ApiKeysPage({ embedded = false }: { embedded?: boolean }) {
   const { data: apiKeys, isLoading, error, refetch } = useApiKeys();
   const createApiKey = useCreateApiKey();
@@ -37,7 +72,11 @@ export function ApiKeysPage({ embedded = false }: { embedded?: boolean }) {
       return;
     }
     try {
-      const result = await createApiKey.mutateAsync({ name: trimmed });
+      const permissions = ["server:read"];
+      for (const action of new FormData(e.currentTarget).getAll("power")) {
+        permissions.push(`server:${action}`);
+      }
+      const result = await createApiKey.mutateAsync({ name: trimmed, permissions });
       if (result.key) setNewKeyValue(result.key);
       setKeyName("");
       setShowCreate(false);
@@ -96,6 +135,8 @@ export function ApiKeysPage({ embedded = false }: { embedded?: boolean }) {
         )}
       />
 
+      <ApiKeyGuide />
+
       {isLoading ? (
         <TableSkeleton rows={4} cols={4} />
       ) : (
@@ -134,6 +175,15 @@ export function ApiKeysPage({ embedded = false }: { embedded?: boolean }) {
                   {createApiKey.isPending ? "Creating..." : "Create"}
                 </Button>
               </div>
+              <fieldset className="flex flex-wrap gap-x-4 gap-y-2 text-xs text-text-secondary">
+                <legend className="mb-2 font-medium text-text-primary">Server access · Read included</legend>
+                {powerActions.map((action) => (
+                  <label key={action} className="flex items-center gap-1.5 capitalize">
+                    <input type="checkbox" name="power" value={action} />
+                    {action}
+                  </label>
+                ))}
+              </fieldset>
               {formError && <p className="text-xs text-status-danger">{formError}</p>}
             </form>
           )}
@@ -221,7 +271,7 @@ export function ApiKeysPage({ embedded = false }: { embedded?: boolean }) {
               </table>
             </div>
           ) : (
-            !error && (
+            !error && !showCreate && (
               <div className="rounded-xl border border-border-subtle bg-surface-card p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
                 <div>
                   <p className="text-sm font-medium text-text-primary">No API keys</p>
