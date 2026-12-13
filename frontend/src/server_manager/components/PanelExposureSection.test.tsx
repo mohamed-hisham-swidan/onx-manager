@@ -646,14 +646,20 @@ describe("PanelExposureSection Component", () => {
       desired_state: "ENABLED",
       status: "ERROR",
       error_code: "CGNAT_DETECTED",
-      error_message: "ISP CGNAT detected on WAN IP 100.64.10.2.",
-      fix_hint: "Switch to Cloudflare Tunnel or playit.gg.",
+      error_message:
+        "CGNAT detected — your ISP blocks direct port forwarding. Use playit.gg instead. Router WAN IP: 100.64.10.2.",
+      fix_hint: "Check for upstream NAT or a VPN, or switch to playit.gg.",
     });
 
     renderPanelExposureSection();
 
     expect(await screen.findByText("CGNAT Detected")).toBeInTheDocument();
     expect(screen.getByText(/ISP CGNAT \/ Double-NAT Detected/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "CGNAT detected — your ISP blocks direct port forwarding. Use playit.gg instead. Router WAN IP: 100.64.10.2.",
+      ),
+    ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Use Cloudflare Tunnel/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Switch to Local Only/i })).toBeInTheDocument();

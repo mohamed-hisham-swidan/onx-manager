@@ -79,6 +79,7 @@ export function ServerExposurePage() {
     refetchAgent,
     setExposure,
     isSettingExposure,
+    applyingMethod,
     setExposureState,
     isSettingExposureState,
     createTargetAsync,
@@ -271,6 +272,26 @@ export function ServerExposurePage() {
   const isServerOfflineKnown =
     serverStatusValue !== "" && !isServerOnline && !isServerStarting;
   const isTunnelStarting = aggregateStatus === "STARTING";
+  const failedTarget = exposure?.targets.find((target) => target.error_code);
+  const errorCode = failedTarget?.error_code || exposure?.error_code || exposure?.upnp_status;
+  const cgnat = exposure?.upnp_status === "CGNAT_DETECTED" || errorCode === "CGNAT_DETECTED" || errorCode === "DOUBLE_NAT_DETECTED";
+  // Only extract the requested port from known router diagnostics, never echo provider text.
+  const diagnostic = failedTarget?.error_message || exposure?.error_message || "";
+  const requested = diagnostic.match(/^(?:Requested port |Your router refused the (?:TCP|UDP) )(\d{1,5})\b/i);
+  const port = Number(requested?.[1]) || failedTarget?.local_port || exposure?.allocated_game_port || server?.port;
+  const portDescription = port ? (failedTarget?.protocol.toUpperCase() || "TCP") + " " + port : "the game port";
+  const failure = errorCode === "UPNP_UNSUPPORTED"
+    ? "UPnP is unavailable or disabled on your router. Enter your public IP and forward " + portDescription + " manually on your router, or switch to playit.gg."
+    : errorCode === "PORT_CONFLICT" ? portDescription + " is already mapped. Choose another external port."
+    : errorCode === "PORT_MAPPING_REFUSED" ? "Your router refused the " + portDescription + " mapping. Check its port forwarding rules."
+    : errorCode === "UPNP_TIMEOUT" ? "The router did not respond in time. Check existing mappings before retrying."
+    : "Check the address and provider settings, then try again.";
+  const startingMethod = applyingMethod || (isTunnelStarting ? exposure?.method : null);
+  const progress = startingMethod === "playit"
+    ? !agent?.claimed ? "Connecting host agent → Allocating tunnel → Checking address…"
+      : javaRoute?.public_address ? "Checking address…" : "Allocating tunnel → Checking address…"
+    : startingMethod === "port_forward" ? "Discovering router → Verifying WAN IP → Requesting UPnP mapping…"
+    : startingMethod === "cloudflare_tcp" ? "Starting cloudflared connector…" : null;
   const methodLabel = !isEnabled ? "Not Exposed"
     : exposure.method === "playit" ? "playit.gg"
     : exposure.method === "cloudflare_tcp" ? "Cloudflare TCP" : "Port Forward";
@@ -296,12 +317,17 @@ export function ServerExposurePage() {
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-sm font-semibold text-text-primary">Connection Status</h2>
           <span className="text-xs text-text-secondary">{methodLabel}</span>
-          <span data-testid="tunnel-status-pill" className={`rounded-full px-2 py-0.5 text-xs font-medium ${
+          {progress ? (
+            <span role="status" data-testid="tunnel-status-pill" className="inline-flex items-center gap-2 text-xs text-text-secondary">
+              <span className="size-3 shrink-0 rounded-full border-2 border-border-default border-t-accent-primary motion-safe:animate-spin" />
+              {progress}
+            </span>
+          ) : <span data-testid="tunnel-status-pill" className={`rounded-full px-2 py-0.5 text-xs font-medium ${
             status === "Active" ? "bg-status-success-bg text-status-success"
               : status === "Error" ? "bg-status-danger-bg text-status-danger"
               : status === "Starting" ? "bg-status-warning-bg text-status-warning"
               : "bg-surface-muted text-text-secondary"
-          }`}>{status}</span>
+          }`}>{status}</span>}
           <button type="button" onClick={() => void refetch()} aria-label="Refresh status"
             className="ml-auto rounded p-1 text-text-muted hover:bg-surface-hover">
             <Icon name="restart" size={15} />
@@ -371,10 +397,8 @@ export function ServerExposurePage() {
         {isReclaimRequired && (
           <p role="alert" className="text-xs text-status-danger">Reconnect your provider to restore access.</p>
         )}
-        {aggregateStatus === "ERROR" && !teardownPending && exposure?.upnp_status !== "CGNAT_DETECTED" && (
-          <p role="alert" className="break-words text-xs text-status-danger">
-            Check the address and provider settings, then try again.
-          </p>
+        {!progress && (aggregateStatus === "ERROR" || failedTarget) && !teardownPending && !cgnat && (
+          <p role="alert" className="break-words text-xs text-status-danger">{failure}</p>
         )}
         {!!exposure?.game_security_warnings?.length && (
           <aside role="status" className="notice-warning flex flex-wrap items-center gap-2">
@@ -417,13 +441,15 @@ export function ServerExposurePage() {
         </div>
       )}
 
-      {exposure?.upnp_status === "CGNAT_DETECTED" && (
-        <div
-          data-testid="server-cgnat-detected-banner"
-          role="alert"
-          className="text-xs text-text-secondary"
-        >
-          Your router is behind CGNAT{exposure.detected_wan_ip ? ` (${exposure.detected_wan_ip})` : ""}. Choose playit.gg or Cloudflare instead.
+      {cgnat && !progress && (
+        <div data-testid="server-cgnat-detected-banner" role="alert" className="notice-warning flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span>CGNAT detected — your ISP blocks direct port forwarding. Use playit.gg instead.</span>
+          {!isReadOnly && draftMethod !== "playit" && (
+            <button type="button" className={actionClass} disabled={isSettingExposure || isSettingExposureState}
+              onClick={() => { setIsMethodDirty(true); setDraftMethod("playit"); }}>
+              Switch to playit.gg
+            </button>
+          )}
         </div>
       )}
 

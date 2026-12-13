@@ -37,7 +37,7 @@ class RuntimeSupervisor:
         repo_save: Callable[[Server], Awaitable[None]],
         on_crash: Callable[[str, RuntimeDiagnostics], None] | None = None,
         health_interval: float = 5.0,
-        startup_timeout: float = 120.0,
+        startup_timeout: float = 600.0,
     ) -> None:
         self._server_id = str(server.id)
         self._server_name = server.name
@@ -856,7 +856,7 @@ class RuntimeSupervisor:
         repo_save: Callable[[Server], Awaitable[None]],
         on_crash: Callable[[str, RuntimeDiagnostics], None] | None = None,
         health_interval: float = 5.0,
-        startup_timeout: float = 120.0,
+        startup_timeout: float = 600.0,
     ) -> RuntimeSupervisor:
         sid = str(server.id)
         existing = cls._instances.get(sid)

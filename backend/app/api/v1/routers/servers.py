@@ -74,7 +74,7 @@ __all__ = ["router"]
 
 @router.get("/available-port")
 async def get_available_port(
-    _current_user: dict = Depends(require_admin_or_owner("server:create")),
+    _current_user: Annotated[dict, Depends(require_admin_or_owner("server:create"))],
 ) -> dict:
     from sqlalchemy import select
 
@@ -89,12 +89,12 @@ async def get_available_port(
 
 @router.get("", response_model=list[ServerResponse])
 async def list_servers(
+    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
+    current_user: Annotated[dict, Depends(get_current_user)],
     status: str | None = Query(None),
     group_id: str | None = Query(None),
     name_search: str | None = Query(None),
     minecraft_version: str | None = Query(None),
-    query_bus: QueryBus = Depends(get_query_bus),
-    current_user: dict = Depends(get_current_user),
 ) -> list[ServerResponse]:
     allowed = accessible_server_ids_for_user(current_user)
     if allowed is not None and not allowed:
@@ -113,8 +113,8 @@ async def list_servers(
 @router.post("", response_model=dict, status_code=201)
 async def create_server(
     body: ServerCreateRequest,
-    command_bus: CommandBus = Depends(get_command_bus),
-    current_user: dict = Depends(require_admin_or_owner("server:create")),
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    current_user: Annotated[dict, Depends(require_admin_or_owner("server:create"))],
 ) -> dict:
     cmd = CreateServerCommand(
         creator_id=current_user.get("user_id"),
@@ -218,7 +218,7 @@ def _import_source(staging_dir: Path) -> Path:
 @router.post("/scan", response_model=ScanResult)
 async def scan_directory(
     body: ScanDirectoryRequest,
-    _current_user: dict = Depends(require_admin_or_owner("server:write")),
+    _current_user: Annotated[dict, Depends(require_admin_or_owner("server:write"))],
 ) -> ScanResult:
     staging_dir = _import_staging_directory(body.import_id)
     try:
@@ -231,8 +231,8 @@ async def scan_directory(
 
 @router.post("/import/upload", response_model=ScanResult)
 async def upload_and_scan_server_archive(
-    file: UploadFile = File(...),
-    _current_user: dict = Depends(require_admin_or_owner("server:write")),
+    file: Annotated[UploadFile, File(...)],
+    _current_user: Annotated[dict, Depends(require_admin_or_owner("server:write"))],
 ) -> ScanResult:
     filename = file.filename or ""
     if not filename.lower().endswith(".zip"):
@@ -277,8 +277,8 @@ async def upload_and_scan_server_archive(
 @router.post("/import", response_model=dict, status_code=201)
 async def import_server(
     body: ImportServerRequest,
-    command_bus: CommandBus = Depends(get_command_bus),
-    current_user: dict = Depends(require_admin_or_owner("server:write")),
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    current_user: Annotated[dict, Depends(require_admin_or_owner("server:write"))],
 ) -> dict:
     staging_dir = _import_staging_directory(body.import_id)
     try:
@@ -318,9 +318,9 @@ async def import_server(
 @router.get("/{server_id}", response_model=ServerDetailResponse)
 async def get_server(
     server_id: str,
+    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
+    _current_user: Annotated[dict, Depends(require_server_permission("server.{id}.view"))],
     branch: str | None = Query(default=None),
-    query_bus: QueryBus = Depends(get_query_bus),
-    _current_user: dict = Depends(require_server_permission("server.{id}.view")),
 ) -> ServerDetailResponse:
     result = await query_bus.ask(GetServerQuery(server_id=server_id, branch_name=branch))
     return ServerDetailResponse(**result.__dict__)
@@ -330,9 +330,9 @@ async def get_server(
 async def update_server(
     server_id: str,
     body: ServerUpdateRequest,
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    _current_user: Annotated[dict, Depends(require_server_permission("server.{id}.settings"))],
     branch: str | None = Query(default=None),
-    command_bus: CommandBus = Depends(get_command_bus),
-    _current_user: dict = Depends(require_server_permission("server.{id}.settings")),
 ) -> dict:
     has_startup_timeout = "startup_timeout_seconds" in body.model_fields_set
     cmd = UpdateServerConfigCommand(
@@ -355,7 +355,7 @@ async def update_server(
 @router.delete("/{server_id}/settings/pending", response_model=dict)
 async def discard_pending_settings(
     server_id: str,
-    _current_user: dict = Depends(require_server_permission("server.{id}.settings")),
+    _current_user: Annotated[dict, Depends(require_server_permission("server.{id}.settings"))],
 ) -> dict:
     from app.core.exceptions import NotFoundError
     from app.modules.server.application.branch_settings import discard_pending_settings_branch
@@ -375,8 +375,8 @@ async def discard_pending_settings(
 @router.delete("/{server_id}", status_code=204)
 async def delete_server(
     server_id: str,
-    command_bus: CommandBus = Depends(get_command_bus),
-    _current_user: dict = Depends(require_admin_or_owner("server:delete")),
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    _current_user: Annotated[dict, Depends(require_admin_or_owner("server:delete"))],
     backup_disposition: Literal["archive", "delete"] | None = Query(default=None),
     template_disposition: Literal["archive", "delete"] | None = Query(default=None),
 ) -> None:
@@ -492,9 +492,10 @@ def _power_actor_id(current_user: dict) -> str:
 @router.post("/{server_id}/start", response_model=dict)
 async def start_server(
     server_id: str,
-    command_bus: CommandBus = Depends(get_command_bus),
-    _current_user: dict = Depends(require_server_permission("server.{id}.power")),
-    event_bus: EventBus | None = Depends(get_event_bus),
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    _current_user: Annotated[dict, Depends(require_server_permission("server.{id}.power"))],
+    event_bus: Annotated[EventBus | None, Depends(get_event_bus)],
+    start_on_last_commit: bool = False,
 ) -> dict:
     from app.modules.operations.domain.enums import OperationType
 
@@ -504,7 +505,7 @@ async def start_server(
         server_id=server_id,
         actor_id=_power_actor_id(_current_user),
         timeout_seconds=1800,
-        command=StartServerCommand(server_id=server_id),
+        command=StartServerCommand(server_id=server_id, start_on_last_commit=start_on_last_commit),
         command_bus=command_bus,
     )
 
@@ -512,10 +513,10 @@ async def start_server(
 @router.post("/{server_id}/stop", response_model=dict)
 async def stop_server(
     server_id: str,
-    command_bus: CommandBus = Depends(get_command_bus),
-    _current_user: dict = Depends(require_server_permission("server.{id}.power")),
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    _current_user: Annotated[dict, Depends(require_server_permission("server.{id}.power"))],
+    event_bus: Annotated[EventBus | None, Depends(get_event_bus)],
     body: Annotated[ServerActionRequest | None, Body()] = None,
-    event_bus: EventBus | None = Depends(get_event_bus),
 ) -> dict:
     from app.modules.operations.domain.enums import OperationType
 
@@ -534,9 +535,10 @@ async def stop_server(
 @router.post("/{server_id}/restart", response_model=dict)
 async def restart_server(
     server_id: str,
-    command_bus: CommandBus = Depends(get_command_bus),
-    _current_user: dict = Depends(require_server_permission("server.{id}.power")),
-    event_bus: EventBus | None = Depends(get_event_bus),
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    _current_user: Annotated[dict, Depends(require_server_permission("server.{id}.power"))],
+    event_bus: Annotated[EventBus | None, Depends(get_event_bus)],
+    start_on_last_commit: bool = False,
 ) -> dict:
     from app.modules.operations.domain.enums import OperationType
 
@@ -546,7 +548,9 @@ async def restart_server(
         server_id=server_id,
         actor_id=_power_actor_id(_current_user),
         timeout_seconds=1800,
-        command=RestartServerCommand(server_id=server_id),
+        command=RestartServerCommand(
+            server_id=server_id, start_on_last_commit=start_on_last_commit
+        ),
         command_bus=command_bus,
     )
 
@@ -554,8 +558,8 @@ async def restart_server(
 @router.post("/{server_id}/retry-provisioning", response_model=dict)
 async def retry_provisioning(
     server_id: str,
-    command_bus: CommandBus = Depends(get_command_bus),
-    _current_user: dict = Depends(require_server_permission("server.{id}.settings")),
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    _current_user: Annotated[dict, Depends(require_server_permission("server.{id}.settings"))],
 ) -> dict:
     result = await command_bus.send(RetryProvisioningCommand(server_id=server_id))
     return check_command_result(result)
@@ -564,11 +568,12 @@ async def retry_provisioning(
 @router.get("/{server_id}/console", response_model=ConsoleResponse)
 async def get_server_console(
     server_id: str,
+    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
+    runtime_service: Annotated[Any, Depends(get_branch_runtime_service)],
+    _current_user: Annotated[dict, Depends(require_server_permission("server.{id}.console.view"))],
     tail: int = Query(default=100, ge=1, le=10000),
+    since_start: bool = False,
     branch: str | None = Query(default=None),
-    query_bus: QueryBus = Depends(get_query_bus),
-    runtime_service: Any = Depends(get_branch_runtime_service),
-    _current_user: dict = Depends(require_server_permission("server.{id}.console.view")),
 ) -> ConsoleResponse:
     if branch and branch.strip() and branch.strip() != "main":
         server = await query_bus.ask(GetServerQuery(server_id=server_id))
@@ -576,10 +581,12 @@ async def get_server_console(
             raise HTTPException(status_code=404, detail="Server not found")
         if getattr(server, "mode", "simple") == "advanced":
             payload = await runtime_service.get_branch_console_logs(
-                server_id, branch.strip(), tail=tail
+                server_id, branch.strip(), tail=None if since_start else tail
             )
             return ConsoleResponse(server_id=server_id, lines=payload.get("lines", []))
-    result = await query_bus.ask(GetServerConsoleQuery(server_id=server_id, tail=tail))
+    result = await query_bus.ask(
+        GetServerConsoleQuery(server_id=server_id, tail=tail, since_start=since_start)
+    )
     return ConsoleResponse(server_id=result.server_id, lines=result.lines)
 
 
@@ -610,8 +617,8 @@ async def get_server_crash_reports(
 @router.get("/{server_id}/runtime", response_model=RuntimeDiagnosticsResponse)
 async def get_server_runtime_diagnostics(
     server_id: str,
-    query_bus: QueryBus = Depends(get_query_bus),
-    _current_user: dict = Depends(require_server_permission("server.{id}.view")),
+    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
+    _current_user: Annotated[dict, Depends(require_server_permission("server.{id}.view"))],
     branch: str | None = None,
 ) -> RuntimeDiagnosticsResponse:
     result = await query_bus.ask(
@@ -672,12 +679,12 @@ class _SendConsoleCommandImpl:
 async def send_server_command(
     server_id: str,
     body: CommandRequest,
+    _command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
+    query_bus: Annotated[QueryBus, Depends(get_query_bus)],
+    runtime_service: Annotated[Any, Depends(get_branch_runtime_service)],
+    _current_user: Annotated[dict, Depends(require_server_permission("server.{id}.console"))],
     branch: str | None = Query(default=None),
-    _command_bus: CommandBus = Depends(get_command_bus),
-    event_bus: EventBus = Depends(get_event_bus),
-    query_bus: QueryBus = Depends(get_query_bus),
-    runtime_service: Any = Depends(get_branch_runtime_service),
-    _current_user: dict = Depends(require_server_permission("server.{id}.console")),
 ) -> dict:
     if branch and branch.strip() and branch.strip() != "main":
         server = await query_bus.ask(GetServerQuery(server_id=server_id))
@@ -694,7 +701,7 @@ async def send_server_command(
 
 @router.get("/runtime/ownership", response_model=RuntimeOwnershipResponse)
 async def get_runtime_ownership(
-    _current_user: dict = Depends(require_admin_or_owner("server:read")),
+    _current_user: Annotated[dict, Depends(require_admin_or_owner("server:read"))],
 ) -> RuntimeOwnershipResponse:
     from app.modules.server.application.runtime_ownership import RuntimeOwnershipManager
     from app.modules.server.infrastructure.repository import SQLServerRepository
@@ -728,7 +735,7 @@ async def get_runtime_ownership(
 @router.post("/runtime/ownership/claim", response_model=ClaimLocalhostResponse)
 async def claim_runtime_ownership(
     server_id: str,
-    _current_user: dict = Depends(require_admin_or_owner("server:write")),
+    _current_user: Annotated[dict, Depends(require_admin_or_owner("server:write"))],
 ) -> ClaimLocalhostResponse:
     from app.modules.server.application.runtime_ownership import RuntimeOwnershipManager
     from app.modules.server.infrastructure.repository import SQLServerRepository
@@ -748,7 +755,7 @@ async def claim_runtime_ownership(
 @router.get("/{server_id}/runtime/validate", response_model=ValidationChainResponse)
 async def validate_server_runtime(
     server_id: str,
-    _current_user: dict = Depends(require_server_permission("server.{id}.view")),
+    _current_user: Annotated[dict, Depends(require_server_permission("server.{id}.view"))],
 ) -> ValidationChainResponse:
     from app.modules.server.application.runtime_ownership import RuntimeOwnershipManager
     from app.modules.server.infrastructure.repository import SQLServerRepository
@@ -767,10 +774,10 @@ async def validate_server_runtime(
 
 @router.post("/reconcile", response_model=dict)
 async def reconcile_runtimes(
-    body: ReconcileRequest = Body(default=ReconcileRequest()),
-    _command_bus: CommandBus = Depends(get_command_bus),
-    _event_bus: EventBus = Depends(get_event_bus),
-    _current_user: dict = Depends(require_admin_or_owner("server:write")),
+    body: Annotated[ReconcileRequest, Body(default_factory=ReconcileRequest)],
+    _command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    _event_bus: Annotated[EventBus, Depends(get_event_bus)],
+    _current_user: Annotated[dict, Depends(require_admin_or_owner("server:write"))],
 ) -> dict:
     from app.modules.server.application.runtime_reconciliation import (
         reconcile_all_runtimes,
@@ -808,8 +815,8 @@ async def reconcile_runtimes(
 
 @router.post("/refresh", response_model=ReconciliationResultResponse)
 async def refresh_servers(
+    _current_user: Annotated[dict, Depends(require_admin_or_owner("server:write"))],
     dry_run: bool = Query(default=False, description="Preview changes without applying them"),
-    _current_user: dict = Depends(require_admin_or_owner("server:write")),
 ) -> ReconciliationResultResponse:
     from app.modules.server.application.services.filesystem_reconciliation import (
         FilesystemReconciliationService,

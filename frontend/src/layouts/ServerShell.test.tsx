@@ -896,9 +896,9 @@ describe("ServerShell", () => {
     expect(screen.queryByText(uuid)).not.toBeInTheDocument();
   });
 
-  function mockDirtyUnprotectedMain() {
+  function mockDirtyUnprotectedMain(status = "running") {
     vi.mocked(useServerDetail).mockReturnValue({
-      data: { ...mockServer, mode: "advanced" },
+      data: { ...mockServer, mode: "advanced", status },
       isLoading: false,
       error: null,
     } as unknown as ReturnType<typeof useServerDetail>);
@@ -924,7 +924,9 @@ describe("ServerShell", () => {
     mockDirtyUnprotectedMain();
     renderServerShell("/servers/srv-123/console");
 
-    expect(await screen.findByTestId("main-pending-dot")).toBeInTheDocument();
+    const indicator = await screen.findByRole("button", { name: "Uncommitted changes" });
+    expect(indicator).toHaveAttribute("data-testid", "main-pending-dot");
+    expect(indicator).toBeEnabled();
 
     await user.click(
       within(screen.getByTestId("server-header-power-actions")).getByRole("button", {
@@ -932,24 +934,34 @@ describe("ServerShell", () => {
       }),
     );
     const popover = await screen.findByTestId("main-pending-popover");
-    expect(popover).toHaveTextContent("Unapplied changes on main");
+    expect(popover).toHaveTextContent("Uncommitted changes");
+    expect(popover).toHaveTextContent("main");
+    expect(within(popover).getByRole("button", { name: "Commit & Restart" })).toBeInTheDocument();
+    expect(within(popover).getByRole("button", { name: "Restart Anyway" })).toBeInTheDocument();
+    // Sandbox moved out of the power flow: no branch creation controls here.
+    expect(within(popover).queryByTestId("main-pending-branch-input")).not.toBeInTheDocument();
+    expect(within(popover).queryByRole("button", { name: "Test in Branch" })).not.toBeInTheDocument();
     expect(mockRestartMutate).not.toHaveBeenCalled();
 
     await user.click(
-      within(popover).getByRole("button", { name: "Restart" }),
+      within(popover).getByRole("button", { name: "Commit & Restart" }),
     );
     await waitFor(() => {
       expect(createServerCommitMock).toHaveBeenCalledWith("srv-123", {
-        message: "Save main changes",
+        message: "Commit changes on main",
         branch_name: "main",
       });
     });
     await waitFor(() =>
       expect(mockRestartMutate).toHaveBeenCalledWith("srv-123", expect.anything()),
     );
+    expect(mockRestartMutate).not.toHaveBeenCalledWith(
+      expect.objectContaining({ lastCommit: true }),
+      expect.anything(),
+    );
   });
 
-  it("creates a sandbox branch with move_dirty_from main from the popover", async () => {
+  it("restarts on the last commit with Restart Anyway, creating no branch and preserving dirty changes", async () => {
     const user = userEvent.setup();
     mockDirtyUnprotectedMain();
     renderServerShell("/servers/srv-123/console");
@@ -960,20 +972,77 @@ describe("ServerShell", () => {
       }),
     );
     const popover = await screen.findByTestId("main-pending-popover");
-    await user.type(
-      within(popover).getByLabelText("New branch name"),
-      "try-fix",
-    );
     await user.click(
-      within(popover).getByRole("button", { name: "Test in Branch" }),
+      within(popover).getByRole("button", { name: "Restart Anyway" }),
     );
+
+    await waitFor(() =>
+      expect(mockRestartMutate).toHaveBeenCalledWith(
+        { serverId: "srv-123", lastCommit: true },
+        expect.anything(),
+      ),
+    );
+    expect(createServerCommitMock).not.toHaveBeenCalled();
+    expect(createServerBranchMock).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("main-pending-popover")).not.toBeInTheDocument();
+    // Dirty workspace is preserved: the uncommitted-changes indicator remains.
+    expect(screen.getByTestId("main-pending-dot")).toBeInTheDocument();
+  });
+
+  it("offers Commit & Start / Start on Last Commit for a stopped dirty main server", async () => {
+    const user = userEvent.setup();
+    mockDirtyUnprotectedMain("stopped");
+    renderServerShell("/servers/srv-123/console");
+
+    await user.click(
+      within(await screen.findByTestId("server-header-power-actions")).getByRole("button", {
+        name: "Start",
+      }),
+    );
+    const popover = await screen.findByTestId("main-pending-popover");
+    expect(within(popover).getByRole("button", { name: "Commit & Start" })).toBeInTheDocument();
+    expect(
+      within(popover).getByRole("button", { name: "Start on Last Commit" }),
+    ).toBeInTheDocument();
+    expect(mockStartMutate).not.toHaveBeenCalled();
+
+    await user.click(
+      within(popover).getByRole("button", { name: "Start on Last Commit" }),
+    );
+    await waitFor(() =>
+      expect(mockStartMutate).toHaveBeenCalledWith(
+        { serverId: "srv-123", lastCommit: true },
+        expect.anything(),
+      ),
+    );
+    expect(createServerCommitMock).not.toHaveBeenCalled();
+    expect(createServerBranchMock).not.toHaveBeenCalled();
+  });
+
+  it("commits on main with message 'Commit changes on main' before Commit & Start", async () => {
+    const user = userEvent.setup();
+    mockDirtyUnprotectedMain("stopped");
+    renderServerShell("/servers/srv-123/console");
+
+    await user.click(
+      within(await screen.findByTestId("server-header-power-actions")).getByRole("button", {
+        name: "Start",
+      }),
+    );
+    const popover = await screen.findByTestId("main-pending-popover");
+    await user.click(
+      within(popover).getByRole("button", { name: "Commit & Start" }),
+    );
+
     await waitFor(() => {
-      expect(createServerBranchMock).toHaveBeenCalledWith("srv-123", {
-        name: "try-fix",
-        move_dirty_from: "main",
+      expect(createServerCommitMock).toHaveBeenCalledWith("srv-123", {
+        message: "Commit changes on main",
+        branch_name: "main",
       });
     });
-    expect(mockRestartMutate).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(mockStartMutate).toHaveBeenCalledWith("srv-123", expect.anything()),
+    );
   });
 
   function mockCleanUnappliedMain() {

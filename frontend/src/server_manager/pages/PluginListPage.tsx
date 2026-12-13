@@ -247,7 +247,7 @@ export function PluginListPage() {
     fileName: string;
   } | null>(null);
   const hasUncommitted = Boolean(
-    isWorkingBranch &&
+    gitBacked && !isMainProtected &&
       (plugins?.some((p) => p.is_committed === false) ||
         Boolean((plugins as { __hasUncommitted?: boolean } | undefined)?.__hasUncommitted)),
   );

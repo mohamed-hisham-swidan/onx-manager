@@ -43,11 +43,11 @@ export function StickyServerSaveBar({
       data-testid="sticky-server-save-bar"
       role="region"
       aria-label="Unsaved settings changes"
-      className="sticky top-16 z-30 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning-border bg-surface-card/95 px-4 py-3 shadow-lg backdrop-blur-md"
+      className="sticky top-16 z-30 inline-flex max-w-full flex-wrap items-center gap-3 rounded-lg border border-border-subtle bg-surface-card pl-3 pr-1 py-1"
     >
       <div className="flex flex-wrap items-center gap-2.5 text-xs">
         <span className="inline-flex items-center gap-1.5 font-semibold text-text-primary">
-          <span className="h-2 w-2 rounded-full bg-status-warning animate-pulse" />
+          <span className="size-1.5 rounded-full bg-status-warning" />
           {dirtyCount} unsaved {dirtyCount === 1 ? "change" : "changes"}
         </span>
         {modeNote && (

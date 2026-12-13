@@ -6,6 +6,7 @@ import dataclasses
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -14,6 +15,10 @@ from app.core.exceptions import BranchProtectedError
 from app.core.host_state import ensure_host_state_layout
 from app.core.persistence.db import database
 from app.modules.plugin.application.branch_plugins import upload_branch_addon
+from app.modules.server.application.commands.restart_server import (
+    RestartServerCommand,
+    RestartServerHandler,
+)
 from app.modules.server.application.commands.start_server import (
     StartServerCommand,
     StartServerHandler,
@@ -562,6 +567,160 @@ async def test_dirty_main_scan_start_guard_and_move_dirty_from(
         headers=header,
     )
     assert scan_protected.json()["changes"] == []
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_start_on_last_commit_skips_dirty_main_guard_and_preserves_dirty_work(
+    advanced_http_env: tuple[Any, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _client, root, _feat_wt, _header = advanced_http_env
+    await _seed_main_branch(is_protected=False)
+    main_wt = _main_wt(root)
+    _write_marker(root, _main_sha())
+    (main_wt / "config" / "app.yml").write_text("enabled: dirty-main\n", encoding="utf-8")
+    (main_wt / "config" / "moved.yml").write_text("moved: true\n", encoding="utf-8")
+
+    guarded = await _evaluate_main_forward_sync(SERVER_ID, root)
+    assert guarded.action == "dirty_main"
+    skipped = await _evaluate_main_forward_sync(
+        SERVER_ID, root, start_on_last_commit=True
+    )
+    assert skipped.action == "current"
+
+    fake_refresh = _patch_start_environment(monkeypatch, root)
+    provider = _FakeProvider()
+    result = await StartServerHandler(EventBus(), provider=provider).handle(
+        StartServerCommand(server_id=SERVER_ID, start_on_last_commit=True)
+    )
+
+    assert result.success is True, result.error
+    assert provider.start_calls == 1
+    assert fake_refresh.requests == []
+    # Dirty (uncommitted) main work is preserved verbatim, not
+    # stashed, committed, or discarded by the start.
+    assert (main_wt / "config" / "app.yml").read_text(encoding="utf-8") == (
+        "enabled: dirty-main\n"
+    )
+    assert (main_wt / "config" / "moved.yml").read_text(encoding="utf-8") == "moved: true\n"
+    layout = ensure_host_state_layout()
+    assert GitBranchService(layout).has_uncommitted_changes(SERVER_ID, root, "main") is True
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_restart_on_last_commit_skips_dirty_guard_and_preserves_dirty_work(
+    advanced_http_env: tuple[Any, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _client, root, _feat_wt, _header = advanced_http_env
+    await _seed_main_branch(is_protected=False)
+    main_wt = _main_wt(root)
+    _write_marker(root, _main_sha())
+    (main_wt / "config" / "app.yml").write_text("enabled: dirty-main\n", encoding="utf-8")
+    (main_wt / "config" / "moved.yml").write_text("moved: true\n", encoding="utf-8")
+
+    _patch_start_environment(monkeypatch, root)
+    provider = _FakeProvider()
+    monkeypatch.setattr(
+        "app.modules.server.infrastructure.providers.provider_factory.get",
+        lambda _name: provider,
+    )
+    merge_mock = AsyncMock(return_value=False)
+    monkeypatch.setattr(
+        "app.modules.server.application.commands.restart_server"
+        ".auto_merge_pending_settings_on_restart",
+        merge_mock,
+    )
+
+    class _StopOk:
+        def __init__(self, _bus: EventBus) -> None:
+            pass
+
+        async def handle(self, _command: Any) -> Any:
+            from app.core.command_bus import CommandResult
+
+            return CommandResult(
+                success=True, data={"server_id": SERVER_ID, "stop_confirmed": True}
+            )
+
+    monkeypatch.setattr(
+        "app.modules.server.application.commands.restart_server.StopServerHandler",
+        _StopOk,
+    )
+
+    result = await RestartServerHandler(EventBus()).handle(
+        RestartServerCommand(server_id=SERVER_ID, start_on_last_commit=True)
+    )
+
+    assert result.success is True, result.error
+    assert provider.start_calls == 1
+    # Restart on the last commit must not auto-merge pending settings.
+    merge_mock.assert_not_awaited()
+    assert (main_wt / "config" / "app.yml").read_text(encoding="utf-8") == (
+        "enabled: dirty-main\n"
+    )
+    assert (main_wt / "config" / "moved.yml").read_text(encoding="utf-8") == "moved: true\n"
+    layout = ensure_host_state_layout()
+    assert GitBranchService(layout).has_uncommitted_changes(SERVER_ID, root, "main") is True
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_normal_commit_via_endpoint_clears_dirty_guard_then_normal_start(
+    advanced_http_env: tuple[Any, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, root, _feat_wt, header = advanced_http_env
+    await _seed_main_branch(is_protected=False)
+    main_wt = _main_wt(root)
+    initial_sha = _main_sha()
+    _write_marker(root, initial_sha)
+    (main_wt / "config" / "app.yml").write_text("enabled: dirty-main\n", encoding="utf-8")
+    (main_wt / "config" / "moved.yml").write_text("moved: true\n", encoding="utf-8")
+
+    guarded = await _evaluate_main_forward_sync(SERVER_ID, root)
+    assert guarded.action == "dirty_main"
+
+    fake_refresh = _patch_start_environment(monkeypatch, root)
+    provider = _FakeProvider()
+    blocked = await StartServerHandler(EventBus(), provider=provider).handle(
+        StartServerCommand(server_id=SERVER_ID)
+    )
+    assert blocked.success is False
+    assert blocked.error_code == "LIVE_SYNC_DIRTY_MAIN"
+    assert provider.start_calls == 0
+
+    # Normal path: commit the dirty main work through the existing
+    # create-commit endpoint, then a normal start proceeds.
+    commit_res = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/versioning/commits",
+        json={"message": "Commit dirty main work", "branch_name": "main"},
+        headers=header,
+    )
+    assert commit_res.status_code == 201, commit_res.text
+    new_sha = _main_sha()
+    assert new_sha != initial_sha
+    assert (main_wt / "config" / "app.yml").read_text(encoding="utf-8") == (
+        "enabled: dirty-main\n"
+    )
+    assert (main_wt / "config" / "moved.yml").read_text(encoding="utf-8") == "moved: true\n"
+    layout = ensure_host_state_layout()
+    assert GitBranchService(layout).has_uncommitted_changes(SERVER_ID, root, "main") is False
+
+    decision = await _evaluate_main_forward_sync(SERVER_ID, root)
+    assert decision.action == "sync"
+
+    result = await StartServerHandler(EventBus(), provider=provider).handle(
+        StartServerCommand(server_id=SERVER_ID)
+    )
+
+    assert result.success is True, result.error
+    assert provider.start_calls == 1
+    assert len(fake_refresh.requests) == 1
+    assert fake_refresh.requests[0].target_main_sha == new_sha
+    assert fake_refresh.requests[0].previous_main_sha == initial_sha
 
 
 @POSIX_ONLY

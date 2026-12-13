@@ -1,10 +1,15 @@
-import { describe, it, expect, beforeEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { render, screen, fireEvent, act } from "@testing-library/react";
 import { Toaster } from "./Toaster";
 import { useToastStore } from "@/stores/toastStore";
 
 describe("Toaster", () => {
   beforeEach(() => {
+    useToastStore.getState().clear();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
     useToastStore.getState().clear();
   });
 
@@ -20,6 +25,52 @@ describe("Toaster", () => {
     render(<Toaster />);
     const dismiss = screen.getByLabelText("Dismiss notification");
     dismiss.click();
+    expect(useToastStore.getState().toasts.some((t) => t.id === id)).toBe(false);
+  });
+
+  it("pauses auto-dismiss on hover and resumes it on mouse leave", () => {
+    vi.useFakeTimers();
+    const id = useToastStore.getState().push({ type: "success", title: "Hover me" });
+    render(<Toaster />);
+
+    const toastEl = screen.getByRole("status");
+    fireEvent.mouseEnter(toastEl);
+
+    act(() => {
+      vi.advanceTimersByTime(60000);
+    });
+    expect(useToastStore.getState().toasts.some((t) => t.id === id)).toBe(true);
+    expect(screen.getByText("Hover me")).toBeInTheDocument();
+
+    fireEvent.mouseLeave(toastEl);
+    act(() => {
+      vi.advanceTimersByTime(6000);
+    });
+    expect(useToastStore.getState().toasts.some((t) => t.id === id)).toBe(false);
+  });
+
+  it("store pause/resume freezes and resumes the remaining dismiss budget", () => {
+    vi.useFakeTimers();
+    const { push, pause, resume } = useToastStore.getState();
+    const id = push({ type: "info", title: "Stored toast" });
+
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    pause(id);
+    act(() => {
+      vi.advanceTimersByTime(60000);
+    });
+    expect(useToastStore.getState().toasts.some((t) => t.id === id)).toBe(true);
+
+    resume(id);
+    act(() => {
+      vi.advanceTimersByTime(2999);
+    });
+    expect(useToastStore.getState().toasts.some((t) => t.id === id)).toBe(true);
+    act(() => {
+      vi.advanceTimersByTime(2);
+    });
     expect(useToastStore.getState().toasts.some((t) => t.id === id)).toBe(false);
   });
 

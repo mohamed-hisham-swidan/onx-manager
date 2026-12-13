@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, act, fireEvent } from "@testing-library/react";
+import { render, screen, act, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerConsole } from "./ServerConsole";
@@ -217,7 +217,7 @@ describe("ServerConsole Component", () => {
   it("disables command bar when server is offline or lacking console permission", () => {
     const { rerender } = renderConsole({ serverStatus: "stopped" });
     expect(screen.getByTestId("console-command-input")).toBeDisabled();
-    expect(screen.getByTestId("quick-cmd-list")).toBeDisabled();
+    expect(screen.queryByTestId("quick-cmd-list")).not.toBeInTheDocument();
 
     rerender(
       <QueryClientProvider client={new QueryClient()}>
@@ -227,15 +227,68 @@ describe("ServerConsole Component", () => {
     expect(screen.getByTestId("console-command-input")).toBeDisabled();
   });
 
-  it("supports quick command chips", async () => {
+  it("sends commands typed into the command input (no quick chips)", async () => {
     const user = userEvent.setup();
-    renderConsole();
+    const { container } = renderConsole();
 
-    await user.click(screen.getByTestId("quick-cmd-list"));
+    expect(container.querySelector('[data-testid^="quick-cmd-"]')).toBeNull();
+    expect(screen.queryByText("Quick:")).not.toBeInTheDocument();
+
+    const input = screen.getByTestId("console-command-input");
+    await user.type(input, "list");
+    await user.click(screen.getByTestId("console-send-btn"));
     expect(mockSendServerCommand).toHaveBeenCalledWith("srv-1", { command: "list" });
 
-    await user.click(screen.getByTestId("quick-cmd-say"));
-    expect(screen.getByTestId("console-command-input")).toHaveValue("say ");
+    await user.type(input, "say hello");
+    await user.click(screen.getByTestId("console-send-btn"));
+    expect(mockSendServerCommand).toHaveBeenCalledWith("srv-1", { command: "say hello" });
+  });
+
+  it("always shows Clear (disabled when empty) and Since Start controls", async () => {
+    mockGetServerConsole.mockResolvedValue({ lines: [] });
+    renderConsole({ serverId: "srv-empty-console" });
+
+    const clearBtn = await screen.findByTestId("console-clear-btn");
+    expect(clearBtn).toBeInTheDocument();
+    expect(clearBtn).toBeDisabled();
+    const sinceStartBtn = screen.getByTestId("console-show-all-btn");
+    expect(sinceStartBtn).toBeInTheDocument();
+    expect(sinceStartBtn).toHaveTextContent("Since Start");
+    expect(screen.queryByText("Show All Logs")).not.toBeInTheDocument();
+  });
+
+  it("Since Start refetches 10000 lines since start and resets search and level filters", async () => {
+    const user = userEvent.setup();
+    mockGetServerConsole.mockResolvedValue({
+      lines: [
+        "[12:00:00] [main/INFO]: Boot alpha line",
+        "[12:00:01] [main/WARN]: Warning alpha line",
+      ],
+    });
+    renderConsole({ serverId: "srv-since-start" });
+    expect(await findConsoleLine("[12:00:00] [main/INFO]: Boot alpha line")).toBeInTheDocument();
+
+    await user.type(screen.getByTestId("console-search-input"), "alpha");
+    await user.click(screen.getByTestId("console-filter-warn"));
+    expect(screen.getByTestId("console-filter-warn")).toHaveAttribute("aria-pressed", "true");
+
+    await user.click(screen.getByTestId("console-clear-btn"));
+    mockGetServerConsole.mockResolvedValueOnce({ lines: [
+      "[11:59:00] [main/INFO]: Previously unloaded startup line",
+      "[12:00:00] [main/INFO]: Boot alpha line",
+      "[12:00:01] [main/WARN]: Warning alpha line",
+    ] });
+    await user.click(screen.getByTestId("console-show-all-btn"));
+    expect(await findConsoleLine("[11:59:00] [main/INFO]: Previously unloaded startup line")).toBeInTheDocument();
+
+    await waitFor(() =>
+      expect(mockGetServerConsole).toHaveBeenCalledWith("srv-since-start", 10000, undefined, true),
+    );
+    expect(screen.getByTestId("console-search-input")).toHaveValue("");
+    expect(screen.getByTestId("console-filter-warn")).toHaveAttribute("aria-pressed", "false");
+    expect(await findConsoleLine("[12:00:00] [main/INFO]: Boot alpha line")).toBeInTheDocument();
+    // Since Start stays visible after restoring (not a one-shot Show All Logs button).
+    expect(screen.getByTestId("console-show-all-btn")).toHaveTextContent("Since Start");
   });
 
   it("renders command RCON output lines below the echoed command and strips Minecraft § formatting", async () => {
@@ -405,6 +458,13 @@ describe("ServerConsole Component", () => {
     Object.defineProperty(viewport, "clientHeight", { value: 400, configurable: true });
     Object.defineProperty(viewport, "scrollTop", { value: 200, writable: true, configurable: true });
 
+    expect(fireEvent.wheel(viewport, { deltaY: 40 })).toBe(true);
+    viewport.scrollTop = 600;
+    expect(fireEvent.wheel(viewport, { deltaY: 40 })).toBe(false);
+    expect(fireEvent.wheel(viewport, { deltaY: -40 })).toBe(true);
+    expect(fireEvent.wheel(viewport, { deltaY: 40, ctrlKey: true })).toBe(true);
+    viewport.scrollTop = 0;
+    expect(fireEvent.wheel(viewport, { deltaY: -40 })).toBe(false);
     fireEvent.scroll(viewport);
     expect(followBtn).toHaveAttribute("title", "Auto-scrolling paused");
 
@@ -898,7 +958,7 @@ describe("ServerConsole Component", () => {
     }
   });
 
-  it("keeps Clear monotonic on second click (never resurrecting older history) and restores all lines on Show All Logs", async () => {
+  it("keeps Clear monotonic on second click (never resurrecting older history) and restores all lines on Since Start", async () => {
     const user = userEvent.setup();
     mockGetServerConsole.mockResolvedValue({
       lines: [
@@ -911,10 +971,10 @@ describe("ServerConsole Component", () => {
     expect(await findConsoleLine("[12:00:00] [main/INFO]: Boot line 1")).toBeInTheDocument();
     expect(await findConsoleLine("[12:00:01] [main/INFO]: Boot line 2")).toBeInTheDocument();
 
-    // First Clear hides initial lines and reveals Show All Logs
+    // First Clear hides initial lines; Since Start is always visible
     await user.click(screen.getByTestId("console-clear-btn"));
     expect(queryConsoleLine("[12:00:00] [main/INFO]: Boot line 1")).not.toBeInTheDocument();
-    expect(screen.getByTestId("console-show-all-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("console-show-all-btn")).toHaveTextContent("Since Start");
 
     // New live line arrives
     act(() => {
@@ -929,12 +989,15 @@ describe("ServerConsole Component", () => {
     expect(queryConsoleLine("[12:00:00] [main/INFO]: Boot line 1")).not.toBeInTheDocument();
     expect(queryConsoleLine("[12:00:01] [main/INFO]: Boot line 2")).not.toBeInTheDocument();
 
-    // Show All Logs restores every hidden line
+    // Since Start restores every hidden line and stays visible afterwards
     await user.click(screen.getByTestId("console-show-all-btn"));
+    expect(mockGetServerConsole).toHaveBeenCalledWith("srv-monotonic-clear", 10000, undefined, true);
     expect(await findConsoleLine("[12:00:00] [main/INFO]: Boot line 1")).toBeInTheDocument();
     expect(await findConsoleLine("[12:00:01] [main/INFO]: Boot line 2")).toBeInTheDocument();
     expect(await findConsoleLine("[12:00:05] [main/INFO]: Post-clear line 3")).toBeInTheDocument();
-    expect(screen.queryByTestId("console-show-all-btn")).not.toBeInTheDocument();
+    expect(screen.getByTestId("console-show-all-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("console-show-all-btn")).toHaveTextContent("Since Start");
+    expect(screen.queryByText("Show All Logs")).not.toBeInTheDocument();
   });
 
   it("persists clearedCount, searchQuery, and levelFilter across unmount and remount", async () => {

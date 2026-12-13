@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, act } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerVitalsRail } from "./ServerVitalsRail";
+import type { ServerExposureResponse } from "@/types";
 import type {
   RuntimeDiagnosticsResponse,
   ServerDetailResponse,
@@ -24,7 +25,17 @@ const runtime = {
   owner_conflicts: [],
 } as unknown as RuntimeDiagnosticsResponse;
 
-function renderRail(running = true) {
+const probe = vi.hoisted(() => vi.fn());
+vi.mock("@/services/api", () => ({ createAuthenticatedApi: () => ({ getServerExposure: probe }) }));
+const route = {
+  desired_state: "ENABLED", aggregate_status: "ACTIVE", method: "playit",
+  targets: [
+    { service_type: "voice", protocol: "udp", public_address: "voice.example.org" },
+    { service_type: "java", protocol: "tcp", public_address: "game.example.org" },
+  ],
+} as ServerExposureResponse;
+
+function renderRail(running = true, exposure: typeof route | null = null) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -45,8 +56,7 @@ function renderRail(running = true) {
             players: 3,
           },
         ]}
-        exposure={null}
-        healthStatus={{ server_id: "srv-1", status: "healthy" }}
+        exposure={exposure}
         canConsole
         onOpenRuntimeInfo={vi.fn()}
       />
@@ -57,19 +67,52 @@ function renderRail(running = true) {
 describe("ServerVitalsRail", () => {
   afterEach(() => {
     vi.useRealTimers();
+    probe.mockReset();
   });
 
   it("does not present stale healthy telemetry for a stopped server", () => {
-    renderRail(false);
+    renderRail(false, route);
+    expect(probe).not.toHaveBeenCalled();
     expect(screen.getByTestId("connection-health-card")).toHaveTextContent("Offline");
     expect(screen.queryByText("Healthy")).not.toBeInTheDocument();
   });
 
-  it("spreads below-console cards across columns only under the wide breakpoint", () => {
+  it("keeps the roster inside performance and never certifies an untested local address", () => {
     renderRail();
-    const grid = screen.getByTestId("server-vitals-grid");
-    expect(grid.className).toContain("md:max-[1480px]:grid-cols-2");
-    expect(grid.className).toContain("lg:max-[1480px]:grid-cols-3");
+    expect(screen.getByTestId("live-performance-card")).toContainElement(screen.getByTestId("online-players-count"));
+    expect(screen.getByTestId("server-health-badge")).toHaveTextContent("Local only");
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it("checks the Java address every 15 seconds, clears stale success and recovers", async () => {
+    vi.useFakeTimers();
+    const ok = { ...route, reachability: { reachable: true, latency_ms: 27 } };
+    probe.mockResolvedValueOnce(ok)
+      .mockResolvedValueOnce({ ...route, reachability: { reachable: false } })
+      .mockResolvedValueOnce({ ...route, reachability: { probe_reason: "dns_lookup_failed" } })
+      .mockRejectedValueOnce(new Error("panel unavailable"))
+      .mockResolvedValueOnce(ok);
+    const { unmount } = renderRail(true, route);
+    const advance = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    expect(screen.getByTestId("vitals-join-address")).toHaveTextContent("game.example.org");
+    expect(probe).toHaveBeenCalledWith("srv-1", undefined, true);
+    const badge = screen.getByTestId("server-health-badge");
+    expect(badge).toHaveTextContent("Checking");
+    await advance(14999);
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(badge).toHaveTextContent("Reachable · 27 ms");
+    await advance(11);
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(badge).toHaveTextContent("Connection broken");
+    await advance(15000);
+    expect(badge).toHaveTextContent("Connection broken");
+    await advance(15000);
+    expect(badge).toHaveTextContent("Check unavailable");
+    await advance(15000);
+    expect(badge).toHaveTextContent("Reachable");
+    unmount();
+    await advance(15000);
+    expect(probe).toHaveBeenCalledTimes(5);
   });
 
   it("formats server TPS with its unit and avoids tick-rate wording", () => {

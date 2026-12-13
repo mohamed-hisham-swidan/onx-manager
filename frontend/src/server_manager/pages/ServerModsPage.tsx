@@ -390,7 +390,7 @@ export function ServerModsPage() {
     effectiveServerId && permissions.canWrite(effectiveServerId),
   );
   const hasUncommitted = Boolean(
-    isWorkingBranch &&
+    gitBacked && !isMainProtected &&
       (mods?.some((m) => m.is_committed === false) ||
         Boolean((mods as { __hasUncommitted?: boolean } | undefined)?.__hasUncommitted)),
   );

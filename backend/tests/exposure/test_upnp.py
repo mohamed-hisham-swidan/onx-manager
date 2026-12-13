@@ -66,6 +66,11 @@ async def _isolate_upnp():
         patch("os.kill", side_effect=_fake_kill),
         patch("os.killpg", create=True),
         patch("os.getpgid", return_value=99999, create=True),
+        # Hermetic: never call the real api.ipify.org lookup from tests.
+        # Tests that exercise WAN/public mismatch monkeypatch it explicitly.
+        patch.object(
+            AsyncUPnPService, "_public_ipv4", new=AsyncMock(return_value=None)
+        ),
     ):
         yield
         await get_playit_supervisor().stop()
@@ -127,12 +132,15 @@ class TestAsyncUPnPService:
         assert code == err_code
 
     async def test_attempt_mapping_unsupported_router(self) -> None:
+        # Missing gateway/IGD: discovery returns None.
         service = AsyncUPnPService(timeout=1)
         with patch.object(service, "_discover_igd", return_value=None):
             result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
             assert result.success is False
             assert result.error_code == "UPNP_UNSUPPORTED"
-            assert "UPnP is disabled" in (result.error_message or "")
+            assert "UPnP is unavailable or disabled" in (result.error_message or "")
+            assert "forward TCP 8000 manually" in (result.error_message or "")
+            assert "Enable UPnP" in (result.fix_hint or "")
 
     @pytest.mark.parametrize(
         "wan_ip",
@@ -144,9 +152,7 @@ class TestAsyncUPnPService:
             "100.127.255.254",
             "127.0.0.1",
             "169.254.1.1",
-            "2001:4860:4860::8888",
             "224.0.0.1",
-            "not-an-ip",
         ],
     )
     async def test_attempt_mapping_rejects_non_public_wan_ips_without_mapping(
@@ -162,9 +168,183 @@ class TestAsyncUPnPService:
             assert result.success is False
             assert result.error_code == "CGNAT_DETECTED"
             assert result.external_ip == wan_ip
+            assert "CGNAT detected" in (result.error_message or "")
             assert wan_ip in (result.error_message or "")
-            assert "Cloudflare" in (result.fix_hint or "")
+            assert "playit.gg" in (result.fix_hint or "")
             mock_upnp.add_port_mapping.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "wan_ip",
+        [
+            "2001:4860:4860::8888",
+            "not-an-ip",
+            "",
+            "   ",
+        ],
+    )
+    async def test_attempt_mapping_rejects_unparseable_wan_without_mapping(
+        self, wan_ip: str
+    ) -> None:
+        service = AsyncUPnPService(timeout=1)
+        mock_upnp = MagicMock()
+        mock_upnp.get_external_ip = AsyncMock(return_value=wan_ip)
+        mock_upnp.add_port_mapping = AsyncMock(return_value=None)
+
+        with patch.object(service, "_discover_igd", return_value=mock_upnp):
+            result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
+            assert result.success is False
+            assert result.error_code == "UPNP_UNSUPPORTED"
+            assert result.external_ip is None
+            assert (
+                result.error_message
+                == "Unable to read a valid WAN IPv4 address from your router."
+            )
+            mock_upnp.add_port_mapping.assert_not_awaited()
+
+    @pytest.mark.parametrize("private_ip", ["192.168.1.1", "100.64.0.1", "10.0.0.1"])
+    async def test_native_gateway_reports_private_wan_without_mapping(
+        self, private_ip: str
+    ) -> None:
+        from app.modules.exposure.infrastructure.upnp import _Gateway
+
+        service = AsyncUPnPService(timeout=1)
+        native = MagicMock(lanaddr="192.168.1.22")
+        native.externalipaddress.return_value = private_ip
+        mock_upnp = _Gateway(native)
+
+        with patch.object(service, "_discover_igd", return_value=mock_upnp):
+            result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
+            assert result.success is False
+            assert result.error_code == "CGNAT_DETECTED"
+            assert result.external_ip == private_ip
+            assert private_ip in (result.error_message or "")
+            native.addportmapping.assert_not_called()
+
+    async def test_native_igd_map_and_delete_only_owned_mapping(self) -> None:
+        service = AsyncUPnPService(timeout=1)
+        native = MagicMock(lanaddr="192.168.1.22")
+        native.discover.return_value = 1
+        native.externalipaddress.return_value = "93.184.216.34"
+        with patch("miniupnpc.UPnP", return_value=native):
+            result = await service.attempt_mapping(25565, 25566, description="ONX-test")
+            assert result.success and result.external_port == 25566
+            native.selectigd.assert_called_once()
+            native.addportmapping.assert_called_once_with(
+                25566, "TCP", "192.168.1.22", 25565, "ONX-test", ""
+            )
+            native.getspecificportmapping.return_value = ("192.168.1.22", 25565, "other", True, 0)
+            assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565)
+            native.deleteportmapping.assert_not_called()
+            native.getspecificportmapping.return_value = (
+                "192.168.1.22", 25565, "ONX-test", True, 0
+            )
+            assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565)
+            native.deleteportmapping.assert_called_once_with(25566, "TCP")
+
+
+    async def test_attempt_mapping_generic_external_ip_error_is_unsupported(self) -> None:
+        service = AsyncUPnPService(timeout=1)
+        mock_upnp = MagicMock()
+        mock_upnp.get_external_ip = AsyncMock(side_effect=RuntimeError("router exploded"))
+        mock_upnp.add_port_mapping = AsyncMock(return_value=None)
+
+        with patch.object(service, "_discover_igd", return_value=mock_upnp):
+            result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
+            assert result.success is False
+            assert result.error_code == "UPNP_UNSUPPORTED"
+            assert (
+                result.error_message
+                == "Unable to read a valid WAN IPv4 address from your router."
+            )
+            mock_upnp.add_port_mapping.assert_not_awaited()
+
+    async def test_attempt_mapping_wan_mismatch_with_observed_public_ip_is_cgnat(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Router WAN is globally routable, but the independently observed
+        # public IPv4 disagrees (upstream NAT/VPN) -> CGNAT_DETECTED.
+        async def _observed() -> str:
+            return "8.8.8.8"
+
+        monkeypatch.setattr(
+            AsyncUPnPService, "_public_ipv4", staticmethod(_observed)
+        )
+        service = AsyncUPnPService(timeout=1)
+        mock_upnp = MagicMock()
+        mock_upnp.get_external_ip = AsyncMock(return_value="93.184.216.34")
+        mock_upnp.lan_address = "192.168.1.100"
+        mock_upnp.add_port_mapping = AsyncMock(return_value=None)
+
+        with patch.object(service, "_discover_igd", return_value=mock_upnp):
+            result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
+            assert result.success is False
+            assert result.error_code == "CGNAT_DETECTED"
+            assert result.external_ip == "93.184.216.34"
+            assert "93.184.216.34" in (result.error_message or "")
+            mock_upnp.add_port_mapping.assert_not_awaited()
+
+    async def test_attempt_mapping_wan_match_with_observed_public_ip_succeeds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def _observed() -> str:
+            return "93.184.216.34"
+
+        monkeypatch.setattr(
+            AsyncUPnPService, "_public_ipv4", staticmethod(_observed)
+        )
+        service = AsyncUPnPService(timeout=1)
+        mock_upnp = MagicMock()
+        mock_upnp.get_external_ip = AsyncMock(return_value="93.184.216.34")
+        mock_upnp.lan_address = "192.168.1.100"
+        mock_upnp.add_port_mapping = AsyncMock(return_value=None)
+
+        with patch.object(service, "_discover_igd", return_value=mock_upnp):
+            result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
+            assert result.success is True
+            assert result.external_ip == "93.184.216.34"
+            assert result.external_port == 8000
+            mock_upnp.add_port_mapping.assert_awaited_once()
+
+    async def test_attempt_mapping_refusal_is_port_mapping_refused_without_retry(
+        self,
+    ) -> None:
+        service = AsyncUPnPService(timeout=1)
+        mock_upnp = MagicMock()
+        mock_upnp.get_external_ip = AsyncMock(return_value="93.184.216.34")
+        mock_upnp.lan_address = "192.168.1.100"
+        mock_upnp.add_port_mapping = AsyncMock(side_effect=RuntimeError("403 Forbidden"))
+
+        with patch.object(service, "_discover_igd", return_value=mock_upnp):
+            result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
+            assert result.success is False
+            assert result.error_code == "PORT_MAPPING_REFUSED"
+            assert result.error_message == "Your router refused the TCP 8000 mapping."
+            # A refusal is terminal: no alternate-port retry.
+            assert mock_upnp.add_port_mapping.await_count == 1
+
+    async def test_attempt_mapping_persistent_conflict_exhausts_alternate_ports(
+        self,
+    ) -> None:
+        service = AsyncUPnPService(timeout=1)
+        mock_upnp = MagicMock()
+        mock_upnp.get_external_ip = AsyncMock(return_value="93.184.216.34")
+        mock_upnp.lan_address = "192.168.1.100"
+        mock_upnp.add_port_mapping = AsyncMock(
+            side_effect=Exception("ConflictInMappingEntry (718)")
+        )
+
+        with patch.object(service, "_discover_igd", return_value=mock_upnp):
+            result = await service.attempt_mapping(internal_port=8000, requested_external_port=8000)
+            assert result.success is False
+            assert result.error_code == "PORT_CONFLICT"
+            assert result.external_ip == "93.184.216.34"
+            assert "alternate" in (result.error_message or "")
+            attempted = [
+                call.kwargs["external_port"]
+                for call in mock_upnp.add_port_mapping.await_args_list
+            ]
+            # Requested port plus MAX_ALTERNATE_PORT_ATTEMPTS (3) alternates.
+            assert attempted == [8000, 8001, 8002, 8003]
 
     async def test_add_timeout_does_not_open_an_adjacent_port(self) -> None:
         service = AsyncUPnPService(timeout=1)

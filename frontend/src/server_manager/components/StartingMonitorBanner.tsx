@@ -7,7 +7,7 @@ export interface StartingMonitorBannerProps {
   targetName?: string;
   /** Timestamp when starting began (epoch ms, ISO string, or number) */
   startedAt?: number | string | null;
-  /** Timeout in seconds (default 120) */
+  inline?: boolean;
   timeoutSeconds?: number;
   /** Whether this banner is for an isolated test run */
   isTestRun?: boolean;
@@ -27,7 +27,8 @@ function formatDuration(seconds: number): string {
 export function StartingMonitorBanner({
   targetName,
   startedAt,
-  timeoutSeconds = 120,
+  timeoutSeconds = 600,
+  inline = false,
   isTestRun = false,
   onCheckNow,
   onDismiss,
@@ -60,6 +61,9 @@ export function StartingMonitorBanner({
 
   const elapsedSeconds = Math.max(0, Math.floor((now - startEpoch) / 1000));
   const isOverdue = elapsedSeconds >= timeoutSeconds;
+  const advisory = !isTestRun && elapsedSeconds >= 300 && !isOverdue
+    ? "Startup is taking longer than usual — large modpacks can take up to 10 minutes"
+    : null;
   const progressPct = Math.min(100, Math.round((elapsedSeconds / timeoutSeconds) * 100));
 
   const handleDismiss = () => {
@@ -76,6 +80,23 @@ export function StartingMonitorBanner({
       setIsChecking(false);
     }
   };
+
+  if (inline) {
+    return (
+      <div className="flex min-w-0 items-center gap-2 text-xs text-text-secondary" data-testid="starting-monitor-inline">
+        <span className="relative whitespace-nowrap pb-1 font-medium tabular-nums" title={targetName}>
+          Starting · <span data-testid="starting-monitor-timer">{formatDuration(elapsedSeconds)} / {formatDuration(timeoutSeconds)}</span>
+          <span className="absolute inset-x-0 bottom-0 h-0.5 overflow-hidden rounded bg-surface-muted">
+            <span className="block h-full bg-accent-primary" style={{ width: progressPct + "%" }} />
+          </span>
+        </span>
+        <button type="button" disabled={isChecking} aria-label="Check startup now" title="Check now" onClick={handleCheckNow} className="rounded p-1 hover:bg-surface-hover">
+          <Icon name="restart" size={14} />
+        </button>
+        {(advisory || isOverdue) && <span role="status" className="text-status-warning">{advisory ?? "Startup timeout reached. Check the console."}</span>}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -119,9 +140,9 @@ export function StartingMonitorBanner({
             <p className="text-xs mt-0.5 text-text-secondary">
               {isOverdue
                 ? "Startup is taking longer than configured timeout. Check the console."
-                : isTestRun
+                : advisory ?? (isTestRun
                 ? "Waiting for isolated container log-marker confirmation before executing bot drivers..."
-                : "Waiting for the server to finish starting."}
+                : "Waiting for the server to finish starting.")}
             </p>
           </div>
         </div>

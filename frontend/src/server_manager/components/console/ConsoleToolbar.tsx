@@ -40,7 +40,6 @@ export interface ConsoleToolbarProps {
   followLog: boolean;
   onToggleFollowLog: () => void;
   hasLines: boolean;
-  hasClearedLines?: boolean;
   onCopyLogs: () => void;
   onDownloadLogs: () => void;
   onClearLogs: () => void;
@@ -129,7 +128,6 @@ export function ConsoleToolbar({
   followLog,
   onToggleFollowLog,
   hasLines,
-  hasClearedLines = false,
   onCopyLogs,
   onDownloadLogs,
   onClearLogs,
@@ -371,9 +369,9 @@ export function ConsoleToolbar({
           )}
 
           {/* Clear Logs */}
-          {hasLines && (
-            <button
+          <button
               type="button"
+              disabled={!hasLines}
               data-testid="console-clear-btn"
               onClick={onClearLogs}
               className="px-1.5 py-0.5 rounded text-[11px] font-sans text-terminal-muted hover:text-terminal-text hover:bg-terminal-bg transition-colors cursor-pointer"
@@ -381,10 +379,7 @@ export function ConsoleToolbar({
             >
               Clear
             </button>
-          )}
-
-          {/* Show All Logs (restore cleared history) */}
-          {hasClearedLines && onShowAllLogs && (
+          {onShowAllLogs && (
             <button
               type="button"
               data-testid="console-show-all-btn"
@@ -392,7 +387,7 @@ export function ConsoleToolbar({
               className="px-1.5 py-0.5 rounded text-[11px] font-sans text-terminal-info hover:bg-terminal-bg transition-colors cursor-pointer"
               title="Restore previously cleared log lines"
             >
-              Show All Logs
+              Since Start
             </button>
           )}
         </div>

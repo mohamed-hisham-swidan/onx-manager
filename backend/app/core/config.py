@@ -74,7 +74,7 @@ class AppSettings(BaseSettings):
     host_state_dir: str = ""
     host_state_host_dir: str = ""
     test_artifact_retention_hours: float = 24.0
-    server_startup_timeout_seconds: int = 120
+    server_startup_timeout_seconds: int = 600
     test_boot_timeout_seconds: int = 120
     advanced_mode_enabled: bool = Field(default_factory=lambda: os.name == "posix")
     deployment_profile: Literal["local", "vps"] = "vps"

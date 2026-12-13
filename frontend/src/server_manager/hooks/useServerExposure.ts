@@ -117,7 +117,7 @@ export function useServerExposure(
           updated.targets.some((t) => t.error_code === "EXPOSURE_TEARDOWN_PENDING")) {
         toast("info", "Removal pending", "Retry removal in a moment.");
       } else if (updated.aggregate_status === "ERROR") {
-        toast("error", "Route unavailable", "Check your connection settings and try again.");
+        toast("error", "Route unavailable", "See Connection Status for details.");
       } else if (["CLAIM_REQUIRED", "RECLAIM_REQUIRED"].includes(updated.aggregate_status)) {
         toast("info", "Authorization needed", "Reconnect the provider to continue.");
       } else if (updated.pending_start || updated.aggregate_status === "PENDING_START") {
@@ -260,6 +260,8 @@ export function useServerExposure(
     setExposure: setExposureMutation.mutate,
     setExposureAsync: setExposureMutation.mutateAsync,
     isSettingExposure: setExposureMutation.isPending,
+    applyingMethod: setExposureMutation.isPending && setExposureMutation.variables?.desired_state === "ENABLED"
+      ? setExposureMutation.variables.method : null,
 
     setExposureState: setExposureStateMutation.mutate,
     setExposureStateAsync: setExposureStateMutation.mutateAsync,

@@ -22,6 +22,7 @@ from sqlalchemy.orm import sessionmaker
 from starlette.requests import Request
 
 from app.api.errors import conflict_error_handler
+from app.api.v1.routers.versioning import list_dynamic_class_c
 from app.core.config import AppSettings
 from app.core.exceptions import (
     ConflictError,
@@ -51,6 +52,7 @@ from app.modules.versioning.domain.lockfile import (
 )
 from app.modules.versioning.domain.value_objects import BranchStatus
 from app.modules.versioning.infrastructure.dynamic_class_c import (
+    DynamicClassCEntry,
     DynamicClassCService,
     canonical_config_ast_sha256,
 )
@@ -618,6 +620,18 @@ async def test_merge_version_upgrade_into_main_propagates_and_applies_live(
 # ---------------------------------------------------------------------------
 # 1. Pure merge engine (diff3, AST, arrays, lockfile, multi-doc, fallbacks)
 # ---------------------------------------------------------------------------
+
+
+def test_version_reader_diff_never_returns_free_form_values() -> None:
+    from app.modules.versioning.application.queries.diff_commits import _property_changes
+
+    patch = (
+        "@@ -1,3 +1,4 @@\n-view-distance=8\n+view-distance=12\n+online-mode=true\n"
+        "+motd=private\n+rcon.password=private\n+max-players=20 # private\n"
+    )
+    assert _property_changes(patch) == [
+        "-view-distance=8", "+view-distance=12", "+online-mode=true"
+    ]
 
 
 def test_yaml_and_toml_diff3_first_preserves_comments_when_ast_matches() -> None:
@@ -1236,6 +1250,88 @@ def test_dynamic_class_c_standalone_sync_async_and_multidoc_ast(
     # Multi-document YAML canonical AST hashing
     ok, sha = canonical_config_ast_sha256("x.yml", b"a: 1\n---\nb: 2\n")
     assert ok is True and sha is not None
+
+
+class _FakeDynamicClassCService:
+    """Stand-in for DynamicClassCService returning fixed real entries."""
+
+    entries: dict[str, list[DynamicClassCEntry]] = {}
+    seen_layout: object = None
+    seen_server_id: str | None = None
+
+    def __init__(self, layout: object) -> None:
+        type(self).seen_layout = layout
+
+    def list_entries(self, server_id: str) -> list[DynamicClassCEntry]:
+        type(self).seen_server_id = server_id
+        return list(type(self).entries.get(server_id, []))
+
+
+def _patch_dynamic_class_c_list(
+    monkeypatch: pytest.MonkeyPatch,
+    entries: list[DynamicClassCEntry],
+) -> SimpleNamespace:
+    layout = SimpleNamespace(name="fake-layout")
+    _FakeDynamicClassCService.entries = {"srv-dcc": entries}
+    _FakeDynamicClassCService.seen_layout = None
+    _FakeDynamicClassCService.seen_server_id = None
+    monkeypatch.setattr(
+        "app.core.host_state.resolve_host_state_layout", lambda: layout
+    )
+    monkeypatch.setattr(
+        "app.modules.versioning.infrastructure.dynamic_class_c.DynamicClassCService",
+        _FakeDynamicClassCService,
+    )
+    return layout
+
+
+@pytest.mark.asyncio
+async def test_list_dynamic_class_c_populated_entry_without_main_commit_sha(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    promoted_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    entry = DynamicClassCEntry(
+        id="entry-1",
+        server_id="srv-dcc",
+        relpath="config/foo.yml",
+        reason="ast_diverged",
+        baseline_ast_sha256="a" * 64,
+        live_ast_sha256="b" * 64,
+        promoted_at=promoted_at,
+        updated_at=promoted_at,
+    )
+    # The actual infrastructure entry has no main_commit_sha attribute;
+    # the endpoint must not dereference it (response field defaults to None).
+    assert not hasattr(entry, "main_commit_sha")
+    assert not hasattr(entry, "ast_node_summary")
+    layout = _patch_dynamic_class_c_list(monkeypatch, [entry])
+
+    result = await list_dynamic_class_c(
+        server_id="srv-dcc", _current_user={"sub": "tester"}
+    )
+
+    assert _FakeDynamicClassCService.seen_layout is layout
+    assert _FakeDynamicClassCService.seen_server_id == "srv-dcc"
+    assert len(result) == 1
+    assert result[0].server_id == "srv-dcc"
+    assert result[0].relpath == "config/foo.yml"
+    assert result[0].promoted_at == "2026-01-02T03:04:05+00:00"
+    assert result[0].main_commit_sha is None
+    assert result[0].ast_Node_summary is None
+
+
+@pytest.mark.asyncio
+async def test_list_dynamic_class_c_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_dynamic_class_c_list(monkeypatch, [])
+
+    result = await list_dynamic_class_c(
+        server_id="srv-dcc", _current_user={"sub": "tester"}
+    )
+
+    assert _FakeDynamicClassCService.seen_server_id == "srv-dcc"
+    assert result == []
 
 
 # ---------------------------------------------------------------------------

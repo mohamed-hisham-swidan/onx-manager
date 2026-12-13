@@ -17,6 +17,7 @@ const mockApi = vi.hoisted(() => ({
   getSetupStatus: vi.fn(),
   getServer: vi.fn(),
   getServerBranches: vi.fn(),
+  getLiveChanges: vi.fn(),
   getBranchRuntime: vi.fn(),
   startBranchRun: vi.fn(),
   stopBranchRun: vi.fn(),
@@ -171,6 +172,7 @@ describe("Multi-Tab Branch Isolation", () => {
     mockApi.getSetupStatus.mockResolvedValue({ deployment_mode: "vps", password_configured: true });
     mockApi.getServer.mockResolvedValue(baseServer);
     mockApi.getServerBranches.mockResolvedValue(branches);
+    mockApi.getLiveChanges.mockResolvedValue({ changes: [], auto_commit: null });
     mockApi.getServerConsole.mockResolvedValue({ lines: ["[INFO] Done (1.2s)! For help, type \"help\""] });
     mockApi.getServerCrashReports.mockResolvedValue([]);
     mockApi.listDataTemplates.mockResolvedValue([
@@ -251,6 +253,8 @@ describe("Multi-Tab Branch Isolation", () => {
 
     await user.click(startBtn);
     await waitFor(() => expect(mockApi.startBranchRun).toHaveBeenCalledWith("srv-1", "feat-a"));
+    expect(mockApi.getLiveChanges).toHaveBeenCalledWith("srv-1", "feat-a");
+    expect(mockApi.getLiveChanges).not.toHaveBeenCalledWith("srv-1", "main");
     expect(mainPowerMocks.start).not.toHaveBeenCalled();
   });
 
@@ -385,6 +389,8 @@ describe("Multi-Tab Branch Isolation", () => {
     );
 
     expect(await screen.findByTestId("plugins-uncommitted-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("plugins-commit-btn")).toHaveTextContent("Commit changes");
+    expect(screen.queryByRole("button", { name: /Save & Commit/i })).not.toBeInTheDocument();
     expect(screen.getByTestId("plugin-commit-badge-bp-1")).toHaveTextContent("Uncommitted");
     await user.click(screen.getByTestId("plugins-commit-btn"));
     await waitFor(() =>
@@ -468,12 +474,13 @@ describe("Multi-Tab Branch Isolation", () => {
     );
     expect(screen.getByTestId("branch-exposure-port-set-banner")).toHaveTextContent("Game 25665");
     expect(screen.getByTestId("server-cgnat-detected-banner")).toHaveTextContent(
-      "Your router is behind CGNAT",
+      "CGNAT detected — your ISP blocks direct port forwarding. Use playit.gg instead.",
     );
-    expect(screen.getByTestId("server-cgnat-detected-banner")).toHaveTextContent("100.64.10.2");
-    expect(screen.getByTestId("server-cgnat-detected-banner")).toHaveTextContent(
-      "Choose playit.gg or Cloudflare instead.",
-    );
+    expect(
+      within(screen.getByTestId("server-cgnat-detected-banner")).getByRole("button", {
+        name: "Switch to playit.gg",
+      }),
+    ).toBeInTheDocument();
     expect(screen.queryByText("CGNAT_DETECTED")).not.toBeInTheDocument();
     expect(screen.queryByText("CGNAT IP 100.64.10.2 detected")).not.toBeInTheDocument();
     expect(screen.getByTestId("server-srv-record-helper")).toHaveTextContent("_minecraft._tcp.play.example.com");

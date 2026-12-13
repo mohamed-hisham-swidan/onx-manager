@@ -164,6 +164,9 @@ export const useConsoleUiStore = create<ConsoleUiStoreState>((set) => ({
           [scopeKey]: {
             ...prev,
             streamedLines: [...prev.streamedLines, ...lines].slice(-MAX_CONSOLE_LINES),
+            clearedCount: Math.max(0, prev.clearedCount - Math.max(0,
+              prev.streamedLines.length + lines.length - MAX_CONSOLE_LINES,
+            )),
           },
         },
       };
@@ -173,16 +176,17 @@ export const useConsoleUiStore = create<ConsoleUiStoreState>((set) => ({
     set((state) => {
       if (lines.length === 0) return state;
       const prev = getOrDefault(state.scopes, scopeKey);
+      const merged = mergeDeduplicatedLines(prev.streamedLines, lines,
+        prev.streamedLines.length + lines.length);
+      if (merged === prev.streamedLines) return state;
+      const dropped = Math.max(0, merged.length - MAX_CONSOLE_LINES);
       return {
         scopes: {
           ...state.scopes,
           [scopeKey]: {
             ...prev,
-            streamedLines: mergeDeduplicatedLines(
-              prev.streamedLines,
-              lines,
-              MAX_CONSOLE_LINES,
-            ),
+            streamedLines: dropped ? merged.slice(dropped) : merged,
+            clearedCount: Math.max(0, prev.clearedCount - dropped),
           },
         },
       };

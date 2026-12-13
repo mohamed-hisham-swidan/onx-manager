@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from app.core.settings_store import get_live_settings
 from app.modules.server.domain.aggregate import Server, ServerStatus
 from app.modules.server.domain.value_objects import ServerDeployment
 
@@ -207,6 +208,9 @@ class ServerReadModel:
         self.provisioning_error = provisioning_error
         self.provisioning_retryable = provisioning_retryable
         self.startup_timeout_seconds = startup_timeout_seconds
+        self.effective_startup_timeout_seconds = (
+            startup_timeout_seconds or get_live_settings().server_startup_timeout_seconds
+        )
         self.branch_name = branch_name
         self.pending_settings_branch = pending_settings_branch
         self.max_memory_mb = max_memory_mb

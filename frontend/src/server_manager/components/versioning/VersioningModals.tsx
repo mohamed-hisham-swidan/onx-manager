@@ -208,7 +208,7 @@ export function CreateCommitModal({
     <Modal
       open={isOpen}
       onClose={onClose}
-      title="Create Snapshot Commit"
+      title="Commit unsaved changes"
       description={`Captures configs and addon lockfile changes into branch '${selectedBranch}'.`}
       size="md"
       showCloseButton={false}
@@ -233,8 +233,8 @@ export function CreateCommitModal({
             {isPending
               ? "Saving..."
               : forceBypass
-                ? "Force Save Snapshot"
-                : "Commit Snapshot"}
+                ? "Force commit changes"
+                : "Commit changes"}
           </button>
         </div>
       }
@@ -246,7 +246,7 @@ export function CreateCommitModal({
             <span>
               Direct commits to{" "}
               <code className="font-mono font-semibold">{selectedBranch}</code> are blocked by
-              its protection policy. Save snapshots on a working branch and merge instead.
+              its protection policy. Commit on a working branch and merge instead.
             </span>
           </div>
         )}

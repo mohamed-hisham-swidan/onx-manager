@@ -67,8 +67,10 @@ export function useStartServer() {
   const api = useApi();
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (serverId: string) => api.startServer(serverId),
-    onSuccess: (_data, serverId) => {
+    mutationFn: (target: string | { serverId: string; lastCommit: true }) =>
+      typeof target === "string" ? api.startServer(target) : api.startServer(target.serverId, true),
+    onSuccess: (_data, target) => {
+      const serverId = typeof target === "string" ? target : target.serverId;
       qc.invalidateQueries({ queryKey: queryKeys.servers.all });
       qc.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) });
       qc.invalidateQueries({ queryKey: queryKeys.health.dashboard() });
@@ -117,8 +119,10 @@ export function useRestartServer() {
   const api = useApi();
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (serverId: string) => api.restartServer(serverId),
-    onSuccess: (_data, serverId) => {
+    mutationFn: (target: string | { serverId: string; lastCommit: true }) =>
+      typeof target === "string" ? api.restartServer(target) : api.restartServer(target.serverId, true),
+    onSuccess: (_data, target) => {
+      const serverId = typeof target === "string" ? target : target.serverId;
       qc.invalidateQueries({ queryKey: queryKeys.servers.all });
       qc.invalidateQueries({ queryKey: queryKeys.servers.detail(serverId) });
       qc.invalidateQueries({ queryKey: queryKeys.health.dashboard() });

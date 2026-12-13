@@ -492,7 +492,7 @@ export function ServersPage() {
               key={s.server_id}
               targetName={s.name}
               startedAt={s.updated_at}
-              timeoutSeconds={s.startup_timeout_seconds ?? 120}
+              timeoutSeconds={s.effective_startup_timeout_seconds ?? s.startup_timeout_seconds ?? 600}
               onCheckNow={async () => {
                 await refetchServers();
               }}

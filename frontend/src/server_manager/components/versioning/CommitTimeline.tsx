@@ -66,8 +66,8 @@ export function CommitTimeline({
       ) : commits.length === 0 ? (
         <div className="p-8 text-center text-sm text-text-muted">
           {selectedBranch === "main"
-            ? "No snapshots on main yet. Create a working branch, save a snapshot, and merge it to main."
-            : `No snapshot commits yet on branch '${selectedBranch}'. Click "Save Snapshot" to capture your current branch state.`}
+            ? "No commits on main yet. Commit changes on a working branch and merge it to main."
+            : `No commits yet on branch '${selectedBranch}'. Click "Commit changes" to save your work.`}
         </div>
       ) : (
         <div className="relative divide-y divide-border-subtle/50 flex-1">
@@ -236,6 +236,8 @@ export function CommitTimeline({
                           serverId={serverId}
                           fromCommitId={compareFrom}
                           toCommitId={compareTo}
+                          serverType={commit.manifest?.server_type}
+                          minecraftVersion={mcVersion}
                           parentCommitIds={parentIds}
                           headCommitId={headCommitId}
                         />

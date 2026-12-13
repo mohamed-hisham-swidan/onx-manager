@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import subprocess
 import sys
@@ -13,13 +14,16 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select
 
-from app.core.command_bus import CommandResult
+from app.core.command_bus import CommandBus, CommandResult
 from app.core.event_bus import EventBus
 from app.core.exceptions import MCSError
 from app.core.host_state import ensure_host_state_layout
 from app.core.persistence.db import database
 from app.modules.operations.infrastructure.models import OperationModel
-from app.modules.server.application.commands.restart_server import RestartServerHandler
+from app.modules.server.application.commands.restart_server import (
+    RestartServerCommand,
+    RestartServerHandler,
+)
 from app.modules.server.application.commands.start_server import (
     StartServerCommand,
     StartServerHandler,
@@ -164,6 +168,25 @@ def _patch_start_environment(
     return fake_refresh
 
 
+def test_server_startup_timeout_defaults_to_600_seconds() -> None:
+    from app.core.config import AppSettings
+    from app.core.settings_store import LiveSettings, get_ui_setting_defaults
+    from app.modules.server.application.supervisor import RuntimeSupervisor
+
+    # Field defaults (not instances) keep this independent of process env.
+    assert AppSettings.model_fields["server_startup_timeout_seconds"].default == 600
+    assert LiveSettings().server_startup_timeout_seconds == 600
+    assert get_ui_setting_defaults()["server_startup_timeout_seconds"] == 600
+    assert (
+        inspect.signature(RuntimeSupervisor.__init__).parameters["startup_timeout"].default
+        == 600.0
+    )
+    assert (
+        inspect.signature(RuntimeSupervisor.start_for).parameters["startup_timeout"].default
+        == 600.0
+    )
+
+
 @POSIX_ONLY
 @pytest.mark.asyncio
 async def test_evaluate_main_forward_sync_decisions(
@@ -292,6 +315,82 @@ async def test_start_fails_on_live_edit_conflict_without_overwriting(
         row = await session.get(ServerModel, SERVER_ID)
         assert row is not None
         assert str(row.status).lower() == "stopped"
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_start_on_last_commit_query_bool_propagated_to_start_and_restart(
+    advanced_http_env: tuple[Any, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _root, _feat_wt, header = advanced_http_env
+    sent: list[Any] = []
+
+    async def _capture(self_: CommandBus, command: Any) -> CommandResult:
+        _ = self_
+        sent.append(command)
+        return CommandResult(
+            success=True, data={"server_id": SERVER_ID, "status": "running"}
+        )
+
+    monkeypatch.setattr(CommandBus, "send", _capture)
+
+    start_true = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/start?start_on_last_commit=true",
+        headers=header,
+    )
+    assert start_true.status_code == 200, start_true.text
+    start_default = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/start",
+        headers=header,
+    )
+    assert start_default.status_code == 200, start_default.text
+    restart_true = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/restart?start_on_last_commit=true",
+        headers=header,
+    )
+    assert restart_true.status_code == 200, restart_true.text
+    restart_false = await client.post(
+        f"/api/v1/servers/{SERVER_ID}/restart?start_on_last_commit=false",
+        headers=header,
+    )
+    assert restart_false.status_code == 200, restart_false.text
+
+    assert [type(command) for command in sent] == [
+        StartServerCommand,
+        StartServerCommand,
+        RestartServerCommand,
+        RestartServerCommand,
+    ]
+    assert [command.start_on_last_commit for command in sent] == [True, False, True, False]
+    assert all(command.server_id == SERVER_ID for command in sent)
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_start_on_last_commit_still_blocks_on_live_edit_conflict(
+    advanced_http_env: tuple[Any, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # start_on_last_commit skips only the dirty-main guard; the live-file
+    # conflict guard must still fail closed before any spawn.
+    _client, root, _feat_wt, _header = advanced_http_env
+    initial_sha = _main_sha()
+    _write_marker(root, initial_sha)
+    _advance_main(root)
+    (root / "config" / "app.yml").write_text("enabled: local\n", encoding="utf-8")
+    fake_refresh = _patch_start_environment(monkeypatch, root)
+    provider = _FakeProvider()
+
+    result = await StartServerHandler(EventBus(), provider=provider).handle(
+        StartServerCommand(server_id=SERVER_ID, start_on_last_commit=True)
+    )
+
+    assert result.success is False
+    assert result.error_code == "LIVE_SYNC_CONFLICT"
+    assert fake_refresh.requests == []
+    assert provider.start_calls == 0
+    assert (root / "config" / "app.yml").read_text(encoding="utf-8") == "enabled: local\n"
 
 
 @POSIX_ONLY

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from app.core.exceptions import NotFoundError
@@ -8,6 +9,18 @@ from app.modules.server.domain.repository import ServerRepository
 from app.modules.versioning.application.git_branch_adapter import git_branch_context
 from app.modules.versioning.domain.diff import diff_commits
 from app.modules.versioning.domain.repository import VersioningRepository
+
+# Version readers need not have file or secret access. Never return arbitrary
+# patches, comment text, free-form values, or unknown plugin settings.
+_PUBLIC_PROPERTY = re.compile(
+    r"[+-](?:(?:view-distance|simulation-distance|max-players|spawn-protection|server-port)="
+    r"[0-9]{1,5}|(?:white-list|pvp|online-mode|enable-command-block|hardcore)=(?:true|false)"
+    r"|difficulty=(?:peaceful|easy|normal|hard)|gamemode=(?:survival|creative|adventure|spectator))"
+)
+
+
+def _property_changes(patch: str) -> list[str]:
+    return [line for line in patch.splitlines() if _PUBLIC_PROPERTY.fullmatch(line)][:40]
 
 
 class DiffCommitsQuery(Query):
@@ -180,6 +193,29 @@ class DiffCommitsHandler(QueryHandler[DiffCommitsQuery]):
                             modified.append(path)
                     i += 2
 
+                # Include change size, never config contents (which can contain secrets).
+                line_changes: dict[str, dict[str, int]] = {}
+                if added or modified or removed:
+                    stats = runner.run(
+                        "diff-tree", "-r", "--no-commit-id", "--no-renames", "--numstat", "-z",
+                        from_resolved, to_resolved, check=False,
+                    )
+                    for item in stats.stdout.split("\x00"):
+                        fields = item.split("\t", 2)
+                        if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+                            line_changes[fields[2]] = {
+                                "added": int(fields[0]), "removed": int(fields[1]),
+                            }
+
+                property_changes: list[str] = []
+                if "server.properties" in line_changes:
+                    patch = runner.run(
+                        "diff", "--no-ext-diff", "--no-textconv", "--unified=0",
+                        from_resolved, to_resolved, "--", "server.properties", check=False,
+                    )
+                    if patch.returncode == 0:
+                        property_changes = _property_changes(patch.stdout)
+
                 def _is_core_jar(path: str) -> bool:
                     return "/" not in path and path.lower().endswith(".jar")
 
@@ -265,7 +301,11 @@ class DiffCommitsHandler(QueryHandler[DiffCommitsQuery]):
                     "loader_version": loader_version_diff,
                     "minecraft_version": mc_version_diff,
                     "java_args": {},
-                    "configs": {"added": added, "removed": removed, "modified": modified},
+                    "configs": {
+                        "added": added, "removed": removed, "modified": modified,
+                        "line_changes": line_changes,
+                        "property_changes": property_changes,
+                    },
                     "env_vars": {},
                     "mods": {
                         "added": added_mods,

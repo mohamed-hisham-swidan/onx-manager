@@ -39,6 +39,89 @@ describe("StartingMonitorBanner", () => {
     expect(screen.getByTestId("starting-monitor-timer")).toHaveTextContent("0:30 / 2:00");
   });
 
+  it("defaults to a 600s timeout when timeoutSeconds is omitted", () => {
+    const baseTime = 1000000000000;
+    vi.setSystemTime(baseTime);
+
+    render(
+      <StartingMonitorBanner
+        targetName="Alpha Server"
+        startedAt={baseTime}
+      />
+    );
+
+    expect(screen.getByTestId("starting-monitor-timer")).toHaveTextContent("0:00 / 10:00");
+    expect(screen.getByTestId("starting-monitor-banner")).toHaveAttribute(
+      "data-status",
+      "starting"
+    );
+  });
+
+  it("does not show the 300s advisory before 300s, then shows it before the 600s timeout", () => {
+    const baseTime = 1000000000000;
+    vi.setSystemTime(baseTime);
+
+    render(
+      <StartingMonitorBanner
+        targetName="Alpha Server"
+        startedAt={baseTime}
+        timeoutSeconds={600}
+      />
+    );
+
+    act(() => {
+      vi.advanceTimersByTime(299000);
+    });
+    expect(
+      screen.queryByText(/Startup is taking longer than usual/i),
+    ).not.toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(
+      screen.getByText(/Startup is taking longer than usual — large modpacks can take up to 10 minutes/i),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("starting-monitor-banner")).toHaveAttribute(
+      "data-status",
+      "starting",
+    );
+  });
+
+  it("renders inline (no banner card) with timer, check-now, and 300s advisory", async () => {
+    const baseTime = 1000000000000;
+    vi.setSystemTime(baseTime);
+    const onCheckNow = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <StartingMonitorBanner
+        inline
+        targetName="Alpha Server"
+        startedAt={baseTime}
+        timeoutSeconds={600}
+        onCheckNow={onCheckNow}
+      />
+    );
+
+    expect(screen.getByTestId("starting-monitor-inline")).toBeInTheDocument();
+    expect(screen.queryByTestId("starting-monitor-banner")).not.toBeInTheDocument();
+    expect(screen.getByTestId("starting-monitor-timer")).toHaveTextContent("0:00 / 10:00");
+
+    act(() => {
+      vi.advanceTimersByTime(300000);
+    });
+    expect(screen.getByTestId("starting-monitor-timer")).toHaveTextContent("5:00 / 10:00");
+    expect(
+      screen.getByText(/Startup is taking longer than usual/i),
+    ).toBeInTheDocument();
+
+    const checkBtn = screen.getByRole("button", { name: "Check startup now" });
+    await act(async () => {
+      fireEvent.click(checkBtn);
+    });
+    expect(onCheckNow).toHaveBeenCalledTimes(1);
+  });
+
   it("switches to overdue warning when elapsed time passes timeout", () => {
     const baseTime = 1000000000000;
     vi.setSystemTime(baseTime);

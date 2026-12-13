@@ -154,8 +154,14 @@ describe("VersioningModals accessibility and migration contracts", () => {
         />
       );
 
-      const dialog = screen.getByRole("dialog", { name: "Create Snapshot Commit" });
+      const dialog = screen.getByRole("dialog", { name: "Commit unsaved changes" });
       expect(dialog).toBeInTheDocument();
+      expect(
+        within(dialog).getByRole("button", { name: "Commit changes" }),
+      ).toBeInTheDocument();
+      expect(
+        within(dialog).queryByRole("button", { name: /Commit Snapshot|Create Snapshot/i }),
+      ).not.toBeInTheDocument();
       expect(document.body.style.overflow).toBe("hidden");
 
       fireEvent.keyDown(window, { key: "Escape" });

@@ -605,10 +605,10 @@ function ServerVersioningPageInner() {
       setCommitForceBypass(false);
       setCommitForceReason("");
       setSnapshotBranch(null);
-      setActionSuccess(`Snapshot saved on '${targetBranch}'.`);
+      setActionSuccess(`Changes committed on '${targetBranch}'.`);
     } catch (err: unknown) {
       setError(
-        err instanceof Error ? err.message : "Failed to save snapshot.",
+        err instanceof Error ? err.message : "Failed to commit changes.",
       );
     }
   };
@@ -883,7 +883,7 @@ function ServerVersioningPageInner() {
                 className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-card px-3 py-1.5 text-xs font-semibold text-text-primary hover:bg-surface-hover transition-colors cursor-pointer"
               >
                 <Icon name="check" size={13} />
-                Save Snapshot ({selectedBranch})
+                Commit changes ({selectedBranch})
               </button>
             )}
           </div>
@@ -1246,7 +1246,7 @@ function ServerVersioningPageInner() {
                 className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover cursor-pointer"
               >
                 <Icon name="plus" size={12} />
-                Save Snapshot
+                Commit changes
               </button>
             )}
           </div>
@@ -1664,6 +1664,8 @@ function ServerVersioningPageInner() {
           serverId={serverId}
           fromCommitId={diffParams.from}
           toCommitId={diffParams.to}
+          serverType={commits.find((c) => c.id === diffParams.to)?.manifest?.server_type || serverDetail?.server_type}
+          minecraftVersion={commits.find((c) => c.id === diffParams.to)?.manifest?.minecraft_version || serverDetail?.minecraft_version}
           parentCommitIds={diffParams.parentIds}
           headCommitId={commits[0]?.id ?? null}
         />

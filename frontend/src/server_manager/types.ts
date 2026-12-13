@@ -99,6 +99,7 @@ export interface ServerResponse {
   provisioning_retryable?: boolean;
   provisioning_progress?: ProvisioningSnapshot | null;
   startup_timeout_seconds?: number | null;
+  effective_startup_timeout_seconds?: number | null;
   max_memory_mb?: number | null;
   cpu_cores?: number | null;
   uptime_seconds?: number | null;
@@ -660,6 +661,8 @@ export interface CreateTagRequest {
 }
 
 export interface DictDiff {
+  line_changes?: Record<string, { added: number; removed: number }>;
+  property_changes?: string[];
   added?: Record<string, string>;
   removed?: Record<string, string>;
   modified?: Record<string, { from?: string; to?: string } | Record<string, string>>;

@@ -1010,6 +1010,20 @@ class TestDockerRconAndGracefulStop:
             await provider.stop(handle, force=False)
         mock_d3.assert_not_called()
 
+    async def test_session_console_excludes_prior_boot_without_tail_cutoff(self) -> None:
+        from datetime import UTC, datetime
+
+        provider = DockerProvider()
+        handle = ServerHandle(provider="docker", server_id="srv-c", external_id="onx-srv-c")
+        started = datetime(2026, 1, 2, tzinfo=UTC)
+        output = "2026-01-01T23:59:59Z old\n2026-01-02T00:00:01Z new\n"
+        with (
+            patch.object(provider, "get_container_started_at", AsyncMock(return_value=started)),
+            patch.object(provider, "_docker_command", AsyncMock(return_value=(0, output))) as cmd,
+        ):
+            assert await provider.session_console(handle) == ["2026-01-02T00:00:01Z new"]
+        assert cmd.await_args.args[1:3] == ("--tail", "all")
+        assert "--since" in cmd.await_args.args
     async def test_backup_save_all_uses_docker_rcon_and_console_uses_docker_logs(self) -> None:
         provider = DockerProvider()
         handle = ServerHandle(provider="docker", server_id="srv-c", external_id="onx-srv-c")

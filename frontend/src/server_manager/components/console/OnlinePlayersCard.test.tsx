@@ -48,5 +48,8 @@ describe("OnlinePlayersCard", () => {
       expect(screen.getByText("Alex")).toBeInTheDocument();
     });
     expect(screen.getByTestId("online-players-count")).toHaveTextContent("2 / 20");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("region", { name: "Online players" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("refresh-players-btn")).toHaveFocus();
   });
 });

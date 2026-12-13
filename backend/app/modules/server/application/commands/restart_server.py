@@ -23,6 +23,7 @@ from app.modules.versioning.infrastructure.refresh_journal import assert_no_unre
 class RestartServerCommand(Command):
     idempotency_key: IdempotencyKey = Field(default_factory=IdempotencyKey)
     server_id: str
+    start_on_last_commit: bool = False
     # Internal refresh/rollback journal exemption; never accepted by REST.
     allow_journal_id: str | None = None
 
@@ -46,12 +47,16 @@ class RestartServerHandler(CommandHandler[RestartServerCommand]):
                 )
             await manager.assert_current(lease)
             try:
-                await auto_merge_pending_settings_on_restart(sid, event_bus=self._event_bus)
+                if not command.start_on_last_commit:
+                    await auto_merge_pending_settings_on_restart(sid, event_bus=self._event_bus)
             except MergeConflictError as exc:
                 return CommandResult(
                     success=False, error=f"Pending settings auto-merge conflict: {exc}",
                     error_code="MERGE_CONFLICT",
                 )
             return await StartServerHandler(self._event_bus).handle(
-                StartServerCommand(server_id=sid, allow_journal_id=command.allow_journal_id)
+                StartServerCommand(
+                    server_id=sid, allow_journal_id=command.allow_journal_id,
+                    start_on_last_commit=command.start_on_last_commit,
+                )
             )

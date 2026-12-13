@@ -67,7 +67,12 @@ let mockError: Error | null = null;
 
 let mockRuntimeData: RuntimeDiagnosticsResponse | null = null;
 let mockMetricsData: MetricsSnapshot[] | null = null;
-let mockExposureData: { desired_state: string; aggregate_status: string; method?: string; targets?: Array<{ public_address: string | null }> } | null = null;
+let mockExposureData: {
+  desired_state: string;
+  aggregate_status: string;
+  method?: string;
+  targets: Array<{ service_type: string; protocol: string; public_address: string | null }>;
+} | null = null;
 
 vi.mock("@/server_manager/hooks/useServerExposure", () => ({
   useServerExposure: vi.fn(() => ({
@@ -127,6 +132,23 @@ vi.mock("@/server_manager/components/ServerConsole", () => ({
 
 vi.mock("@/server_manager/components/Sparkline", () => ({
   Sparkline: () => <div data-testid="sparkline">Sparkline</div>,
+}));
+
+vi.mock("@/server_manager/components/p55/SafeUpgradeWizardModal", () => ({
+  SafeUpgradeWizardModal: (props: {
+    isOpen?: boolean;
+    serverId?: string;
+    serverType?: string;
+    currentMc?: string;
+  }) =>
+    props.isOpen ? (
+      <div
+        data-testid="safe-upgrade-wizard-modal"
+        data-server-id={props.serverId ?? ""}
+        data-server-type={props.serverType ?? ""}
+        data-current-mc={props.currentMc ?? ""}
+      />
+    ) : null,
 }));
 
 vi.mock("@/hooks/useClipboard", () => ({
@@ -289,6 +311,8 @@ describe("ServerDetailPage", () => {
     expect(
       screen.getByRole("dialog", { name: "Install Modpack" }),
     ).toBeInTheDocument();
+    // Install Modpack remains in-place on the detail page (no navigation).
+    expect(screen.queryByTestId("settings-route-target")).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Close Install Modpack" }));
     expect(
@@ -423,7 +447,7 @@ describe("ServerDetailPage", () => {
       desired_state: "ENABLED",
       aggregate_status: "ACTIVE",
       method: "playit",
-      targets: [{ public_address: "craft.ply.gg:54321" }],
+      targets: [{ service_type: "java", protocol: "tcp", public_address: "craft.ply.gg:54321" }],
     };
     renderPage();
     expect(screen.getByText("craft.ply.gg:54321")).toBeInTheDocument();
@@ -617,15 +641,22 @@ describe("ServerDetailPage", () => {
     expect(screen.getByTestId("detail-open-safe-upgrade-wizard-btn")).toBeInTheDocument();
   });
 
-  it("navigates to Settings Change Version when Change Version is clicked", async () => {
+  it("opens SafeUpgradeWizardModal in place when Change Version is clicked (no navigation)", async () => {
     const user = userEvent.setup();
     renderPage("srv-1");
     const btn = screen.getByTestId("detail-open-safe-upgrade-wizard-btn");
     expect(btn).toHaveTextContent("Change Version");
+    expect(screen.queryByTestId("safe-upgrade-wizard-modal")).not.toBeInTheDocument();
+
     await user.click(btn);
-    expect(screen.getByTestId("settings-route-target")).toHaveTextContent(
-      "/servers/srv-1/settings?tab=lifecycle&action=change-version",
-    );
+
+    const modal = screen.getByTestId("safe-upgrade-wizard-modal");
+    expect(modal).toBeInTheDocument();
+    expect(modal).toHaveAttribute("data-server-id", "srv-1");
+    expect(modal).toHaveAttribute("data-server-type", "vanilla");
+    expect(modal).toHaveAttribute("data-current-mc", "1.20.4");
+    // In-place: no navigation to Settings.
+    expect(screen.queryByTestId("settings-route-target")).not.toBeInTheDocument();
   });
 
   it("acknowledges a crashed server when opening its console and clears acknowledgment when running", () => {
@@ -666,6 +697,7 @@ describe("ServerDetailPage", () => {
       status: "starting",
       max_memory_mb: 4096,
       uptime_seconds: 120,
+      updated_at: new Date().toISOString(),
     };
     mockMetricsData = [
       {
@@ -690,6 +722,11 @@ describe("ServerDetailPage", () => {
 
     // Header badge stays Starting (never Online)
     expect(screen.queryByText(/• Online/i)).not.toBeInTheDocument();
+
+    // Starting monitor is inline in the facts strip (600s default), not a banner card.
+    expect(screen.getByTestId("starting-monitor-inline")).toBeInTheDocument();
+    expect(screen.queryByTestId("starting-monitor-banner")).not.toBeInTheDocument();
+    expect(screen.getByTestId("starting-monitor-timer")).toHaveTextContent("0:00 / 10:00");
   });
 
 });

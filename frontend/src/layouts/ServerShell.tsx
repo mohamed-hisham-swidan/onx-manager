@@ -355,28 +355,23 @@ export function ServerShell() {
     mainHeadSha && mainHeadSha !== liveCommitSha,
   );
 
-  const mainLiveChangesQuery = useQuery({
-    queryKey: queryKeys.versioning.liveChanges(serverId ?? "", "main"),
-    queryFn: () =>
-      typeof api.getLiveChanges === "function"
-        ? api.getLiveChanges(serverId!, "main")
-        : Promise.resolve({ changes: [], auto_commit: null }),
-    enabled: !!serverId && gitBacked && !mainIsProtected,
+  const changesQuery = useQuery({
+    queryKey: queryKeys.versioning.liveChanges(serverId ?? "", selectedBranch),
+    queryFn: () => api.getLiveChanges(serverId!, selectedBranch),
+    enabled: !!serverId && gitBacked && (isNonMainBranch || !mainIsProtected),
   });
-  const mainDirtyCount = Array.isArray(mainLiveChangesQuery.data?.changes)
-    ? mainLiveChangesQuery.data.changes.length
-    : 0;
-  const mainHasPendingChanges = Boolean(
-    gitBacked && !mainIsProtected && (mainDirtyCount > 0 || mainHasUnapplied),
-  );
-  const mainHasDirtyChanges = Boolean(
-    gitBacked && !mainIsProtected && mainDirtyCount > 0,
-  );
-
-  const [pendingPowerKind, setPendingPowerKind] = useState<
-    "start" | "restart" | null
-  >(null);
-  const [testBranchName, setTestBranchName] = useState("");
+  const dirty = gitBacked && (isNonMainBranch || !mainIsProtected) &&
+    Boolean(changesQuery.data?.changes?.length);
+  const [pendingPowerKind, setPendingPowerKind] = useState<"start" | "restart" | null>(null);
+  const powerRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!pendingPowerKind) return;
+    const close = (event: Event) => {
+      if (!powerRef.current?.contains(event.target as Node)) setPendingPowerKind(null);
+    };
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, [pendingPowerKind]);
   const [pendingPowerBusy, setPendingPowerBusy] = useState(false);
   const [conflictOpen, setConflictOpen] = useState(false);
   const [conflictWasRestart, setConflictWasRestart] = useState(false);
@@ -772,8 +767,8 @@ export function ServerShell() {
     [closeDetails, isNonMainBranch, navigate, selectedBranch],
   );
 
-  const doStartMain = useCallback(() => {
-    startMutation.mutate(serverId!, {
+  const doStartMain = useCallback((lastCommit = false) => {
+    startMutation.mutate(lastCommit ? { serverId: serverId!, lastCommit: true } : serverId!, {
       onError: (err) => {
         if (isLiveSyncConflictError(err)) {
           setConflictWasRestart(false);
@@ -788,8 +783,8 @@ export function ServerShell() {
     });
   }, [queryClient, serverId, startMutation]);
 
-  const doRestartMain = useCallback(() => {
-    restartMutation.mutate(serverId!, {
+  const doRestartMain = useCallback((lastCommit = false) => {
+    restartMutation.mutate(lastCommit ? { serverId: serverId!, lastCommit: true } : serverId!, {
       onError: (err) => {
         if (isLiveSyncConflictError(err)) {
           setConflictWasRestart(true);
@@ -805,87 +800,54 @@ export function ServerShell() {
     });
   }, [restartMutation, serverId]);
 
-  const handleMainPower = useCallback(
-    (kind: "start" | "restart") => {
-      if (!isNonMainBranch && mainHasDirtyChanges) {
+  function runPower(kind: "start" | "restart", lastCommit = false) {
+    if (isNonMainBranch) {
+      if (kind === "start") branchStartMutation.mutate();
+      else branchRestartMutation.mutate();
+    } else if (kind === "start") doStartMain(lastCommit);
+    else doRestartMain(lastCommit);
+  }
+
+  async function requestPower(kind: "start" | "restart") {
+    if (pendingPowerBusy) return;
+    if (dirty) {
+      setPendingPowerKind(kind);
+      return;
+    }
+    if (gitBacked && (isNonMainBranch || !mainIsProtected)) {
+      setPendingPowerBusy(true);
+      const scan = await changesQuery.refetch();
+      setPendingPowerBusy(false);
+      if (scan.isError || scan.data?.changes?.length) {
         setPendingPowerKind(kind);
         return;
       }
-      if (kind === "start") {
-        doStartMain();
-      } else {
-        doRestartMain();
-      }
-    },
-    [doRestartMain, doStartMain, isNonMainBranch, mainHasDirtyChanges],
-  );
+    }
+    runPower(kind);
+  }
 
-  const handlePendingPowerConfirm = useCallback(async () => {
-    if (!pendingPowerKind || !serverId) return;
+  async function confirmPower(commit: boolean) {
+    if (!pendingPowerKind || !serverId || isServerLocked || isTransitioning) return;
     setPendingPowerBusy(true);
     try {
-      if (mainDirtyCount > 0 && typeof api.createServerCommit === "function") {
+      if (commit) {
         await api.createServerCommit(serverId, {
-          message: "Save main changes",
-          branch_name: "main",
+          message: `Commit changes on ${selectedBranch}`, branch_name: selectedBranch,
         });
-        await queryClient.invalidateQueries({
-          queryKey: queryKeys.versioning.branches(serverId),
-        });
-        await queryClient.invalidateQueries({
-          queryKey: queryKeys.versioning.liveChanges(serverId, "main"),
-        });
-      }
-      if (pendingPowerKind === "start") {
-        doStartMain();
-      } else {
-        doRestartMain();
+        await Promise.all([
+          queryKeys.versioning.branches(serverId), queryKeys.versioning.commits(serverId),
+          queryKeys.versioning.liveChanges(serverId, selectedBranch),
+          queryKeys.plugins.list(serverId, selectedBranch),
+        ].map((queryKey) => queryClient.invalidateQueries({ queryKey })));
       }
       setPendingPowerKind(null);
-    } catch (err: unknown) {
-      toast(
-        "error",
-        "Save failed",
-        err instanceof Error ? err.message : "Could not save main changes.",
-      );
+      runPower(pendingPowerKind, !commit);
+    } catch (err) {
+      toast("error", "Commit failed", err instanceof Error ? err.message : "Could not commit changes.");
     } finally {
       setPendingPowerBusy(false);
     }
-  }, [
-    api,
-    doRestartMain,
-    doStartMain,
-    mainDirtyCount,
-    pendingPowerKind,
-    queryClient,
-    serverId,
-  ]);
-
-  const handleTestInBranch = useCallback(async () => {
-    const name = testBranchName.trim();
-    if (!serverId || !name || typeof api.createServerBranch !== "function") return;
-    setPendingPowerBusy(true);
-    try {
-      await api.createServerBranch(serverId, {
-        name,
-        move_dirty_from: "main",
-      });
-      await queryClient.invalidateQueries({
-        queryKey: queryKeys.versioning.branches(serverId),
-      });
-      setPendingPowerKind(null);
-      setTestBranchName("");
-      selectBranch(name);
-    } catch (err: unknown) {
-      toast(
-        "error",
-        "Branch failed",
-        err instanceof Error ? err.message : "Could not create branch.",
-      );
-    } finally {
-      setPendingPowerBusy(false);
-    }
-  }, [api, queryClient, selectBranch, serverId, testBranchName]);
+  }
 
   return (
     <div className="min-h-screen bg-surface-page text-text-primary transition-colors flex flex-col">
@@ -927,9 +889,9 @@ export function ServerShell() {
         tabIndex={-1}
         className={`min-h-[calc(100vh-3.5rem)] pt-14 overflow-y-auto pb-12 transition-all duration-200 outline-hidden flex flex-col flex-1 min-h-0 min-w-0 ${
           sidebarOpen ? "lg:pl-56" : "lg:pl-0"
-        }`}
+        } ${currentSection === "Console" ? "lg:h-dvh lg:flex-none lg:pb-0 lg:after:h-24 lg:after:shrink-0" : ""}`}
       >
-        <div className="@container mx-auto w-full max-w-[1880px] p-4 sm:p-6 lg:px-8 lg:py-6 space-y-3.5 pb-16 flex flex-col flex-1 min-h-0">
+        <div className={`@container mx-auto w-full max-w-[1880px] p-4 sm:p-6 lg:px-8 space-y-3.5 pb-16 flex flex-col flex-1 min-h-0 ${currentSection === "Console" ? "lg:h-full lg:flex-none lg:pb-3" : "lg:py-6"}`}>
           {/* Breadcrumb Navigation */}
           <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-xs flex-wrap text-text-muted">
             <Link
@@ -986,10 +948,10 @@ export function ServerShell() {
             )}
           </nav>
 
-          {/* Pinned Server Workspace Identity & Power Header */}
+          {/* Keep the Console header in normal flow so it never covers log controls. */}
           <div
             data-testid="server-context-header"
-            className={`sticky top-14 z-20 flex flex-col gap-3 rounded-xl border px-4 py-3 backdrop-blur-sm transition-all ${
+            className={`${currentSection === "Console" ? "" : "sticky top-14"} z-20 flex flex-col gap-3 rounded-xl border px-4 py-3 backdrop-blur-sm transition-colors ${
               isRunning
                 ? "border-status-success-border/50 bg-surface-card/95 shadow-xs"
                 : isStarting
@@ -1070,7 +1032,7 @@ export function ServerShell() {
                         <span className="pointer-events-none absolute right-2 text-text-muted">
                           <Icon name="chevron-down" size={12} />
                         </span>
-                        {mainHasPendingChanges && (
+                        {!isNonMainBranch && !dirty && mainHasUnapplied && !mainIsProtected && (
                           <span
                             data-testid="main-pending-dot"
                             title="Unapplied or uncommitted changes on main"
@@ -1166,9 +1128,19 @@ export function ServerShell() {
 
                 {canPowerServer && (
                   <div
+                    ref={powerRef}
+                    onKeyDown={(event) => { if (event.key === "Escape") setPendingPowerKind(null); }}
                     data-testid="server-header-power-actions"
                     className="relative flex items-center gap-2 shrink-0"
                   >
+                    {dirty && (isRunning || !canStop) && (
+                      <button type="button" data-testid="main-pending-dot" aria-expanded={Boolean(pendingPowerKind)}
+                        disabled={pendingPowerBusy || isServerLocked || isTransitioning}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-surface-muted px-2 py-1 text-xs text-text-secondary hover:bg-surface-hover"
+                        onClick={() => setPendingPowerKind(pendingPowerKind ? null : isRunning ? "restart" : "start")}>
+                        <span className="size-1.5 rounded-full bg-status-warning" />Uncommitted changes
+                      </button>
+                    )}
                     {canStop ? (
                       <>
                         {isRunning && (
@@ -1182,11 +1154,7 @@ export function ServerShell() {
                                 ? `Locked while ${activeLockLabel.toLowerCase()}`
                                 : undefined
                             }
-                            onClick={() =>
-                              isNonMainBranch
-                                ? branchRestartMutation.mutate()
-                                : handleMainPower("restart")
-                            }
+                            onClick={() => void requestPower("restart")}
                           >
                             Restart
                           </Button>
@@ -1231,52 +1199,24 @@ export function ServerShell() {
                             ? `Locked while ${activeLockLabel.toLowerCase()}`
                             : undefined
                         }
-                        onClick={() =>
-                          isNonMainBranch
-                            ? branchStartMutation.mutate()
-                            : handleMainPower("start")
-                        }
+                        onClick={() => void requestPower("start")}
                       >
                         Start
                       </Button>
                     )}
                     {pendingPowerKind && (
-                      <div
-                        data-testid="main-pending-popover"
-                        role="dialog"
-                        aria-label="Unapplied changes on main"
-                        className="absolute right-0 top-full z-40 mt-2 w-72 rounded-xl border border-border-default bg-surface-card p-3 shadow-lg"
-                      >
-                        <p className="text-xs font-semibold text-text-primary">
-                          Unapplied changes on main
-                        </p>
-                        <button
-                          type="button"
-                          disabled={pendingPowerBusy}
-                          onClick={() => void handlePendingPowerConfirm()}
-                          className="mt-2 w-full rounded-lg bg-accent-primary px-3 py-1.5 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 transition-colors cursor-pointer"
-                        >
-                          {pendingPowerKind === "restart" ? "Restart" : "Start"}
+                      <div data-testid="main-pending-popover" role="dialog" aria-label="Uncommitted changes"
+                        className="absolute right-0 top-full z-40 mt-2 w-64 space-y-1 rounded-xl border border-border-default bg-surface-card p-2 shadow-lg">
+                        <p className="truncate px-2 py-1 text-xs text-text-secondary">{changesQuery.isError ? "Could not check changes" : "Uncommitted changes"} · {selectedBranch}</p>
+                        <button type="button" disabled={pendingPowerBusy || isTransitioning || isServerLocked}
+                          onClick={() => void confirmPower(true)} className="w-full rounded-lg bg-accent-primary px-3 py-2 text-sm font-medium text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50">
+                          {pendingPowerKind === "restart" ? "Commit & Restart" : "Commit & Start"}
                         </button>
-                        <div className="mt-2 flex items-center gap-1.5">
-                          <input
-                            aria-label="New branch name"
-                            data-testid="main-pending-branch-input"
-                            value={testBranchName}
-                            onChange={(e) => setTestBranchName(e.target.value)}
-                            placeholder="branch-name"
-                            disabled={pendingPowerBusy}
-                            className="min-w-0 flex-1 rounded-lg border border-border-default bg-surface-page px-2 py-1 text-xs text-text-primary focus:outline-none focus:border-accent-primary"
-                          />
-                          <button
-                            type="button"
-                            disabled={pendingPowerBusy || !testBranchName.trim()}
-                            onClick={() => void handleTestInBranch()}
-                            className="rounded-lg border border-border-default bg-surface-page px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary disabled:opacity-50 transition-colors cursor-pointer shrink-0"
-                          >
-                            Test in Branch
-                          </button>
-                        </div>
+                        <button type="button" disabled={pendingPowerBusy || isTransitioning || isServerLocked}
+                          onClick={() => void confirmPower(false)} className="w-full rounded-lg px-3 py-2 text-sm text-text-primary hover:bg-surface-hover disabled:opacity-50">
+                          {pendingPowerKind === "restart" ? "Restart Anyway" : "Start on Last Commit"}
+                        </button>
+                        <p className="px-2 pb-1 text-xs text-text-muted">Use the last commit and keep your edits.</p>
                       </div>
                     )}
                   </div>
@@ -1337,7 +1277,7 @@ export function ServerShell() {
                     type="button"
                     data-testid="pending-settings-restart-btn"
                     disabled={isTransitioning || isServerLocked}
-                    onClick={() => doRestartMain()}
+                    onClick={() => void requestPower("restart")}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-accent-primary text-accent-contrast-text font-semibold hover:bg-accent-hover disabled:opacity-50 transition-colors cursor-pointer"
                   >
                     <Icon name="restart" size={12} />

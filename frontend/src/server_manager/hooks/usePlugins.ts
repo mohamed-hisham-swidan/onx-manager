@@ -12,6 +12,8 @@ export function usePluginsList(serverId: string, branch?: string) {
   return useQuery({
     queryKey: queryKeys.plugins.list(serverId, branch),
     queryFn: () => api.listPlugins(serverId, branch),
+    // The response carries removal-only dirty state in a non-enumerable header flag.
+    structuralSharing: false,
     enabled: !!serverId,
   });
 }
@@ -166,6 +168,7 @@ export function useInstallFromMarketplace(serverId: string, branch?: string) {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId, branch) });
       void qc.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId) });
+      if (branch) void qc.invalidateQueries({ queryKey: queryKeys.versioning.liveChanges(serverId, branch) });
     },
   });
 }
@@ -175,7 +178,10 @@ export function useEnablePlugin(serverId: string, branch?: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (pluginId: string) => api.enablePlugin(serverId, pluginId, branch),
-    onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId, branch) }),
+    onSuccess: () => {
+      if (branch) void qc.invalidateQueries({ queryKey: queryKeys.versioning.liveChanges(serverId, branch) });
+      return qc.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId, branch) });
+    },
   });
 }
 
@@ -184,7 +190,10 @@ export function useDisablePlugin(serverId: string, branch?: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (pluginId: string) => api.disablePlugin(serverId, pluginId, branch),
-    onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId, branch) }),
+    onSuccess: () => {
+      if (branch) void qc.invalidateQueries({ queryKey: queryKeys.versioning.liveChanges(serverId, branch) });
+      return qc.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId, branch) });
+    },
   });
 }
 
@@ -193,7 +202,10 @@ export function useUninstallPlugin(serverId: string, branch?: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (pluginId: string) => api.uninstallPlugin(serverId, pluginId, branch),
-    onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId, branch) }),
+    onSuccess: () => {
+      if (branch) void qc.invalidateQueries({ queryKey: queryKeys.versioning.liveChanges(serverId, branch) });
+      return qc.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId, branch) });
+    },
   });
 }
 
@@ -202,7 +214,10 @@ export function useUploadPluginOrMod(serverId: string, branch?: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (file: File) => api.uploadPluginOrMod(serverId, file, branch),
-    onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId, branch) }),
+    onSuccess: () => {
+      if (branch) void qc.invalidateQueries({ queryKey: queryKeys.versioning.liveChanges(serverId, branch) });
+      return qc.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId, branch) });
+    },
   });
 }
 
@@ -212,7 +227,10 @@ export function useToggleModState(serverId: string, branch?: string) {
   return useMutation({
     mutationFn: (payload: { mod_id?: string | null; plugin_id?: string | null; enabled: boolean }) =>
       api.toggleModState(serverId, payload, branch),
-    onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId, branch) }),
+    onSuccess: () => {
+      if (branch) void qc.invalidateQueries({ queryKey: queryKeys.versioning.liveChanges(serverId, branch) });
+      return qc.invalidateQueries({ queryKey: queryKeys.plugins.list(serverId, branch) });
+    },
   });
 }
 

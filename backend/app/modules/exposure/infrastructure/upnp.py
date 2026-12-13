@@ -1,4 +1,4 @@
-"""UPnP Port Forwarding service using aioupnp.
+"""UPnP Port Forwarding service using miniupnpc.
 
 Implements the single-action 'scan and attempt' wizard requirement (Decision 2 & 3)
 with bounded SSDP discovery, external IP retrieval, CGNAT/Double-NAT detection,
@@ -11,7 +11,9 @@ import asyncio
 import ipaddress
 import logging
 from dataclasses import dataclass
-from typing import Any
+
+import aiohttp
+import miniupnpc
 
 from app.core.identity import IDENTITY
 from app.modules.exposure.domain.aggregate import DENY_LIST_PORTS
@@ -32,6 +34,52 @@ class UPnPResult:
     error_message: str | None = None
     fix_hint: str | None = None
     auto_fixed: bool = False
+
+
+@dataclass(frozen=True)
+class _Mapping:
+    lan_address: str
+    internal_port: int
+    description: str
+
+
+class _Gateway:
+    """Keep blocking SSDP and SOAP calls off the application event loop."""
+
+    def __init__(self, client: miniupnpc.UPnP) -> None:
+        self._client = client
+        self.lan_address = client.lanaddr
+
+    @classmethod
+    def discover(cls, timeout: int) -> _Gateway | None:
+        client = miniupnpc.UPnP()
+        client.discoverdelay = timeout * 1000
+        if not client.discover():
+            return None
+        client.selectigd()
+        return cls(client)
+
+    async def get_external_ip(self) -> str:
+        return await asyncio.to_thread(self._client.externalipaddress)
+
+    async def add_port_mapping(
+        self, external_port: int, protocol: str, internal_port: int,
+        lan_address: str, description: str,
+    ) -> None:
+        await asyncio.to_thread(
+            self._client.addportmapping, external_port, protocol, lan_address,
+            internal_port, description, "",
+        )
+
+    async def get_specific_port_mapping(self, port: int, protocol: str) -> _Mapping:
+        entry = await asyncio.to_thread(self._client.getspecificportmapping, port, protocol)
+        if entry is None:
+            # The binding also returns None on transport errors, not only IGD 714.
+            raise RuntimeError("Cannot confirm mapping ownership")
+        return _Mapping(entry[0], entry[1], entry[2])
+
+    async def delete_port_mapping(self, external_port: int, protocol: str) -> None:
+        await asyncio.to_thread(self._client.deleteportmapping, external_port, protocol)
 
 
 class AsyncUPnPService:
@@ -87,20 +135,32 @@ class AsyncUPnPService:
             )
         return True, None, None
 
-    async def _discover_igd(self) -> Any:
-        """Discover UPnP IGD router with bounded timeout."""
+    async def _discover_igd(self) -> _Gateway | None:
+        """Discover an IGD and allow time to fetch its service description."""
         try:
-            from aioupnp.upnp import UPnP
-
             return await asyncio.wait_for(
-                UPnP.discover(timeout=self._timeout),
-                timeout=float(self._timeout + 1),
+                asyncio.to_thread(_Gateway.discover, self._timeout),
+                timeout=self._timeout + self._rpc_timeout,
             )
         except TimeoutError:
             logger.warning("UPnP SSDP discovery timed out after %ds", self._timeout)
             return None
         except Exception as exc:
             logger.warning("UPnP discovery failed: %s", exc)
+            return None
+
+    @staticmethod
+    async def _public_ipv4() -> str | None:
+        """Best-effort independent IPv4 observation; never send router metadata."""
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=3), trust_env=True
+            ) as client, client.get("https://api.ipify.org", allow_redirects=False) as response:
+                if response.status != 200:
+                    return None
+                address = ipaddress.IPv4Address((await response.text()).strip())
+                return str(address) if address.is_global and not address.is_multicast else None
+        except (aiohttp.ClientError, TimeoutError, ValueError):
             return None
 
     async def attempt_mapping(
@@ -127,7 +187,11 @@ class AsyncUPnPService:
             return UPnPResult(
                 success=False,
                 error_code="UPNP_UNSUPPORTED",
-                error_message="UPnP is disabled or not supported by your local router.",
+                error_message=(
+                    "UPnP is unavailable or disabled on your router. Enter your public IP "
+                    f"and forward {protocol} {requested_external_port} manually on your router, "
+                    "or switch to playit.gg."
+                ),
                 fix_hint="Enable UPnP in your router settings or use Cloudflare Tunnel/playit.gg.",
             )
 
@@ -141,6 +205,7 @@ class AsyncUPnPService:
             if not isinstance(external_ip, str) or not external_ip.strip():
                 raise ValueError("Empty external IP returned by router")
             external_ip = external_ip.strip()
+            wan = ipaddress.IPv4Address(external_ip)
         except TimeoutError:
             logger.warning("UPnP get_external_ip timed out after %.1fs", rpc_timeout)
             return UPnPResult(
@@ -149,30 +214,25 @@ class AsyncUPnPService:
                 error_message="Timed out waiting for router external WAN IP response.",
                 fix_hint="Check router UPnP responsiveness or use Cloudflare Tunnel/playit.gg.",
             )
-        except Exception as exc:
-            logger.warning("Failed to retrieve external IP via UPnP: %s", exc)
+        except Exception:
             return UPnPResult(
                 success=False,
                 error_code="UPNP_UNSUPPORTED",
-                error_message="Unable to read external WAN IP address from router.",
-                fix_hint="Ensure router WAN connection is active and UPnP is enabled.",
+                error_message="Unable to read a valid WAN IPv4 address from your router.",
             )
 
-        # 4. Check Double-NAT / CGNAT (ISP WAN IP check)
-        if self.is_private_or_cgnat(external_ip):
-            logger.warning("CGNAT/Double-NAT detected on external WAN IP %s", external_ip)
+        if self.is_private_or_cgnat(external_ip) or (
+            (observed := await self._public_ipv4()) is not None and observed != str(wan)
+        ):
             return UPnPResult(
                 success=False,
                 external_ip=external_ip,
                 error_code="CGNAT_DETECTED",
                 error_message=(
-                    f"ISP CGNAT or Double-NAT detected: router reported non-public WAN IP "
-                    f"({external_ip}). Port forwarding cannot reach the public Internet."
+                    "CGNAT detected — your ISP blocks direct port forwarding. "
+                    f"Use playit.gg instead. Router WAN IP: {external_ip}."
                 ),
-                fix_hint=(
-                    f"Detected non-public WAN IP ({external_ip}). Switch to Cloudflare Tunnel "
-                    "or playit.gg to expose your panel without router port forwarding."
-                ),
+                fix_hint="Check for upstream NAT or a VPN, or switch to playit.gg.",
             )
 
         # 5. Attempt Mapping with Bounded Alternate Port Retry (Auto-Fix)
@@ -245,8 +305,8 @@ class AsyncUPnPService:
                 if "ConflictInMappingEntry" not in str(exc) and "718" not in str(exc):
                     return UPnPResult(
                         success=False,
-                        error_code="UPNP_UNSUPPORTED",
-                        error_message="The router rejected the port mapping.",
+                        error_code="PORT_MAPPING_REFUSED",
+                        error_message=f"Your router refused the {protocol} {target_port} mapping.",
                     )
                 target_port += 1
 

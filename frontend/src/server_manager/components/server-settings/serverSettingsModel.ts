@@ -71,7 +71,8 @@ export const RAM_PRESETS = [
 export const STARTUP_TIMEOUT_PRESETS = [
   { label: "60s", value: 60 },
   { label: "120s", value: 120 },
-  { label: "300s (Modpacks)", value: 300 },
+  { label: "300s", value: 300 },
+  { label: "600s (Modpacks)", value: 600 },
 ] as const;
 
 export const MAX_PLAYERS_PRESETS = [10, 20, 50, 100] as const;
@@ -280,7 +281,7 @@ export function buildInitialFormState(server: ServerDetailResponse): ServerSetti
     cpuCores: server.cpu_cores ?? 0,
     cpuAffinity: server.cpu_affinity || "",
     javaArgs: normalizeJavaArgsDisplay(server.java_args),
-    startupTimeout: server.startup_timeout_seconds ?? 120,
+    startupTimeout: server.effective_startup_timeout_seconds ?? server.startup_timeout_seconds ?? 600,
     gamemode: server.gamemode || "survival",
     difficulty: server.difficulty || "easy",
     maxPlayers: server.max_players || 20,

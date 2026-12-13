@@ -2177,10 +2177,17 @@ class DockerProvider(ServerProvider):
         )
         return result.passed
 
+    async def session_console(self, handle: ServerHandle) -> list[str]:
+        """Read retained output from this boot, not earlier runs of a reused container."""
+        since = await self.get_container_started_at(self._resolve_container_name(handle))
+        if since is None:
+            raise ProviderError("docker", "console", "Cannot determine container start time")
+        return await self.console(handle, tail=None, since=since)
+
     async def console(
         self,
         handle: ServerHandle,
-        tail: int = 100,
+        tail: int | None = 100,
         since: datetime | None = None,
     ) -> list[str]:
         from app.modules.server.infrastructure.signal_detection import (
@@ -2189,7 +2196,7 @@ class DockerProvider(ServerProvider):
         )
 
         container_name = self._resolve_container_name(handle)
-        args = ["logs", "--tail", str(tail), "--timestamps"]
+        args = ["logs", "--tail", str(tail) if tail is not None else "all", "--timestamps"]
         if since is not None:
             args.extend(["--since", format_rfc3339_utc(since)])
         args.append(container_name)

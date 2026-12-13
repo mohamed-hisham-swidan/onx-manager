@@ -111,6 +111,7 @@ class ServerResponse(BaseResponse):
     provisioning_error: str | None = None
     provisioning_retryable: bool = False
     startup_timeout_seconds: int | None = None
+    effective_startup_timeout_seconds: int | None = None
     mode: str = "simple"
     max_memory_mb: int | None = None
     cpu_cores: float | None = None

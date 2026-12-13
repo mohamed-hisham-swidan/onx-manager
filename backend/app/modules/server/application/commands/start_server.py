@@ -213,7 +213,7 @@ async def _unprotected_main_dirty_paths(
 
 
 async def _evaluate_main_forward_sync(
-    server_id: str, server_root: Path
+    server_id: str, server_root: Path, *, start_on_last_commit: bool = False
 ) -> _MainForwardSyncDecision:
     """Decide whether start must first apply a forward-merged ``main``.
 
@@ -225,7 +225,10 @@ async def _evaluate_main_forward_sync(
     from app.core.exceptions import ConflictError
 
     main_sha, deployed_sha = await _resolve_main_and_deployed_shas(server_id, server_root)
-    dirty_main_paths = await _unprotected_main_dirty_paths(server_id, Path(server_root))
+    dirty_main_paths = (
+        None if start_on_last_commit
+        else await _unprotected_main_dirty_paths(server_id, Path(server_root))
+    )
     if dirty_main_paths:
         return _MainForwardSyncDecision(
             "dirty_main",
@@ -409,6 +412,7 @@ async def _run_main_forward_sync(
 class StartServerCommand(Command):
     idempotency_key: IdempotencyKey = Field(default_factory=IdempotencyKey)
     server_id: str
+    start_on_last_commit: bool = False
     # Only the active refresh/rollback may exempt its own journal from the boot
     # guard; every other unresolved journal still blocks with HTTP 409.
     allow_journal_id: str | None = None
@@ -768,7 +772,9 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                 decision: _MainForwardSyncDecision | None = None
                 try:
                     live_root = Path(server.deployment.server_directory())
-                    decision = await _evaluate_main_forward_sync(sid, live_root)
+                    decision = await _evaluate_main_forward_sync(
+                        sid, live_root, start_on_last_commit=command.start_on_last_commit
+                    )
                     if decision.action == "dirty_main":
                         return await _fail_start_dirty_main(decision)
                     try:
@@ -777,8 +783,11 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                             auto_merge_pending_settings_on_restart,
                         )
 
-                        _applied_settings = await auto_merge_pending_settings_on_restart(
-                            sid, event_bus=self._event_bus
+                        _applied_settings = (
+                            not command.start_on_last_commit
+                            and await auto_merge_pending_settings_on_restart(
+                                sid, event_bus=self._event_bus
+                            )
                         )
                     except MergeConflictError as _settings_exc:
                         async with UnitOfWork(self._event_bus) as _uow:

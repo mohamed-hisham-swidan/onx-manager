@@ -279,7 +279,7 @@ export function BranchCockpitTab({
                     className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-hover hover:text-text-primary transition-colors cursor-pointer"
                   >
                     <Icon name="check" size={13} />
-                    Save Snapshot
+                    Commit changes
                   </button>
                 )}
               <button
@@ -567,7 +567,7 @@ export function BranchCockpitTab({
                           className="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-surface-page px-2.5 py-1.5 text-xs font-medium text-text-primary hover:bg-surface-hover transition-colors cursor-pointer"
                         >
                           <Icon name="plus" size={12} />
-                          Save Snapshot
+                          Commit changes
                         </button>
                       )}
 

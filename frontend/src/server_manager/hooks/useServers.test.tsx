@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
-import { useServerDetail, useServersList, useServerRuntime, useUpdateServer } from "./useServers";
+import { useServerDetail, useServersList, useServerRuntime, useUpdateServer, useStartServer, useRestartServer } from "./useServers";
 import { queryKeys } from "@/services/queryClient";
 import { useWSStore } from "@/stores/wsStore";
 import { ConnectionState } from "@/websocket/types";
@@ -11,6 +11,8 @@ const mockUpdateServer = vi.fn();
 const mockListServers = vi.fn();
 const mockGetServer = vi.fn();
 const mockGetServerRuntime = vi.fn();
+const mockStartServer = vi.fn();
+const mockRestartServer = vi.fn();
 
 vi.mock("@/services/api", () => ({
   createAuthenticatedApi: () => ({
@@ -18,6 +20,8 @@ vi.mock("@/services/api", () => ({
     listServers: (...args: unknown[]) => mockListServers(...args),
     getServer: (...args: unknown[]) => mockGetServer(...args),
     getServerRuntime: (...args: unknown[]) => mockGetServerRuntime(...args),
+    startServer: (...args: unknown[]) => mockStartServer(...args),
+    restartServer: (...args: unknown[]) => mockRestartServer(...args),
   }),
 }));
 
@@ -111,6 +115,45 @@ describe("useUpdateServer", () => {
       server_id: "srv-1",
       name: "Renamed Via Body",
     });
+  });
+});
+
+describe("useStartServer / useRestartServer lastCommit opt-in", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockStartServer.mockResolvedValue({ status: "starting" });
+    mockRestartServer.mockResolvedValue({ status: "starting" });
+  });
+
+  function lifecycleWrapper(qc: QueryClient) {
+    return ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+  }
+
+  it("passes lastCommit=true to the API when mutated with { serverId, lastCommit: true }", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const start = renderHook(() => useStartServer(), { wrapper: lifecycleWrapper(qc) });
+    await act(async () => {
+      await start.result.current.mutateAsync({ serverId: "srv-1", lastCommit: true });
+    });
+    expect(mockStartServer).toHaveBeenCalledWith("srv-1", true);
+
+    const restart = renderHook(() => useRestartServer(), { wrapper: lifecycleWrapper(qc) });
+    await act(async () => {
+      await restart.result.current.mutateAsync({ serverId: "srv-1", lastCommit: true });
+    });
+    expect(mockRestartServer).toHaveBeenCalledWith("srv-1", true);
+  });
+
+  it("calls the API without the lastCommit flag for a plain serverId mutation", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const start = renderHook(() => useStartServer(), { wrapper: lifecycleWrapper(qc) });
+    await act(async () => {
+      await start.result.current.mutateAsync("srv-1");
+    });
+    expect(mockStartServer).toHaveBeenCalledWith("srv-1");
+    expect(mockStartServer).not.toHaveBeenCalledWith("srv-1", true);
   });
 });
 

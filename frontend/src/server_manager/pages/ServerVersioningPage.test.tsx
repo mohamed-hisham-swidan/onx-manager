@@ -564,6 +564,13 @@ describe("ServerVersioningPage", () => {
 
     expect(await screen.findByText("Initial baseline configuration")).toBeInTheDocument();
     expect(screen.getByText("Merged ancestor commit")).toBeInTheDocument();
+    // Snapshots tab commit action is labelled "Commit changes", not "Save Snapshot".
+    expect(
+      screen.getByRole("button", { name: "Commit changes" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Save Snapshot/i }),
+    ).not.toBeInTheDocument();
     expect(screen.queryByText(/ServerType\.PURPUR/)).not.toBeInTheDocument();
     expect(screen.getAllByText("Purpur 1.21.1").length).toBeGreaterThanOrEqual(2);
     expect(screen.queryByText(/123e4567-e89b/)).not.toBeInTheDocument();
@@ -903,7 +910,7 @@ describe("ServerVersioningPage", () => {
 
     expect(
       await screen.findByRole("button", {
-        name: /Save Snapshot \(modpack-install-17447c87\)/i,
+        name: /Commit changes \(modpack-install-17447c87\)/i,
       }),
     ).toBeInTheDocument();
 
@@ -933,12 +940,12 @@ describe("ServerVersioningPage", () => {
     await waitFor(() => {
       expect(
         screen.queryByRole("button", {
-          name: /Save Snapshot \(modpack-install-17447c87\)/i,
+          name: /Commit changes \(modpack-install-17447c87\)/i,
         }),
       ).not.toBeInTheDocument();
       expect(
         screen.queryByRole("button", {
-          name: /Save Snapshot \(add_modback\)/i,
+          name: /Commit changes \(add_modback\)/i,
         }),
       ).not.toBeInTheDocument();
       expect(
@@ -1150,7 +1157,7 @@ describe("ServerVersioningPage", () => {
     expect(card).toHaveTextContent("Live diverged from main");
   });
 
-  it("hides the Protected pill and offers Save Snapshot on unprotected main", async () => {
+  it("hides the Protected pill and offers Commit changes (main) on unprotected main", async () => {
     mockApi.getServerBranches.mockResolvedValue(
       mockBranches.map((b) =>
         b.name === "main" ? { ...b, is_protected: false } : b,
@@ -1160,8 +1167,11 @@ describe("ServerVersioningPage", () => {
     const card = await screen.findByTestId("production-branch-card");
     expect(card).not.toHaveTextContent("Protected");
     expect(
-      await screen.findByRole("button", { name: "Save Snapshot (main)" }),
+      await screen.findByRole("button", { name: "Commit changes (main)" }),
     ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Save Snapshot/i }),
+    ).not.toBeInTheDocument();
   });
 
   it("routes ?openVault=true deep links to the Sync & Vault tab", async () => {

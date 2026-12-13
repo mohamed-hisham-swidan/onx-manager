@@ -3194,7 +3194,7 @@ class BranchRuntimeService:
         server_id: str,
         branch_name: str,
         *,
-        tail: int = 200,
+        tail: int | None = 200,
     ) -> dict[str, Any]:
         if os.name != "posix":
             raise ServerModeVersioningDisabledError()
@@ -3231,9 +3231,13 @@ class BranchRuntimeService:
             raise NotFoundError(f"No provisioned runtime for branch '{branch_name}'")
         runtime_id_val = runtime.id
         container_name = build_branch_container_name(server_id, branch_name, runtime.id)
-        rc, out = await self.docker_runner(
-            ["logs", "--tail", str(tail), container_name]
-        )
+        args = ["logs", "--tail", str(tail) if tail is not None else "all"]
+        if tail is None and runtime.started_at:
+            started = runtime.started_at
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=_dt.UTC)
+            args.extend(["--since", started.isoformat()])
+        rc, out = await self.docker_runner([*args, container_name])
         if rc != 0:
             raise InfrastructureError(
                 f"Failed to read container logs for branch '{branch_name}'"

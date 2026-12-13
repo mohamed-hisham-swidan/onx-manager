@@ -2481,8 +2481,6 @@ async def list_dynamic_class_c(
             promoted_at=e.promoted_at.isoformat()
             if hasattr(e.promoted_at, "isoformat")
             else str(e.promoted_at),
-            main_commit_sha=e.main_commit_sha,
-            ast_Node_summary=e.ast_node_summary if hasattr(e, "ast_node_summary") else None,
         )
         for e in entries
     ]

@@ -597,18 +597,23 @@ export function createApiClient(
         `/api/v1/servers/${serverId}/runtime`,
         branch ? { params: { branch } } : undefined,
       ),
-    startServer: (serverId: string) =>
-      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/start`, { method: "POST" }),
+    startServer: (serverId: string, lastCommit = false) =>
+      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/start`, {
+        method: "POST", params: lastCommit ? { start_on_last_commit: "true" } : undefined,
+      }),
     stopServer: (serverId: string, reason?: string) =>
       request<Record<string, unknown>>(`/api/v1/servers/${serverId}/stop`, { method: "POST", body: { reason: reason ?? "" } }),
-    restartServer: (serverId: string) =>
-      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/restart`, { method: "POST" }),
+    restartServer: (serverId: string, lastCommit = false) =>
+      request<Record<string, unknown>>(`/api/v1/servers/${serverId}/restart`, {
+        method: "POST", params: lastCommit ? { start_on_last_commit: "true" } : undefined,
+      }),
     retryProvisioning: (serverId: string) =>
       request<Record<string, unknown>>(`/api/v1/servers/${serverId}/retry-provisioning`, { method: "POST" }),
-    getServerConsole: (serverId: string, tail?: number, branch?: string) =>
+    getServerConsole: (serverId: string, tail?: number, branch?: string, sinceStart = false) =>
       request<ConsoleResponse>(`/api/v1/servers/${serverId}/console`, {
         params: {
           tail: tail?.toString(),
+          since_start: sinceStart ? "true" : undefined,
           branch: branch && branch !== "main" ? branch : undefined,
         },
       }),

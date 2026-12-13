@@ -599,7 +599,7 @@ describe("ServerExposurePage", () => {
 
     const { queryClient } = renderServerExposurePage();
 
-    expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent("Starting");
+    expect(await screen.findByTestId("tunnel-status-pill")).toHaveTextContent("Connecting host agent → Allocating tunnel → Checking address");
     expect(screen.queryByTestId("server-status-pill")).not.toBeInTheDocument();
 
     // Transition to ACTIVE
@@ -810,12 +810,107 @@ describe("ServerExposurePage", () => {
     renderServerExposurePage();
 
     expect(
-      await screen.findByText("Check the address and provider settings, then try again.")
+      await screen.findByText(
+        "The router did not respond in time. Check existing mappings before retrying.",
+      )
     ).toBeInTheDocument();
     expect(screen.queryByText("UPNP_TIMEOUT")).not.toBeInTheDocument();
     expect(
       screen.queryByText("Router failed to respond to UPnP IGD request"),
     ).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [
+      "UPNP_UNSUPPORTED",
+      "UPnP is unavailable or disabled on your router. Enter your public IP and forward TCP 25565 manually on your router, or switch to playit.gg.",
+    ],
+    [
+      "PORT_CONFLICT",
+      "TCP 25565 is already mapped. Choose another external port.",
+    ],
+    [
+      "PORT_MAPPING_REFUSED",
+      "Your router refused the TCP 25565 mapping. Check its port forwarding rules.",
+    ],
+  ])("shows the specific notice for %s without raw codes", async (errorCode, noticeText) => {
+    mockGetServerExposure.mockResolvedValue({
+      ...defaultExposureResponse,
+      method: "port_forward",
+      desired_state: "ENABLED",
+      aggregate_status: "ERROR",
+      error_code: errorCode,
+      allocated_game_port: 25565,
+      error_message: "raw provider message that must not render",
+    });
+
+    renderServerExposurePage();
+
+    expect(await screen.findByText(noticeText)).toBeInTheDocument();
+    expect(screen.queryByText(errorCode)).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("raw provider message that must not render"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("CGNAT_DETECTED banner offers Switch to playit.gg which selects the playit draft", async () => {
+    mockGetServerExposure.mockResolvedValue({
+      ...defaultExposureResponse,
+      method: "port_forward",
+      desired_state: "ENABLED",
+      aggregate_status: "ERROR",
+      error_code: "CGNAT_DETECTED",
+      upnp_status: "CGNAT_DETECTED",
+      error_message: "CGNAT detected — your ISP blocks direct port forwarding. Use playit.gg instead. Router WAN IP: 100.64.10.2.",
+    });
+    mockGetAgentStatus.mockResolvedValue({
+      ...defaultAgentResponse,
+      claimed: true,
+      process_status: "RUNNING",
+    });
+
+    renderServerExposurePage();
+
+    const banner = await screen.findByTestId("server-cgnat-detected-banner");
+    expect(banner).toHaveTextContent(
+      "CGNAT detected — your ISP blocks direct port forwarding. Use playit.gg instead.",
+    );
+    expect(screen.queryByText("CGNAT_DETECTED")).not.toBeInTheDocument();
+
+    fireEvent.click(
+      within(banner).getByRole("button", { name: "Switch to playit.gg" }),
+    );
+
+    // The claimed agent is ready to apply, not awaiting authorization.
+    expect(await screen.findByRole("button", { name: "Save & Apply playit.gg Exposure" })).toBeEnabled();
+    expect(
+      screen.queryByRole("button", { name: "Switch to playit.gg" }),
+    ).not.toBeInTheDocument();
+    expect(mockSetServerExposure).not.toHaveBeenCalled();
+  });
+
+  it.each<[method: string, progressText: string]>([
+    ["playit", "Connecting host agent"],
+    ["port_forward", "Discovering router"],
+    ["cloudflare_tcp", "Starting cloudflared connector"],
+  ])("shows provider progress text while %s tunnel is STARTING", async (method, progressText) => {
+    mockGetServerExposure.mockResolvedValue({
+      ...defaultExposureResponse,
+      method: method as ServerExposureResponse["method"],
+      desired_state: "ENABLED",
+      aggregate_status: "STARTING",
+    });
+    // Playit progress starts at "Connecting host agent" only while unclaimed.
+    mockGetAgentStatus.mockResolvedValue({
+      ...defaultAgentResponse,
+      claimed: method !== "playit",
+    });
+
+    renderServerExposurePage();
+
+    expect(
+      await screen.findByTestId("tunnel-status-pill"),
+    ).toHaveTextContent(progressText);
   });
 
   it("mounts playit claim card when host agent is unclaimed", async () => {
@@ -1309,7 +1404,7 @@ describe("ServerExposurePage", () => {
         "title",
         "Tunnel is still starting — wait a moment and try again."
       );
-      expect(screen.getByTestId("tunnel-status-pill")).toHaveTextContent("Starting");
+      expect(screen.getByTestId("tunnel-status-pill")).toHaveTextContent("Connecting host agent → Allocating tunnel → Checking address");
     });
 
     it("renders tunnel-starting probe state in plain language instead of Java TCP Unknown", async () => {

@@ -102,16 +102,9 @@ export function AddonBranchBanner({
       {hasUncommitted && (
         <div
           data-testid={testIds.uncommitted}
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-info-border bg-status-info-bg px-4 py-3 text-xs text-text-primary"
+          className="inline-flex max-w-full items-center gap-2 rounded-lg border border-border-subtle bg-surface-card pl-3 pr-1 py-1 text-xs text-text-secondary"
         >
-          <div>
-            <p className="font-semibold text-status-info">
-              Uncommitted changes on &ldquo;{activeBranch}&rdquo;
-            </p>
-            <p className="text-text-secondary">
-              Save &amp; commit your changes before testing or merging this branch.
-            </p>
-          </div>
+          <span className="truncate">Uncommitted changes on &ldquo;{activeBranch}&rdquo;</span>
           <Button
             type="button"
             size="sm"
@@ -120,7 +113,7 @@ export function AddonBranchBanner({
             onClick={onCommit}
           >
             <Icon name="check" size={14} />
-            {isCommitting ? "Committing..." : "Save & Commit"}
+            {isCommitting ? "Committing..." : "Commit changes"}
           </Button>
         </div>
       )}

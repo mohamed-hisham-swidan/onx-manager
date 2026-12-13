@@ -5,10 +5,9 @@ import { useClipboard } from "@/hooks/useClipboard";
 import { resolveAccessAddress } from "@/server_manager/utils/accessAddress";
 import { resolveJoinAddress } from "@/server_manager/components/servers/serversUtils";
 import { OnlinePlayersCard } from "./OnlinePlayersCard";
-import type {
-  MetricsSnapshot,
-  ServerHealthStatusResponse,
-} from "@/services/api";
+import { useQuery } from "@tanstack/react-query";
+import { createAuthenticatedApi, type MetricsSnapshot } from "@/services/api";
+import { queryKeys } from "@/services/queryClient";
 import type {
   RuntimeDiagnosticsResponse,
   ServerDetailResponse,
@@ -25,7 +24,6 @@ export interface ServerVitalsRailProps {
   runtime?: RuntimeDiagnosticsResponse | null;
   metrics?: MetricsSnapshot[];
   exposure?: ServerExposureResponse | null;
-  healthStatus?: ServerHealthStatusResponse | null;
   canConsole: boolean;
   onOpenRuntimeInfo: () => void;
 }
@@ -99,14 +97,12 @@ function getCpuTone(cpuPercent: number | null): {
 
 function getRamTone(ramPercent: number | null): {
   textClass: string;
-  barClass: string;
   colorVar: string;
   fillVar: string;
 } {
   if (ramPercent == null) {
     return {
       textClass: "text-text-muted",
-      barClass: "bg-status-info",
       colorVar: "var(--status-info)",
       fillVar: "var(--status-info-bg)",
     };
@@ -114,7 +110,6 @@ function getRamTone(ramPercent: number | null): {
   if (ramPercent >= 90) {
     return {
       textClass: "text-status-danger",
-      barClass: "bg-status-danger",
       colorVar: "var(--status-danger)",
       fillVar: "var(--status-danger-bg)",
     };
@@ -122,31 +117,60 @@ function getRamTone(ramPercent: number | null): {
   if (ramPercent >= 75) {
     return {
       textClass: "text-status-warning",
-      barClass: "bg-status-warning",
       colorVar: "var(--status-warning)",
       fillVar: "var(--status-warning-bg)",
     };
   }
   return {
     textClass: "text-status-success",
-    barClass: "bg-status-success",
     colorVar: "var(--status-success)",
     fillVar: "var(--status-success-bg)",
   };
 }
 
-function getHealthBadgeTone(status: string): string {
-  switch (status) {
-    case "healthy":
-      return "bg-status-success-bg text-status-success border-status-success-border";
-    case "warning":
-      return "bg-status-warning-bg text-status-warning border-status-warning-border";
-    case "critical":
-    case "broken":
-      return "bg-status-danger-bg text-status-danger border-status-danger-border";
-    default:
-      return "bg-surface-muted text-text-secondary border-border-subtle";
-  }
+function JoinCheck({ serverId, branch, address, method }: {
+  serverId: string;
+  branch?: string;
+  address: string;
+  method: ServerExposureResponse["method"];
+}) {
+  const check = useQuery({
+    queryKey: [...queryKeys.exposure.server(serverId, branch), "join-check", method, address],
+    queryFn: async () => {
+      const route = await createAuthenticatedApi().getServerExposure(serverId, branch, true);
+      // DNS/SRV may resolve to a different host. Match the configured route, not the resolved IP.
+      if (route.method !== method || javaAddress(route) !== address) return null;
+      return route.reachability ?? null;
+    },
+    refetchInterval: 15_000,
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+  });
+  const result = check.data;
+  const failed = result?.reachable === false || result?.state === "unreachable" ||
+    result?.state === "server_offline" || result?.probe_reason === "dns_lookup_failed";
+  const state = check.isError || check.isPaused ? "Check unavailable"
+    : check.isPending ? "Checking…"
+    : failed ? "Connection broken"
+    : result?.reachable === true ? "Reachable" : "Not verified";
+  const latency = state === "Reachable" && result?.latency_ms != null
+    ? " · " + Math.round(result.latency_ms) + " ms" : "";
+  return (
+    <span role="status" data-testid="server-health-badge"
+      title={"Minecraft status from the panel host every 15 seconds. " +
+        (check.isError || check.isPaused ? "Check unavailable." : result?.summary ?? "")}
+      className={"inline-flex items-center gap-1.5 text-xs font-medium " + (
+        state === "Reachable" ? "text-status-success" : state === "Connection broken"
+          ? "text-status-danger" : "text-text-secondary"
+      )}>
+      <span className="size-1.5 rounded-full bg-current" />{state}{latency}
+    </span>
+  );
+}
+
+function javaAddress(exposure?: ServerExposureResponse | null) {
+  return exposure?.targets.find((t) => t.service_type === "java" && t.protocol === "tcp")?.public_address?.trim();
 }
 
 const LiveUptimeText = memo(function LiveUptimeText({
@@ -194,7 +218,6 @@ export function ServerVitalsRail({
   runtime,
   metrics,
   exposure,
-  healthStatus,
   canConsole,
   onOpenRuntimeInfo,
 }: ServerVitalsRailProps) {
@@ -208,17 +231,17 @@ export function ServerVitalsRail({
     : 0;
 
   // Canonical Join Address (never leaks 172.17.x.x or 0.0.0.0)
-  const resolvedAccess = resolveAccessAddress(server, exposure);
+  const publicAddress = exposure?.desired_state === "ENABLED" ? javaAddress(exposure) : null;
+  const resolvedAccess = resolveAccessAddress(server);
   const fallbackJoin = resolveJoinAddress(server);
-  const joinAddress = isBranchView
-    ? exposure?.targets?.[0]?.public_address ||
-      (branchGamePort ? `localhost:${branchGamePort}` : "—")
-    : resolvedAccess.address ?? fallbackJoin.address;
-  const isPublicAddress = isBranchView
-    ? Boolean(exposure?.targets?.[0]?.public_address)
-    : resolvedAccess.kind === "playit" ||
-      resolvedAccess.kind === "cloudflare" ||
-      fallbackJoin.isPublic;
+  const joinAddress = publicAddress || (isBranchView
+    ? (branchGamePort ? `localhost:${branchGamePort}` : "—")
+    : resolvedAccess.address ?? fallbackJoin.address);
+  const isPublicAddress = publicAddress || (!isBranchView && (resolvedAccess.kind === "playit" ||
+    resolvedAccess.kind === "cloudflare" || fallbackJoin.isPublic));
+  const routeFailed = exposure?.desired_state === "ENABLED" && exposure.aggregate_status === "ERROR";
+  const canProbe = isRunning && publicAddress && exposure?.method !== "cloudflare_tcp" &&
+    exposure?.aggregate_status !== "STARTING";
 
   // Real numeric Server Port (NEVER the Docker bridge IP!)
   const displayPort = isBranchView
@@ -273,46 +296,33 @@ export function ServerVitalsRail({
   return (
     <div
       data-testid="server-vitals-grid"
-      className="grid grid-cols-1 gap-3 md:max-[1480px]:grid-cols-2 lg:max-[1480px]:grid-cols-3 items-start"
+      className="grid min-w-0 gap-2 lg:max-[1480px]:grid-cols-[minmax(18rem,1fr)_minmax(0,2fr)]"
     >
       {/* Card 1: Connection & Health */}
       <div
         data-testid="connection-health-card"
-        className="min-w-0 rounded-xl border border-border-subtle bg-surface-card p-3 shadow-2xs space-y-2"
+        className="min-w-0 rounded-xl border border-border-subtle bg-surface-card px-3 py-2 space-y-1"
       >
         <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
           <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5 min-w-0">
             <Icon name="globe" size={14} className="text-accent-primary" />
-            <span>Connection &amp; Health</span>
+            <span>{isPublicAddress ? "Public connection" : "Connection"}</span>
           </h3>
-          {!isBranchView && !isRunning && (
-            <span data-testid="server-health-badge" className="rounded-full border border-border-subtle bg-surface-muted px-2 py-0.5 text-[10px] font-semibold text-text-secondary">
-              {isStarting ? "Starting" : "Offline"}
-            </span>
-          )}
-          {!isBranchView && isRunning && healthStatus && healthStatus.status !== "unknown" && (
-            <span
-              data-testid="server-health-badge"
-              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold capitalize ${getHealthBadgeTone(
-                healthStatus.status,
-              )}`}
-              title={
-                healthStatus.contributing_factors?.length
-                  ? healthStatus.contributing_factors.join(" • ")
-                  : `Health: ${healthStatus.status}`
-              }
-            >
-              {healthStatus.status}
+          {canProbe && exposure && publicAddress ? (
+            <JoinCheck serverId={serverId} branch={branch} method={exposure.method} address={publicAddress} />
+          ) : (
+            <span data-testid="server-health-badge" className={"text-xs font-medium " +
+              (isRunning && routeFailed ? "text-status-danger" : "text-text-muted")}>
+              {isStarting ? "Starting" : !isRunning ? "Offline" : routeFailed ? "Connection broken"
+                : exposure?.aggregate_status === "STARTING" ? "Connecting…"
+                : isPublicAddress ? "Not verified" : "Local only"}
             </span>
           )}
         </div>
 
         {/* Join Address Row */}
-        <div className="rounded-lg border border-border-subtle bg-surface-muted px-3 py-2 flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
-            <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-text-muted">
-              <span>{isPublicAddress ? "Public Join Address" : "Join Address"}</span>
-            </div>
             <p
               data-testid="vitals-join-address"
               className="font-mono text-xs font-bold text-text-primary truncate mt-0.5"
@@ -339,7 +349,7 @@ export function ServerVitalsRail({
         <div className="grid grid-cols-2 gap-2.5">
           <div
             data-testid="server-port-widget"
-            className="rounded-lg border border-border-subtle bg-surface-muted px-2.5 py-2"
+            className="min-w-0"
           >
             <div className="flex items-center justify-between">
               <span className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">
@@ -364,7 +374,7 @@ export function ServerVitalsRail({
 
           <div
             data-testid="server-uptime-widget"
-            className="rounded-lg border border-border-subtle bg-surface-muted px-2.5 py-2"
+            className="min-w-0"
           >
             <span className="text-[10px] font-semibold uppercase tracking-wider text-text-muted block">
               Uptime
@@ -395,21 +405,30 @@ export function ServerVitalsRail({
       {/* Card 2: Unified Live Performance Card */}
       <div
         data-testid="live-performance-card"
-        className="min-w-0 rounded-xl border border-border-subtle bg-surface-card p-3 shadow-2xs space-y-2.5"
+        className="min-w-0 rounded-xl border border-border-subtle bg-surface-card px-3 py-2 space-y-2"
       >
         <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
           <h3 className="text-xs font-bold uppercase tracking-wider text-text-secondary flex items-center gap-1.5 min-w-0">
             <Icon name="activity" size={14} className="text-accent-primary" />
             <span>Live Performance</span>
           </h3>
-          <span className="font-mono text-[10px] text-text-muted">
-            {server.min_memory_mb}–{server.max_memory_mb} MB
-          </span>
+          {!isBranchView && (
+            <OnlinePlayersCard
+              key={serverId}
+              serverId={serverId}
+              branch={branch}
+              isRunning={isRunning}
+              livePlayersCount={currentMetric?.players ?? null}
+              maxPlayers={server.max_players}
+              canConsole={canConsole}
+            />
+          )}
         </div>
 
+        <div className="grid gap-4 lg:max-[1480px]:grid-cols-3 lg:max-[1480px]:divide-x lg:max-[1480px]:divide-border-subtle lg:max-[1480px]:[&>div:not(:first-child)]:pl-4">
         {/* CPU Row */}
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-1 text-xs lg:max-[1480px]:flex-col lg:max-[1480px]:items-start">
             <span className="font-medium text-text-secondary flex items-center gap-1.5">
               <Icon name="cpu" size={13} className={cpuTone.textClass} />
               <span>CPU Usage</span>
@@ -429,11 +448,11 @@ export function ServerVitalsRail({
         </div>
 
         {/* RAM Row */}
-        <div className="space-y-1.5 pt-2.5 border-t border-border-subtle/60">
-          <div className="flex items-center justify-between text-xs">
+        <div className="min-w-0 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-1 text-xs lg:max-[1480px]:flex-col lg:max-[1480px]:items-start">
             <span className="font-medium text-text-secondary flex items-center gap-1.5">
               <Icon name="hard-drive" size={13} className={ramTone.textClass} />
-              <span>RAM Usage</span>
+              <span title={`Allocated memory: ${server.min_memory_mb}–${server.max_memory_mb} MB`}>RAM Usage</span>
             </span>
             <span className={`font-mono font-bold tabular-nums ${ramTone.textClass}`}>
               {effectiveRamMb != null
@@ -442,13 +461,6 @@ export function ServerVitalsRail({
                   : `${(effectiveRamMb / 1024).toFixed(1)} GB`
                 : "—"}
             </span>
-          </div>
-          {/* Inset heap utilization bar (bg-surface-muted track inside bg-surface-card) */}
-          <div className="h-1.5 w-full rounded-full bg-surface-muted overflow-hidden">
-            <div
-              className={`h-full rounded-full transition-[width] duration-300 ${ramTone.barClass}`}
-              style={{ width: `${ramPercent ?? 0}%` }}
-            />
           </div>
           <Sparkline
             data={ramData}
@@ -461,8 +473,8 @@ export function ServerVitalsRail({
         </div>
 
         {/* TPS Row */}
-        <div className="space-y-1.5 pt-2.5 border-t border-border-subtle/60">
-          <div className="flex items-center justify-between text-xs">
+        <div className="min-w-0 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-1 text-xs lg:max-[1480px]:flex-col lg:max-[1480px]:items-start">
             <span className="font-medium text-text-secondary flex items-center gap-1.5">
               <Icon name="activity" size={13} className="text-status-success" />
               <span>Server TPS</span>
@@ -503,19 +515,9 @@ export function ServerVitalsRail({
             height={18}
           />
         </div>
+        </div>
       </div>
 
-      {/* Card 3: Online Players */}
-      {!isBranchView && (
-        <OnlinePlayersCard
-          serverId={serverId}
-          branch={branch}
-          isRunning={isRunning}
-          livePlayersCount={isRunning ? (currentMetric?.players ?? null) : null}
-          maxPlayers={server.max_players}
-          canConsole={canConsole}
-        />
-      )}
     </div>
   );
 }

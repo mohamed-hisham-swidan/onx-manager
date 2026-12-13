@@ -68,6 +68,8 @@ export function useAddonBranchActions({
         queryKey: queryKeys.plugins.list(serverId, activeBranch),
       });
       queryClient.invalidateQueries({ queryKey: queryKeys.versioning.commits(serverId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.versioning.liveChanges(serverId, activeBranch!) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branches(serverId) });
       toast("success", "Changes committed", `Committed ${kindLabel} changes to "${activeBranch}".`);
     },
     onError: (err) => toast("error", "Commit failed", errorMessage(err)),

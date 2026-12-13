@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { queryKeys } from "@/services/queryClient";
 import { Icon } from "@/components/ui/Icon";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { createAuthenticatedApi } from "@/services/api";
@@ -10,11 +12,8 @@ import {
 } from "@/server_manager/components/versioning/GitHubSyncPanel";
 import type {
   VersioningSettings,
-  ClassCSnapshot,
   DataTemplate,
-  DynamicClassCEntry,
   GitHubConnectionStatusResponse,
-  SecretMetadata,
   ServerBranch,
 } from "@/server_manager/types";
 
@@ -84,9 +83,23 @@ export function SyncAndVaultTab({
     variant: "danger" | "warning";
     run: () => Promise<void>;
   } | null>(null);
-  const [snapshots, setSnapshots] = useState<ClassCSnapshot[]>([]);
-  const [dynamicEntries, setDynamicEntries] = useState<DynamicClassCEntry[]>([]);
-  const [secrets, setSecrets] = useState<SecretMetadata[]>([]);
+  const snapshotQuery = useQuery({
+    queryKey: queryKeys.versioning.classCSnapshots(serverId),
+    queryFn: () => api.listClassCSnapshots(serverId),
+  });
+  const dynamicQuery = useQuery({
+    queryKey: queryKeys.versioning.dynamicClassC(serverId),
+    queryFn: () => api.listDynamicClassC(serverId),
+  });
+  const secretsQuery = useQuery({
+    queryKey: queryKeys.versioning.secrets(serverId),
+    queryFn: () => api.listSecrets(serverId),
+  });
+  const snapshots = snapshotQuery.data ?? [];
+  const dynamicEntries = dynamicQuery.data ?? [];
+  const secrets = secretsQuery.data ?? [];
+  const failed = [snapshotQuery.isError && "live data snapshots",
+    dynamicQuery.isError && "live-only files", secretsQuery.isError && "saved secrets"].filter(Boolean);
   const [pinnedSnapshot, setPinnedSnapshot] = useState(false);
   const [secretBranch, setSecretBranch] = useState(
     selectedBranch !== "main" ? selectedBranch : "",
@@ -98,59 +111,9 @@ export function SyncAndVaultTab({
   const [vaultMessage, setVaultMessage] = useState<string | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
 
-  const loadVault = async () => {
-    try {
-      const [s, d, sec] = await Promise.all([
-        typeof api.listClassCSnapshots === "function"
-          ? api.listClassCSnapshots(serverId)
-          : Promise.resolve([]),
-        typeof api.listDynamicClassC === "function"
-          ? api.listDynamicClassC(serverId)
-          : Promise.resolve([]),
-        typeof api.listSecrets === "function"
-          ? api.listSecrets(serverId)
-          : Promise.resolve([]),
-      ]);
-      setSnapshots(Array.isArray(s) ? s : []);
-      setDynamicEntries(Array.isArray(d) ? d : []);
-      setSecrets(Array.isArray(sec) ? sec : []);
-    } catch (err: unknown) {
-      setVaultError(
-        err instanceof Error ? err.message : "Failed to load vault items.",
-      );
-    }
-  };
-
-  useEffect(() => {
-    let active = true;
-    void (async () => {
-      try {
-        const [s, d, sec] = await Promise.all([
-          typeof api.listClassCSnapshots === "function"
-            ? api.listClassCSnapshots(serverId)
-            : Promise.resolve([]),
-          typeof api.listDynamicClassC === "function"
-            ? api.listDynamicClassC(serverId)
-            : Promise.resolve([]),
-          typeof api.listSecrets === "function"
-            ? api.listSecrets(serverId)
-            : Promise.resolve([]),
-        ]);
-        if (!active) return;
-        setSnapshots(Array.isArray(s) ? s : []);
-        setDynamicEntries(Array.isArray(d) ? d : []);
-        setSecrets(Array.isArray(sec) ? sec : []);
-      } catch (err: unknown) {
-        if (!active) return;
-        setVaultError(
-          err instanceof Error ? err.message : "Failed to load vault items.",
-        );
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [api, serverId]);
+  const loadVault = () => Promise.all([
+    snapshotQuery.refetch(), dynamicQuery.refetch(), secretsQuery.refetch(),
+  ]);
 
   const nonMainBranches = branches.filter(
     (b) => b.name !== "main" && b.status !== "archived",
@@ -369,6 +332,12 @@ export function SyncAndVaultTab({
           </div>
         </div>
 
+        {failed.length > 0 && (
+          <div role="alert" className="notice-danger flex items-center gap-2">
+            Could not load {failed.join(", ")}.
+            <button type="button" className="underline" onClick={() => void loadVault()}>Try again</button>
+          </div>
+        )}
         {vaultError && (
           <div
             role="alert"

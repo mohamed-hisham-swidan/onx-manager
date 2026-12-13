@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useParams, Link, useNavigate } from "react-router-dom";
+import { useParams, Link } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   useServerDetail,
@@ -30,6 +30,7 @@ import { useOperationStore } from "@/operations/stores/operationStore";
 import { useWSStore } from "@/stores/wsStore";
 import { useServerActiveOperation } from "@/operations/hooks/useServerActiveOperation";
 import { ModpackInstallWizardModal } from "@/server_manager/components/p55";
+import { SafeUpgradeWizardModal } from "@/server_manager/components/p55/SafeUpgradeWizardModal";
 
 const DISMISSED_INCOMPLETE_INSTALL_KEY = "onx_dismissed_incomplete_install_v1";
 const CONSOLE_VITALS_OPEN_KEY = "onx_console_vitals_open_v1";
@@ -75,7 +76,6 @@ function persistDismissedIncompleteId(opId: string): void {
 
 export function ServerDetailPage() {
   const { serverId } = useParams<{ serverId: string }>();
-  const navigate = useNavigate();
   const branchCtx = useServerBranchContext();
   const activeBranch = branchCtx?.gitBacked ? branchCtx.branch : undefined;
   const isBranchView = Boolean(branchCtx?.gitBacked && branchCtx.branch !== "main");
@@ -108,17 +108,6 @@ export function ServerDetailPage() {
 
   const api = useMemo(() => createAuthenticatedApi(), []);
   const queryClient = useQueryClient();
-
-  const healthStatusQuery = useQuery({
-    queryKey: queryKeys.health.serverStatus(effectiveServerId),
-    queryFn: () => api.getServerHealthStatus(effectiveServerId),
-    enabled:
-      Boolean(effectiveServerId) &&
-      !isBranchView &&
-      typeof api.getServerHealthStatus === "function",
-    staleTime: 30_000,
-    retry: false,
-  });
 
   const operations = useOperationStore((s) => s.operations);
   const hasActiveBranchUpgradeBoot = useMemo(() => {
@@ -171,6 +160,7 @@ export function ServerDetailPage() {
   const [showDestroyConfirm, setShowDestroyConfirm] = useState(false);
   const [showRuntimeInfo, setShowRuntimeInfo] = useState(false);
   const [isModpackWizardOpen, setIsModpackWizardOpen] = useState(false);
+  const [changeVersionOpen, setChangeVersionOpen] = useState(false);
   const [showVitalsDeck, setShowVitalsDeck] = useState<boolean>(readVitalsOpenPreference);
 
   const toggleVitalsDeck = () => {
@@ -395,19 +385,6 @@ export function ServerDetailPage() {
 
   return (
     <div className="flex flex-col flex-1 min-h-0 gap-4">
-      {server.status === "starting" && (
-        <StartingMonitorBanner
-          targetName={server.name}
-          startedAt={server.updated_at}
-          timeoutSeconds={server.startup_timeout_seconds ?? 120}
-          onCheckNow={async () => {
-            if (typeof refetchServer === "function") {
-              await refetchServer();
-            }
-          }}
-        />
-      )}
-
       {server.status === "provisioning" && (
         <ProvisioningProgress
           serverId={effectiveServerId}
@@ -472,7 +449,7 @@ export function ServerDetailPage() {
       )}
 
       {/* Full-Width Terminal-First Console Workspace */}
-      <div className="flex flex-col gap-3.5 min-w-0 min-h-0">
+      <div className="flex flex-col gap-3.5 min-w-0 min-h-0 lg:flex-1">
         {incompleteModpackOp && (
           <div
             data-testid="incomplete-install-banner"
@@ -576,6 +553,11 @@ export function ServerDetailPage() {
           data-testid="console-live-facts-strip"
           className="flex flex-wrap items-center justify-between gap-2 text-xs"
         >
+          {!isBranchView && server.status === "starting" && (
+            <StartingMonitorBanner inline targetName={server.name} startedAt={server.updated_at}
+              timeoutSeconds={server.effective_startup_timeout_seconds ?? server.startup_timeout_seconds ?? 600}
+              onCheckNow={async () => { await refetchServer(); }} />
+          )}
           {!showVitalsDeck && (
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 min-w-0 font-mono tabular-nums text-text-secondary">
               <span className="inline-flex items-center gap-1.5" title="Players">
@@ -645,21 +627,15 @@ export function ServerDetailPage() {
               <button
                 type="button"
                 data-testid="detail-open-safe-upgrade-wizard-btn"
-                disabled={isServerLocked}
+                disabled={isServerLocked || (isBranchView && isRunning)}
                 title={
-                  isServerLocked && activeLockLabel
+                  isBranchView && isRunning
+                    ? "Stop the running branch container before changing versions."
+                    : isServerLocked && activeLockLabel
                     ? `Locked while ${activeLockLabel.toLowerCase()}`
                     : undefined
                 }
-                onClick={() =>
-                  navigate(
-                    `/servers/${effectiveServerId}/settings?tab=lifecycle&action=change-version${
-                      isBranchView && activeBranch
-                        ? `&branch=${encodeURIComponent(activeBranch)}`
-                        : ""
-                    }`,
-                  )
-                }
+                onClick={() => { useOperationStore.getState().closeDetails(); setChangeVersionOpen(true); }}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-page px-2.5 py-1 text-xs font-medium text-text-primary transition-colors hover:border-border-hover hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
               >
                 <Icon name="restart" size={13} />
@@ -692,8 +668,8 @@ export function ServerDetailPage() {
         )}
 
         <div
-          className={`grid min-w-0 grid-cols-1 items-start gap-3 ${
-            showVitalsDeck ? "min-[1480px]:grid-cols-[minmax(0,1fr)_288px] lg:max-[1480px]:[--console-height:clamp(220px,calc(100dvh-35rem),600px)]" : ""
+          className={`grid min-w-0 grid-cols-1 items-start gap-3 lg:flex-1 lg:min-h-0 lg:grid-rows-[minmax(320px,1fr)] lg:[--console-height:100%] ${
+            showVitalsDeck ? "min-[1480px]:grid-cols-[minmax(0,1fr)_288px]" : ""
           }`}
         >
           {isBranchView && !isBranchProvisioned && !hasActiveBranchUpgradeBoot ? (
@@ -772,8 +748,7 @@ export function ServerDetailPage() {
                 isRunning={isRunning}
                 runtime={runtime}
                 metrics={metrics}
-                exposure={exposure}
-                healthStatus={healthStatusQuery.data}
+                exposure={canViewExposure ? exposure : null}
                 canConsole={canConsole}
                 onOpenRuntimeInfo={() => {
                   setIsModpackWizardOpen(false);
@@ -785,6 +760,10 @@ export function ServerDetailPage() {
         </div>
       </div>
 
+      {changeVersionOpen && (
+        <SafeUpgradeWizardModal serverId={effectiveServerId} isOpen onClose={() => setChangeVersionOpen(false)}
+          serverMode={server.mode} serverType={server.server_type} currentMc={server.minecraft_version} />
+      )}
       {supportsModpacks && (
         <ModpackInstallWizardModal
           serverId={serverId}

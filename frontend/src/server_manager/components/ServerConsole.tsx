@@ -12,6 +12,7 @@ import {
 import { ConnectionState } from "@/websocket/types";
 import { useOperationStore } from "@/operations/stores/operationStore";
 import { useClipboard } from "@/hooks/useClipboard";
+import { toast } from "@/stores/toastStore";
 import { isAttentionStatus, useAttentionAckStore } from "@/stores/attentionAckStore";
 import {
   DEFAULT_CONSOLE_SCOPE_STATE,
@@ -214,7 +215,10 @@ export function ServerConsole({
     queryKey: queryKeys.console.history(serverId, branch),
     queryFn: async () => {
       try {
-        return await api.getServerConsole(serverId, 200, branch);
+        const tail = await api.getServerConsole(serverId, 200, branch);
+        const previous = queryClient.getQueryData<{ lines: string[] }>(queryKeys.console.history(serverId, branch));
+        if (!previous?.lines.length || (!clearedCount && previous.lines.length <= 200)) return tail;
+        return { ...tail, lines: mergeDeduplicatedLines(previous.lines, tail.lines, previous.lines.length + tail.lines.length) };
       } catch (err) {
         if (isBranchMode && isBooting) {
           return { lines: [] as string[] };
@@ -293,12 +297,14 @@ export function ServerConsole({
   }, [hasActiveHealthGateUpgrade, queryClient, serverId, refetchHistory]);
 
   // Clear stale crash/offline console lines immediately when server transitions into starting
+  const sessionRequest = useRef(0);
   const prevServerStatusRef = useRef(serverStatus);
   useEffect(() => {
     const prev = prevServerStatusRef.current;
     prevServerStatusRef.current = serverStatus;
     const wasInactive = prev === "crashed" || prev === "stopped" || prev === "created";
     if (wasInactive && serverStatus === "starting") {
+      sessionRequest.current++;
       resetForBoot(consoleScopeKey);
       queryClient.setQueryData(queryKeys.console.history(serverId, branch), { lines: [] });
       void refetchHistory();
@@ -375,12 +381,9 @@ export function ServerConsole({
     },
   });
 
-  // Unified chronological ring buffer capped at MAX_CONSOLE_LINES
   const allLines = useMemo(() => {
     const historyLines = history?.lines ?? [];
-    if (historyLines.length === 0) return streamedLines.slice(-MAX_CONSOLE_LINES);
-    if (streamedLines.length === 0) return historyLines.slice(-MAX_CONSOLE_LINES);
-    return mergeDeduplicatedLines(historyLines, streamedLines, MAX_CONSOLE_LINES);
+    return mergeDeduplicatedLines(historyLines, streamedLines, Math.max(MAX_CONSOLE_LINES, historyLines.length + streamedLines.length));
   }, [history?.lines, streamedLines]);
 
   // Clamp clearedCount safely if a new boot / smaller history replaces allLines
@@ -455,6 +458,22 @@ export function ServerConsole({
     return () => observer.disconnect();
   }, [followLog]);
 
+  // Firefox can forward wheel input to the page when a gesture starts at a log boundary.
+  useEffect(() => {
+    const viewport = containerRef.current;
+    if (!viewport) return;
+    const keepWheelInLogs = (event: WheelEvent) => {
+      if (event.ctrlKey || event.shiftKey || !event.deltaY) return;
+      const limit = viewport.scrollHeight - viewport.clientHeight;
+      if (limit <= 0) return;
+      if (event.deltaY > 0 ? viewport.scrollTop >= limit - 1 : viewport.scrollTop <= 0) {
+        event.preventDefault();
+      }
+    };
+    viewport.addEventListener("wheel", keepWheelInLogs, { passive: false });
+    return () => viewport.removeEventListener("wheel", keepWheelInLogs);
+  }, []);
+
   const handleScroll = () => {
     const el = containerRef.current;
     if (!el) return;
@@ -480,11 +499,30 @@ export function ServerConsole({
   };
 
   const handleClear = () => {
+    sessionRequest.current++;
     setClearedCount(consoleScopeKey, allLines.length);
   };
 
-  const handleShowAllLogs = () => {
+  const handleShowAllLogs = async () => {
     setClearedCount(consoleScopeKey, 0);
+    setSearchQueryStore(consoleScopeKey, "");
+    setLevelFilterStore(consoleScopeKey, "all");
+    const key = queryKeys.console.history(serverId, branch);
+    const request = ++sessionRequest.current;
+    const before = queryClient.getQueryData(key);
+    try {
+      const session = await api.getServerConsole(serverId, 10000, branch, true);
+      if (!session.lines.length || request !== sessionRequest.current) return;
+      const current = queryClient.getQueryData<{ lines: string[] }>(key);
+      // Polling may have advanced the tail during a long session download.
+      const tail = current && current !== before ? current.lines.slice(-200) : [];
+      queryClient.setQueryData(key, {
+        ...session,
+        lines: mergeDeduplicatedLines(session.lines, tail, session.lines.length + tail.length),
+      });
+    } catch {
+      toast("error", "Could not refresh logs", "Showing the history already received.");
+    }
   };
 
   const handleCopyLogs = () => {
@@ -590,9 +628,6 @@ export function ServerConsole({
             }
           }}
           hasLines={parsedLines.length > 0}
-          hasClearedLines={
-            clearedCount > 0 && (history === undefined || clearedCount <= allLines.length)
-          }
           onCopyLogs={handleCopyLogs}
           onDownloadLogs={handleDownloadLogs}
           onClearLogs={handleClear}
@@ -605,7 +640,7 @@ export function ServerConsole({
             ref={containerRef}
             onScroll={handleScroll}
             data-testid="console-output-viewport"
-            className="flex-1 min-h-0 overflow-y-auto p-3 space-y-0.5 select-text leading-relaxed"
+            className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain p-3 space-y-0.5 select-text leading-relaxed"
           >
             {filteredLines.length === 0 ? (
               <p className="text-terminal-muted font-sans">
