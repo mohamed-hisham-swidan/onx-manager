@@ -20,7 +20,6 @@ from app.modules.plugin.infrastructure.jar_metadata_parser import (
     parse_jar_version,
     validate_addon_jar,
 )
-from app.modules.server.application.services.jar_service import validate_jar
 from app.modules.server.infrastructure.models import ServerModel
 from app.modules.versioning.domain.lockfile import LoaderRef, LockfileV21, parse_lockfile
 from app.modules.versioning.infrastructure.artifact_cas import ArtifactCas
@@ -41,17 +40,6 @@ def _make_jar_bytes(files: dict[str, str | bytes]) -> bytes:
 
 def _write_jar(path: Path, files: dict[str, str | bytes]) -> None:
     path.write_bytes(_make_jar_bytes(files))
-
-
-def _make_dummy_jar(path: Path, content: bytes = b"dummy content") -> bytes:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as zf:
-        zf.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n")
-        zf.writestr("payload.dat", content * 100 + b"0" * (1024 * 1024 + 1024))
-    data = path.read_bytes()
-    assert len(data) >= 1048576
-    validate_jar(str(path))
-    return data
 
 
 def _sha256(data: bytes) -> str:

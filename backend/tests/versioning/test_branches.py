@@ -369,11 +369,6 @@ def _big_headroom() -> tuple[Any, Any]:
     return patch("psutil.virtual_memory", return_value=mem), patch("os.cpu_count", return_value=32)
 
 
-def _tight_headroom(avail_mb: int) -> tuple[Any, Any]:
-    mem = SimpleNamespace(available=avail_mb * 1024 * 1024)
-    return patch("psutil.virtual_memory", return_value=mem), patch("os.cpu_count", return_value=32)
-
-
 def _git_env() -> dict[str, str]:
     env = dict(os.environ)
     env["GIT_CONFIG_GLOBAL"] = os.devnull

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import io
 import os
 from pathlib import Path
@@ -40,18 +39,25 @@ PROTECTED_PATHS = [
 ]
 
 
+def _symlink(link: Path, target: Path) -> None:
+    if not hasattr(os, "symlink"):
+        pytest.skip("symlink unsupported")
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows symlink privilege not held")
+        raise
+
+
 @pytest.mark.asyncio
-async def test_path_traversal_and_symlink_escape_blocked(tmp_path: Path) -> None:
+async def test_path_traversal_blocked(tmp_path: Path) -> None:
     root = tmp_path / "srv_sec"
     root.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
     secret = outside / "passwords.txt"
     secret.write_text("secret123")
-
-    link = root / "escaped_link"
-    with contextlib.suppress(OSError):
-        os.symlink(secret, link)
 
     await seed_server("srv-sec", "Secure", root)
     admin_h = await seed_admin_header()
@@ -71,13 +77,26 @@ async def test_path_traversal_and_symlink_escape_blocked(tmp_path: Path) -> None
         )
         assert r_abs.status_code in (403, 404)
 
-        if link.exists() or link.is_symlink():
-            r_sym = await client.get(
-                "/api/v1/servers/srv-sec/files/content",
-                params={"path": "escaped_link"},
-                headers=admin_h,
-            )
-            assert r_sym.status_code == 403
+
+@pytest.mark.asyncio
+async def test_symlink_escape_blocked(tmp_path: Path) -> None:
+    root = tmp_path / "srv_sec"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "passwords.txt"
+    secret.write_text("secret123")
+    _symlink(root / "escaped_link", secret)
+
+    await seed_server("srv-sec", "Secure", root)
+    admin_h = await seed_admin_header()
+    async with open_test_client() as client:
+        r_sym = await client.get(
+            "/api/v1/servers/srv-sec/files/content",
+            params={"path": "escaped_link"},
+            headers=admin_h,
+        )
+        assert r_sym.status_code == 403
 
 
 @pytest.mark.asyncio
@@ -163,7 +182,6 @@ async def test_protected_internal_folders_denied_across_every_operation(
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlink unsupported")
 async def test_symlink_deletion_safety_and_dangling_listing(tmp_path: Path) -> None:
     root = tmp_path / "srv_sym"
     (root / "real").mkdir(parents=True)
@@ -173,13 +191,10 @@ async def test_symlink_deletion_safety_and_dangling_listing(tmp_path: Path) -> N
     outside.mkdir()
     (outside / "victim.txt").write_text("v")
 
-    try:
-        (root / "link").symlink_to(root / "real", target_is_directory=True)
-        (root / "flink").symlink_to(root / "ops.txt")
-        (root / "broken").symlink_to(root / "nope")
-        (root / "esc").symlink_to(outside, target_is_directory=True)
-    except OSError:
-        pytest.skip("symlink creation not permitted")
+    _symlink(root / "link", root / "real")
+    _symlink(root / "flink", root / "ops.txt")
+    _symlink(root / "broken", root / "nope")
+    _symlink(root / "esc", outside)
 
     await seed_server("srv-sym", "Symlink", root)
     admin_h = await seed_admin_header()
@@ -229,24 +244,22 @@ class TestPathContainmentPrimitives:
             with pytest.raises(PathContainmentError):
                 LocalFileSystem().delete_dir(str(bad), root=str(root))
 
-        if hasattr(os, "symlink"):
-            outside = tmp_path / "outside"
-            outside.mkdir()
-            (outside / "data.txt").write_text("x")
-            link = root / "esc_link"
-            try:
-                link.symlink_to(outside, target_is_directory=True)
-            except OSError:
-                pass
-            else:
-                with pytest.raises(PathContainmentError):
-                    assert_inside_root(link, root)
-                with pytest.raises(PathContainmentError):
-                    LocalFileSystem().delete_dir(str(link), root=str(root))
-                assert (outside / "data.txt").exists()
-
         LocalFileSystem().delete_dir(str(child), root=str(root))
         assert not child.exists()
+
+    def test_assert_inside_root_and_delete_dir_reject_symlink_escape(self, tmp_path: Path) -> None:
+        root = tmp_path / "server"
+        root.mkdir()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "data.txt").write_text("x")
+        link = root / "esc_link"
+        _symlink(link, outside)
+        with pytest.raises(PathContainmentError):
+            assert_inside_root(link, root)
+        with pytest.raises(PathContainmentError):
+            LocalFileSystem().delete_dir(str(link), root=str(root))
+        assert (outside / "data.txt").exists()
 
     @pytest.mark.asyncio
     async def test_materialization_and_reconciliation_containment(self, tmp_path: Path) -> None:
