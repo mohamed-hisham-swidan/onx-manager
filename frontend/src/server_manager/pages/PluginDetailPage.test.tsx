@@ -204,6 +204,18 @@ describe("PluginDetailPage", () => {
     });
   });
 
+  it("omits executable and malformed project links", () => {
+    useMarketplaceProject.mockReturnValue({
+      data: { ...mockProject, wiki_url: "JavaScript:alert(1)", source_url: "https://[" },
+      isLoading: false,
+      isError: false,
+      error: null,
+    });
+    renderDetailPage();
+    expect(screen.queryByText("Wiki")).not.toBeInTheDocument();
+    expect(screen.queryByText("Source Code")).not.toBeInTheDocument();
+  });
+
   it("renders project details, tabs, and compatibility card", () => {
     renderDetailPage();
     expect(screen.getByRole("heading", { name: "EssentialsX" })).toBeInTheDocument();

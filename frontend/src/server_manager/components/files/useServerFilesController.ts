@@ -1,5 +1,6 @@
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
+import { useActiveScopeRef } from "@/server_manager/hooks/useActiveScopeRef";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createAuthenticatedApi, getServerFileDownloadUrl } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
@@ -344,6 +345,10 @@ export function useServerFilesController() {
       ? (liveStateContentQuery.data?.content ?? "")
       : (fileContentQuery.data?.content ?? "");
   const displayedContent = userEdited ? editContent : savedContent;
+  const displayedContentRef = useRef(displayedContent);
+  useLayoutEffect(() => {
+    displayedContentRef.current = displayedContent;
+  }, [displayedContent]);
   const isDirty = !activeEditorIsLogs && userEdited && editContent !== savedContent;
   const isBinary = activeFileSource === "branch" && fileContentQuery.data?.is_binary === true;
 
@@ -510,23 +515,30 @@ export function useServerFilesController() {
     });
   };
 
+  const scopeKey = JSON.stringify([serverId, activeBranch, currentPath, viewMode, activeFileSource, fileParam]);
+  const activeScopeRef = useActiveScopeRef(scopeKey);
+  const target = serverId ? { serverId, branch: activeBranch, currentPath, scopeKey } : null;
+  type Target = { serverId: string; branch?: string; currentPath: string; scopeKey: string };
+  type FileWrite = Target & { filePath: string; content: string };
+  const invalidateList = ({ serverId, currentPath, branch }: Target) =>
+    queryClient.invalidateQueries({ queryKey: queryKeys.files.list(serverId, currentPath, branch) });
+
   const deleteMutation = useMutation({
-    mutationFn: (target: { path: string; serverId: string; branch?: string }) =>
+    mutationFn: (target: Target & { path: string }) =>
       target.branch
         ? api.deleteServerFile(target.serverId, target.path, target.branch)
         : api.deleteServerFile(target.serverId, target.path),
     onSuccess: (_data, target) => {
+      void invalidateList(target);
+      if (activeScopeRef.current !== target.scopeKey) return;
       toast("success", "Item deleted");
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.files.list(target.serverId, currentPath, target.branch),
-      });
       setFileToDeleteState(null);
     },
     onError: (err) => handleMutationError("Failed to delete item", err),
   });
 
   const bulkDeleteMutation = useMutation({
-    mutationFn: async (target: { paths: string[]; serverId: string; branch?: string }) => {
+    mutationFn: async (target: Target & { paths: string[] }) => {
       const succeeded: string[] = [];
       const failed: Array<{ path: string; reason: string }> = [];
       for (const p of target.paths) {
@@ -541,9 +553,8 @@ export function useServerFilesController() {
       return { succeeded, failed };
     },
     onSuccess: ({ succeeded, failed }, target) => {
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.files.list(target.serverId, currentPath, target.branch),
-      });
+      void invalidateList(target);
+      if (activeScopeRef.current !== target.scopeKey) return;
       if (succeeded.length > 0) {
         setSelectedPaths((prev) => {
           const next = new Set(prev);
@@ -566,8 +577,8 @@ export function useServerFilesController() {
         toast("error", "Failed to delete selected items", failedList);
       }
     },
-    onError: (err) => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.files.list(serverId!, currentPath, activeBranch) });
+    onError: (err, target) => {
+      void invalidateList(target);
       handleMutationError("Failed to delete selected items", err);
     },
   });
@@ -600,31 +611,27 @@ export function useServerFilesController() {
   });
 
   const mkdirMutation = useMutation({
-    mutationFn: (folderName: string) => {
-      const fullPath = joinRelativePath(currentPath, folderName);
-      return activeBranch
-        ? api.mkdirServerDirectory(serverId!, fullPath, undefined, activeBranch)
-        : api.mkdirServerDirectory(serverId!, fullPath);
-    },
-    onSuccess: () => {
+    mutationFn: ({ serverId, filePath, branch }: Target & { filePath: string }) =>
+      branch
+        ? api.mkdirServerDirectory(serverId, filePath, undefined, branch)
+        : api.mkdirServerDirectory(serverId, filePath),
+    onSuccess: (_, target) => {
+      void invalidateList(target);
+      if (activeScopeRef.current !== target.scopeKey) return;
       toast("success", "Folder created");
-      queryClient.invalidateQueries({ queryKey: queryKeys.files.list(serverId!, currentPath, activeBranch) });
       setShowNewFolder(false);
     },
     onError: (err) => handleMutationError("Failed to create folder", err),
   });
 
   const newFileMutation = useMutation({
-    mutationFn: async ({ fileName, initialContent }: { fileName: string; initialContent: string }) => {
-      const fullPath = joinRelativePath(currentPath, fileName);
-      await api.writeServerFileContent(serverId!, fullPath, initialContent, activeBranch, {
-        createOnly: true,
-      });
-      return fullPath;
-    },
-    onSuccess: (fullPath) => {
+    mutationFn: ({ serverId, filePath, content, branch }: FileWrite) =>
+      api.writeServerFileContent(serverId, filePath, content, branch, { createOnly: true }),
+    onSuccess: (_, target) => {
+      void invalidateList(target);
+      if (activeScopeRef.current !== target.scopeKey) return;
+      const fullPath = target.filePath;
       toast("success", "File created");
-      queryClient.invalidateQueries({ queryKey: queryKeys.files.list(serverId!, currentPath, activeBranch) });
       setShowNewFile(false);
       const newFileRow = {
         name: fullPath.split("/").pop() || fullPath,
@@ -641,58 +648,58 @@ export function useServerFilesController() {
     onError: (err) => handleMutationError("Failed to create file", err),
   });
 
+  const finishSave = (target: FileWrite, message: string) => {
+    if (activeScopeRef.current !== target.scopeKey) return;
+    if (displayedContentRef.current === target.content) setUserEdited(false);
+    toast("success", message);
+  };
+
   const saveMutation = useMutation({
-    mutationFn: () =>
-      activeBranch
-        ? api.writeServerFileContent(serverId!, editingFile!.path, displayedContent, activeBranch)
-        : api.writeServerFileContent(serverId!, editingFile!.path, displayedContent),
-    onSuccess: () => {
-      const targetPath = editingFile!.path;
-      queryClient.setQueryData(queryKeys.files.content(serverId!, targetPath, activeBranch), {
-        path: targetPath,
-        content: displayedContent,
-        is_binary: false,
+    mutationKey: ["save-file", scopeKey],
+    mutationFn: ({ serverId, branch, filePath, content }: FileWrite) =>
+      branch
+        ? api.writeServerFileContent(serverId, filePath, content, branch)
+        : api.writeServerFileContent(serverId, filePath, content),
+    onSuccess: (_, target) => {
+      const { serverId, branch, filePath, content } = target;
+      queryClient.setQueryData(queryKeys.files.content(serverId, filePath, branch), {
+        path: filePath, content, is_binary: false,
       });
-      setUserEdited(false);
-      setEditContent(displayedContent);
-      toast("success", `Saved ${editingFile!.name}`);
-      queryClient.invalidateQueries({ queryKey: queryKeys.files.list(serverId!, currentPath, activeBranch) });
+      void invalidateList(target);
+      finishSave(target, `Saved ${filePath.split("/").pop()}`);
     },
     onError: (err) => handleMutationError("Failed to save file", err),
   });
 
   const liveStateSaveMutation = useMutation({
-    mutationFn: () =>
-      api.writeLiveStateFileContent(serverId!, {
-        path: editingFile!.path,
-        content: displayedContent,
-        reload_command: reloadCommand || null,
+    mutationKey: ["save-live-state", scopeKey],
+    mutationFn: ({ serverId, filePath, content, reloadCommand }: FileWrite & { reloadCommand: string }) =>
+      api.writeLiveStateFileContent(serverId, {
+        path: filePath, content, reload_command: reloadCommand || null,
       }),
-    onSuccess: (res: LiveStateWriteResponse) => {
-      const targetPath = editingFile!.path;
-      queryClient.setQueryData(queryKeys.files.liveStateContent(serverId!, targetPath), (prev: unknown) => ({
+    onSuccess: (res: LiveStateWriteResponse, target) => {
+      const { serverId, filePath, content } = target;
+      queryClient.setQueryData(queryKeys.files.liveStateContent(serverId, filePath), (prev: unknown) => ({
         ...(typeof prev === "object" && prev !== null ? prev : {}),
-        server_id: serverId,
-        path: targetPath,
-        content: displayedContent,
+        server_id: serverId, path: filePath, content,
       }));
-      setUserEdited(false);
-      setEditContent(displayedContent);
-      toast("success", res.rcon_reloaded ? `Saved & reloaded (${res.reload_command})` : "Saved to live state");
+      finishSave(target, res.rcon_reloaded ? `Saved & reloaded (${res.reload_command})` : "Saved to live state");
     },
     onError: (err) => handleMutationError("Failed to save file", err),
   });
 
   const commitMutation = useMutation({
-    mutationFn: (message: string) => api.createServerCommit(serverId!, { message, branch_name: activeBranch }),
-    onSuccess: (result) => {
+    mutationFn: ({ serverId, branch, message }: Target & { message: string }) =>
+      api.createServerCommit(serverId, { message, branch_name: branch }),
+    onSuccess: (result, target) => {
+      void invalidateList(target);
+      queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branches(target.serverId) });
+      if (activeScopeRef.current !== target.scopeKey) return;
       const commitId = typeof result.commit_id === "string" ? result.commit_id.slice(0, 12) : "new commit";
       const routed = Array.isArray(result.routed_to_cas) ? result.routed_to_cas.length : 0;
       const quarantined = Array.isArray(result.quarantined) ? result.quarantined.length : 0;
       const suffix = routed || quarantined ? ` · ${routed} routed to shared storage · ${quarantined} quarantined` : "";
-      toast("success", "Changes committed", `${commitId} on ${activeBranch}${suffix}`);
-      queryClient.invalidateQueries({ queryKey: queryKeys.files.list(serverId!, currentPath, activeBranch) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branches(serverId!) });
+      toast("success", "Changes committed", `${commitId} on ${target.branch ?? "main"}${suffix}`);
       setShowCommitDialog(false);
     },
     onError: (err) => handleMutationError("Failed to commit changes", err),
@@ -952,6 +959,22 @@ export function useServerFilesController() {
     handleDownload,
     onDownloadDragStart,
     handleUploadFiles,
+    scopeKey,
+    saveFile: () => {
+      if (!target || !editingFile) return;
+      const write = { ...target, filePath: editingFile.path, content: displayedContent };
+      if (activeEditorIsLiveState) liveStateSaveMutation.mutate({ ...write, reloadCommand });
+      else saveMutation.mutate(write);
+    },
+    createFile: (name: string, content: string) => {
+      if (target) newFileMutation.mutate({ ...target, filePath: joinRelativePath(currentPath, name), content });
+    },
+    createFolder: (name: string) => {
+      if (target) mkdirMutation.mutate({ ...target, filePath: joinRelativePath(currentPath, name) });
+    },
+    commitChanges: (message: string) => {
+      if (target) commitMutation.mutate({ ...target, message });
+    },
     deleteMutation,
     bulkDeleteMutation,
     uploadBatchMutation,

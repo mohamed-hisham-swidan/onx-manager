@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Routes, Route } from "react-router-dom";
+import { Link, MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerSettingsPage } from "./ServerSettingsPage";
 import type { ServerDetailResponse } from "@/server_manager/types";
@@ -105,6 +105,7 @@ function renderSettingsPage(serverId = "srv-settings-1", roles: string[] = ["own
   return render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={[`/servers/${serverId}/settings`]}>
+        <Link to="/servers/second/settings">Second server</Link>
         <Routes>
           <Route path="/servers/:serverId/settings" element={<ServerSettingsPage />} />
           <Route path="/servers" element={<div data-testid="servers-fleet">Servers Fleet</div>} />
@@ -123,6 +124,20 @@ describe("ServerSettingsPage", () => {
     mockUpdateMutateAsync.mockClear();
     mockGetServerIsolation.mockReset().mockResolvedValue({ isolated: false });
     mockIsolateServer.mockReset().mockResolvedValue({ isolated: true });
+  });
+
+  it("retains the new server baseline when an earlier save finishes", async () => {
+    let finish!: () => void;
+    mockUpdateMutateAsync.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    renderSettingsPage();
+    fireEvent.change(screen.getByLabelText("Server Name"), { target: { value: "First edit" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(mockUpdateMutateAsync).toHaveBeenCalledTimes(1);
+    mockData = { ...mockServer, server_id: "second", name: "Second SMP" };
+    fireEvent.click(screen.getByText("Second server"));
+    expect(await screen.findByDisplayValue("Second SMP")).toBeInTheDocument();
+    await act(async () => finish());
+    expect(screen.queryByTestId("sticky-server-save-bar")).not.toBeInTheDocument();
   });
 
   it("shows loading skeletons while loading", () => {

@@ -332,6 +332,8 @@ class TestModrinthProvider:
             "/project/proj-2": {
                 "id": "proj-2",
                 "slug": "team-project",
+                "wiki_url": "https://example.org/wiki",
+                "source_url": "http://example.org/source",
                 "title": "Team Project",
                 "team": "team-abc",
                 "followers": 7100,
@@ -352,16 +354,53 @@ class TestModrinthProvider:
         project = await provider.get_project("proj-2")
         assert project.author == "OwnerName"
         assert project.follows == 7100
+        assert project.wiki_url == "https://example.org/wiki"
+        assert project.source_url == "http://example.org/source"
         assert project.client_side == "optional"
 
         async def failing_team_get_json(path: str, _params: dict | None = None) -> dict:
             if path.startswith("/project/"):
-                return {"id": "proj-3", "team": "team-xyz"}
+                return {
+                    "id": "proj-3",
+                    "team": "team-xyz",
+                    "wiki_url": "JavaScript:alert(1)",
+                    "source_url": "data:text/html,unsafe",
+                }
             raise DownloadError(path, 500)
 
         monkeypatch.setattr(provider, "_get_json", failing_team_get_json)
         fallback = await provider.get_project("proj-3")
         assert fallback.author == ""
+        assert fallback.wiki_url is None
+        assert fallback.source_url is None
+
+    def test_safe_http_url_rejects_unsafe_and_malformed_urls(self) -> None:
+        from app.modules.plugin.infrastructure.providers.modrinth import _safe_http_url
+
+        assert _safe_http_url("https://example.org/wiki") == "https://example.org/wiki"
+        assert _safe_http_url("http://example.org:8080/source?a=1#b") == "http://example.org:8080/source?a=1#b"
+        assert _safe_http_url("https://[::1]/wiki") == "https://[::1]/wiki"
+        assert _safe_http_url(" https://example.org/wiki ") == "https://example.org/wiki"
+
+        for bad in (
+            None,
+            123,
+            "",
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "//evil.example/wiki",
+            "http://",
+            "http:///path",
+            "https://[",
+            "https://example.org:abc/wiki",
+            "https://example.org:99999/wiki",
+            "https://evil host/wiki",
+            "https://example.org/wiki\r\nX-Injected: 1",
+            "https:example.org/wiki",
+        ):
+            assert _safe_http_url(bad) is None, f"Expected None for {bad!r}"
 
     async def test_get_project_versions_slicing_and_changelog_deps(
         self, monkeypatch: pytest.MonkeyPatch

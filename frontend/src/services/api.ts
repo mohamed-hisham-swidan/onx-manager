@@ -1505,9 +1505,10 @@ export function createApiClient(
         params: branch && branch !== "main" ? { branch } : undefined,
         body,
       }),
-    deleteExposureTarget: (serverId: string, targetId: string) =>
+    deleteExposureTarget: (serverId: string, targetId: string, branch?: string) =>
       request<void>(`/api/v1/servers/${serverId}/ports/${targetId}`, {
         method: "DELETE",
+        params: branch && branch !== "main" ? { branch } : undefined,
       }),
     listServerPorts: (serverId: string) =>
       request<RegisteredPortResponse[]>(`/api/v1/servers/${serverId}/ports`),

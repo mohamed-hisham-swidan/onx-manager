@@ -66,7 +66,7 @@ describe("DangerZoneTab network isolation", () => {
     expect(mockGetServerIsolation).toHaveBeenCalledWith("srv-1");
     expect(screen.getByRole("heading", { name: "Kill Switch" })).toBeInTheDocument();
     expect(
-      screen.getByText("Stops this server and cuts all managed public routes immediately."),
+      screen.getByText("Immediately stops this server and all active branches, then disconnects every tunnel and port forward managed by ONX."),
     ).toBeInTheDocument();
 
     await user.click(

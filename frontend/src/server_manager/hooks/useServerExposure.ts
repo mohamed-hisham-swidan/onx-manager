@@ -109,10 +109,12 @@ export function useServerExposure(
   });
 
   // 4. Mutations
+  // A key change detaches the observer instead of replacing a pending request's callbacks.
   const routeKey = queryKeys.exposure.server(serverId, branch);
   const routeCallbacks = {
+    mutationKey: routeKey,
     onSuccess: (updated: ServerExposureResponse) => {
-      queryClient.setQueryData(routeKey, updated);
+      queryClient.setQueryData(queryKeys.exposure.server(updated.server_id, updated.branch_name ?? branch), updated);
       if (updated.error_code === "EXPOSURE_TEARDOWN_PENDING" ||
           updated.targets.some((t) => t.error_code === "EXPOSURE_TEARDOWN_PENDING")) {
         toast("info", "Removal pending", "Retry removal in a moment.");
@@ -149,6 +151,7 @@ export function useServerExposure(
   });
 
   const removeExposureMutation = useMutation({
+    mutationKey: routeKey,
     mutationFn: () => api.removeServerExposure(serverId, branch),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.exposure.server(serverId, branch) });
@@ -160,6 +163,7 @@ export function useServerExposure(
   });
 
   const createTargetMutation = useMutation({
+    mutationKey: routeKey,
     mutationFn: async (body: TargetCreateRequest) => {
       if (body.service_type !== "java") {
         try {
@@ -189,6 +193,7 @@ export function useServerExposure(
   });
 
   const updateTargetAddressMutation = useMutation({
+    mutationKey: routeKey,
     mutationFn: ({ targetId, publicAddress }: { targetId: string; publicAddress: string }) =>
       api.updateExposureTarget(serverId, targetId, { public_address: publicAddress }, branch),
     onSuccess: () => {
@@ -202,7 +207,8 @@ export function useServerExposure(
   });
 
   const deleteTargetMutation = useMutation({
-    mutationFn: (targetId: string) => api.deleteExposureTarget(serverId, targetId),
+    mutationKey: routeKey,
+    mutationFn: (targetId: string) => api.deleteExposureTarget(serverId, targetId, branch),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.exposure.server(serverId, branch) });
       queryClient.invalidateQueries({ queryKey: queryKeys.exposure.targets(serverId, branch) });
@@ -215,6 +221,7 @@ export function useServerExposure(
   });
 
   const registerPortMutation = useMutation({
+    mutationKey: routeKey,
     mutationFn: (body: RegisteredPortCreateRequest) => api.registerServerPort(serverId, body),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.exposure.ports(serverId) });
@@ -226,10 +233,11 @@ export function useServerExposure(
   });
 
   const deletePortMutation = useMutation({
+    mutationKey: routeKey,
     mutationFn: (portId: string) => api.deleteServerPort(serverId, portId),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.exposure.ports(serverId) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.exposure.server(serverId) });
+      queryClient.invalidateQueries({ queryKey: routeKey });
       toast("success", "Port Deleted", "Registered port removed successfully.");
     },
     onError: () => {

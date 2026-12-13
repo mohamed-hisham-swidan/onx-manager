@@ -255,6 +255,72 @@ describe("ServerFilesPage", () => {
     });
   });
 
+  it.each(["close", "switch"])("preserves the original save target on editor %s", async (action) => {
+    let finish!: () => void;
+    writeServerFileContentMock.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    const qc = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    qc.setQueryData(["auth", "me"], filesUser);
+    function Navigation() {
+      const navigate = useNavigate();
+      return <button onClick={() => navigate(`/servers/${action === "switch" ? "srv-2" : "srv-1"}/files`)}>Leave editor</button>;
+    }
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-1/files?file=server.properties"]}>
+          <Navigation />
+          <Routes><Route path="/servers/:serverId/files" element={<ServerFilesPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.change(await screen.findByDisplayValue(/server-port=25565/), { target: { value: "motd=first" } });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => expect(writeServerFileContentMock).toHaveBeenCalledWith("srv-1", "server.properties", "motd=first"));
+    fireEvent.click(screen.getByText("Leave editor"));
+    const row = await screen.findByText("server.properties");
+    if (action === "switch") {
+      fireEvent.click(row);
+      fireEvent.change(await screen.findByDisplayValue(/server-port=25565/), { target: { value: "motd=second" } });
+    }
+    await act(async () => finish());
+    expect(qc.getQueryData(queryKeys.files.content("srv-1", "server.properties"))).toMatchObject({ content: "motd=first" });
+    if (action === "switch") {
+      expect(screen.getByDisplayValue("motd=second")).toBeInTheDocument();
+      expect(screen.getByTestId("editor-unsaved-badge")).toBeInTheDocument();
+      expect(qc.getQueryData(queryKeys.files.content("srv-2", "server.properties"))).toMatchObject(mockFileContent);
+    } else {
+      expect(screen.queryByText("Editing: server.properties")).not.toBeInTheDocument();
+    }
+  });
+
+  it("preserves newer unsaved edits when an earlier save settles after reopening the same file", async () => {
+    let finish!: () => void;
+    writeServerFileContentMock.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    const qc = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    qc.setQueryData(["auth", "me"], filesUser);
+    function Navigation() {
+      const navigate = useNavigate();
+      return <button onClick={() => navigate("/servers/srv-1/files")}>Leave editor</button>;
+    }
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-1/files?file=server.properties"]}>
+          <Navigation />
+          <Routes><Route path="/servers/:serverId/files" element={<ServerFilesPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.change(await screen.findByDisplayValue(/server-port=25565/), { target: { value: "motd=first" } });
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => expect(writeServerFileContentMock).toHaveBeenCalledWith("srv-1", "server.properties", "motd=first"));
+    fireEvent.click(screen.getByText("Leave editor"));
+    fireEvent.click(await screen.findByText("server.properties"));
+    fireEvent.change(await screen.findByDisplayValue(/server-port=25565/), { target: { value: "motd=second" } });
+    await act(async () => finish());
+    expect(qc.getQueryData(queryKeys.files.content("srv-1", "server.properties"))).toMatchObject({ content: "motd=first" });
+    expect(screen.getByDisplayValue("motd=second")).toBeInTheDocument();
+    expect(screen.getByTestId("editor-unsaved-badge")).toBeInTheDocument();
+  });
+
   it("supports Ctrl+S save and unsaved-changes discard guard on Back/Cancel", async () => {
     const user = userEvent.setup();
     renderPage("srv-1", ["/servers/srv-1/files?file=server.properties"]);

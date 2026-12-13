@@ -25,6 +25,19 @@ describe("createApiClient", () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([
+    ["dev/config", "?branch=dev%2Fconfig"],
+    ["main", ""],
+    [undefined, ""],
+  ])("deletes a companion port on branch %s", async (branch, suffix) => {
+    vi.mocked(fetch).mockImplementationOnce(mockFetch(null, 204));
+    await api.deleteExposureTarget("srv", "target", branch);
+    expect(fetch).toHaveBeenCalledWith(
+      `http://localhost:8000/api/v1/servers/srv/ports/target${suffix}`,
+      expect.objectContaining({ method: "DELETE" }),
+    );
+  });
+
   it("health returns status", async () => {
     const data = { status: "ok", version: "1.0", database: "connected", uptime_seconds: 1234 };
     vi.mocked(fetch).mockImplementationOnce(mockFetch(data));

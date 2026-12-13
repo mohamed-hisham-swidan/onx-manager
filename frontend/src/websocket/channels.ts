@@ -45,6 +45,7 @@ export class ChannelManager {
   }
 
   remove(channel: string): boolean {
+    this._states.delete(channel);
     return this._subscriptions.delete(channel);
   }
 
@@ -54,6 +55,11 @@ export class ChannelManager {
 
   clear(): void {
     this._subscriptions.clear();
+    this.resetStates();
+  }
+
+  resetStates(): void {
+    this._states.clear();
   }
 
   get size(): number {

@@ -58,6 +58,16 @@ function ServerCompatibility({ serverId, projectId, branch }: { serverId: string
   );
 }
 
+function safeHttpUrl(url: string | null | undefined) {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function DetailRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="flex items-start justify-between gap-4 py-2.5">
@@ -339,6 +349,8 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
     date_modified: "",
     color: null,
   };
+  const wikiUrl = safeHttpUrl(project.wiki_url);
+  const sourceUrl = safeHttpUrl(project.source_url);
 
   return (
     <div className={containerClass}>
@@ -405,8 +417,8 @@ export function PluginDetailPage({ lockedProjectType }: PluginDetailPageProps = 
               )}
               <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-text-muted">
                 <span>By <span className="font-medium text-text-primary">{project.author}</span></span>
-                {project.wiki_url && <a className="hover:text-text-accent hover:underline" href={project.wiki_url} target="_blank" rel="noopener noreferrer">Wiki</a>}
-                {project.source_url && <a className="hover:text-text-accent hover:underline" href={project.source_url} target="_blank" rel="noopener noreferrer">Source Code</a>}
+                {wikiUrl && <a className="hover:text-text-accent hover:underline" href={wikiUrl} target="_blank" rel="noopener noreferrer">Wiki</a>}
+                {sourceUrl && <a className="hover:text-text-accent hover:underline" href={sourceUrl} target="_blank" rel="noopener noreferrer">Source Code</a>}
                 <a href={modrinthUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 hover:text-text-accent hover:underline">
                   <Icon name="modrinth" size={13} />Modrinth
                 </a>

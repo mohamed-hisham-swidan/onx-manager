@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { queryKeys } from "@/services/queryClient";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -256,6 +257,62 @@ describe("Multi-Tab Branch Isolation", () => {
     expect(mockApi.getLiveChanges).toHaveBeenCalledWith("srv-1", "feat-a");
     expect(mockApi.getLiveChanges).not.toHaveBeenCalledWith("srv-1", "main");
     expect(mainPowerMocks.start).not.toHaveBeenCalled();
+  });
+
+  it("resets the template and refreshes only the original runtime after a branch switch", async () => {
+    const user = userEvent.setup();
+    const qc = makeQC();
+    const invalidate = vi.spyOn(qc, "invalidateQueries");
+    let finish!: () => void;
+    mockApi.startBranchRun.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    mockApi.getBranchRuntime.mockResolvedValue({ runtime_status: "stopped", container_provisioned: false });
+    const view = (branch: string) => (
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-1/console"]}>
+          <ServerBranchContext.Provider value={{ branch, setBranch: vi.fn(), gitBacked: true }}>
+            <Routes><Route path="/servers/:serverId/console" element={<ServerDetailPage />} /></Routes>
+          </ServerBranchContext.Provider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view("feat-a"));
+    await user.selectOptions(await screen.findByTestId("branch-console-template-select"), "tpl-1");
+    await user.click(screen.getByTestId("branch-console-create-start-btn"));
+    expect(mockApi.startBranchRun).toHaveBeenCalledWith("srv-1", "feat-a", { data_template_id: "tpl-1" });
+    rerender(view("feat-b"));
+    expect(await screen.findByTestId("branch-console-template-select")).toHaveValue("");
+    await act(async () => finish());
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.versioning.branchRuntime("srv-1", "feat-a") });
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: queryKeys.versioning.branchRuntime("srv-1", "feat-b") });
+  });
+
+  it("keeps the new branch confirmation open when a previous destroy finishes", async () => {
+    const user = userEvent.setup();
+    const qc = makeQC();
+    const invalidate = vi.spyOn(qc, "invalidateQueries");
+    let finish!: () => void;
+    mockApi.destroyBranchRun.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    mockApi.getBranchRuntime.mockResolvedValue({ runtime_status: "stopped", container_provisioned: true, runtime_id: "rt" });
+    const view = (branch: string) => (
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/servers/srv-1/console"]}>
+          <ServerBranchContext.Provider value={{ branch, setBranch: vi.fn(), gitBacked: true }}>
+            <Routes><Route path="/servers/:serverId/console" element={<ServerDetailPage />} /></Routes>
+          </ServerBranchContext.Provider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view("feat-a"));
+    await user.click(await screen.findByTestId("branch-console-destroy-btn"));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Destroy Container" }));
+    expect(mockApi.destroyBranchRun).toHaveBeenCalledWith("srv-1", "feat-a");
+    rerender(view("feat-b"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(await screen.findByTestId("branch-console-destroy-btn"));
+    await act(async () => finish());
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.versioning.branchRuntime("srv-1", "feat-a") });
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: queryKeys.versioning.branchRuntime("srv-1", "feat-b") });
   });
 
   it("ServerDetailPage renders unprovisioned state and destroy flow for non-main branches", async () => {

@@ -189,7 +189,51 @@ function getOriginLockName(): string {
   return `${AUTH_LOCK_PREFIX}:${getSameOrigin()}`;
 }
 
-async function withOriginAuthLock<T>(fn: () => Promise<T>): Promise<T> {
+// HTTP LAN origins lack Web Locks. A short-lived claim also recovers after a tab closes.
+async function withRefreshLease(fn: (ownsLease?: () => boolean) => Promise<boolean>): Promise<boolean> {
+  const key = `${getOriginLockName()}:refresh`;
+  const owner = generateRevisionToken();
+  const ttl = 30_000;
+  const deadline = Date.now() + ttl;
+  let claim: string;
+  try {
+    for (;;) {
+      const now = Date.now();
+      const expires = Number(localStorage.getItem(key)?.split(":")[0]);
+      if (!(expires > now && expires <= now + ttl)) {
+        claim = `${now + ttl}:${owner}`;
+        localStorage.setItem(key, claim);
+        // Let simultaneous contenders publish before checking ownership.
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        if (localStorage.getItem(key) === claim) break;
+      }
+      if (now >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  } catch {
+    // Without shared storage we cannot safely rotate a single-use cookie.
+    return false;
+  }
+  try {
+    return await fn(() => {
+      if (localStorage.getItem(key) !== claim || Number(claim.split(":")[0]) <= Date.now()) return false;
+      claim = `${Date.now() + ttl}:${owner}`;
+      localStorage.setItem(key, claim);
+      return localStorage.getItem(key) === claim;
+    });
+  } finally {
+    try {
+      if (localStorage.getItem(key) === claim) localStorage.removeItem(key);
+    } catch {
+      // Storage became inaccessible; the claim will expire.
+    }
+  }
+}
+
+async function withOriginAuthLock<T>(
+  fn: (ownsLease?: () => boolean) => Promise<T>,
+  fallback?: (run: typeof fn) => Promise<T>,
+): Promise<T> {
   const runUnderWebLock = async (): Promise<T> => {
     const locks =
       typeof navigator !== "undefined" &&
@@ -201,7 +245,7 @@ async function withOriginAuthLock<T>(fn: () => Promise<T>): Promise<T> {
     if (locks) {
       return locks.request(getOriginLockName(), { mode: "exclusive" }, async () => fn());
     }
-    return fn();
+    return fallback ? fallback(fn) : fn();
   };
 
   const previous = inTabLockTail;
@@ -412,7 +456,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
     expectedSyncRev: string | null,
     options?: { requestKind?: "user" | "poll" },
   ): Promise<boolean> => {
-    return withOriginAuthLock(async () => {
+    return withOriginAuthLock(async (ownsLease) => {
       if (isFenced(expectedGeneration, expectedSyncRev)) {
         return false;
       }
@@ -439,14 +483,9 @@ export const useAuthStore = create<AuthState>((set, get) => {
         return false;
       }
 
-      // Without an origin-wide lock, concurrent tabs could consume the same cookie.
-      if (typeof navigator === "undefined" || !navigator.locks?.request) {
-        clearLocalSession();
-        return false;
-      }
-
       // Still 401 under lock: perform single cookie refresh POST.
       try {
+        if (ownsLease && !ownsLease()) return false;
         const refreshRes = await sameOriginFetch("/api/v1/auth/refresh", {
           method: "POST",
           requestKind: options?.requestKind,
@@ -487,7 +526,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
       } catch {
         return false;
       }
-    });
+    }, withRefreshLease);
   };
 
   const reconcileSessionFromServer = async (options?: {

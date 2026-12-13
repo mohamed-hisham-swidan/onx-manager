@@ -1,4 +1,5 @@
 import React, { useCallback, useMemo, useRef, useState } from "react";
+import { useActiveScopeRef } from "@/server_manager/hooks/useActiveScopeRef";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { DeleteServerDialog } from "@/server_manager/components/servers/DeleteServerDialog";
@@ -164,7 +165,8 @@ export function ServerSettingsPage() {
   const deletingRef = useRef(false);
 
   const serverSnapshotKey = server ? buildServerSnapshotKey(server) : "";
-  const scopeKey = `${serverId ?? ""}-${activeBranch ?? "main"}`;
+  const scopeKey = JSON.stringify([serverId, activeBranch]);
+  const activeScopeRef = useActiveScopeRef(scopeKey);
 
   const [syncedScopeKey, setSyncedScopeKey] = useState(scopeKey);
   const [syncedSnapshotKey, setSyncedSnapshotKey] = useState(serverSnapshotKey);
@@ -365,6 +367,7 @@ export function ServerSettingsPage() {
         body: payload,
         branch: gitBacked ? activeBranch : undefined,
       });
+      if (activeScopeRef.current !== scopeKey) return;
       setBaseline(finalForm);
       const serverWideOnlyKeys = new Set(["name", "startup_timeout_seconds", "port"]);
       const payloadKeys = Object.keys(payload);

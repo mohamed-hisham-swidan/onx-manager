@@ -22,6 +22,7 @@ let mockData = mockKeys;
 let mockIsLoading = false;
 let mockError: Error | null = null;
 const createKey = vi.fn();
+const revokeKey = vi.fn();
 
 vi.mock("@/server_manager/hooks/useApiKeys", () => ({
   useApiKeys: vi.fn(() => ({
@@ -30,7 +31,7 @@ vi.mock("@/server_manager/hooks/useApiKeys", () => ({
     error: mockError,
   })),
   useCreateApiKey: vi.fn(() => ({ mutateAsync: createKey, isPending: false })),
-  useRevokeApiKey: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
+  useRevokeApiKey: vi.fn(() => ({ mutateAsync: revokeKey, isPending: false })),
 }));
 
 function renderPage(role: "owner" | "admin" | "member" | "viewer" = "owner") {
@@ -58,6 +59,7 @@ function renderPage(role: "owner" | "admin" | "member" | "viewer" = "owner") {
 describe("ApiKeysPage", () => {
   beforeEach(() => {
     mockData = mockKeys;
+    revokeKey.mockReset().mockResolvedValue(undefined);
     mockIsLoading = false;
     mockError = null;
   });
@@ -105,10 +107,22 @@ describe("ApiKeysPage", () => {
     expect(screen.getByPlaceholderText(/Key name/i)).toBeInTheDocument();
   });
 
+  it("revokes the selected key only after confirmation", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(screen.getByRole("button", { name: "Revoke CI/CD Key" }));
+    expect(revokeKey).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Revoke" }));
+    expect(revokeKey).toHaveBeenCalledTimes(1);
+    expect(revokeKey).toHaveBeenCalledWith("key-1");
+  });
+
   it("copies credential-free commands for the current panel", async () => {
     const user = userEvent.setup();
     renderPage();
-    await user.click(screen.getByText("How to use API keys"));
+    await user.click(screen.getByText("How to Use API Keys (Scripts & Discord Bots)"));
+    expect(screen.getByText("Authorization: Bearer <your-api-key>")).toBeVisible();
+    expect(screen.getByText(window.location.origin)).toBeVisible();
     for (const action of ["List", "Start", "Stop", "Restart"]) {
       const list = action === "List";
       await user.click(screen.getByRole("button", { name: `Copy ${action} server${list ? "s" : ""}` }));

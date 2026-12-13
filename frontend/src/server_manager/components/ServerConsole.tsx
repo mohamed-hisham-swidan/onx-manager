@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useMemo, useCallback, useDeferredValue, type ReactNode } from "react";
+import { useActiveScopeRef } from "@/server_manager/hooks/useActiveScopeRef";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { createAuthenticatedApi } from "@/services/api";
 import { queryKeys } from "@/services/queryClient";
@@ -139,6 +140,7 @@ export function ServerConsole({
 
   const containerRef = useRef<HTMLDivElement>(null);
   const consoleScopeKey = buildConsoleScopeKey(serverId, branch);
+  const activeScopeRef = useActiveScopeRef(consoleScopeKey);
   const scopeState = useConsoleUiStore(
     (s) => s.scopes[consoleScopeKey] ?? DEFAULT_CONSOLE_SCOPE_STATE,
   );
@@ -298,10 +300,11 @@ export function ServerConsole({
 
   // Clear stale crash/offline console lines immediately when server transitions into starting
   const sessionRequest = useRef(0);
-  const prevServerStatusRef = useRef(serverStatus);
+  const prevServerStatusRef = useRef({ scopeKey: consoleScopeKey, status: serverStatus });
   useEffect(() => {
-    const prev = prevServerStatusRef.current;
-    prevServerStatusRef.current = serverStatus;
+    const { scopeKey, status: prev } = prevServerStatusRef.current;
+    prevServerStatusRef.current = { scopeKey: consoleScopeKey, status: serverStatus };
+    if (scopeKey !== consoleScopeKey) return;
     const wasInactive = prev === "crashed" || prev === "stopped" || prev === "created";
     if (wasInactive && serverStatus === "starting") {
       sessionRequest.current++;
@@ -356,11 +359,13 @@ export function ServerConsole({
   const livePlayers = !isBranchMode && isRunning && rawPlayers != null ? rawPlayers : null;
 
   const sendCommand = useMutation({
-    mutationFn: (command: string) =>
+    mutationKey: ["command", consoleScopeKey],
+    mutationFn: ({ command, serverId, branch }: { command: string; serverId: string; branch?: string; scopeKey: string }) =>
       branch
         ? api.sendServerCommand(serverId, { command }, branch)
         : api.sendServerCommand(serverId, { command }),
-    onSuccess: (data, command) => {
+    onSuccess: (data, { command, scopeKey }) => {
+      if (activeScopeRef.current !== scopeKey) return;
       const rawOutput = typeof data?.output === "string" ? data.output : "";
       const responseLines = rawOutput
         .replace(/\r\n/g, "\n")
@@ -372,7 +377,8 @@ export function ServerConsole({
         containerRef.current.scrollTop = containerRef.current.scrollHeight;
       }
     },
-    onError: (err, command) => {
+    onError: (err, { command, scopeKey }) => {
+      if (activeScopeRef.current !== scopeKey) return;
       const msg = err instanceof Error ? err.message : "Failed to execute command";
       appendStreamedLines(consoleScopeKey, [`> ${command}`, `[ERROR] ${msg}`]);
       if (followLog && containerRef.current) {
@@ -495,7 +501,7 @@ export function ServerConsole({
   const handleSendCommand = (cmd: string) => {
     if (readOnly) return;
     pushCommandHistory(consoleScopeKey, cmd);
-    sendCommand.mutate(cmd);
+    sendCommand.mutate({ command: cmd, serverId, branch, scopeKey: consoleScopeKey });
   };
 
   const handleClear = () => {

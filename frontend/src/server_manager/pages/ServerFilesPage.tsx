@@ -131,11 +131,7 @@ export function ServerFilesPage() {
           c.setEditContent(val);
           c.setUserEdited(true);
         }}
-        onSave={() =>
-          c.activeEditorIsLiveState
-            ? c.liveStateSaveMutation.mutate()
-            : c.saveMutation.mutate()
-        }
+        onSave={c.saveFile}
         onRetryLoad={() =>
           void (c.activeEditorIsLiveState
             ? c.liveStateContentQuery.refetch()
@@ -523,7 +519,7 @@ export function ServerFilesPage() {
         existingNames={(c.filesQuery.data ?? []).map((f) => f.name)}
         isPending={c.newFileMutation.isPending}
         onClose={() => c.setShowNewFile(false)}
-        onCreate={(fileName, initialContent) => c.newFileMutation.mutate({ fileName, initialContent })}
+        onCreate={c.createFile}
       />
       <NewFolderModal
         key={c.showNewFolder ? "new-folder-open" : "new-folder-closed"}
@@ -531,7 +527,7 @@ export function ServerFilesPage() {
         currentPath={c.currentPath}
         isPending={c.mkdirMutation.isPending}
         onClose={() => c.setShowNewFolder(false)}
-        onCreate={(folderName) => c.mkdirMutation.mutate(folderName)}
+        onCreate={c.createFolder}
       />
       <CommitBranchModal
         key={c.showCommitDialog ? "commit-open" : "commit-closed"}
@@ -539,7 +535,7 @@ export function ServerFilesPage() {
         activeBranch={c.activeBranch}
         isPending={c.commitMutation.isPending}
         onClose={() => c.setShowCommitDialog(false)}
-        onCommit={(message) => c.commitMutation.mutate(message)}
+        onCommit={c.commitChanges}
       />
 
       <ConfirmDialog
@@ -596,11 +592,7 @@ export function ServerFilesPage() {
             c.setShowBulkDelete(false);
             return;
           }
-          c.bulkDeleteMutation.mutate({
-            paths: target.paths,
-            serverId: target.serverId,
-            branch: target.branch,
-          });
+          c.bulkDeleteMutation.mutate({ ...target, scopeKey: c.scopeKey });
         }}
         onCancel={() => { if (!c.bulkDeleteMutation.isPending) c.setShowBulkDelete(false); }}
       />
@@ -649,11 +641,7 @@ export function ServerFilesPage() {
             c.setFileToDelete(null);
             return;
           }
-          c.deleteMutation.mutate({
-            path: target.row.path,
-            serverId: target.serverId,
-            branch: target.branch,
-          });
+          c.deleteMutation.mutate({ ...target, path: target.row.path, scopeKey: c.scopeKey });
         }}
         onCancel={() => { if (!c.deleteMutation.isPending) c.setFileToDelete(null); }}
       />

@@ -31,7 +31,40 @@ describe("browser auth store", () => {
     expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/\/auth\/me$/), expect.objectContaining({ credentials: "same-origin" }));
   });
 
-  it("does not rotate a cookie without a browser-wide lock", async () => {
+  it("refreshes once on HTTP LAN, replacing an expired lease and releasing it", async () => {
+    vi.stubGlobal("navigator", { locks: undefined });
+    const key = `onx-auth-session:${location.origin}:refresh`;
+    localStorage.setItem(key, "1:closed-tab");
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(unauthorized())
+      .mockResolvedValueOnce(ok({}))
+      .mockResolvedValueOnce(ok(user));
+    const { useAuthStore } = await import("./authStore");
+    const { refreshAuth } = useAuthStore.getState();
+    expect(await Promise.all([refreshAuth(), refreshAuth()])).toEqual([true, true]);
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/auth/refresh"))).toHaveLength(1);
+    expect(useAuthStore.getState().user).toEqual(user);
+    expect(localStorage.getItem(key)).toBeNull();
+  });
+
+  it("waits for another tab and reuses its refreshed session without a second POST", async () => {
+    vi.stubGlobal("navigator", { locks: undefined });
+    const key = `onx-auth-session:${location.origin}:refresh`;
+    localStorage.setItem(key, `${Date.now() + 10000}:other`);
+    vi.mocked(fetch).mockResolvedValueOnce(ok(user));
+    const { useAuthStore } = await import("./authStore");
+    const result = useAuthStore.getState().refreshAuth();
+    await Promise.resolve();
+    expect(localStorage.getItem(key)).toContain(":other");
+    localStorage.removeItem(key);
+    expect(await result).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(fetch).mock.calls[0][0]).toMatch(/\/auth\/me$/);
+  });
+
+  it("does not rotate a cookie without Web Locks or shared storage", async () => {
+    vi.stubGlobal("navigator", { locks: undefined });
+    vi.stubGlobal("localStorage", undefined);
     vi.mocked(fetch).mockImplementation(async () => unauthorized());
     const { useAuthStore } = await import("./authStore");
     expect(await useAuthStore.getState().hydrateAuth()).toBe(false);

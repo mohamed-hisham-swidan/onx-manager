@@ -6,6 +6,7 @@ import { ServerExposurePage } from "./ServerExposurePage";
 import { ServerDetailPage } from "./ServerDetailPage";
 import { ServerShell } from "@/layouts/ServerShell";
 import { queryKeys } from "@/services/queryClient";
+import type * as ApiModule from "@/services/api";
 import { useAuthStore } from "@/stores/authStore";
 import type {
   ServerExposureResponse,
@@ -37,40 +38,35 @@ const mockConfigureCredentials = vi.fn();
 const mockToast = vi.fn();
 const mockCopy = vi.fn();
 
-vi.mock("@/services/api", () => {
+vi.mock("@/services/api", async (importOriginal) => {
+  const { ApiError } = await importOriginal<typeof ApiModule>();
   const client = {
-    getMe: () => mockGetMe(),
-    getSetupStatus: () => mockGetSetupStatus(),
-    configureCredentials: (body: unknown) => mockConfigureCredentials(body),
-    getServer: (id: string) => mockGetServer(id),
-    getServerExposure: (id: string) => mockGetServerExposure(id),
-    setServerExposure: (id: string, body: unknown) => mockSetServerExposure(id, body),
-    setServerExposureState: (id: string, body: unknown) => mockSetServerExposureState(id, body),
-    removeServerExposure: (id: string) => mockRemoveServerExposure(id),
-    listExposureTargets: (id: string) => mockGetServerExposure(id).then((r: ServerExposureResponse) => r.targets),
-    createExposureTarget: (id: string, body: unknown) => mockCreateExposureTarget(id, body),
-    updateExposureTarget: (id: string, tid: string, body: unknown) => mockUpdateExposureTarget(id, tid, body),
-    deleteExposureTarget: (id: string, tid: string) => mockDeleteExposureTarget(id, tid),
-    listServerPorts: (id: string) => mockListServerPorts(id),
-    registerServerPort: (id: string, body: unknown) => mockRegisterServerPort(id, body),
-    deleteServerPort: (id: string, pid: string) => mockDeleteServerPort(id, pid),
-    getAgentStatus: () => mockGetAgentStatus(),
-    generateClaim: () => mockGenerateClaim(),
-    resetAgent: () => mockResetAgent(),
-    stopAllExposures: () => mockStopAllExposures(),
-    removeCredentials: () => mockRemoveCredentials(),
+    getMe: (...args: unknown[]) => mockGetMe(...args),
+    getSetupStatus: (...args: unknown[]) => mockGetSetupStatus(...args),
+    configureCredentials: (...args: unknown[]) => mockConfigureCredentials(...args),
+    getServer: (...args: unknown[]) => mockGetServer(...args),
+    getServerExposure: (...args: unknown[]) => mockGetServerExposure(...args),
+    setServerExposure: (...args: unknown[]) => mockSetServerExposure(...args),
+    setServerExposureState: (...args: unknown[]) => mockSetServerExposureState(...args),
+    removeServerExposure: (...args: unknown[]) => mockRemoveServerExposure(...args),
+    listExposureTargets: (...args: unknown[]) => mockGetServerExposure(...args).then((r: ServerExposureResponse) => r.targets),
+    createExposureTarget: (...args: unknown[]) => mockCreateExposureTarget(...args),
+    updateExposureTarget: (...args: unknown[]) => mockUpdateExposureTarget(...args),
+    deleteExposureTarget: (...args: unknown[]) => mockDeleteExposureTarget(...args),
+    listServerPorts: (...args: unknown[]) => mockListServerPorts(...args),
+    registerServerPort: (...args: unknown[]) => mockRegisterServerPort(...args),
+    deleteServerPort: (...args: unknown[]) => mockDeleteServerPort(...args),
+    getAgentStatus: (...args: unknown[]) => mockGetAgentStatus(...args),
+    generateClaim: (...args: unknown[]) => mockGenerateClaim(...args),
+    resetAgent: (...args: unknown[]) => mockResetAgent(...args),
+    stopAllExposures: (...args: unknown[]) => mockStopAllExposures(...args),
+    removeCredentials: (...args: unknown[]) => mockRemoveCredentials(...args),
     getServerRuntime: () => Promise.resolve({ cpu_percent: 0, memory_mb: 0 }),
   };
   return {
     createApiClient: () => client,
     createAuthenticatedApi: () => client,
-    ApiError: class extends Error {
-      status: number;
-      constructor(status: number, message: string) {
-        super(message);
-        this.status = status;
-      }
-    },
+    ApiError,
   };
 });
 
@@ -275,7 +271,7 @@ describe("ServerExposurePage", () => {
         cloudflare_token: "cf-token-123",
         hostname: "play.example.com",
         acknowledged_warning: true,
-      });
+      }, undefined);
     });
   });
 
@@ -421,7 +417,8 @@ describe("ServerExposurePage", () => {
       expect(mockUpdateExposureTarget).toHaveBeenCalledWith(
         "srv-123",
         "tgt-1",
-        { public_address: "mc.myserver.ply.gg:12345" }
+        { public_address: "mc.myserver.ply.gg:12345" },
+        undefined,
       );
     });
   });
@@ -529,7 +526,7 @@ describe("ServerExposurePage", () => {
         service_type: "bedrock",
         protocol: "udp",
         local_port: 19132,
-      });
+      }, undefined);
     });
   });
 
@@ -585,7 +582,7 @@ describe("ServerExposurePage", () => {
     fireEvent.click(confirmRemoveBtn);
 
     await waitFor(() => {
-      expect(mockDeleteExposureTarget).toHaveBeenCalledWith("srv-123", "tgt-2");
+      expect(mockDeleteExposureTarget).toHaveBeenCalledWith("srv-123", "tgt-2", undefined);
     });
   });
 
@@ -726,6 +723,7 @@ describe("ServerExposurePage", () => {
       expect(mockSetServerExposure).toHaveBeenCalledWith(
         "srv-123",
         expect.objectContaining({ method: "port_forward", desired_state: "ENABLED" }),
+        undefined,
       );
     });
     expect(screen.queryByText("Switch exposure method?")).not.toBeInTheDocument();
@@ -773,7 +771,7 @@ describe("ServerExposurePage", () => {
     await waitFor(() => {
       expect(mockSetServerExposureState).toHaveBeenCalledWith("srv-123", {
         desired_state: "DISABLED",
-      });
+      }, undefined);
     });
   });
 
@@ -1219,7 +1217,7 @@ describe("ServerExposurePage", () => {
         expect(mockSetServerExposure).toHaveBeenCalledWith("srv-123", {
           method: "playit",
           desired_state: "ENABLED",
-        });
+        }, undefined);
       });
       expect(mockConfigureCredentials).not.toHaveBeenCalled();
       expect(
@@ -1285,6 +1283,7 @@ describe("ServerExposurePage", () => {
       const testBtn = await screen.findByTestId("test-reachability-btn");
       fireEvent.click(testBtn);
 
+      expect(mockGetServerExposure).toHaveBeenCalledWith("srv-123", undefined, true);
       const resultBanner = await screen.findByTestId("reachability-result");
       expect(resultBanner).toHaveTextContent("Reachable (54 ms)");
       expect(resultBanner).toHaveTextContent("Purpur 1.21.11");

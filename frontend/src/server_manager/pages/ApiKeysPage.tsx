@@ -18,13 +18,28 @@ function ApiKeyGuide() {
   const base = window.location.origin;
   return (
     <details className="rounded-xl border border-border-subtle bg-surface-card text-sm text-text-primary">
-      <summary className="cursor-pointer px-4 py-3 font-medium">How to use API keys</summary>
-      <div className="space-y-3 px-4 pb-4 text-xs leading-relaxed text-text-secondary">
-        <p>Base URL: <code className="break-all">{base}</code><br />
-          Header: <code>Authorization: Bearer &lt;API_KEY&gt;</code>
-        </p>
-        <p>Store the full key in <code>ONX_API_KEY</code> on your bot host. Set <code>SERVER_ID</code> from the list response.
-          Select each power action you need when creating the key. Use HTTPS outside localhost.</p>
+      <summary className="cursor-pointer px-4 py-3 font-medium">How to Use API Keys (Scripts &amp; Discord Bots)</summary>
+      <div className="space-y-4 px-4 pb-4 text-sm leading-relaxed">
+        <p>Send the key from your script or Discord bot. No browser cookies or CSRF tokens are needed.</p>
+        <dl className="grid gap-x-5 gap-y-1 rounded-lg bg-surface-page px-3 py-2 sm:grid-cols-[auto_1fr]">
+          <dt>Base URL</dt>
+          <dd className="break-all"><code>{base}</code></dd>
+          <dt>Header</dt>
+          <dd className="break-words"><code>Authorization: Bearer &lt;your-api-key&gt;</code></dd>
+        </dl>
+        <section className="space-y-1">
+          <h2 className="font-semibold">Choose the least access your bot needs</h2>
+          <dl className="grid gap-x-5 gap-y-2 sm:grid-cols-[auto_1fr]">
+            <dt>Status bot</dt>
+            <dd><code>server:read</code> is included with every key created here.</dd>
+            <dt>Power controls</dt>
+            <dd>Add only the actions you use: <code>server:start</code>, <code>server:stop</code> or <code>server:restart</code>.</dd>
+            <dt>Console commands</dt>
+            <dd>Commands require broader <code>server:write</code> access, not offered by this form. Keep it off status and power bots.</dd>
+          </dl>
+        </section>
+        <p>Store the key as <code>ONX_API_KEY</code> on the bot host, never in source code or Discord messages.
+          Use HTTPS outside localhost. Run List servers, then set <code>SERVER_ID</code> to the server’s ID before using a power command.</p>
         {["list", ...powerActions].map((action) => {
           const list = action === "list";
           const label = list ? "List servers" : `${action[0].toUpperCase()}${action.slice(1)} server`;
@@ -34,7 +49,7 @@ function ApiKeyGuide() {
             <div key={action} className="flex items-center gap-3 rounded-lg bg-surface-page px-3 py-2">
               <div className="min-w-0 flex-1">
                 <p className="font-medium text-text-primary">{label}</p>
-                <code className="break-all">{command}</code>
+                <code className="wrap-anywhere text-xs">{command}</code>
               </div>
               <Button type="button" icon="copy" size="xs" variant="secondary" aria-label={`Copy ${label}`}
                 onClick={() => void copy(command, "Command copied")}>Copy</Button>

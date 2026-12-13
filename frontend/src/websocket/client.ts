@@ -293,6 +293,7 @@ export class WSClient {
       this._onUnattributedRejection?.();
       return;
     }
+    if (!this.channels.has(channel)) return;
     this.channels.markRejected(channel, message.message);
     this._emitChannelState(channel, this.channels.getChannelState(channel) ?? null);
     this._scheduleChannelRetry(channel);
@@ -356,9 +357,14 @@ export class WSClient {
   }
 
   private _resubscribe(): void {
+    this._clearAllChannelRetries();
+    this.channels.resetStates();
     const channels = this.channels.snapshot();
     if (channels.length > 0) {
       this.send({ type: "subscribe", channels });
+      for (const channel of channels) {
+        this._emitChannelState(channel, this.channels.getChannelState(channel) ?? null);
+      }
     }
   }
 

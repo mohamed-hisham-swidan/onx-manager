@@ -620,8 +620,8 @@ const PATHS: Record<IconName, JSX.Element> = {
   ),
   "kill-switch": (
     <>
-      <path d="M12 2v8M7.5 5.2a9 9 0 1 0 9 0" />
-      <path d="M3 3l18 18" />
+      <path d="M12 2v9M18.4 5.6A9 9 0 0 1 21 12c0 1.3-.3 2.6-.8 3.7M5.6 5.6a9 9 0 0 0 12.8 12.8" />
+      <path d="m2 2 20 20" />
     </>
   ),
   shield: (

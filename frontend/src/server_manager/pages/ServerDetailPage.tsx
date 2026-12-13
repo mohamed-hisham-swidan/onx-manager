@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useActiveScopeRef } from "@/server_manager/hooks/useActiveScopeRef";
 import { useParams, Link } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -158,6 +159,14 @@ export function ServerDetailPage() {
 
   const [selectedTemplateId, setSelectedTemplateId] = useState("");
   const [showDestroyConfirm, setShowDestroyConfirm] = useState(false);
+  const scopeKey = JSON.stringify([serverId, activeBranch]);
+  const activeScopeRef = useActiveScopeRef(scopeKey);
+  const [templateScope, setTemplateScope] = useState(scopeKey);
+  if (templateScope !== scopeKey) {
+    setTemplateScope(scopeKey);
+    setSelectedTemplateId("");
+    setShowDestroyConfirm(false);
+  }
   const [showRuntimeInfo, setShowRuntimeInfo] = useState(false);
   const [isModpackWizardOpen, setIsModpackWizardOpen] = useState(false);
   const [changeVersionOpen, setChangeVersionOpen] = useState(false);
@@ -238,43 +247,40 @@ export function ServerDetailPage() {
     dismissedIncompleteIds,
   ]);
 
-  const invalidateBranchQueries = () => {
-    if (!serverId || !branchCtx?.branch) return;
-    queryClient.invalidateQueries({
-      queryKey: queryKeys.versioning.branchRuntime(serverId, branchCtx.branch),
-    });
-    queryClient.invalidateQueries({
-      queryKey: queryKeys.versioning.branches(serverId),
-    });
-    queryClient.invalidateQueries({
-      queryKey: queryKeys.console.history(serverId, branchCtx.branch),
-    });
+  const branchTarget = serverId && activeBranch ? { serverId, branch: activeBranch, scopeKey } : null;
+  type BranchTarget = NonNullable<typeof branchTarget>;
+  const invalidateBranchQueries = ({ serverId, branch }: BranchTarget) => {
+    queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branchRuntime(serverId, branch) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.versioning.branches(serverId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.console.history(serverId, branch) });
   };
 
   const branchStartMutation = useMutation({
-    mutationFn: () =>
-      api.startBranchRun(
-        serverId!,
-        branchCtx!.branch,
-        selectedTemplateId ? { data_template_id: selectedTemplateId } : undefined,
-      ),
-    onSuccess: () => {
-      invalidateBranchQueries();
-      toast("success", "Branch container started", `Branch "${branchCtx!.branch}" is starting.`);
+    mutationKey: ["branch-start", scopeKey],
+    mutationFn: ({ serverId, branch, template }: BranchTarget & { template: string }) =>
+      api.startBranchRun(serverId, branch, template ? { data_template_id: template } : undefined),
+    onSuccess: (_, target) => {
+      invalidateBranchQueries(target);
+      if (activeScopeRef.current !== target.scopeKey) return;
+      toast("success", "Branch container started", `Branch "${target.branch}" is starting.`);
     },
-    onError: (err) => {
+    onError: (err, target) => {
+      if (activeScopeRef.current !== target.scopeKey) return;
       toast("error", "Start failed", err instanceof Error ? err.message : "Failed to start branch container.");
     },
   });
 
   const branchDestroyMutation = useMutation({
-    mutationFn: () => api.destroyBranchRun(serverId!, branchCtx!.branch),
-    onSuccess: () => {
+    mutationKey: ["branch-destroy", scopeKey],
+    mutationFn: ({ serverId, branch }: BranchTarget) => api.destroyBranchRun(serverId, branch),
+    onSuccess: (_, target) => {
+      invalidateBranchQueries(target);
+      if (activeScopeRef.current !== target.scopeKey) return;
       setShowDestroyConfirm(false);
-      invalidateBranchQueries();
-      toast("success", "Branch container destroyed", `Container and export for "${branchCtx!.branch}" removed.`);
+      toast("success", "Branch container destroyed", `Container and export for "${target.branch}" removed.`);
     },
-    onError: (err) => {
+    onError: (err, target) => {
+      if (activeScopeRef.current !== target.scopeKey) return;
       setShowDestroyConfirm(false);
       toast("error", "Destroy failed", err instanceof Error ? err.message : "Failed to destroy branch container.");
     },
@@ -713,7 +719,7 @@ export function ServerDetailPage() {
                     type="button"
                     data-testid="branch-console-create-start-btn"
                     disabled={isBranchBusy || isServerLocked}
-                    onClick={() => branchStartMutation.mutate()}
+                    onClick={() => branchTarget && branchStartMutation.mutate({ ...branchTarget, template: selectedTemplateId })}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-accent-primary px-4 py-2 text-xs font-semibold text-accent-contrast-text hover:bg-accent-hover disabled:opacity-50 cursor-pointer shadow-xs"
                   >
                     <Icon name="play" size={14} />
@@ -781,7 +787,7 @@ export function ServerDetailPage() {
         description="This permanently removes the branch container, its exported server files, and its allocated port set. Git commits and branches are not affected."
         confirmLabel="Destroy Container"
         variant="danger"
-        onConfirm={() => branchDestroyMutation.mutate()}
+        onConfirm={() => branchTarget && branchDestroyMutation.mutate(branchTarget)}
         onCancel={() => setShowDestroyConfirm(false)}
       />
     </div>

@@ -3,6 +3,7 @@ import { renderHook, act, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { useServerExposure } from "./useServerExposure";
+import { queryKeys } from "@/services/queryClient";
 import { ApiError } from "@/services/api";
 import { toast } from "@/stores/toastStore";
 
@@ -44,6 +45,35 @@ function makeWrapper() {
 describe("useServerExposure honest error and STARTING state handling", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("keeps a delayed route update in its original server and branch cache", async () => {
+    const qc = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
+    const { result, rerender } = renderHook(
+      ({ id, branch }) => useServerExposure(id, branch, { enabled: false }),
+      { initialProps: { id: "first", branch: "dev" }, wrapper },
+    );
+    let finish!: () => void;
+    const updated = { server_id: "first", desired_state: "DISABLED", targets: [] };
+    mockApi.setServerExposureState.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { finish = resolve; });
+      return updated;
+    });
+    act(() => result.current.setExposureState({ desired_state: "DISABLED" }));
+    await waitFor(() => expect(mockApi.setServerExposureState).toHaveBeenCalled());
+    rerender({ id: "second", branch: "other" });
+    await act(async () => finish());
+    expect(qc.getQueryData(queryKeys.exposure.server("first", "dev"))).toEqual(updated);
+    expect(qc.getQueryData(queryKeys.exposure.server("second", "other"))).toBeUndefined();
+  });
+
+  it("deletes companion targets on the selected branch", async () => {
+    const { result } = renderHook(() => useServerExposure("srv", "dev/config", { enabled: false }), {
+      wrapper: makeWrapper(),
+    });
+    await act(async () => { await result.current.deleteTargetAsync("target"); });
+    expect(mockApi.deleteExposureTarget).toHaveBeenCalledWith("srv", "target", "dev/config");
   });
 
   it("surfaces 403 and 500 errors instead of masking them as DISABLED", async () => {

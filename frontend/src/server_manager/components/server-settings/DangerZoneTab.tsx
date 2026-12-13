@@ -48,7 +48,7 @@ function NetworkIsolation({ serverId }: { serverId: string }) {
             Restore managed access in Network &amp; Exposure.
           </p>
         ) : (
-          <p className="text-xs text-text-muted">Stops this server and cuts all managed public routes immediately.</p>
+          <p className="text-xs text-text-primary">Immediately stops this server and all active branches, then disconnects every tunnel and port forward managed by ONX.</p>
         )}
         {(isolate.isError || status.isError) && (
           <p role="alert" className="text-xs text-status-danger">Isolation unconfirmed. Check runtime and managed routes, then retry.</p>
@@ -58,7 +58,7 @@ function NetworkIsolation({ serverId }: { serverId: string }) {
         {isolate.isPending ? "Isolating…" : "Kill Switch"}
       </Button>
       <ConfirmDialog open={confirm} title="Isolate this server?" variant="danger"
-        description="Disconnects everyone and force stops this server and its branches. Unsaved progress may be lost. ONX will disable PlayIt, managed port forwarding and Cloudflare TCP. Manual router rules remain in place. Other servers and the panel stay online."
+        description="Players will disconnect and may lose unsaved progress. ONX will stop this server and its branches and disable PlayIt, managed port forwarding and Cloudflare TCP. Manual router rules stay in place. Other servers stay online."
         confirmLabel="Isolate Server" isPending={isolate.isPending}
         onConfirm={() => isolate.mutate()} onCancel={() => setConfirm(false)} />
     </section>

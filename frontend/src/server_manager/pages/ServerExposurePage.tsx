@@ -2,6 +2,7 @@ import { useState, useMemo, useRef, useEffect } from "react";
 import { useParams } from "react-router-dom";
 import { useServerDetail } from "@/server_manager/hooks/useServers";
 import { useServerExposure } from "@/server_manager/hooks/useServerExposure";
+import { useActiveScopeRef } from "@/server_manager/hooks/useActiveScopeRef";
 import { useServerBranchContext } from "@/server_manager/context/ServerBranchContext";
 import { useClipboard } from "@/hooks/useClipboard";
 import { ServerExposureMethodSelector } from "@/server_manager/components/ServerExposureMethodSelector";
@@ -52,6 +53,7 @@ export function ServerExposurePage() {
   const probeSeqRef = useRef(0);
 
   const scopeKey = `${serverId ?? ""}::${activeBranch ?? ""}`;
+  const activeScopeRef = useActiveScopeRef(scopeKey);
   useEffect(() => {
     probeSeqRef.current += 1;
   }, [scopeKey]);
@@ -186,6 +188,7 @@ export function ServerExposurePage() {
   }) => {
     setExposure(params, {
       onSuccess: () => {
+        if (activeScopeRef.current !== scopeKey) return;
         setIsMethodDirty(false);
       },
     });
@@ -196,6 +199,7 @@ export function ServerExposurePage() {
       { desired_state: "DISABLED" },
       {
         onSuccess: () => {
+          if (activeScopeRef.current !== scopeKey) return;
           setIsConfirmDisableOpen(false);
           setIsMethodDirty(false);
           setDraftMethod("none");

@@ -156,6 +156,25 @@ _LOADER_CATEGORY_NAMES = frozenset(
 )
 
 
+def _safe_http_url(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+        _ = parsed.port
+        hostname = parsed.hostname
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"} or not hostname:
+        return None
+    if any(ch.isspace() for ch in hostname):
+        return None
+    return cleaned
+
+
 class ModrinthProvider(PluginCatalogProvider):
     name = "modrinth"
 
@@ -329,8 +348,8 @@ class ModrinthProvider(PluginCatalogProvider):
             downloads=data.get("downloads", 0),
             follows=follows,
             icon_url=data.get("icon_url", ""),
-            wiki_url=data.get("wiki_url"),
-            source_url=data.get("source_url"),
+            wiki_url=_safe_http_url(data.get("wiki_url")),
+            source_url=_safe_http_url(data.get("source_url")),
             client_side=data.get("client_side"),
             server_side=data.get("server_side"),
         )

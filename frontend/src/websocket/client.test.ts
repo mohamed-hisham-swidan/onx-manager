@@ -329,6 +329,8 @@ describe("WSClient", () => {
     vi.useFakeTimers();
     const client = createClient({
       url: "ws://test",
+      autoReconnect: true,
+      baseDelay: 50,
       getTicket: async () => "test-token",
     });
     await connect(client);
@@ -387,6 +389,14 @@ describe("WSClient", () => {
     expect(client.channels.getChannelState("server:s01")?.status).toBe(
       ChannelStatus.REJECTED,
     );
+    mockWs.trigger("close");
+    await vi.advanceTimersByTimeAsync(50);
+    mockWs.trigger("open");
+    expect(client.channels.getChannelState("server:s01")).toMatchObject({
+      status: ChannelStatus.SUBSCRIBED, authorized: true, retryCount: 0,
+    });
+    reject();
+    expect(client.channels.getChannelState("server:s01")?.retryCount).toBe(1);
     vi.useRealTimers();
   });
 

@@ -3,6 +3,7 @@ import { render, screen, act, fireEvent, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ServerConsole } from "./ServerConsole";
+import { queryKeys } from "@/services/queryClient";
 import { notifyConsoleListeners } from "@/hooks/useWebSocket";
 import { useWSStore } from "@/stores/wsStore";
 import { useOperationStore } from "@/operations/stores/operationStore";
@@ -650,6 +651,35 @@ describe("ServerConsole Component", () => {
     expect(logContainer.className).toContain("min-h-0");
     expect(logContainer.className).toContain("overflow-y-auto");
     expect(logContainer.className).not.toContain("calc(100dvh-33rem)");
+  });
+
+  it("keeps starting server history when leaving a different stopped server", () => {
+    const qc = new QueryClient();
+    const key = queryKeys.console.history("second");
+    qc.setQueryData(key, { lines: ["existing boot output"] });
+    const view = (id: string, status: string) => (
+      <QueryClientProvider client={qc}><ServerConsole serverId={id} serverStatus={status} /></QueryClientProvider>
+    );
+    const { rerender } = render(view("first", "stopped"));
+    rerender(view("second", "starting"));
+    expect(qc.getQueryData(key)).toEqual({ lines: ["existing boot output"] });
+  });
+
+  it("does not append late command output to a different server", async () => {
+    const qc = new QueryClient();
+    let finish!: (data: { output: string }) => void;
+    mockSendServerCommand.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const view = (id: string) => (
+      <QueryClientProvider client={qc}><ServerConsole serverId={id} serverStatus="running" /></QueryClientProvider>
+    );
+    const { rerender } = render(view("first"));
+    fireEvent.change(screen.getByTestId("console-command-input"), { target: { value: "list" } });
+    fireEvent.click(screen.getByTestId("console-send-btn"));
+    await waitFor(() => expect(mockSendServerCommand).toHaveBeenCalledWith("first", { command: "list" }));
+    rerender(view("second"));
+    await act(async () => finish({ output: "first server only" }));
+    expect(queryConsoleLine("first server only")).not.toBeInTheDocument();
+    expect(queryConsoleLine("> list")).not.toBeInTheDocument();
   });
 
   it("clears stale crash lines immediately when server status transitions from crashed to starting", async () => {

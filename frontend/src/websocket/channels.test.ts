@@ -9,6 +9,19 @@ describe("ChannelManager", () => {
     expect(cm.channels).toEqual([]);
   });
 
+  it("drops rejection history on removal and clear", () => {
+    const cm = new ChannelManager();
+    cm.add("server:a");
+    cm.markRejected("server:a", "denied");
+    cm.remove("server:a");
+    expect(cm.getChannelState("server:a")).toBeUndefined();
+    cm.add("server:a");
+    expect(cm.getChannelState("server:a")).toMatchObject({ status: ChannelStatus.SUBSCRIBED, retryCount: 0 });
+    cm.markRejected("server:a", "denied");
+    cm.clear();
+    expect(cm.getAllChannelStates()).toEqual({});
+  });
+
   it("adds a channel", () => {
     const cm = new ChannelManager();
     expect(cm.add("server:s01")).toBe(true);

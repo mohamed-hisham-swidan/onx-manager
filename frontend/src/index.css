@@ -46,7 +46,7 @@
   --color-status-warning-border: var(--status-warning-border);
   --color-status-danger-bg: var(--status-danger-bg);
   --color-status-danger-border: var(--status-danger-border);
-  --color-status-danger-solid: var(--status-danger-solid);
+  --color-status-danger-solid: color-mix(in srgb, var(--status-danger-solid) 70%, var(--status-danger-solid-hover));
   --color-status-danger-solid-hover: var(--status-danger-solid-hover);
   --color-status-info-bg: var(--status-info-bg);
   --color-status-info-border: var(--status-info-border);
