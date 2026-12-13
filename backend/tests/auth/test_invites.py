@@ -11,12 +11,12 @@ from pathlib import Path
 import pytest
 from sqlalchemy import event as sa_event
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.event_bus import EventBus
 from app.core.exceptions import InvalidValueError, PermissionDenied
 from app.core.persistence.base import Base
-from app.core.persistence.db import database
+from app.core.persistence.db import create_async_engine, database
 from app.modules.auth.application.commands.accept_invite import (
     AcceptInviteCommand,
     AcceptInviteHandler,

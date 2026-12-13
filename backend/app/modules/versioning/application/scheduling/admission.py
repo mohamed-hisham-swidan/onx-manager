@@ -83,7 +83,6 @@ async def _claim_global_lock(conn: Any, holder: str = "") -> None:
     The holder heartbeat is observability only; correctness needs just the lock.
     """
     if conn.dialect.name == "sqlite":
-        await conn.exec_driver_sql("BEGIN IMMEDIATE")
         present = await conn.execute(
             select(ServerAdmissionLeaseModel.id).where(
                 ServerAdmissionLeaseModel.id == LEASE_ROW_ID
@@ -337,6 +336,7 @@ class RuntimeAdmissionScheduler:
         allow_public_test_join: bool = False,
         export_path: str | None = None,
         persist_runtime: bool = True,
+        resume: bool = False,
         now: Any = None,
     ) -> BranchAdmissionDecision:
         if os.name != "posix":
@@ -355,7 +355,8 @@ class RuntimeAdmissionScheduler:
             )
 
         from app.core.container_hardening import PIDS_LIMIT
-        from app.core.persistence.db import database
+        from app.core.persistence.db import database, write_transaction
+        from app.core.resource_budget import ResourceBudgetService
         from app.modules.server.infrastructure.models import ServerModel
         from app.modules.versioning.infrastructure.models import (
             ServerBranchModel,
@@ -376,13 +377,18 @@ class RuntimeAdmissionScheduler:
         if eng is None:
             raise RuntimeError("Database not initialized; cannot admit branch runtime")
 
-        at = now
-        if at is None:
-            at = datetime.now(UTC)
-
-        async with eng.connect() as conn:
-            await _claim_global_lock(conn, holder=f"branch-admit:{server_id}:{branch_name}")
-            try:
+        denied = (
+            BranchRuntimeActiveError,
+            BranchConcurrencyLimitError,
+            DuplicatePortSetError,
+            PortAllocationExhaustedError,
+            InsufficientResourcesError,
+            ValidationError,
+        )
+        async with ResourceBudgetService.admission_lock():
+            at = now or datetime.now(UTC)
+            async with write_transaction(eng, commit_on=denied) as conn:
+                await _claim_global_lock(conn, holder=f"branch-admit:{server_id}:{branch_name}")
                 await reap_stale_reservations(conn, at=at, stale_hours=STALE_TIMEOUT_HOURS_DEFAULT)
 
                 srv_tbl = ServerModel.__table__
@@ -544,8 +550,6 @@ class RuntimeAdmissionScheduler:
                     )
 
                 if self._headroom_probe is None:
-                    from app.core.resource_budget import ResourceBudgetService
-
                     await ResourceBudgetService.check_admission(
                         conn,
                         requested_ram_mb=mem_max,
@@ -577,16 +581,25 @@ class RuntimeAdmissionScheduler:
                                     .limit(1)
                                 )
                             ).mappings().first()
-                            await validate_port_set_atomic(
-                                p_session,
-                                port_set,
-                                exclude_branch_id=(
-                                    own_branch["id"] if own_branch is not None else None
-                                ),
-                                exclude_runtime_id=runtime_id,
-                                check_os_ports=check_os_ports,
-                            )
-                            resolved_port_set = port_set
+                            try:
+                                await validate_port_set_atomic(
+                                    p_session,
+                                    port_set,
+                                    exclude_branch_id=(
+                                        own_branch["id"] if own_branch is not None else None
+                                    ),
+                                    exclude_runtime_id=runtime_id,
+                                    check_os_ports=check_os_ports,
+                                )
+                            except DuplicatePortSetError:
+                                if not resume:
+                                    raise
+                                resolved_port_set = await allocate_port_set(
+                                    p_session,
+                                    include_query=port_set.query_port is not None,
+                                    plugin_port_names=tuple(port_set.plugin_ports),
+                                    check_os_ports=check_os_ports,
+                                )
 
                 rt_id = runtime_id or str(uuid.uuid4())
 
@@ -623,24 +636,40 @@ class RuntimeAdmissionScheduler:
                     port_set_json = (
                         resolved_port_set.to_dict() if resolved_port_set else None
                     )
-                    await conn.execute(
-                        rt_tbl.insert().values(
-                            id=rt_id,
-                            server_id=server_id,
-                            commit_id=commit_sha,
-                            materialization_id=None,
-                            provider_type="docker",
-                            port=port_val,
-                            status="starting",
-                            started_at=at,
-                            created_at=at,
-                            branch_name=branch_name,
-                            data_template_id=data_template_id,
-                            port_set_json=port_set_json,
-                            allow_public_test_join=allow_public_test_join,
-                            export_path=export_path,
+                    values = {
+                        "commit_id": commit_sha,
+                        "port": port_val,
+                        "status": "starting",
+                        "started_at": at,
+                        "port_set_json": port_set_json,
+                        "allow_public_test_join": allow_public_test_join,
+                    }
+                    if resume:
+                        updated = await conn.execute(
+                            rt_tbl.update()
+                            .where(
+                                rt_tbl.c.id == rt_id,
+                                rt_tbl.c.server_id == server_id,
+                                rt_tbl.c.branch_name == branch_name,
+                                rt_tbl.c.status == "stopped",
+                            )
+                            .values(**values, stopped_at=None)
                         )
-                    )
+                        if updated.rowcount != 1:
+                            raise NotFoundError("Stopped branch runtime no longer available")
+                    else:
+                        await conn.execute(
+                            rt_tbl.insert().values(
+                                **values,
+                                id=rt_id,
+                                server_id=server_id,
+                                provider_type="docker",
+                                created_at=at,
+                                branch_name=branch_name,
+                                data_template_id=data_template_id,
+                                export_path=export_path,
+                            )
+                        )
                     branch_tbl = ServerBranchModel.__table__
                     await conn.execute(
                         branch_tbl.update()
@@ -656,24 +685,6 @@ class RuntimeAdmissionScheduler:
                             port_set_json=port_set_json,
                         )
                     )
-
-                await conn.commit()
-            except (
-                BranchRuntimeActiveError,
-                BranchConcurrencyLimitError,
-                DuplicatePortSetError,
-                PortAllocationExhaustedError,
-                InsufficientResourcesError,
-                ValidationError,
-            ):
-                try:
-                    await conn.commit()
-                except Exception:
-                    await conn.rollback()
-                raise
-            except Exception:
-                await conn.rollback()
-                raise
 
         return BranchAdmissionDecision(
             runtime_id=rt_id,

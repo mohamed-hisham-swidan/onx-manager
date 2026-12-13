@@ -7,10 +7,10 @@ import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.persistence.base import Base
-from app.core.persistence.db import database
+from app.core.persistence.db import create_async_engine, database
 from app.modules.server.application.queries.get_runtime_diagnostics import (
     GetServerRuntimeDiagnosticsHandler,
     GetServerRuntimeDiagnosticsQuery,
@@ -25,6 +25,7 @@ from app.modules.server.domain.value_objects import (
     ServerProperties,
     ServerType,
 )
+from app.modules.server.infrastructure.models import ServerModel
 from app.modules.server.infrastructure.providers.base import (
     ServerHandle,
     ServerRuntimeStatus,
@@ -38,7 +39,7 @@ from app.modules.shared.value_objects import MinecraftVersion, ServerId
 from app.modules.versioning.infrastructure.branch_runtime_service import (
     BranchRuntimeService,
 )
-from app.modules.versioning.infrastructure.models import ServerRuntimeModel
+from app.modules.versioning.infrastructure.models import ServerCommitModel, ServerRuntimeModel
 
 CONTAINER_ID = "abcdef0123456789" + "0" * 48
 
@@ -180,6 +181,11 @@ async def test_branch_runtime_status_populates_container_fields() -> None:
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
     async with session_factory() as session:
+        session.add(ServerModel(id="srv-1", name="Runtime", minecraft_version="1.21.1"))
+        session.add(
+            ServerCommitModel(id="commit-1", server_id="srv-1", message="base", manifest_json={})
+        )
+        await session.flush()
         session.add(
             ServerRuntimeModel(
                 id="rt12345678",

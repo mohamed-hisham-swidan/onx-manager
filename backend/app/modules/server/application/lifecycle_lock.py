@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, text
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.command_bus import Command, CommandResult, Middleware
@@ -247,21 +247,19 @@ class ServerLifecycleLeaseManager:
     ) -> LeaseToken | None:
         """Atomically acquire an unheld or expired lease row for `server_id`."""
         _assert_repo_lock_order()
-        factory = self._get_session_factory()
-        now = datetime.now(UTC)
-        expires_at = now + timedelta(seconds=ttl_seconds)
+        from app.core.persistence.db import write_transaction
 
-        async with factory() as session:
-            for attempt in range(2):
-                try:
-                    conn = await session.connection()
-                    dialect_name = conn.dialect.name
+        factory = self._get_session_factory()
+        for attempt in range(2):
+            try:
+                async with write_transaction(factory.kw["bind"]) as session:
+                    now = datetime.now(UTC)
+                    expires_at = now + timedelta(seconds=ttl_seconds)
+                    dialect_name = session.dialect.name
 
                     if dialect_name == "sqlite":
                         now_param: Any = now.isoformat()
                         exp_param: Any = expires_at.isoformat()
-                        with contextlib.suppress(Exception):
-                            await conn.exec_driver_sql("BEGIN IMMEDIATE")
                         await session.execute(
                             text(
                                 "INSERT OR IGNORE INTO server_lifecycle_leases "
@@ -314,11 +312,6 @@ class ServerLifecycleLeaseManager:
 
                     expired = current_expires is None or current_expires <= now
                     if expired and current_owner and current_owner.startswith(_EFFECT_TOKEN_PREFIX):
-                        await session.rollback()
-                        if attempt == 0 and await self.reconcile_expired_effect_lease(server_id):
-                            now = datetime.now(UTC)
-                            expires_at = now + timedelta(seconds=ttl_seconds)
-                            continue
                         raise LifecycleRecoveryRequiredError(server_id)
                     is_free = current_owner is None or expired
 
@@ -341,7 +334,6 @@ class ServerLifecycleLeaseManager:
                                 "sid": server_id,
                             },
                         )
-                        await session.commit()
                         return LeaseToken(
                             server_id=server_id,
                             owner_token=token_val,
@@ -349,22 +341,17 @@ class ServerLifecycleLeaseManager:
                             reentrant=False,
                         )
 
-                    await session.rollback()
                     return None
-
-                except LifecycleRecoveryRequiredError:
-                    raise
-                except (OperationalError, DBAPIError) as exc:
-                    await session.rollback()
-                    if attempt == 0 and "no such table" in str(exc).lower():
-                        await self._ensure_table(session)
-                        continue
-                    logger.debug("try_acquire DB error for %s: %s", server_id, exc)
-                    return None
-                except Exception as exc:
-                    await session.rollback()
-                    logger.debug("try_acquire unexpected error for %s: %s", server_id, exc)
-                    return None
+            except LifecycleRecoveryRequiredError:
+                if attempt == 0 and await self.reconcile_expired_effect_lease(server_id):
+                    continue
+                raise
+            except OperationalError as exc:
+                if attempt == 0 and "no such table" in str(exc).lower():
+                    async with factory() as setup:
+                        await self._ensure_table(setup)
+                    continue
+                raise
         return None
 
     async def _renew(self, token: LeaseToken, ttl_seconds: float) -> bool:

@@ -34,7 +34,7 @@ from typing import Any
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from sqlalchemy import Engine, create_engine, delete, select, update
+from sqlalchemy import Engine, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -48,6 +48,7 @@ from app.core.exceptions import (
 )
 from app.core.host_state import HostStateLayout, validate_server_segment
 from app.core.persistence.base import Base
+from app.core.persistence.db import create_engine
 from app.modules.versioning.infrastructure.fs_atomic import atomic_write_private
 from app.modules.versioning.infrastructure.models import (
     ClassCSnapshotModel,

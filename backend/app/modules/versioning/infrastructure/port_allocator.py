@@ -138,6 +138,10 @@ def _bindings_from_mapping(data: Any) -> set[tuple[int, str]]:
     return bindings
 
 
+def _ports_from_mapping(data: Any) -> set[int]:
+    return {port for port, _ in _bindings_from_mapping(data)}
+
+
 async def _collect_reserved_bindings(
     session: Any,
     *,

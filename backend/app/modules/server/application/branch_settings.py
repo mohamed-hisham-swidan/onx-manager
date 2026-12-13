@@ -770,11 +770,15 @@ async def auto_merge_pending_settings_on_restart(
     from app.core.persistence.db import database
     from app.modules.server.infrastructure.repository import SQLServerRepository
     from app.modules.shared.value_objects import ServerId as _Sid
+    from app.modules.versioning.application.repo_lease import RepoLeaseManager
 
     eff_layout = layout or resolve_host_state_layout()
     applied: list[dict[str, Any]] = []
 
-    async with database.session_factory() as session:
+    async with (
+        RepoLeaseManager(locks_dir=eff_layout.locks).acquire(server_id, holder="settings-merge"),
+        database.session_factory() as session,
+    ):
         server = await SQLServerRepository(session).get(_Sid(server_id))
         if (
             server is None

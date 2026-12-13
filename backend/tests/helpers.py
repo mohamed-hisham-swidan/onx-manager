@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import sqlite3
 import zipfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -17,7 +18,7 @@ from alembic.config import Config
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api import deps
 from app.core.bootstrap_token import bootstrap_token_manager
@@ -30,7 +31,7 @@ from app.core.browser_authority import (
 from app.core.command_bus import CommandBus
 from app.core.event_bus import EventBus
 from app.core.persistence.base import Base
-from app.core.persistence.db import database
+from app.core.persistence.db import create_async_engine, database
 from app.core.query_bus import QueryBus
 from app.core.security import generate_api_key, hash_api_key
 from app.main import create_app
@@ -543,6 +544,17 @@ async def seed_server(
         session.add(srv)
         await session.commit()
     return srv
+
+
+def simulate_legacy_server_deletion(server_id: str) -> None:
+    """Reproduce a pre-enforcement file before the application reads it."""
+    from contextlib import closing
+
+    path = database.engine.url.database
+    assert path and Path(path).is_file() and Path(path).name.startswith("test_")
+    with closing(sqlite3.connect(path)) as legacy, legacy:
+        assert legacy.execute("DELETE FROM servers WHERE id = ?", (server_id,)).rowcount == 1
+        assert legacy.execute("PRAGMA foreign_key_check").fetchone() is not None
 
 
 async def seed_membership(

@@ -16,8 +16,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import yaml
 from httpx import AsyncClient, Response
-from sqlalchemy import create_engine
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.orm import sessionmaker
 from starlette.requests import Request
 
@@ -31,7 +30,8 @@ from app.core.exceptions import (
     SecretFileInGitForbiddenError,
 )
 from app.core.host_state import HostStateLayout, ensure_host_state_layout
-from app.core.persistence.db import database
+from app.core.persistence.base import Base
+from app.core.persistence.db import create_async_engine, create_engine, database
 from app.modules.server.infrastructure import providers as provmod
 from app.modules.server.infrastructure.models import ServerModel
 from app.modules.versioning.application.commands import merge_commits as merge_commits_mod
@@ -1151,6 +1151,7 @@ def test_dynamic_class_c_service_requires_layout() -> None:
 
 
 def test_dynamic_class_c_promotion_exemption_auto_demote_and_reset(tmp_path: Path) -> None:
+    asyncio.run(seed_server("srv1", "Dynamic", tmp_path / "server"))
     layout = _make_layout(tmp_path)
     svc = DynamicClassCService(layout, session_factory=database._session_factory)
     try:
@@ -1195,7 +1196,12 @@ def test_dynamic_class_c_standalone_sync_async_and_multidoc_ast(
 
     async def _init_mem() -> None:
         async with async_engine.begin() as conn:
-            await conn.run_sync(ServerDynamicClassCModel.__table__.create)
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(
+                ServerModel.__table__.insert().values(
+                    id="s-async", name="Async", minecraft_version="1.21.1"
+                )
+            )
 
     asyncio.run(_init_mem())
     mem_sf = async_sessionmaker(bind=async_engine, expire_on_commit=False)
@@ -1222,6 +1228,16 @@ def test_dynamic_class_c_standalone_sync_async_and_multidoc_ast(
         try:
             assert standalone._is_async is False
             assert standalone.list_paths("s-standalone") == frozenset()
+            engine = create_engine(f"sqlite:///{layout.root / 'class-c-vault.db'}")
+            try:
+                with engine.begin() as conn:
+                    conn.execute(
+                        ServerModel.__table__.insert().values(
+                            id="s-standalone", name="Standalone", minecraft_version="1.21.1"
+                        )
+                    )
+            finally:
+                engine.dispose()
             assert (
                 standalone.evaluate_file(
                     "s-standalone", "config/foo.yml", live_bytes=live, baseline_bytes=base

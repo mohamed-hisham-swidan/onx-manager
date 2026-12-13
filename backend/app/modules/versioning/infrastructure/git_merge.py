@@ -92,6 +92,7 @@ class GitMergeResult:
     base_commit_id: str | None
     changed_files: tuple[str, ...]
     warnings: tuple[str, ...] = ()
+    target_worktree: Path | None = None
 
 
 class GitMergeService:
@@ -126,7 +127,7 @@ class GitMergeService:
         """Run a Git subcommand with the service timeout and translate timeouts."""
         try:
             return subprocess.run(
-                args,
+                [args[0], *GitRunner._override_args(), *args[1:]],
                 cwd=str(cwd),
                 env=env,
                 input=input_bytes,
@@ -206,6 +207,20 @@ class GitMergeService:
             warnings=(),
         )
 
+    @staticmethod
+    def _read_tree(runner: GitRunner, sha: str) -> dict[str, tuple[str, str]]:
+        result = {}
+        listing = runner.run("ls-tree", "-r", "-z", sha, check=True)
+        for entry in listing.stdout.split("\x00"):
+            if not entry:
+                continue
+            meta, separator, path = entry.partition("\t")
+            mode, kind, oid = meta.split()
+            if not separator or kind != "blob" or mode not in {"100644", "100755"}:
+                raise ConflictError(f"Unsupported Git tree mode {mode} for {path}")
+            result[path] = (mode, oid)
+        return result
+
     def rollback_ref(
         self,
         server_id: str,
@@ -216,7 +231,10 @@ class GitMergeService:
         target_worktree: Path | None = None,
     ) -> bool:
         repo_git = self._layout.repo_dir(server_id) / "repo.git"
-        env = self._open_runner(server_id)._build_env()
+        runner = self._open_runner(server_id)
+        if target_worktree is not None:
+            self._read_tree(runner, to_sha)
+        env = runner._build_env()
         proc = self._run_git(
             [
                 self._git_executable,
@@ -236,6 +254,7 @@ class GitMergeService:
                     [self._git_executable, "reset", "--hard", to_sha],
                     cwd=Path(target_worktree),
                     env=env,
+                    check=True,
                 )
             except Exception:  # noqa: BLE001
                 return False
@@ -338,6 +357,8 @@ class GitMergeService:
             )
             return res.stdout.decode().strip()
 
+        self._read_tree(runner, target_full)
+        self._read_tree(runner, main_head)
         target_tree = _tree(target_full)
         if target_tree == _tree(main_head):
             return GitMergeResult(
@@ -622,27 +643,9 @@ class GitMergeService:
         mb = runner.run("merge-base", ours_sha, theirs_sha, check=False)
         base_sha = mb.stdout.strip() if mb.returncode == 0 else None
 
-        # read trees
-        def read_tree(sha):
-            if sha is None:
-                return {}
-            r = runner.run("ls-tree", "-r", "-z", sha, check=False)
-            result = {}
-            for entry in r.stdout.split("\x00"):
-                if not entry:
-                    continue
-                # format: <mode> SP <type> SP <oid>\t<file>
-                meta, _, path = entry.partition("\t")
-                parts = meta.split()
-                if len(parts) < 3:
-                    continue
-                mode, oid = parts[0], parts[2]
-                result[path] = (mode, oid)
-            return result
-
-        base_tree = read_tree(base_sha)
-        ours_tree = read_tree(ours_sha)
-        theirs_tree = read_tree(theirs_sha)
+        base_tree = self._read_tree(runner, base_sha) if base_sha else {}
+        ours_tree = self._read_tree(runner, ours_sha)
+        theirs_tree = self._read_tree(runner, theirs_sha)
 
         all_paths = set(base_tree) | set(ours_tree) | set(theirs_tree)
 
@@ -1048,6 +1051,7 @@ class GitMergeService:
                 parent_commit_ids=(ours_sha, theirs_sha),
                 base_commit_id=base_sha,
                 changed_files=tuple(sorted(set(changed_paths))),
+                target_worktree=target_wt,
                 warnings=tuple(warnings),
             )
         finally:

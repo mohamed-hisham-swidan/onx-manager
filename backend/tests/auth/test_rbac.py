@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from sqlalchemy import event as sa_event
 from sqlalchemy import select
 from sqlalchemy import text as sa_text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.api.deps import require_server_permission
 from app.core.browser_authority import ACCESS_COOKIE_NAME
@@ -21,7 +21,7 @@ from app.core.event_bus import EventBus
 from app.core.exceptions import ConflictError, PermissionDenied
 from app.core.local_auth import resolve_local_auto_auth
 from app.core.persistence.base import Base
-from app.core.persistence.db import database
+from app.core.persistence.db import create_async_engine, database
 from app.modules.auth.application.commands.delete_user import (
     DeleteUserCommand,
     DeleteUserHandler,
@@ -376,6 +376,7 @@ class TestServerScopedAuthorizationMatrices:
             await seed_user(uid, uid, role=role)
 
         await seed_server("srv-1", "Alpha", tmp_path / "srv-1", owner_id="u_owner")
+        await seed_user("u_other", "u_other", role=None)
         await seed_server("srv-2", "Beta", tmp_path / "srv-2", owner_id="u_other")
         await seed_membership("m_adm", "srv-1", "u_admin", "admin")
         await seed_membership("m_dev", "srv-1", "u_dev", "dev")

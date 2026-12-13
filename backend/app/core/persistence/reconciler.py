@@ -36,10 +36,11 @@ from urllib.parse import urlparse
 
 from alembic.config import Config as AlembicConfig
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, OperationalError
 
 from alembic import command
+from app.core.persistence.db import create_engine
 
 
 class ReconcileStatus(StrEnum):

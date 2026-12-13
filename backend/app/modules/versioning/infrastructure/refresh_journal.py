@@ -23,7 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn, cast
 
-from sqlalchemy import CursorResult, Engine, create_engine, delete, select, update
+from sqlalchemy import CursorResult, Engine, delete, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session, sessionmaker
@@ -39,6 +39,7 @@ from app.core.host_state import (
     resolve_host_state_layout,
     validate_server_segment,
 )
+from app.core.persistence.db import create_engine
 from app.modules.versioning.domain.runtime_liveness import RuntimeLiveness, RuntimeState
 from app.modules.versioning.infrastructure.fs_atomic import atomic_write_private
 from app.modules.versioning.infrastructure.models import RefreshJournalModel

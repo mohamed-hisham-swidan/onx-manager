@@ -3,11 +3,14 @@ from __future__ import annotations
 import asyncio
 import uuid
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.command_bus import Command, CommandHandler, CommandResult
 from app.core.event_bus import DomainEvent, EventBus
 from app.core.exceptions import BranchProtectedError, BranchRuntimeActiveError, NotFoundError
 from app.modules.server.domain.repository import ServerRepository
 from app.modules.versioning.application.git_branch_adapter import git_branch_context
+from app.modules.versioning.application.repo_lease import RepoLeaseManager
 from app.modules.versioning.domain.repository import VersioningRepository
 from app.modules.versioning.infrastructure.git_repository import MAIN_BRANCH
 
@@ -41,17 +44,23 @@ class DeleteBranchHandler(CommandHandler[DeleteBranchCommand]):
             await ensure_versioning_allowed(command.server_id, server_repo=self._server_repo)
 
         if self._server_repo is not None and self._versioning_repo is not None:
-            res = await self._execute(command, self._server_repo, self._versioning_repo, events)
+            async with RepoLeaseManager().acquire(command.server_id, holder="delete-branch"):
+                res = await self._execute(command, self._server_repo, self._versioning_repo, events)
         else:
             max_retries = 3
             for attempt in range(max_retries):
                 try:
-                    async with database.session_factory() as session:
+                    async with (
+                        RepoLeaseManager().acquire(command.server_id, holder="delete-branch"),
+                        database.session_factory() as session,
+                    ):
                         await ensure_versioning_allowed(command.server_id, session=session)
                         server_repo = self._server_repo or SQLServerRepository(session)
                         versioning_repo = self._versioning_repo or SQLVersioningRepository(session)
                         events.clear()
-                        res = await self._execute(command, server_repo, versioning_repo, events)
+                        res = await self._execute(
+                            command, server_repo, versioning_repo, events, read_session=session
+                        )
                         await session.commit()
                     break
                 except Exception as exc:
@@ -75,6 +84,8 @@ class DeleteBranchHandler(CommandHandler[DeleteBranchCommand]):
         server_repo: ServerRepository,
         versioning_repo: VersioningRepository,
         _events: list[DomainEvent] | None = None,
+        *,
+        read_session: AsyncSession | None = None,
     ) -> CommandResult:
         from app.modules.shared.value_objects import ServerId
 
@@ -88,25 +99,6 @@ class DeleteBranchHandler(CommandHandler[DeleteBranchCommand]):
 
         branch = await versioning_repo.get_branch_by_name(command.server_id, command.name)
         git_context = git_branch_context(server)
-        git_info = (
-            next(
-                (
-                    info
-                    for info in git_context.service.list_branches(
-                        command.server_id, git_context.server_root
-                    )
-                    if info.name == command.name
-                ),
-                None,
-            )
-            if git_context is not None
-            else None
-        )
-
-        if branch is None and git_info is None:
-            raise NotFoundError(
-                f"Branch '{command.name}' not found on server '{command.server_id}'"
-            )
 
         if branch is not None:
             if branch.name == MAIN_BRANCH:
@@ -142,6 +134,20 @@ class DeleteBranchHandler(CommandHandler[DeleteBranchCommand]):
                     if hasattr(active_rt.status, "value")
                     else str(active_rt.status),
                 },
+            )
+        git_info = None
+        if git_context is not None:
+            # End only the read transaction owned by this handler.
+            if read_session is not None:
+                await read_session.rollback()
+            branches = await asyncio.to_thread(
+                git_context.service.list_branches, command.server_id, git_context.server_root
+            )
+            git_info = next((info for info in branches if info.name == command.name), None)
+
+        if branch is None and git_info is None:
+            raise NotFoundError(
+                f"Branch '{command.name}' not found on server '{command.server_id}'"
             )
         if (
             git_info is not None
@@ -198,7 +204,8 @@ class DeleteBranchHandler(CommandHandler[DeleteBranchCommand]):
                 or branch is None
                 or command.name.startswith("modpack-install-")
             )
-            git_context.service.delete_branch(
+            await asyncio.to_thread(
+                git_context.service.delete_branch,
                 command.server_id,
                 git_context.server_root,
                 command.name,

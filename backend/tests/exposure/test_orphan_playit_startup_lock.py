@@ -30,10 +30,11 @@ from app.modules.exposure.infrastructure.playit_api import (
 )
 from app.modules.exposure.infrastructure.repository import SQLServerExposureRepository
 from app.modules.server.infrastructure.models import ServerModel
-from tests.helpers import seed_server
+from tests.helpers import seed_server, simulate_legacy_server_deletion
 
 
 async def _seed_exposures() -> None:
+    await seed_server("deleted-server-orphan-999", "Legacy", None, port=25566)
     async with UnitOfWork() as uow:
         await SQLServerExposureRepository(uow.session).save(
             ServerExposure(
@@ -131,6 +132,7 @@ class _ProbingApiClient:
 async def test_orphan_reconciliation_releases_db_before_network(tmp_path: Path, caplog) -> None:
     await seed_server("srv-live", "Live", tmp_path / "live", port=25565, status="running")
     await _seed_exposures()
+    simulate_legacy_server_deletion("deleted-server-orphan-999")
 
     client = _ProbingApiClient()
 

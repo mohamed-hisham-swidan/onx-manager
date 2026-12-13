@@ -2179,52 +2179,6 @@ class BranchRuntimeService:
         await self._reconcile_stale_active_runtimes(
             request.server_id, request.server_root
         )
-        if self.session_factory is not None:
-            from app.core.resource_budget import ResourceBudgetService
-
-            overrides = rt_overrides or {}
-            req_mem = (
-                request.requested_memory_mb
-                if request.requested_memory_mb is not None
-                else overrides.get("max_memory_mb")
-            )
-            req_cpu = (
-                request.requested_cpu_cores
-                if request.requested_cpu_cores is not None
-                else overrides.get("cpu_cores")
-            )
-            async with (
-                ResourceBudgetService.admission_lock(),
-                self.session_factory() as session,
-            ):
-                    srv = await session.get(ServerModel, request.server_id)
-                    srv_type = (
-                        getattr(getattr(lockfile, "loader", None), "id", None)
-                        or (getattr(srv, "server_type", None) if srv is not None else None)
-                        or request.server_type
-                    )
-                    _, resolved_mem_max, resolved_cores = (
-                        RuntimeAdmissionScheduler.resolve_branch_resources(
-                            server_type=srv_type,
-                            server_memory_max_mb=(
-                                getattr(srv, "memory_max_mb", None) if srv is not None else None
-                            ),
-                            requested_memory_mb=req_mem,
-                            server_cpu_cores=(
-                                getattr(srv, "cpu_cores", None) if srv is not None else None
-                            ),
-                            requested_cpu_cores=req_cpu,
-                        )
-                    )
-                    await ResourceBudgetService.check_admission(
-                        session,
-                        requested_ram_mb=resolved_mem_max,
-                        requested_cpu_cores=float(resolved_cores),
-                        exclude_runtime_id=runtime_id,
-                        docker_runner=self.docker_runner,
-                    )
-                    if session.info.pop("reconciled_branch_runtimes", None):
-                        await session.commit()
         port_set = request.port_set
         if port_set is None and getattr(runtime, "port_set_json", None):
             with contextlib.suppress(Exception):
@@ -2245,8 +2199,32 @@ class BranchRuntimeService:
         except Exception:
             uncommitted_changes_warning = False
 
+        overrides = rt_overrides or {}
+        decision = await self.admission_scheduler.admit_branch_runtime(
+            server_id=request.server_id,
+            branch_name=request.branch_name,
+            commit_sha=commit_sha,
+            server_type=getattr(getattr(lockfile, "loader", None), "id", None)
+            or request.server_type,
+            runtime_id=runtime_id,
+            requested_memory_mb=request.requested_memory_mb or overrides.get("max_memory_mb"),
+            requested_cpu_cores=request.requested_cpu_cores or overrides.get("cpu_cores"),
+            max_concurrent_branch_runs=request.max_concurrent_branch_runs,
+            port_set=port_set,
+            check_os_ports=request.check_os_ports,
+            data_template_id=runtime.data_template_id,
+            allow_public_test_join=request.allow_public_test_join,
+            export_path=str(export_root),
+            resume=True,
+        )
+        port_conflict = decision.port_set != port_set
+        if port_conflict:
+            release_port_set(port_set)
+            port_set = decision.port_set
+
         # Re-lock worktree while container is running.
         locked = False
+        started_container = False
         try:
             await asyncio.to_thread(
                 self.branch_service.lock_worktree,
@@ -2277,66 +2255,16 @@ class BranchRuntimeService:
 
             rcon_password = self._resolve_rcon_password(runtime) or generate_rcon_password()
 
-            # Check if the previously assigned port_set now collides with any DB,
-            # live Docker container, or host OS socket binding.
-            port_conflict = False
-            if self.session_factory is not None:
-                from app.core.exceptions import DuplicatePortSetError
-                from app.modules.versioning.infrastructure.port_allocator import (
-                    allocate_port_set,
-                    validate_port_set_atomic,
-                )
-
-                async with self.session_factory() as session:
-                    from sqlalchemy import select as _select
-
-                    own_br = (
-                        await session.execute(
-                            _select(ServerBranchModel).where(
-                                ServerBranchModel.server_id == request.server_id,
-                                ServerBranchModel.name == request.branch_name,
-                            )
-                        )
-                    ).scalars().first()
-                    try:
-                        await validate_port_set_atomic(
-                            session,
-                            port_set,
-                            exclude_branch_id=own_br.id if own_br is not None else None,
-                            exclude_runtime_id=runtime_id,
-                            check_os_ports=request.check_os_ports,
-                        )
-                    except DuplicatePortSetError:
-                        port_conflict = True
-                        release_port_set(port_set)
-                        port_set = await allocate_port_set(
-                            session,
-                            include_query=port_set.query_port is not None,
-                            plugin_port_names=tuple(port_set.plugin_ports.keys()),
-                            check_os_ports=request.check_os_ports,
-                        )
-
             # Compute effective resume specs upfront so we can detect RAM/CPU/JVM/image/
             # exposure changes that require recreating the stopped container.
             effective_mc = getattr(lockfile, "mc", None) or request.minecraft_version
             target_image = validate_docker_image(
                 request.image or resolve_docker_image(minecraft_version=effective_mc)
             )
-            overrides = rt_overrides or {}
-            eff_max_mem = (
-                request.requested_memory_mb
-                if request.requested_memory_mb is not None
-                else overrides.get("max_memory_mb")
-            )
             eff_min_mem = (
                 overrides.get("min_memory_mb")
                 if overrides.get("min_memory_mb") is not None
                 else request.requested_memory_min_mb
-            )
-            eff_cores = (
-                request.requested_cpu_cores
-                if request.requested_cpu_cores is not None
-                else overrides.get("cpu_cores")
             )
             eff_aff = (
                 overrides.get("cpu_affinity")
@@ -2353,12 +2281,12 @@ class BranchRuntimeService:
                 if isinstance(eff_jvm_str, str) and eff_jvm_str.strip()
                 else None
             )
-            memory_max_mb = int(eff_max_mem or 4096)
+            memory_max_mb = decision.memory_max_mb
             memory_min_mb = min(
-                int(eff_min_mem) if eff_min_mem is not None else 1024,
+                int(eff_min_mem) if eff_min_mem is not None else decision.memory_min_mb,
                 memory_max_mb,
             )
-            cpu_cores = int(eff_cores if eff_cores is not None else 2)
+            cpu_cores = decision.cpu_cores
 
             desired_jvm_lines = _desired_branch_jvm_lines(
                 eff_jvm_str=eff_jvm_str,
@@ -2416,12 +2344,9 @@ class BranchRuntimeService:
             # Start existing container; if absent in Docker or specs/ports changed,
             # cleanly remove the stale container and recreate with updated config.
             container_id = str(getattr(runtime, "container_id", None) or "").strip()
-            recorded_starting = False
-            started_container = False
             rc = 1
             out = ""
             if not needs_recreate:
-                recorded_starting = True
                 await self._record_starting(request.server_id, runtime_id, container_id)
                 started_container = True
                 rc, out = await self.docker_runner(["start", container_name])
@@ -2519,7 +2444,6 @@ class BranchRuntimeService:
                 if rc_c != 0:
                     raise RuntimeError(f"docker create failed: {out_c}")
                 container_id = str(out_c).strip()
-                recorded_starting = True
                 await self._record_starting(request.server_id, runtime_id, container_id)
                 started_container = True
                 rc_s, out_s = await self.docker_runner(["start", container_name])
@@ -2584,8 +2508,8 @@ class BranchRuntimeService:
                 export_path=str(export_root),
                 data_template_id=getattr(runtime, "data_template_id", None),
                 allow_public_test_join=bool(getattr(runtime, "allow_public_test_join", False)),
-                memory_max_mb=int(request.requested_memory_mb or 4096),
-                cpu_cores=int(request.requested_cpu_cores or 2),
+                memory_max_mb=memory_max_mb,
+                cpu_cores=cpu_cores,
                 uncommitted_changes_warning=uncommitted_changes_warning,
             )
         except BaseException:
@@ -2598,13 +2522,26 @@ class BranchRuntimeService:
                 except Exception:
                     if started_container:
                         stopped_ok = False
-            if recorded_starting and stopped_ok and self.session_factory is not None:
-                with contextlib.suppress(Exception):
+            if stopped_ok and self.session_factory is not None:
+                try:
+                    from sqlalchemy import update
+
                     async with self.session_factory() as session:
                         rt = await session.get(ServerRuntimeModel, runtime_id)
                         if rt is not None and rt.status == "starting":
                             rt.status = "stopped"
+                            rt.stopped_at = runtime.stopped_at
+                            await session.execute(
+                                update(ServerBranchModel)
+                                .where(
+                                    ServerBranchModel.server_id == request.server_id,
+                                    ServerBranchModel.active_runtime_id == runtime_id,
+                                )
+                                .values(runtime_status="stopped")
+                            )
                             await session.commit()
+                except Exception:
+                    logger.exception("Could not release branch admission for %s", runtime_id)
             if locked:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(

@@ -72,7 +72,7 @@ from app.modules.exposure.infrastructure.repository import (
     SQLHostAgentRepository,
     SQLServerExposureRepository,
 )
-from tests.helpers import seed_server
+from tests.helpers import seed_server, simulate_legacy_server_deletion
 
 SAFE_SENTINEL_PID = 99999
 SECRET_HEX = "a" * 64
@@ -2127,7 +2127,7 @@ class TestServerPlayitCommands:
         from app.modules.exposure.domain.aggregate import ServerExposure
         from app.modules.exposure.domain.value_objects import DesiredState, ExposureMethod
 
-        # Persist an orphaned playit-enabled exposure whose server_id does not exist in `servers`.
+        await seed_server("deleted-server-orphan-999", "Legacy", None, port=25566)
         async with UnitOfWork() as uow:
             exp = ServerExposure(
                 server_id="deleted-server-orphan-999",
@@ -2138,6 +2138,7 @@ class TestServerPlayitCommands:
             await SQLServerExposureRepository(uow.session).save(exp)
             await uow.commit()
 
+        simulate_legacy_server_deletion("deleted-server-orphan-999")
         async with UnitOfWork() as uow:
             assert await compute_desired_agent_running(uow.session) is False
 
@@ -2809,6 +2810,7 @@ class TestPlayitRecoveryClaimAndOrphans:
 
         await seed_server("srv-live", "Live", tmp_path / "live", port=25565, status="running")
 
+        await seed_server("deleted-server-orphan-999", "Legacy", None, port=25566)
         async with UnitOfWork() as uow:
             live_exp = ServerExposure(
                 server_id="srv-live",
@@ -2844,6 +2846,7 @@ class TestPlayitRecoveryClaimAndOrphans:
             )
             await SQLServerExposureRepository(uow.session).save(orphan_exp)
             await uow.commit()
+        simulate_legacy_server_deletion("deleted-server-orphan-999")
 
         deleted_ids: list[str] = []
 

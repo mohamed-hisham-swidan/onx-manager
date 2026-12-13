@@ -33,7 +33,7 @@ from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -56,7 +56,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.host_state import HostStateLayout, ensure_host_state_layout
-from app.core.persistence.db import database
+from app.core.persistence.db import create_engine, database
 from app.modules.activity.infrastructure.models import ServerActivityLogModel
 from app.modules.backup.domain.aggregate import BackupAdmissionError, VerifiedBackupReceipt
 from app.modules.server.application.commands import (

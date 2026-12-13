@@ -78,6 +78,7 @@ from tests.helpers import (
     seed_membership,
     seed_principal_api_key,
     seed_server,
+    seed_user,
 )
 
 GENERIC_STEPS = [
@@ -368,6 +369,8 @@ async def test_operation_repository_atomic_cancel_and_timeout_guards() -> None:
 
 @pytest.mark.asyncio
 async def test_operations_api_permissions() -> None:
+    await seed_user("usr-test-1", "usr-test-1", role="server_admin")
+    await seed_user("usr-viewer-1", "usr-viewer-1", role="viewer")
     app, _, _, _ = build_test_app()
     await seed_server("srv-1", "srv-1", None, minecraft_version="1.21.4")
     await seed_membership("mem-srv-1-admin", "srv-1", "usr-test-1", "server_admin")
@@ -422,6 +425,7 @@ async def test_operations_api_permissions() -> None:
 
 @pytest.mark.asyncio
 async def test_operations_api_idempotency_and_concurrency_exemption() -> None:
+    await seed_user("usr-test-1", "usr-test-1", role="server_admin")
     app, _, _, _ = build_test_app()
     await seed_server("srv-idem", "srv-idem", None, minecraft_version="1.21.4")
     await seed_membership("mem-idem", "srv-idem", "usr-test-1", "server_admin")
@@ -465,6 +469,7 @@ async def test_operations_api_idempotency_and_concurrency_exemption() -> None:
 
 @pytest.mark.asyncio
 async def test_operations_api_cancel_and_retry_flow() -> None:
+    await seed_user("usr-test-1", "usr-test-1", role="server_admin")
     app, _, _, _ = build_test_app()
     await seed_server("srv-lifecycle", "srv-lifecycle", None, minecraft_version="1.21.4")
     await seed_membership("mem-life", "srv-lifecycle", "usr-test-1", "server_admin")
@@ -515,6 +520,7 @@ async def test_operations_api_cancel_and_retry_flow() -> None:
 
 @pytest.mark.asyncio
 async def test_operations_api_stale_orphan_reaped_and_live_conflict_returns_op_id() -> None:
+    await seed_user("usr-test-1", "usr-test-1", role="server_admin")
     app, _, _, _ = build_test_app()
     await seed_server("srv-orphan-reap", "srv-orphan-reap", None, minecraft_version="1.21.4")
     await seed_membership("mem-reap", "srv-orphan-reap", "usr-test-1", "server_admin")
@@ -1003,6 +1009,8 @@ async def test_activity_subscriber_maps_domain_events_and_handles_edge_cases() -
 
 @pytest.mark.asyncio
 async def test_activity_api_auth_pagination_filters_and_not_found() -> None:
+    await seed_user("usr-owner", "usr-owner", role="viewer")
+    await seed_user("usr-viewer", "usr-viewer", role="viewer")
     app, _, _, _ = build_test_app()
     await seed_server(
         "srv-act-1",

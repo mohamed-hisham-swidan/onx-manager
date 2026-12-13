@@ -25,13 +25,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, Engine, create_engine, text
+from sqlalchemy import CursorResult, Engine, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.exceptions import ConflictError, FencingTokenMismatchError, MCSError
 from app.core.host_state import validate_server_segment
+from app.core.persistence.db import create_engine
 
 try:
     import fcntl
@@ -46,9 +47,9 @@ DEFAULT_WAIT_TIMEOUT_SECONDS: float = 30.0
 _MAX_HEARTBEAT_JOIN_SECONDS: float = 5.0
 _POLL_SECONDS: float = 0.05
 
-_HELD_REPO_LEASES: ContextVar[frozenset[str] | None] = ContextVar(
-    "_held_repo_leases", default=None
-)
+_HELD_REPO_LEASES: ContextVar[
+    dict[str, tuple[asyncio.Task[Any], RepoLeaseToken]] | None
+] = ContextVar("_held_repo_leases", default=None)
 _SYNC_HELD_REPO_LEASES = threading.local()
 
 
@@ -83,8 +84,14 @@ def _sync_held_servers() -> set[str]:
 
 def repo_lease_held_in_context() -> bool:
     """True when this async task or OS thread currently holds a repo lease."""
-    if _HELD_REPO_LEASES.get():
-        return True
+    held = _HELD_REPO_LEASES.get()
+    if held:
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        if task is not None and any(owner is task for owner, _ in held.values()):
+            return True
     return bool(getattr(_SYNC_HELD_REPO_LEASES, "servers", None))
 
 
@@ -189,7 +196,8 @@ class RepoLeaseManager:
             return self._session_factory
         from app.core.persistence.db import database
 
-        return database.session_factory
+        # Lease writes must not join the command unit of work.
+        return async_sessionmaker(database.engine, expire_on_commit=False)
 
     @staticmethod
     def _sync_dialect(factory: sessionmaker[Session]) -> str:
@@ -259,8 +267,7 @@ class RepoLeaseManager:
     def _begin_immediate_sync(session: Session, dialect: str) -> None:
         if dialect != "sqlite":
             return
-        with contextlib.suppress(Exception):
-            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
     def try_acquire_sync(
         self,
@@ -375,9 +382,8 @@ class RepoLeaseManager:
     async def _begin_immediate_async(session: AsyncSession, dialect: str) -> None:
         if dialect != "sqlite":
             return
-        with contextlib.suppress(Exception):
-            conn = await session.connection()
-            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        conn = await session.connection()
+        await conn.exec_driver_sql("BEGIN IMMEDIATE")
 
     async def try_acquire(
         self,
@@ -649,11 +655,20 @@ class RepoLeaseManager:
         ttl = self._ttl_seconds if ttl_seconds is None else ttl_seconds
         timeout = self._wait_timeout_seconds if wait_timeout is None else wait_timeout
         deadline = time.monotonic() + timeout
+        task = asyncio.current_task()
+        assert task is not None
+        held = _HELD_REPO_LEASES.get() or {}
+        existing = held.get(sid)
+        # Explicit timeouts request a distinct acquisition, including fail-fast probes.
+        if existing and existing[0] is task and wait_timeout is None:
+            if existing[1].is_lost:
+                raise RepoLeaseTimeoutError(sid)
+            yield existing[1]
+            return
         fd = await self._acquire_flock_async(sid, deadline)
         try:
             token = await self._wait_async(sid, holder, ttl, deadline)
-            held = _HELD_REPO_LEASES.get() or frozenset()
-            reset_token = _HELD_REPO_LEASES.set(held | {sid})
+            reset_token = _HELD_REPO_LEASES.set({**held, sid: (task, token)})
             stop = threading.Event()
             thread = threading.Thread(
                 target=self._heartbeat_loop,

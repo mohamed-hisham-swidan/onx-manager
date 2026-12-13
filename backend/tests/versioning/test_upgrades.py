@@ -3745,6 +3745,7 @@ class TestNbtSlpAndHealthGate:
 
     @pytest.mark.asyncio
     async def test_startup_reconciler_closes_stranded_steps_and_applying_upgrades(self) -> None:
+        await seed_server("srv-5a206ead", "Stranded", None)
         started = datetime.now(UTC) - timedelta(minutes=10)
         finished = started + timedelta(seconds=300)
 
@@ -5755,6 +5756,7 @@ class TestUpgradeOrchestration:
         server_id = "server-rcon-upgrade"
         server_root = upgrade_env.servers_root / server_id
         server_root.mkdir(parents=True)
+        await _seed_orch_server(server_id, "simple", server_root)
         (server_root / "server.jar").write_bytes(b"old-jar")
         (server_root / "server.properties").write_text(
             "server-port=25565\nenable-rcon=false\nrcon.port=25581\nrcon.password=\n",

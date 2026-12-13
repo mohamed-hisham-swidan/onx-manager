@@ -9,11 +9,9 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
-    create_async_engine,
 )
 
 import app.modules.activity.infrastructure.models  # noqa: F401
@@ -30,7 +28,7 @@ from app.core.event_bus import EventBus
 from app.core.exceptions import MCSError
 from app.core.idempotency import InMemoryIdempotencyStore
 from app.core.persistence.base import Base
-from app.core.persistence.db import database
+from app.core.persistence.db import create_async_engine, create_engine, database
 from app.core.query_bus import QueryBus
 
 

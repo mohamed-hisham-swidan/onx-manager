@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import logging
 import os
 import re
 import shutil
@@ -1122,22 +1123,22 @@ class ModpackUpgradeService:
                 plan_warnings.append(downgrade_msg)
 
         # MR-JAR-safe bytecode version scan on kept/existing JARs.
-        with contextlib.suppress(Exception):
-            from app.modules.plugin.infrastructure.jar_metadata_parser import (
-                detect_jar_required_java_version,
-            )
-            from app.modules.versioning.infrastructure.java_floor import (
-                resolve_java_floor_from_mc_version,
-            )
+        from app.modules.plugin.infrastructure.jar_metadata_parser import (
+            detect_jar_required_java_version,
+        )
+        from app.modules.versioning.infrastructure.java_floor import (
+            resolve_java_floor_from_mc_version,
+        )
 
-            target_java = resolve_java_floor_from_mc_version(target_mc)
-            lf_by_path = {f.path: f for f in current_lockfile.files}
-            srv_root_path = Path(server_root) if server_root is not None else None
-            for entry in matrix.entries:
-                if not entry.path.lower().endswith(".jar"):
-                    continue
-                if entry.action not in ("keep", "unchanged", "compatible"):
-                    continue
+        target_java = resolve_java_floor_from_mc_version(target_mc)
+        lf_by_path = {f.path: f for f in current_lockfile.files}
+        srv_root_path = Path(server_root) if server_root is not None else None
+        for entry in matrix.entries:
+            if not entry.path.lower().endswith(".jar") or entry.action_label not in (
+                "kept_current", "compatible"
+            ):
+                continue
+            try:
                 lf_entry = lf_by_path.get(entry.path)
                 req_java: int | None = None
                 if lf_entry is not None and lf_entry.sha256 and self._cas.has(lf_entry.sha256):
@@ -1165,6 +1166,10 @@ class ModpackUpgradeService:
                     )
                     if msg not in plan_warnings:
                         plan_warnings.append(msg)
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "Cannot inspect Java requirements for %s", entry.path, exc_info=True
+                )
 
         if bytecode_warnings:
             matrix_dict["bytecode_warnings"] = bytecode_warnings

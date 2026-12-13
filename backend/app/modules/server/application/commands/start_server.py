@@ -499,6 +499,9 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                 await repo.save(server)
                 for event in server.collect_events():
                     uow.add_event(event)
+                # Release SQLite's writer slot before acquiring admission_lock to
+                # preserve lock order (admission_lock -> SQLite write transaction).
+                await uow.commit()
             elif server.status in (
                 ServerStatus.PROVISIONING,
                 ServerStatus.RESTORING,

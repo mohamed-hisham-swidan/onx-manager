@@ -63,6 +63,7 @@ from app.modules.storage.encryption import build_backup_encryption
 from tests.helpers import (
     open_test_client,
     seed_api_key,
+    seed_server,
     seed_system_state,
     seed_user,
 )
@@ -1305,6 +1306,7 @@ class TestStopAllExposuresPanelOutcome:
             SQLServerExposureRepository,
         )
 
+        await seed_server("srv-stopall-fail", "Stop all", None)
         async with UnitOfWork() as uow:
             await SQLServerExposureRepository(uow.session).save(
                 ServerExposure(

@@ -26,6 +26,7 @@ from app.modules.activity.domain.repository import ActivityRepository
 from app.modules.server.domain.repository import ServerRepository
 from app.modules.versioning.application.git_branch_adapter import git_branch_context
 from app.modules.versioning.application.refresh_orchestrator import run_thread_shielded
+from app.modules.versioning.application.repo_lease import RepoLeaseManager
 from app.modules.versioning.domain.dag import check_cycle
 from app.modules.versioning.domain.entities import BranchProtectionPolicy, ServerCommit
 from app.modules.versioning.domain.events import CommitCreatedEvent, MergeCommitCreatedEvent
@@ -196,7 +197,10 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
             max_retries = 3
             for attempt in range(max_retries):
                 try:
-                    async with database.session_factory() as session:
+                    async with (
+                        RepoLeaseManager().acquire(command.server_id, holder="merge"),
+                        database.session_factory() as session,
+                    ):
                         await ensure_versioning_allowed(command.server_id, session=session)
                         server_repo = self._server_repo or SQLServerRepository(session)
                         versioning_repo = self._versioning_repo or SQLVersioningRepository(session)
@@ -247,15 +251,16 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
         # 2. Native-Git vs DB-only dispatch
         git_context = await asyncio.to_thread(git_branch_context, server)
         if git_context is not None:
-            return await self._execute_native_git(
-                command,
-                server,
-                git_context,
-                versioning_repo,
-                activity_repo,
-                events,
-                server_repo,
-            )
+            async with RepoLeaseManager().acquire(command.server_id, holder="merge"):
+                return await self._execute_native_git(
+                    command,
+                    server,
+                    git_context,
+                    versioning_repo,
+                    activity_repo,
+                    events,
+                    server_repo,
+                )
 
         # DB-only manifest merge flow (legacy)
         # 2. Verify target branch exists and is not archived
@@ -603,13 +608,28 @@ class MergeCommitsHandler(CommandHandler[MergeCommitsCommand]):
             parent_ids = list(merge_result.parent_commit_ids or ())
             if len(parent_ids) >= 2 and isinstance(merge_result.commit_id, str):
                 try:
-                    await asyncio.to_thread(
+                    rollback_wt = merge_result.target_worktree
+                    if rollback_wt is None and git_context is not None:
+                        with contextlib.suppress(Exception):
+                            branch_info = await asyncio.to_thread(
+                                git_context.service.get_branch,
+                                command.server_id,
+                                git_context.server_root,
+                                command.target_branch_name,
+                            )
+                            candidate_wt = getattr(branch_info, "worktree_path", None)
+                            if isinstance(candidate_wt, (str, Path)):
+                                rollback_wt = Path(candidate_wt)
+                    restored = await asyncio.to_thread(
                         git_merge.rollback_ref,
                         command.server_id,
                         command.target_branch_name,
                         from_sha=merge_result.commit_id,
                         to_sha=parent_ids[0],
+                        target_worktree=rollback_wt,
                     )
+                    if not restored:
+                        _logger.error("Git merge rollback failed for %s", command.server_id)
                 except Exception:  # noqa: BLE001
                     _logger.warning(
                         "Failed to roll back Git ref after DB merge projection failure",

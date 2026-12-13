@@ -166,6 +166,9 @@ async def lifespan(_app: FastAPI):
     db_status = await check_database_compatibility()
     if not db_status.ok:
         raise RuntimeError(db_status.message)
+    from app.core.persistence.db import prune_sqlite_orphans
+
+    await prune_sqlite_orphans(database.engine)
     init_jwt_from_settings(settings)
     command_bus = CommandBus()
     query_bus = QueryBus()

@@ -1300,13 +1300,14 @@ async def resolve_docker_host_rcon_port(
                     if entry.get("port") is not None:
                         reserved_ports.add(int(entry["port"]))
 
-    with contextlib.suppress(Exception):
-        from app.modules.versioning.infrastructure.port_allocator import (
-            _ports_from_mapping,
-            async_get_live_docker_published_ports,
-        )
+    from sqlalchemy.exc import SQLAlchemyError
 
-        # Cross-check live published ports on all running Docker containers
+    from app.modules.versioning.infrastructure.port_allocator import (
+        _ports_from_mapping,
+        async_get_live_docker_published_ports,
+    )
+
+    try:
         live_docker_ports = await async_get_live_docker_published_ports(
             exclude_containers={
                 f"{IDENTITY.temp_prefix_new}{sid}",
@@ -1314,7 +1315,10 @@ async def resolve_docker_host_rcon_port(
             }
         )
         reserved_ports.update(live_docker_ports)
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+        logger.warning("Cannot inspect published Docker ports for %s", sid, exc_info=True)
 
+    try:
         async with database.session_factory() as session:
             srv_rows = (await session.execute(select(ServerModel))).scalars().all()
             valid_server_ids = {r.id for r in srv_rows}
@@ -1362,6 +1366,8 @@ async def resolve_docker_host_rcon_port(
                     if getattr(run, "ephemeral_port", None) is not None:
                         reserved_ports.add(int(run.ephemeral_port))
                     reserved_ports.update(_ports_from_mapping(getattr(run, "port_set_json", None)))
+    except (SQLAlchemyError, RuntimeError, OSError, ValueError, TypeError):
+        logger.warning("Cannot inspect persisted port reservations for %s", sid, exc_info=True)
 
     return allocate_host_rcon_port(
         game_port=server.properties.port.value,

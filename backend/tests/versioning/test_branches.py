@@ -223,6 +223,7 @@ from tests.helpers import (
     seed_principal_api_key,
     seed_server,
     seed_system_state,
+    seed_user,
 )
 
 POSIX_ONLY = pytest.mark.skipif(
@@ -2237,6 +2238,7 @@ class TestModeConversionServiceAndApi:
         app, _, _, _ = build_test_app()
         sid = "srv-p72-api"
         await _seed_rich_server(sid, tmp_path / "stub-api", mode="simple", status="stopped")
+        await seed_user("usr-p72-api", "usr-p72-api", role="admin")
         await seed_membership("mem-p72", sid, "usr-p72-api", "server_admin")
 
         adv_res = ConversionResult(
@@ -3211,6 +3213,8 @@ class TestBranchVersionControlAndProtectionApi:
         await _seed_rich_server(
             sid, tmp_path / sid, mode="advanced", server_type="vanilla", minecraft_version="1.21.1"
         )
+        await seed_user("usr-test", "usr-test", role="admin")
+        await seed_user("usr-viewer", "usr-viewer", role="viewer")
         await seed_membership("mem-b-admin", sid, "usr-test", "server_admin")
         await seed_membership("mem-b-viewer", sid, "usr-viewer", "viewer")
 
@@ -3320,6 +3324,8 @@ class TestBranchVersionControlAndProtectionApi:
         await _seed_rich_server(
             sid, tmp_path / sid, mode="advanced", server_type="vanilla", minecraft_version="1.21.1"
         )
+        await seed_user("usr-test", "usr-test", role="admin")
+        await seed_user("usr-viewer", "usr-viewer", role="viewer")
         await seed_membership("mem-g-admin", sid, "usr-test", "server_admin")
         await seed_membership("mem-g-viewer", sid, "usr-viewer", "viewer")
 
@@ -4518,6 +4524,12 @@ class TestPortSetsAndAllocator:
                 )
             )
             session.add(
+                ServerCommitModel(
+                    id="c1", server_id="s-port", message="base", manifest_json={}
+                )
+            )
+            await session.flush()
+            session.add(
                 ServerRuntimeModel(
                     id="rt-port",
                     server_id="s-port",
@@ -5270,6 +5282,12 @@ class TestBranchRuntimeEngineAndLifecycle:
                 )
             )
             s.add(
+                ServerCommitModel(
+                    id="a" * 40, server_id="srv-1", message="base", manifest_json={}
+                )
+            )
+            await s.flush()
+            s.add(
                 ServerRuntimeModel(
                     id="rt-stale-zombie",
                     server_id="srv-1",
@@ -5367,6 +5385,9 @@ class TestBranchRuntimeEngineAndLifecycle:
         lockfile = _empty_lockfile()
         GitRepositoryService(layout).initialize("srv-e2e", server_root, lockfile)
 
+        await _seed_rich_server(
+            "srv-e2e", server_root, server_type="vanilla", mode="advanced", provider="docker"
+        )
         vault = ServerSecretVault(layout)
         vault.store_secret("srv-e2e", "DB_PASS", "s3cr3t")
 
@@ -5376,9 +5397,6 @@ class TestBranchRuntimeEngineAndLifecycle:
         cc = ClassCSnapshotService(layout)
         cc.create_snapshot("srv-e2e", live, snapshot_id="snap-cc")
 
-        await _seed_rich_server(
-            "srv-e2e", server_root, server_type="vanilla", mode="advanced", provider="docker"
-        )
         await CreateBranchHandler().handle(CreateBranchCommand(server_id="srv-e2e", name="feature"))
 
         class _OkRcon:
@@ -5649,6 +5667,8 @@ class TestGeneralVersioningApi:
             minecraft_version="1.21.1",
             bot_verification_settings={"bot_count": 5, "duration_minutes": 10},
         )
+        await seed_user("usr-1", "usr-1", role="admin")
+        await seed_user("usr-viewer", "usr-viewer", role="viewer")
         await seed_membership("mem-v-admin", sid, "usr-1", "server_admin")
         await seed_membership("mem-v-viewer", sid, "usr-viewer", "viewer")
 

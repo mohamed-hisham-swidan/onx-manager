@@ -84,6 +84,7 @@ from app.modules.server.infrastructure.repository import SQLServerRepository
 from app.modules.shared.value_objects import BackupJobId, MinecraftVersion, ServerId
 from app.modules.versioning.infrastructure.models import (
     ServerBranchModel,
+    ServerCommitModel,
     ServerRuntimeModel,
     ServerTestRunModel,
 )
@@ -94,7 +95,7 @@ from app.modules.versioning.infrastructure.port_allocator import (
     reclaim_dead_port_reservations,
 )
 from app.services.backup_orchestrator import BackupSaga
-from tests.helpers import open_test_client, seed_admin_header
+from tests.helpers import open_test_client, seed_admin_header, simulate_legacy_server_deletion
 
 # ---------------------------------------------------------------------------
 # Helpers & wire-level RCON server double
@@ -1841,6 +1842,15 @@ class TestPortAllocationAndRconIsolation:
                         working_directory=".",
                         startup_jar="server.jar",
                     ),
+                    ServerModel(id=orphan_sid, name="Legacy", minecraft_version="1.21.1"),
+                    ServerCommitModel(
+                        id="c1", server_id=live_sid, message="base", manifest_json={}
+                    ),
+                ]
+            )
+            await session.flush()
+            session.add_all(
+                [
                     ServerRegisteredPortModel(
                         id="reg-orphan-1",
                         server_id=orphan_sid,
@@ -1882,6 +1892,7 @@ class TestPortAllocationAndRconIsolation:
             )
             await session.commit()
 
+        simulate_legacy_server_deletion(orphan_sid)
         _ALLOCATED_PORTS.update({26100, 26101, 26102, 26103, 26104, 26105, 26110, 26111})
         try:
             async with database._session_factory() as session:

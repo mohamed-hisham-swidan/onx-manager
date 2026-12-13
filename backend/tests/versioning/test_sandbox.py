@@ -100,6 +100,7 @@ from app.modules.versioning.infrastructure.fs_atomic import (
 from app.modules.versioning.infrastructure.git_repository import GitRepositoryService
 from app.modules.versioning.infrastructure.models import (
     ServerBranchModel,
+    ServerCommitModel,
     ServerDataTemplateModel,
     ServerRuntimeModel,
 )
@@ -857,6 +858,8 @@ class TestMaterializationAndImportReviewAPI:
         server_dir = await _seed_stage_c_server(
             tmp_path, server_id=srv_id, commit_id="c-api-initial", initial_motd="InitialAPI"
         )
+        await seed_user("usr-test", "usr-test", role="server_admin")
+        await seed_user("usr-viewer", "usr-viewer", role="viewer")
         await seed_membership("mem-c-admin", srv_id, "usr-test", "server_admin")
         await seed_membership("mem-c-viewer", srv_id, "usr-viewer", "viewer")
         return srv_id, server_dir
@@ -1657,6 +1660,12 @@ class TestBranchRunsAndActivityAPI:
 
         # Active runtime mount -> 409
         async with database.session_factory() as session:
+            session.add(
+                ServerCommitModel(
+                    id="commit-mounted", server_id=_P43_SERVER_ID, message="base", manifest_json={}
+                )
+            )
+            await session.flush()
             session.add(
                 ServerRuntimeModel(
                     id="rt-mounted",

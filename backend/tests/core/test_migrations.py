@@ -17,9 +17,9 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import inspect, text
 from sqlalchemy.exc import IntegrityError, OperationalError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from alembic import command
 from app.core.command_bus import (
@@ -33,7 +33,7 @@ from app.core.config import AppSettings
 from app.core.event_bus import EventBus
 from app.core.identity import IDENTITY
 from app.core.persistence.base import BaseRepository
-from app.core.persistence.db import DatabaseEngine, database
+from app.core.persistence.db import DatabaseEngine, create_async_engine, create_engine, database
 from app.core.persistence.db_revision import (
     EXPECTED_ALEMBIC_HEAD,
     RELEASE_MINIMUM_DB_REVISION,

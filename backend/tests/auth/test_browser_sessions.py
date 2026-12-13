@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import event as sa_event
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import HTTPConnection
 
 from app.core import config as config_mod
@@ -24,7 +24,7 @@ from app.core.config import AppSettings
 from app.core.exceptions import PermissionDenied
 from app.core.local_auth import ensure_local_admin_provisioned
 from app.core.persistence.base import Base
-from app.core.persistence.db import database
+from app.core.persistence.db import create_async_engine, database
 from app.core.security import hash_password
 from app.modules.auth.infrastructure.models import AuthSessionModel, RefreshTokenModel, UserModel
 from app.modules.auth.infrastructure.sessions import (

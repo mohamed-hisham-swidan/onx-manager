@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.websockets import WebSocketDisconnect
 
 from app.core import config as config_mod
@@ -24,7 +24,7 @@ from app.core.local_capability import (
     read_local_capability,
 )
 from app.core.persistence.base import Base
-from app.core.persistence.db import database
+from app.core.persistence.db import create_async_engine, database
 from app.core.security import hash_password
 from app.core.settings_store import LiveSettings
 from app.modules.auth.infrastructure.models import RoleModel, UserModel, UserRoleModel

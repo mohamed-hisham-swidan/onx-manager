@@ -42,9 +42,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from sqlalchemy import create_engine, event, select, text, update
+from sqlalchemy import event, select, text, update
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session, sessionmaker
 
 import app.modules.versioning.application.lockfile_service as lockfile_service_mod
@@ -96,7 +96,7 @@ from app.core.host_state import (
     resolve_host_state_layout,
 )
 from app.core.persistence.base import Base
-from app.core.persistence.db import database
+from app.core.persistence.db import create_async_engine, create_engine, database
 from app.core.persistence.unit_of_work import UnitOfWork
 from app.modules.server.application.lifecycle_lock import ServerLifecycleLeaseManager
 from app.modules.server.application.read_models import is_secret_property_key
@@ -6372,6 +6372,16 @@ class TestClassCVaultAndSecrets:
         try:
             service.create_snapshot("srv-standalone", live, snapshot_id="snap-standalone")
             assert (layout.root / "class-c-vault.db").is_file()
+            engine = create_engine(f"sqlite:///{layout.root / 'class-c-vault.db'}")
+            try:
+                with engine.begin() as conn:
+                    conn.execute(
+                        ServerModel.__table__.insert().values(
+                            id="srv-standalone", name="Standalone", minecraft_version="1.21.1"
+                        )
+                    )
+            finally:
+                engine.dispose()
             assert service.repository.get_snapshot("srv-standalone", "snap-standalone") is not None
             restore = tmp_path / "standalone-restore"
             restore.mkdir()

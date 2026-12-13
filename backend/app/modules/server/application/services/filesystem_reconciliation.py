@@ -988,8 +988,15 @@ class FilesystemReconciliationService:
         logger.warning("Marked server %s (%s) as missing — directory not found", server.name, sid)
 
     async def _handle_delete(self, pa: PlanAction, result: ReconciliationResult) -> None:
+        from sqlalchemy.ext.asyncio import AsyncSession
+
         server = pa.db_server
         sid = str(server.id)
+        session = getattr(self._repo, "_session", None)
+        if isinstance(session, AsyncSession) and session.in_transaction():
+            # Flush/commit earlier plan actions before acquiring the independent
+            # lifecycle lease so SQLite does not self-deadlock on BEGIN IMMEDIATE.
+            await session.commit()
 
         lease_mgr = ServerLifecycleLeaseManager()
         try:
@@ -1057,14 +1064,27 @@ class FilesystemReconciliationService:
                         exc,
                     )
 
-                server.mark_deleted()
-                with contextlib.suppress(Exception):
+                if isinstance(session, AsyncSession):
                     from app.modules.server.application.commands.delete_server import (
                         _cleanup_server_scoped_records,
                     )
+                    from app.tasks.scheduler import get_scheduler
 
-                    await _cleanup_server_scoped_records(self._session, sid)
-                await self._repo.delete(server.id)
+                    try:
+                        retired = await _cleanup_server_scoped_records(session, sid)
+                        server.mark_deleted()
+                        await self._repo.delete(server.id)
+                        # Release SQLite's writer slot before the independent lease release.
+                        await session.commit()
+                    except Exception:
+                        await session.rollback()
+                        logger.exception("Failed to clean up vanished server %s", sid)
+                        raise
+                    if retired and (scheduler := get_scheduler()) is not None:
+                        scheduler.forget_jobs(retired)
+                else:
+                    server.mark_deleted()
+                    await self._repo.delete(server.id)
                 result.deleted.append(
                     {
                         "server_id": sid,

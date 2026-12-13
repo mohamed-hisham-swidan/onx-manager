@@ -62,10 +62,10 @@ async def _probe_runtime_version() -> str:
     import uuid
 
     import httpx
-    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
     from app.core.persistence.base import Base
-    from app.core.persistence.db import database
+    from app.core.persistence.db import create_async_engine, database
     from app.core.security import hash_api_key
     from app.main import create_app
     from app.modules.auth.infrastructure.models import ApiKeyModel, RoleModel, UserModel
@@ -105,7 +105,9 @@ async def _probe_runtime_version() -> str:
                 permissions="settings:read",
                 is_revoked=False,
             )
-            session.add_all([role, user, api_key])
+            session.add_all([role, user])
+            await session.flush()
+            session.add(api_key)
             await session.commit()
 
         app = create_app()

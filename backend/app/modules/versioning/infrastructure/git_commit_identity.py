@@ -176,10 +176,10 @@ def branch_blocks_direct_commit_sync(server_id: str, branch_name: str) -> bool:
     historical default) and allows working branches.
     """
     try:
-        from sqlalchemy import create_engine, select
+        from sqlalchemy import select
         from sqlalchemy.orm import sessionmaker
 
-        from app.core.persistence.db import database
+        from app.core.persistence.db import create_engine, database
         from app.modules.versioning.infrastructure.models import ServerBranchModel
 
         engine = getattr(database, "_engine", None)
@@ -235,10 +235,10 @@ def ensure_server_commit_sync(
     row was inserted.
     """
     try:
-        from sqlalchemy import create_engine, select
+        from sqlalchemy import select
         from sqlalchemy.orm import sessionmaker
 
-        from app.core.persistence.db import database
+        from app.core.persistence.db import create_engine, database
         from app.modules.versioning.infrastructure.models import (
             ServerBranchModel,
             ServerCommitModel,
