@@ -8,9 +8,10 @@ from typing import Any
 
 from app.core.event_bus import DomainEvent, EventBus, EventHandler
 from app.modules.versioning.domain.events import ModpackArchiveProgressEvent
+from app.websocket.authorization import ChannelAuthorizer
 from app.websocket.buffer import BufferedMessage, OfflineMessageBuffer
 from app.websocket.manager import ConnectionRegistry
-from app.websocket.serializers import MessageSerializer
+from app.websocket.serializers import MessageSerializer, WSMessage
 
 logger = logging.getLogger(__name__)
 
@@ -76,10 +77,12 @@ class EventDispatcher(EventHandler):
         registry: ConnectionRegistry,
         buffer: OfflineMessageBuffer,
         event_bus: EventBus,
+        authorizer: ChannelAuthorizer,
     ) -> None:
         self._registry = registry
         self._buffer = buffer
         self._event_bus = event_bus
+        self._authorizer = authorizer
         self._subscriptions: list[Any] = []
 
     async def start(self, event_types: list[str] | None = None) -> None:
@@ -97,18 +100,42 @@ class EventDispatcher(EventHandler):
     async def handle(self, event: DomainEvent) -> None:
         channels = self._resolve_channels(event)
         message = MessageSerializer.event_to_message(event)
-        serialized = message.to_json()
+        payload = message.data["event"]
+        payload.pop("storage_path", None)
+        if payload.get("event_type") in {"OperationStepEvent", "OperationLogEvent"}:
+            from app.core.persistence.db import database
+            from app.modules.operations.infrastructure.models import OperationModel
 
-        await self._registry.broadcast_channels(channels, serialized)
+            async with database.session_factory() as db:
+                row = await db.get(OperationModel, payload["operation_id"])
+                if row is None:
+                    return
+                payload["type"] = str(row.type)
+                payload["server_id"] = row.target_id if row.target_type == "server" else None
+        frames: dict[bool, bytes] = {}
+
+        def frame_for(user_id: str) -> bytes | None:
+            visible = self._authorizer.filter_event(user_id, payload)
+            if visible is None:
+                return None
+            full = visible is payload
+            if full not in frames:
+                frames[full] = WSMessage("event", {"event": visible}).to_json()
+            return frames[full]
+
+        await self._registry.broadcast_channels(channels, frame_for)
         if isinstance(event, ModpackArchiveProgressEvent):
             return  # Progress snapshots are superseded by the next sample.
 
         user_ids_from_disconnected = await self._find_disconnected_user_ids(channels)
         for user_id in user_ids_from_disconnected:
+            visible = self._authorizer.filter_event(user_id, payload)
+            if visible is None:
+                continue
             self._buffer.add(
                 user_id,
                 BufferedMessage(
-                    data=message.to_dict(),
+                    data={"type": "event", "event": visible},
                     timestamp=event.timestamp,
                     channels=list(channels),
                 ),

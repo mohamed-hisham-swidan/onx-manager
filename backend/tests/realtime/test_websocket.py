@@ -1045,7 +1045,7 @@ async def test_offline_buffer_preserves_bindings_fills_on_disconnect_and_drains_
     auth = WSAuthenticator()
     authz = ChannelAuthorizer()
     buf = OfflineMessageBuffer()
-    disp = EventDispatcher(reg, buf, eb)
+    disp = EventDispatcher(reg, buf, eb, authz)
     handler = WSConnectionHandler(reg, auth, authz, buf, WSRateLimiter())
     await disp.start(event_types=["ServerStartedEvent"])
 
@@ -1055,7 +1055,10 @@ async def test_offline_buffer_preserves_bindings_fills_on_disconnect_and_drains_
         await reg.link_user("alice", "c1")
         await reg.subscribe("c1", "server:*")
         await reg.bind_user_channel("alice", "server:*")
-        authz.set_permissions("alice", {"server:read"})
+        authz.set_user_context(
+            "alice",
+            {"user_id": "alice", "permissions": ["admin:full"], "is_active": True},
+        )
 
         # Disconnect preserves user channel bindings while clearing active connections
         await reg.deregister("c1")
@@ -1166,7 +1169,12 @@ async def test_ws_services_lifecycle_subscriptions_and_batcher_interval() -> Non
 async def test_event_dispatcher_channel_resolution_delivery_and_privacy_allowlist() -> None:
     eb = EventBus()
     reg = ConnectionRegistry()
-    disp = EventDispatcher(reg, OfflineMessageBuffer(), eb)
+    authz = ChannelAuthorizer()
+    authz.set_user_context(
+        "admin_user",
+        {"user_id": "admin_user", "permissions": ["admin:full"], "is_active": True},
+    )
+    disp = EventDispatcher(reg, OfflineMessageBuffer(), eb, authz)
 
     # Privacy & duplicate-metrics guard on allowlist
     for excluded in (
@@ -1197,6 +1205,7 @@ async def test_event_dispatcher_channel_resolution_delivery_and_privacy_allowlis
     # Delivery vs exclusion
     ws = _FakeWS()
     await reg.register("c1", ws)
+    await reg.link_user("admin_user", "c1")
     await reg.subscribe("c1", "server:*")
     await disp.start(event_types=WS_DISPATCH_ALLOWLIST)
     try:

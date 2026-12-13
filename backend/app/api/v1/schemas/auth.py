@@ -62,7 +62,7 @@ class RevokeOtherSessionsResponse(BaseResponse):
 
 class ApiKeyCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
-    permissions: list[str] = Field(default_factory=list)
+    permissions: list[str] = Field(min_length=1)
     expires_at: datetime | None = None
 
 

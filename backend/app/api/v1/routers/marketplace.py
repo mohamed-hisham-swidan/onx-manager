@@ -17,6 +17,7 @@ from app.core.exceptions import (
     RateLimitExceeded,
     ValidationError,
 )
+from app.core.upstream import upstream_segment
 from app.modules.plugin.infrastructure.providers import build_plugin_catalog_provider
 from app.modules.plugin.infrastructure.providers.base import PluginVersionInfo
 
@@ -84,6 +85,7 @@ async def get_marketplace_project(
     project_id: str,
     _current_user: dict = _marketplace_access,
 ) -> PluginProjectResponse:
+    upstream_segment(project_id)
     provider = build_plugin_catalog_provider()
     try:
         project = await provider.get_project(project_id)
@@ -118,6 +120,7 @@ async def get_marketplace_project_versions(
     offset: int = Query(default=0, ge=0),
     _current_user: dict = _marketplace_access,
 ) -> PluginVersionsResponse:
+    upstream_segment(project_id)
     provider = build_plugin_catalog_provider()
     try:
         page = await provider.get_project_versions(project_id, limit=limit, offset=offset)

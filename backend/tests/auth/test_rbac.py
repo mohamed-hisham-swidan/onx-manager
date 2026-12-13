@@ -396,11 +396,11 @@ class TestServerScopedAuthorizationMatrices:
             )
             await sess.commit()
 
-        owner_h = await seed_api_key("u_owner", [])
+        owner_h = await seed_api_key("u_owner", ["server:write"])
         admin_h = await seed_api_key("u_admin", ["admin:full"])
-        dev_h = await seed_api_key("u_dev", [])
-        viewer_h = await seed_api_key("u_viewer", [])
-        outsider_h = await seed_api_key("u_outsider", [])
+        dev_h = await seed_api_key("u_dev", ["server:write"])
+        viewer_h = await seed_api_key("u_viewer", ["server:read"])
+        outsider_h = await seed_api_key("u_outsider", ["server:read"])
 
         async with open_test_client() as client:
             # Power: owner/dev allowed on own server, denied on foreign; viewer/outsider 403
@@ -530,7 +530,7 @@ class TestServerScopedAuthorizationMatrices:
         read_h = await seed_api_key("u_no_acc", ["server:read"])
         mgr_b_h = await seed_api_key("u_mgr_b", ["plugin:manage"])
         own_a_h = await seed_api_key("u_own_a", ["plugin:manage"])
-        rt_view_h = await seed_api_key("u_rt_view", [])
+        rt_view_h = await seed_api_key("u_rt_view", ["server:read"])
         admin_h = await seed_admin_header()
 
         async with open_test_client() as client:

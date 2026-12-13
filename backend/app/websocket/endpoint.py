@@ -130,7 +130,8 @@ async def start_websocket_services() -> None:
     _event_bus.subscribe("MetricCollectedEvent", _bridge)
     await _batcher.start()
     # Decision 1: instantiate and start EventDispatcher with the 31-type allowlist.
-    _dispatcher = EventDispatcher(_registry, _buffer, _event_bus)
+    assert _authorizer is not None
+    _dispatcher = EventDispatcher(_registry, _buffer, _event_bus, _authorizer)
     await _dispatcher.start(event_types=WS_DISPATCH_ALLOWLIST)
     if _console_stream_manager is not None:
         await _console_stream_manager.start()

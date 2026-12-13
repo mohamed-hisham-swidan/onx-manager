@@ -85,6 +85,7 @@ from app.core.host_state import (
 )
 from app.core.persistence.db import database
 from app.core.settings_store import effective_startup_timeout
+from app.core.upstream import upstream_segment
 from app.modules.operations.application.services.operation_service import (
     OperationService,
     get_operation_service,
@@ -954,8 +955,9 @@ def build_p55_upgrade_health_gate(
                 host_rcon_port,
                 inspect_info=inspect_info,
             )
-            self._client = AsyncRCONClient(rcon_host, rcon_port, pwd)
-            await self._client.connect()
+            client = AsyncRCONClient(rcon_host, rcon_port, pwd)
+            await client.connect()
+            self._client = client
 
         async def send_command(self, command: str) -> str:
             if self._client is None:
@@ -3159,8 +3161,13 @@ async def inspect_modpack(
     branch: Annotated[str | None, Form()] = None,
     inspection_id: Annotated[uuid.UUID | None, Form()] = None,
 ) -> ModpackInspectResponse:
-    clean_modrinth_version_id = (modrinth_version_id or "").strip() or None
-    clean_modrinth_project_id = (modrinth_project_id or "").strip() or None
+    upstream_segment(project_id)
+    clean_modrinth_version_id = (
+        upstream_segment(modrinth_version_id) if modrinth_version_id is not None else None
+    )
+    clean_modrinth_project_id = (
+        upstream_segment(modrinth_project_id) if modrinth_project_id is not None else None
+    )
     has_file = file is not None
     has_modrinth = clean_modrinth_version_id is not None
     if has_file == has_modrinth:
@@ -4187,6 +4194,8 @@ async def resolve_upgrade_manual_upload(
     if row is None or str(row.server_id) != server_id:
         raise NotFoundError(f"Server upgrade '{upgrade_id}' not found")
 
+    if row.status not in {"awaiting_manual_uploads", "blocked", "planned"}:
+        raise ConflictError("Upgrade does not accept manual uploads in its current state")
     chunks: list[bytes] = []
     total = 0
     while chunk := await file.read(_UPLOAD_CHUNK_BYTES):

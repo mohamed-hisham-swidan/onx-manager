@@ -215,11 +215,11 @@ route_permissions:
 
   # files — server-scoped file management
   "GET /api/v1/servers/{server_id}/files": {permission: "server.{id}.files.read", status: enforced}
-  "GET /api/v1/servers/{server_id}/files/content": {permission: "server.{id}.files.read", status: enforced, note: "server.properties read denied for all (holds rcon.password); scope=logs uses files.logs"}
+  "GET /api/v1/servers/{server_id}/files/content": {permission: "server.{id}.files.read", status: enforced, note: "server.properties read redacts rcon.password; scope=logs uses files.logs"}
   "PUT /api/v1/servers/{server_id}/files/content": {permission: "server.{id}.files", status: enforced, note: "server.properties write allowed (accepted boundary: files role == full server file management)"}
   "DELETE /api/v1/servers/{server_id}/files": {permission: "server.{id}.files", status: enforced}
   "POST /api/v1/servers/{server_id}/files/upload": {permission: "server.{id}.files", status: enforced}
-  "GET /api/v1/servers/{server_id}/files/download": {permission: "server.{id}.files.read", status: enforced, note: "server.properties download denied for all (holds rcon.password); scope=logs uses files.logs"}
+  "GET /api/v1/servers/{server_id}/files/download": {permission: "server.{id}.files.read", status: enforced, note: "server.properties download redacts rcon.password; scope=logs uses files.logs"}
 
   "POST /api/v1/servers/{server_id}/files/mkdir": {permission: "server.{id}.files", status: enforced}
   "POST /api/v1/servers/{server_id}/files/resolve-addon-config": {permission: "server.{id}.files.read", status: enforced, note: "smart plugin/mod config lookup; imports generated Class-B files into a writable branch worktree only when the caller holds files write permission"}

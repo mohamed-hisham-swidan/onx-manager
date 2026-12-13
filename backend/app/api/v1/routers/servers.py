@@ -91,7 +91,7 @@ def _require_server_key_action(
     user: dict, action: Literal["read", "start", "stop", "restart"]
 ) -> None:
     """Narrow fleet listing and shared RBAC power permission to the issued key action."""
-    if user.get("auth_type") != "api_key" or not user.get("api_key_had_explicit_scope"):
+    if user.get("auth_type") != "api_key":
         return
     allowed = {
         "global:*", "global.*", "admin:full", "server:*", "global.servers.manage",

@@ -15,7 +15,7 @@ from app.core.auth_utils import _resolve_api_key, resolve_bearer_token
 from app.core.command_bus import CommandBus, CommandResult
 from app.core.exceptions import AuthenticationError, MCSError, PermissionDenied
 from app.core.persistence.db import database
-from app.core.security import generate_api_key, hash_api_key, verify_api_key
+from app.core.security import generate_api_key, hash_api_key, hash_password, verify_api_key
 from app.modules.auth.domain.aggregate import ApiKey
 from app.modules.auth.domain.events import ApiKeyRevokedEvent
 from app.modules.auth.infrastructure.models import ApiKeyModel
@@ -135,7 +135,9 @@ async def test_sqlite_naive_api_key_expiry_handling() -> None:
 @pytest.mark.asyncio
 async def test_owner_api_key_without_global_wildcard_cannot_grant_owner_or_act_as_owner() -> None:
     await seed_system_state(initialized=True, access_mode="GLOBAL")
-    await seed_user("u-own-cap", "owncap", role="owner")
+    await seed_user(
+        "u-own-cap", "owncap", role="owner", password_hash=hash_password("OwnCapPass123!")
+    )
     restricted_owner_key = await seed_api_key("u-own-cap", ["admin:full", "user:write"])
 
     app, _, _, _ = build_test_app()
@@ -160,14 +162,24 @@ async def test_owner_api_key_without_global_wildcard_cannot_grant_owner_or_act_a
             )
         ).status_code == 403
 
-        # Can still mint admin-level keys within its own scope
+        # API keys can never mint keys: 403 and no key material is returned.
         mint_admin = await client.post(
             "/api/v1/auth/api-keys",
             headers=restricted_owner_key,
             json={"name": "scoped-ok", "permissions": ["server:read"]},
         )
-        assert mint_admin.status_code == 201
-        assert mint_admin.json()["key"].startswith("onx_")
+        assert mint_admin.status_code == 403
+        assert "key" not in mint_admin.json()
+        assert "onx_" not in mint_admin.text
+
+        # The same account through an interactive session can mint within scope.
+        await login_browser_client(client, username="owncap", password="OwnCapPass123!")
+        session_mint = await client.post(
+            "/api/v1/auth/api-keys",
+            json={"name": "scoped-ok", "permissions": ["server:read"]},
+        )
+        assert session_mint.status_code == 201
+        assert session_mint.json()["key"].startswith("onx_")
 
 
 @pytest.mark.asyncio
@@ -243,9 +255,11 @@ async def test_scoped_api_key_cannot_bypass_scope_via_server_ownership() -> None
     assert database._session_factory is not None
     async with database._session_factory() as session:
         check_console = require_server_permission("server.{id}.console")
-        assert (await check_console(request=req, db=session, current_user=unscoped))[
-            "user_id"
-        ] == "u-own"
+        # Legacy empty-permission keys are denied outright; ownership no longer
+        # bypasses the explicit API-key scope check.
+        with pytest.raises(PermissionDenied) as exc_unscoped:
+            await check_console(request=req, db=session, current_user=unscoped)
+        assert exc_unscoped.value.http_status == 403
 
         with pytest.raises(PermissionDenied) as exc_console:
             await check_console(request=req, db=session, current_user=read_only)

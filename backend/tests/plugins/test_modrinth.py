@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import socket
 import sys
 import zipfile
 from pathlib import Path
@@ -69,6 +70,25 @@ from app.modules.versioning.infrastructure.download_allowlist import (
 from tests.helpers import build_test_app
 
 CDN = "https://cdn.modrinth.com/data/abc/versions/1/file.jar"
+_PUBLIC_IP = "93.184.216.34"
+
+
+def _install_public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin every host to one deterministic public IP for hermetic downloads."""
+
+    def fake_getaddrinfo(host: object, port: object = 443, *args: object, **_kwargs: object):
+        _ = host, args
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (_PUBLIC_IP, int(port or 443)))]  # type: ignore[arg-type]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+
+def _pinned(url: str) -> str:
+    return url.replace("cdn.modrinth.com", _PUBLIC_IP).replace(
+        "github.com", _PUBLIC_IP
+    ).replace("release-assets.githubusercontent.com", _PUBLIC_IP).replace(
+        "objects.githubusercontent.com", _PUBLIC_IP
+    )
 
 
 def _sha1(data: bytes) -> str:
@@ -116,10 +136,29 @@ class _FakeResponse:
 class _FakeSession:
     def __init__(self, responses: list[_FakeResponse]) -> None:
         self._responses = list(responses)
-        self.calls: list[tuple[str, bool]] = []
+        self.calls: list[tuple[str, dict[str, object]]] = []
 
-    def get(self, url: str, *, allow_redirects: bool = True) -> _FakeResponse:
-        self.calls.append((url, allow_redirects))
+    def get(
+        self,
+        url: str,
+        *,
+        allow_redirects: bool = True,
+        headers: dict[str, str] | None = None,
+        server_hostname: str | None = None,
+        timeout: object = None,
+        **_kwargs: object,
+    ) -> _FakeResponse:
+        self.calls.append(
+            (
+                url,
+                {
+                    "allow_redirects": allow_redirects,
+                    "headers": headers,
+                    "server_hostname": server_hostname,
+                    "timeout": timeout,
+                },
+            )
+        )
         return self._responses.pop(0)
 
 
@@ -782,7 +821,8 @@ class TestDownloadAllowList:
         )
         assert validated.host == host
 
-    def test_extra_allowed_hosts_and_normalization(self) -> None:
+    def test_extra_allowed_hosts_and_normalization(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_public_dns(monkeypatch)
         assert normalize_allowed_host("CDN.Modrinth.COM.") == "cdn.modrinth.com"
         with pytest.raises(UntrustedDownloadHostError):
             normalize_allowed_host("*.modrinth.com")
@@ -810,6 +850,7 @@ class TestDownloadAllowList:
     async def test_verified_download_to_cas_redirects_and_integrity_checks(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        _install_public_dns(monkeypatch)
         cas = ArtifactCas(tmp_path / "cas")
         body = b"verified-content"
         session = _FakeSession([_FakeResponse(200, body=body)])
@@ -823,7 +864,10 @@ class TestDownloadAllowList:
             client=session,
         )
         assert res.size == len(body) and cas.has(_sha256(body))
-        assert session.calls == [(CDN, False)]
+        assert session.calls[0][0] == _pinned(CDN)
+        assert session.calls[0][1]["headers"] == {"Host": "cdn.modrinth.com"}
+        assert session.calls[0][1]["server_hostname"] == "cdn.modrinth.com"
+        assert session.calls[0][1]["allow_redirects"] is False
 
         # Validated GitHub release redirect
         gh_body = b"github-asset"
@@ -906,6 +950,7 @@ class TestDownloadAllowList:
     async def test_stalled_stream_retries_across_mirrors_and_surfaces_exhaustion(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        _install_public_dns(monkeypatch)
         secondary = f"{CDN}?mirror=secondary"
         final = f"{CDN}?mirror=final"
         body = b"complete verified file"
@@ -952,7 +997,9 @@ class TestDownloadAllowList:
             )
         assert result.final_url == secondary
         assert cas.has(_sha256(body))
-        assert [url for url, _ in session.calls] == [CDN, secondary, final, CDN, secondary]
+        assert [url for url, _ in session.calls] == [
+            _pinned(u) for u in (CDN, secondary, final, CDN, secondary)
+        ]
         assert delays == [0.5]
 
         delays.clear()
@@ -964,7 +1011,7 @@ class TestDownloadAllowList:
                 await download_verified_to_cas(
                     CDN, cas, fallback_urls=[secondary], client=exhausted,
                 )
-        assert [url for url, _ in exhausted.calls] == [CDN, secondary] * 3
+        assert [url for url, _ in exhausted.calls] == [_pinned(u) for u in [CDN, secondary] * 3]
         assert delays == [0.5, 1.0]
         assert not list((cas.root / ".tmp").glob("*.part"))
 
@@ -972,6 +1019,8 @@ class TestDownloadAllowList:
     async def test_continuously_readable_stream_still_has_a_file_deadline(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        _install_public_dns(monkeypatch)
+
         class TrickleContent(_FakeContent):
             async def read(self, _size: int = -1) -> bytes:
                 await asyncio.sleep(0.001)
@@ -998,8 +1047,14 @@ class TestDownloadAllowList:
     )
     @pytest.mark.skipif(sys.platform == "win32", reason="ArtifactCas requires POSIX")
     async def test_file_deadline_uses_manifest_or_response_size(
-        self, tmp_path: Path, expected_size: int | None, content_length: int | None, seconds: int
+        self,
+        tmp_path: Path,
+        expected_size: int | None,
+        content_length: int | None,
+        seconds: int,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        _install_public_dns(monkeypatch)
         deadlines: list[asyncio.Timeout] = []
         observed: list[float] = []
         real_timeout_at = asyncio.timeout_at
@@ -1034,6 +1089,8 @@ class TestDownloadAllowList:
     async def test_modpack_archive_total_deadline_does_not_relax_stall_protection(
         self, tmp_path: Path, expires: str | None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        _install_public_dns(monkeypatch)
+
         class Chunks(_FakeContent):
             async def read(self, _size: int = -1) -> bytes:
                 await asyncio.sleep(0)
@@ -1070,11 +1127,20 @@ class TestDownloadAllowList:
                     with pytest.raises(DownloadError, match="connection timed out or stalled"):
                         await download_modrinth_archive(CDN, destination, **args)
 
-            timeout = get.call_args.kwargs["timeout"]
-            assert timeout.connect == timeout.sock_connect == 15
-            assert timeout.sock_read == 30 and timeout.total is None
+            if get.call_args is not None:
+                assert get.call_args.args[0] == _pinned(CDN)
+                assert get.call_args.kwargs["headers"] == {"Host": "cdn.modrinth.com"}
+                assert get.call_args.kwargs["server_hostname"] == "cdn.modrinth.com"
+                timeout = get.call_args.kwargs["timeout"]
+                assert timeout.connect == timeout.sock_connect == 15
+                assert timeout.sock_read == 30 and timeout.total is None
+            else:
+                # The zero total budget expires during DNS resolution, before
+                # any transport call is made.
+                assert expires == "total"
 
-    async def test_download_verified_bytes_variant(self) -> None:
+    async def test_download_verified_bytes_variant(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_public_dns(monkeypatch)
         body = b"bytes"
         data, result = await download_verified_bytes(
             CDN, expected_sha256=_sha256(body), client=_FakeSession([_FakeResponse(200, body=body)])

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.deps import (
     get_command_bus,
@@ -15,7 +15,9 @@ from app.api.v1.schemas.user import (
     UserResponse,
 )
 from app.core.authorization import is_admin_or_owner_context, is_owner_context
+from app.core.browser_authority import validate_browser_mutation_csrf
 from app.core.command_bus import CommandBus
+from app.core.local_capability import parse_local_capability_header, verify_local_capability
 from app.core.query_bus import QueryBus
 from app.modules.auth.application.commands.admin_create_user import AdminCreateUserCommand
 from app.modules.auth.application.commands.create_user import CreateUserCommand
@@ -31,8 +33,8 @@ router = APIRouter(prefix="/api/v1/users", tags=["users"])
 
 @router.get("", response_model=list[UserResponse])
 async def list_users(
-    _current_user: dict = Depends(require_admin_or_owner("user:read")),
-    query_bus: QueryBus = Depends(get_query_bus),
+    _current_user: dict = Depends(require_admin_or_owner("user:read")),  # noqa: B008
+    query_bus: QueryBus = Depends(get_query_bus),  # noqa: B008
 ) -> list[UserResponse]:
     users = await query_bus.ask(ListUsersQuery())
     return [UserResponse(**u) for u in users]
@@ -41,9 +43,12 @@ async def list_users(
 @router.post("", response_model=UserResponse, status_code=201)
 async def create_user(
     body: CreateUserRequest,
-    command_bus: CommandBus = Depends(get_command_bus),
-    query_bus: QueryBus = Depends(get_query_bus),
+    request: Request,
+    command_bus: CommandBus = Depends(get_command_bus),  # noqa: B008
+    query_bus: QueryBus = Depends(get_query_bus),  # noqa: B008
 ) -> UserResponse:
+    if any(h in request.headers for h in ("origin", "cookie", "sec-fetch-site")):
+        validate_browser_mutation_csrf(request)
     status_data = await query_bus.ask(GetSystemStatusQuery())
     if not status_data.get("initialized"):
         raise HTTPException(
@@ -58,6 +63,11 @@ async def create_user(
                 "Use an invitation token to register."
             ),
         )
+
+    if status_data.get("require_local_capability"):
+        _, capability = parse_local_capability_header(request)
+        if not capability or not verify_local_capability(capability):
+            raise HTTPException(status_code=403, detail="Local capability required")
 
     result = await command_bus.send(
         CreateUserCommand(
@@ -74,8 +84,8 @@ async def create_user(
 @router.post("/manage", response_model=UserResponse, status_code=201)
 async def admin_create_user(
     body: AdminCreateUserRequest,
-    current_user: dict = Depends(require_admin_or_owner("user:write")),
-    command_bus: CommandBus = Depends(get_command_bus),
+    current_user: dict = Depends(require_admin_or_owner("user:write")),  # noqa: B008
+    command_bus: CommandBus = Depends(get_command_bus),  # noqa: B008
 ) -> UserResponse:
     requester_roles = (
         ["owner"] if is_owner_context(current_user) else list(current_user.get("roles", []))
@@ -93,6 +103,9 @@ async def admin_create_user(
             is_active=body.is_active,
             requester_id=current_user.get("user_id"),
             requester_roles=requester_roles,
+            caller_auth_type=current_user.get("auth_type"),
+            caller_permissions=list(current_user.get("permissions", [])),
+            caller_is_owner=is_owner_context(current_user),
         )
     )
     data = check_command_result(result)
@@ -103,8 +116,8 @@ async def admin_create_user(
 async def update_user_access(
     user_id: str,
     body: UpdateUserAccessRequest,
-    current_user: dict = Depends(require_admin_or_owner("user:write")),
-    command_bus: CommandBus = Depends(get_command_bus),
+    current_user: dict = Depends(require_admin_or_owner("user:write")),  # noqa: B008
+    command_bus: CommandBus = Depends(get_command_bus),  # noqa: B008
 ) -> UserResponse:
     requester_roles = (
         ["owner"] if is_owner_context(current_user) else list(current_user.get("roles", []))
@@ -119,6 +132,9 @@ async def update_user_access(
             is_active=body.is_active,
             requester_id=current_user.get("user_id"),
             requester_roles=requester_roles,
+            caller_auth_type=current_user.get("auth_type"),
+            caller_permissions=list(current_user.get("permissions", [])),
+            caller_is_owner=is_owner_context(current_user),
         )
     )
     data = check_command_result(result)
@@ -128,8 +144,8 @@ async def update_user_access(
 @router.get("/{user_id}", response_model=UserResponse)
 async def get_user(
     user_id: str,
-    current_user: dict = Depends(get_current_user),
-    query_bus: QueryBus = Depends(get_query_bus),
+    current_user: dict = Depends(get_current_user),  # noqa: B008
+    query_bus: QueryBus = Depends(get_query_bus),  # noqa: B008
 ) -> UserResponse:
     if (
         not is_admin_or_owner_context(current_user)
@@ -146,8 +162,8 @@ async def get_user(
 async def update_user(
     user_id: str,
     body: UpdateUserRequest,
-    current_user: dict = Depends(require_admin_or_owner("user:write")),
-    command_bus: CommandBus = Depends(get_command_bus),
+    current_user: dict = Depends(require_admin_or_owner("user:write")),  # noqa: B008
+    command_bus: CommandBus = Depends(get_command_bus),  # noqa: B008
 ) -> UserResponse:
     result = await command_bus.send(
         UpdateUserCommand(
@@ -173,8 +189,8 @@ async def update_user(
 @router.delete("/{user_id}", status_code=204)
 async def delete_user(
     user_id: str,
-    current_user: dict = Depends(require_admin_or_owner("user:delete")),
-    command_bus: CommandBus = Depends(get_command_bus),
+    current_user: dict = Depends(require_admin_or_owner("user:delete")),  # noqa: B008
+    command_bus: CommandBus = Depends(get_command_bus),  # noqa: B008
 ) -> None:
     requester_roles = (
         ["owner"]

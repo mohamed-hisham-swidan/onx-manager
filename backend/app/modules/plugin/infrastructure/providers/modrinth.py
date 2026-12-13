@@ -26,6 +26,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.http_client import get_http_client
+from app.core.upstream import upstream_segment
 from app.core.version import get_app_version
 from app.modules.plugin.infrastructure.providers.base import (
     PluginCatalogProvider,
@@ -292,14 +293,14 @@ class ModrinthProvider(PluginCatalogProvider):
         )
 
     async def get_project(self, project_id: str) -> PluginProject:
-        data = await self._get_json(f"/project/{project_id}")
+        data = await self._get_json(f"/project/{upstream_segment(project_id)}")
         author = data.get("author") or ""
         team_id = data.get("team")
         if not author and team_id:
             # Modrinth v2/v3 project payloads carry a team id instead of the
             # author; resolve the team's owner for the canonical author name.
             try:
-                members = await self._get_json(f"/team/{team_id}/members")
+                members = await self._get_json(f"/team/{upstream_segment(team_id)}/members")
                 if not isinstance(members, list):
                     members = []
                 owner = next(
@@ -341,7 +342,7 @@ class ModrinthProvider(PluginCatalogProvider):
         limit: int | None = None,
         offset: int = 0,
     ) -> PluginVersionsPage:
-        data = await self._get_json(f"/project/{project_id}/version")
+        data = await self._get_json(f"/project/{upstream_segment(project_id)}/version")
         all_versions = [self._parse_version(v) for v in data]
         if limit is None:
             return PluginVersionsPage(items=all_versions, total=len(all_versions))
@@ -351,7 +352,7 @@ class ModrinthProvider(PluginCatalogProvider):
         )
 
     async def get_version(self, version_id: str) -> PluginVersionInfo:
-        data = await self._get_json(f"/version/{version_id}")
+        data = await self._get_json(f"/version/{upstream_segment(version_id)}")
         return self._parse_version(data)
 
     async def download(

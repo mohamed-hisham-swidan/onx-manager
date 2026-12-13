@@ -169,15 +169,6 @@ def _has_global_wildcard(permissions: set[str] | list[str]) -> bool:
     return "global.*" in permissions or "global:*" in permissions
 
 
-def _api_key_has_explicit_server_scope(user_perms: set[str]) -> bool:
-    """Recognize explicit server grants in contexts without stored scope metadata."""
-    return any(
-        p != "server:create"
-        and p.startswith(("server.", "server:", "backup:", "plugin:", "exposure:"))
-        for p in user_perms
-    )
-
-
 def _api_key_satisfies_server_actions(
     user_perms: set[str], server_id: str, required_permissions: tuple[str, ...]
 ) -> bool:
@@ -205,6 +196,7 @@ def _api_key_satisfies_server_actions(
         "files.logs": {"server:read", "server:write"},
         "players": {"server:read", "server:write"},
         "settings": {"server:write"},
+        "backup:create": {"server:write"},
         "backup": {
             "backup:read",
             "backup:create",
@@ -344,7 +336,7 @@ def require_server_permission(*permissions: str):
         db: AsyncSession = Depends(get_db),  # noqa: B008
         current_user: dict = Depends(get_current_user),  # noqa: B008
     ) -> dict:
-        if is_admin_or_owner_context(current_user):
+        if current_user.get("auth_type") != "api_key" and is_admin_or_owner_context(current_user):
             return current_user
 
         user_perms = set(current_user.get("permissions", []))
@@ -373,10 +365,6 @@ def require_server_permission(*permissions: str):
 
         if (
             current_user.get("auth_type") == "api_key"
-            and (
-                current_user.get("api_key_had_explicit_scope")
-                or _api_key_has_explicit_server_scope(user_perms)
-            )
             and not _api_key_satisfies_server_actions(user_perms, str(server_id), permissions)
         ):
             raise PermissionDenied("API key lacks required permission")
@@ -430,7 +418,7 @@ def require_exposure_grant(permission: str):
         db: AsyncSession = Depends(get_db),  # noqa: B008
         current_user: dict = Depends(get_current_user),  # noqa: B008
     ) -> dict:
-        if is_admin_or_owner_context(current_user):
+        if current_user.get("auth_type") != "api_key" and is_admin_or_owner_context(current_user):
             return current_user
 
         user_perms = set(current_user.get("permissions", []))
@@ -441,10 +429,6 @@ def require_exposure_grant(permission: str):
 
         if (
             current_user.get("auth_type") == "api_key"
-            and (
-                current_user.get("api_key_had_explicit_scope")
-                or _api_key_has_explicit_server_scope(user_perms)
-            )
             and not _api_key_satisfies_server_actions(user_perms, str(path_id), (permission,))
         ):
             raise PermissionDenied("API key lacks required exposure permission")
@@ -563,10 +547,6 @@ def require_backup_permission(permission: str):
         user_perms = set(current_user.get("permissions", []))
         if (
             current_user.get("auth_type") == "api_key"
-            and (
-                current_user.get("api_key_had_explicit_scope")
-                or _api_key_has_explicit_server_scope(user_perms)
-            )
             and not _api_key_satisfies_server_actions(
                 user_perms, str(backup_row.server_id), (action,)
             )
@@ -600,7 +580,7 @@ def require_files_read_permission(permission: str = "server.{id}.files.read"):
         db: AsyncSession = Depends(get_db),  # noqa: B008
         current_user: dict = Depends(get_current_user),  # noqa: B008
     ) -> dict:
-        if is_admin_or_owner_context(current_user):
+        if current_user.get("auth_type") != "api_key" and is_admin_or_owner_context(current_user):
             return current_user
 
         server_id = request.path_params.get("server_id")
@@ -612,10 +592,6 @@ def require_files_read_permission(permission: str = "server.{id}.files.read"):
         user_perms = set(current_user.get("permissions", []))
         if (
             current_user.get("auth_type") == "api_key"
-            and (
-                current_user.get("api_key_had_explicit_scope")
-                or _api_key_has_explicit_server_scope(user_perms)
-            )
             and not _api_key_satisfies_server_actions(
                 user_perms, str(server_id), (target_action, permission)
             )
@@ -658,10 +634,6 @@ def require_versioning_permission(permission: str):
         user_perms = set(current_user.get("permissions", []))
         if (
             current_user.get("auth_type") == "api_key"
-            and (
-                current_user.get("api_key_had_explicit_scope")
-                or _api_key_has_explicit_server_scope(user_perms)
-            )
             and permission not in user_perms
             and not _api_key_satisfies_server_actions(user_perms, str(server_id), (action,))
         ):
@@ -686,6 +658,14 @@ def require_versioning_permission(permission: str):
     return _check
 
 
+def _require_resource_scope(user: dict, action: str, server_id: str = "") -> None:
+    if user.get("auth_type") != "api_key":
+        return
+    scopes = set(user.get("permissions", ()))
+    if not _api_key_satisfies_server_actions(scopes, server_id, (action,)):
+        raise PermissionDenied("API key lacks required permission")
+
+
 def require_alert_rule_permission(permission: str = "settings:write"):
     """FastAPI dependency factory: server-scoped or admin alert rule management."""
 
@@ -694,6 +674,7 @@ def require_alert_rule_permission(permission: str = "settings:write"):
         db: AsyncSession = Depends(get_db),  # noqa: B008
         current_user: dict = Depends(get_current_user),  # noqa: B008
     ) -> dict:
+        _require_resource_scope(current_user, "settings")
         if is_admin_or_owner_context(current_user):
             return current_user
 
@@ -705,6 +686,7 @@ def require_alert_rule_permission(permission: str = "settings:write"):
                 await db.execute(select(AlertRuleModel).where(AlertRuleModel.id == rule_id))
             ).scalar_one_or_none()
             if row is not None and row.server_id:
+                _require_resource_scope(current_user, "settings", str(row.server_id))
                 auth_ctx, server_owner_id = await _load_auth_ctx_for_server(
                     db, current_user, str(row.server_id)
                 )
@@ -728,6 +710,7 @@ def require_schedule_permission(permission: str = "settings:write"):
         db: AsyncSession = Depends(get_db),  # noqa: B008
         current_user: dict = Depends(get_current_user),  # noqa: B008
     ) -> dict:
+        _require_resource_scope(current_user, "backup:create")
         if is_admin_or_owner_context(current_user):
             return current_user
 
@@ -750,6 +733,7 @@ def require_schedule_permission(permission: str = "settings:write"):
                 target_server_id = None
 
         if target_server_id:
+            _require_resource_scope(current_user, "backup:create", target_server_id)
             auth_ctx, server_owner_id = await _load_auth_ctx_for_server(
                 db, current_user, target_server_id
             )
@@ -773,11 +757,10 @@ def require_operation_permission(permission: str):
         db: AsyncSession = Depends(get_db),  # noqa: B008
         current_user: dict = Depends(get_current_user),  # noqa: B008
     ) -> dict:
+        action = "view" if permission == "server:read" else "settings"
+        _require_resource_scope(current_user, action)
         if is_admin_or_owner_context(current_user):
             return current_user
-
-        is_read = permission == "server:read"
-        action = "view" if is_read else "settings"
         op_id = request.path_params.get("operation_id")
         target_type: str | None = None
         target_id: str | None = None
@@ -803,6 +786,7 @@ def require_operation_permission(permission: str):
             return current_user
 
         if target_type == "server" and target_id:
+            _require_resource_scope(current_user, action, target_id)
             auth_ctx, server_owner_id = await _load_auth_ctx_for_server(
                 db, current_user, target_id
             )

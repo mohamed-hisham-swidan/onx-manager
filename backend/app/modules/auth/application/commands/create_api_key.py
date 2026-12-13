@@ -64,6 +64,8 @@ CANONICAL_API_KEY_SCOPES: frozenset[str] = frozenset(
 
 
 def _validate_and_parse_scopes(raw_permissions: list[str]) -> tuple[list[str], list[Permission]]:
+    if not raw_permissions:
+        raise InvalidValueError("permissions", [], "At least one scope is required")
     canonical_strs: list[str] = []
     parsed_perms: list[Permission] = []
     seen: set[str] = set()
@@ -136,6 +138,8 @@ class CreateApiKeyHandler(CommandHandler[CreateApiKeyCommand]):
         self._event_bus = event_bus
 
     async def handle(self, command: CreateApiKeyCommand) -> CommandResult:
+        if (command.caller_auth_type or "").strip().lower() == "api_key":
+            raise PermissionDenied("API key management requires an interactive session")
         clean_name = (command.name or "").strip()
         if not clean_name or len(clean_name) > 128:
             raise InvalidValueError(
@@ -185,7 +189,6 @@ class CreateApiKeyHandler(CommandHandler[CreateApiKeyCommand]):
                     command.caller_is_owner,
                 )
             )
-            is_api_key_caller = (command.caller_auth_type or "").strip().lower() == "api_key"
             caller_perms = set(command.caller_permissions or [])
             caller_roles = {str(r).strip().lower() for r in (command.caller_roles or [])}
             caller_global_role = (command.caller_global_role or "").strip().lower()
@@ -193,26 +196,15 @@ class CreateApiKeyHandler(CommandHandler[CreateApiKeyCommand]):
 
             # A live Owner account and the presented credential must both hold Owner scope.
             if has_caller:
-                if is_api_key_caller:
-                    presented_owner = (
-                        caller_has_global_wildcard and (command.caller_is_owner is not False)
-                    )
-                else:
-                    presented_owner = (command.caller_is_owner is not False) and (
-                        command.caller_is_owner is True
-                        or caller_has_global_wildcard
-                        or ROLE_OWNER in caller_roles
-                        or caller_global_role == ROLE_OWNER
-                    )
-                presented_admin = presented_owner or (
-                    "admin:full" in caller_perms
-                    or (
-                        not is_api_key_caller
-                        and (
-                            ROLE_ADMIN in caller_roles
-                            or caller_global_role == ROLE_ADMIN
-                        )
-                    )
+                presented_owner = (command.caller_is_owner is not False) and (
+                    command.caller_is_owner is True
+                    or caller_has_global_wildcard
+                    or ROLE_OWNER in caller_roles
+                    or caller_global_role == ROLE_OWNER
+                )
+                presented_admin = (
+                    presented_owner or "admin:full" in caller_perms
+                    or ROLE_ADMIN in caller_roles or caller_global_role == ROLE_ADMIN
                 )
             else:
                 presented_owner = False
@@ -244,22 +236,15 @@ class CreateApiKeyHandler(CommandHandler[CreateApiKeyCommand]):
                     raise PermissionDenied(
                         f"Cannot grant API key permission '{scope}' exceeding account privileges"
                     )
-                if has_caller and scope not in caller_perms:
-                    if is_api_key_caller and not (
-                        effective_owner or (effective_admin and "admin:full" in caller_perms)
-                    ):
-                        raise PermissionDenied(
-                            f"Cannot grant API key permission '{scope}' "
-                            "not held by caller credential"
-                        )
-                    if (
-                        not is_api_key_caller
-                        and not effective_admin
-                        and command.caller_permissions is not None
-                    ):
-                        raise PermissionDenied(
-                            f"Cannot grant API key permission '{scope}' not held by caller"
-                        )
+                if (
+                    has_caller
+                    and scope not in caller_perms
+                    and not effective_admin
+                    and command.caller_permissions is not None
+                ):
+                    raise PermissionDenied(
+                        f"Cannot grant API key permission '{scope}' not held by caller"
+                    )
 
             repo = SQLUserRepository(uow.session)
             user = await repo.get(UserId(command.user_id))

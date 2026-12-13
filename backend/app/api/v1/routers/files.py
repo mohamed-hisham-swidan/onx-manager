@@ -49,6 +49,65 @@ __all__ = ["router"]
 
 MAX_EDITABLE_FILE_BYTES: int = 5 * 1024 * 1024
 SENSITIVE_FILENAMES: frozenset[str] = frozenset({".env"})
+
+_REDACTED = b"[REDACTED]"
+
+
+def _property_records(data: bytes):
+    """Group Java properties continuations, retaining the original bytes for saves."""
+    start = 0
+    for match in re.finditer(rb"[^\r\n]*(?:\r\n?|\n|\Z)", data):
+        line = match[0].rstrip(b"\r\n")
+        if not match[0]:
+            break
+        comment = start == match.start() and line.lstrip().startswith((b"#", b"!"))
+        if not comment and (len(line) - len(line.rstrip(b"\\"))) % 2 and match.end() < len(data):
+            continue
+        raw = data[start:match.end()]
+        start = match.end()
+        logical = re.sub(rb"\\(?:\r\n?|\n)[ \t\f]*", b"", raw).strip(b" \t\f\r\n")
+        key = re.match(rb"(?:\\.|[^\\:= \t\f])+", logical)
+        secret = False
+        if key and not comment:
+            decoded = re.sub(
+                rb"\\u([\da-fA-F]{4})|\\(.)",
+                lambda m: chr(int(m[1], 16)).encode("utf-8", "replace") if m[1] else m[2],
+                key[0],
+            )
+            secret = decoded.lower() == b"rcon.password"
+        value = logical[key.end():].lstrip(b" \t\f:=") if secret and key else None
+        yield raw, value
+
+
+def _is_server_properties(path: Path) -> bool:
+    return _normalize_name(path.name) == "server.properties"
+
+
+def _redact_properties(path: Path, data: bytes) -> bytes:
+    if not _is_server_properties(path):
+        return data
+    return b"".join(
+        raw if value is None else b"rcon.password=" + _REDACTED + raw[len(raw.rstrip(b"\r\n")):]
+        for raw, value in _property_records(data)
+    )
+
+
+def _restore_properties(path: Path, data: bytes) -> bytes:
+    if not _is_server_properties(path) or _REDACTED not in data:
+        return data
+    existing = local_fs.read_binary(str(path)) if path.exists() else b""
+    passwords = iter(raw.rstrip(b"\r\n") for raw, v in _property_records(existing) if v is not None)
+    result = bytearray()
+    for raw, value in _property_records(data):
+        if value is not None:
+            previous = next(passwords, None)
+            if value == _REDACTED:
+                if previous is None:
+                    raise HTTPException(status_code=409, detail="No matching stored RCON password")
+                raw = previous + raw[len(raw.rstrip(b"\r\n")):]
+        result.extend(raw)
+    return bytes(result)
+
 PROTECTED_DIRNAMES: frozenset[str] = frozenset({".git", ".onx", ".onx-manager", ".mcsmanager"})
 RESERVED_ROOT_WRITE_NAMES: frozenset[str] = frozenset({"onx-jars.lock.json", ".gitattributes"})
 NON_EDITABLE_FILE_EXTENSIONS: frozenset[str] = frozenset(
@@ -1062,7 +1121,7 @@ async def read_file_content(
             )
         if b"\x00" in raw_bytes[:8192]:
             return FileContentResponse(path=rel_str, content="", is_binary=True)
-        content = raw_bytes.decode("utf-8")
+        content = _redact_properties(target_path, raw_bytes).decode("utf-8")
         return FileContentResponse(path=rel_str, content=content, is_binary=False)
     except (UnicodeDecodeError, ValueError):
         return FileContentResponse(path=rel_str, content="", is_binary=True)
@@ -1101,6 +1160,9 @@ async def write_file_content(
             http_status=413,
         )
 
+    visible_content = _redact_properties(target_path, encoded).decode("utf-8")
+    encoded = _restore_properties(target_path, encoded)
+
     if body.create_only:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -1125,11 +1187,11 @@ async def write_file_content(
             with contextlib.suppress(OSError):
                 target_path.unlink()
             raise
-        return FileContentResponse(path=rel_str, content=body.content)
+        return FileContentResponse(path=rel_str, content=visible_content)
 
     # Use write_binary_atomic to prevent partial file writes on failure
     local_fs.write_binary_atomic(str(target_path), encoded)
-    return FileContentResponse(path=rel_str, content=body.content)
+    return FileContentResponse(path=rel_str, content=visible_content)
 
 
 @router.delete("", status_code=204)
@@ -1240,7 +1302,7 @@ async def upload_file(
     replaced = False
 
     try:
-        with os.fdopen(fd, "wb") as out_fp:
+        with os.fdopen(fd, "w+b") as out_fp:
             while True:
                 chunk = await file.read(chunk_size)
                 if not chunk:
@@ -1252,6 +1314,16 @@ async def upload_file(
                         detail=f"Uploaded file exceeds maximum allowed size of {max_mb} MB",
                     )
                 out_fp.write(chunk)
+            if _is_server_properties(target_file_path):
+                if total_bytes > MAX_EDITABLE_FILE_BYTES:
+                    raise HTTPException(status_code=413, detail="Properties file too large")
+                out_fp.seek(0)
+                original = out_fp.read()
+                restored = _restore_properties(target_file_path, original)
+                if restored is not original:
+                    out_fp.seek(0)
+                    total_bytes = out_fp.write(restored)
+                    out_fp.truncate()
             out_fp.flush()
             if hasattr(os, "fchmod"):
                 os.fchmod(out_fp.fileno(), 0o644)
@@ -1301,6 +1373,12 @@ async def download_file(
 
     _assert_not_sensitive(target_path)
 
+    if _is_server_properties(target_path):
+        return Response(
+            _redact_properties(target_path, local_fs.read_binary(str(target_path))),
+            media_type="application/octet-stream",
+            headers={"Content-Disposition": 'attachment; filename="server.properties"'},
+        )
     return FileResponse(
         path=str(target_path),
         filename=target_path.name,
@@ -1940,7 +2018,7 @@ async def read_live_state_content(
     if len(data) > 2 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="File too large")  # noqa: B904
     try:
-        content = data.decode("utf-8")
+        content = _redact_properties(Path(relpath), data).decode("utf-8")
     except UnicodeDecodeError:
         raise HTTPException(status_code=422, detail="Binary file cannot be edited")  # noqa: B904
     return LiveStateFileContentResponse(
@@ -2033,6 +2111,7 @@ async def write_live_state_content(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+        encoded = _restore_properties(target_path, encoded)
         if status in {"STOPPED", "CREATED", "CRASHED"}:
             # session.lock check
             deployment = getattr(server, "deployment", None) or server

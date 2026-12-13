@@ -246,7 +246,6 @@ async def _resolve_api_key(
         perm_set=perm_set,
         is_owner_key=is_owner_key,
     )
-    had_explicit_scope = bool(raw_permissions)
 
     return {
         "user_id": user_model.id,
@@ -266,7 +265,7 @@ async def _resolve_api_key(
                 if (
                     is_db_admin_or_owner
                     or _has_explicit_server_scope(perm_set)
-                    or (had_explicit_scope and not perm_set)
+                    or not perm_set
                 )
                 else live_ctx["all_servers_access"]
             )
@@ -274,7 +273,6 @@ async def _resolve_api_key(
         "server_memberships": live_ctx["server_memberships"],
         "owned_server_ids": live_ctx["owned_server_ids"],
         "is_owner_db": is_owner_key,
-        "api_key_had_explicit_scope": had_explicit_scope,
         "scope": ",".join(filtered_permissions),
         "auth_type": "api_key",
         "auth_mode": "api_key",
@@ -344,6 +342,8 @@ async def authenticate_request(
       2. Browser session cookie ``onx_access`` (with authority + CSRF validation).
       3. Ambient local zero-login (only when NO credential header/cookie is presented).
     """
+    if "authorization" in request.headers and "x-api-key" in request.headers:
+        raise AuthenticationError("Conflicting API key headers")
     auth_header = request.headers.get("Authorization", "")
     if auth_header:
         if not auth_header.startswith("Bearer "):
@@ -353,6 +353,8 @@ async def authenticate_request(
             raise AuthenticationError("Empty token")
         return await resolve_bearer_token(token, db, now=now)
 
+    if "x-api-key" in request.headers:
+        return await resolve_bearer_token(request.headers["x-api-key"].strip(), db, now=now)
     has_access_cookie = ACCESS_COOKIE_NAME in request.cookies
     has_refresh_cookie = REFRESH_COOKIE_NAME in request.cookies
     if has_access_cookie:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from starlette.requests import Request
 
-from app.api.v1.middleware.rate_limit import resolve_client_ip
+from app.api.v1.middleware.rate_limit import InMemoryRateLimitStore, resolve_client_ip
 from app.core.exceptions import RateLimitExceeded
 
 
@@ -21,7 +21,25 @@ def _req(peer: str, headers: dict[str, str]) -> Request:
     )
 
 
-def test_trusted_proxy_honors_cf_and_rightmost_untrusted_xff() -> None:
+def test_trusted_proxy_honors_cf_and_rightmost_untrusted_xff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Without the explicit opt-in, CF-Connecting-IP is ignored even from a
+    # trusted peer; resolution falls through to rightmost untrusted XFF.
+    monkeypatch.delenv("ONX_TRUST_CLOUDFLARE_HEADER", raising=False)
+    monkeypatch.delenv("MCS_TRUST_CLOUDFLARE_HEADER", raising=False)
+    assert (
+        resolve_client_ip(
+            _req(
+                "127.0.0.1",
+                {"CF-Connecting-IP": "198.51.100.77", "X-Forwarded-For": "203.0.113.9"},
+            )
+        )
+        == "203.0.113.9"
+    )
+
+    # Explicit opt-in plus a trusted peer honors CF-Connecting-IP.
+    monkeypatch.setenv("ONX_TRUST_CLOUDFLARE_HEADER", "true")
     assert (
         resolve_client_ip(
             _req(
@@ -31,12 +49,62 @@ def test_trusted_proxy_honors_cf_and_rightmost_untrusted_xff() -> None:
         )
         == "198.51.100.77"
     )
+    # Opt-in alone is not enough: an untrusted peer can never spoof headers.
+    assert (
+        resolve_client_ip(
+            _req(
+                "198.51.100.10",
+                {"CF-Connecting-IP": "198.51.100.77", "X-Forwarded-For": "203.0.113.9"},
+            )
+        )
+        == "198.51.100.10"
+    )
     assert (
         resolve_client_ip(
             _req("172.18.0.3", {"X-Forwarded-For": "9.9.9.9, 203.0.113.42, 10.0.0.2"})
         )
         == "203.0.113.42"
     )
+    # All-trusted XFF chains and X-Real-IP are not trusted fallbacks: use peer.
+    assert (
+        resolve_client_ip(
+            _req(
+                "127.0.0.1",
+                {"X-Forwarded-For": "10.0.0.1, 172.18.0.2", "X-Real-IP": "203.0.113.9"},
+            )
+        )
+        == "127.0.0.1"
+    )
+
+
+def test_rate_limit_store_caps_keys_and_expires_oldest() -> None:
+    store = InMemoryRateLimitStore(max_keys=3)
+    assert store.check("a", max_requests=10, window_seconds=60) is True
+    assert store.check("b", max_requests=10, window_seconds=60) is True
+    assert store.check("c", max_requests=10, window_seconds=60) is True
+    # Touching "a" makes it most-recently-used, so adding "d" evicts "b".
+    assert store.check("a", max_requests=10, window_seconds=60) is True
+    assert store.check("d", max_requests=10, window_seconds=60) is True
+    assert set(store._hits) == {"a", "c", "d"}
+
+    default_store = InMemoryRateLimitStore()
+    assert default_store._max_keys == 10_000
+    with pytest.raises(ValueError):
+        InMemoryRateLimitStore(max_keys=0)
+
+
+def test_rate_limit_store_expires_stale_keys_on_cleanup() -> None:
+    import time
+
+    store = InMemoryRateLimitStore(max_keys=10)
+    now = time.time()
+    store._hits["stale"] = [now - 3600]
+    store._hits["fresh"] = [now]
+    store._last_cleanup = 0.0
+    # A check triggers the periodic cleanup; the stale oldest key is dropped.
+    assert store.check("fresh", max_requests=10, window_seconds=60) is True
+    assert "stale" not in store._hits
+    assert "fresh" in store._hits
 
 
 def test_untrusted_public_peer_cannot_spoof_forwarding_headers() -> None:

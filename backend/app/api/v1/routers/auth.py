@@ -324,7 +324,15 @@ async def get_current_user_info(
     return user_data
 
 
-@router.get("/api-keys", response_model=list[ApiKeyResponse])
+def _interactive_user(current_user: dict = Depends(get_current_user)) -> dict:  # noqa: B008
+    if current_user.get("auth_type") == "api_key":
+        raise HTTPException(status_code=403, detail="Interactive authentication required")
+    return current_user
+
+
+@router.get(
+    "/api-keys", response_model=list[ApiKeyResponse], dependencies=[Depends(_interactive_user)]
+)
 async def list_api_keys(
     current_user: dict = Depends(get_current_user),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
@@ -352,7 +360,8 @@ async def list_api_keys(
     ]
 
 
-@router.post("/api-keys", response_model=ApiKeyResponse, status_code=201)
+@router.post("/api-keys", response_model=ApiKeyResponse, status_code=201,
+             dependencies=[Depends(_interactive_user)])
 async def create_api_key(
     body: ApiKeyCreateRequest,
     request: Request,
@@ -392,7 +401,7 @@ async def create_api_key(
     )
 
 
-@router.delete("/api-keys/{api_key_id}", status_code=204)
+@router.delete("/api-keys/{api_key_id}", status_code=204, dependencies=[Depends(_interactive_user)])
 async def revoke_api_key(
     api_key_id: str,
     current_user: dict = Depends(require_permission("user:write")),  # noqa: B008

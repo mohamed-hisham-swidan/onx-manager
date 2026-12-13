@@ -160,6 +160,10 @@ async def apply_user_access_policy(
     all_servers_access: bool = False,
     denied_permissions: Iterable[str] = (),
     requester_roles: Iterable[str] | None = None,
+    requester_id: str | None = None,
+    caller_auth_type: str | None = None,
+    caller_permissions: Iterable[str] | None = None,
+    caller_is_owner: bool = False,
     validate_servers_exist: bool = True,
 ) -> None:
     """Apply canonical RBAC v2 role, server memberships, and capability overrides atomically."""
@@ -191,6 +195,32 @@ async def apply_user_access_policy(
 
     clean_denied = validate_denied_capabilities(denied_permissions)
     clean_servers = list(dict.fromkeys([str(s).strip() for s in server_ids if str(s).strip()]))
+    if caller_auth_type == "api_key":
+        actor = await load_user_model_with_roles(session, requester_id) if requester_id else None
+        if actor is None or not actor.is_active:
+            raise PermissionDenied("Inactive or missing requester")
+        live = await load_user_auth_context(session, actor)
+        scopes = set(caller_permissions or ())
+        live_is_admin = live["global_role"] in (ROLE_ADMIN, ROLE_OWNER)
+        effective_owner = (
+            caller_is_owner and live["is_owner_db"] and bool(scopes & {"global:*", "global.*"})
+        )
+        effective_is_admin = live_is_admin and (effective_owner or "admin:full" in scopes)
+        if (currently_owner or norm_role == ROLE_OWNER) and not effective_owner:
+            raise PermissionDenied("Owner authority required")
+        if not effective_is_admin:
+            if not live_is_admin or "user:write" not in scopes:
+                raise PermissionDenied("User management permission required")
+            if (
+                norm_role == ROLE_ADMIN or any(r.name.lower() == ROLE_ADMIN for r in user.roles)
+                or all_servers_access or user.all_servers_access
+                or not scopes.issuperset(CANONICAL_ROLE_PERMISSIONS[norm_role])
+                or (norm_role == ROLE_SERVER_ADMIN and "server:write" not in scopes)
+            ):
+                raise PermissionDenied("Access exceeds API key authority")
+            assigned = set(live["server_memberships"]) | set(live["owned_server_ids"])
+            if not assigned.issuperset(clean_servers):
+                raise PermissionDenied("Cannot grant unassigned servers")
     if validate_servers_exist and clean_servers:
         rows = (
             await session.execute(

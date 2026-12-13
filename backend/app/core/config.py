@@ -30,6 +30,7 @@ class AppSettings(BaseSettings):
     allow_insecure_keys: bool = False
     cors_origins: list[str] = ["*"]
     rate_limit_per_minute: int = 60
+    trust_cloudflare_header: bool = False
     idempotency_ttl_hours: int = 24
     circuit_breaker_timeout_seconds: int = 30
     circuit_breaker_max_failures: int = 5

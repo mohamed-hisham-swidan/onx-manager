@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import socket
 import stat
 import struct
 import subprocess
@@ -310,6 +311,14 @@ CF_CDN = "https://edge.forgecdn.net/files/1/2/file.jar"
 SIMPLE_SERVER_ID = "srv-p55-simple"
 ADV_SERVER_ID = "srv-p55-adv"
 CF_SECRET_KEY = "cf-super-secret-api-key-9876"
+
+
+def _install_public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_getaddrinfo(host: object, port: object = 443, *args: object, **_kwargs: object):
+        _ = host, args
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]  # type: ignore[arg-type]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
 
 
 def _hashes(payload: bytes) -> tuple[str, str, str]:
@@ -7786,7 +7795,10 @@ class TestModpackUpgradeApi:
         } <= adv_types
 
     @pytest.mark.asyncio
-    async def test_p55_server_settings_and_host_lec_endpoints(self, p55_api: Any) -> None:
+    async def test_p55_server_settings_and_host_lec_endpoints(
+        self, p55_api: Any, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _install_public_dns(monkeypatch)
         api = p55_api
         for sid in (SIMPLE_SERVER_ID, ADV_SERVER_ID):
             g = await api.client.get(f"/api/v1/servers/{sid}/p55-settings", headers=api.headers)
@@ -9120,7 +9132,10 @@ class TestModpackCasIndexAndConcurrentDownloads:
         assert progress_indices == list(range(1, file_count + 1))
 
     @pytest.mark.asyncio
-    async def test_modpack_download_cancellation_and_integrity(self, tmp_path: Path) -> None:
+    async def test_modpack_download_cancellation_and_integrity(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_public_dns(monkeypatch)
         from app.api.v1.routers.modpacks_upgrades import _download_modrinth_plan_files
         from app.core.exceptions import CorruptedDownloadError, UntrustedDownloadHostError
         from app.modules.versioning.infrastructure.download_allowlist import (
@@ -9838,6 +9853,7 @@ async def test_install_reports_ordered_normalized_steps_and_byte_transfers(
 async def test_exhausted_modpack_download_fails_operation_and_cancels_sibling(
     p55_api: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _install_public_dns(monkeypatch)
     sibling_started = asyncio.Event()
     sibling_cancelled = asyncio.Event()
     stalled_url = f"{MODRINTH_CDN}?stalled"

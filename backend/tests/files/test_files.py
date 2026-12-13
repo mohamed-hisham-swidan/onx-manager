@@ -191,10 +191,10 @@ class TestFilesApiCrudAndLimits:
         await seed_membership("m_dev", "srv-perm", "u_dev", "dev")
         await seed_membership("m_view", "srv-perm", "u_viewer", "viewer")
 
-        owner_h = await seed_api_key("u_owner", [])
-        dev_h = await seed_api_key("u_dev", [])
-        viewer_h = await seed_api_key("u_viewer", [])
-        outsider_h = await seed_api_key("u_outsider", [])
+        owner_h = await seed_api_key("u_owner", ["server:write"])
+        dev_h = await seed_api_key("u_dev", ["server:write"])
+        viewer_h = await seed_api_key("u_viewer", ["server:read"])
+        outsider_h = await seed_api_key("u_outsider", ["server:read"])
 
         async with open_test_client() as client:
             assert (await client.get("/api/v1/servers/srv-perm/files")).status_code == 401

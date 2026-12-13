@@ -42,6 +42,17 @@ WILDCARD_CHANNELS: set[str] = {
 }
 
 
+def operation_action(kind: str) -> str:
+    kind = kind.upper()
+    if "BACKUP" in kind:
+        return "backups.view"
+    if "PLUGIN" in kind:
+        return "plugins.view"
+    if "EXPOSURE" in kind:
+        return "exposure.view"
+    return "view"
+
+
 class ChannelAuthorizer:
     def __init__(self) -> None:
         self._user_permissions: dict[str, set[str]] = {}
@@ -76,6 +87,34 @@ class ChannelAuthorizer:
         self._user_contexts.pop(user_id, None)
         self._empty_db_users.discard(user_id)
 
+    def filter_event(self, user_id: str, event: dict[str, Any]) -> dict[str, Any] | None:
+        ctx = self.get_user_context(user_id)
+        if not ctx or ctx.get("db_error") or not ctx.get("is_active", True):
+            return None
+        if is_admin_or_owner_context(ctx):
+            return event
+        server_id = str(event.get("server_id") or "")
+        if not server_id:
+            return None
+        kind = str(event.get("event_type", ""))
+        raw_action = str(event.get("type", "")) if kind.startswith("Operation") else kind
+        action = operation_action(raw_action)
+        if not authorize_server_action(ctx, server_id, action):
+            return None
+        if kind in {
+            "EvidenceCollectedEvent",
+            "CrashClassifiedEvent",
+        } and not authorize_server_action(ctx, server_id, "files.logs"):
+            return None
+        has_log_caps = all(
+            authorize_server_action(ctx, server_id, cap)
+            for cap in ("console.view", "files.logs")
+        )
+        if (kind == "OperationLogEvent" or "last_log_lines" in event) and not has_log_caps:
+            if kind == "OperationLogEvent":
+                return None
+            return {k: v for k, v in event.items() if k != "last_log_lines"}
+        return event
     def can_subscribe(self, user_id: str, channel: str) -> bool:
         if not isinstance(channel, str) or not channel:
             return False

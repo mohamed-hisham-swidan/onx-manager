@@ -27,6 +27,7 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
+from yarl import URL
 
 from app.core.exceptions import (
     CorruptedDownloadError,
@@ -220,6 +221,26 @@ def normalize_allowed_host(raw_host: str) -> str:
     return host
 
 
+def resolve_download_ip(host: str) -> str:
+    """Reject mixed public/private answers, including mapped IPv4 and multicast."""
+    try:
+        records = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        if not records:
+            raise UntrustedDownloadHostError(host, "dns_empty")
+        for record in records:
+            ip = ipaddress.ip_address(record[4][0])
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            if (
+                not ip.is_global or ip.is_multicast or ip.is_reserved
+                or (isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local)
+            ):
+                raise UntrustedDownloadHostError(host, "non_public_address")
+        return records[0][4][0]
+    except (OSError, ValueError) as exc:
+        raise UntrustedDownloadHostError(host, "dns_resolution_failed") from exc
+
+
 def _normalize_extra_hosts(extra_allowed_hosts: Iterable[str]) -> frozenset[str]:
     return frozenset(normalize_allowed_host(host) for host in extra_allowed_hosts)
 
@@ -229,6 +250,20 @@ def _has_dot_segment(path: str) -> bool:
 
 
 def validate_download_url(
+    url: str,
+    *,
+    extra_allowed_hosts: Iterable[str] = (),
+    from_github_release: bool = False,
+) -> ValidatedDownloadUrl:
+    extra_hosts = _normalize_extra_hosts(extra_allowed_hosts)
+    validated = _validate_url(url, extra_allowed_hosts=extra_hosts,
+                              from_github_release=from_github_release)
+    if validated.host in extra_hosts:
+        resolve_download_ip(validated.host)
+    return validated
+
+
+def _validate_url(
     url: str,
     *,
     extra_allowed_hosts: Iterable[str] = (),
@@ -259,7 +294,7 @@ def validate_download_url(
         raise UntrustedDownloadHostError("", "missing_host")
 
     host = normalize_allowed_host(parsed.hostname)
-    extra_hosts = _normalize_extra_hosts(extra_allowed_hosts)
+    extra_hosts = extra_allowed_hosts
     lower_path = parsed.path.lower()
 
     if host in DEFAULT_ALLOWED_DOWNLOAD_HOSTS or host in extra_hosts:
@@ -355,6 +390,7 @@ async def _stream_download(
 ) -> VerifiedDownloadResult:
     effective_max = min(max_bytes, expected_size) if expected_size is not None else max_bytes
     session = client or get_http_client()
+    extra_hosts = _normalize_extra_hosts(extra_allowed_hosts)
     resume_enabled = reset_writer is not None and max_resume_retries > 0
     attempts = (max(0, int(max_resume_retries)) + 1) if resume_enabled else 1
     stall_window = (
@@ -387,25 +423,21 @@ async def _stream_download(
         total_bytes: int | None = expected_size
         try:
             while True:
-                validated = validate_download_url(
+                validated = _validate_url(
                     current_url,
-                    extra_allowed_hosts=extra_allowed_hosts,
+                    extra_allowed_hosts=extra_hosts,
                     from_github_release=from_github_release,
                 )
+                address = await asyncio.to_thread(resolve_download_ip, validated.host)
+                pinned_url = str(URL(current_url, encoded=True).with_host(address))
                 try:
-                    request_kwargs: dict[str, Any] = {"allow_redirects": False}
-                    if isinstance(session, aiohttp.ClientSession):
-                        request_kwargs["timeout"] = _STREAM_DOWNLOAD_TIMEOUT
+                    headers = {"Host": validated.host}
                     if size > 0:
-                        request_kwargs["headers"] = {"Range": f"bytes={size}-"}
-                    try:
-                        response_cm = session.get(current_url, **request_kwargs)
-                    except TypeError:
-                        if "headers" not in request_kwargs:
-                            raise
-                        request_kwargs.pop("headers", None)
-                        response_cm = session.get(current_url, **request_kwargs)
-                    async with response_cm as resp:
+                        headers["Range"] = f"bytes={size}-"
+                    async with session.get(
+                        pinned_url, headers=headers, server_hostname=validated.host,
+                        timeout=_STREAM_DOWNLOAD_TIMEOUT, allow_redirects=False,
+                    ) as resp:
                         status = int(resp.status)
                         if status in _REDIRECT_STATUSES:
                             if redirect_count >= max_redirects:

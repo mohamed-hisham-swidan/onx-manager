@@ -391,8 +391,10 @@ async def test_operations_api_permissions() -> None:
                 "/api/v1/operations?target_type=server&target_id=srv-1", headers=outsider
             )
         ).status_code == 403
+        # An API key without a view scope is denied up front, even for the
+        # unfiltered collection listing (scope before lookup/filtering).
         res_unfiltered = await client.get("/api/v1/operations", headers=outsider)
-        assert res_unfiltered.status_code == 200 and res_unfiltered.json() == []
+        assert res_unfiltered.status_code == 403
 
         res_viewer = await client.get("/api/v1/operations", headers=viewer)
         assert res_viewer.status_code == 200 and res_viewer.json() == []
@@ -731,7 +733,14 @@ async def test_operation_ws_projection_authorization_and_yaml_contract() -> None
         assert et in WS_DISPATCH_ALLOWLIST
 
     registry = ConnectionRegistry()
-    dispatcher = EventDispatcher(registry, OfflineMessageBuffer(), EventBus())
+    dispatcher_authorizer = ChannelAuthorizer()
+    dispatcher_authorizer.set_user_context(
+        "admin_user",
+        {"user_id": "admin_user", "permissions": ["admin:full"], "is_active": True},
+    )
+    dispatcher = EventDispatcher(
+        registry, OfflineMessageBuffer(), EventBus(), dispatcher_authorizer
+    )
     op_started = OperationStartedEvent(
         operation_id="op_test_1",
         event_seq=1,
@@ -746,6 +755,7 @@ async def test_operation_ws_projection_authorization_and_yaml_contract() -> None
 
     mock_ws = AsyncMock()
     await registry.register("conn_1", mock_ws)
+    await registry.link_user("admin_user", "conn_1")
     await registry.subscribe("conn_1", "operation:op_test_1")
     await dispatcher.handle(op_started)
 

@@ -37,6 +37,12 @@ class UpdateUserHandler(CommandHandler[UpdateUserCommand]):
             if command.requester_roles is not None:
                 requester_roles = {str(r).lower() for r in command.requester_roles}
                 target_is_owner = any(r.name.lower() == "owner" for r in user.roles)
+                if (
+                    any(r.name.lower() == "admin" for r in user.roles)
+                    and not requester_roles.intersection({"admin", "owner"})
+                    and "admin:full" not in (command.requester_permissions or ())
+                ):
+                    raise PermissionDenied("Admin authority required")
                 if target_is_owner and "owner" not in requester_roles:
                     raise PermissionDenied(
                         "Only an instance Owner can modify an Owner account"

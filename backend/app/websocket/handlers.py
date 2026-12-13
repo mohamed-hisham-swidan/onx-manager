@@ -23,7 +23,11 @@ from app.websocket.authentication import (
     WS_AUTH_EXPIRED_CLOSE_REASON,
     WSAuthenticator,
 )
-from app.websocket.authorization import MAX_CHANNELS_PER_CONNECTION, ChannelAuthorizer
+from app.websocket.authorization import (
+    MAX_CHANNELS_PER_CONNECTION,
+    ChannelAuthorizer,
+    operation_action,
+)
 from app.websocket.buffer import OfflineMessageBuffer
 from app.websocket.manager import ConnectionRegistry
 from app.websocket.rate_limiter import WSRateLimiter
@@ -236,7 +240,13 @@ class WSConnectionHandler:
                     allowed = True
                     break
             if allowed:
-                authorized_events.append(item.data)
+                if "event" in item.data:
+                    visible = self._authorizer.filter_event(user_id, item.data["event"])
+                    if visible is None:
+                        continue
+                    authorized_events.append({**item.data, "event": visible})
+                else:
+                    authorized_events.append(item.data)
 
         if not self._registry.is_active(connection_id):
             return
@@ -740,7 +750,9 @@ class WSConnectionHandler:
                     row = await db.get(OperationModel, target_id)
                     if row is None or str(row.target_type) != "server" or not row.target_id:
                         return False
-                    return authorize_server_action(live_ctx, str(row.target_id), "view")
+                    return authorize_server_action(
+                        live_ctx, str(row.target_id), operation_action(str(row.type))
+                    )
         except Exception:
             return False
         return True

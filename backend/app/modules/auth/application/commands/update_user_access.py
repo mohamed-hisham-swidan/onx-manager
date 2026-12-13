@@ -35,6 +35,9 @@ class UpdateUserAccessCommand(Command):
     is_active: bool | None = None
     requester_id: str | None = None
     requester_roles: list[str] | None = None
+    caller_auth_type: str | None = None
+    caller_permissions: list[str] | None = None
+    caller_is_owner: bool = False
 
 
 class UpdateUserAccessHandler(CommandHandler[UpdateUserAccessCommand]):
@@ -56,6 +59,10 @@ class UpdateUserAccessHandler(CommandHandler[UpdateUserAccessCommand]):
                 all_servers_access=command.all_servers_access,
                 denied_permissions=command.denied_permissions,
                 requester_roles=command.requester_roles,
+                requester_id=command.requester_id,
+                caller_auth_type=command.caller_auth_type,
+                caller_permissions=command.caller_permissions,
+                caller_is_owner=command.caller_is_owner,
                 validate_servers_exist=True,
             )
 

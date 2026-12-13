@@ -11,8 +11,12 @@ from app.api.v1.schemas.common import BaseResponse
 from app.api.v1.schemas.versioning import StartBranchRunResponse
 from app.core.allowlist import validate_canonical_relpath
 from app.core.exceptions import UntrustedDownloadHostError, ValidationError
+from app.core.upstream import upstream_segment
 from app.modules.versioning.domain.lockfile import parse_lec_key
-from app.modules.versioning.infrastructure.download_allowlist import normalize_allowed_host
+from app.modules.versioning.infrastructure.download_allowlist import (
+    normalize_allowed_host,
+    resolve_download_ip,
+)
 
 
 def _validate_and_normalize_lec_key(raw_key: str) -> str:
@@ -163,6 +167,8 @@ class ServerP55SettingsUpdateRequest(BaseModel):
         for raw in value:
             try:
                 host = normalize_allowed_host(raw)
+                if host not in seen:
+                    resolve_download_ip(host)
             except UntrustedDownloadHostError as exc:
                 raise ValueError(str(exc)) from exc
             if host not in seen:
@@ -278,6 +284,13 @@ class PlanUpgradeRequest(BaseModel):
     def _validate_branch(cls, value: str | None) -> str | None:
         return _validate_optional_branch(value)
 
+    @field_validator("target_mc", "target_loader_version")
+    @classmethod
+    def _validate_target(cls, value: str) -> str:
+        try:
+            return upstream_segment(value)
+        except ValidationError as exc:
+            raise ValueError("Invalid upgrade target") from exc
     @field_validator("target_lec_key")
     @classmethod
     def _validate_target_lec_key(cls, value: str | None) -> str | None:

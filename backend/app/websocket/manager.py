@@ -21,6 +21,7 @@ DEFAULT_CLOSE_TIMEOUT_SECONDS = 1.0
 DEFAULT_MAX_PENDING_SENDS = 8
 
 ChannelAuthorizerFn = Callable[[str], bool | Awaitable[bool]]
+EventFrame = Callable[[str], bytes | None]
 
 
 @dataclass
@@ -362,7 +363,7 @@ class ConnectionRegistry:
     async def broadcast(self, channel: str, data: bytes) -> int:
         return await self.broadcast_channels({channel}, data)
 
-    async def broadcast_channels(self, channels: set[str], data: bytes) -> int:
+    async def broadcast_channels(self, channels: set[str], data: bytes | EventFrame) -> int:
         if not channels:
             return 0
         async with self._lock:
@@ -414,7 +415,7 @@ class ConnectionRegistry:
     async def _send_to_entry(
         self,
         entry: _ConnectionEntry,
-        data: bytes,
+        data: bytes | EventFrame,
         *,
         channels: set[str] | None,
     ) -> bool:
@@ -556,7 +557,7 @@ class ConnectionRegistry:
         return sent
 
     async def _write_frame(
-        self, entry: _ConnectionEntry, data: bytes, channel: str | None,
+        self, entry: _ConnectionEntry, data: bytes | EventFrame, channel: str | None,
     ) -> bool:
         if (
             not entry.active
@@ -564,6 +565,11 @@ class ConnectionRegistry:
             or (channel is not None and channel not in entry.channels)
         ):
             return False
+        if callable(data):
+            frame = data(entry.user_id or "")
+            if frame is None:
+                return False
+            data = frame
         await entry.ws.send_bytes(data)
         return True
 

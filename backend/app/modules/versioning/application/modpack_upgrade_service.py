@@ -49,6 +49,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.host_state import HostStateLayout, validate_server_segment
+from app.core.upstream import upstream_segment
 from app.modules.backup.infrastructure.models import BackupJobModel
 from app.modules.plugin.infrastructure.providers.modrinth import ModrinthProvider
 from app.modules.server.application.services.jar_service import (
@@ -544,7 +545,7 @@ def _default_target_lec_key(
 
 async def _resolve_purpur_latest_build(mc_version: str) -> str | None:
     """Resolve the latest concrete Purpur build number for ``mc_version``."""
-    mc_clean = (mc_version or "").strip()
+    mc_clean = upstream_segment(mc_version) if mc_version else ""
     if not mc_clean:
         return None
     import aiohttp
@@ -567,7 +568,7 @@ async def _resolve_purpur_latest_build(mc_version: str) -> str | None:
 
 async def _resolve_fabric_latest_loader_version(mc_version: str) -> str | None:
     """Resolve the latest stable Fabric loader version for ``mc_version``."""
-    mc_clean = (mc_version or "").strip()
+    mc_clean = upstream_segment(mc_version) if mc_version else ""
     if not mc_clean:
         return None
     import aiohttp
@@ -605,7 +606,7 @@ async def _resolve_fabric_latest_loader_version(mc_version: str) -> str | None:
 async def _resolve_latest_loader_version(loader_id: str, mc_version: str) -> str | None:
     """Resolve ``"latest"`` or empty loader version to a concrete build/version string."""
     loader = (loader_id or "").strip().lower()
-    mc_clean = (mc_version or "").strip()
+    mc_clean = upstream_segment(mc_version) if mc_version else ""
     if not loader or not mc_clean:
         return None
     if loader == "paper":
@@ -940,6 +941,9 @@ class ModpackUpgradeService:
         current_lockfile: LockfileV21 | None = None,
     ) -> tuple[ServerUpgradeModel, CompatibilityMatrix]:
         """Adopt baseline if Simple, build hash-only matrix, and persist ``ServerUpgradeModel``."""
+        upstream_segment(target_mc)
+        if target_loader.version is not None:
+            upstream_segment(target_loader.version)
         segment = validate_server_segment(server_id)
         resolved_mode = await self._resolve_server_mode(segment, mode)
 
@@ -1649,7 +1653,8 @@ class ModpackUpgradeService:
         on_progress: Callable[[int, int | None], Awaitable[None]] | None = None,
     ) -> LockfileFile | None:
         loader_id = (target_loader.id or "").strip().lower()
-        loader_ver = (target_loader.version or "latest").strip() or "latest"
+        target_mc = upstream_segment(target_mc)
+        loader_ver = upstream_segment(target_loader.version or "latest")
         expected_sha256: str | None = None
         expected_size: int | None = None
 
@@ -1674,6 +1679,7 @@ class ModpackUpgradeService:
                 installer_ver = await resolve_fabric_installer_version()
                 if is_invalid_fabric_installer_version(installer_ver, loader_ver):
                     installer_ver = DEFAULT_FABRIC_INSTALLER_VERSION
+                installer_ver = upstream_segment(installer_ver)
                 candidate_urls = [
                     f"{base_url}/v2/versions/loader/{target_mc}/{loader_ver}/{installer_ver}/server/jar"
                     for base_url in get_fabric_meta_bases(include_community_mirror=False)
