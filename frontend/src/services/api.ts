@@ -601,6 +601,10 @@ export function createApiClient(
       request<Record<string, unknown>>(`/api/v1/servers/${serverId}/start`, {
         method: "POST", params: lastCommit ? { start_on_last_commit: "true" } : undefined,
       }),
+    getServerIsolation: (serverId: string) =>
+      request<{ isolated: boolean }>(`/api/v1/servers/${serverId}/isolation`),
+    isolateServer: (serverId: string) =>
+      request<{ isolated: boolean }>(`/api/v1/servers/${serverId}/isolation`, { method: "POST" }),
     stopServer: (serverId: string, reason?: string) =>
       request<Record<string, unknown>>(`/api/v1/servers/${serverId}/stop`, { method: "POST", body: { reason: reason ?? "" } }),
     restartServer: (serverId: string, lastCommit = false) =>

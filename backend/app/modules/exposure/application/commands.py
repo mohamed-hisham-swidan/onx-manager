@@ -839,6 +839,37 @@ def _require_routes_detached(exposure: ServerExposure | None) -> None:
         )
 
 
+async def routes_detached(server_id: str) -> bool:
+    async with UnitOfWork() as uow:
+        rows = await SQLServerExposureRepository(uow.session).list_by_server(server_id)
+    return all(
+        row.desired_state == DesiredState.DISABLED
+        and not any(t.error_code == TEARDOWN_PENDING for t in row.targets)
+        and (row.method != ExposureMethod.CLOUDFLARE_TCP or not get_server_cloudflared_supervisor(
+            _exposure_supervisor_key(server_id, row.branch_name)
+        ).is_running)
+        for row in rows
+    )
+
+
+async def isolate_server_routes(server_id: str, events: EventBus | None) -> bool:
+    async with _server_route_lock(server_id):
+        async with UnitOfWork() as uow:
+            rows = await SQLServerExposureRepository(uow.session).list_by_server(server_id)
+        confirmed = True
+        for row in rows:
+            try:
+                async with asyncio.timeout(30):
+                    disabled = await _disable_server_route(
+                        server_id, row.branch_name, event_bus=events
+                    )
+                    _require_routes_detached(disabled)
+            except Exception:
+                logger.warning("Route removal unconfirmed for server %s", server_id)
+                confirmed = False
+        return confirmed and await routes_detached(server_id)
+
+
 async def teardown_server_routes(server_id: str, *, event_bus: EventBus | None = None) -> None:
     """Detach only this server's routes before deleting its runtime or exposure records."""
     async with UnitOfWork() as uow:

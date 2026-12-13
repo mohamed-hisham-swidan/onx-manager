@@ -243,7 +243,9 @@ export function ServerVitalsRail({
   const canProbe = isRunning && publicAddress && exposure?.method !== "cloudflare_tcp" &&
     exposure?.aggregate_status !== "STARTING";
 
-  // Real numeric Server Port (NEVER the Docker bridge IP!)
+  const hidePort = exposure?.desired_state === "ENABLED"
+    ? exposure.method === "playit"
+    : !isBranchView && resolvedAccess.kind === "playit";
   const displayPort = isBranchView
     ? branchGamePort
       ? String(branchGamePort)
@@ -346,31 +348,33 @@ export function ServerVitalsRail({
         </div>
 
         {/* Port & Uptime 2-Column Compact Grid */}
-        <div className="grid grid-cols-2 gap-2.5">
-          <div
-            data-testid="server-port-widget"
-            className="min-w-0"
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">
-                Server Port
-              </span>
-              {displayPort !== "Unallocated" && (
-                <button
-                  type="button"
-                  onClick={() => copy(displayPort, "Port copied to clipboard")}
-                  className="p-0.5 rounded text-text-muted hover:text-text-primary transition-colors cursor-pointer"
-                  title="Copy server port"
-                  aria-label="Copy server port"
-                >
-                  <Icon name="copy" size={11} />
-                </button>
-              )}
+        <div className={`grid gap-2.5 ${hidePort ? "" : "grid-cols-2"}`}>
+          {!hidePort && (
+            <div
+              data-testid="server-port-widget"
+              className="min-w-0"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+                  Server Port
+                </span>
+                {displayPort !== "Unallocated" && (
+                  <button
+                    type="button"
+                    onClick={() => copy(displayPort, "Port copied to clipboard")}
+                    className="p-0.5 rounded text-text-muted hover:text-text-primary transition-colors cursor-pointer"
+                    title="Copy server port"
+                    aria-label="Copy server port"
+                  >
+                    <Icon name="copy" size={11} />
+                  </button>
+                )}
+              </div>
+              <p className="font-mono text-sm font-bold tabular-nums text-text-primary mt-0.5">
+                {displayPort}
+              </p>
             </div>
-            <p className="font-mono text-sm font-bold tabular-nums text-text-primary mt-0.5">
-              {displayPort}
-            </p>
-          </div>
+          )}
 
           <div
             data-testid="server-uptime-widget"

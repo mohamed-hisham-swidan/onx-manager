@@ -42,17 +42,17 @@ All six skins ship in dark and light (12 base palettes) with `--bg-canvas` and `
 
 **D09 target, not shipped:** test elevation, selection, focus, disabled and pending states, action hover/press, and overlay scrims in both modes of every skin and with accent overrides. Light cards and elevated surfaces currently share white; several overlays use literal black scrims. Establish the semantic hierarchy and test effective component contrast and reflow at 320 CSS px and browser zoom before decorative tuning.
 
-1. **`Obsidian Graphite` (`graphite`, Default)**:
+1. **`Graphite` (`graphite`, Default)**:
    - Deep carbon canvas, navy-carbon surfaces, and cobalt accents.
-2. **`Midnight Nord` (`azure`)**:
+2. **`Midnight` (`azure`)**:
    - Deep arctic slate surfaces with ice cyan accents.
-3. **`Tokyo Night` (`amethyst`)**:
+3. **`Iris` (`amethyst`)**:
    - Deep atmospheric indigo with soft periwinkle accents.
-4. **`Cyber Matrix` (`emerald`)**:
+4. **`Evergreen` (`emerald`)**:
    - Muted pine surfaces with mint teal accents.
-5. **`Titanium Monolith` (`amber`)**:
+5. **`Titanium` (`amber`)**:
    - Warm gunmetal surfaces with platinum-silver accents.
-6. **`Deep Rosé / Wine` (`crimson`)**:
+6. **`Burgundy` (`crimson`)**:
    - Muted dark plum surfaces with soft coral-rosé accents.
 
 ### Border Contrast Policy

@@ -967,6 +967,9 @@ async def test_activity_subscriber_maps_domain_events_and_handles_edge_cases() -
         "versioning.promoted",
     ]
     assert "exit code: 1" in repo.logs[3].summary
+    # Default tier is tier_1, so the completion renders as a Quick Snapshot
+    # with the backup ID truncated to 8 characters.
+    assert repo.logs[8].summary == "Quick Snapshot completed (ID: bk-12345)"
     assert repo.logs[6].summary == "Plugin/mod 'SkinsRestorer 15.12.6' enabled"
     assert repo.logs[7].summary == "Plugin/mod 'TAB v6.2.1' disabled"
     assert "cm-abcde" in repo.logs[12].summary

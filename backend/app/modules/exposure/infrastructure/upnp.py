@@ -79,7 +79,9 @@ class _Gateway:
         return _Mapping(entry[0], entry[1], entry[2])
 
     async def delete_port_mapping(self, external_port: int, protocol: str) -> None:
-        await asyncio.to_thread(self._client.deleteportmapping, external_port, protocol)
+        deleted = await asyncio.to_thread(self._client.deleteportmapping, external_port, protocol)
+        if not deleted:
+            raise RuntimeError("Router did not confirm mapping removal")
 
 
 class AsyncUPnPService:

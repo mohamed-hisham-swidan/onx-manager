@@ -532,6 +532,49 @@ async def stop_server(
     )
 
 
+def _require_isolation_role(user: dict) -> None:
+    from app.core.authorization import is_owner_context
+    from app.core.exceptions import PermissionDenied
+
+    if user.get("auth_type") == "api_key" and not {
+        "admin:full", "global:*", "global.*"
+    }.intersection(user.get("permissions", [])):
+        raise PermissionDenied("Emergency isolation requires full administrative scope")
+    roles = {str(role).lower() for role in user.get("roles", [])}
+    if user.get("db_resolved"):
+        roles = {str(user.get("global_role")).lower()}
+    if not is_owner_context(user) and "admin" not in roles:
+        raise PermissionDenied("Only an owner or administrator can isolate a server")
+
+
+@router.get("/{server_id}/isolation", response_model=dict)
+async def get_server_isolation(
+    server_id: str,
+    current_user: Annotated[dict, Depends(require_admin_or_owner("admin:full"))],
+) -> dict:
+    from app.modules.exposure.application.isolation import isolation_status
+
+    _require_isolation_role(current_user)
+    return {"isolated": await isolation_status(server_id)}
+
+
+@router.post("/{server_id}/isolation", response_model=dict)
+async def isolate_server_network(
+    server_id: str,
+    current_user: Annotated[dict, Depends(require_admin_or_owner("admin:full"))],
+    command_bus: Annotated[CommandBus, Depends(get_command_bus)],
+    event_bus: Annotated[EventBus | None, Depends(get_event_bus)],
+    runtime_service: Annotated[Any, Depends(get_branch_runtime_service)],
+) -> dict:
+    from app.modules.exposure.application.isolation import isolate_server
+
+    _require_isolation_role(current_user)
+    await isolate_server(
+        server_id, _power_actor_id(current_user), command_bus, event_bus, runtime_service
+    )
+    return {"isolated": True}
+
+
 @router.post("/{server_id}/restart", response_model=dict)
 async def restart_server(
     server_id: str,

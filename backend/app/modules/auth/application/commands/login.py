@@ -19,7 +19,7 @@ from app.modules.auth.infrastructure.jwt import (
 )
 from app.modules.auth.infrastructure.permissions import PermissionEvaluator
 from app.modules.auth.infrastructure.repository import SQLUserRepository
-from app.modules.auth.infrastructure.sessions import issue_session
+from app.modules.auth.infrastructure.sessions import device_name, issue_session
 
 _DUMMY_PASSWORD_HASH: str | None = None
 
@@ -110,7 +110,8 @@ class LoginHandler(CommandHandler[LoginCommand]):
                 uow.session,
                 str(user.user_id),
                 remember_me=bool(command.remember_me),
-                device_label=command.device_label,
+                device_label=(command.device_label or "").strip()
+                or device_name(command.user_agent),
                 now=now_utc,
             )
 

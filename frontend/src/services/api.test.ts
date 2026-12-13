@@ -206,6 +206,26 @@ describe("createApiClient", () => {
     );
   });
 
+  it("getServerIsolation sends GET to /api/v1/servers/{id}/isolation", async () => {
+    vi.mocked(fetch).mockImplementationOnce(mockFetch({ isolated: false }));
+    const result = await api.getServerIsolation("s1");
+    expect(fetch).toHaveBeenCalledWith(
+      "http://localhost:8000/api/v1/servers/s1/isolation",
+      expect.objectContaining({ method: "GET" }),
+    );
+    expect(result).toEqual({ isolated: false });
+  });
+
+  it("isolateServer sends POST to /api/v1/servers/{id}/isolation", async () => {
+    vi.mocked(fetch).mockImplementationOnce(mockFetch({ isolated: true }));
+    const result = await api.isolateServer("s1");
+    expect(fetch).toHaveBeenCalledWith(
+      "http://localhost:8000/api/v1/servers/s1/isolation",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(result).toEqual({ isolated: true });
+  });
+
   it("retryProvisioning sends POST to /api/v1/servers/{id}/retry-provisioning", async () => {
     vi.mocked(fetch).mockImplementationOnce(mockFetch({ server_id: "s1", status: "provisioning" }));
     const result = await api.retryProvisioning("s1");

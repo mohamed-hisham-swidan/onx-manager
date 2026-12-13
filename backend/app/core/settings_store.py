@@ -251,6 +251,10 @@ def get_live_settings() -> LiveSettings:
     return _live
 
 
+def effective_startup_timeout(override: int | None) -> int:
+    return override or get_live_settings().server_startup_timeout_seconds
+
+
 def update_settings(updates: dict[str, Any]) -> tuple[LiveSettings, list[str]]:
     """Apply *updates* to the live store, persist to YAML, and return
     ``(updated_instance, list_of_restart_required_fields_that_were_changed)``.

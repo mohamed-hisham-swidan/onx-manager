@@ -12,6 +12,7 @@ from app.core.event_bus import EventBus
 from app.core.exceptions import ConflictError, ServerNotRunningError
 from app.core.idempotency import IdempotencyKey
 from app.core.persistence.unit_of_work import UnitOfWork
+from app.core.settings_store import effective_startup_timeout
 from app.modules.server.application.lifecycle_lock import (
     LifecycleRecoveryRequiredError,
     get_lifecycle_lease_manager,
@@ -192,6 +193,7 @@ class StopServerHandler(CommandHandler[StopServerCommand]):
                     handle=handle,
                     repo_get=sql_get_server,
                     repo_save=lambda s: sql_save_server(s, self._event_bus),
+                    startup_timeout=effective_startup_timeout(current.startup_timeout_seconds),
                 )
             warnings = [] if confirmed else [failure]
             return CommandResult(

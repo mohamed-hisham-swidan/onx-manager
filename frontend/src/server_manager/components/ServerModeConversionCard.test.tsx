@@ -123,7 +123,8 @@ describe("ServerModeConversionCard", () => {
 
   it("renders Simple mode state without redundant View Server Backups button and enables conversion when stopped", () => {
     renderCard({ mode: "simple", status: "stopped" });
-    expect(screen.getByText("Mode: Simple")).toBeInTheDocument();
+    expect(screen.getByText("Simple")).toBeInTheDocument();
+    expect(screen.queryByText("Mode: Simple")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "View Server Backups" })).not.toBeInTheDocument();
     const btn = screen.getByRole("button", { name: /Convert to Advanced/ });
     expect(btn).not.toBeDisabled();
@@ -155,7 +156,8 @@ describe("ServerModeConversionCard", () => {
 
   it("renders Advanced mode state with untouched source explanation", () => {
     renderCard({ mode: "advanced", status: "running" });
-    expect(screen.getByText("Mode: Advanced")).toBeInTheDocument();
+    expect(screen.getByText("Advanced")).toBeInTheDocument();
+    expect(screen.queryByText("Mode: Advanced")).not.toBeInTheDocument();
     expect(screen.getByText(/brand-new Simple server/i)).toBeInTheDocument();
     expect(screen.getByText(/NOT modified or deleted/i)).toBeInTheDocument();
     expect(screen.getByText(/Recommendation: Stop server before converting/i)).toBeInTheDocument();

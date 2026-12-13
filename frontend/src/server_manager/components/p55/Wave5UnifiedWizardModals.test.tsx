@@ -1041,7 +1041,10 @@ describe("Wave 5 — Unified Centered Modal Wizards", () => {
       await user.clear(mcInput);
       await user.type(mcInput, "1.21.11");
 
-      await user.click(screen.getByRole("button", { name: /Run Compatibility Matrix/i }));
+      expect(
+        screen.queryByRole("button", { name: /Run Compatibility Matrix/i }),
+      ).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /Check Compatibility/i }));
 
       await waitFor(() =>
         expect(mockApi.planServerUpgrade).toHaveBeenCalledWith(

@@ -181,14 +181,19 @@ describe("SettingsPage", () => {
     });
   });
 
-  it("opens Update inside Settings even if the general settings request failed", async () => {
-    mockError = new Error("Could not load general settings");
-    getUpdate.mockResolvedValue({ current: "v0.1.0", native: false });
+  it("defers the Update sidebar entry: ?tab=update falls back to General and never queries update status", async () => {
     renderPage("/settings?tab=update");
 
-    expect(await screen.findByText("Installed release: v0.1.0")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "General" })).toBeInTheDocument();
+    expect(screen.getByText("Host Resource Reserve")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Settings" })).toBeInTheDocument();
-    expect(screen.getAllByRole("tab", { name: "Update" })[0]).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByRole("tab", { name: "Update" })).not.toBeInTheDocument();
+    expect(screen.getAllByRole("tab", { name: "General" })[0]).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.queryByText(/Installed release:/)).not.toBeInTheDocument();
+    expect(getUpdate).not.toHaveBeenCalled();
   });
 
   it("renders 2-column settings shell and everyday General sections", () => {
@@ -499,6 +504,41 @@ describe("SettingsPage", () => {
     expect(revokeOtherBrowserSessions).toHaveBeenCalledOnce();
     expect(screen.getByText("This device")).toBeInTheDocument();
   });
+  it("shows stored device labels trimmed and falls back to Unknown device for blank or missing labels", async () => {
+    mockData = null;
+    mockError = new Error("403 Forbidden");
+    const now = new Date().toISOString();
+    useAuthStore.setState({ user: {
+      user_id: "viewer", email: null, display_name: "Viewer", is_active: true,
+      roles: ["viewer"], created_at: now, last_login_at: null, auth_type: "cookie",
+      session_id: "current-session",
+    } });
+    const base = {
+      remember_me: false, created_at: now, last_activity_at: now,
+      idle_expires_at: now, absolute_expires_at: now,
+    };
+    listBrowserSessions.mockResolvedValueOnce([
+      { ...base, session_id: "other-blank", current: false, device_label: "   " },
+      { ...base, session_id: "other-missing", current: false, device_label: null },
+      {
+        ...base, session_id: "current-session", current: true,
+        device_label: "  Chrome · Windows  ",
+      },
+    ]);
+    renderPage("/settings?tab=sessions");
+
+    expect(await screen.findByText("Chrome · Windows")).toBeInTheDocument();
+    expect(screen.queryByText("  Chrome · Windows  ")).not.toBeInTheDocument();
+    expect(screen.getAllByText("Unknown device")).toHaveLength(2);
+    expect(
+      screen.getByRole("button", { name: "Revoke current session on Chrome · Windows" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getAllByRole("button", { name: "Revoke session on Unknown device" }),
+    ).toHaveLength(2);
+    expect(screen.getByText("This device")).toBeInTheDocument();
+  });
+
   it("allows non-admin users to access Appearance and API Keys tabs when global settings returns 403", async () => {
     mockData = null;
     mockError = new Error("403 Forbidden - permission 'settings:read' required");

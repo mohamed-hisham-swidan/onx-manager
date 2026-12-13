@@ -1,13 +1,76 @@
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { createAuthenticatedApi } from "@/services/api";
+import { queryKeys } from "@/services/queryClient";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Button } from "@/components/ui/Button";
 import { Icon } from "@/components/ui/Icon";
 
+function NetworkIsolation({ serverId }: { serverId: string }) {
+  const [confirm, setConfirm] = useState(false);
+  const client = useQueryClient();
+  const key = ["exposure", "isolation", serverId] as const;
+  const status = useQuery({
+    queryKey: key,
+    queryFn: () => createAuthenticatedApi().getServerIsolation(serverId),
+    staleTime: 0,
+    refetchInterval: (query) => query.state.data?.isolated ? 10_000 : false,
+    retry: false,
+  });
+  const isolate = useMutation({
+    mutationFn: () => createAuthenticatedApi().isolateServer(serverId),
+    onSuccess: async (result) => {
+      await client.cancelQueries({ queryKey: key });
+      client.setQueryData(key, result);
+    },
+    onSettled: () => {
+      setConfirm(false);
+      void client.invalidateQueries({ queryKey: queryKeys.servers.all });
+      void client.invalidateQueries({
+        queryKey: queryKeys.exposure.all,
+        predicate: ({ queryKey }) => queryKey[2] === serverId && queryKey[1] !== "isolation",
+      });
+    },
+  });
+  const isolated = status.data?.isolated && !status.isError && !isolate.isError;
+  return (
+    <section className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border-subtle bg-surface-card p-4">
+      <div className="min-w-0 flex-1 space-y-1">
+        <h3 className="text-sm font-semibold text-text-primary">Network access</h3>
+        {isolated ? (
+          <p className="text-xs text-text-secondary">
+            <strong className="text-status-warning">Isolated</strong> · Review manual forwarding before starting the server.
+            Restore managed access in Network &amp; Exposure.
+          </p>
+        ) : (
+          <p className="text-xs text-text-muted">Force stop this server and its branches and disable all managed public routes.</p>
+        )}
+        {(isolate.isError || status.isError) && (
+          <p role="alert" className="text-xs text-status-danger">Isolation unconfirmed. Check runtime and managed routes, then retry.</p>
+        )}
+      </div>
+      <Button variant="danger" icon="lock" disabled={isolate.isPending} onClick={() => setConfirm(true)}>
+        {isolate.isPending ? "Isolating…" : "Isolate Server (Kill Network)"}
+      </Button>
+      <ConfirmDialog open={confirm} title="Isolate this server?" variant="danger"
+        description="Disconnects everyone and force stops this server and its branches. Unsaved progress may be lost. ONX will disable PlayIt, managed port forwarding and Cloudflare TCP. Manual router rules remain in place. Other servers and the panel stay online."
+        confirmLabel="Isolate Server" isPending={isolate.isPending}
+        onConfirm={() => isolate.mutate()} onCancel={() => setConfirm(false)} />
+    </section>
+  );
+}
+
 export interface DangerZoneTabProps {
+  serverId: string;
+  canIsolate: boolean;
   canDelete: boolean;
   isDeleting: boolean;
   onRequestDelete: () => void;
 }
 
 export function DangerZoneTab({
+  serverId,
+  canIsolate,
   canDelete,
   isDeleting,
   onRequestDelete,
@@ -19,9 +82,11 @@ export function DangerZoneTab({
           Danger Zone
         </h2>
         <p className="text-xs text-text-muted">
-          Irreversible actions for this server.
+          Emergency controls and permanent deletion for this server.
         </p>
       </header>
+
+      {canIsolate && <NetworkIsolation key={serverId} serverId={serverId} />}
 
       <section
         data-testid="server-danger-zone"

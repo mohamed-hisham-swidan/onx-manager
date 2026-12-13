@@ -42,9 +42,9 @@ from app.modules.versioning.infrastructure.nbt_reader import (
     verify_level_dat_target,
 )
 
-DEFAULT_HEALTH_GATE_BOOT_TIMEOUT_SECONDS = 300
-MIN_HEALTH_GATE_BOOT_TIMEOUT_SECONDS = 300
-MAX_HEALTH_GATE_BOOT_TIMEOUT_SECONDS = 900
+DEFAULT_HEALTH_GATE_BOOT_TIMEOUT_SECONDS = 600
+MIN_HEALTH_GATE_BOOT_TIMEOUT_SECONDS = 30
+MAX_HEALTH_GATE_BOOT_TIMEOUT_SECONDS = 1800
 LEVEL_DAT_MTIME_POLL_INTERVAL_SECONDS = 0.5
 LEVEL_DAT_MTIME_MAX_WAIT_SECONDS = 15.0
 RCON_COMMAND_TIMEOUT_SECONDS = 5.0
@@ -120,7 +120,7 @@ def _extract_startup_version_banner(logs: str | list[str]) -> str | None:
 
 
 def validate_health_gate_timeout(timeout_seconds: int) -> int:
-    """Validate ``health_gate_boot_timeout_seconds`` is an integer in ``300..900``."""
+    """Validate ``health_gate_boot_timeout_seconds`` is an integer in ``30..1800``."""
     if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int):
         raise ValidationError(
             "health_gate_boot_timeout_seconds must be an integer",

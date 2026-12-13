@@ -8,6 +8,22 @@ import type { ServerDetailResponse } from "@/server_manager/types";
 
 const mockDeleteMutate = vi.fn();
 const mockUpdateMutateAsync = vi.fn();
+const { mockGetServerIsolation, mockIsolateServer } = vi.hoisted(() => ({
+  mockGetServerIsolation: vi.fn(),
+  mockIsolateServer: vi.fn(),
+}));
+
+vi.mock("@/services/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/services/api")>();
+  return {
+    ...actual,
+    createAuthenticatedApi: () => ({
+      ...actual.createAuthenticatedApi(),
+      getServerIsolation: mockGetServerIsolation,
+      isolateServer: mockIsolateServer,
+    }),
+  };
+});
 const mockServer: ServerDetailResponse = {
   server_id: "srv-settings-1",
   name: "Production SMP",
@@ -73,7 +89,7 @@ vi.mock("@/server_manager/components/p55/ServerP55SettingsCard", () => ({
   ServerP55SettingsCard: () => <div data-testid="server-p55-settings-card">P55 Card</div>,
 }));
 
-function renderSettingsPage(serverId = "srv-settings-1") {
+function renderSettingsPage(serverId = "srv-settings-1", roles: string[] = ["owner"]) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   qc.setQueryData(["auth", "me"], {
     user_id: "u1",
@@ -81,8 +97,8 @@ function renderSettingsPage(serverId = "srv-settings-1") {
     email: null,
     display_name: "Admin",
     is_active: true,
-    roles: ["owner"],
-    permissions: ["admin:full"],
+    roles,
+    permissions: roles.includes("owner") || roles.includes("admin") ? ["admin:full"] : [],
     created_at: "",
     last_login_at: null,
   });
@@ -105,6 +121,8 @@ describe("ServerSettingsPage", () => {
     mockError = null;
     mockDeleteMutate.mockClear();
     mockUpdateMutateAsync.mockClear();
+    mockGetServerIsolation.mockReset().mockResolvedValue({ isolated: false });
+    mockIsolateServer.mockReset().mockResolvedValue({ isolated: true });
   });
 
   it("shows loading skeletons while loading", () => {
@@ -138,6 +156,39 @@ describe("ServerSettingsPage", () => {
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(screen.getByText('Delete "Production SMP"?')).toBeInTheDocument();
   });
+
+  it.each([["owner"], ["admin"]])(
+    "shows network isolation controls and queries status for %s role",
+    async (role) => {
+      const user = userEvent.setup();
+      renderSettingsPage("srv-settings-1", [role]);
+
+      await user.click(document.getElementById("server-settings-tab-danger")!);
+      expect(
+        await screen.findByRole("button", { name: "Isolate Server (Kill Network)" }),
+      ).toBeInTheDocument();
+      expect(mockGetServerIsolation).toHaveBeenCalledWith("srv-settings-1");
+      expect(screen.getByText("Network access")).toBeInTheDocument();
+      expect(screen.getByTestId("server-danger-zone")).toHaveTextContent("Delete Server");
+    },
+  );
+
+  it.each([["viewer"], ["server_admin"]])(
+    "hides network isolation controls and never queries status for %s role",
+    async (role) => {
+      const user = userEvent.setup();
+      renderSettingsPage("srv-settings-1", [role]);
+
+      await user.click(document.getElementById("server-settings-tab-danger")!);
+      expect(screen.getByTestId("server-danger-zone")).toBeInTheDocument();
+      expect(screen.queryByText("Network access")).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Isolate Server (Kill Network)" }),
+      ).not.toBeInTheDocument();
+      expect(mockGetServerIsolation).not.toHaveBeenCalled();
+      expect(mockIsolateServer).not.toHaveBeenCalled();
+    },
+  );
 
   it("dismisses delete confirmation dialog on cancel", async () => {
     const user = userEvent.setup();

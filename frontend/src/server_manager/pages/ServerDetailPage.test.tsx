@@ -451,6 +451,8 @@ describe("ServerDetailPage", () => {
     };
     renderPage();
     expect(screen.getByText("craft.ply.gg:54321")).toBeInTheDocument();
+    expect(screen.queryByTestId("server-port-widget")).not.toBeInTheDocument();
+    expect(screen.queryByText("Server Port")).not.toBeInTheDocument();
   });
 
   it("renders dedicated Server Port widget with copyable port value", () => {

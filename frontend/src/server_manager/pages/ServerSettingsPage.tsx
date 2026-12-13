@@ -556,7 +556,6 @@ export function ServerSettingsPage() {
                   rawDrafts={rawDrafts}
                   errors={validationErrors}
                   disabled={formDisabled}
-                  gitBacked={gitBacked}
                   hostBudget={hostBudget}
                   onUpdateForm={handleUpdateForm}
                   onNumericChange={handleNumericChange}
@@ -582,6 +581,10 @@ export function ServerSettingsPage() {
               {activeTab === "rules" && (
                 <RulesSecurityTab
                   form={form}
+                  rawDrafts={rawDrafts}
+                  onNumericChange={handleNumericChange}
+                  onNumericBlur={handleNumericBlur}
+                  onNumericStep={handleNumericStep}
                   disabled={formDisabled}
                   onUpdateForm={handleUpdateForm}
                 />
@@ -601,6 +604,8 @@ export function ServerSettingsPage() {
 
               {activeTab === "danger" && (
                 <DangerZoneTab
+                  serverId={effectiveServerId}
+                  canIsolate={Boolean(permissions.isOwner || permissions.isAdmin)}
                   canDelete={canDelete}
                   isDeleting={deleteServer.isPending}
                   onRequestDelete={() => setShowDeleteModal(true)}

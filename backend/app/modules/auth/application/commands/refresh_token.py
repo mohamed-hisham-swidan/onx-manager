@@ -20,6 +20,7 @@ from app.modules.auth.infrastructure.permissions import PermissionEvaluator
 from app.modules.auth.infrastructure.repository import SQLUserRepository
 from app.modules.auth.infrastructure.sessions import (
     RotationOutcome,
+    device_name,
     rotate_session,
 )
 from app.modules.shared.value_objects import UserId
@@ -97,6 +98,8 @@ class RefreshTokenHandler(CommandHandler[RefreshTokenCommand]):
                 await uow.commit()
                 raise AuthenticationError("Invalid or revoked refresh token")
 
+            if not rotation.session.device_label:
+                rotation.session.device_label = device_name(command.user_agent)
             repo = SQLUserRepository(uow.session)
             user = await repo.get(UserId(rotation.user_id))
             if not user.is_active:

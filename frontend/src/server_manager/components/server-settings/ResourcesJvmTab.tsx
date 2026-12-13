@@ -20,7 +20,6 @@ export interface ResourcesJvmTabProps {
   rawDrafts: Partial<Record<NumericDraftKey, string>>;
   errors: ServerValidationErrors;
   disabled: boolean;
-  gitBacked: boolean;
   hostBudget?: HostResourceBudget | null;
   onUpdateForm: (patch: Partial<ServerSettingsFormState>) => void;
   onNumericChange: (key: NumericDraftKey, raw: string) => void;
@@ -34,7 +33,6 @@ export function ResourcesJvmTab({
   rawDrafts,
   errors,
   disabled,
-  gitBacked,
   hostBudget,
   onUpdateForm,
   onNumericChange,
@@ -218,11 +216,7 @@ export function ResourcesJvmTab({
         <SettingsRow
           id="srv-setting-startup-timeout"
           label="Server Startup Timeout"
-          description={
-            gitBacked
-              ? "Max seconds to wait before marking boot failed (server-wide)."
-              : "Max seconds to wait before marking boot failed."
-          }
+          description="Seconds to wait for startup and post-upgrade boot checks across this server."
           alignTop
         >
           <div className="flex flex-col items-start sm:items-end gap-2 w-full">

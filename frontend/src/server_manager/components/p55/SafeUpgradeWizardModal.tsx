@@ -62,7 +62,7 @@ type MatrixFilter = "all" | "blockers" | "updates" | "custom";
 
 const UPGRADE_WIZARD_STEPS: WizardStepDefinition[] = [
   { step: 1, label: "Target" },
-  { step: 2, label: "Matrix" },
+  { step: 2, label: "Compatibility" },
   { step: 3, label: "Apply" },
   { step: 4, label: "Complete" },
 ];
@@ -1852,7 +1852,7 @@ function SafeUpgradeWizardModalInner({
           loading={isPlanning}
           onClick={() => void handlePlan()}
         >
-          Run Compatibility Matrix
+          Check Compatibility
         </Button>
       </div>
     ) : effectiveStep === 2 ? (

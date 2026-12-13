@@ -3325,9 +3325,11 @@ class TestNbtSlpAndHealthGate:
         self, tmp_path: Path
     ) -> None:
         with pytest.raises(ValidationError):
-            validate_health_gate_timeout(299)
+            validate_health_gate_timeout(29)
         with pytest.raises(ValidationError):
-            validate_health_gate_timeout(901)
+            validate_health_gate_timeout(1801)
+        assert validate_health_gate_timeout(299) == 299
+        assert validate_health_gate_timeout(901) == 901
         with pytest.raises(ValidationError):
             validate_health_gate_timeout(True)  # type: ignore[arg-type]
         assert validate_health_gate_timeout(300) == 300
@@ -7789,7 +7791,9 @@ class TestModpackUpgradeApi:
         for sid in (SIMPLE_SERVER_ID, ADV_SERVER_ID):
             g = await api.client.get(f"/api/v1/servers/{sid}/p55-settings", headers=api.headers)
             assert g.status_code == 200
-            assert g.json()["health_gate_boot_timeout_seconds"] == 300
+            # No per-server startup override: unified resolution falls back to
+            # the live 600 default, not the legacy health-gate column (300).
+            assert g.json()["health_gate_boot_timeout_seconds"] == 600
             assert "cdn.modrinth.com" in g.json()["default_allowed_hosts"]
 
             u = await api.client.put(
@@ -7808,7 +7812,26 @@ class TestModpackUpgradeApi:
             assert u.json()["allow_experimental_paper_builds"] is True
             assert u.json()["download_host_allowlist"] == ["example.com"]
 
-        for bad_timeout in (299, 901):
+        # Unified override: the legacy p55 write lands on
+        # ``startup_timeout_seconds``; the legacy health-gate column is untouched.
+        async with database.session_factory() as session:
+            for sid in (SIMPLE_SERVER_ID, ADV_SERVER_ID):
+                row = await session.get(ServerModel, sid)
+                assert row is not None
+                assert row.startup_timeout_seconds == 600
+                assert row.health_gate_boot_timeout_seconds == 300
+
+        # Gate range widened to the startup range 30..1800: boundaries and the
+        # formerly rejected 299/901 are accepted; only outside values fail.
+        for ok_timeout in (30, 299, 901, 1800):
+            ok_res = await api.client.put(
+                f"/api/v1/servers/{SIMPLE_SERVER_ID}/p55-settings",
+                json={"health_gate_boot_timeout_seconds": ok_timeout},
+                headers=api.headers,
+            )
+            assert ok_res.status_code == 200, (ok_timeout, ok_res.text)
+            assert ok_res.json()["health_gate_boot_timeout_seconds"] == ok_timeout
+        for bad_timeout in (29, 1801):
             assert (
                 await api.client.put(
                     f"/api/v1/servers/{SIMPLE_SERVER_ID}/p55-settings",
@@ -7816,6 +7839,13 @@ class TestModpackUpgradeApi:
                     headers=api.headers,
                 )
             ).status_code == 422
+        restore = await api.client.put(
+            f"/api/v1/servers/{SIMPLE_SERVER_ID}/p55-settings",
+            json={"health_gate_boot_timeout_seconds": 600},
+            headers=api.headers,
+        )
+        assert restore.status_code == 200
+        assert restore.json()["health_gate_boot_timeout_seconds"] == 600
         for bad_host in ("127.0.0.1", "https://example.com", "*.example.com"):
             assert (
                 await api.client.put(
@@ -8082,7 +8112,9 @@ class TestModpackUpgradeApi:
         async with database.session_factory() as session:
             srv = await session.get(ServerModel, SIMPLE_SERVER_ID)
             assert srv is not None
-            srv.health_gate_boot_timeout_seconds = 450
+            srv.startup_timeout_seconds = 450
+            # Legacy decoy: the gate factory must ignore this column.
+            srv.health_gate_boot_timeout_seconds = 900
             srv.primary_world = "survival_world"
             gate = factory(
                 type("_Upg", (), {"target_mc": "1.21.1", "server_id": SIMPLE_SERVER_ID})(), srv
@@ -10036,6 +10068,9 @@ async def test_prepare_and_rollback_track_operations_around_advanced_live_apply(
         release_backup.set()
     applied = await _wait_for_operation(apply.json()["operation_id"])
     assert applied.status == OperationStatus.COMPLETED, applied.error_message
+    # Apply carried no explicit timeout and the server has no startup override:
+    # max(900, effective 600 + 300) == 900.
+    assert applied.timeout_seconds == 900
     assert await svc.executor.wait_for_task(applied.id, timeout_seconds=5)
     assert observed_backup_step == ["BACKUP_AND_MERGE"]
     assert (await _upgrade_row(upg_id)).status == "confirmed"

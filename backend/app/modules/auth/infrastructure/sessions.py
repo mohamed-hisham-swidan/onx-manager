@@ -59,6 +59,25 @@ def _absolute_ttl(remember_me: bool) -> timedelta:
     return REMEMBER_ABSOLUTE_TTL if remember_me else DEFAULT_ABSOLUTE_TTL
 
 
+def device_name(user_agent: str | None) -> str | None:
+    """Store only recognized display names, never arbitrary header text."""
+    ua = (user_agent or "")[:1024].lower()
+    clients = (
+        ("electron/", "ONX Desktop"), ("onx-manager/", "ONX Desktop"),
+        ("edg/", "Edge"), ("edga/", "Edge"), ("edgios/", "Edge"),
+        ("opr/", "Opera"), ("firefox/", "Firefox"), ("fxios/", "Firefox"),
+        ("chrome/", "Chrome"), ("crios/", "Chrome"), ("safari/", "Safari"),
+    )
+    systems = (
+        ("android", "Android"), ("iphone", "iOS"), ("ipad", "iPadOS"),
+        ("windows", "Windows"), ("cros ", "ChromeOS"), ("mac os", "macOS"),
+        ("linux", "Linux"),
+    )
+    client = next((name for marker, name in clients if marker in ua), None)
+    system = next((name for marker, name in systems if marker in ua), None)
+    return " · ".join(filter(None, (client, system))) or None
+
+
 def _normalize_device_label(device_label: str | None) -> str | None:
     if device_label is None:
         return None

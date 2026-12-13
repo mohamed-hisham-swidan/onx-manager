@@ -1960,7 +1960,9 @@ class TestRequiredBackup:
         assert job.server_id == other_id and job.pinned and job.status is BackupStatus.PENDING
         assert not await storage.exists(f"{backup_id}.tar.gz.enc")
 
-    async def test_required_backup_does_not_replace_existing_publication(self, tmp_path: Path) -> None:
+    async def test_required_backup_does_not_replace_existing_publication(
+        self, tmp_path: Path
+    ) -> None:
         live = tmp_path.resolve() / "server"
         _write_text(live, "world/level.dat", "level")
         server_id, backup_id = await self._seed(live)
@@ -2395,6 +2397,42 @@ class TestBackupTaskAndBaselineHook:
         )
         assert act1 == "backup.started" and "Tier-1" in msg1
         assert act2 == "backup.completed" and "Tier-2" in msg2
+        # Tier-1 completions are Quick Snapshots; the ID is truncated to 8.
+        msg3, act3 = sub._resolve_summary_and_type(
+            BackupCompletedEvent(
+                backup_id="12345678-rid",
+                server_id="srv-1",
+                size_bytes=10,
+                checksum="aa",
+                tier="tier_1",
+            ),
+            "BackupCompletedEvent",
+        )
+        assert act3 == "backup.completed"
+        assert msg3 == "Quick Snapshot completed (ID: 12345678)"
+        # Tier matching is case/whitespace-insensitive; the event default is
+        # tier_1, so an omitted tier also renders as a Quick Snapshot.
+        msg4, _act4 = sub._resolve_summary_and_type(
+            BackupCompletedEvent(
+                backup_id="abcdef123456",
+                server_id="srv-1",
+                size_bytes=10,
+                checksum="aa",
+                tier=" TIER_1 ",
+            ),
+            "BackupCompletedEvent",
+        )
+        assert msg4 == "Quick Snapshot completed (ID: abcdef12)"
+        msg5, _act5 = sub._resolve_summary_and_type(
+            BackupCompletedEvent(
+                backup_id="abcdef123456",
+                server_id="srv-1",
+                size_bytes=10,
+                checksum="aa",
+            ),
+            "BackupCompletedEvent",
+        )
+        assert msg5 == "Quick Snapshot completed (ID: abcdef12)"
 
 
 class TestPinnedBackupDeleteAndUnpinApi:

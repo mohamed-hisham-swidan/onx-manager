@@ -84,6 +84,7 @@ from app.core.host_state import (
     validate_server_segment,
 )
 from app.core.persistence.db import database
+from app.core.settings_store import effective_startup_timeout
 from app.modules.operations.application.services.operation_service import (
     OperationService,
     get_operation_service,
@@ -115,7 +116,6 @@ from app.modules.versioning.application.refresh_orchestrator import (
 )
 from app.modules.versioning.application.repo_lease import RepoLeaseManager
 from app.modules.versioning.application.upgrade_health_gate import (
-    DEFAULT_HEALTH_GATE_BOOT_TIMEOUT_SECONDS,
     UpgradeHealthGateEvaluator,
     validate_health_gate_timeout,
 )
@@ -619,7 +619,6 @@ async def build_p55_live_refresh_service(
 ) -> LiveRefreshService:
     """Mode-neutral LiveRefreshService builder supporting both Simple and Advanced."""
     from app.core.persistence.unit_of_work import UnitOfWork
-    from app.core.settings_store import get_live_settings
     from app.modules.server.application.commands.start_server import StartServerHandler
     from app.modules.server.application.commands.stop_server import StopServerHandler
     from app.modules.server.infrastructure.repository import SQLServerRepository
@@ -645,19 +644,7 @@ async def build_p55_live_refresh_service(
         )
     server_root = server.deployment.server_directory()
     provider = require_docker_provider(server.runtime.provider if server.runtime else None)
-    from app.modules.server.infrastructure.models import ServerModel
-    from app.modules.versioning.application.refresh_orchestrator import (
-        resolve_refresh_boot_timeout,
-    )
-
-    async with database.session_factory() as _gate_session:
-        _gate_row = await _gate_session.get(ServerModel, server_id)
-        _gate_raw = getattr(_gate_row, "health_gate_boot_timeout_seconds", None)
-    startup_timeout = resolve_refresh_boot_timeout(
-        _gate_raw,
-        server.startup_timeout_seconds,
-        default=float(get_live_settings().server_startup_timeout_seconds),
-    )
+    startup_timeout = effective_startup_timeout(server.startup_timeout_seconds)
     lockfile = await asyncio.to_thread(LockfileService(layout).read, server_id)
     runtime_record = server.runtime
     container_name = (
@@ -804,10 +791,7 @@ def build_p55_upgrade_health_gate(
     game_port = int(
         getattr(server, "deployment_port", None) or getattr(server, "port", None) or 25565
     )
-    raw_timeout = getattr(server, "health_gate_boot_timeout_seconds", None)
-    boot_timeout = (
-        int(raw_timeout) if isinstance(raw_timeout, int) and 300 <= raw_timeout <= 900 else 300
-    )
+    boot_timeout = effective_startup_timeout(getattr(server, "startup_timeout_seconds", None))
 
     from datetime import UTC, datetime, timedelta
 
@@ -1064,9 +1048,8 @@ def _server_allowlist(server: ServerModel) -> list[str]:
 def _p55_settings_response(server: ServerModel) -> ServerP55SettingsResponse:
     return ServerP55SettingsResponse(
         server_id=str(server.id),
-        health_gate_boot_timeout_seconds=int(
-            getattr(server, "health_gate_boot_timeout_seconds", None)
-            or DEFAULT_HEALTH_GATE_BOOT_TIMEOUT_SECONDS
+        health_gate_boot_timeout_seconds=effective_startup_timeout(
+            getattr(server, "startup_timeout_seconds", None)
         ),
         install_optional_server_files=bool(getattr(server, "install_optional_server_files", True)),
         allow_experimental_paper_builds=bool(
@@ -2599,7 +2582,12 @@ async def _compute_lec_snapshot(
     rows_data: list[tuple[Any, ...]],
     server_rows: list[tuple[str, str, str | None]],
 ) -> tuple[list[LecEntryResponse], CacheUsageResponse]:
-    classification = await asyncio.to_thread(lec_store.classify_lec_references, server_rows)
+    live_server_ids = [str(row[0]) for row in server_rows]
+    classification, usage_totals, orphan_totals = await asyncio.gather(
+        asyncio.to_thread(lec_store.classify_lec_references, server_rows),
+        asyncio.to_thread(lec_store.cache_usage),
+        asyncio.to_thread(lec_store.orphaned_host_state_summary, live_server_ids),
+    )
 
     entries: dict[str, LecEntryResponse] = {}
     for (
@@ -2663,11 +2651,8 @@ async def _compute_lec_snapshot(
         entry.orphan_server_ids = list(info.orphan_server_ids)
     entry_list = [entries[k] for k in sorted(entries)]
 
-    loader_bytes, modpack_bytes, modpack_file_count = await asyncio.to_thread(lec_store.cache_usage)
-    live_server_ids = [str(row[0]) for row in server_rows]
-    orphaned_server_count, orphaned_bytes, _orphan_ids = await asyncio.to_thread(
-        lec_store.orphaned_host_state_summary, live_server_ids
-    )
+    loader_bytes, modpack_bytes, modpack_file_count = usage_totals
+    orphaned_server_count, orphaned_bytes, _orphan_ids = orphan_totals
     usage = CacheUsageResponse(
         loader_bytes=loader_bytes,
         modpack_bytes=modpack_bytes,
@@ -2926,7 +2911,7 @@ async def update_server_p55_settings(
         writable = cast(Any, server)
         if body.health_gate_boot_timeout_seconds is not None:
             validate_health_gate_timeout(body.health_gate_boot_timeout_seconds)
-            writable.health_gate_boot_timeout_seconds = body.health_gate_boot_timeout_seconds
+            writable.startup_timeout_seconds = body.health_gate_boot_timeout_seconds
         if body.install_optional_server_files is not None:
             writable.install_optional_server_files = body.install_optional_server_files
         if body.allow_experimental_paper_builds is not None:
@@ -4616,7 +4601,7 @@ async def apply_server_upgrade(
             ("HEALTH_GATE", "Verify server health"),
             ("FINALIZE", "Finalize version change"),
         )
-    boot_timeout_val = int(getattr(server, "health_gate_boot_timeout_seconds", 300) or 300)
+    boot_timeout_val = effective_startup_timeout(getattr(server, "startup_timeout_seconds", None))
     effective_run_health_gate = bool(req.run_health_gate)
     op_metadata: dict[str, Any] = {
         "upgrade_id": upgrade_id,
@@ -4635,7 +4620,9 @@ async def apply_server_upgrade(
         target_type="server",
         target_id=server_id,
         actor_id=actor_id,
-        timeout_seconds=req.timeout_seconds or _UPGRADE_TIMEOUT_SECONDS,
+        timeout_seconds=max(
+            req.timeout_seconds or _UPGRADE_TIMEOUT_SECONDS, boot_timeout_val + 300
+        ),
         metadata=op_metadata,
         initial_steps=upgrade_steps,
     )
@@ -5329,7 +5316,8 @@ async def rollback_server_upgrade(
 ) -> ServerUpgradeResponse:
     req = body or RollbackUpgradeRequest()
     async with database.session_factory() as session:
-        await _load_server(session, server_id)
+        server = await _load_server(session, server_id)
+        boot_timeout = effective_startup_timeout(server.startup_timeout_seconds)
 
     _require_posix("Rolling back upgrades requires a POSIX host in this release")
     row = await upgrade_service._upgrade_repo.get(upgrade_id)
@@ -5349,7 +5337,7 @@ async def rollback_server_upgrade(
         type=OperationType.ROLLBACK_UPGRADE.value,
         target_id=server_id,
         actor_id=actor_id,
-        timeout_seconds=req.timeout_seconds or _UPGRADE_TIMEOUT_SECONDS,
+        timeout_seconds=max(req.timeout_seconds or _UPGRADE_TIMEOUT_SECONDS, boot_timeout + 300),
         metadata={"upgrade_id": upgrade_id, "run_health_gate": req.run_health_gate},
         initial_steps=ROLLBACK_STEPS,
     )

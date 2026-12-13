@@ -128,14 +128,14 @@ describe("AppearanceSettingsSection - Corner Style Setting", () => {
   it("6. Does not render duplicate paletteBadge next to skin title in skin gallery cards", () => {
     render(<AppearanceSettingsSection />);
     // Each skin should have its name rendered exactly once per card, not duplicated as a badge
-    const obsidianMatches = screen.getAllByText("Obsidian Graphite");
-    expect(obsidianMatches).toHaveLength(1);
-
-    const midnightMatches = screen.getAllByText("Midnight Nord");
-    expect(midnightMatches).toHaveLength(1);
-
-    const cyberMatches = screen.getAllByText("Cyber Matrix");
-    expect(cyberMatches).toHaveLength(1);
+    for (const skinName of ["Graphite", "Midnight", "Evergreen", "Iris", "Titanium", "Burgundy"]) {
+      expect(screen.getAllByText(skinName), skinName).toHaveLength(1);
+    }
+    expect(screen.queryByText("Obsidian Graphite")).not.toBeInTheDocument();
+    expect(screen.queryByText("Midnight Nord")).not.toBeInTheDocument();
+    expect(screen.queryByText("Cyber Matrix")).not.toBeInTheDocument();
+    expect(screen.queryByText("Tokyo Night")).not.toBeInTheDocument();
+    expect(screen.queryByText("Titanium Monolith")).not.toBeInTheDocument();
   });
 
   it("7. Selecting Skin Default uses canonical 'theme' accent and preview uses non-interactive chips", () => {
@@ -203,7 +203,7 @@ describe("AppearanceSettingsSection - Corner Style Setting", () => {
     render(<AppearanceSettingsSection />);
 
     expect(
-      screen.getByText("Obsidian Graphite · Dark · Skin Default · Rounded"),
+      screen.getByText("Graphite · Dark · Skin Default · Rounded"),
     ).toBeInTheDocument();
     expect(screen.queryByText(/dark · graphite · theme · rounded/i)).not.toBeInTheDocument();
 

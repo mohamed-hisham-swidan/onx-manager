@@ -8,6 +8,7 @@ silently falling back to the live root.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,11 +24,13 @@ class BranchFilesRoot:
     branch: str
     root_path: Path
     read_only: bool
+    git_scoped: bool = True
 
 
 class GetBranchFilesRootQuery(Query):
     server_id: str
     branch: str | None = None
+    include_live: bool = False
 
 
 class GetBranchFilesRootHandler(QueryHandler[GetBranchFilesRootQuery]):
@@ -41,7 +44,7 @@ class GetBranchFilesRootHandler(QueryHandler[GetBranchFilesRootQuery]):
         async with database.session_factory() as session:
             server = await SQLServerRepository(session).get(ServerId(query.server_id))
             main_protected = True
-            if server is not None:
+            if server.mode == ServerMode.ADVANCED:
                 from sqlalchemy import select
 
                 from app.modules.versioning.infrastructure.models import ServerBranchModel
@@ -64,20 +67,21 @@ class GetBranchFilesRootHandler(QueryHandler[GetBranchFilesRootQuery]):
                         not _allow_direct
                     )
 
-        if server is None:
-            raise NotFoundError(f"Server '{query.server_id}' not found")
-
-        if server.mode != ServerMode.ADVANCED:
-            return None
-
-        context = git_branch_context(server)
+        context = git_branch_context(server) if server.mode == ServerMode.ADVANCED else None
         if context is None:
-            if query.branch is None:
+            if query.branch and server.mode == ServerMode.ADVANCED:
+                raise ConflictError("Branch-scoped Files require a native Git repository")
+            if not query.include_live or not server.deployment or not server.deployment.root_path:
                 return None
-            raise ConflictError("Branch-scoped Files require a native Git repository")
+            return BranchFilesRoot(
+                branch=MAIN_BRANCH, root_path=Path(server.deployment.root_path),
+                read_only=False, git_scoped=False,
+            )
 
         name = query.branch or MAIN_BRANCH
-        branch = context.service.get_branch(str(server.id), context.server_root, name)
+        branch = await asyncio.to_thread(
+            context.service.get_branch, str(server.id), context.server_root, name
+        )
         if branch is None:
             raise NotFoundError(f"Branch '{name}' not found")
         if branch.worktree_path is None:

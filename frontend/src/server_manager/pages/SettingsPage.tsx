@@ -15,7 +15,6 @@ import {
   InviteUserPage,
 } from "@/server_manager/components/users/UserAccountPages";
 import { SessionSettingsTab } from "@/server_manager/components/settings/SessionSettingsTab";
-import { UpdateSection } from "@/server_manager/components/settings/UpdateSection";
 import { ApiKeysPage } from "@/server_manager/pages/ApiKeysPage";
 import {
   useSettingsPermissions,
@@ -30,7 +29,6 @@ const VALID_TABS = new Set<SettingsTabId>([
   "users",
   "sessions",
   "api-keys",
-  "update",
 ]);
 
 function resolveTab(rawTab: string | null): {
@@ -104,11 +102,10 @@ export function SettingsPage() {
     showFullVpsControls,
     toggleShowFullVpsControls,
   } = useDeploymentProfile();
-  const { isOwner, isAdminOrOwner, hasResolvedUser, isLoadingUser } = useSettingsPermissions();
-  const isUpdateTab = activeTab === "update";
-  const usesPanelSettings = !["sessions", "appearance", "api-keys", "update"].includes(activeTab);
+  const { isOwner, isAdminOrOwner, hasResolvedUser } = useSettingsPermissions();
+  const usesPanelSettings = !["sessions", "appearance", "api-keys"].includes(activeTab);
 
-  if ((isLoading && usesPanelSettings) || (isUpdateTab && isLoadingUser)) {
+  if (isLoading && usesPanelSettings) {
     return (
       <div className="space-y-6">
         <Skeleton className="h-9 w-48" />
@@ -139,8 +136,8 @@ export function SettingsPage() {
   const isNonOwnerOnAccess = hasResolvedUser && !isOwner && activeTab === "access";
   const isNonAdminOnRestricted =
     !isAdminOrOwner &&
-    (isUpdateTab || (hasResolvedUser &&
-      (activeTab === "general" || activeTab === "integrations" || activeTab === "users")));
+    hasResolvedUser &&
+      (activeTab === "general" || activeTab === "integrations" || activeTab === "users");
 
   return (
     <SettingsShell
@@ -190,8 +187,6 @@ export function SettingsPage() {
           isLocalOwner={isLocal && isOwner}
           isLocalZeroLogin={isLocalZeroLogin}
         />
-      ) : isUpdateTab ? (
-        <UpdateSection />
       ) : (
         <ApiKeysPage embedded />
       )}

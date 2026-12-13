@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Icon } from "@/components/ui/Icon";
 import { useClipboard } from "@/hooks/useClipboard";
 import type {
@@ -87,6 +88,15 @@ export function ServerRuntimeInfoPanel({
   const uptimeSeconds =
     runtime?.uptime_seconds ?? server.uptime_seconds ?? null;
   const rootPath = server.root_path ?? null;
+  const [hidden, setHidden] = useState(() => {
+    try { return localStorage.getItem("onx.hideHostPath") === "true"; }
+    catch { return true; }
+  });
+  function togglePath() {
+    setHidden(!hidden);
+    try { localStorage.setItem("onx.hideHostPath", String(!hidden)); }
+    catch { /* Storage disabled: retain the choice for this view. */ }
+  }
   const conflicts = runtime?.owner_conflicts ?? [];
 
   return (
@@ -149,10 +159,15 @@ export function ServerRuntimeInfoPanel({
           </span>
           <span
             className="min-w-0 flex-1 truncate font-mono text-[11px] text-text-secondary"
-            title={rootPath}
+            title={hidden ? undefined : rootPath}
           >
-            {rootPath}
+            {hidden ? "Hidden" : rootPath}
           </span>
+          <button type="button" onClick={togglePath}
+            className="inline-flex shrink-0 items-center gap-1 text-xs text-text-secondary hover:text-text-primary">
+            <Icon name={hidden ? "eye" : "eye-off"} size={13} />
+            {hidden ? "Show path" : "Hide path"}
+          </button>
           <button
             type="button"
             data-testid="runtime-info-copy-root-path-btn"

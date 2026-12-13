@@ -241,6 +241,53 @@ class TestAsyncUPnPService:
             assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565)
             native.deleteportmapping.assert_called_once_with(25566, "TCP")
 
+    @pytest.mark.parametrize("deleted", [0, None, ""], ids=["zero", "none", "empty"])
+    async def test_gateway_delete_port_mapping_rejects_unconfirmed_removal(
+        self, deleted: object
+    ) -> None:
+        from app.modules.exposure.infrastructure.upnp import _Gateway
+
+        calls: list[tuple[int, str]] = []
+
+        def _delete(external_port: int, protocol: str) -> object:
+            calls.append((external_port, protocol))
+            return deleted
+
+        native = SimpleNamespace(lanaddr="192.168.1.22", deleteportmapping=_delete)
+        gateway = _Gateway(native)  # type: ignore[arg-type]
+
+        with pytest.raises(RuntimeError, match="Router did not confirm mapping removal"):
+            await gateway.delete_port_mapping(25566, "TCP")
+        assert calls == [(25566, "TCP")]
+
+    @pytest.mark.parametrize("deleted", [1, True], ids=["one", "true"])
+    async def test_gateway_delete_port_mapping_accepts_confirmed_removal(
+        self, deleted: object
+    ) -> None:
+        from app.modules.exposure.infrastructure.upnp import _Gateway
+
+        native = SimpleNamespace(
+            lanaddr="192.168.1.22",
+            deleteportmapping=lambda _port, _proto: deleted,
+        )
+        gateway = _Gateway(native)  # type: ignore[arg-type]
+
+        await gateway.delete_port_mapping(25566, "TCP")
+
+    async def test_delete_mapping_returns_false_when_router_does_not_confirm(self) -> None:
+        from app.modules.exposure.infrastructure.upnp import _Gateway
+
+        service = AsyncUPnPService(timeout=1)
+        native = MagicMock(lanaddr="192.168.1.22")
+        native.getspecificportmapping.return_value = ("192.168.1.22", 25565, "ONX-test", True, 0)
+        native.deleteportmapping.return_value = 0
+        with patch.object(service, "_discover_igd", return_value=_Gateway(native)):
+            assert (
+                await service.delete_mapping(25566, owner="ONX-test", internal_port=25565)
+                is False
+            )
+        native.deleteportmapping.assert_called_once_with(25566, "TCP")
+
 
     async def test_attempt_mapping_generic_external_ip_error_is_unsupported(self) -> None:
         service = AsyncUPnPService(timeout=1)

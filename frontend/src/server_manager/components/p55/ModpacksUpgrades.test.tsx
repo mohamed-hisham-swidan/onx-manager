@@ -321,47 +321,33 @@ const CLEAN_MATRIX: CompatibilityMatrixPayload = {
 describe("Upgrade & Modpack Settings Card", () => {
   beforeEach(resetApi);
 
-  it("loads settings, validates the 300–900s bound with safe empty-input typing, edits toggles and custom hosts, then saves", async () => {
+  it("loads settings without a duplicate boot timeout input, edits toggles and custom hosts, then saves without the removed boot field", async () => {
     const user = userEvent.setup();
     mockApi.getServerP55Settings.mockResolvedValue(P55_SETTINGS);
     mockApi.updateServerP55Settings.mockResolvedValue({
       ...P55_SETTINGS,
-      health_gate_boot_timeout_seconds: 600,
       install_optional_server_files: false,
-      allow_experimental_paper_builds: true,
       download_host_allowlist: ["mirror.example.com"],
     });
 
-    renderWithProviders(<ServerP55SettingsCard serverId="srv-p55" />);
+    renderWithProviders(<ServerP55SettingsCard serverId="srv-p55" serverType="fabric" />);
 
-    const timeout = (await screen.findByLabelText(
-      "Boot Check Timeout",
-    )) as HTMLInputElement;
-    expect(timeout.value).toBe("300");
+    expect(
+      await screen.findByRole("switch", { name: "Install Optional Server Files" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("Boot Check Timeout")).not.toBeInTheDocument();
+    expect(document.getElementById("p55-health-timeout")).toBeNull();
+    expect(screen.queryByText(/300–900/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("switch", { name: "Allow Experimental Paper Builds" }),
+    ).not.toBeInTheDocument();
     // Default hosts sit inside a collapsed disclosure by default
     expect(screen.queryByText("cdn.modrinth.com")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /View 2 default hosts/i }));
     expect(screen.getByText("cdn.modrinth.com")).toBeInTheDocument();
 
-    // Clearing the field mid-typing must NOT snap to 0 or flash an error
-    await user.clear(timeout);
-    expect(timeout.value).toBe("");
-    expect(screen.queryByText("Must be between 300 and 900 seconds.")).not.toBeInTheDocument();
-
-    await user.type(timeout, "120");
-    expect(
-      screen.getByText("Must be between 300 and 900 seconds."),
-    ).toBeInTheDocument();
-    expect(screen.getByTestId("save-p55-settings-btn")).toBeDisabled();
-
-    await user.clear(timeout);
-    await user.type(timeout, "600");
-
     await user.click(
       screen.getByRole("switch", { name: "Install Optional Server Files" }),
-    );
-    await user.click(
-      screen.getByRole("switch", { name: "Allow Experimental Paper Builds" }),
     );
 
     await user.type(
@@ -376,12 +362,13 @@ describe("Upgrade & Modpack Settings Card", () => {
       expect(mockApi.updateServerP55Settings).toHaveBeenCalledWith(
         "srv-p55",
         expect.objectContaining({
-          health_gate_boot_timeout_seconds: 600,
           install_optional_server_files: false,
-          allow_experimental_paper_builds: true,
           download_host_allowlist: ["mirror.example.com"],
         }),
       ),
+    );
+    expect(mockApi.updateServerP55Settings.mock.calls[0][1]).not.toHaveProperty(
+      "health_gate_boot_timeout_seconds",
     );
   });
 
@@ -403,7 +390,8 @@ describe("Upgrade & Modpack Settings Card", () => {
     expect(mockApi.updateServerP55Settings).not.toHaveBeenCalled();
   });
 
-  it("gates optional server files to modded loaders and Paper builds to Paper/Purpur", async () => {
+  it("gates optional server files to modded loaders and experimental Paper builds to exact Paper only", async () => {
+    const user = userEvent.setup();
     mockApi.getServerP55Settings.mockResolvedValue(P55_SETTINGS);
     const { unmount } = renderWithProviders(
       <ServerP55SettingsCard serverId="srv-p55" serverType="fabric" />,
@@ -414,16 +402,65 @@ describe("Upgrade & Modpack Settings Card", () => {
     expect(
       screen.queryByRole("switch", { name: "Allow Experimental Paper Builds" }),
     ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Boot Check Timeout")).not.toBeInTheDocument();
     unmount();
 
     mockApi.getServerP55Settings.mockResolvedValue(P55_SETTINGS);
-    renderWithProviders(<ServerP55SettingsCard serverId="srv-p55" serverType="paper" />);
+    mockApi.updateServerP55Settings.mockResolvedValue({
+      ...P55_SETTINGS,
+      allow_experimental_paper_builds: true,
+    });
+    const paperRender = renderWithProviders(
+      <ServerP55SettingsCard serverId="srv-p55" serverType="paper" />,
+    );
     expect(
       await screen.findByRole("switch", { name: "Allow Experimental Paper Builds" }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole("switch", { name: "Install Optional Server Files" }),
     ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Boot Check Timeout")).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("switch", { name: "Allow Experimental Paper Builds" }),
+    );
+    await user.click(screen.getByTestId("save-p55-settings-btn"));
+    await waitFor(() =>
+      expect(mockApi.updateServerP55Settings).toHaveBeenCalledWith(
+        "srv-p55",
+        expect.objectContaining({ allow_experimental_paper_builds: true }),
+      ),
+    );
+    expect(mockApi.updateServerP55Settings.mock.calls[0][1]).not.toHaveProperty(
+      "health_gate_boot_timeout_seconds",
+    );
+    paperRender.unmount();
+
+    for (const serverType of ["purpur", "spigot", "folia"]) {
+      mockApi.getServerP55Settings.mockResolvedValue(P55_SETTINGS);
+      const purpurRender = renderWithProviders(
+        <ServerP55SettingsCard serverId="srv-p55" serverType={serverType} />,
+      );
+      expect(
+        await screen.findByText("Extra Allowed Download Hosts"),
+        serverType,
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("switch", { name: "Allow Experimental Paper Builds" }),
+        serverType,
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("switch", { name: "Install Optional Server Files" }),
+        serverType,
+      ).not.toBeInTheDocument();
+      purpurRender.unmount();
+    }
+
+    mockApi.getServerP55Settings.mockResolvedValue(P55_SETTINGS);
+    renderWithProviders(<ServerP55SettingsCard serverId="srv-p55" serverType="Paper" />);
+    expect(
+      await screen.findByRole("switch", { name: "Allow Experimental Paper Builds" }),
+    ).toBeInTheDocument();
   });
 });
 
@@ -1404,6 +1441,10 @@ describe("SafeUpgradeWizardModal", () => {
     // 5. Start Fresh resets hydrated/active run cleanly back to Step 1
     await user.click(screen.getByTestId("start-fresh-upgrade-btn"));
     expect(screen.getByTestId("plan-upgrade-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("plan-upgrade-btn")).toHaveTextContent("Check Compatibility");
+    expect(
+      screen.queryByRole("button", { name: /Run Compatibility Matrix/i }),
+    ).not.toBeInTheDocument();
   });
 
   it("resolves a manual_download_required blocker via upload", async () => {

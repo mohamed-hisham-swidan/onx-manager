@@ -256,10 +256,9 @@ async def _enrich_branch_plugin_items(items: list[dict[str, Any]]) -> list[dict[
     return items
 
 
-async def _to_simple_plugin_responses(
-    server: Any,
-    plugins: Sequence[Any],
-) -> list[PluginResponse]:
+def _simple_plugin_payloads(
+    server: Any, plugins: Sequence[Any],
+) -> tuple[list[dict[str, Any]], list[tuple[str, list[str]]]]:
     payloads: list[dict[str, Any]] = []
     remote_icon_items: list[tuple[str, list[str]]] = []
 
@@ -281,7 +280,13 @@ async def _to_simple_plugin_responses(
             if extracted:
                 data["icon_url"] = extracted
         payloads.append(data)
+    return payloads, remote_icon_items
 
+
+async def _to_simple_plugin_responses(
+    server: Any, plugins: Sequence[Any],
+) -> list[PluginResponse]:
+    payloads, remote_icon_items = await asyncio.to_thread(_simple_plugin_payloads, server, plugins)
     if remote_icon_items:
         cached_icons = await cache_remote_icons_bounded(remote_icon_items)
         for data in payloads:

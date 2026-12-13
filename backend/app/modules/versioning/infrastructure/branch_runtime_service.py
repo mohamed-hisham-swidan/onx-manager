@@ -2544,6 +2544,7 @@ class BranchRuntimeService:
         keep_port_assignment: bool = False,
         save_template_name: str | None = None,
         save_template_description: str = "",
+        emergency: bool = False,
     ) -> BranchStopResult:
         _ = keep_port_assignment
         if os.name != "posix":
@@ -2588,16 +2589,31 @@ class BranchRuntimeService:
 
         rid = runtime.id
         container_name = build_branch_container_name(server_id, branch_name, rid)
+        if emergency:
+            # Pin the exact container, not the shortened name, before destructive work.
+            cid = runtime.container_id
+            if not cid or not re.fullmatch(r"[0-9a-f]{64}", cid):
+                raise InfrastructureError("Branch runtime identity is not confirmed")
+            async with asyncio.timeout(20):
+                rc, owner = await self.docker_runner(["inspect", "-f", "{{.Name}}", cid])
+                if rc or owner.strip() != f"/{container_name}":
+                    raise InfrastructureError("Branch container identity changed")
+                await self.docker_runner(["stop", "-t", "0", cid])
+                rc, state = await self.docker_runner(["inspect", "-f", "{{.State.Running}}", cid])
+                if rc or state.strip() != "false":
+                    raise InfrastructureError("Branch runtime exit is not confirmed")
+            container_name = cid
 
         saved_template = None
         exit_code = None
         oom_killed = False
         try:
-            # docker stop
-            with contextlib.suppress(Exception):
-                await self.docker_runner(
-                    ["stop", "-t", str(int(timeout_seconds)), container_name]
-                )
+            if not emergency:
+                # docker stop
+                with contextlib.suppress(Exception):
+                    await self.docker_runner(
+                        ["stop", "-t", str(int(timeout_seconds)), container_name]
+                    )
             # inspect
             with contextlib.suppress(Exception):
                 rc, out = await self.docker_runner(["inspect", container_name])

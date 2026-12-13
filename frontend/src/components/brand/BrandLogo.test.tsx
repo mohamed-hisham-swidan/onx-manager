@@ -131,7 +131,7 @@ describe("Dynamic Favicon Utility", () => {
     expect(decodeURIComponent(originalLink!.href)).toContain("#090d16");
   });
 
-  it("uses the Obsidian Graphite mark when skin styles are unavailable", () => {
+  it("uses the Graphite mark when skin styles are unavailable", () => {
     vi.spyOn(window, "getComputedStyle").mockReturnValue({
       getPropertyValue: () => "",
     } as unknown as CSSStyleDeclaration);

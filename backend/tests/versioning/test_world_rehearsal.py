@@ -660,7 +660,10 @@ async def test_cv02_health_gate_resolves_dood_and_local_endpoints(tmp_path: Path
         primary_world="world",
         deployment_port=25599,
         port=25599,
-        health_gate_boot_timeout_seconds=300,
+        startup_timeout_seconds=300,
+        # Legacy decoy: build_p55_upgrade_health_gate resolves the unified
+        # startup override, never this column.
+        health_gate_boot_timeout_seconds=900,
         runtime=SimpleNamespace(external_id="onx-srv-dood-test"),
     )
     upgrade = SimpleNamespace(server_id="srv-dood-test", target_mc="1.21.1")
@@ -715,6 +718,7 @@ async def test_cv02_health_gate_resolves_dood_and_local_endpoints(tmp_path: Path
     ):
         gate = build_p55_upgrade_health_gate(upgrade, server, verify_public_network=False)  # type: ignore[arg-type]
         assert gate is not None
+        assert gate._boot_timeout_seconds == 300
         assert gate._refresh_state is not None
         refreshed = await gate._refresh_state()
         assert refreshed["host"] == "172.20.0.15"

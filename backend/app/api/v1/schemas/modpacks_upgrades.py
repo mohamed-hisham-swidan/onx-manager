@@ -148,7 +148,7 @@ class LecGcResponse(BaseResponse):
 class ServerP55SettingsUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    health_gate_boot_timeout_seconds: int | None = Field(default=None, ge=300, le=900)
+    health_gate_boot_timeout_seconds: int | None = Field(default=None, ge=30, le=1800)
     install_optional_server_files: bool | None = None
     allow_experimental_paper_builds: bool | None = None
     download_host_allowlist: list[str] | None = Field(default=None, max_length=64)

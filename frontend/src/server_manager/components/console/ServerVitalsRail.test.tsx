@@ -115,6 +115,28 @@ describe("ServerVitalsRail", () => {
     expect(probe).toHaveBeenCalledTimes(5);
   });
 
+  it("hides the Server Port widget for an enabled PlayIt route but keeps uptime", () => {
+    renderRail(true, route);
+    expect(screen.queryByTestId("server-port-widget")).not.toBeInTheDocument();
+    expect(screen.queryByText("Server Port")).not.toBeInTheDocument();
+    expect(screen.getByTestId("server-uptime-widget")).toBeInTheDocument();
+  });
+
+  it("keeps the Server Port widget visible for an enabled port-forward route", () => {
+    renderRail(true, { ...route, method: "port_forward" });
+    const portWidget = screen.getByTestId("server-port-widget");
+    expect(portWidget).toHaveTextContent("Server Port");
+    expect(portWidget).toHaveTextContent("25565");
+  });
+
+  it("keeps the Server Port widget visible for a local server with no exposure route", () => {
+    renderRail(true, null);
+    const portWidget = screen.getByTestId("server-port-widget");
+    expect(portWidget).toHaveTextContent("Server Port");
+    expect(portWidget).toHaveTextContent("25565");
+    expect(screen.getByTestId("server-uptime-widget")).toBeInTheDocument();
+  });
+
   it("formats server TPS with its unit and avoids tick-rate wording", () => {
     renderRail();
     expect(screen.getByText("Server TPS")).toBeInTheDocument();

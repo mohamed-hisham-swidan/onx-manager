@@ -43,7 +43,7 @@ export function UpdateSection() {
           {preview.error && <p role="alert">{preview.error.message}</p>}
           {preview.data && (
             <div className="space-y-2" aria-live="polite">
-              <p>{preview.data.current} → {preview.data.tag}; incumbent schema {preview.data.revision}. Rollback and staging need at least {Math.ceil(preview.data.minimum_bytes / 1048576)} MiB before bundle and dependency overhead.</p>
+              <p>{preview.data.current} → {preview.data.tag}; incumbent schema {preview.data.revision}. Rollback and staging need at least {Math.ceil(preview.data.minimum_bytes / 1048576)} MB before bundle and dependency overhead.</p>
               <p>As the account that runs ONX, stop the panel, then run:</p>
               <pre className="overflow-auto"><code>{`onx update apply ${preview.data.authorization} "PATH_TO_RELEASE.bundle"`}</code></pre>
               <p>Restart the panel after a successful apply. If interrupted, repeat the same apply command or inspect <code>onx update status</code>.</p>

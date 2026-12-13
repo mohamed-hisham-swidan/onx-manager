@@ -194,8 +194,8 @@ export function getFileClassBadge(
   if (row.is_dir || !row.file_class) return null;
   if (row.file_class === "A") {
     return {
-      label: "Managed Binary",
-      title: "Managed binary (read-only in Files)",
+      label: row.name === "onx-jars.lock.json" ? "Managed Lockfile" : "Managed Binary",
+      title: "Managed by ONX (read-only in Files)",
       tone: "neutral",
     };
   }

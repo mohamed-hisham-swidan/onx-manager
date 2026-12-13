@@ -240,6 +240,8 @@ Prefix `/api/v1/servers`.
 | `DELETE` | `/api/v1/servers/{server_id}` | `server:delete` | — | — | `204` | Delete server |
 | `POST` | `/api/v1/servers/{server_id}/start` | `server.{id}.power` | — | — | `200 dict` | Start server |
 | `POST` | `/api/v1/servers/{server_id}/stop` | `server.{id}.power` | `ServerActionRequest` | — | `200 dict` | Stop server; body `reason` (default `""`) |
+| `GET` | `/api/v1/servers/{server_id}/isolation` | `admin:full` | — | — | `200 dict` | Owner/admin only. Check the last successful isolation against current runtime and route state. |
+| `POST` | `/api/v1/servers/{server_id}/isolation` | `admin:full` | — | — | `200 dict` | Owner/admin only. Force stop this server and its branch runtimes, disable managed routes, and audit the outcome. Unconfirmed isolation returns 409. Manual forwarding remains configured; review before starting and re-enabling exposure. |
 | `POST` | `/api/v1/servers/{server_id}/restart` | `server.{id}.power` | — | — | `200 dict` | Restart server |
 | `POST` | `/api/v1/servers/{server_id}/retry-provisioning` | `server.{id}.settings` | — | — | `200 dict` | Retry failed server provisioning |
 | `GET` | `/api/v1/servers/{server_id}/console` | `server.{id}.console.view` | — | `tail` (default `100`, 1–10000) | `200 ConsoleResponse` | Recent console lines |
@@ -738,7 +740,7 @@ Defined in `backend/app/api/v1/routers/exposure.py`.
 
 Health Gate Check 4 (`world_nbt`) verifies world metadata (`DataVersion` in `level.dat`), not every region. Check 1 (`startup_log`) scans startup logs for chunk and region errors; `force_upgrade_world` opts into chunk conversion and a full conversion-log scan on a disposable export. See [ADR-0020](decisions/0020-opt-in-world-rehearsal-and-chunk-error-scanning.md).
 
-`p55-settings` is the path for modpack and Change Version policy.
+`p55-settings` is the path for modpack and Change Version policy. The download-host list applies only to this server's verified downloads. `health_gate_boot_timeout_seconds` reads and updates the same server override as `startup_timeout_seconds` (30–1800 seconds). Set `startup_timeout_seconds` to `null` on the server to inherit the panel startup timeout (600 seconds by default). Startup monitoring and post-deployment boot checks use that effective value.
 
 ---
 

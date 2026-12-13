@@ -156,7 +156,7 @@ export function ServerModeConversionCard({
           <Icon name="version-branch" size={16} className="text-text-muted" />
           <h3 className="text-sm font-semibold text-text-primary">Server Mode</h3>
           <span className="inline-flex items-center rounded-full border border-border-subtle bg-surface-card px-2.5 py-0.5 text-[11px] font-medium text-text-secondary">
-            Mode: {serverModeLabel(server.mode)}
+            {serverModeLabel(server.mode)}
           </span>
         </div>
         {readOnly && (

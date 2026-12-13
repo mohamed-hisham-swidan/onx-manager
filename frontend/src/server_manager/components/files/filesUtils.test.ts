@@ -95,6 +95,29 @@ describe("filesUtils", () => {
     expect(getFileClassBadge({ ...dynFile, file_class: "A", is_dynamic_class_c: false }, false, false)).toBeNull();
     expect(getFileClassBadge({ ...dynFile, file_class: "E", is_dynamic_class_c: false }, false, false)).toBeNull();
     expect(getFileClassBadge({ ...dynFile, file_class: "A", is_dynamic_class_c: false }, false, true)?.label).toBe("Managed Binary");
+    expect(getFileClassBadge({ ...dynFile, file_class: "A", is_dynamic_class_c: false }, false, true)?.title).toBe("Managed by ONX (read-only in Files)");
+  });
+
+  it("labels onx-jars.lock.json as Managed Lockfile and other Class A files as Managed Binary", () => {
+    const lockfile: UnifiedFileRow = {
+      name: "onx-jars.lock.json",
+      path: "/onx-jars.lock.json",
+      is_dir: false,
+      size: 20,
+      file_class: "A",
+      is_dynamic_class_c: false,
+      writable: false,
+    };
+    const jar: UnifiedFileRow = { ...lockfile, name: "paper.jar", path: "/paper.jar" };
+
+    expect(getFileClassBadge(lockfile, false, true)).toEqual({
+      label: "Managed Lockfile",
+      title: "Managed by ONX (read-only in Files)",
+      tone: "neutral",
+    });
+    expect(getFileClassBadge(jar, false, true)?.label).toBe("Managed Binary");
+    expect(getFileClassBadge(jar, false, true)?.title).toBe("Managed by ONX (read-only in Files)");
+    expect(getFileClassBadge(lockfile, false, false)).toBeNull();
   });
 
   it("clamps and persists split view ratio with safe fallback to 43", () => {

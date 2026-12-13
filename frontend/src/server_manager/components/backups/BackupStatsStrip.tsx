@@ -28,6 +28,7 @@ export function BackupStatsStrip({
     queryKey: queryKeys.p55.cacheUsage(),
     queryFn: () => createAuthenticatedApi().getCacheUsage(),
     enabled: canAccessGlobalSettings,
+    staleTime: 45_000,
   });
   const { archives, totalBytes, latest, latestTime, failed, running, pinned } = useMemo(() => {
     let archives = 0, totalBytes = 0, failed = 0, running = 0, pinned = 0;

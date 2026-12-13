@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import gzip
 import os
@@ -878,31 +879,14 @@ async def _resolve_server_file_path(
             status_code=422,
             detail="Use /files/live-state endpoints to access live runtime state files",
         )
-    server = await query_bus.ask(GetServerQuery(server_id=server_id))
-    if server is None:
-        raise HTTPException(status_code=404, detail="Server not found")  # noqa: B904
-
-    root_path = getattr(server, "root_path", None)
-    if not root_path and hasattr(server, "deployment") and server.deployment:
-        root_path = getattr(server.deployment, "root_path", None)
-
-    if not root_path:
-        raise HTTPException(  # noqa: B904
-            status_code=400,
-            detail="Server deployment root path is not configured",
-        )
-
-    read_only = False
-    git_scoped = False
-    branch_root = await query_bus.ask(
-        GetBranchFilesRootQuery(server_id=server_id, branch=branch or None)
+    scope = await query_bus.ask(
+        GetBranchFilesRootQuery(server_id=server_id, branch=branch or None, include_live=True)
     )
-    if branch_root is not None:
-        root_path = str(branch_root.root_path)
-        read_only = branch_root.read_only
-        git_scoped = True
-
-    resolved_root = Path(root_path).resolve()
+    if scope is None:
+        raise HTTPException(status_code=400, detail="Server deployment root path is not configured")
+    read_only = scope.read_only
+    git_scoped = scope.git_scoped
+    resolved_root = scope.root_path.resolve()
     clean_rel = relative_path.lstrip("/") if relative_path else ""
     if not _is_posix() and (":" in clean_rel or clean_rel.startswith("\\")):
         raise HTTPException(status_code=403, detail="Path escapes server root directory")  # noqa: B904
@@ -954,6 +938,12 @@ async def list_files(
     resolved_root, target_path, _, read_only, git_scoped = await _resolve_server_file_path(
         server_id, path, query_bus, must_exist=True, branch=branch
     )
+    return await asyncio.to_thread(_list_entries, resolved_root, target_path, read_only, git_scoped)
+
+
+def _list_entries(
+    resolved_root: Path, target_path: Path, read_only: bool, git_scoped: bool
+) -> list[FileEntryResponse]:
     if not target_path.is_dir():
         raise HTTPException(status_code=400, detail="Target path is a file, not a directory")  # noqa: B904
 

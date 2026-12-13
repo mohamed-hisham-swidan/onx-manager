@@ -2067,23 +2067,6 @@ def _read_deployed_lockfile_sync(
     return None
 
 
-def resolve_refresh_boot_timeout(
-    *candidates: Any,
-    default: float,
-) -> float:
-    """Pick the Boot Check boot timeout: the largest configured positive value.
-
-    A server may configure ``startup_timeout_seconds`` and/or
-    ``health_gate_boot_timeout_seconds``; the live refresh must honor the most
-    generous one rather than silently falling back to the global default.
-    """
-    values: list[float] = []
-    for raw in candidates:
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-            continue
-        if raw > 0:
-            values.append(float(raw))
-    return max(values) if values else float(default)
 
 
 async def _sync_main_branch_head(
@@ -3689,7 +3672,6 @@ __all__ = [
     "discover_complement_entries",
     "parse_retention_policy",
     "previous_tree_path",
-    "resolve_refresh_boot_timeout",
     "required_free_bytes",
     "restore_carried_entries",
     "run_health_gate",

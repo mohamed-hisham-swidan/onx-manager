@@ -1,7 +1,9 @@
-import { ServerSwitchRow, SettingsCard } from "./ServerSettingsControls";
-import type { ServerSettingsFormState } from "./serverSettingsModel";
+import { DistanceSliderControl, ServerSwitchRow, SettingsCard, SettingsRow } from "./ServerSettingsControls";
+import { SPAWN_PROTECTION_MAX, SPAWN_PROTECTION_MIN, type ServerSettingsFormState } from "./serverSettingsModel";
+import type { GameplayWorldTabProps } from "./GameplayWorldTab";
 
-export interface RulesSecurityTabProps {
+export interface RulesSecurityTabProps extends Pick<GameplayWorldTabProps,
+  "rawDrafts" | "onNumericChange" | "onNumericBlur" | "onNumericStep"> {
   form: ServerSettingsFormState;
   disabled: boolean;
   onUpdateForm: (patch: Partial<ServerSettingsFormState>) => void;
@@ -11,6 +13,10 @@ export function RulesSecurityTab({
   form,
   disabled,
   onUpdateForm,
+  rawDrafts,
+  onNumericChange,
+  onNumericBlur,
+  onNumericStep,
 }: RulesSecurityTabProps) {
   return (
     <div className="space-y-6" data-testid="server-settings-tab-rules">
@@ -19,7 +25,7 @@ export function RulesSecurityTab({
           Rules &amp; Security
         </h2>
         <p className="text-xs text-text-muted">
-          Access rules, combat settings, and entity spawning.
+          Authentication, player permissions, and spawn protection.
         </p>
       </header>
 
@@ -55,15 +61,26 @@ export function RulesSecurityTab({
             onUpdateForm({ enforceSecureProfile })
           }
         />
-        <ServerSwitchRow
-          id="srv-setting-force-gamemode"
-          label="Force Gamemode"
-          description="Reset reconnecting players to the default gamemode."
-          icon="sliders"
-          checked={form.forceGamemode}
-          disabled={disabled}
-          onChange={(forceGamemode) => onUpdateForm({ forceGamemode })}
-        />
+        <SettingsRow
+          id="srv-setting-spawn-protection"
+          label="Spawn Protection"
+          description="Block radius around spawn locked for non-operators."
+        >
+          <DistanceSliderControl
+            id="srv-setting-spawn-protection"
+            label="Spawn Protection"
+            value={form.spawnProtection}
+            draftValue={rawDrafts.spawnProtection}
+            onChange={(v) => onNumericChange("spawnProtection", v)}
+            onBlur={() => onNumericBlur("spawnProtection")}
+            onStep={(d) => onNumericStep("spawnProtection", d)}
+            min={SPAWN_PROTECTION_MIN}
+            max={SPAWN_PROTECTION_MAX}
+            unit="blocks"
+            disabled={disabled}
+            hint={form.spawnProtection === 0 ? "0 = disabled" : null}
+          />
+        </SettingsRow>
       </SettingsCard>
 
       <SettingsCard title="Combat & Players">
@@ -75,15 +92,6 @@ export function RulesSecurityTab({
           checked={form.pvp}
           disabled={disabled}
           onChange={(pvp) => onUpdateForm({ pvp })}
-        />
-        <ServerSwitchRow
-          id="srv-setting-hardcore"
-          label="Hardcore Mode"
-          description="Lock or ban players permanently on death."
-          icon="skull"
-          checked={form.hardcore}
-          disabled={disabled}
-          onChange={(hardcore) => onUpdateForm({ hardcore })}
         />
         <ServerSwitchRow
           id="srv-setting-command-block"
@@ -104,68 +112,6 @@ export function RulesSecurityTab({
           checked={form.allowFlight}
           disabled={disabled}
           onChange={(allowFlight) => onUpdateForm({ allowFlight })}
-        />
-      </SettingsCard>
-
-      <SettingsCard title="Dimensions & Entities">
-        <ServerSwitchRow
-          id="srv-setting-allow-nether"
-          label="Allow Nether"
-          description="Enable Nether portals and dimension."
-          icon="flame"
-          checked={form.allowNether}
-          disabled={disabled}
-          onChange={(allowNether) => onUpdateForm({ allowNether })}
-        />
-        <ServerSwitchRow
-          id="srv-setting-spawn-monsters"
-          label="Spawn Monsters"
-          description="Spawn hostile mobs in the world."
-          icon="skull"
-          checked={form.spawnMonsters}
-          disabled={disabled}
-          onChange={(spawnMonsters) => onUpdateForm({ spawnMonsters })}
-        />
-        <ServerSwitchRow
-          id="srv-setting-spawn-animals"
-          label="Spawn Animals"
-          description="Spawn passive wildlife across chunks."
-          icon="paw"
-          checked={form.spawnAnimals}
-          disabled={disabled}
-          onChange={(spawnAnimals) => onUpdateForm({ spawnAnimals })}
-        />
-        <ServerSwitchRow
-          id="srv-setting-spawn-npcs"
-          label="Spawn NPCs"
-          description="Spawn villagers and wandering traders."
-          icon="users"
-          checked={form.spawnNpcs}
-          disabled={disabled}
-          onChange={(spawnNpcs) => onUpdateForm({ spawnNpcs })}
-        />
-      </SettingsCard>
-
-      <SettingsCard title="World Mechanics">
-        <ServerSwitchRow
-          id="srv-setting-generate-structures"
-          label="Generate Structures"
-          description="Applies to newly generated chunks only."
-          icon="server"
-          checked={form.generateStructures}
-          disabled={disabled}
-          onChange={(generateStructures) =>
-            onUpdateForm({ generateStructures })
-          }
-        />
-        <ServerSwitchRow
-          id="srv-setting-sync-chunk-writes"
-          label="Sync Chunk Writes"
-          description="Flush chunk saves synchronously to prevent corruption."
-          icon="save"
-          checked={form.syncChunkWrites}
-          disabled={disabled}
-          onChange={(syncChunkWrites) => onUpdateForm({ syncChunkWrites })}
         />
       </SettingsCard>
     </div>

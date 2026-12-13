@@ -27,6 +27,7 @@ from app.api.v1.schemas.versioning import (
 )
 from app.core.command_bus import CommandResult
 from app.core.host_state import HostStateLayout
+from app.core.settings_store import effective_startup_timeout
 from app.modules.versioning.application.lockfile_service import LockfileService
 from app.modules.versioning.application.refresh_operation import (
     REFRESH_STEPS,
@@ -37,7 +38,6 @@ from app.modules.versioning.application.refresh_operation import (
 from app.modules.versioning.application.refresh_orchestrator import (
     LiveRefreshRequest,
     _compute_upgrade_superseded_paths,
-    resolve_refresh_boot_timeout,
 )
 from app.modules.versioning.domain.lockfile import (
     EnvServer,
@@ -166,16 +166,91 @@ class _FakeOpService:
 
 
 class TestBootTimeoutResolution:
-    def test_configured_gate_timeout_wins_over_global_default(self) -> None:
-        assert resolve_refresh_boot_timeout(300, None, default=120.0) == 300.0
+    """Migrated from the removed ``resolve_refresh_boot_timeout`` contract.
 
-    def test_largest_configured_value_is_used(self) -> None:
-        assert resolve_refresh_boot_timeout(300, 600, default=120.0) == 600.0
-        assert resolve_refresh_boot_timeout(None, 90, default=120.0) == 90.0
+    Old: max(server startup, legacy health-gate boot) else a caller default.
+    New: the per-server ``startup_timeout_seconds`` override is authoritative;
+    without one the live ``server_startup_timeout_seconds`` (600) applies and
+    the legacy health-gate column is never consulted.
+    """
 
-    def test_falls_back_to_default_when_unset_or_invalid(self) -> None:
-        assert resolve_refresh_boot_timeout(None, None, default=120.0) == 120.0
-        assert resolve_refresh_boot_timeout(0, True, default=120.0) == 120.0
+    def test_server_override_wins_over_live_default(self) -> None:
+        assert effective_startup_timeout(300) == 300
+        assert effective_startup_timeout(600) == 600
+
+    def test_smaller_override_is_not_maxed_against_default(self) -> None:
+        # Old resolve picked the largest candidate; the unified override must
+        # be honored verbatim even when it is below the live default.
+        assert effective_startup_timeout(90) == 90
+        assert effective_startup_timeout(30) == 30
+        assert effective_startup_timeout(1800) == 1800
+
+    def test_falls_back_to_live_default_600_when_unset(self) -> None:
+        assert effective_startup_timeout(None) == 600
+        # Falsy 0 keeps the ``override or live`` fallback semantics.
+        assert effective_startup_timeout(0) == 600
+
+    def test_removed_resolver_is_gone(self) -> None:
+        from app.modules.versioning.application import refresh_orchestrator
+
+        assert not hasattr(refresh_orchestrator, "resolve_refresh_boot_timeout")
+        assert "resolve_refresh_boot_timeout" not in refresh_orchestrator.__all__
+
+
+@_POSIX_ONLY
+class TestLiveRefreshStartupTimeoutWiring:
+    async def test_builder_uses_server_override_and_ignores_legacy_gate_column(
+        self,
+        refresh_env: RefreshTestEnv,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app import registration
+        from app.core.event_bus import EventBus
+        from app.core.persistence.db import database
+        from app.modules.server.infrastructure.models import ServerModel
+        from app.modules.versioning.infrastructure import runtime_adapters
+
+        env = refresh_env
+        root = env.servers_root / SERVER_ID
+        _populate_live_minimal(root)
+        await seed_server(SERVER_ID, "Survival", root, mode="advanced", status="running")
+        async with database.session_factory() as session:
+            row = await session.get(ServerModel, SERVER_ID)
+            assert row is not None
+            row.startup_timeout_seconds = 1800
+            # Legacy decoy: must not participate in the unified resolution.
+            row.health_gate_boot_timeout_seconds = 450
+            await session.commit()
+        LockfileService(env.layout).write(
+            SERVER_ID, _lock("1.21.4", sha="a" * 64, size=1)
+        )
+
+        adapter_timeouts: list[Any] = []
+        service_kwargs: dict[str, Any] = {}
+
+        def _capture_adapter(**kwargs: Any) -> SimpleNamespace:
+            adapter_timeouts.append(kwargs.get("startup_timeout_seconds"))
+            return SimpleNamespace(kwargs=kwargs)
+
+        class _FakeLiveRefresh:
+            def __init__(self, *_args: Any, **kwargs: Any) -> None:
+                service_kwargs.update(kwargs)
+
+        monkeypatch.setattr("app.core.host_state.ensure_host_state_layout", lambda: env.layout)
+        monkeypatch.setattr(runtime_adapters, "DockerServerRuntimeAdapter", _capture_adapter)
+        monkeypatch.setattr(
+            runtime_adapters, "CleanExportStageAdapter", lambda *_a, **_kw: SimpleNamespace()
+        )
+        monkeypatch.setattr(registration, "Tier1BackupServiceAdapter", _FakeBackupService)
+        monkeypatch.setattr(registration, "LiveRefreshService", _FakeLiveRefresh)
+
+        service = await registration._build_live_refresh_service(
+            SERVER_ID, event_bus=EventBus()
+        )
+
+        assert isinstance(service, _FakeLiveRefresh)
+        assert adapter_timeouts == [1800]
+        assert service_kwargs["runtime"].kwargs["startup_timeout_seconds"] == 1800
 
 
 # ----------------------------------------------------------------------
@@ -375,8 +450,14 @@ class TestTrackedRefreshPipeline:
             return CommandResult(success=True)
 
         adapter = _adapter_with_docker(docker, start_handler=start, stop_handler=stop)
+        adapter_startup_timeouts: list[Any] = []
+
+        def _capture_adapter(**kwargs: Any) -> Any:
+            adapter_startup_timeouts.append(kwargs.get("startup_timeout_seconds"))
+            return adapter
+
         monkeypatch.setattr("app.core.host_state.ensure_host_state_layout", lambda: env.layout)
-        monkeypatch.setattr(runtime_adapters, "DockerServerRuntimeAdapter", lambda **_kw: adapter)
+        monkeypatch.setattr(runtime_adapters, "DockerServerRuntimeAdapter", _capture_adapter)
         monkeypatch.setattr(
             runtime_adapters, "CleanExportStageAdapter", lambda *_a, **_kw: _FakeExporter()
         )
@@ -426,6 +507,9 @@ class TestTrackedRefreshPipeline:
             assert (live / "server.properties").read_text() == f"motd={request.target_main_sha}\n"
         assert docker.state[container] is True
         assert (live / path).read_text() == content
+        # Seeded server has no startup override: the refresh builder resolves
+        # via effective_startup_timeout to the live 600 default.
+        assert adapter_startup_timeouts == [600]
 
     async def test_missing_cache_fails_at_verify_cache_before_touching_live(
         self,
@@ -794,6 +878,7 @@ class TestRefreshRouter:
         class _OpService:
             async def create_operation(self, **kwargs: Any) -> _Op:
                 captured["metadata"] = kwargs.get("metadata")
+                captured["timeout_seconds"] = kwargs.get("timeout_seconds")
                 return _Op()
 
         async def _fake_build(*_a: Any, **_k: Any) -> _DummyService:
@@ -853,6 +938,9 @@ class TestRefreshRouter:
         assert captured["metadata"]["run_health_gate"] is False
         assert captured["op_id"] == "op-bg-skip"
         assert captured["task_name"] == "live-refresh:op-bg-skip"
+        # Seeded server has no startup override -> boot 600, so the refresh
+        # operation timeout is max(900, 600 + 600).
+        assert captured["timeout_seconds"] == 1200
 
     async def test_rollback_router_propagates_run_health_gate_toggle(
         self, env: RefreshTestEnv

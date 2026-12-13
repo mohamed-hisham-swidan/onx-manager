@@ -670,7 +670,6 @@ class CloudflaredSupervisor:
 
     async def _terminate_process(self) -> None:
         proc = self._process
-        self._process = None
         if self._drain_task is not None and not self._drain_task.done():
             self._drain_task.cancel()
             try:
@@ -689,7 +688,6 @@ class CloudflaredSupervisor:
         self._stdout_reader = None
         if proc is None:
             return
-        self._process = None
         try:
             if proc.returncode is None:
                 if is_windows() or not hasattr(os, "killpg"):
@@ -705,9 +703,10 @@ class CloudflaredSupervisor:
                         os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                     await proc.wait()
         except ProcessLookupError:
-            pass
-        except Exception:
-            logger.warning("cloudflared terminate failed", exc_info=True)
+            await proc.wait()
+        # Preserve the handle on failure or cancellation so teardown can be retried.
+        if self._process is proc:
+            self._process = None
 
     # -- token file management ---------------------------------------------
 

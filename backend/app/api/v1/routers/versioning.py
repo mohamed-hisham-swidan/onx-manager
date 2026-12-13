@@ -114,6 +114,7 @@ from app.core.exceptions import (
 )
 from app.core.persistence.db import database
 from app.core.query_bus import QueryBus
+from app.core.settings_store import effective_startup_timeout
 from app.modules.server.infrastructure.models import ServerModel
 from app.modules.versioning.application import (
     ArchiveBranchCommand,
@@ -2065,8 +2066,9 @@ async def post_refresh(
         short_sha = (target_main_sha or "")[:8]
         async with database.session_factory() as _gate_session:
             _gate_row = await _gate_session.get(ServerModel, server_id)
-            _gate_raw = getattr(_gate_row, "health_gate_boot_timeout_seconds", None)
-        boot_timeout = int(_gate_raw) if isinstance(_gate_raw, int) and _gate_raw > 0 else 300
+            boot_timeout = effective_startup_timeout(
+                getattr(_gate_row, "startup_timeout_seconds", None)
+            )
         op_service = get_operation_service(eff_bus)
         op = await op_service.create_operation(
             type=OperationType.SERVER_UPGRADE.value,

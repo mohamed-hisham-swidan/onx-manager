@@ -58,6 +58,7 @@ export interface ServerSettingsSearchResultsProps {
 export function ServerSettingsSearchResults({
   query,
   serverId,
+  server,
   form,
   rawDrafts,
   errors,
@@ -74,7 +75,9 @@ export function ServerSettingsSearchResults({
   onNumericStep,
   onApplyRamPreset,
 }: ServerSettingsSearchResultsProps) {
-  const matches = filterSearchEntries(query);
+  const matches = filterSearchEntries(query).filter((entry) =>
+    entry.id !== "p55-experimental-paper" || server.server_type.toLowerCase() === "paper",
+  );
   const maxAllocRam = hostBudget?.allocatable_ram_mb ?? 262144;
   const maxAllocCpus = hostBudget?.allocatable_cpus
     ? Math.max(1, Math.floor(hostBudget.allocatable_cpus))

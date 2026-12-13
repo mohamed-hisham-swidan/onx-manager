@@ -270,7 +270,6 @@ from app.modules.versioning.application.refresh_orchestrator import (
     RollbackRefreshCommand,
     RollbackRefreshCommandHandler,
     Tier1BackupServiceAdapter,
-    resolve_refresh_boot_timeout,
 )
 from app.modules.versioning.application.repo_lease import RepoLeaseManager
 
@@ -293,7 +292,7 @@ async def _build_live_refresh_service(
     )
     from app.core.host_state import ensure_host_state_layout
     from app.core.persistence.unit_of_work import UnitOfWork
-    from app.core.settings_store import get_live_settings
+    from app.core.settings_store import effective_startup_timeout
     from app.modules.server.application.commands.start_server import (
         StartServerHandler,
     )
@@ -317,14 +316,6 @@ async def _build_live_refresh_service(
     layout = ensure_host_state_layout()
     async with UnitOfWork() as uow:
         server = await SQLServerRepository(uow.session).get(ServerId(server_id))
-        gate_timeout_raw = None
-        try:
-            from app.modules.server.infrastructure.models import ServerModel
-
-            model_row = await uow.session.get(ServerModel, server_id)
-            gate_timeout_raw = getattr(model_row, "health_gate_boot_timeout_seconds", None)
-        except Exception:  # noqa: BLE001 - fall back to startup timeout/global default
-            gate_timeout_raw = None
     await ensure_versioning_allowed(server)
     if server.deployment is None:
         raise ValidationError(
@@ -334,13 +325,7 @@ async def _build_live_refresh_service(
     provider = require_docker_provider(
         server.runtime.provider if server.runtime else None
     )
-    # Honor the configured Test Boot boot timeout (e.g. 300s) instead of
-    # silently cutting at the 120s global default.
-    startup_timeout = resolve_refresh_boot_timeout(
-        gate_timeout_raw,
-        server.startup_timeout_seconds,
-        default=float(get_live_settings().server_startup_timeout_seconds),
-    )
+    startup_timeout = effective_startup_timeout(server.startup_timeout_seconds)
     lockfile = await asyncio.to_thread(LockfileService(layout).read, server_id)
     runtime_record = server.runtime
     container_name = (

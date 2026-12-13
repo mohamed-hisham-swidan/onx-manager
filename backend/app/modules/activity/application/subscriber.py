@@ -159,6 +159,8 @@ class ActivityEventSubscriber(EventHandler):
                 return f"{tier_label} backup creation started", "backup.started"
             if event_name == "BackupCompletedEvent":
                 bid = getattr(event, "backup_id", "")[:8]
+                if raw_tier == "tier_1":
+                    return f"Quick Snapshot completed (ID: {bid})", "backup.completed"
                 return f"{tier_label} backup completed (ID: {bid})", "backup.completed"
             if event_name == "BackupFailedEvent":
                 reason = getattr(event, "reason", "unknown")

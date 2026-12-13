@@ -815,6 +815,7 @@ describe("ServerFilesPage", () => {
   it("hides 5-class badges and Git jargon in Simple Mode while keeping them in Advanced Mode", async () => {
     currentFileList = [
       { name: "paper.jar", is_dir: false, size: 1024, path: "paper.jar", file_class: "A", editable: false },
+      { name: "onx-jars.lock.json", is_dir: false, size: 256, path: "onx-jars.lock.json", file_class: "A", editable: false },
       { name: "server.properties", is_dir: false, size: 512, path: "server.properties", file_class: "B", editable: true },
       { name: "whitelist.json", is_dir: false, size: 256, path: "whitelist.json", file_class: "C", editable: true },
       { name: "cache.tmp", is_dir: false, size: 128, path: "cache.tmp", file_class: "E", editable: true },
@@ -843,6 +844,8 @@ describe("ServerFilesPage", () => {
       { branch: "main", setBranch: vi.fn(), gitBacked: false, serverMode: "simple" },
     );
     expect(await screen.findByText("paper.jar")).toBeInTheDocument();
+    expect(screen.queryByText("Managed Binary")).not.toBeInTheDocument();
+    expect(screen.queryByText("Managed Lockfile")).not.toBeInTheDocument();
     expect(screen.queryByText("Class A")).not.toBeInTheDocument();
     expect(screen.queryByText("Class B")).not.toBeInTheDocument();
     expect(screen.queryByText("Class C")).not.toBeInTheDocument();
@@ -866,6 +869,15 @@ describe("ServerFilesPage", () => {
     );
     expect(await screen.findByText("paper.jar")).toBeInTheDocument();
     expect(screen.getByText("Managed Binary")).toBeInTheDocument();
+    expect(screen.getByText("Managed Binary")).toHaveAttribute(
+      "title",
+      "Managed by ONX (read-only in Files)",
+    );
+    expect(screen.getByText("Managed Lockfile")).toBeInTheDocument();
+    expect(screen.getByText("Managed Lockfile")).toHaveAttribute(
+      "title",
+      "Managed by ONX (read-only in Files)",
+    );
     expect(screen.getAllByText("Live Data").length).toBeGreaterThan(0);
     expect(screen.getByText("Class E")).toBeInTheDocument();
     unmountAdv();
