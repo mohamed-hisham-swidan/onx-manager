@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
 
 import backendManagerModule from "../backendManager.js";
@@ -572,4 +572,325 @@ test("standalone packaged builds check /opt/onx-manager and respect autoStartLoc
   assert.match(mainJs, /process\.argv\.includes\("--chooser"\)/);
   assert.match(mainJs, /new ConnectionCoordinator\(\)/);
   assert.match(mainJs, /function stopLocalPanel/);
+});
+
+// --- UI lifecycle supervisor (fake Electron VM) ---
+
+function makeBeforeQuitEvent() {
+  return {
+    defaultPrevented: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+  };
+}
+
+function flushMainLifecycle() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+async function loadMainLifecycleHarness({ trayThrows = false } = {}) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "onx-main-life-"));
+  const windows = [];
+  const trayTemplates = [];
+  const ipc = new Map();
+  const processHandlers = {};
+  const quitCalls = [];
+  const exitCalls = [];
+  const backends = [];
+  class FakeBackendManager extends LocalBackendManager {
+    constructor(options) {
+      super({ ...options, installDir: dataDir });
+      this.startCalls = 0;
+      this.stopCalls = 0;
+      backends.push(this);
+    }
+    hasLocalInstallation() { return true; }
+    own(status) {
+      this.status = status;
+      this.port = 48123;
+      this.child = { pid: 4242, exitCode: null };
+      return this.child;
+    }
+    async start() {
+      this.startCalls++;
+      this.own("running");
+      return this.getSnapshot();
+    }
+    async stop() {
+      this.stopCalls++;
+      this.status = "stopped";
+      this.child = null;
+      this.port = null;
+    }
+  }
+
+  class FakeBrowserWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.showCalls = 0;
+      this.focusCalls = 0;
+      this.webContents = Object.assign(new EventEmitter(), {
+        mainFrame: { url: "" },
+        getURL: () => this.webContents.mainFrame.url,
+        send() {},
+        setWindowOpenHandler() {},
+      });
+      windows.push(this);
+    }
+    async loadFile(filePath) { this.webContents.mainFrame.url = pathToFileURL(filePath).href; }
+    isDestroyed() { return Boolean(this.destroyed); }
+    isMinimized() { return false; }
+    show() { this.visible = true; this.showCalls++; }
+    hide() { this.visible = false; }
+    focus() { this.focusCalls++; }
+    setMenuBarVisibility() {}
+    setIcon() {}
+    destroy() { this.destroyed = true; }
+  }
+
+  const fakeSession = {
+    fromPartition: () => ({
+      setPermissionRequestHandler() {},
+      setPermissionCheckHandler() {},
+      webRequest: { onBeforeSendHeaders() {} },
+    }),
+  };
+  class FakeTray extends EventEmitter {
+    constructor() {
+      super();
+      if (trayThrows) throw new Error("tray unavailable");
+    }
+    setToolTip() {}
+    setContextMenu(menu) { trayTemplates.push(menu); }
+  }
+  const fakeImage = { isEmpty: () => true };
+  const fakeApp = Object.assign(new EventEmitter(), {
+    setName() {},
+    setDesktopName() {},
+    getName: () => "ONX Manager",
+    getVersion: () => "0.1.1",
+    getAppPath: () => SRC_DIR,
+    getPath: () => dataDir,
+    isPackaged: false,
+    commandLine: { appendSwitch() {} },
+    requestSingleInstanceLock: () => true,
+    whenReady: () => Promise.resolve(),
+    quit: () => quitCalls.push(1),
+    exit: (code) => exitCalls.push(code),
+  });
+  const fakeElectron = {
+    app: fakeApp,
+    BrowserWindow: FakeBrowserWindow,
+    Menu: { setApplicationMenu() {}, buildFromTemplate: (template) => template },
+    Tray: FakeTray,
+    ipcMain: { handle: (channel, handler) => ipc.set(channel, handler) },
+    nativeImage: { createFromPath: () => fakeImage, createEmpty: () => fakeImage },
+    session: fakeSession,
+    shell: { openExternal: async () => {} },
+  };
+  const fakeProcess = {
+    platform: "linux",
+    argv: ["electron", "--chooser"],
+    env: {},
+    resourcesPath: dataDir,
+    on: (event, handler) => { processHandlers[event] = handler; },
+  };
+
+  const mainPath = path.join(SRC_DIR, "main.js");
+  const requireMain = createRequire(mainPath);
+  const mod = { exports: {} };
+  vm.runInNewContext(
+    fs.readFileSync(mainPath, "utf8"),
+    {
+      __dirname: SRC_DIR,
+      process: fakeProcess,
+      console: { log: console.log, error: console.error, warn: () => {} },
+      Buffer,
+      URL,
+      setTimeout,
+      clearTimeout,
+      module: mod,
+      require: (id) =>
+        id === "electron"
+          ? fakeElectron
+          : id.startsWith("./backendManager")
+            ? {
+                LocalBackendManager: FakeBackendManager,
+                probePanelEndpoint: async () => ({ ok: false }),
+              }
+            : requireMain(id),
+    },
+    { filename: mainPath },
+  );
+  await flushMainLifecycle();
+
+  return {
+    app: fakeApp,
+    windows,
+    ipc,
+    processHandlers,
+    quitCalls,
+    exitCalls,
+    backend: () => backends[0],
+    trayItems: () => trayTemplates.flat(),
+    dispose() {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("supervisor survives window-all-closed and implicit before-quit while backend running/starting, even without tray", async () => {
+  const harness = await loadMainLifecycleHarness({ trayThrows: true });
+  try {
+    const backend = harness.backend();
+    assert.ok(backend, "whenReady must create the backend supervisor even when tray creation fails");
+    assert.ok(harness.windows.length >= 1, "launcher must be created even when tray creation fails");
+
+    const child = { pid: 4242, exitCode: null, kill() {}, once() {} };
+    for (const status of ["running", "starting"]) {
+      backend.status = status;
+      backend.child = child;
+      backend.port = 48123;
+      backend._startingPromise = status === "starting" ? Promise.resolve() : null;
+      backend._reconcilerChild = null;
+      const quitBefore = harness.quitCalls.length;
+      const stopBefore = backend.stopCalls;
+
+      const close = makeBeforeQuitEvent();
+      const launcher = harness.windows[0];
+      launcher.show();
+      launcher.emit("close", close);
+      assert.equal(close.defaultPrevented, true);
+      assert.equal(launcher.visible, false);
+      harness.app.emit("window-all-closed");
+      await flushMainLifecycle();
+      assert.equal(harness.quitCalls.length, quitBefore, `window-all-closed must not quit while ${status}`);
+      assert.equal(backend.stopCalls, stopBefore, `window-all-closed must not stop backend while ${status}`);
+      assert.equal(backend.child, child, `owned child must be preserved while ${status}`);
+      assert.equal(backend.status, status);
+
+      const quitEvent = makeBeforeQuitEvent();
+      harness.app.emit("before-quit", quitEvent);
+      await flushMainLifecycle();
+      assert.equal(quitEvent.defaultPrevented, true, `implicit before-quit must be prevented while ${status}`);
+      assert.equal(backend.stopCalls, stopBefore, `implicit before-quit must not stop backend while ${status}`);
+      assert.equal(backend.child, child, `owned child must survive implicit before-quit while ${status}`);
+      assert.deepEqual(harness.exitCalls, []);
+    }
+
+    // Nothing owned: normal non-macOS quit behaviour is preserved.
+    backend.status = "stopped";
+    backend.child = null;
+    backend.port = null;
+    backend._startingPromise = null;
+    const quitBefore = harness.quitCalls.length;
+    harness.app.emit("window-all-closed");
+    await flushMainLifecycle();
+    assert.equal(harness.quitCalls.length, quitBefore + 1);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("second-instance and activate restore existing window or open chooser without extra backend start", async () => {
+  const harness = await loadMainLifecycleHarness();
+  try {
+    const backend = harness.backend();
+    assert.ok(backend);
+    assert.equal(backend.startCalls, 0, "ready path must not auto-start with --chooser");
+    const child = backend.own("running");
+
+    const launcher = harness.windows[0];
+    assert.ok(launcher, "launcher window must exist after ready");
+    const showBefore = launcher.showCalls;
+    const focusBefore = launcher.focusCalls;
+    const windowCount = harness.windows.length;
+
+    harness.app.emit("second-instance", {}, [], "");
+    await flushMainLifecycle();
+    assert.equal(harness.windows.length, windowCount, "second-instance must reuse existing window");
+    assert.ok(launcher.showCalls > showBefore, "second-instance must show existing window");
+    assert.ok(launcher.focusCalls > focusBefore, "second-instance must focus existing window");
+    assert.equal(backend.startCalls, 0, "second-instance must not start backend again");
+    assert.equal(backend.child, child);
+    assert.equal(backend.status, "running");
+
+    launcher.destroy();
+    launcher.emit("closed");
+    await flushMainLifecycle();
+    const countAfterClose = harness.windows.length;
+    harness.app.emit("second-instance", {}, [], "");
+    await flushMainLifecycle();
+    assert.equal(harness.windows.length, countAfterClose + 1, "second-instance with no window must open chooser");
+    assert.ok(harness.windows.at(-1).showCalls >= 1, "chooser opened by second-instance must be shown");
+    assert.equal(backend.startCalls, 0, "opening chooser must not start backend again");
+
+    const chooser = harness.windows.at(-1);
+    chooser.destroy();
+    chooser.emit("closed");
+    await flushMainLifecycle();
+    const countBeforeActivate = harness.windows.length;
+    harness.app.emit("activate");
+    await flushMainLifecycle();
+    assert.equal(harness.windows.length, countBeforeActivate + 1, "activate with no window must open chooser");
+    assert.ok(harness.windows.at(-1).showCalls >= 1, "chooser opened by activate must be shown");
+    assert.equal(backend.startCalls, 0, "activate must not start backend again");
+    assert.equal(backend.child, child);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("explicit stopLocalPanel IPC, tray Stop Local Panel and Quit, and SIGTERM stop backend via shutdown flow", async () => {
+  const harness = await loadMainLifecycleHarness();
+  try {
+    const backend = harness.backend();
+    assert.ok(backend);
+    const trayItems = harness.trayItems();
+
+    // Explicit stopLocalPanel (launcher Stop Panel button -> desktop:stop-local).
+    backend.own("running");
+    const launcher = harness.windows[0];
+    const stopLocalHandler = harness.ipc.get("desktop:stop-local");
+    assert.equal(typeof stopLocalHandler, "function");
+    const stoppedSnap = await stopLocalHandler({
+      sender: launcher.webContents,
+      senderFrame: launcher.webContents.mainFrame,
+    });
+    await flushMainLifecycle();
+    assert.equal(stoppedSnap.status, "stopped", "explicit stopLocalPanel must stop backend");
+    assert.equal(backend.stopCalls, 1);
+    assert.equal(harness.quitCalls.length, 0, "stopLocalPanel must not quit the supervisor");
+
+    // Explicit tray Quit is the combined Stop Local Panel and Quit shutdown path.
+    backend.own("running");
+    const quitItem = trayItems.find((item) => item.label === "Stop Local Panel and Quit");
+    assert.ok(quitItem, "tray must expose explicit Stop Local Panel and Quit item");
+    await quitItem.click();
+    assert.equal(harness.quitCalls.length, 1, "tray Quit must request app quit");
+    harness.app.emit("before-quit", makeBeforeQuitEvent());
+    await flushMainLifecycle();
+    assert.equal(backend.stopCalls, 2, "explicit tray Quit before-quit must stop backend");
+    assert.equal(backend.status, "stopped");
+    assert.ok(harness.exitCalls.includes(0), "explicit Quit shutdown must exit after stopping backend");
+
+    backend.own("running");
+    assert.equal(typeof harness.processHandlers.SIGTERM, "function", "SIGTERM handler must be registered");
+    harness.processHandlers.SIGTERM();
+    await flushMainLifecycle();
+    assert.equal(backend.stopCalls, 3, "SIGTERM must stop backend");
+    assert.equal(backend.status, "stopped");
+    assert.ok(harness.exitCalls.filter((code) => code === 0).length >= 2, "SIGTERM shutdown must exit(0)");
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("launcher Stop Panel button is labelled Stop Panel and wires to api.stopLocal", () => {
+  const html = fs.readFileSync(path.join(SRC_DIR, "launcher.html"), "utf8");
+  const launcherJs = fs.readFileSync(path.join(SRC_DIR, "launcher.js"), "utf8");
+  assert.match(html, /id="btn-stop-local"[^>]*>\s*Stop\s+Panel\s*</);
+  assert.match(launcherJs, /api\.stopLocal\(\)/);
+  assert.match(launcherJs, /updateStopButtonVisibility\(backend\.status\)/);
 });

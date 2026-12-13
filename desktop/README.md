@@ -2,8 +2,8 @@
 
 The Electron app (locked to **45.6.1** in this checkout) opens the same ONX Manager web panel in a native window. Use the system tray to open the window, switch connections, restart the Local Panel, or quit.
 
-- **Local Panel:** Starts an existing installation and waits for it to be ready. **Start Local Panel automatically** is on by default and remembers your choice. On the launcher, **Stop** cancels startup or stops a running Local Panel. If the Local Panel exits unexpectedly, the launcher shows the reason, logs, and a **Restart Local Panel** action.
-- **Remote VPS:** Enter the canonical HTTPS panel root URL, not an `/api` endpoint, subpath or raw Compose backend port. Use [protected ingress](../docs/DEPLOYMENT.md#remote-panel-ingress); the Node connection probe and browser renderer must trust the certificate. The probe is followed by a panel load before committing the switch; this does not replace login or WebSocket acceptance. Switching from the Local Panel stops its backend, not its Minecraft containers.
+- **Local Panel:** Starts an existing installation and waits for it to be ready. **Start Local Panel automatically** is on by default and remembers your choice. Closing the window keeps the Local Panel running in the background. Reopen ONX Manager to return to the same process. On the launcher, **Stop Panel** cancels startup or stops a running Local Panel. If the Local Panel exits unexpectedly, the launcher shows the reason, logs, and a **Restart Local Panel** action.
+- **Remote VPS:** Enter the canonical HTTPS panel root URL, not an `/api` endpoint, subpath or raw Compose backend port. Use [protected ingress](../docs/DEPLOYMENT.md#remote-panel-ingress); the Node connection probe and browser renderer must trust the certificate. The probe is followed by a panel load before committing the switch; this does not replace login or WebSocket acceptance. Switching connections leaves the Local Panel running. Use **Stop Local Panel and Quit** in the tray to shut down both the backend and desktop app.
 
 ## Prerequisites & Standalone Installers
 

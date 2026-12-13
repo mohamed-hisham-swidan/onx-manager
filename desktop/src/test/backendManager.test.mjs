@@ -576,3 +576,50 @@ test(
     }
   },
 );
+
+test(
+  "LocalBackendManager start() twice reuses healthy running child (same pid/port, single spawn); explicit stop then reopen respawns once",
+  { skip: process.platform === "win32" },
+  async () => {
+    const { dir, orderLog } = createFakeInstallDir();
+    const mgr = new LocalBackendManager({ installDir: dir, preferredPort: 48210 });
+    const invocations = () =>
+      fs.readFileSync(orderLog, "utf8").trim().split(/\r?\n/).filter(Boolean);
+    try {
+      const snap1 = await mgr.start();
+      assert.equal(snap1.status, "running");
+      const pid1 = mgr.child.pid;
+      const port1 = mgr.port;
+      assert.ok(pid1 > 0);
+      assert.equal(snap1.port, port1);
+
+      // Healthy same-process reopen: second start() is a no-op reuse, no duplicate spawn.
+      const snap2 = await mgr.start();
+      assert.equal(snap2.status, "running");
+      assert.equal(mgr.child.pid, pid1);
+      assert.equal(mgr.port, port1);
+      assert.equal(snap2.port, port1);
+      assert.deepEqual(invocations(), ["reconciler", "uvicorn"]);
+
+      // Explicit stop (what stopLocalPanel performs via backendManager.stop()).
+      await mgr.stop();
+      assert.equal(mgr.status, "stopped");
+      assert.equal(mgr.child, null);
+      assert.equal(mgr.port, null);
+
+      const snap3 = await mgr.start();
+      assert.equal(snap3.status, "running");
+      assert.ok(mgr.child.pid > 0);
+      const pid3 = mgr.child.pid;
+      const port3 = mgr.port;
+      const snap4 = await mgr.start();
+      assert.equal(snap4.status, "running");
+      assert.equal(mgr.child.pid, pid3);
+      assert.equal(mgr.port, port3);
+      assert.deepEqual(invocations(), ["reconciler", "uvicorn", "reconciler", "uvicorn"]);
+    } finally {
+      await mgr.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);

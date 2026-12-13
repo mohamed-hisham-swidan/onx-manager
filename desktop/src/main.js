@@ -241,7 +241,6 @@ function attachSharedWindowShortcuts(win) {
       }
     } else if (mod && key === "q") {
       event.preventDefault();
-      isQuitting = true;
       app.quit();
     }
   });
@@ -306,7 +305,7 @@ function createLauncherWindow() {
   });
 
   launcherWindow.on("close", (event) => {
-    if (!isQuitting && tray) {
+    if (!isQuitting && (tray || localPanelActive())) {
       event.preventDefault();
       launcherWindow.hide();
     }
@@ -532,7 +531,7 @@ async function commitPanelWindow(candidate, target) {
   capturePanelAppearance(committedWin).catch(() => {});
 
   committedWin.on("close", (event) => {
-    if (!isQuitting && tray) {
+    if (!isQuitting && (tray || localPanelActive())) {
       event.preventDefault();
       capturePanelAppearance(committedWin).catch(() => {});
       committedWin.hide();
@@ -557,17 +556,22 @@ async function commitPanelWindow(candidate, target) {
   }
 }
 
-function getVisibleWindow() {
-  if (panelWindow && !panelWindow.isDestroyed() && panelWindow.isVisible()) {
-    return panelWindow;
+function localPanelActive() {
+  return backendManager?.status === "running" || backendManager?.status === "starting";
+}
+
+function restoreManager() {
+  if (!backendManager || isQuitting) return;
+  const target = coordinator.getActiveTarget();
+  const win = target.mode !== "launcher" && panelWindow && !panelWindow.isDestroyed()
+    ? panelWindow : launcherWindow;
+  if (!win || win.isDestroyed()) {
+    void openChooser();
+    return;
   }
-  if (launcherWindow && !launcherWindow.isDestroyed()) {
-    return launcherWindow;
-  }
-  if (panelWindow && !panelWindow.isDestroyed()) {
-    return panelWindow;
-  }
-  return null;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
 }
 
 function buildTray() {
@@ -587,14 +591,7 @@ function buildTray() {
     Menu.buildFromTemplate([
       {
         label: "Open ONX Manager",
-        click: () => {
-          const win = getVisibleWindow();
-          if (win) {
-            if (win.isMinimized()) win.restore();
-            win.show();
-            win.focus();
-          }
-        },
+        click: restoreManager,
       },
       {
         label: "Switch Connection (Local / Remote)...",
@@ -612,7 +609,7 @@ function buildTray() {
       },
       { type: "separator" },
       {
-        label: "Quit ONX Manager",
+        label: "Stop Local Panel and Quit",
         click: () => {
           isQuitting = true;
           app.quit();
@@ -620,14 +617,7 @@ function buildTray() {
       },
     ]),
   );
-  tray.on("click", () => {
-    const win = getVisibleWindow();
-    if (win) {
-      if (win.isMinimized()) win.restore();
-      win.show();
-      win.focus();
-    }
-  });
+  tray.on("click", restoreManager);
 }
 
 /**
@@ -843,14 +833,8 @@ const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
-    const win = getVisibleWindow();
-    if (win) {
-      if (win.isMinimized()) win.restore();
-      win.show();
-      win.focus();
-    }
-  });
+  app.on("second-instance", restoreManager);
+  app.on("activate", restoreManager);
 
   app.whenReady().then(async () => {
     backendManager = new LocalBackendManager({
@@ -867,7 +851,12 @@ if (!gotSingleInstanceLock) {
     });
     registerIpc();
     Menu.setApplicationMenu(null);
-    buildTray();
+    try {
+      buildTray();
+    } catch (error) {
+      // Some Linux desktops have no tray. Relaunch still reaches this supervisor.
+      console.warn("System tray unavailable:", error.message);
+    }
     createLauncherWindow();
 
     await openChooser();
@@ -901,6 +890,14 @@ if (!gotSingleInstanceLock) {
   process.on("SIGTERM", handleProcessSignal);
 
   app.on("before-quit", async (event) => {
+    // Keep ownership of the child and its pipes; never adopt a process by port alone.
+    if (!isQuitting && localPanelActive()) {
+      event.preventDefault();
+      for (const win of [panelWindow, launcherWindow]) {
+        if (win && !win.isDestroyed()) win.hide();
+      }
+      return;
+    }
     if (
       backendManager &&
       (backendManager.child || backendManager._startingPromise || backendManager._reconcilerChild)
@@ -916,7 +913,7 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") {
+    if (!localPanelActive() && process.platform !== "darwin") {
       isQuitting = true;
       app.quit();
     }
