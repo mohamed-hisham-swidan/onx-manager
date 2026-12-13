@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import datetime
+import hmac
 import logging
 import os
 import time
@@ -9,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import aiohttp
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.encoders import ENCODERS_BY_TYPE
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -807,7 +808,19 @@ def create_app(static_dir: str | Path | None = None) -> FastAPI:
             return connectivity
 
     @app.get("/health")
-    async def health_check():
+    async def health_check(request: Request, response: Response):
+        nonce = os.environ.get("ONX_LAUNCH_NONCE")
+        challenge = request.query_params.get("challenge")
+        if (
+            nonce
+            and challenge
+            and len(challenge) <= 64
+            and challenge.isascii()
+            and challenge.isalnum()
+        ):
+            response.headers["X-ONX-Health-Proof"] = hmac.digest(
+                nonce.encode(), challenge.encode("ascii"), "sha256"
+            ).hex()
         db_status = "connected"
         try:
             _ = database.engine

@@ -167,8 +167,9 @@ class ConnectionCoordinator {
   }
 
   async stopLocal({ stopBackend, showChooser, onBroadcast }) {
-    this.beginIntent("stop-local");
+    const { gen } = this.beginIntent("stop-local");
     await stopBackend();
+    if (!this.isCurrent(gen)) return;
     if (this.activeTarget.mode === "local") {
       this.activeTarget = {
         mode: "launcher",

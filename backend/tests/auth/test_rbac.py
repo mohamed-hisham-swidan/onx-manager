@@ -58,6 +58,7 @@ class _FakeCloudflaredSupervisor:
         self.is_running = False
         self.quick_url: str | None = None
         self.status = "DISABLED"
+        self.callbacks: list[asyncio.Task] = []
 
     async def stop(self) -> None:
         self.is_running = False
@@ -70,10 +71,11 @@ class _FakeCloudflaredSupervisor:
         self.is_running = True
         self.quick_url = "https://rbac-v2-test.trycloudflare.com"
         self.status = "ACTIVE"
+        # The real supervisor dispatches callbacks from its reader, outside the start task.
         if on_url:
-            await on_url(self.quick_url)
+            self.callbacks.append(asyncio.create_task(on_url(self.quick_url)))
         if on_status:
-            await on_status(ExposureStatus.ACTIVE)
+            self.callbacks.append(asyncio.create_task(on_status(ExposureStatus.ACTIVE)))
 
 
 class _FakeReq:
@@ -201,18 +203,21 @@ class TestRbacV2EscalationAndMatrix:
                 ).status_code == 403
 
             # 5. Enabling Cloudflare Quick Tunnel atomically flips LOCAL -> GLOBAL
-            with patch(
-                "app.modules.exposure.application.commands.get_cloudflared_supervisor",
-                return_value=_FakeCloudflaredSupervisor(),
-            ):
-                exp_res = await owner_client.put(
-                    "/api/v1/exposure/panel",
-                    json={
-                        "method": "cloudflare_tunnel",
-                        "cloudflare_mode": "quick",
-                        "desired_state": "ENABLED",
-                    },
-                )
+            supervisor = _FakeCloudflaredSupervisor()
+            async with asyncio.timeout(10):
+                with patch(
+                    "app.modules.exposure.application.commands.get_cloudflared_supervisor",
+                    return_value=supervisor,
+                ):
+                    exp_res = await owner_client.put(
+                        "/api/v1/exposure/panel",
+                        json={
+                            "method": "cloudflare_tunnel",
+                            "cloudflare_mode": "quick",
+                            "desired_state": "ENABLED",
+                        },
+                    )
+                    await asyncio.gather(*supervisor.callbacks)
             assert exp_res.status_code == 200
             assert (await anon_client.get("/api/v1/setup/status")).json()["access_mode"] == "GLOBAL"
             assert (

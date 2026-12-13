@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import hmac
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -738,3 +740,103 @@ class TestGuardEventLoopHygiene:
         )
         assert seen["ident"] != main_ident
         assert report.overall_status == "pass"
+
+
+@pytest.mark.asyncio
+class TestHealthLaunchProof:
+    """Desktop launch-nonce proof on GET /health (exact HMAC, bounded challenge)."""
+
+    async def test_exact_hmac_for_valid_challenges_and_no_nonce_echo(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from httpx import ASGITransport, AsyncClient
+
+        from app.main import create_app
+        from app.modules.server.infrastructure.providers.docker import DockerProvider
+
+        async def _no_docker(_self: DockerProvider) -> bool:
+            return False
+
+        monkeypatch.setattr(DockerProvider, "ping", _no_docker)
+        nonce = "synthetic-launch-nonce-for-health-proof-tests"
+        monkeypatch.setenv("ONX_LAUNCH_NONCE", nonce)
+        app = create_app(static_dir="off")
+        async with AsyncClient(
+            transport=ASGITransport(app=app, client=("127.0.0.1", 50000)),
+            base_url="http://test",
+        ) as client:
+            for challenge in ("a", "AbC123", "A" * 64, "Zx9DistinctiveChallenge"):
+                resp = await client.get("/health", params={"challenge": challenge})
+                assert resp.status_code == 200
+                assert resp.json()["status"] == "ok"
+                expected = hmac.new(
+                    nonce.encode(), challenge.encode("ascii"), hashlib.sha256
+                ).hexdigest()
+                assert resp.headers.get("x-onx-health-proof") == expected
+                assert nonce not in resp.text
+                assert all(nonce not in value for value in resp.headers.values())
+            distinctive = await client.get(
+                "/health", params={"challenge": "Zx9DistinctiveChallenge"}
+            )
+            assert distinctive.status_code == 200
+            assert "Zx9DistinctiveChallenge" not in distinctive.text
+
+    async def test_no_proof_for_missing_empty_invalid_long_or_non_ascii_challenge(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from httpx import ASGITransport, AsyncClient
+
+        from app.main import create_app
+        from app.modules.server.infrastructure.providers.docker import DockerProvider
+
+        async def _no_docker(_self: DockerProvider) -> bool:
+            return False
+
+        monkeypatch.setattr(DockerProvider, "ping", _no_docker)
+        monkeypatch.setenv("ONX_LAUNCH_NONCE", "synthetic-launch-nonce-for-health-proof-tests")
+        app = create_app(static_dir="off")
+        async with AsyncClient(
+            transport=ASGITransport(app=app, client=("127.0.0.1", 50000)),
+            base_url="http://test",
+        ) as client:
+            cases: list[dict[str, str] | None] = [
+                None,
+                {"challenge": ""},
+                {"challenge": "A" * 65},
+                {"challenge": "bad-challenge_1!"},
+                {"challenge": "café"},
+                {"challenge": "é" * 8},
+            ]
+            for params in cases:
+                resp = await client.get("/health", params=params)
+                assert resp.status_code == 200
+                assert resp.json()["status"] == "ok"
+                assert "x-onx-health-proof" not in resp.headers
+
+    async def test_no_proof_when_launch_nonce_unset_or_empty(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from httpx import ASGITransport, AsyncClient
+
+        from app.main import create_app
+        from app.modules.server.infrastructure.providers.docker import DockerProvider
+
+        async def _no_docker(_self: DockerProvider) -> bool:
+            return False
+
+        monkeypatch.setattr(DockerProvider, "ping", _no_docker)
+        app = create_app(static_dir="off")
+        async with AsyncClient(
+            transport=ASGITransport(app=app, client=("127.0.0.1", 50000)),
+            base_url="http://test",
+        ) as client:
+            monkeypatch.delenv("ONX_LAUNCH_NONCE", raising=False)
+            resp = await client.get("/health", params={"challenge": "AbC123"})
+            assert resp.status_code == 200
+            assert resp.json()["status"] == "ok"
+            assert "x-onx-health-proof" not in resp.headers
+
+            monkeypatch.setenv("ONX_LAUNCH_NONCE", "")
+            resp = await client.get("/health", params={"challenge": "AbC123"})
+            assert resp.status_code == 200
+            assert "x-onx-health-proof" not in resp.headers

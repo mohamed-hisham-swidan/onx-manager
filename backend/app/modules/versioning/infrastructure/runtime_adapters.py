@@ -48,6 +48,7 @@ from app.modules.server.application.lifecycle_lock import (
 )
 from app.modules.server.domain.value_objects import default_provider_for_platform
 from app.modules.server.infrastructure.signal_detection import poll_boot_signals
+from app.modules.versioning.application.repo_lease import assert_no_repo_lease_held
 from app.modules.versioning.domain.lockfile import LockfileV21
 from app.modules.versioning.domain.runtime_liveness import (
     RuntimeLiveness,
@@ -212,7 +213,7 @@ class DockerServerRuntimeAdapter:
         )
         try:
             result = self._dispatch(
-                self._start_handler(command), timeout=self._command_timeout_seconds
+                lambda: self._start_handler(command), timeout=self._command_timeout_seconds
             )
         except BaseException as exc:
             self._cleanup_failed_start(
@@ -252,7 +253,9 @@ class DockerServerRuntimeAdapter:
             pinned_docker_stop=PinnedDockerStop(self._authoritative_handle, stop_pinned_container),
         )
         try:
-            self._dispatch(self._stop_handler(command), timeout=self._command_timeout_seconds)
+            self._dispatch(
+                lambda: self._stop_handler(command), timeout=self._command_timeout_seconds
+            )
         except ServerNotRunningError:
             # A stale DB status does not prove that the verified container stopped.
             pass
@@ -300,7 +303,9 @@ class DockerServerRuntimeAdapter:
     def _assert_worker_thread(self) -> None:
         _assert_off_loop(self._loop_thread_id, "DockerServerRuntimeAdapter")
 
-    def _dispatch(self, coro: Awaitable[CommandResult], *, timeout: float) -> CommandResult:
+    def _dispatch(
+        self, invoke: Callable[[], Awaitable[CommandResult]], *, timeout: float
+    ) -> CommandResult:
         async def _run() -> CommandResult:
             # A refresh holds the lifecycle lease (then the repo lease) in the
             # parent task and joins this worker before releasing either. The
@@ -309,9 +314,10 @@ class DockerServerRuntimeAdapter:
             # acquire would look like a new, out-of-order acquisition.
             token = inherited_lifecycle_token(self._server_id)
             if token is None:
-                return await coro
+                assert_no_repo_lease_held(joined_server_id=self._server_id)
+                return await invoke()
             async with get_lifecycle_lease_manager().adopt(token):
-                return await coro
+                return await invoke()
 
         future = asyncio.run_coroutine_threadsafe(_run(), self._loop)
         try:

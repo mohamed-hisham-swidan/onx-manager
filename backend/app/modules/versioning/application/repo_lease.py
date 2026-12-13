@@ -95,9 +95,11 @@ def repo_lease_held_in_context() -> bool:
     return bool(getattr(_SYNC_HELD_REPO_LEASES, "servers", None))
 
 
-def assert_no_repo_lease_held() -> None:
-    """Enforce the global lock order ``lifecycle -> repo``."""
-    if repo_lease_held_in_context():
+def assert_no_repo_lease_held(*, joined_server_id: str | None = None) -> None:
+    """A synchronously joined handler also runs under its caller's repo fence."""
+    if repo_lease_held_in_context() or (
+        joined_server_id is not None and joined_server_id in (_HELD_REPO_LEASES.get() or {})
+    ):
         raise RuntimeError(
             "Lock order violation: lifecycle lease must be acquired before repo lease"
         )

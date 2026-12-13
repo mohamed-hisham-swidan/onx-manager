@@ -219,6 +219,14 @@ if (typeof module !== "undefined" && module.exports) {
     });
   }
 
+  async function connectRemote(profile) {
+    const result = await api.connectRemote(profile);
+    if (result?.committed) {
+      resetRemoteForm();
+      renderSavedRemotes(result.store.remotes);
+    }
+  }
+
   function renderSavedRemotes(remotes) {
     if (!Array.isArray(remotes) || remotes.length === 0) {
       savedRemotesWrap.style.display = "none";
@@ -258,7 +266,7 @@ if (typeof module !== "undefined" && module.exports) {
       openBtn.addEventListener("click", async () => {
         showRemoteMessage(`Connecting to ${item.url}...`);
         try {
-          await api.connectRemote({
+          await connectRemote({
             id: item.id,
             name: item.name,
             url: item.url,
@@ -491,7 +499,7 @@ if (typeof module !== "undefined" && module.exports) {
     btnConnectRemote.disabled = true;
     showRemoteMessage("Connecting to panel…");
     try {
-      await api.connectRemote({ id: editingId || undefined, name, url });
+      await connectRemote({ id: editingId || undefined, name, url });
     } catch (err) {
       showRemoteMessage(err.message || "Failed to connect to remote panel.", "error");
     } finally {
@@ -501,6 +509,11 @@ if (typeof module !== "undefined" && module.exports) {
 
   function applyStatePayload(payload) {
     if (!payload) return;
+    if (payload.store?.remotes) {
+      if (editingId && (payload.target?.mode === "remote" ||
+          !payload.store.remotes.some((remote) => remote.id === editingId))) resetRemoteForm();
+      renderSavedRemotes(payload.store.remotes);
+    }
     if (payload.appearance) {
       applyAppearance(payload.appearance);
     } else if (payload.store?.appearance) {
@@ -551,7 +564,6 @@ if (typeof module !== "undefined" && module.exports) {
 
   api.getState().then((state) => {
     applyStatePayload(state);
-    renderSavedRemotes(state.store?.remotes || []);
   }).catch(() => {
     showRemoteMessage("Could not load saved panels. Reopen the connection manager.", "error");
   });

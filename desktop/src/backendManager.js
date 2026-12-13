@@ -1,5 +1,6 @@
 "use strict";
 
+const { createHmac, randomBytes, timingSafeEqual } = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const https = require("node:https");
@@ -89,18 +90,45 @@ function addAncestors(list, startPath, depth = 4) {
   }
 }
 
+function trustedDirectory(dir) {
+  if (process.platform === "win32") return true;
+  try {
+    const stat = fs.statSync(dir);
+    return stat.isDirectory() && !(stat.mode & 0o002) &&
+      (stat.uid === 0 || stat.uid === process.getuid());
+  } catch {
+    return false;
+  }
+}
+
+function formatUrlHost(host) {
+  return net.isIPv6(host) ? `[${host}]` : host;
+}
+
+function isLive(child) {
+  return child && child.exitCode === null && child.signalCode === null;
+}
+
 function resolveInstallDir(
   explicitDir,
   env = process.env,
   cwd = process.cwd(),
   execPath = process.execPath,
   moduleRoot = path.resolve(__dirname, "..", ".."),
+  packaged = Boolean(env.APPIMAGE || moduleRoot?.includes("app.asar")),
 ) {
   if (explicitDir) {
+    if (!trustedDirectory(explicitDir)) throw new Error("Untrusted Local Panel installation directory.");
     return path.resolve(explicitDir);
   }
+  const standardDir =
+    process.platform === "win32" && env.LOCALAPPDATA
+      ? path.join(env.LOCALAPPDATA, "onx-manager")
+      : path.join(os.homedir(), ".local", "share", "onx-manager");
+  const defaults = process.platform === "win32" ? [standardDir] : [standardDir, "/opt/onx-manager"];
   const candidates = [];
   if (env.ONX_INSTALL_DIR) candidates.push(env.ONX_INSTALL_DIR);
+  if (packaged) candidates.push(...defaults);
   if (moduleRoot) candidates.push(moduleRoot);
 
   if (env.APPIMAGE) {
@@ -113,23 +141,17 @@ function resolveInstallDir(
     addAncestors(candidates, cwd, 4);
   }
 
-  const standardDir =
-    process.platform === "win32" && env.LOCALAPPDATA
-      ? path.join(env.LOCALAPPDATA, "onx-manager")
-      : path.join(os.homedir(), ".local", "share", "onx-manager");
-  candidates.push(standardDir);
-  if (process.platform !== "win32") {
-    candidates.push("/opt/onx-manager");
-  }
+  if (!packaged) candidates.push(...defaults);
+  const trusted = [...new Set(candidates)].filter(trustedDirectory);
 
   // First pass: prefer a complete local installation (both backend/pyproject.toml and backend/.venv).
-  for (const dir of candidates) {
+  for (const dir of trusted) {
     if (dir && hasLocalInstallation(dir)) {
       return path.resolve(dir);
     }
   }
   // Second pass: fall back to the first candidate containing backend/pyproject.toml.
-  for (const dir of candidates) {
+  for (const dir of trusted) {
     if (
       dir &&
       fs.existsSync(path.join(dir, "backend", "pyproject.toml"))
@@ -137,7 +159,9 @@ function resolveInstallDir(
       return path.resolve(dir);
     }
   }
-  return path.resolve(env.ONX_INSTALL_DIR || standardDir);
+  if (trusted.includes(env.ONX_INSTALL_DIR)) return path.resolve(env.ONX_INSTALL_DIR);
+  if (fs.existsSync(standardDir) && !trusted.includes(standardDir)) return null;
+  return standardDir;
 }
 
 function findVenvPython(installDir) {
@@ -182,10 +206,10 @@ function isPortFree(port, host = "127.0.0.1") {
   });
 }
 
-async function findAvailablePort(preferredPort = 8000, span = 50) {
+async function findAvailablePort(preferredPort = 8000, span = 50, host = "127.0.0.1") {
   for (let offset = 0; offset < span; offset++) {
     const port = preferredPort + offset;
-    if (await isPortFree(port, "127.0.0.1")) {
+    if (await isPortFree(port, host)) {
       return port;
     }
   }
@@ -440,8 +464,10 @@ async function probePanelEndpoint(rawUrl, timeoutOrOptions = 8000) {
 
 class LocalBackendManager {
   constructor(options = {}) {
-    this._explicitInstallDir = options.installDir || null;
-    this.installDir = resolveInstallDir(this._explicitInstallDir);
+    this._resolveInstallDir = () => resolveInstallDir(
+      options.installDir, process.env, process.cwd(), process.execPath, undefined, options.packaged,
+    );
+    this.installDir = this._resolveInstallDir();
     this.preferredPort = Number(options.preferredPort || process.env.ONX_BACKEND_PORT || 8000);
     this.healthTimeoutMs = Number(options.healthTimeoutMs || 35000);
     this.child = null;
@@ -451,10 +477,17 @@ class LocalBackendManager {
     this.logs = [];
     this.onStatusChange = typeof options.onStatusChange === "function" ? options.onStatusChange : () => {};
     this._startingPromise = null;
+    this._stoppingPromise = null;
+    this._stopGeneration = 0;
+  }
+
+  ownsOrigin(origin) {
+    return Boolean(this.status === "running" && isLive(this.child) && this.port &&
+      new URL(this.getSnapshot().url).origin === origin);
   }
 
   hasLocalInstallation() {
-    this.installDir = resolveInstallDir(this._explicitInstallDir);
+    if (!this.child && !this._startingPromise) this.installDir = this._resolveInstallDir();
     return hasLocalInstallation(this.installDir);
   }
 
@@ -480,7 +513,7 @@ class LocalBackendManager {
     return {
       status: this.status,
       port: this.port,
-      url: this.port ? `http://${host}:${this.port}` : null,
+      url: this.port ? `http://${formatUrlHost(host)}:${this.port}` : null,
       installDir: this.installDir,
       error: this.lastError,
     };
@@ -596,23 +629,22 @@ class LocalBackendManager {
     throw new Error(msg);
   }
 
-  async _waitForHealthy(port, bindHost = "127.0.0.1") {
+  async _waitForHealthy(port, probeHost, nonce) {
     const deadline = Date.now() + this.healthTimeoutMs;
-    const probeHost =
-      !bindHost || bindHost === "0.0.0.0" || bindHost === "::" || bindHost === "[::]"
-        ? "127.0.0.1"
-        : bindHost;
-    const url = `http://${probeHost}:${port}/health`;
+    const url = `http://${formatUrlHost(probeHost)}:${port}/health`;
     while (Date.now() < deadline) {
       if (this._aborted) {
         throw new Error("Local Panel startup was cancelled.");
       }
-      if (!this.child || this.child.exitCode !== null) {
+      if (!isLive(this.child)) {
         throw new Error(`Local Panel exited early (code ${this.child ? this.child.exitCode : "unknown"}).`);
       }
       try {
-        const res = await httpGetJson(url, 1500);
-        if (res.status === 200 && res.data && res.data.status === "ok") {
+        const challenge = randomBytes(32).toString("hex");
+        const res = await httpGetJson(`${url}?challenge=${challenge}`, 1500);
+        const proof = res.headers["x-onx-health-proof"];
+        if (res.status === 200 && res.data?.status === "ok" && /^[a-f0-9]{64}$/.test(proof) &&
+            timingSafeEqual(Buffer.from(proof, "hex"), createHmac("sha256", nonce).update(challenge).digest())) {
           return true;
         }
       } catch {
@@ -624,29 +656,52 @@ class LocalBackendManager {
   }
 
   async start() {
-    if (this.status === "running" && this.child && this.child.exitCode === null && this.port) {
+    if (this._stoppingPromise) {
+      const generation = this._stopGeneration;
+      await this._stoppingPromise;
+      if (generation !== this._stopGeneration) return this.getSnapshot();
+    }
+    if (this.status === "running" && isLive(this.child) && this.port) {
       return this.getSnapshot();
     }
-    if (this._startingPromise) {
-      return this._startingPromise;
-    }
+    if (this._startingPromise) return this._finishStart();
 
-    this._startingPromise = this._startInternal().finally(() => {
+    this._aborted = false;
+    this._startingPromise = Promise.resolve().then(() => {
+      if (this._aborted) return this.getSnapshot();
+      return this._startInternal();
+    }).catch(async (err) => {
+      if (!this._aborted) {
+        await this._terminate(this.child);
+        this.port = null;
+        if (!this._aborted) {
+          this._setStatus("error", err.message);
+          throw err;
+        }
+      }
+      return this.getSnapshot();
+    }).finally(() => {
       this._startingPromise = null;
     });
-    return this._startingPromise;
+    return this._finishStart();
+  }
+
+  async _finishStart() {
+    const snapshot = await this._startingPromise;
+    if (!this._stoppingPromise) return snapshot;
+    await this._stoppingPromise;
+    return this.getSnapshot();
   }
 
   async _startInternal() {
-    this.installDir = resolveInstallDir(this._explicitInstallDir);
+    this.installDir = this._resolveInstallDir();
+    if (!this.installDir) throw new Error("Untrusted Local Panel installation directory.");
     const pyBin = findVenvPython(this.installDir);
     if (!pyBin) {
       const msg = `Python 3.12 virtualenv not found in ${path.join(this.installDir, "backend", ".venv")}. Run install.sh / install.ps1 to enable Local Mode, or connect to a Remote Server / VPS.`;
-      this._setStatus("error", msg);
       throw new Error(msg);
     }
 
-    this._aborted = false;
     this._setStatus("starting", null);
     this.logs = [];
 
@@ -654,52 +709,29 @@ class LocalBackendManager {
     const staticDir = path.join(this.installDir, "frontend", "dist");
     const envBindHost = process.env.ONX_PANEL_BIND_HOST || process.env.MCS_PANEL_BIND_HOST;
     const configuredBindHost = _readConfiguredBindHost(backendDir);
-    const bindHost = envBindHost || configuredBindHost || "127.0.0.1";
-    this.probeHost =
-      bindHost === "0.0.0.0" || bindHost === "::" || !bindHost ? "127.0.0.1" : bindHost;
-
-    const port = await findAvailablePort(this.preferredPort, 50);
-    if (this._aborted) {
-      this.port = null;
-      this._setStatus("stopped", null);
-      return this.getSnapshot();
-    }
-    this.port = port;
+    const bindHost = (envBindHost || configuredBindHost || "127.0.0.1").replace(/^\[(.+)\]$/, "$1");
+    this.probeHost = bindHost === "::" ? "::1" : bindHost === "0.0.0.0" ? "127.0.0.1" : bindHost;
     const env = {
       ...process.env,
       PYTHONUNBUFFERED: "1",
       ONX_DEPLOYMENT_PROFILE: "local",
       ONX_PANEL_BIND_HOST: bindHost,
-      ONX_PANEL_BIND_PORT: String(port),
       ONX_STATIC_DIR: fs.existsSync(path.join(staticDir, "index.html")) ? staticDir : "off",
     };
 
     const reconcilerScript = path.join(backendDir, "app", "core", "persistence", "reconciler.py");
+    delete env.ONX_LAUNCH_NONCE;
     if (fs.existsSync(reconcilerScript)) {
-      try {
-        await this._reconcileDatabase(pyBin, backendDir, env);
-      } catch (err) {
-        if (this._aborted) {
-          this.port = null;
-          this._setStatus("stopped", null);
-          return this.getSnapshot();
-        }
-        const msg = err instanceof Error ? err.message : String(err);
-        this.port = null;
-        this._setStatus("error", msg);
-        throw err;
-      }
+      await this._reconcileDatabase(pyBin, backendDir, env);
     }
-
-    if (this._aborted) {
-      this.port = null;
-      this._setStatus("stopped", null);
-      return this.getSnapshot();
-    }
-
+    if (this._aborted) return this.getSnapshot();
+    const port = await findAvailablePort(this.preferredPort, 50, bindHost);
+    if (this._aborted) return this.getSnapshot();
+    this.port = port;
+    const nonce = randomBytes(32).toString("hex");
     const spawnOpts = {
       cwd: backendDir,
-      env,
+      env: { ...env, ONX_PANEL_BIND_PORT: String(port), ONX_LAUNCH_NONCE: nonce },
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     };
@@ -726,14 +758,31 @@ class LocalBackendManager {
       spawnOpts,
     );
     this.child = child;
+    let spawnError;
+    child.once("error", (err) => {
+      if (this.child !== child) return;
+      spawnError = err;
+      if (!child.pid) {
+        this.child = null;
+        this.port = null;
+      }
+    });
 
     // Redact complete lines, never arbitrary pipe chunks split inside a credential.
     for (const stream of [child.stdout, child.stderr]) {
       const lines = require("node:readline").createInterface({ input: stream, crlfDelay: Infinity });
-      lines.on("line", (line) => this._appendLog(line));
+      lines.on("line", (line) => this._appendLog(line.replaceAll(nonce, "[redacted]")));
     }
     child.once("exit", (code, signal) => {
       if (this.child === child) {
+        if (process.platform !== "win32" && child.pid) {
+          // A tunnel may outlive its detached group leader, even after SIGTERM.
+          try {
+            process.kill(-child.pid, "SIGKILL");
+          } catch (err) {
+            if (err.code !== "ESRCH") this._appendLog(err.message);
+          }
+        }
         this.child = null;
         this.port = null;
         if (this.status === "running") {
@@ -751,43 +800,39 @@ class LocalBackendManager {
     });
 
     try {
-      await this._waitForHealthy(port, bindHost);
-      if (this._aborted) {
-        await this.stop();
-        return this.getSnapshot();
-      }
-      this._setStatus("running", null);
-      return this.getSnapshot();
+      await this._waitForHealthy(port, this.probeHost, nonce);
     } catch (err) {
-      if (this._aborted) {
-        await this.stop();
-        return this.getSnapshot();
-      }
-      const msg = err instanceof Error ? err.message : String(err);
-      await this.stop();
-      this._setStatus("error", msg);
-      throw err;
+      throw spawnError || err;
     }
+    if (this._aborted) return this.getSnapshot();
+    if (this.child !== child || !isLive(child)) throw new Error("Local Panel exited during startup.");
+    this._setStatus("running");
+    return this.getSnapshot();
   }
 
-  async stop() {
+  stop() {
+    this._stopGeneration++;
+    if (this._stoppingPromise) return this._stoppingPromise;
     this._aborted = true;
-    if (this._reconcilerChild && this._reconcilerChild.exitCode === null) {
-      try {
-        this._reconcilerChild.kill("SIGTERM");
-      } catch {
-        // Ignore
-      }
-      this._reconcilerChild = null;
-    }
-    const proc = this.child;
-    this.child = null;
-    this.port = null;
-    if (!proc || proc.exitCode !== null) {
-      this._setStatus("stopped", null);
-      return;
-    }
+    const starting = this._startingPromise;
+    this._stoppingPromise = Promise.resolve().then(async () => {
+      await Promise.all([
+        this._terminate(this._reconcilerChild, false),
+        this._terminate(this.child),
+        starting?.catch(() => {}),
+      ]);
+      this.child = null;
+      this.port = null;
+      this._setStatus("stopped");
+    }).finally(() => {
+      this._stoppingPromise = null;
+    });
+    this._setStatus("stopping");
+    return this._stoppingPromise;
+  }
 
+  async _terminate(proc, detached = true) {
+    if (!isLive(proc)) return;
     await new Promise((resolve) => {
       let settled = false;
       let timer = null;
@@ -798,9 +843,10 @@ class LocalBackendManager {
         resolve();
       };
       proc.once("exit", finish);
+      proc.once("close", finish);
 
       const signalUnixTree = (sig) => {
-        if (proc.pid) {
+        if (detached && proc.pid) {
           try {
             process.kill(-proc.pid, sig);
             return true;
@@ -836,7 +882,7 @@ class LocalBackendManager {
 
       // Exceed backend's 10s graceful shutdown window before escalating to SIGKILL
       timer = setTimeout(() => {
-        if (proc.exitCode === null) {
+        if (isLive(proc)) {
           if (process.platform === "win32") {
             try {
               proc.kill("SIGKILL");
@@ -847,16 +893,13 @@ class LocalBackendManager {
             signalUnixTree("SIGKILL");
           }
         }
-        finish();
       }, 12000);
       timer.unref();
     });
-
-    this._setStatus("stopped", null);
   }
 
   async restart() {
-    await this.stop();
+    this.stop();
     return this.start();
   }
 }

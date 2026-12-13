@@ -351,7 +351,7 @@ class TestLocalFileSystemAtomicity:
         target = tmp_path / "locked.txt"
         target.write_text("locked")
         monkeypatch.setattr(
-            Path, "unlink", lambda _self: (_ for _ in ()).throw(PermissionError("denied"))
+            os, "unlink", lambda _path: (_ for _ in ()).throw(PermissionError("denied"))
         )
         with pytest.raises(PermissionError, match="File could not be completely removed"):
             LocalFileSystem().delete(str(target))

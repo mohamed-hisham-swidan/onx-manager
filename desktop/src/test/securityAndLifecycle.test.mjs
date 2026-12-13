@@ -9,10 +9,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
 
 import backendManagerModule from "../backendManager.js";
+import connectionsStoreModule from "../connectionsStore.js";
 import coordinatorModule from "../connectionCoordinator.js";
 import securityPolicyModule from "../securityPolicy.js";
 
 const { LocalBackendManager } = backendManagerModule;
+const { getRemotePartitionName, loadStore, upsertRemote } = connectionsStoreModule;
 const { ConnectionCoordinator } = coordinatorModule;
 const {
   isAllowedPermission,
@@ -453,9 +455,8 @@ test("launcher keeps local panel independent: no stop warning or keep-running to
   assert.doesNotMatch(coordinatorJs, /stopLocalBackend|keptLocalRunning/);
   // The explicit Stop control on the Local Panel card remains available.
   assert.match(html, /id="btn-stop-local"/);
-  // App quit must still stop the local backend (no leaked process).
-  assert.match(mainJs, /app\.on\("before-quit"[\s\S]*?await backendManager\.stop\(\)/);
-  assert.match(mainJs, /backendManager\.stop\(\)\.finally\(\(\) => app\.exit\(0\)\)/);
+  // Delayed-stop shutdown behaviour is asserted behaviourally in the fake
+  // Electron lifecycle tests below (shared stop across before-quit/signals).
 });
 
 test("committed remote panel load failure surfaces the chooser with a remote error", () => {
@@ -593,7 +594,10 @@ async function loadMainLifecycleHarness({ trayThrows = false } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "onx-main-life-"));
   const windows = [];
   const trayTemplates = [];
+  const trays = [];
   const ipc = new Map();
+  const sessions = new Map();
+  const events = [];
   const processHandlers = {};
   const quitCalls = [];
   const exitCalls = [];
@@ -609,7 +613,7 @@ async function loadMainLifecycleHarness({ trayThrows = false } = {}) {
     own(status) {
       this.status = status;
       this.port = 48123;
-      this.child = { pid: 4242, exitCode: null };
+      this.child = { pid: 4242, exitCode: null, signalCode: null };
       return this.child;
     }
     async start() {
@@ -626,43 +630,84 @@ async function loadMainLifecycleHarness({ trayThrows = false } = {}) {
   }
 
   class FakeBrowserWindow extends EventEmitter {
-    constructor() {
+    constructor(options) {
       super();
+      this.options = options;
+      this.destroyed = false;
+      this.focused = false;
       this.showCalls = 0;
       this.focusCalls = 0;
       this.webContents = Object.assign(new EventEmitter(), {
         mainFrame: { url: "" },
         getURL: () => this.webContents.mainFrame.url,
         send() {},
-        setWindowOpenHandler() {},
+        setWindowOpenHandler: (handler) => {
+          this.webContents.windowOpenHandler = handler;
+        },
+        isFocused: () => this.focused,
+        executeJavaScript: async () => undefined,
+        reload() {},
+        reloadIgnoringCache() {},
+        toggleDevTools() {},
       });
       windows.push(this);
+    }
+    async loadURL(url) {
+      this.webContents.mainFrame.url = url;
+      this.webContents.emit("did-finish-load");
     }
     async loadFile(filePath) { this.webContents.mainFrame.url = pathToFileURL(filePath).href; }
     isDestroyed() { return Boolean(this.destroyed); }
     isMinimized() { return false; }
+    restore() { this.restored = true; }
     show() { this.visible = true; this.showCalls++; }
     hide() { this.visible = false; }
     focus() { this.focusCalls++; }
     setMenuBarVisibility() {}
     setIcon() {}
-    destroy() { this.destroyed = true; }
+    destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      this.visible = false;
+      events.push(`destroy:${windows.indexOf(this)}`);
+      this.emit("closed");
+    }
   }
+  FakeBrowserWindow.fromWebContents = (contents) =>
+    windows.find((win) => win.webContents === contents) || null;
 
   const fakeSession = {
-    fromPartition: () => ({
-      setPermissionRequestHandler() {},
-      setPermissionCheckHandler() {},
-      webRequest: { onBeforeSendHeaders() {} },
-    }),
+    fromPartition: (partition) => {
+      if (!sessions.has(partition)) {
+        sessions.set(partition, Object.assign(new EventEmitter(), {
+          partition,
+          setPermissionRequestHandler() {},
+          setPermissionCheckHandler() {},
+          webRequest: {
+            beforeSendHandler: null,
+            headersReceivedHandler: null,
+            onBeforeSendHeaders(handler) { this.beforeSendHandler = handler; },
+            onHeadersReceived(handler) { this.headersReceivedHandler = handler; },
+          },
+          clearStorageData: async () => { events.push(`clear:${partition}:storage`); },
+          clearAuthCache: async () => { events.push(`clear:${partition}:auth`); },
+          clearCache: async () => { events.push(`clear:${partition}:cache`); },
+        }));
+      }
+      return sessions.get(partition);
+    },
   };
   class FakeTray extends EventEmitter {
     constructor() {
       super();
       if (trayThrows) throw new Error("tray unavailable");
+      trays.push(this);
     }
     setToolTip() {}
-    setContextMenu(menu) { trayTemplates.push(menu); }
+    setContextMenu(menu) {
+      this.template = menu;
+      trayTemplates.push(menu);
+    }
   }
   const fakeImage = { isEmpty: () => true };
   const fakeApp = Object.assign(new EventEmitter(), {
@@ -687,6 +732,7 @@ async function loadMainLifecycleHarness({ trayThrows = false } = {}) {
     ipcMain: { handle: (channel, handler) => ipc.set(channel, handler) },
     nativeImage: { createFromPath: () => fakeImage, createEmpty: () => fakeImage },
     session: fakeSession,
+    dialog: { showMessageBox: async () => ({ response: 1 }) },
     shell: { openExternal: async () => {} },
   };
   const fakeProcess = {
@@ -717,7 +763,7 @@ async function loadMainLifecycleHarness({ trayThrows = false } = {}) {
           : id.startsWith("./backendManager")
             ? {
                 LocalBackendManager: FakeBackendManager,
-                probePanelEndpoint: async () => ({ ok: false }),
+                probePanelEndpoint: async (url) => ({ ok: true, url }),
               }
             : requireMain(id),
     },
@@ -729,15 +775,64 @@ async function loadMainLifecycleHarness({ trayThrows = false } = {}) {
     app: fakeApp,
     windows,
     ipc,
+    sessions,
+    events,
+    dataDir,
     processHandlers,
     quitCalls,
     exitCalls,
     backend: () => backends[0],
+    tray: () => trays[0],
     trayItems: () => trayTemplates.flat(),
     dispose() {
       fs.rmSync(dataDir, { recursive: true, force: true });
     },
   };
+}
+
+async function flushLifecycleMany(times = 5) {
+  for (let i = 0; i < times; i++) {
+    await flushMainLifecycle();
+  }
+}
+
+function emitWindowClose(win) {
+  const event = makeBeforeQuitEvent();
+  win.emit("close", event);
+  if (!event.defaultPrevented && !win.isDestroyed()) {
+    win.destroy();
+  }
+  return event;
+}
+
+function launcherSenderEvent(harness) {
+  const launcher = harness.windows[0];
+  return { sender: launcher.webContents, senderFrame: launcher.webContents.mainFrame };
+}
+
+async function connectLocalPanelViaIpc(harness) {
+  const launcher = harness.windows[0];
+  const snapshot = await harness.ipc.get("desktop:connect-local")(launcherSenderEvent(harness));
+  await flushLifecycleMany(3);
+  const panel = harness.windows.at(-1);
+  assert.equal(snapshot.status, "running");
+  assert.equal(panel.panelTarget?.mode, "local");
+  assert.equal(launcher.visible, false);
+  return { launcher, panel, snapshot };
+}
+
+async function connectRemotePanelViaIpc(harness, profile) {
+  upsertRemote(path.join(harness.dataDir, "connections.json"), profile);
+  const result = await harness.ipc.get("desktop:connect-remote")(
+    launcherSenderEvent(harness),
+    profile,
+  );
+  await flushLifecycleMany(3);
+  const panel = harness.windows.at(-1);
+  assert.equal(result.committed, true);
+  assert.equal(panel.panelTarget?.mode, "remote");
+  assert.equal(panel.panelTarget?.profileId, profile.id);
+  return { panel, result };
 }
 
 test("supervisor survives window-all-closed and implicit before-quit while backend running/starting, even without tray", async () => {
@@ -779,11 +874,16 @@ test("supervisor survives window-all-closed and implicit before-quit while backe
       assert.deepEqual(harness.exitCalls, []);
     }
 
-    // Nothing owned: normal non-macOS quit behaviour is preserved.
+    // Nothing owned and no tray: closing the launcher truly closes it.
     backend.status = "stopped";
     backend.child = null;
     backend.port = null;
     backend._startingPromise = null;
+    const stoppedClose = emitWindowClose(harness.windows[0]);
+    assert.equal(stoppedClose.defaultPrevented, false);
+    assert.equal(harness.windows[0].destroyed, true);
+
+    // Nothing owned: normal non-macOS quit behaviour is preserved.
     const quitBefore = harness.quitCalls.length;
     harness.app.emit("window-all-closed");
     await flushMainLifecycle();
@@ -842,12 +942,16 @@ test("second-instance and activate restore existing window or open chooser witho
   }
 });
 
-test("explicit stopLocalPanel IPC, tray Stop Local Panel and Quit, and SIGTERM stop backend via shutdown flow", async () => {
+test("explicit stopLocalPanel IPC, separate tray Stop Local Panel, and Quit & Stop Local Panel with idempotent post-exit signals", async () => {
   const harness = await loadMainLifecycleHarness();
   try {
     const backend = harness.backend();
     assert.ok(backend);
     const trayItems = harness.trayItems();
+    assert.deepEqual(
+      trayItems.filter((item) => item.label).map((item) => item.label),
+      ["Open ONX Manager", "Switch Connection...", "Stop Local Panel", "Quit & Stop Local Panel"],
+    );
 
     // Explicit stopLocalPanel (launcher Stop Panel button -> desktop:stop-local).
     backend.own("running");
@@ -862,26 +966,348 @@ test("explicit stopLocalPanel IPC, tray Stop Local Panel and Quit, and SIGTERM s
     assert.equal(stoppedSnap.status, "stopped", "explicit stopLocalPanel must stop backend");
     assert.equal(backend.stopCalls, 1);
     assert.equal(harness.quitCalls.length, 0, "stopLocalPanel must not quit the supervisor");
+    assert.deepEqual(harness.exitCalls, []);
 
-    // Explicit tray Quit is the combined Stop Local Panel and Quit shutdown path.
+    // Tray Stop Local Panel is a separate stop-only action.
     backend.own("running");
-    const quitItem = trayItems.find((item) => item.label === "Stop Local Panel and Quit");
-    assert.ok(quitItem, "tray must expose explicit Stop Local Panel and Quit item");
+    const stopItem = trayItems.find((item) => item.label === "Stop Local Panel");
+    assert.ok(stopItem, "tray must expose a separate Stop Local Panel item");
+    await stopItem.click();
+    await flushLifecycleMany();
+    assert.equal(backend.stopCalls, 2, "tray Stop Local Panel must stop the backend");
+    assert.equal(backend.status, "stopped");
+    assert.equal(harness.quitCalls.length, 0, "tray Stop must not quit the supervisor");
+    assert.deepEqual(harness.exitCalls, []);
+
+    // Tray Quit & Stop Local Panel is the combined quit shutdown path.
+    backend.own("running");
+    const quitItem = trayItems.find((item) => item.label === "Quit & Stop Local Panel");
+    assert.ok(quitItem, "tray must expose Quit & Stop Local Panel item");
     await quitItem.click();
     assert.equal(harness.quitCalls.length, 1, "tray Quit must request app quit");
     harness.app.emit("before-quit", makeBeforeQuitEvent());
-    await flushMainLifecycle();
-    assert.equal(backend.stopCalls, 2, "explicit tray Quit before-quit must stop backend");
+    await flushLifecycleMany();
+    assert.equal(backend.stopCalls, 3, "explicit tray Quit before-quit must stop backend");
     assert.equal(backend.status, "stopped");
-    assert.ok(harness.exitCalls.includes(0), "explicit Quit shutdown must exit after stopping backend");
+    assert.deepEqual(harness.exitCalls, [0], "explicit Quit shutdown must exit(0) once after stopping");
 
+    // One app cannot quit twice: further signals/before-quit are idempotent.
+    harness.processHandlers.SIGTERM();
+    harness.processHandlers.SIGINT();
+    harness.app.emit("before-quit", makeBeforeQuitEvent());
+    await flushLifecycleMany();
+    assert.equal(backend.stopCalls, 3, "post-exit signals must not stop again");
+    assert.deepEqual(harness.exitCalls, [0], "post-exit signals must not exit again");
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("delayed backend stop is shared across before-quit, SIGTERM, and SIGINT with a single exit", async () => {
+  const harness = await loadMainLifecycleHarness();
+  try {
+    const backend = harness.backend();
+    assert.ok(backend);
+    backend.own("running");
+    let stopCalls = 0;
+    let releaseStop;
+    const stopGate = new Promise((resolve) => {
+      releaseStop = resolve;
+    });
+    backend.stop = async () => {
+      stopCalls++;
+      await stopGate;
+      backend.status = "stopped";
+      backend.child = null;
+      backend.port = null;
+    };
+
+    const quitItem = harness.trayItems().find((item) => item.label === "Quit & Stop Local Panel");
+    assert.ok(quitItem);
+    await quitItem.click();
+    const quitEvent = makeBeforeQuitEvent();
+    harness.app.emit("before-quit", quitEvent);
+    await flushLifecycleMany(3);
+    assert.equal(quitEvent.defaultPrevented, true);
+    assert.equal(stopCalls, 1, "before-quit must start the single delayed stop");
+    assert.deepEqual(harness.exitCalls, [], "exit must wait for the delayed stop");
+
+    assert.equal(typeof harness.processHandlers.SIGTERM, "function");
+    assert.equal(typeof harness.processHandlers.SIGINT, "function");
+    harness.processHandlers.SIGTERM();
+    harness.processHandlers.SIGINT();
+    harness.app.emit("before-quit", makeBeforeQuitEvent());
+    await flushLifecycleMany(3);
+    assert.equal(stopCalls, 1, "concurrent signals must share the in-flight stop");
+    assert.deepEqual(harness.exitCalls, []);
+
+    releaseStop();
+    await flushLifecycleMany();
+    assert.equal(stopCalls, 1);
+    assert.equal(backend.status, "stopped");
+    assert.deepEqual(harness.exitCalls, [0]);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("SIGTERM on a fresh supervisor stops backend once and later signals are idempotent", async () => {
+  const harness = await loadMainLifecycleHarness();
+  try {
+    const backend = harness.backend();
+    assert.ok(backend);
     backend.own("running");
     assert.equal(typeof harness.processHandlers.SIGTERM, "function", "SIGTERM handler must be registered");
     harness.processHandlers.SIGTERM();
-    await flushMainLifecycle();
-    assert.equal(backend.stopCalls, 3, "SIGTERM must stop backend");
+    await flushLifecycleMany();
+    assert.equal(backend.stopCalls, 1, "SIGTERM must stop backend");
     assert.equal(backend.status, "stopped");
-    assert.ok(harness.exitCalls.filter((code) => code === 0).length >= 2, "SIGTERM shutdown must exit(0)");
+    assert.deepEqual(harness.exitCalls, [0], "SIGTERM shutdown must exit(0) once");
+
+    harness.processHandlers.SIGINT();
+    harness.processHandlers.SIGTERM();
+    harness.app.emit("before-quit", makeBeforeQuitEvent());
+    await flushLifecycleMany();
+    assert.equal(backend.stopCalls, 1, "signals after exit must not stop again on the same app");
+    assert.deepEqual(harness.exitCalls, [0]);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("ConnectionCoordinator stale stopLocal does not clobber a newer connectLocal", async () => {
+  const coord = new ConnectionCoordinator();
+  const runningSnapshot = { status: "running", url: "http://127.0.0.1:8000" };
+  const establishLocal = () =>
+    coord.connectLocal({
+      startBackend: async () => runningSnapshot,
+      loadPanel: async () => ({ ok: true }),
+      commitPanel: async () => {},
+      persistActiveLocal: () => {},
+    });
+  await establishLocal();
+  assert.equal(coord.getActiveTarget().mode, "local");
+
+  let resolveStop;
+  let showChooserCalls = 0;
+  let broadcasts = 0;
+  const stopPromise = coord.stopLocal({
+    stopBackend: () =>
+      new Promise((resolve) => {
+        resolveStop = resolve;
+      }),
+    showChooser: async () => {
+      showChooserCalls++;
+    },
+    onBroadcast: () => {
+      broadcasts++;
+    },
+  });
+
+  const newer = await establishLocal();
+  assert.equal(newer.committed, true);
+  resolveStop();
+  await stopPromise;
+  assert.equal(coord.getActiveTarget().mode, "local", "stale stop must not clear the newer target");
+  assert.equal(showChooserCalls, 0, "stale stop must not show the chooser");
+  assert.equal(broadcasts, 0, "stale stop must not broadcast");
+
+  const coord2 = new ConnectionCoordinator();
+  let resolveStart;
+  let loaded = false;
+  const connectPromise = coord2.connectLocal({
+    startBackend: () =>
+      new Promise((resolve) => {
+        resolveStart = resolve;
+      }),
+    loadPanel: async () => {
+      loaded = true;
+      return { ok: true };
+    },
+    commitPanel: async () => {},
+    persistActiveLocal: () => {},
+  });
+  await coord2.stopLocal({
+    stopBackend: async () => {},
+    showChooser: async () => {},
+    onBroadcast: () => {},
+  });
+  resolveStart(runningSnapshot);
+  const superseded = await connectPromise;
+  assert.equal(superseded.committed, false);
+  assert.equal(superseded.cancelled, true);
+  assert.equal(loaded, false);
+  assert.equal(coord2.getActiveTarget().mode, "launcher");
+});
+
+test("local panel X hides without destroying, tray click restores with focus, and Switch keeps backend running", async () => {
+  const harness = await loadMainLifecycleHarness();
+  try {
+    const backend = harness.backend();
+    const { panel } = await connectLocalPanelViaIpc(harness);
+    const child = backend.child;
+    assert.equal(backend.startCalls, 1);
+
+    const closeEvent = emitWindowClose(panel);
+    assert.equal(closeEvent.defaultPrevented, true);
+    assert.equal(panel.visible, false);
+    assert.equal(panel.destroyed, false);
+    assert.equal(backend.status, "running");
+    assert.equal(backend.child, child);
+    assert.equal(backend.stopCalls, 0);
+
+    const focusBeforeTrayClick = panel.focusCalls;
+    harness.tray().emit("click");
+    await flushLifecycleMany(3);
+    assert.equal(panel.visible, true, "tray click must restore the hidden local panel");
+    assert.ok(panel.focusCalls > focusBeforeTrayClick);
+    assert.equal(backend.startCalls, 1, "tray click must not restart the backend");
+    assert.equal(backend.child, child);
+
+    emitWindowClose(panel);
+    assert.equal(panel.visible, false);
+    const openItem = harness.trayItems().find((item) => item.label === "Open ONX Manager");
+    assert.ok(openItem);
+    await openItem.click();
+    await flushLifecycleMany(3);
+    assert.equal(panel.visible, true, "tray Open item must restore the hidden panel");
+    assert.equal(backend.startCalls, 1);
+    assert.equal(backend.child, child);
+
+    emitWindowClose(panel);
+    const switchItem = harness.trayItems().find((item) => item.label === "Switch Connection...");
+    assert.ok(switchItem);
+    switchItem.click();
+    await flushLifecycleMany();
+    const launcher = harness.windows[0];
+    assert.equal(launcher.visible, true, "Switch Connection must show the launcher");
+    assert.equal(panel.visible, false);
+    assert.equal(panel.destroyed, false, "Switch must hide, not destroy, the local panel");
+    assert.equal(backend.status, "running", "Switch must keep the local backend running");
+    assert.equal(backend.child, child);
+    assert.equal(backend.startCalls, 1);
+    assert.equal(backend.stopCalls, 0);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("without a tray, relaunch and activate restore hidden windows and stopped windows truly close", async () => {
+  const harness = await loadMainLifecycleHarness({ trayThrows: true });
+  try {
+    const backend = harness.backend();
+    const { launcher, panel } = await connectLocalPanelViaIpc(harness);
+    const child = backend.child;
+    assert.equal(backend.startCalls, 1);
+
+    let closeEvent = emitWindowClose(panel);
+    assert.equal(closeEvent.defaultPrevented, true, "running local panel X must hide even without tray");
+    assert.equal(panel.destroyed, false);
+    closeEvent = emitWindowClose(launcher);
+    assert.equal(closeEvent.defaultPrevented, true, "running launcher X must hide even without tray");
+    assert.equal(launcher.destroyed, false);
+
+    const focusBeforeActivate = panel.focusCalls;
+    harness.app.emit("activate");
+    await flushLifecycleMany(3);
+    assert.equal(panel.visible, true, "activate must restore the hidden panel without a tray");
+    assert.ok(panel.focusCalls > focusBeforeActivate);
+    assert.equal(backend.startCalls, 1, "activate must not restart the backend");
+    assert.equal(backend.child, child);
+
+    emitWindowClose(panel);
+    assert.equal(panel.visible, false);
+    const focusBeforeSecondInstance = panel.focusCalls;
+    harness.app.emit("second-instance", {}, [], "");
+    await flushLifecycleMany(3);
+    assert.equal(panel.visible, true, "relaunch/second-instance must restore without a tray");
+    assert.ok(panel.focusCalls > focusBeforeSecondInstance);
+    assert.equal(backend.startCalls, 1, "second-instance must not restart the backend");
+    assert.equal(backend.child, child);
+
+    backend.status = "stopped";
+    backend.child = null;
+    backend.port = null;
+    backend._startingPromise = null;
+    assert.equal(emitWindowClose(panel).defaultPrevented, false);
+    assert.equal(panel.destroyed, true, "stopped panel X without tray must truly close");
+    assert.equal(emitWindowClose(launcher).defaultPrevented, false);
+    assert.equal(launcher.destroyed, true, "stopped launcher X without tray must truly close");
+
+    const windowCount = harness.windows.length;
+    harness.app.emit("activate");
+    await flushLifecycleMany();
+    assert.equal(harness.windows.length, windowCount + 1, "activate with no window must open a chooser");
+    assert.equal(harness.windows.at(-1).visible, true);
+    assert.equal(backend.startCalls, 1, "fallback chooser must not start the backend");
+    assert.equal(backend.status, "stopped");
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("explicit tray Stop Local Panel destroys a hidden local panel and stops backend without quitting", async () => {
+  const harness = await loadMainLifecycleHarness();
+  try {
+    const backend = harness.backend();
+    const { launcher, panel } = await connectLocalPanelViaIpc(harness);
+    emitWindowClose(panel);
+    assert.equal(panel.visible, false);
+    assert.equal(panel.destroyed, false);
+    assert.equal(backend.status, "running");
+
+    const stopItem = harness.trayItems().find((item) => item.label === "Stop Local Panel");
+    assert.ok(stopItem);
+    await stopItem.click();
+    await flushLifecycleMany();
+    assert.equal(panel.destroyed, true, "stop must destroy the hidden local panel, not merely hide it");
+    assert.equal(backend.status, "stopped");
+    assert.equal(backend.stopCalls, 1);
+    assert.equal(harness.quitCalls.length, 0);
+    assert.deepEqual(harness.exitCalls, []);
+    assert.equal(launcher.visible, true, "stop of the active local panel must show the chooser");
+  } finally {
+    harness.dispose();
+  }
+});
+
+test("deleting the active remote destroys its panel before clearing partition storage and keeps local backend", async () => {
+  const harness = await loadMainLifecycleHarness();
+  try {
+    const backend = harness.backend();
+    backend.own("running");
+    const child = backend.child;
+    const profile = { id: "remote-delete-me", name: "Delete Panel", url: "https://panel.example/" };
+    const { panel } = await connectRemotePanelViaIpc(harness, profile);
+    assert.equal(panel.panelTarget.partition, getRemotePartitionName(profile.id));
+    assert.equal(backend.stopCalls, 0, "remote connect must not stop the local backend");
+
+    harness.events.length = 0;
+    const launcher = harness.windows[0];
+    const result = await harness.ipc.get("desktop:delete-remote")(launcherSenderEvent(harness), profile.id);
+    await flushLifecycleMany();
+
+    assert.equal(panel.destroyed, true, "active remote panel must be destroyed on delete");
+    const partition = getRemotePartitionName(profile.id);
+    const destroyIndex = harness.events.findIndex((entry) => entry.startsWith("destroy:"));
+    const storageIndex = harness.events.indexOf(`clear:${partition}:storage`);
+    const authIndex = harness.events.indexOf(`clear:${partition}:auth`);
+    const cacheIndex = harness.events.indexOf(`clear:${partition}:cache`);
+    assert.ok(destroyIndex >= 0, `panel destroy event missing: ${harness.events.join(",")}`);
+    assert.ok(storageIndex >= 0 && authIndex >= 0 && cacheIndex >= 0);
+    assert.ok(destroyIndex < storageIndex, "panel must be destroyed before storage is cleared");
+    assert.ok(storageIndex < authIndex && authIndex < cacheIndex);
+    assert.equal(result.remotes.some((remote) => remote.id === profile.id), false);
+    assert.equal(
+      loadStore(path.join(harness.dataDir, "connections.json")).remotes.some(
+        (remote) => remote.id === profile.id,
+      ),
+      false,
+    );
+    assert.equal(backend.status, "running", "remote delete must not stop the local backend");
+    assert.equal(backend.child, child);
+    assert.equal(backend.stopCalls, 0);
+    assert.equal(launcher.visible, true, "deleting the active remote must open the chooser");
   } finally {
     harness.dispose();
   }
@@ -893,4 +1319,46 @@ test("launcher Stop Panel button is labelled Stop Panel and wires to api.stopLoc
   assert.match(html, /id="btn-stop-local"[^>]*>\s*Stop\s+Panel\s*</);
   assert.match(launcherJs, /api\.stopLocal\(\)/);
   assert.match(launcherJs, /updateStopButtonVisibility\(backend\.status\)/);
+});
+
+test("app.quit / Ctrl+Q when local panel is stopped closes windows instead of trapping them in the tray", async () => {
+  const harness = await loadMainLifecycleHarness();
+  try {
+    const backend = harness.backend();
+    assert.ok(harness.tray(), "tray must be active for this regression test");
+    assert.equal(backend.status, "stopped");
+
+    const profile = { id: "remote-quit-test", name: "Quit Remote", url: "https://quit.example/" };
+    const { panel } = await connectRemotePanelViaIpc(harness, profile);
+    const launcher = harness.windows[0];
+
+    // Window X still hides to tray while not quitting.
+    const xClose = emitWindowClose(panel);
+    assert.equal(xClose.defaultPrevented, true);
+    assert.equal(panel.destroyed, false);
+    assert.equal(panel.visible, false);
+
+    // Ctrl+Q / OS quit emits before-quit, then closes all windows; none may preventDefault.
+    const keyEvent = makeBeforeQuitEvent();
+    panel.webContents.emit("before-input-event", keyEvent, {
+      type: "keyDown",
+      control: true,
+      key: "q",
+    });
+    assert.equal(keyEvent.defaultPrevented, true);
+    assert.equal(harness.quitCalls.length, 1);
+
+    const beforeQuit = makeBeforeQuitEvent();
+    harness.app.emit("before-quit", beforeQuit);
+    assert.equal(beforeQuit.defaultPrevented, false);
+
+    const panelQuitClose = emitWindowClose(panel);
+    const launcherQuitClose = emitWindowClose(launcher);
+    assert.equal(panelQuitClose.defaultPrevented, false, "quit must not be cancelled by tray hide-on-close");
+    assert.equal(launcherQuitClose.defaultPrevented, false, "quit must not be cancelled by tray hide-on-close");
+    assert.equal(panel.destroyed, true);
+    assert.equal(launcher.destroyed, true);
+  } finally {
+    harness.dispose();
+  }
 });
