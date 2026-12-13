@@ -165,7 +165,7 @@ async def _collect_reserved_bindings(
         # Reserve active server RCON port (persisted or deterministic offset)
         if getattr(server, "status", None) in ("starting", "running"):
             root_path = getattr(server, "root_path", None)
-            persisted_rcon = _read_persisted_rcon_port(root_path) if root_path else None
+            persisted_rcon = _read_persisted_rcon_port(server.id, root_path) if root_path else None
             if persisted_rcon is not None:
                 reserved.add((persisted_rcon, "tcp"))
             elif getattr(server, "port", None) is not None:
@@ -361,13 +361,8 @@ async def reclaim_dead_port_reservations(session: Any) -> dict[str, int]:
             if srv.port is not None and srv.deployment_port != srv.port:
                 srv.deployment_port = srv.port
                 summary["healed_deployment_ports"] += 1
-            if srv.root_path:
-                from pathlib import Path
-
-                rcon_file = Path(srv.root_path) / ".onx-manager" / "rcon-runtime.json"
-                if rcon_file.is_file():
-                    _remove_persisted_rcon_port(srv.root_path)
-                    summary["cleared_rcon_files"] += 1
+            if _remove_persisted_rcon_port(srv.id, srv.root_path):
+                summary["cleared_rcon_files"] += 1
 
     async def _run_nested(fn: Any) -> None:
         try:

@@ -1665,3 +1665,424 @@ class TestListServersPublicAddress:
         assert by_id["srv-addr-adv"].active_branch == "exp"
         assert by_id["srv-addr-adv"].public_address == "adv-exp.example:25565"
         assert by_id["srv-addr-none"].public_address is None
+
+
+# --- Expired effect lease recovery (temporary DB, simulated Docker inspect) ---
+
+
+class TestExpiredEffectLeaseRecovery:
+    def _layout(self, tmp_path: Path):
+        from app.core.config import AppSettings
+        from app.core.host_state import ensure_host_state_layout
+
+        return ensure_host_state_layout(
+            AppSettings(
+                host_state_dir=str(tmp_path / "host-state"),
+                servers_data_dir=str(tmp_path / "servers"),
+            )
+        )
+
+    def _provider(self, states_by_cid: dict[str, dict[str, Any]]) -> Any:
+        from app.modules.server.infrastructure.providers.docker import DockerProvider
+
+        provider = DockerProvider()
+
+        async def _fake(*args: object, **_kwargs: object) -> tuple[int, str]:
+            target = str(args[-1]) if args else ""
+            state = states_by_cid.get(target)
+            if state is None:
+                return (1, "daemon unavailable")
+            sid = state.pop("_sid")
+            labels = {"com.onx-manager.server_id": sid}
+            return (0, f"{target}|{json.dumps(labels)}|{json.dumps(state)}")
+
+        provider._docker_command = _fake  # type: ignore[method-assign]
+        return provider
+
+    async def _seed(
+        self,
+        tmp_path: Path,
+        sid: str,
+        *,
+        age_seconds: int = 60,
+        status: str = "starting",
+    ) -> tuple[str, str]:
+        import hashlib
+
+        from app.modules.server.infrastructure.models import ServerModel
+
+        cid = hashlib.sha256(sid.encode()).hexdigest()
+        owner = f"effect:{sid}-tok"
+        expiry = (datetime.now(UTC) - timedelta(seconds=age_seconds)).isoformat()
+        mgr = ServerLifecycleLeaseManager(database.session_factory)
+        async with database.session_factory() as sess:
+            await mgr._ensure_table(sess)
+            now = datetime.now(UTC)
+            sess.add(
+                ServerModel(
+                    id=sid,
+                    name=f"Server-{sid}",
+                    server_type="paper",
+                    minecraft_version="1.21.1",
+                    port=25565,
+                    status=status,
+                    provider="docker",
+                    external_id=cid,
+                    location_type="docker",
+                    root_path=str(tmp_path / "servers" / sid),
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await sess.execute(
+                text(
+                    "INSERT OR REPLACE INTO server_lifecycle_leases "
+                    "(server_id, holder, owner_token, acquired_at, expires_at, updated_at) "
+                    "VALUES (:sid, 'dead-holder', :owner, :p, :exp, :p)"
+                ),
+                {"sid": sid, "owner": owner, "p": expiry, "exp": expiry},
+            )
+            await sess.commit()
+        return cid, owner
+
+    async def _lease_owner(self, sid: str) -> str | None:
+        async with database.session_factory() as sess:
+            row = (
+                await sess.execute(
+                    text("SELECT owner_token FROM server_lifecycle_leases WHERE server_id = :sid"),
+                    {"sid": sid},
+                )
+            ).fetchone()
+            return str(row[0]) if row else None
+
+    async def _db_status(self, sid: str) -> tuple[str | None, str | None, Any]:
+        from app.modules.server.infrastructure.models import ServerModel
+
+        async with database.session_factory() as sess:
+            row = await sess.get(ServerModel, sid)
+            assert row is not None
+            return row.status, row.external_id, row.deployment_start_time
+
+    @staticmethod
+    def _running_state(sid: str) -> dict[str, Any]:
+        return {
+            "_sid": sid,
+            "Status": "running",
+            "Running": True,
+            "Paused": False,
+            "Restarting": False,
+            "StartedAt": "2026-01-01T00:00:00Z",
+        }
+
+    @staticmethod
+    def _exited_state(sid: str) -> dict[str, Any]:
+        return {
+            "_sid": sid,
+            "Status": "exited",
+            "Running": False,
+            "Paused": False,
+            "Restarting": False,
+            "ExitCode": 0,
+            "OOMKilled": False,
+            "StartedAt": "2026-01-01T00:00:00Z",
+        }
+
+    async def test_startup_sweep_syncs_running_and_exited(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        layout = self._layout(tmp_path)
+        monkeypatch.setattr(
+            "app.core.host_state.resolve_host_state_layout", lambda *_a, **_k: layout
+        )
+        cid_run, _ = await self._seed(tmp_path, "srv-fx-run")
+        cid_exit, _ = await self._seed(tmp_path, "srv-fx-exit")
+        provider = self._provider(
+            {
+                cid_run: self._running_state("srv-fx-run"),
+                cid_exit: self._exited_state("srv-fx-exit"),
+            }
+        )
+        monkeypatch.setattr(provider_factory, "get", lambda _name: provider)
+
+        mgr = ServerLifecycleLeaseManager(database.session_factory)
+        await mgr.reconcile_expired_effect_leases()
+
+        assert await self._lease_owner("srv-fx-run") is None
+        assert await self._lease_owner("srv-fx-exit") is None
+        status, external_id, started = await self._db_status("srv-fx-run")
+        assert status == "running" and external_id == cid_run
+        assert started == int(datetime(2026, 1, 1, tzinfo=UTC).timestamp())
+        status, external_id, started = await self._db_status("srv-fx-exit")
+        assert status == "stopped" and not external_id and started is None
+
+    async def test_per_server_retry_reconciles_and_allows_acquire(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        layout = self._layout(tmp_path)
+        monkeypatch.setattr(
+            "app.core.host_state.resolve_host_state_layout", lambda *_a, **_k: layout
+        )
+        cid, _owner = await self._seed(tmp_path, "srv-fx-retry")
+        provider = self._provider({cid: self._running_state("srv-fx-retry")})
+        monkeypatch.setattr(provider_factory, "get", lambda _name: provider)
+
+        mgr = ServerLifecycleLeaseManager(database.session_factory)
+        assert await mgr.reconcile_expired_effect_lease("srv-fx-retry") is True
+        assert await self._lease_owner("srv-fx-retry") is None
+        status, _, _ = await self._db_status("srv-fx-retry")
+        assert status == "running"
+
+        token = await mgr.try_acquire("srv-fx-retry", holder="next", ttl_seconds=60.0)
+        assert token is not None
+        await mgr.release(token)
+
+    async def test_recent_live_task_fence_and_unresolved_journal_refuse(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.server.application import lifecycle_lock as lease_mod
+        from app.modules.versioning.infrastructure.refresh_journal import (
+            RefreshJournalRepository,
+        )
+
+        layout = self._layout(tmp_path)
+        monkeypatch.setattr(
+            "app.core.host_state.resolve_host_state_layout", lambda *_a, **_k: layout
+        )
+        mgr = ServerLifecycleLeaseManager(database.session_factory)
+
+        # Recent expiry (younger than 10s) is refused.
+        cid_recent, owner_recent = await self._seed(
+            tmp_path, "srv-fx-recent", age_seconds=5
+        )
+        provider = self._provider({cid_recent: self._running_state("srv-fx-recent")})
+        monkeypatch.setattr(provider_factory, "get", lambda _name: provider)
+        assert await mgr.reconcile_expired_effect_lease("srv-fx-recent") is False
+        assert await self._lease_owner("srv-fx-recent") == owner_recent
+
+        # A live in-process task owning the token is refused.
+        cid_live, owner_live = await self._seed(tmp_path, "srv-fx-live")
+        task = asyncio.create_task(asyncio.sleep(60))
+        lease_mod._effect_tasks[owner_live] = task
+        try:
+            provider2 = self._provider({cid_live: self._running_state("srv-fx-live")})
+            monkeypatch.setattr(provider_factory, "get", lambda _name: provider2)
+            assert await mgr.reconcile_expired_effect_lease("srv-fx-live") is False
+        finally:
+            lease_mod._effect_tasks.pop(owner_live, None)
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        assert await self._lease_owner("srv-fx-live") == owner_live
+
+        # A recovery fence file is refused.
+        cid_fence, owner_fence = await self._seed(tmp_path, "srv-fx-fence")
+        fence_dir = layout.journal / "srv-fx-fence"
+        fence_dir.mkdir(parents=True, exist_ok=True)
+        (fence_dir / "recovery-required.json").write_text("{}", encoding="utf-8")
+        provider3 = self._provider({cid_fence: self._running_state("srv-fx-fence")})
+        monkeypatch.setattr(provider_factory, "get", lambda _name: provider3)
+        assert await mgr.reconcile_expired_effect_lease("srv-fx-fence") is False
+        assert await self._lease_owner("srv-fx-fence") == owner_fence
+
+        # An unresolved refresh journal is refused.
+        cid_journal, owner_journal = await self._seed(tmp_path, "srv-fx-journal")
+        repo = RefreshJournalRepository(layout, session_factory=database.session_factory)
+        try:
+            repo.create_sync(
+                server_id="srv-fx-journal",
+                fencing_token=1,
+                phase="QUIESCED",
+                live_path=tmp_path / "servers" / "srv-fx-journal",
+                staging_path=tmp_path / "servers" / "srv-fx-journal.staging",
+            )
+        finally:
+            repo.close()
+        provider4 = self._provider({cid_journal: self._running_state("srv-fx-journal")})
+        monkeypatch.setattr(provider_factory, "get", lambda _name: provider4)
+        assert await mgr.reconcile_expired_effect_lease("srv-fx-journal") is False
+        assert await self._lease_owner("srv-fx-journal") == owner_journal
+        status, _, _ = await self._db_status("srv-fx-journal")
+        assert status == "starting"
+
+    async def test_unsettled_and_unknown_docker_states_refuse(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        layout = self._layout(tmp_path)
+        monkeypatch.setattr(
+            "app.core.host_state.resolve_host_state_layout", lambda *_a, **_k: layout
+        )
+        mgr = ServerLifecycleLeaseManager(database.session_factory)
+        scenarios: list[tuple[str, dict[str, Any] | None]] = [
+            (
+                "srv-fx-created",
+                {
+                    "_sid": "srv-fx-created",
+                    "Status": "created",
+                    "Running": False,
+                    "Paused": False,
+                    "Restarting": False,
+                    "StartedAt": "2026-01-01T00:00:00Z",
+                },
+            ),
+            (
+                "srv-fx-restarting",
+                {
+                    "_sid": "srv-fx-restarting",
+                    "Status": "running",
+                    "Running": True,
+                    "Paused": False,
+                    "Restarting": True,
+                    "StartedAt": "2026-01-01T00:00:00Z",
+                },
+            ),
+            ("srv-fx-unknown", None),
+        ]
+        for sid, state in scenarios:
+            cid, owner = await self._seed(tmp_path, sid)
+            states = {cid: state} if state is not None else {}
+            provider = self._provider(states)
+            monkeypatch.setattr(provider_factory, "get", lambda _name, p=provider: p)
+            assert await mgr.reconcile_expired_effect_lease(sid) is False
+            assert await self._lease_owner(sid) == owner
+            status, _, _ = await self._db_status(sid)
+            assert status == "starting"
+
+
+# --- Live-state file modes and custom primary world (POSIX) ---
+
+
+class _FakeRconProvider:
+    def __init__(self, *, fail_reload: bool = False) -> None:
+        self.calls: list[str] = []
+        self._fail_reload = fail_reload
+
+    async def execute_command(self, _handle: Any, command: str) -> str:
+        self.calls.append(command)
+        if self._fail_reload and command != "save-all flush":
+            raise RuntimeError("rcon reload unavailable")
+        return "ok"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes and flock")
+class TestLiveStateModesAndPrimaryWorld:
+    def _mode(self, path: Path) -> int:
+        return path.stat().st_mode & 0o777
+
+    async def _setup_layout_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.core.host_state import ensure_host_state_layout
+
+        monkeypatch.setenv("ONX_HOST_STATE_DIR", str(tmp_path / "host-state"))
+        monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(tmp_path / "servers"))
+        ensure_host_state_layout()
+
+    async def test_stopped_running_and_rollback_writes_are_0644(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from fastapi import HTTPException
+
+        from app.api.v1.routers.files import write_live_state_content
+        from app.api.v1.schemas.files import LiveStateWriteRequest
+        from app.modules.server.infrastructure.models import ServerModel
+
+        await self._setup_layout_env(tmp_path, monkeypatch)
+        root = tmp_path / "srv-mode-root"
+        root.mkdir(parents=True)
+        target = root / "whitelist.json"
+        target.write_text("[]", encoding="utf-8")
+        await seed_server("srv-mode", "Mode Server", root, status="STOPPED")
+
+        stopped = LiveStateWriteRequest(path="whitelist.json", content='["stopped"]')
+        await write_live_state_content("srv-mode", stopped, {}, {})
+        assert target.read_text(encoding="utf-8") == '["stopped"]'
+        assert self._mode(target) == 0o644
+
+        async with database.session_factory() as sess:
+            row = await sess.get(ServerModel, "srv-mode")
+            assert row is not None
+            row.status = "RUNNING"
+            await sess.commit()
+
+        fake = _FakeRconProvider()
+        monkeypatch.setattr(provider_factory, "get", lambda _name: fake)
+        running = LiveStateWriteRequest(path="whitelist.json", content='["running"]')
+        await write_live_state_content("srv-mode", running, {}, {})
+        assert target.read_text(encoding="utf-8") == '["running"]'
+        assert self._mode(target) == 0o644
+        assert "save-all flush" in fake.calls
+
+        failing = _FakeRconProvider(fail_reload=True)
+        monkeypatch.setattr(provider_factory, "get", lambda _name: failing)
+        rollback = LiveStateWriteRequest(path="whitelist.json", content='["broken"]')
+        with pytest.raises(HTTPException) as exc_info:
+            await write_live_state_content("srv-mode", rollback, {}, {})
+        assert exc_info.value.status_code == 409
+        assert target.read_text(encoding="utf-8") == '["running"]'
+        assert self._mode(target) == 0o644
+
+    async def test_custom_primary_world_session_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import fcntl
+
+        from fastapi import HTTPException
+
+        from app.api.v1.routers.files import write_live_state_content
+        from app.api.v1.schemas.files import LiveStateWriteRequest
+        from app.modules.server.infrastructure.models import ServerModel
+
+        await self._setup_layout_env(tmp_path, monkeypatch)
+        root = tmp_path / "srv-world-root"
+        (root / "world").mkdir(parents=True)
+        (root / "custom_world").mkdir(parents=True)
+        (root / "world" / "session.lock").write_bytes(b"")
+        (root / "custom_world" / "session.lock").write_bytes(b"")
+        await seed_server("srv-world", "World Server", root, status="STOPPED")
+        async with database.session_factory() as sess:
+            row = await sess.get(ServerModel, "srv-world")
+            assert row is not None
+            row.primary_world = "custom_world"
+            await sess.commit()
+
+        body = LiveStateWriteRequest(path="whitelist.json", content="[]")
+        # A lock on the default world must not block a custom-world server.
+        with (root / "world" / "session.lock").open("rb") as held_world:
+            fcntl.flock(held_world.fileno(), fcntl.LOCK_EX)
+            await write_live_state_content("srv-world", body, {}, {})
+        assert (root / "whitelist.json").exists()
+
+        # A lock on the custom primary world blocks the write.
+        with (root / "custom_world" / "session.lock").open("rb") as held_custom:
+            fcntl.flock(held_custom.fileno(), fcntl.LOCK_EX)
+            with pytest.raises(HTTPException) as exc_info:
+                await write_live_state_content("srv-world", body, {}, {})
+            assert exc_info.value.status_code == 409
+
+    async def test_upload_is_0644(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import io
+
+        from fastapi import UploadFile
+
+        from app.api.v1.routers.files import upload_file
+
+        root = tmp_path / "srv-upload-root"
+        root.mkdir(parents=True)
+        monkeypatch.setattr(
+            "app.api.v1.routers.files._resolve_server_file_path",
+            AsyncMock(return_value=(root, root / "up.txt", "up.txt", False, False)),
+        )
+        upload = UploadFile(filename="up.txt", file=io.BytesIO(b"upload-bytes"))
+        resp = await upload_file(
+            server_id="srv-upload",
+            path="",
+            file=upload,
+            query_bus=AsyncMock(),
+            _current_user={},
+        )
+        target = root / "up.txt"
+        assert resp.size == len(b"upload-bytes")
+        assert target.read_bytes() == b"upload-bytes"
+        assert self._mode(target) == 0o644

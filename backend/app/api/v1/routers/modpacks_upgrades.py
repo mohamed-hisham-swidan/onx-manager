@@ -187,7 +187,9 @@ from app.modules.versioning.infrastructure.modpack_parser import (
     InstallPlanOverride,
     build_server_icon_override,
     parse_mrpack,
+    read_zip_member_bounded,
     replace_plan,
+    require_safe_zip_compression,
 )
 from app.modules.versioning.infrastructure.panel_secret_store import resolve_curseforge_api_key
 from app.modules.versioning.infrastructure.refresh_journal import RefreshJournalRepository
@@ -942,7 +944,7 @@ def build_p55_upgrade_health_gate(
                     container_rcon_port = parsed_rcon
             inspect_info = await _inspect_active_container_info()
             host_rcon_port = (
-                _read_persisted_rcon_port(server_root)
+                _read_persisted_rcon_port(server_id, server_root)
                 or _extract_host_rcon_port_from_inspect(inspect_info, container_rcon_port)
                 or container_rcon_port
             )
@@ -1514,13 +1516,16 @@ def _inspect_fabric_quilt_jar_deps(
 
     try:
         with zipfile.ZipFile(io.BytesIO(jar_bytes), "r") as zf:
+            require_safe_zip_compression(zf)
             name_map = {name.lower(): name for name in zf.namelist()}
 
             if "fabric.mod.json" in name_map:
                 info = zf.getinfo(name_map["fabric.mod.json"])
                 if info.file_size <= _MAX_MOD_DESCRIPTOR_BYTES:
                     with contextlib.suppress(Exception):
-                        raw = zf.read(info).decode("utf-8", errors="replace")
+                        raw = read_zip_member_bounded(
+                            zf, info, max_bytes=_MAX_MOD_DESCRIPTOR_BYTES
+                        ).decode("utf-8", errors="replace")
                         data = json.loads(raw)
                         if isinstance(data, dict):
                             mod_id = data.get("id")
@@ -1548,7 +1553,9 @@ def _inspect_fabric_quilt_jar_deps(
                 info = zf.getinfo(name_map["quilt.mod.json"])
                 if info.file_size <= _MAX_MOD_DESCRIPTOR_BYTES:
                     with contextlib.suppress(Exception):
-                        raw = zf.read(info).decode("utf-8", errors="replace")
+                        raw = read_zip_member_bounded(
+                            zf, info, max_bytes=_MAX_MOD_DESCRIPTOR_BYTES
+                        ).decode("utf-8", errors="replace")
                         data = json.loads(raw)
                         ql = data.get("quilt_loader") if isinstance(data, dict) else None
                         if isinstance(ql, dict):
@@ -1607,11 +1614,13 @@ def _inspect_fabric_quilt_jar_deps(
                             or nested_info.file_size > _MAX_NESTED_JAR_BYTES
                         ):
                             continue
-                        nested_bytes = zf.read(nested_info)
+                        nested_bytes = read_zip_member_bounded(
+                            zf, nested_info, max_bytes=_MAX_NESTED_JAR_BYTES
+                        )
                         n_prov, n_req = _inspect_fabric_quilt_jar_deps(nested_bytes, _depth=1)
                         provided |= n_prov
                         required |= n_req
-    except (zipfile.BadZipFile, OSError):
+    except (zipfile.BadZipFile, OSError, ModpackFormatError):
         return set(), set()
 
     return provided, required

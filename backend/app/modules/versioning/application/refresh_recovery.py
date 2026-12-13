@@ -26,7 +26,7 @@ import logging
 import os
 import re
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -112,6 +112,9 @@ def _resolved_root(raw: str | os.PathLike[str]) -> Path:
 def _strip_swap_suffixes(component: str) -> str:
     if component.startswith(".") and f"{STAGING_SUFFIX}_" in component:
         return component[1 : component.index(f"{STAGING_SUFFIX}_")]
+    for exact in (".rollback-prev", ".rollback"):
+        if component.endswith(exact):
+            return component[: -len(exact)]
     for marker in (STAGING_SUFFIX, ".prev"):
         if component.endswith(marker):
             return component[: -len(marker)]
@@ -145,7 +148,8 @@ def _owned_component_for_base(
 ) -> bool:
     is_live = component == base_name
     is_staging = (
-        component == f"{base_name}{STAGING_SUFFIX}"
+        component in (f"{base_name}.rollback", f"{base_name}.rollback-prev")
+        or component == f"{base_name}{STAGING_SUFFIX}"
         or component.startswith(f"{base_name}{STAGING_SUFFIX}.")
         or component.startswith(f".{base_name}{STAGING_SUFFIX}_")
         or component.startswith(f".onx-restore-stage-{base_name}-")
@@ -778,6 +782,17 @@ class RefreshStartupReconciler:
                 _same_declared_path(record.staging_path, swap.staging_path)
             ):
                 continue
+            if result.status in ("rolled_back", "unchanged") and (
+                record.phase == "CARRYING"
+                or (record.phase == "SWAPPING" and record.carried_entries)
+            ):
+                await self._recover_interrupted_carrying(
+                    record,
+                    errors,
+                    transitioned,
+                    prepared=result if result.status == "unchanged" else None,
+                )
+                continue
             if result.status not in ("completed", "rolled_back"):
                 continue
             phase = "SWAP_COMPLETED" if result.status == "completed" else "SWAP_ROLLED_BACK"
@@ -833,6 +848,9 @@ class RefreshStartupReconciler:
                     f"{record.server_id}: unresolved runtime stop intent {record.journal_id}"
                 )
                 continue
+            if record.phase == "SWAP_ROLLED_BACK" and record.carried_entries:
+                await self._recover_interrupted_carrying(record, errors, transitioned)
+                continue
             if record.phase in _FAILED_CLEAN_PHASES:
                 await self._fail_clean_if_live_intact(record, errors, transitioned)
                 continue
@@ -862,6 +880,8 @@ class RefreshStartupReconciler:
         record: RefreshJournalRecord,
         errors: list[str],
         transitioned: list[str],
+        *,
+        prepared: SwapRecoveryResult | None = None,
     ) -> None:
         """Restore the journaled carry plan before marking CARRYING clean.
 
@@ -936,6 +956,12 @@ class RefreshStartupReconciler:
                 return
 
         try:
+            if prepared and prepared.record:
+                journal_dir = self._layout.journal / record.server_id
+                journal = DirectorySwapJournal(journal_dir / "swap.json")
+                if journal.read() != prepared.record:
+                    raise ValidationError("Prepared swap changed during recovery", field="swap")
+                journal.write(replace(prepared.record, phase=PHASE_SWAP_ROLLED_BACK))
             await self._repository.transition(
                 record.journal_id,
                 fencing_token=record.fencing_token,

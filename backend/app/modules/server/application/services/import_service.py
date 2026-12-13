@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import stat
 import time
@@ -11,10 +12,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from app.core.allowlist import validate_canonical_relpath
-from app.core.exceptions import MCSError
+from app.core.allowlist import open_safe_path_fd, validate_canonical_relpath
+from app.core.exceptions import MCSError, ModpackFormatError
 from app.modules.server.domain.value_objects import ServerType
 from app.modules.server.infrastructure.fs import FileSystem, local_fs
+from app.modules.versioning.infrastructure.modpack_parser import (
+    read_zip_member_bounded,
+    require_safe_zip_compression,
+)
 
 PROPERTIES_PATTERN = re.compile(
     r"((?:\\.|[^ \t\f:=\\])+)(?:[ \t\f]*[=:][ \t\f]*|[ \t\f]+)?(.*)"
@@ -109,12 +114,17 @@ def _detect_version(
     if jar_name:
         try:
             with zipfile.ZipFile(server_dir / jar_name) as jar:
+                require_safe_zip_compression(jar)
                 info = jar.getinfo("version.json")
                 if info.file_size <= MAX_METADATA_BYTES:
-                    data = json.loads(jar.read(info))
+                    data = json.loads(
+                        read_zip_member_bounded(jar, info, max_bytes=MAX_METADATA_BYTES)
+                    )
                     version = data.get("id", "") if isinstance(data, dict) else ""
                     if isinstance(version, str) and MINECRAFT_VERSION.fullmatch(version):
                         return version
+        except ModpackFormatError:
+            return ""
         except (zipfile.BadZipFile, KeyError, ValueError, RuntimeError, NotImplementedError):
             pass
         # Loader/build numbers are not Minecraft releases. In particular, do
@@ -154,14 +164,24 @@ def _parse_jar_metadata(jar_path: str) -> dict[str, str]:
     metadata: dict[str, str] = {}
     try:
         with zipfile.ZipFile(jar_path, "r") as zf:
+            require_safe_zip_compression(zf)
             info = zf.getinfo("plugin.yml")
             if info.file_size <= MAX_METADATA_BYTES:
-                content = zf.read(info).decode("utf-8", errors="replace")
+                content = read_zip_member_bounded(zf, info, max_bytes=MAX_METADATA_BYTES).decode(
+                    "utf-8", errors="replace"
+                )
                 for line in content.splitlines():
                     m = PLUGIN_YML_PATTERN.match(line)
                     if m:
                         metadata[m[1]] = m[2].strip("\"'")
-    except (zipfile.BadZipFile, FileNotFoundError, KeyError, RuntimeError, NotImplementedError):
+    except (
+        zipfile.BadZipFile,
+        FileNotFoundError,
+        KeyError,
+        RuntimeError,
+        NotImplementedError,
+        ModpackFormatError,
+    ):
         pass
     return metadata
 
@@ -518,6 +538,10 @@ def _safe_extract_zip(zip_path: str | Path, target_dir: str | Path) -> None:
                 f"Archive member count {len(members)} exceeds limit of {MAX_ZIP_MEMBERS}"
             )
 
+        try:
+            require_safe_zip_compression(zf)
+        except ModpackFormatError as exc:
+            raise ValueError("Unsupported ZIP compression method") from exc
         total_uncompressed = 0
         total_compressed = 0
         entries: dict[str, tuple[str, bool]] = {}
@@ -566,8 +590,26 @@ def _safe_extract_zip(zip_path: str | Path, target_dir: str | Path) -> None:
         elif total_uncompressed > 0:
             raise ValueError("Archive compression ratio exceeds limit")
 
+        resolved_target.mkdir(parents=True, exist_ok=True)
         for member in members:
-            zf.extract(member, str(resolved_target))
+            name = member.orig_filename.removesuffix("/")
+            if member.is_dir():
+                (resolved_target / name).mkdir(parents=True, exist_ok=True)
+                continue
+            with zf.open(member) as source:
+                fd = open_safe_path_fd(
+                    str(resolved_target), name, flags=os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    allow_create_parents=True,
+                )
+                with os.fdopen(fd, "wb") as output:
+                    remaining = member.file_size
+                    while chunk := source.read(min(65536, remaining + 1)):
+                        remaining -= len(chunk)
+                        if remaining < 0:
+                            raise ValueError("ZIP member exceeds declared size")
+                        output.write(chunk)
+                    if remaining:
+                        raise ValueError("Truncated ZIP member")
 
 
 def get_effective_server_dir(extracted_dir: Path) -> Path:

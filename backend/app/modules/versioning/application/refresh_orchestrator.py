@@ -1761,6 +1761,38 @@ class TriadRollbackService:
         await self._reexport_previous_tree(segment, journal, live, token)
         return False
 
+    @staticmethod
+    def _rollback_entries(live: Path, previous: Path, journal: RefreshJournalRecord) -> list[str]:
+        from app.core.allowlist import classify
+
+        planned = set(journal.carried_entries)
+        entries: list[str] = []
+
+        def collect(rel: str) -> None:
+            source = live / rel
+            if source.is_symlink():
+                raise ValidationError("Symlink in rollback source", field="live_path")
+            if source.is_dir():
+                if rel in planned:
+                    (previous / rel).parent.mkdir(parents=True, exist_ok=True)
+                    entries.append(rel)
+                    return
+                for child in source.iterdir():
+                    collect(child.relative_to(live).as_posix())
+            elif not source.is_file():
+                raise ValidationError("Non-regular rollback entry", field="live_path")
+            elif rel in planned or (
+                classify(rel) in ("C", "E")
+                and not rel.lower().endswith(".jar")
+                and rel not in (".onx-complete.json", TREE_IDENTITY_MARKER_NAME)
+            ):
+                (previous / rel).parent.mkdir(parents=True, exist_ok=True)
+                entries.append(rel)
+
+        for rel in discover_complement_entries(live, previous):
+            collect(rel)
+        return entries
+
     def _swap_previous_tree(
         self,
         segment: str,
@@ -1778,11 +1810,16 @@ class TriadRollbackService:
         rollback_source = live.with_name(live.name + ROLLBACK_SOURCE_SUFFIX)
         if os.path.lexists(rollback_source):
             raise ConflictError(f"A stale rollback source blocks rollback: {rollback_source}")
+        entries = self._rollback_entries(live, previous, journal)
+        source_identity = previous.stat()
         os.rename(previous, rollback_source)
         swap_journal = DirectorySwapJournal(
             self._layout.journal / segment / ROLLBACK_SWAP_JOURNAL_FILENAME
         )
+        moved: list[str] = []
         try:
+            self._assert_fence(segment, token)
+            moved = carry_complement_entries(live, rollback_source, entries)
             self._assert_fence(segment, token)
             swap = swap_directories(
                 live,
@@ -1796,16 +1833,19 @@ class TriadRollbackService:
                 operation_kind="rollback",
             )
         except BaseException:
-            with contextlib.suppress(OSError):
-                if os.path.lexists(rollback_source) and not os.path.lexists(previous):
-                    os.rename(rollback_source, previous)
+            if (
+                rollback_source.exists() and live.is_dir() and not os.path.lexists(previous)
+                and os.path.samestat(source_identity, rollback_source.lstat())
+            ):
+                restore_carried_entries(live, rollback_source, moved)
+                os.rename(rollback_source, previous)
             raise
         broken = swap.previous_tree_path
         if os.path.lexists(broken):
             if broken.is_symlink() or not broken.is_dir():
                 raise ValidationError("Broken tree is not a plain directory", field="previous_path")
             self._assert_fence(segment, token)
-            carry_complement_entries(broken, live)
+            assert_carried_entries_present(live, moved)
             shutil.rmtree(broken)
 
     async def _reexport_previous_tree(

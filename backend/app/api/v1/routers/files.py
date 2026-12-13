@@ -1253,6 +1253,8 @@ async def upload_file(
                     )
                 out_fp.write(chunk)
             out_fp.flush()
+            if hasattr(os, "fchmod"):
+                os.fchmod(out_fp.fileno(), 0o644)
             os.fsync(out_fp.fileno())
 
         os.replace(str(tmp_path), str(target_file_path))
@@ -2033,7 +2035,9 @@ async def write_live_state_content(
 
         if status in {"STOPPED", "CREATED", "CRASHED"}:
             # session.lock check
-            lock = live_root / "world" / "session.lock"
+            deployment = getattr(server, "deployment", None) or server
+            world = getattr(deployment, "primary_world", None) or "world"
+            lock = live_root / world / "session.lock"
             if lock.exists() and _is_posix():
                 try:
                     import fcntl
@@ -2046,7 +2050,7 @@ async def write_live_state_content(
                         status_code=409,
                         detail="Server world session.lock is active; cannot write live state",
                     ) from None
-            atomic_write_private(target_path, encoded)
+            atomic_write_private(target_path, encoded, mode=0o644)
             return LiveStateWriteResponse(
                 status="written",
                 server_id=server_id,
@@ -2108,7 +2112,7 @@ async def write_live_state_content(
                 previous_bytes = target_path.read_bytes()
         except Exception:
             previous_bytes = None
-        atomic_write_private(target_path, encoded)
+        atomic_write_private(target_path, encoded, mode=0o644)
 
         rcon_reloaded = False
         # Step3 reload
@@ -2122,7 +2126,7 @@ async def write_live_state_content(
                 with contextlib.suppress(Exception):
                     target_path.unlink(missing_ok=True)
             else:
-                atomic_write_private(target_path, previous_bytes)
+                atomic_write_private(target_path, previous_bytes, mode=0o644)
             raise HTTPException(  # noqa: B904
                 status_code=409,
                 detail="RCON reload failed after live-state write; previous file restored",

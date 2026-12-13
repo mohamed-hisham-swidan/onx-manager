@@ -1421,3 +1421,323 @@ class TestTwoTierRestoreFaultMatrix:
             await consume_pending_restore("srv-unhandled", str(server_dir))
 
         assert await _pending("srv-unhandled") is not None
+
+
+# --- Tier-2 bucket validation, archive caps, and streaming I/O ---
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX-only archive restore tests")
+class TestTier2BucketValidation:
+    def _build(
+        self, tmp_path: Path, bucket_files: dict[str, dict[str, bytes]]
+    ) -> tuple[Path, Path, Path]:
+        server_dir = tmp_path / "srv"
+        server_dir.mkdir(parents=True, exist_ok=True)
+        triad_root = tmp_path / "triad"
+        staging_tree = tmp_path / "staging-tree"
+        staging_tree.mkdir(parents=True, exist_ok=True)
+        for bucket, files in bucket_files.items():
+            for rel, data in files.items():
+                path = triad_root / bucket / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+        return server_dir, triad_root, staging_tree
+
+    def test_legal_triad_buckets_restore(self, tmp_path: Path) -> None:
+        from app.modules.backup.application.two_tier_restore import _build_staged_live_tree
+
+        server_dir, triad_root, staging_tree = self._build(
+            tmp_path,
+            {
+                "class_e": {"world/level.dat": b"world-bytes"},
+                "class_c": {"whitelist.json": b'["alice"]'},
+                "class_b": {"server.properties": b"motd=restored\n"},
+                "lockfile": {"onx-jars.lock.json": b'{"files": []}'},
+            },
+        )
+        restored = _build_staged_live_tree(
+            server_dir=server_dir, triad_root=triad_root, staging_tree=staging_tree
+        )
+        assert restored == 4
+        assert (staging_tree / "world" / "level.dat").read_bytes() == b"world-bytes"
+        assert (staging_tree / "whitelist.json").read_bytes() == b'["alice"]'
+        assert (staging_tree / "server.properties").read_bytes() == b"motd=restored\n"
+        assert (staging_tree / "onx-jars.lock.json").is_file()
+
+    @pytest.mark.parametrize(
+        ("bucket", "rel"),
+        [
+            ("class_e", "ops.json"),
+            ("class_e", "whitelist.json"),
+            ("class_b", "whitelist.json"),
+            ("class_e", "mods/evil.jar"),
+            ("class_b", "config/evil.jar"),
+            ("lockfile", "server.properties"),
+        ],
+    )
+    def test_swapped_or_forbidden_buckets_rejected(
+        self, tmp_path: Path, bucket: str, rel: str
+    ) -> None:
+        from app.modules.backup.application.two_tier_restore import _build_staged_live_tree
+
+        server_dir, triad_root, staging_tree = self._build(
+            tmp_path, {bucket: {rel: b"payload"}}
+        )
+        with pytest.raises(TwoTierRestoreError, match="Unexpected path"):
+            _build_staged_live_tree(
+                server_dir=server_dir, triad_root=triad_root, staging_tree=staging_tree
+            )
+
+    def test_onx_manager_dir_in_bucket_rejected(self, tmp_path: Path) -> None:
+        from app.modules.backup.application.two_tier_restore import _build_staged_live_tree
+
+        server_dir, triad_root, staging_tree = self._build(
+            tmp_path, {"class_e": {".onx-manager/server.json": b"{}"}}
+        )
+        with pytest.raises(TwoTierRestoreError):
+            _build_staged_live_tree(
+                server_dir=server_dir, triad_root=triad_root, staging_tree=staging_tree
+            )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX-only archive restore tests")
+class TestTier2ArchiveCaps:
+    def _tar_bytes(self, members: list[tuple[str, bytes]], *, gzip_mode: bool) -> bytes:
+        buf = io.BytesIO()
+        mode = "w:gz" if gzip_mode else "w"
+        with tarfile.open(fileobj=buf, mode=mode) as tar:
+            for name, data in members:
+                info = tarfile.TarInfo(name=name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        return buf.getvalue()
+
+    def test_plain_tar_byte_cap(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from app.modules.backup.application import two_tier_restore as tt_mod
+
+        tar_file = tmp_path / "big.tar"
+        tar_file.write_bytes(self._tar_bytes([("world/level.dat", b"x" * 5000)], gzip_mode=False))
+        extract_dir = tmp_path / "extract"
+        extract_dir.mkdir()
+        monkeypatch.setattr(tt_mod, "_MAX_ARCHIVE_BYTES", 100)
+        with pytest.raises(TwoTierRestoreError, match="decompressed byte limit"):
+            tt_mod._validate_and_extract_tar(tar_file, extract_dir, is_gzip=False)
+
+    def test_gzip_decompressed_byte_cap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.backup.application import two_tier_restore as tt_mod
+
+        tar_file = tmp_path / "bomb.tar.gz"
+        tar_file.write_bytes(
+            self._tar_bytes([("world/level.dat", b"\x00" * 100_000)], gzip_mode=True)
+        )
+        extract_dir = tmp_path / "extract"
+        extract_dir.mkdir()
+        monkeypatch.setattr(tt_mod, "_MAX_ARCHIVE_BYTES", 1000)
+        with pytest.raises(TwoTierRestoreError, match="decompressed byte"):
+            tt_mod._validate_and_extract_tar(tar_file, extract_dir, is_gzip=True)
+
+    def test_member_count_cap(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from app.modules.backup.application import two_tier_restore as tt_mod
+
+        tar_file = tmp_path / "many.tar.gz"
+        tar_file.write_bytes(
+            self._tar_bytes(
+                [("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")], gzip_mode=True
+            )
+        )
+        extract_dir = tmp_path / "extract"
+        extract_dir.mkdir()
+        monkeypatch.setattr(tt_mod, "_MAX_ARCHIVE_MEMBERS", 2)
+        with pytest.raises(TwoTierRestoreError, match="member count limit"):
+            tt_mod._validate_and_extract_tar(tar_file, extract_dir, is_gzip=True)
+        assert not (extract_dir / "c.txt").exists()
+
+    def test_free_space_budget_cap(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from app.modules.backup.application import two_tier_restore as tt_mod
+
+        tar_file = tmp_path / "roomy.tar"
+        tar_file.write_bytes(self._tar_bytes([("world/level.dat", b"x" * 5000)], gzip_mode=False))
+        extract_dir = tmp_path / "extract"
+        extract_dir.mkdir()
+        monkeypatch.setattr(
+            tt_mod.shutil, "disk_usage", lambda _p: SimpleNamespace(free=100)
+        )
+        with pytest.raises(TwoTierRestoreError, match="byte or disk space limit"):
+            tt_mod._validate_and_extract_tar(tar_file, extract_dir, is_gzip=False)
+
+    def test_zstd_decompressed_byte_cap_and_ok(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import shutil as _shutil
+        import subprocess
+
+        from app.modules.backup.application import two_tier_restore as tt_mod
+
+        zstd_bin = _shutil.which("zstd")
+        if not zstd_bin:
+            pytest.skip("zstd binary unavailable")
+        raw_tar = self._tar_bytes([("world/level.dat", b"y" * 50_000)], gzip_mode=False)
+        proc = subprocess.run(
+            [zstd_bin, "-q", "-c"], input=raw_tar, capture_output=True, check=True
+        )
+        zst_file = tmp_path / "bomb.tar.zst"
+        zst_file.write_bytes(proc.stdout)
+
+        monkeypatch.setattr(tt_mod, "_MAX_ARCHIVE_BYTES", 1000)
+        out = tmp_path / "out.tar"
+        with pytest.raises(TwoTierRestoreError, match="decompressed byte"):
+            tt_mod._decompress_zst_to_tar(zst_file, out)
+
+        monkeypatch.setattr(tt_mod, "_MAX_ARCHIVE_BYTES", 64 * 1024**3)
+        ok_out = tmp_path / "ok.tar"
+        tt_mod._decompress_zst_to_tar(zst_file, ok_out)
+        assert ok_out.read_bytes() == raw_tar
+
+    def test_zstandard_decompressor_uses_128mib_window_size(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import sys
+        import types
+
+        from app.modules.backup.application import two_tier_restore as tt_mod
+
+        seen: list[int] = []
+
+        class _FakeDecompressor:
+            def __init__(self, *, max_window_size: int) -> None:
+                seen.append(max_window_size)
+
+            def stream_reader(self, _src: object) -> io.BytesIO:
+                return io.BytesIO(b"decompressed-tar-bytes")
+
+        fake_mod = types.ModuleType("zstandard")
+        fake_mod.ZstdDecompressor = _FakeDecompressor  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "zstandard", fake_mod)
+
+        zst_file = tmp_path / "sample.tar.zst"
+        zst_file.write_bytes(b"fake-zst")
+        out = tmp_path / "sample.tar"
+        tt_mod._decompress_zst_to_tar(zst_file, out)
+
+        assert seen == [128 * 1024 * 1024]
+        assert out.read_bytes() == b"decompressed-tar-bytes"
+
+
+class _StreamingFakeStorage(StorageBackend):
+    def __init__(self) -> None:
+        self._store: dict[str, bytes] = {}
+        self.write_chunk_sizes: list[int] = []
+        self.read_chunk_sizes: list[int] = []
+        self.write_calls = 0
+        self.read_calls = 0
+
+    async def write(self, path: str, data: bytes) -> StorageResult:
+        self.write_calls += 1
+        self._store[path] = data
+        import hashlib
+
+        return StorageResult(
+            path=path, size_bytes=len(data), checksum=hashlib.sha256(data).hexdigest()
+        )
+
+    async def stream_write(self, path: str, chunks) -> StorageResult:
+        import hashlib
+
+        digest = hashlib.sha256()
+        buf = bytearray()
+        async for chunk in chunks:
+            self.write_chunk_sizes.append(len(chunk))
+            digest.update(chunk)
+            buf.extend(chunk)
+        self._store[path] = bytes(buf)
+        return StorageResult(
+            path=path, size_bytes=len(buf), checksum=digest.hexdigest()
+        )
+
+    async def stream_read(self, path: str, chunk_size: int = 65536):
+        data = self._store[path]
+        for start in range(0, len(data), chunk_size):
+            chunk = data[start : start + chunk_size]
+            self.read_chunk_sizes.append(len(chunk))
+            yield chunk
+
+    async def read(self, path: str) -> bytes:
+        self.read_calls += 1
+        return self._store.get(path, b"")
+
+    async def delete(self, path: str) -> bool:
+        return self._store.pop(path, None) is not None
+
+    async def exists(self, path: str) -> bool:
+        return path in self._store
+
+    async def list_files(self, prefix: str) -> list:
+        del prefix
+        return []
+
+    async def info(self, path: str):
+        del path
+        return None
+
+    async def copy(self, source: str, destination: str) -> StorageResult:
+        return await self.write(destination, await self.read(source))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX-only tier-2 streaming tests")
+class TestTier2StreamingIo:
+    async def test_create_and_restore_stream_in_64k_chunks(self, tmp_path: Path) -> None:
+        import hashlib
+
+        server_dir = tmp_path / "srv-stream"
+        (server_dir / "world").mkdir(parents=True)
+        import random
+
+        big = random.Random(1234).randbytes(300_000)  # incompressible, forces chunks
+        (server_dir / "world" / "big.dat").write_bytes(big)
+        (server_dir / "world" / "level.dat").write_bytes(b"stream-world")
+        (server_dir / "server.properties").write_text("motd=Stream\n", encoding="utf-8")
+        (server_dir / "whitelist.json").write_text('["stream"]', encoding="utf-8")
+
+        storage = _StreamingFakeStorage()
+        kek = MasterKek(kek_version=1, key_bytes=b"\x55" * 32)
+        result = await create_tier2_archive(
+            server_id="srv-stream",
+            server_dir=server_dir,
+            backup_id="t2-stream",
+            storage=storage,
+            archive_format="tar.gz",
+            include_cas_jars=False,
+            kek=kek,
+        )
+
+        stored = storage._store[result.storage_path]
+        assert result.size_bytes == len(stored)
+        assert result.checksum == hashlib.sha256(stored).hexdigest()
+        assert storage.write_calls == 0
+        assert storage.write_chunk_sizes
+        assert all(size <= 65536 for size in storage.write_chunk_sizes)
+        assert len(storage.write_chunk_sizes) > 1
+
+        (server_dir / "world" / "big.dat").write_bytes(b"mutated")
+        (server_dir / "world" / "level.dat").write_bytes(b"mutated")
+
+        restored = await restore_tier2_archive(
+            server_id="srv-stream",
+            server_dir=server_dir,
+            storage_path=result.storage_path,
+            backup_id="t2-stream",
+            storage=storage,
+            expected_checksum=result.checksum,
+            kek=kek,
+            cas=ArtifactCas(tmp_path / "cas-stream"),
+        )
+
+        assert restored.tier == "tier_2"
+        assert storage.read_calls == 0
+        assert storage.read_chunk_sizes
+        assert all(size <= 65536 for size in storage.read_chunk_sizes)
+        assert len(storage.read_chunk_sizes) > 1
+        assert (server_dir / "world" / "big.dat").read_bytes() == big
+        assert (server_dir / "world" / "level.dat").read_bytes() == b"stream-world"

@@ -319,6 +319,14 @@ async def lifespan(_app: FastAPI):
             logger.exception("Startup runtime reconciliation failed")
 
         try:
+            from app.modules.server.application.lifecycle_lock import get_lifecycle_lease_manager
+
+            await session.commit()
+            await get_lifecycle_lease_manager().reconcile_expired_effect_leases()
+        except Exception:
+            logger.exception("Startup lifecycle reconciliation failed")
+
+        try:
             from app.modules.versioning.infrastructure.branch_runtime_service import (
                 reconcile_stale_branch_runtimes,
             )

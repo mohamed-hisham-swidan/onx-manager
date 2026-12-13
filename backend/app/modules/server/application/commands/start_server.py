@@ -687,7 +687,10 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                     exc,
                 )
 
-            if str(getattr(server.mode, "value", server.mode)).lower() == "advanced":
+            if (
+                str(getattr(server.mode, "value", server.mode)).lower() == "advanced"
+                and not command.allow_journal_id
+            ):
                 from app.core.exceptions import ConflictError as _ConflictError
 
                 async def _fail_start_for_live_conflict(
@@ -834,6 +837,7 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                             event_bus=self._event_bus,
                             decision=decision,
                         )
+                    if decision.action == "sync" or _applied_settings:
                         async with UnitOfWork(self._event_bus) as _uow:
                             _repo = SQLServerRepository(_uow.session)
                             _refreshed = await _repo.get(server_id)
@@ -841,14 +845,14 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                                 server = _refreshed
                                 server_name = server.name
                                 port = server.properties.port.value
-                    elif decision.action == "diverged":
+                    if decision.action == "diverged":
                         logger.info(
                             "Preserving live tree during start (deployed commit diverged "
                             'from refs/heads/main) — server="%s" server_id=%s',
                             server_name,
                             sid,
                         )
-                    else:
+                    elif decision.action != "sync":
                         from app.modules.plugin.application.branch_plugins import (
                             sync_main_lockfile_addons_to_server_root,
                         )
@@ -856,7 +860,7 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                         await asyncio.to_thread(
                             sync_main_lockfile_addons_to_server_root,
                             server,
-                            force_prune=True,
+                            force_prune=bool(decision.deployed_sha and not restored_backup_id),
                         )
                 except _ConflictError as exc:
                     _conflict_decision = decision
@@ -1054,7 +1058,7 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                         _remove_persisted_rcon_port,
                     )
 
-                    _remove_persisted_rcon_port(server_dir)
+                    _remove_persisted_rcon_port(sid)
                 async with UnitOfWork(self._event_bus) as uow:
                     repo = SQLServerRepository(uow.session)
                     server = await repo.get(server_id)

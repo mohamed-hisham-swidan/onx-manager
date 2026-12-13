@@ -10587,3 +10587,141 @@ async def test_cv13_execute_simple_upgrade_honors_run_health_gate_false(
     assert status_updates[-1][0] == "confirmed"
     assert status_updates[-1][1]["health_gate_passed"] is False
     assert status_updates[-1][1]["matrix_json"]["health_gate_skipped"] is True
+
+
+# --- Atomic panel integration key creation ---
+
+
+class TestPanelIntegrationKeyAtomicCreation:
+    def test_concurrent_creation_yields_one_complete_0600_key(self, tmp_path: Path) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        from app.modules.versioning.infrastructure import panel_secret_store as store
+
+        path = tmp_path / ".onx-integration.key"
+
+        def _load() -> bytes:
+            return store._load_or_create_local_key(path)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _i: _load(), range(16)))
+
+        assert len(set(results)) == 1
+        key = results[0]
+        assert len(key) == 32
+        assert path.read_bytes() == key.hex().encode("ascii")
+        if os.name == "posix":
+            assert (path.stat().st_mode & 0o777) == 0o600
+        assert list(tmp_path.glob(".onx-integration.key.*")) == []
+        # A later load returns the identical key.
+        assert store._load_or_create_local_key(path) == key
+
+    def test_fsync_failure_leaves_no_temp_or_final_key(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.versioning.infrastructure import panel_secret_store as store
+
+        path = tmp_path / ".onx-integration.key"
+
+        def _boom(_fd: int) -> None:
+            raise OSError(5, "fsync failed")
+
+        monkeypatch.setattr(store.os, "fsync", _boom)
+        with pytest.raises(SecurityPermissionError):
+            store._load_or_create_local_key(path)
+        assert not path.exists()
+        assert list(tmp_path.glob(".onx-integration.key*")) == []
+
+
+# --- Fabric/Quilt JAR inspection compression gate ---
+
+
+def _jar_bytes(entries: dict[str, bytes], compression: int) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=compression) as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+class TestFabricQuiltJarCompressionGate:
+    @pytest.mark.parametrize(
+        "compression", [zipfile.ZIP_LZMA, zipfile.ZIP_BZIP2], ids=["lzma", "bzip2"]
+    )
+    def test_fabric_jar_with_unsafe_compression_yields_no_ids(self, compression: int) -> None:
+        jar = _jar_bytes(
+            {"fabric.mod.json": b'{"id": "evilmod", "depends": {"fabricloader": "*"}}'},
+            compression,
+        )
+        provided, required = router._inspect_fabric_quilt_jar_deps(jar)
+        assert provided == set()
+        assert required == set()
+
+    def test_fabric_jar_deflated_yields_ids(self) -> None:
+        jar = _jar_bytes(
+            {"fabric.mod.json": b'{"id": "goodmod", "depends": {"fabricloader": "*"}}'},
+            zipfile.ZIP_DEFLATED,
+        )
+        provided, required = router._inspect_fabric_quilt_jar_deps(jar)
+        assert provided == {"goodmod"}
+        assert required == {"fabricloader"}
+
+    def test_quilt_jar_with_unsafe_compression_yields_no_ids(self) -> None:
+        quilt = json.dumps(
+            {"quilt_loader": {"id": "quiltmod", "depends": [{"id": "quilted-fabric-api"}]}}
+        ).encode()
+        jar = _jar_bytes({"quilt.mod.json": quilt}, zipfile.ZIP_LZMA)
+        provided, required = router._inspect_fabric_quilt_jar_deps(jar)
+        assert provided == set()
+        assert required == set()
+
+    def test_nested_jar_with_unsafe_inner_compression_is_ignored(self) -> None:
+        inner = _jar_bytes(
+            {"fabric.mod.json": b'{"id": "innermod"}'}, zipfile.ZIP_BZIP2
+        )
+        outer = _jar_bytes(
+            {
+                "fabric.mod.json": (
+                    b'{"id": "outermod", "jars": [{"file": "META-INF/jars/inner.jar"}]}'
+                ),
+                "META-INF/jars/inner.jar": inner,
+            },
+            zipfile.ZIP_DEFLATED,
+        )
+        provided, _required = router._inspect_fabric_quilt_jar_deps(outer)
+        assert provided == {"outermod"}
+        assert "innermod" not in provided
+
+    def test_nested_jar_deflated_inner_yields_ids(self) -> None:
+        inner = _jar_bytes(
+            {"fabric.mod.json": b'{"id": "innermod"}'}, zipfile.ZIP_DEFLATED
+        )
+        outer = _jar_bytes(
+            {
+                "fabric.mod.json": (
+                    b'{"id": "outermod", "jars": [{"file": "META-INF/jars/inner.jar"}]}'
+                ),
+                "META-INF/jars/inner.jar": inner,
+            },
+            zipfile.ZIP_DEFLATED,
+        )
+        provided, _required = router._inspect_fabric_quilt_jar_deps(outer)
+        assert provided == {"outermod", "innermod"}
+
+    @pytest.mark.parametrize(
+        "compression", [zipfile.ZIP_LZMA, zipfile.ZIP_BZIP2], ids=["lzma", "bzip2"]
+    )
+    def test_validate_archive_quarantine_rejects_unsafe_compression(
+        self, compression: int
+    ) -> None:
+        from app.core.exceptions import ModpackFormatError
+        from app.modules.versioning.infrastructure.modpack_parser import (
+            validate_archive_quarantine,
+        )
+
+        raw = _jar_bytes({"modrinth.index.json": b'{"formatVersion": 1}'}, compression)
+        with (
+            zipfile.ZipFile(io.BytesIO(raw), "r") as zf,
+            pytest.raises(ModpackFormatError, match="Unsupported ZIP compression"),
+        ):
+            validate_archive_quarantine(zf)

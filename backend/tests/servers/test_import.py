@@ -674,3 +674,112 @@ class TestLocationAndIdentityWriter:
             )
             assert slip_up.status_code in (400, 422)
             assert not (tmp_path / "evil.txt").exists()
+
+
+# --- ZIP compression-method gate and bounded metadata reads ---
+
+
+def _zip_with_compression(
+    path: Path, entries: dict[str, bytes], compression: int
+) -> Path:
+    with zipfile.ZipFile(path, "w", compression=compression) as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return path
+
+
+class TestZipCompressionGate:
+    @pytest.mark.parametrize(
+        "compression", [zipfile.ZIP_LZMA, zipfile.ZIP_BZIP2], ids=["lzma", "bzip2"]
+    )
+    def test_safe_extract_rejects_unsafe_compression_before_inflation(
+        self, tmp_path: Path, compression: int
+    ) -> None:
+        zip_file = _zip_with_compression(
+            tmp_path / "bomb.zip",
+            {"server.properties": b"server-port=25565\n"},
+            compression,
+        )
+        out = tmp_path / "out"
+        out.mkdir()
+        with pytest.raises(ValueError, match="Unsupported ZIP compression"):
+            _safe_extract_zip(zip_file, out)
+        assert list(out.iterdir()) == []
+
+    def test_safe_extract_allows_deflate_and_stored(self, tmp_path: Path) -> None:
+        for compression in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED):
+            zip_file = _zip_with_compression(
+                tmp_path / f"ok-{compression}.zip",
+                {"nested/file.txt": b"payload"},
+                compression,
+            )
+            out = tmp_path / f"out-{compression}"
+            out.mkdir()
+            _safe_extract_zip(zip_file, out)
+            assert (out / "nested" / "file.txt").read_bytes() == b"payload"
+
+    @pytest.mark.parametrize(
+        "compression", [zipfile.ZIP_LZMA, zipfile.ZIP_BZIP2], ids=["lzma", "bzip2"]
+    )
+    def test_detect_version_rejects_unsafe_compression(
+        self, tmp_path: Path, compression: int
+    ) -> None:
+        from app.modules.server.application.services.import_service import _detect_version
+
+        jar_dir = tmp_path / "srv"
+        jar_dir.mkdir()
+        _zip_with_compression(
+            jar_dir / "server.jar",
+            {"version.json": b'{"id": "1.21.1"}'},
+            compression,
+        )
+        assert _detect_version({}, jar_dir, "server.jar", None) == ""
+
+    def test_detect_version_reads_deflated_version_json(self, tmp_path: Path) -> None:
+        from app.modules.server.application.services.import_service import _detect_version
+
+        jar_dir = tmp_path / "srv"
+        jar_dir.mkdir()
+        _zip_with_compression(
+            jar_dir / "server.jar",
+            {"version.json": b'{"id": "1.21.1"}'},
+            zipfile.ZIP_DEFLATED,
+        )
+        assert _detect_version({}, jar_dir, "server.jar", None) == "1.21.1"
+
+    @pytest.mark.parametrize(
+        "compression", [zipfile.ZIP_LZMA, zipfile.ZIP_BZIP2], ids=["lzma", "bzip2"]
+    )
+    def test_parse_jar_metadata_rejects_unsafe_compression(
+        self, tmp_path: Path, compression: int
+    ) -> None:
+        from app.modules.server.application.services.import_service import (
+            _parse_jar_metadata,
+        )
+
+        jar = _zip_with_compression(
+            tmp_path / "plugin.jar",
+            {"plugin.yml": b"name: TestPlugin\nversion: 1.2.3\n"},
+            compression,
+        )
+        assert _parse_jar_metadata(str(jar)) == {}
+
+    def test_parse_jar_metadata_reads_deflated_and_caps_oversize(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.server.application.services.import_service import (
+            _parse_jar_metadata,
+        )
+
+        jar = _zip_with_compression(
+            tmp_path / "plugin.jar",
+            {"plugin.yml": b"name: TestPlugin\nversion: 1.2.3\n"},
+            zipfile.ZIP_DEFLATED,
+        )
+        assert _parse_jar_metadata(str(jar)) == {
+            "name": "TestPlugin",
+            "version": "1.2.3",
+        }
+
+        monkeypatch.setattr(import_srv_mod, "MAX_METADATA_BYTES", 4)
+        assert _parse_jar_metadata(str(jar)) == {}

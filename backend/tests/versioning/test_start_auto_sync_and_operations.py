@@ -651,3 +651,219 @@ async def test_power_commands_create_tracked_operations() -> None:
     assert str(by_type["START_SERVER"].status) == "COMPLETED"
     assert by_type["START_SERVER"].metadata_json.get("kind") == "start_server"
     assert str(by_type["STOP_SERVER"].status) == "FAILED"
+
+
+# --- Journal-boot exemption and addon-prune / settings reload on start ---
+
+
+def _patch_noop_pending_consumers(monkeypatch: pytest.MonkeyPatch, restored: str | None) -> None:
+    monkeypatch.setattr(
+        "app.modules.server.application.commands.start_server.consume_pending_restore",
+        AsyncMock(return_value=restored),
+    )
+    monkeypatch.setattr(
+        "app.modules.server.application.commands.start_server"
+        ".consume_pending_plugin_deletions",
+        AsyncMock(return_value=None),
+    )
+
+
+def _patch_addon_sync_recorder(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    calls: list[bool] = []
+
+    def _record(_server: Any, *, force_prune: bool = False) -> None:
+        calls.append(force_prune)
+
+    monkeypatch.setattr(
+        "app.modules.plugin.application.branch_plugins"
+        ".sync_main_lockfile_addons_to_server_root",
+        _record,
+    )
+    return calls
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_start_with_allow_journal_skips_forward_sync_and_auto_merge(
+    advanced_http_env: tuple[Any, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _client, root, _feat_wt, _header = advanced_http_env
+    _write_marker(root, _main_sha())
+    fake_refresh = _patch_start_environment(monkeypatch, root)
+    _patch_noop_pending_consumers(monkeypatch, restored=None)
+    counts = {"evaluate": 0, "run": 0, "merge": 0}
+
+    async def _evaluate(*_args: Any, **_kwargs: Any) -> Any:
+        counts["evaluate"] += 1
+        raise AssertionError("forward-sync evaluation must be skipped for journal boot")
+
+    async def _run(**_kwargs: Any) -> None:
+        counts["run"] += 1
+
+    async def _merge(*_args: Any, **_kwargs: Any) -> bool:
+        counts["merge"] += 1
+        return True
+
+    monkeypatch.setattr(
+        "app.modules.server.application.commands.start_server._evaluate_main_forward_sync",
+        _evaluate,
+    )
+    monkeypatch.setattr(
+        "app.modules.server.application.commands.start_server._run_main_forward_sync",
+        _run,
+    )
+    monkeypatch.setattr(
+        "app.modules.server.application.branch_settings"
+        ".auto_merge_pending_settings_on_restart",
+        _merge,
+    )
+    prune_calls = _patch_addon_sync_recorder(monkeypatch)
+    provider = _FakeProvider()
+
+    result = await StartServerHandler(EventBus(), provider=provider).handle(
+        StartServerCommand(server_id=SERVER_ID, allow_journal_id="journal-own")
+    )
+
+    assert result.success is True, result.error
+    assert provider.start_calls == 1
+    assert counts == {"evaluate": 0, "run": 0, "merge": 0}
+    assert fake_refresh.requests == []
+    assert prune_calls == []
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_start_after_pending_restore_preserves_plugins_without_prune(
+    advanced_http_env: tuple[Any, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.server.application.commands.start_server import _MainForwardSyncDecision
+
+    _client, root, _feat_wt, _header = advanced_http_env
+    fake_refresh = _patch_start_environment(monkeypatch, root)
+    _patch_noop_pending_consumers(monkeypatch, restored="bak-deferred-1")
+    decision = _MainForwardSyncDecision(
+        "current", deployed_sha="a" * 40, main_sha="a" * 40
+    )
+
+    async def _evaluate(*_args: Any, **_kwargs: Any) -> Any:
+        return decision
+
+    monkeypatch.setattr(
+        "app.modules.server.application.commands.start_server._evaluate_main_forward_sync",
+        _evaluate,
+    )
+    monkeypatch.setattr(
+        "app.modules.server.application.branch_settings"
+        ".auto_merge_pending_settings_on_restart",
+        AsyncMock(return_value=False),
+    )
+    prune_calls = _patch_addon_sync_recorder(monkeypatch)
+    provider = _FakeProvider()
+
+    result = await StartServerHandler(EventBus(), provider=provider).handle(
+        StartServerCommand(server_id=SERVER_ID)
+    )
+
+    assert result.success is True, result.error
+    assert provider.start_calls == 1
+    assert fake_refresh.requests == []
+    assert prune_calls == [False]
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_start_with_missing_deployed_sha_preserves_plugins_without_prune(
+    advanced_http_env: tuple[Any, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.server.application.commands.start_server import _MainForwardSyncDecision
+
+    _client, root, _feat_wt, _header = advanced_http_env
+    _patch_start_environment(monkeypatch, root)
+    _patch_noop_pending_consumers(monkeypatch, restored=None)
+    decision = _MainForwardSyncDecision("current", deployed_sha=None, main_sha="b" * 40)
+
+    async def _evaluate(*_args: Any, **_kwargs: Any) -> Any:
+        return decision
+
+    monkeypatch.setattr(
+        "app.modules.server.application.commands.start_server._evaluate_main_forward_sync",
+        _evaluate,
+    )
+    monkeypatch.setattr(
+        "app.modules.server.application.branch_settings"
+        ".auto_merge_pending_settings_on_restart",
+        AsyncMock(return_value=False),
+    )
+    prune_calls = _patch_addon_sync_recorder(monkeypatch)
+    provider = _FakeProvider()
+
+    result = await StartServerHandler(EventBus(), provider=provider).handle(
+        StartServerCommand(server_id=SERVER_ID)
+    )
+
+    assert result.success is True, result.error
+    assert provider.start_calls == 1
+    assert prune_calls == [False]
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_applied_settings_reload_current_runtime_on_non_sync_start(
+    advanced_http_env: tuple[Any, Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.server.application.commands.start_server import _MainForwardSyncDecision
+    from app.modules.server.infrastructure.models import ServerModel
+
+    _client, root, _feat_wt, _header = advanced_http_env
+    _patch_start_environment(monkeypatch, root)
+    _patch_noop_pending_consumers(monkeypatch, restored=None)
+    decision = _MainForwardSyncDecision(
+        "current", deployed_sha="a" * 40, main_sha="a" * 40
+    )
+
+    async def _evaluate(*_args: Any, **_kwargs: Any) -> Any:
+        return decision
+
+    async def _merge(sid: str, event_bus: Any = None) -> bool:
+        _ = event_bus
+        async with database.session_factory() as session:
+            row = await session.get(ServerModel, sid)
+            assert row is not None
+            row.port = 31001
+            row.memory_min_mb = 512
+            row.memory_max_mb = 4096
+            row.cpu_cores = 3
+            row.java_args = "-Xms512M -Xmx4096M"
+            await session.commit()
+        return True
+
+    monkeypatch.setattr(
+        "app.modules.server.application.commands.start_server._evaluate_main_forward_sync",
+        _evaluate,
+    )
+    monkeypatch.setattr(
+        "app.modules.server.application.branch_settings"
+        ".auto_merge_pending_settings_on_restart",
+        _merge,
+    )
+    prune_calls = _patch_addon_sync_recorder(monkeypatch)
+    provider = _FakeProvider()
+
+    result = await StartServerHandler(EventBus(), provider=provider).handle(
+        StartServerCommand(server_id=SERVER_ID)
+    )
+
+    assert result.success is True, result.error
+    assert provider.start_calls == 1
+    config = provider.configs[-1]
+    assert config["port"] == 31001
+    assert config["memory_min_mb"] == 512
+    assert config["memory_max_mb"] == 4096
+    assert config["cpu_cores"] == 3
+    assert config["java_args"] == ["-Xms512M", "-Xmx4096M"]
+    # A plain non-sync start with a deployed sha still prunes as before.
+    assert prune_calls == [True]

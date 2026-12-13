@@ -577,7 +577,7 @@ async def _execute_live_data_template_clone(
     from app.modules.versioning.infrastructure.data_templates import DataTemplateService
 
     props = _read_server_properties(server_root)
-    rcon_port = _read_persisted_rcon_port(server_root) or int(
+    rcon_port = _read_persisted_rcon_port(server_id, server_root) or int(
         props.get("rcon.port", "25575") or 25575
     )
     rcon_password = props.get("rcon.password", "")

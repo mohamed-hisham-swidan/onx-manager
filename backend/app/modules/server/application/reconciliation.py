@@ -137,7 +137,7 @@ async def reconcile_servers(repo: ServerRepository) -> list[dict]:
                 srv.runtime.port = desired_port
                 await repo.save(srv)
             if srv.deployment and srv.deployment.root_path:
-                _remove_persisted_rcon_port(srv.deployment.server_directory())
+                _remove_persisted_rcon_port(str(srv.id))
 
     stale_servers = [s for s in all_servers if s.status in STALE_STATUSES]
     if not stale_servers:

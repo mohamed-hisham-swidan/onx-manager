@@ -27,6 +27,7 @@ _held_leases: ContextVar[dict[str, tuple[asyncio.Task[Any], LeaseToken]] | None]
     "_held_leases", default=None
 )
 _EFFECT_TOKEN_PREFIX = "effect:"
+_effect_tasks: dict[str, asyncio.Task[Any]] = {}
 
 
 def _assert_repo_lock_order() -> None:
@@ -112,6 +113,130 @@ class ServerLifecycleLeaseManager:
             logger.debug("Table check/creation error: %s", exc)
             await session.rollback()
 
+    async def reconcile_expired_effect_leases(self) -> None:
+        async with self._get_session_factory()() as session:
+            ids = (await session.execute(text(
+                "SELECT server_id FROM server_lifecycle_leases WHERE owner_token LIKE 'effect:%'"
+            ))).scalars().all()
+        for server_id in ids:
+            await self.reconcile_expired_effect_lease(server_id)
+
+    async def reconcile_expired_effect_lease(self, server_id: str) -> bool:
+        """A failed observation leaves the effect fence intact."""
+        try:
+            async with self._get_session_factory()() as session:
+                row = (await session.execute(text(
+                    "SELECT holder, owner_token, expires_at FROM server_lifecycle_leases "
+                    "WHERE server_id = :sid AND owner_token LIKE 'effect:%'"
+                ), {"sid": server_id})).first()
+                if not row:
+                    return False
+                holder, owner, expiry = row
+                expired_at = datetime.fromisoformat(expiry) if isinstance(expiry, str) else expiry
+                if not expired_at or not owner.startswith(_EFFECT_TOKEN_PREFIX):
+                    return False
+                if expired_at.tzinfo is None:
+                    expired_at = expired_at.replace(tzinfo=UTC)
+                task = _effect_tasks.get(owner)
+                age = datetime.now(UTC) - expired_at
+                if (task and not task.done()) or age < timedelta(seconds=10):
+                    return False
+                await self._check_recovery_journals(server_id)
+                if not await self._sync_docker_state(session, server_id):
+                    return False
+                await self._check_recovery_journals(server_id)
+                result = await session.execute(text(
+                    "DELETE FROM server_lifecycle_leases WHERE server_id = :sid "
+                    "AND owner_token = :owner AND expires_at = :expiry"
+                ), {"sid": server_id, "owner": owner, "expiry": expiry})
+                if cast(CursorResult[Any], result).rowcount != 1:
+                    return False
+                await session.commit()
+        except Exception as exc:
+            logger.warning("Keeping lifecycle fence for %s: %s", server_id, type(exc).__name__)
+            return False
+        logger.warning(
+            "Reconciled expired lifecycle effect",
+            extra={"server_id": server_id, "holder": holder, "expired_at": expired_at.isoformat()},
+        )
+        return True
+
+    async def _check_recovery_journals(self, server_id: str) -> None:
+        from app.core.host_state import resolve_host_state_layout, validate_server_segment
+        from app.modules.versioning.infrastructure.directory_swap import (
+            PHASE_SWAP_COMPLETED,
+            PHASE_SWAP_ROLLED_BACK,
+            DirectorySwapJournal,
+        )
+        from app.modules.versioning.infrastructure.refresh_journal import (
+            TERMINAL_PHASES,
+            RefreshJournalRepository,
+            assert_no_unresolved_refresh,
+        )
+
+        layout = resolve_host_state_layout()
+        directory = layout.journal / validate_server_segment(server_id)
+        repository = RefreshJournalRepository(layout, session_factory=self._get_session_factory())
+        try:
+            await assert_no_unresolved_refresh(server_id, repository=repository)
+            disk = repository._read_json(server_id)
+            if disk and disk.phase not in TERMINAL_PHASES:
+                raise LifecycleRecoveryRequiredError(server_id)
+        finally:
+            repository.close()
+        fence = directory / "recovery-required.json"
+        if directory.is_symlink() or fence.exists() or fence.is_symlink():
+            raise LifecycleRecoveryRequiredError(server_id)
+        if directory.exists():
+            for path in directory.iterdir():
+                if path.name in ("swap.json", "swap-rollback.json") or path.match("restore-*.json"):
+                    rec = DirectorySwapJournal(path).read()
+                    if not rec or rec.server_id != server_id or rec.phase not in (
+                        PHASE_SWAP_COMPLETED, PHASE_SWAP_ROLLED_BACK
+                    ):
+                        raise LifecycleRecoveryRequiredError(server_id)
+
+    @staticmethod
+    async def _sync_docker_state(session: AsyncSession, server_id: str) -> bool:
+        from app.modules.server.infrastructure.models import ServerModel
+        from app.modules.server.infrastructure.providers import provider_factory
+        from app.modules.server.infrastructure.providers.base import (
+            ServerHandle,
+            ServerRuntimeStatus,
+        )
+        from app.modules.server.infrastructure.providers.docker import DockerProvider
+
+        model = await session.get(ServerModel, server_id)
+        if not model or model.provider != "docker" or model.status not in (
+            "starting", "running", "stopping", "stopped", "crashed"
+        ):
+            return False
+        provider = provider_factory.get("docker")
+        if not isinstance(provider, DockerProvider):
+            return False
+        handle = ServerHandle("docker", server_id, str(model.external_id or ""))
+        status, identity, epoch = await provider._observe_runtime(handle, require_settled=True)
+        if not identity and handle.external_id and status == ServerRuntimeStatus.STOPPED:
+            status, identity, epoch = await provider._observe_runtime(
+                ServerHandle("docker", server_id, ""), require_settled=True
+            )
+        if status == ServerRuntimeStatus.RUNNING:
+            started = datetime.fromisoformat(epoch)
+            model.status = "running"
+            model.external_id = identity
+            model.deployment_start_time = int(started.timestamp())
+            model.running_start_time = started.timestamp()
+        elif status in (ServerRuntimeStatus.STOPPED, ServerRuntimeStatus.EXITED_ERROR):
+            model.status = "stopped" if status == ServerRuntimeStatus.STOPPED else "crashed"
+            model.external_id = ""
+            model.deployment_pid = None
+            model.deployment_start_time = None
+            model.running_start_time = None
+        else:
+            return False
+        await session.flush()
+        return True
+
     async def try_acquire(
         self,
         server_id: str,
@@ -189,6 +314,11 @@ class ServerLifecycleLeaseManager:
 
                     expired = current_expires is None or current_expires <= now
                     if expired and current_owner and current_owner.startswith(_EFFECT_TOKEN_PREFIX):
+                        await session.rollback()
+                        if attempt == 0 and await self.reconcile_expired_effect_lease(server_id):
+                            now = datetime.now(UTC)
+                            expires_at = now + timedelta(seconds=ttl_seconds)
+                            continue
                         raise LifecycleRecoveryRequiredError(server_id)
                     is_free = current_owner is None or expired
 
@@ -451,6 +581,7 @@ class ServerLifecycleLeaseManager:
                 backoff = min(backoff * 1.5, 0.5)
 
         # 3. Register held lease in ContextVar and spawn heartbeat
+        _effect_tasks[token.owner_token] = task
         new_held = dict(current_held)
         new_held[server_id] = (task, token)
         reset_tok = _held_leases.set(new_held)
@@ -477,6 +608,7 @@ class ServerLifecycleLeaseManager:
                 else:
                     await asyncio.shield(self.release(token))
             finally:
+                _effect_tasks.pop(token.owner_token, None)
                 _held_leases.reset(reset_tok)
 
 

@@ -263,3 +263,17 @@ def test_git_save_commit_refuses_dangling_lockfile_entry(tmp_path: Path) -> None
         GitSaveCommitService(layout).save(SERVER_ID, root, "dev", "Save dangling plugin")
 
     assert _git(worktree, "rev-parse", "HEAD").stdout.strip() == head_before
+
+
+# --- Missing CAS root reports details instead of TypeError ---
+
+
+def test_open_root_fd_missing_root_raises_cas_error_with_details(tmp_path: Path) -> None:
+    from app.core.exceptions import CasBlobNotFoundError
+
+    root = tmp_path / "missing-cas-root"
+    cas = ArtifactCas(root)
+    with pytest.raises(CasBlobNotFoundError) as exc_info:
+        cas._open_root_fd()
+    assert exc_info.value.details["root"] == str(root)[:128]
+    assert "CAS root does not exist" in str(exc_info.value)

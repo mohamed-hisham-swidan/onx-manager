@@ -2522,3 +2522,62 @@ class TestPinnedBackupDeleteAndUnpinApi:
             with patch(patch_target, return_value=storage):
                 r4 = await client.delete("/api/v1/backups/pin-force?force=true", headers=admin_h)
             assert r4.status_code == 204 and not await storage.exists(p4)
+
+
+# --- Verify-backup responses never leak host paths ---
+
+
+class TestVerifyBackupPathSanitization:
+    async def test_missing_artifact_error_hides_absolute_storage_path(
+        self, event_bus: EventBus, tmp_path: Path
+    ) -> None:
+        absolute_path = str(tmp_path / "secret-host-dir" / "missing.tar.gz.enc")
+        await _seed_job(
+            "vrf-abs-1",
+            "srv-abs",
+            storage_path=absolute_path,
+            size_bytes=5000,
+            checksum="sha256-abc",
+        )
+        with patch(
+            "app.modules.backup.application.commands.verify_backup.build_storage_backend",
+            return_value=_FakeStorage(),
+        ):
+            result = await VerifyBackupHandler(event_bus).handle(
+                VerifyBackupCommand(backup_id="vrf-abs-1")
+            )
+        assert result.success is True
+        assert result.data["valid"] is False
+        assert result.data["artifact_error"] == "Backup artifact is empty or missing"
+        assert str(tmp_path) not in result.data["artifact_error"]
+        assert "secret-host-dir" not in result.data["artifact_error"]
+
+    async def test_storage_exception_text_hides_absolute_paths(
+        self, event_bus: EventBus, tmp_path: Path
+    ) -> None:
+        absolute_path = str(tmp_path / "secret-host-dir" / "missing.tar.gz.enc")
+
+        class _ExplodingStorage(_FakeStorage):
+            async def read(self, path: str) -> bytes:
+                raise RuntimeError(f"open failed for {path} under {tmp_path}")
+
+        await _seed_job(
+            "vrf-abs-2",
+            "srv-abs",
+            storage_path=absolute_path,
+            size_bytes=5000,
+            checksum="sha256-abc",
+        )
+        with patch(
+            "app.modules.backup.application.commands.verify_backup.build_storage_backend",
+            return_value=_ExplodingStorage(),
+        ):
+            result = await VerifyBackupHandler(event_bus).handle(
+                VerifyBackupCommand(backup_id="vrf-abs-2")
+            )
+        assert result.success is True
+        assert result.data["valid"] is False
+        assert result.data["artifact_error"] == "Backup artifact is missing or unreadable"
+        assert str(tmp_path) not in result.data["artifact_error"]
+        assert "secret-host-dir" not in result.data["artifact_error"]
+        assert "missing.tar.gz.enc" not in result.data["artifact_error"]

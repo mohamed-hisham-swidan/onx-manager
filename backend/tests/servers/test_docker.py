@@ -1594,12 +1594,10 @@ class TestSpawnOwnershipAndLiveness:
         srv_dir = tmp_path / "srv-jvm"
         srv_dir.mkdir()
 
-        def _denied_write(
-            _self: object, _data: object, *_args: object, **_kwargs: object
-        ) -> None:
+        def _denied_fsync(_fd: int) -> None:
             raise OSError(13, "Permission denied")
 
-        monkeypatch.setattr(Path, "write_text", _denied_write)
+        monkeypatch.setattr(os, "fsync", _denied_fsync)
         with pytest.raises(ProviderError) as exc_info:
             provider._write_user_jvm_args(str(srv_dir), 1024, 2048, 0)
         assert "user_jvm_args.txt" in str(exc_info.value)
@@ -1745,3 +1743,298 @@ class TestSpawnOwnershipAndLiveness:
         assert calls == []
         _chown_tree(root, current.st_uid + 1, current.st_gid)
         assert len(calls) == 4
+
+
+# --- Host-state RCON metadata, symlink-safe writes, JVM token rejection ---
+
+_BAD_JVM_TOKENS = (
+    "-Xmx2G -Xms1G",
+    "-Xmx2G\t-Xms1G",
+    "-Xmx2G\n-Xms1G",
+    "-Xmx2G\r-Xms1G",
+    "-javaagent:/tmp/evil.jar",
+    "-XX:OnError=evil",
+    "-agentpath:/tmp/evil.so",
+    "@argfile.txt",
+    "-XX:VMOptionsFile=/tmp/evil",
+)
+
+
+class TestJvmTokenRejection:
+    @pytest.mark.parametrize("token", _BAD_JVM_TOKENS)
+    def test_java_arguments_reject_bad_tokens(self, token: str) -> None:
+        from app.modules.server.domain.value_objects import JavaArguments
+
+        with pytest.raises(InvalidValueError):
+            JavaArguments([token])
+
+    @pytest.mark.parametrize("token", _BAD_JVM_TOKENS)
+    def test_launch_configuration_rejects_bad_jvm_flags(self, token: str) -> None:
+        with pytest.raises(InvalidValueError):
+            LaunchConfiguration(jvm_flags=(token,))
+
+    def test_valid_jvm_tokens_accepted(self) -> None:
+        from app.modules.server.domain.value_objects import JavaArguments
+
+        args = JavaArguments(["-Xmx2G", "--add-opens=java.base/java.lang=ALL-UNNAMED"])
+        assert args.as_list() == ["-Xmx2G", "--add-opens=java.base/java.lang=ALL-UNNAMED"]
+        lc = LaunchConfiguration(jvm_flags=("-Xms512M",))
+        assert lc.jvm_flags == ("-Xms512M",)
+
+    @pytest.mark.parametrize("token", _BAD_JVM_TOKENS)
+    def test_docker_flag_resolution_rejects_bad_tokens(self, token: str) -> None:
+        from app.modules.server.infrastructure.providers.docker import _resolve_jvm_flags
+
+        with pytest.raises(ProviderError):
+            _resolve_jvm_flags(None, {"java_args": [token]})
+
+    @pytest.mark.parametrize("token", _BAD_JVM_TOKENS)
+    def test_write_user_jvm_args_rejects_bad_tokens(self, tmp_path: Path, token: str) -> None:
+        provider = DockerProvider()
+        srv_dir = tmp_path / "srv-jvm-tokens"
+        srv_dir.mkdir()
+        with pytest.raises(ProviderError):
+            provider._write_user_jvm_args(
+                str(srv_dir), 1024, 2048, 0, cfg={"java_args": [token]}
+            )
+        assert not (srv_dir / "user_jvm_args.txt").exists()
+
+
+@_SKIP_POSIX_ONLY
+class TestHostStateRconAndJvmWrites:
+    def _layout_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        from app.core.host_state import ensure_host_state_layout
+
+        monkeypatch.setenv("ONX_HOST_STATE_DIR", str(tmp_path / "host-state"))
+        monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(tmp_path / "servers"))
+        return ensure_host_state_layout()
+
+    def test_persist_and_read_rcon_port_uses_server_meta_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.server.infrastructure.providers.docker import (
+            _persist_rcon_port,
+            _read_persisted_rcon_port,
+            _remove_persisted_rcon_port,
+        )
+
+        layout = self._layout_env(tmp_path, monkeypatch)
+        srv_dir = tmp_path / "servers" / "srv-rcon"
+        srv_dir.mkdir(parents=True)
+
+        _persist_rcon_port("srv-rcon", host_rcon_port=26001, container_rcon_port=25575)
+        meta_file = layout.server_meta_dir("srv-rcon") / "rcon-runtime.json"
+        assert meta_file.is_file()
+        assert json.loads(meta_file.read_text(encoding="utf-8"))["rcon_port"] == 26001
+        assert not (srv_dir / ".onx-manager" / "rcon-runtime.json").exists()
+        assert _read_persisted_rcon_port("srv-rcon", srv_dir) == 26001
+
+        assert _remove_persisted_rcon_port("srv-rcon", str(srv_dir)) is True
+        assert not meta_file.exists()
+        assert _read_persisted_rcon_port("srv-rcon", srv_dir) is None
+
+    def test_legacy_rcon_port_read_is_safe_and_rejects_symlinks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.server.infrastructure.providers.docker import (
+            _read_persisted_rcon_port,
+        )
+
+        layout = self._layout_env(tmp_path, monkeypatch)
+        srv_dir = tmp_path / "servers" / "srv-legacy"
+        legacy_dir = srv_dir / ".onx-manager"
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "rcon-runtime.json").write_text(
+            json.dumps({"rcon_port": 26002}), encoding="utf-8"
+        )
+        assert _read_persisted_rcon_port("srv-legacy", srv_dir) == 26002
+
+        # Symlinked legacy parent must not be followed.
+        outside_dir = tmp_path / "outside-legacy"
+        outside_dir.mkdir()
+        (outside_dir / "rcon-runtime.json").write_text(
+            json.dumps({"rcon_port": 26003}), encoding="utf-8"
+        )
+        srv_link = tmp_path / "servers" / "srv-legacy-link"
+        srv_link.mkdir(parents=True)
+        (srv_link / ".onx-manager").symlink_to(outside_dir, target_is_directory=True)
+        assert _read_persisted_rcon_port("srv-legacy-link", srv_link) is None
+
+        # Symlinked meta parent must not be followed.
+        meta_link = layout.server_meta_dir("srv-legacy") / "meta-link-target"
+        meta_link.mkdir(parents=True, exist_ok=True)
+        (meta_link / "rcon-runtime.json").write_text(
+            json.dumps({"rcon_port": 26004}), encoding="utf-8"
+        )
+        linked_meta = layout.server_meta / "srv-legacy2"
+        linked_meta.symlink_to(meta_link, target_is_directory=True)
+        assert _read_persisted_rcon_port("srv-legacy2", srv_dir) is None
+
+        # Symlinked meta leaf must not be followed.
+        meta_dir = layout.server_meta_dir("srv-legacy3")
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        outside_file = tmp_path / "outside-rcon.json"
+        outside_file.write_text(json.dumps({"rcon_port": 26005}), encoding="utf-8")
+        (meta_dir / "rcon-runtime.json").symlink_to(outside_file)
+        assert _read_persisted_rcon_port("srv-legacy3", srv_dir) is None
+
+    def test_rcon_port_dangling_meta_empty_dir_and_directory_legacy_entry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.server.infrastructure.providers.docker import (
+            _persist_rcon_port,
+            _read_persisted_rcon_port,
+            _remove_persisted_rcon_port,
+        )
+
+        layout = self._layout_env(tmp_path, monkeypatch)
+        srv_dir = tmp_path / "servers" / "srv-edge"
+        legacy_dir = srv_dir / ".onx-manager"
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "rcon-runtime.json").write_text(
+            json.dumps({"rcon_port": 26006}), encoding="utf-8"
+        )
+
+        # Dangling symlinked meta dir must not fall back to container-writable server_dir.
+        (layout.server_meta / "srv-dangling").symlink_to(tmp_path / "does-not-exist")
+        assert _read_persisted_rcon_port("srv-dangling", srv_dir) is None
+
+        # Empty server_dir must not resolve Path("") to CWD.
+        monkeypatch.chdir(srv_dir)
+        assert _read_persisted_rcon_port("srv-empty-dir", "") is None
+
+        # Hostile directory at legacy rcon-runtime.json must not crash or skip meta cleanup.
+        srv_dir_hostile = tmp_path / "servers" / "srv-hostile"
+        (srv_dir_hostile / ".onx-manager" / "rcon-runtime.json").mkdir(parents=True)
+        _persist_rcon_port("srv-hostile", host_rcon_port=26007, container_rcon_port=25575)
+        meta_file = layout.server_meta_dir("srv-hostile") / "rcon-runtime.json"
+        assert meta_file.is_file()
+        assert _remove_persisted_rcon_port("srv-hostile", str(srv_dir_hostile)) is True
+        assert not meta_file.exists()
+
+    def test_jvm_write_rejects_symlink_leaf_and_parent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._layout_env(tmp_path, monkeypatch)
+        provider = DockerProvider()
+        outside = tmp_path / "outside-jvm.txt"
+        outside.write_text("victim", encoding="utf-8")
+
+        srv_dir = tmp_path / "srv-jvm-leaf"
+        srv_dir.mkdir()
+        (srv_dir / "user_jvm_args.txt").symlink_to(outside)
+        with pytest.raises(ProviderError):
+            provider._write_user_jvm_args(str(srv_dir), 1024, 2048, 0)
+        assert outside.read_text(encoding="utf-8") == "victim"
+        assert (srv_dir / "user_jvm_args.txt").is_symlink()
+
+        real_dir = tmp_path / "real-srv"
+        real_dir.mkdir()
+        link_dir = tmp_path / "srv-jvm-parent-link"
+        link_dir.symlink_to(real_dir, target_is_directory=True)
+        with pytest.raises(ProviderError):
+            provider._write_user_jvm_args(str(link_dir), 1024, 2048, 0)
+        assert not (real_dir / "user_jvm_args.txt").exists()
+
+    def test_jvm_write_succeeds_for_regular_target(self, tmp_path: Path) -> None:
+        provider = DockerProvider()
+        srv_dir = tmp_path / "srv-jvm-ok"
+        srv_dir.mkdir()
+        provider._write_user_jvm_args(str(srv_dir), 512, 4096, 2)
+        content = (srv_dir / "user_jvm_args.txt").read_text(encoding="utf-8")
+        assert "-Xms512M" in content and "-Xmx4096M" in content
+        assert list(srv_dir.glob(".jvm-*.tmp")) == []
+
+
+@_SKIP_POSIX_ONLY
+class TestLocalFsSymlinkSafety:
+    def test_delete_and_delete_dir_unlink_symlinks_without_chmod(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.server.infrastructure.fs import LocalFileSystem
+
+        fs = LocalFileSystem()
+        target_file = tmp_path / "target.txt"
+        target_file.write_text("keep", encoding="utf-8")
+        os.chmod(target_file, 0o600)
+        link_file = tmp_path / "link.txt"
+        link_file.symlink_to(target_file)
+        fs.delete(str(link_file))
+        assert not os.path.lexists(link_file)
+        assert target_file.read_text(encoding="utf-8") == "keep"
+        assert (target_file.stat().st_mode & 0o777) == 0o600
+
+        dangling = tmp_path / "dangling.txt"
+        dangling.symlink_to(tmp_path / "missing-target.txt")
+        fs.delete(str(dangling))
+        assert not os.path.lexists(dangling)
+
+        target_dir = tmp_path / "target-dir"
+        target_dir.mkdir()
+        (target_dir / "inner.txt").write_text("inner", encoding="utf-8")
+        link_dir = tmp_path / "link-dir"
+        link_dir.symlink_to(target_dir, target_is_directory=True)
+        fs.delete_dir(str(link_dir))
+        assert not os.path.lexists(link_dir)
+        assert (target_dir / "inner.txt").read_text(encoding="utf-8") == "inner"
+
+    def test_force_rm_error_handler_unlinks_symlink_without_chmod_target(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.server.infrastructure.fs import LocalFileSystem
+
+        target_file = tmp_path / "handler-target.txt"
+        target_file.write_text("keep", encoding="utf-8")
+        os.chmod(target_file, 0o600)
+        link_file = tmp_path / "handler-link.txt"
+        link_file.symlink_to(target_file)
+        LocalFileSystem._force_rm_error_handler(os.unlink, str(link_file), None)
+        assert not os.path.lexists(link_file)
+        assert (target_file.stat().st_mode & 0o777) == 0o600
+
+        dangling = tmp_path / "handler-dangling.txt"
+        dangling.symlink_to(tmp_path / "missing.txt")
+        LocalFileSystem._force_rm_error_handler(os.unlink, str(dangling), None)
+        assert not os.path.lexists(dangling)
+
+    def test_docker_root_cleanup_command_flags_and_dood_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        from app.modules.server.infrastructure import fs as fs_mod
+        from app.modules.server.infrastructure.fs import LocalFileSystem
+
+        servers_root = (tmp_path / "servers").resolve()
+        target = servers_root / "srv-cleanup"
+        target.mkdir(parents=True)
+        monkeypatch.setenv("ONX_SERVERS_DATA_DIR", str(servers_root))
+        monkeypatch.setenv("ONX_HOST_DATA_DIR", "/srv/host/servers")
+
+        calls: list[list[str]] = []
+
+        def _fake_run(args: list[str], **_kwargs: Any) -> Any:
+            calls.append(list(args))
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(fs_mod.shutil, "which", lambda _name: "/usr/bin/docker")
+        monkeypatch.setattr(fs_mod.subprocess, "run", _fake_run)
+        LocalFileSystem._try_docker_root_cleanup(target)
+
+        run_calls = [c for c in calls if len(c) > 1 and c[1] == "run"]
+        assert len(run_calls) == 1
+        cmd = run_calls[0]
+        assert "--cap-drop=ALL" in cmd
+        assert "--security-opt=no-new-privileges:true" in cmd
+        assert "--network=none" in cmd
+        assert "--pids-limit=64" in cmd
+        assert "-v" not in cmd
+        mount = next(arg for arg in cmd if arg.startswith("type=bind,"))
+        assert mount == "type=bind,src=/srv/host/servers/srv-cleanup,dst=/target"
+
+        # A symlink target is never handed to the cleanup container.
+        calls.clear()
+        link_target = servers_root / "srv-cleanup-link"
+        link_target.symlink_to(target, target_is_directory=True)
+        LocalFileSystem._try_docker_root_cleanup(link_target)
+        assert calls == []

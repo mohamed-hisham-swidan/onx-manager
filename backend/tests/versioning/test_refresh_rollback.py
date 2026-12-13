@@ -5017,3 +5017,395 @@ def test_cv23_scan_server_tree_prunes_world_dirs_and_supersedes_full_fabric(
     )
     superseded = _compute_upgrade_superseded_paths(root, tmp_path / "staging", req)
     assert ".fabric" in superseded
+
+
+# --- Rollback swap path ownership (restart must not fence) ---
+
+
+class TestRollbackSwapPaths:
+    def test_rollback_components_owned_for_staging_and_exchange_previous(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        reconciler = _reconciler(env)
+        live = env.servers_root / SERVER_ID
+        for suffix in (".rollback", ".rollback-prev"):
+            owned = live.with_name(live.name + suffix)
+            assert reconciler.validate_swap_path(SERVER_ID, owned, field="staging_path") == owned
+            # Exchange swaps pass the retained tree as previous_path.
+            assert (
+                reconciler.validate_swap_path(SERVER_ID, owned, field="previous_path") == owned
+            )
+            assert (
+                reconciler.validate_swap_path(
+                    SERVER_ID, owned, field="staging_path", live_root=live
+                )
+                == owned
+            )
+
+    def test_unrelated_components_still_blocked(self, refresh_env: RefreshTestEnv) -> None:
+        env = refresh_env
+        reconciler = _reconciler(env)
+        live = env.servers_root / SERVER_ID
+        for bad in (
+            live.with_name("other-server.rollback"),
+            live.with_name(f"{SERVER_ID}.rollback-evil"),
+            live.with_name(f"{SERVER_ID}.rollback-prevx"),
+            live.with_name(f"{SERVER_ID}.staging-evil"),
+        ):
+            with pytest.raises(ValidationError):
+                reconciler.validate_swap_path(SERVER_ID, bad, field="staging_path")
+        with pytest.raises(ValidationError):
+            reconciler.validate_swap_path(
+                SERVER_ID,
+                live.with_name(f"{SERVER_ID}.rollback") / "nested",
+                field="staging_path",
+                live_root=live,
+            )
+        with pytest.raises(ValidationError):
+            reconciler.validate_swap_path(
+                SERVER_ID,
+                live.with_name(f"{SERVER_ID}.rollback"),
+                field="live_path",
+                live_root=live,
+            )
+
+    def test_swap_rollback_journal_restart_does_not_fence(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        rollback_prev = live.with_name(live.name + ".rollback-prev")
+        rollback = live.with_name(live.name + ".rollback")
+        _write(live, "server.properties", "motd=rolled-back\n")
+        _write(rollback_prev, "broken.txt", "broken")
+        record = SwapJournalRecord(
+            journal_id="swap-rollback-1",
+            server_id=SERVER_ID,
+            phase=PHASE_SWAP_COMPLETED,
+            live_path=str(live),
+            staging_path=str(rollback_prev),
+            previous_path=str(rollback),
+            used_exchange=True,
+            operation_kind="rollback",
+        )
+        journal = DirectorySwapJournal(
+            env.layout.journal / SERVER_ID / "swap-rollback.json"
+        )
+        journal.write(record)
+
+        summary = _reconciler(env).reconcile_sync()
+
+        assert SERVER_ID not in summary.fenced_servers
+        assert not (env.layout.journal / SERVER_ID / "recovery-required.json").exists()
+        assert not any("RECOVERY_REQUIRED" in err for err in summary.errors)
+
+    def test_short_uuid_rollback_components_accepted_without_live_root(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        reconciler = _reconciler(env)
+        full_uuid = "12345678-1234-1234-1234-123456789abc"
+        for suffix in (".rollback", ".rollback-prev"):
+            owned = env.servers_root / f"survival-12345678{suffix}"
+            assert reconciler.validate_swap_path(full_uuid, owned, field="staging_path") == owned
+        for bad in (
+            env.servers_root / "survival-12345678.rollback-evil",
+            env.servers_root / "survival-12345678.rollback.evil",
+            env.servers_root / "other-87654321.rollback",
+        ):
+            with pytest.raises(ValidationError):
+                reconciler.validate_swap_path(full_uuid, bad, field="staging_path")
+
+
+# --- CARRYING recovery with swap journals ---
+
+
+class TestCarryingRecoveryWithSwapJournals:
+    def _refresh_record(
+        self,
+        env: RefreshTestEnv,
+        phase: str,
+        *,
+        carried: tuple[str, ...] = ("world",),
+    ) -> Any:
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        return env.repository.create_sync(
+            server_id=SERVER_ID,
+            fencing_token=21,
+            phase=phase,
+            live_path=live,
+            staging_path=staging,
+            previous_path=live.with_name(live.name + ".prev"),
+            carried_entries=list(carried),
+        )
+
+    def test_carrying_with_rolled_back_swap_restores_worlds_then_fail_clean(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _write(live, "server.properties", "motd=live\n")
+        _write(staging, "world/level.dat", "carried-world")
+        _write(staging, "world_nether/region/r.0.0.mca", "nether")
+        swap_record = TestCrashRecoveryAndJournal._swap_record(
+            env, SERVER_ID, PHASE_SWAPPING_OUT_LIVE
+        )
+        TestCrashRecoveryAndJournal._write_swap_journal(env, swap_record)
+        # Carry plan also names the nether world; both sit in staging.
+        created = self._refresh_record(env, "CARRYING", carried=("world", "world_nether"))
+
+        summary = _reconciler(env).reconcile_sync()
+
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None and stored.phase == "FAILED_CLEAN" and stored.terminal is True
+        assert (live / "world" / "level.dat").read_text(encoding="utf-8") == "carried-world"
+        assert (live / "world_nether" / "region" / "r.0.0.mca").is_file()
+        assert not summary.errors
+
+        repeat = _reconciler(env).reconcile_sync()
+        stored_again = env.repository.get_sync(created.journal_id)
+        assert stored_again is not None and stored_again.phase == "FAILED_CLEAN"
+        assert (live / "world" / "level.dat").is_file()
+        assert not repeat.errors
+
+    def test_swapping_with_carried_entries_and_rolled_back_swap_restores_worlds(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _write(live, "server.properties", "motd=live\n")
+        _write(staging, "world/level.dat", "swapping-world")
+        swap_record = TestCrashRecoveryAndJournal._swap_record(
+            env, SERVER_ID, PHASE_SWAPPING_OUT_LIVE
+        )
+        TestCrashRecoveryAndJournal._write_swap_journal(env, swap_record)
+        created = self._refresh_record(env, "SWAPPING")
+
+        summary = _reconciler(env).reconcile_sync()
+
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None and stored.phase == "FAILED_CLEAN"
+        assert (live / "world" / "level.dat").read_text() == "swapping-world"
+        assert not summary.errors
+
+    def test_carrying_with_prepared_unchanged_swap_restores_and_marks_rolled_back(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _write(live, "server.properties", "motd=live\n")
+        _write(staging, "world/level.dat", "prepared-world")
+        _write(staging, "new.txt", "new")
+        swap_record = TestCrashRecoveryAndJournal._swap_record(env, SERVER_ID, PHASE_PREPARED)
+        journal = TestCrashRecoveryAndJournal._write_swap_journal(env, swap_record)
+        created = self._refresh_record(env, "CARRYING")
+
+        summary = _reconciler(env).reconcile_sync()
+
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None and stored.phase == "FAILED_CLEAN"
+        assert (live / "world" / "level.dat").read_text(encoding="utf-8") == "prepared-world"
+        recovered_swap = journal.read()
+        assert recovered_swap is not None
+        assert recovered_swap.phase == PHASE_SWAP_ROLLED_BACK
+        assert not summary.errors
+
+        repeat = _reconciler(env).reconcile_sync()
+        stored_again = env.repository.get_sync(created.journal_id)
+        assert stored_again is not None and stored_again.phase == "FAILED_CLEAN"
+        assert (live / "world" / "level.dat").is_file()
+        assert not repeat.errors
+
+    def test_swap_rolled_back_phase_restores_worlds_before_fail_clean(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _write(live, "server.properties", "motd=live\n")
+        _write(staging, "world/level.dat", "rolled-back-world")
+        created = self._refresh_record(env, "SWAP_ROLLED_BACK")
+
+        summary = _reconciler(env).reconcile_sync()
+
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None and stored.phase == "FAILED_CLEAN"
+        assert (live / "world" / "level.dat").read_text() == "rolled-back-world"
+        assert not summary.errors
+
+        repeat = _reconciler(env).reconcile_sync()
+        assert not repeat.errors
+        stored_again = env.repository.get_sync(created.journal_id)
+        assert stored_again is not None and stored_again.phase == "FAILED_CLEAN"
+
+    async def test_carrying_with_missing_world_stays_blocked(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        from app.modules.versioning.infrastructure.refresh_journal import (
+            RefreshRecoveryRequiredError,
+        )
+
+        env = refresh_env
+        live = env.servers_root / SERVER_ID
+        staging = env.servers_root / STAGING_NAME
+        _write(live, "server.properties", "motd=live\n")
+        _write(staging, "new.txt", "new")
+        swap_record = TestCrashRecoveryAndJournal._swap_record(env, SERVER_ID, PHASE_PREPARED)
+        journal = TestCrashRecoveryAndJournal._write_swap_journal(env, swap_record)
+        created = self._refresh_record(env, "CARRYING")
+
+        summary = await _reconciler(env).reconcile()
+
+        stored = env.repository.get_sync(created.journal_id)
+        assert stored is not None and stored.phase == "ROLLBACK_REQUIRED"
+        assert stored.terminal is False
+        assert not (live / "world").exists()
+        assert summary.errors
+        recovered_swap = journal.read()
+        assert recovered_swap is not None and recovered_swap.phase == PHASE_PREPARED
+
+        repeat = await _reconciler(env).reconcile()
+        stored_again = env.repository.get_sync(created.journal_id)
+        assert stored_again is not None and stored_again.phase == "ROLLBACK_REQUIRED"
+        _ = repeat
+        with pytest.raises(RefreshRecoveryRequiredError):
+            await assert_no_unresolved_refresh(SERVER_ID, repository=env.repository)
+
+
+# --- Triad rollback keeps broken upgrade files out of the restored tree ---
+
+
+class TestTriadRollbackSwapPreviousTree:
+    def _setup(self, env: RefreshTestEnv) -> tuple[Path, Path, RefreshJournalRecord]:
+        live = env.servers_root / SERVER_ID
+        previous = env.servers_root / f"{SERVER_ID}.prev"
+        _write(previous, "server.properties", "motd=previous\n")
+        _write(previous, "config/app.yml", "app: previous\n")
+        _write(live, "server.properties", "motd=broken\n")
+        _write(live, "config/app.yml", "app: broken\n")
+        _write(live, "config/broken.yml", "broken: true\n")
+        _write(live, "mods/new-broken.jar", "broken-jar")
+        _write(live, "world/level.dat", "live-world")
+        _write(live, "whitelist.json", '["alice"]')
+        _write(live, "ops.json", '["alice"]')
+        _write(live, "custom-notes.txt", "local-notes")
+        journal = RefreshJournalRecord(
+            journal_id="rb-swap-1",
+            server_id=SERVER_ID,
+            fencing_token=1,
+            phase="CARRIED",
+            live_path=str(live),
+            staging_path=str(env.servers_root / STAGING_NAME),
+            previous_path=str(previous),
+            carried_entries=("world",),
+            previous_main_sha=PREV_SHA,
+            target_main_sha=TARGET_SHA,
+        )
+        return live, previous, journal
+
+    def _service(self, env: RefreshTestEnv) -> TriadRollbackService:
+        return TriadRollbackService(
+            env.layout,
+            repository=env.repository,
+            servers_data_dir=env.servers_root,
+        )
+
+    def test_broken_jar_and_config_excluded_planned_and_ce_present_at_swap_and_after(
+        self, refresh_env: RefreshTestEnv, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.versioning.application import refresh_orchestrator as orch_mod
+
+        env = refresh_env
+        live, previous, journal = self._setup(env)
+        real_swap = orch_mod.swap_directories
+        captured: dict[str, list[str]] = {}
+
+        def _spy(live_dir: Any, staging_dir: Any, swap_journal: Any, **kwargs: Any) -> Any:
+            captured["live"] = sorted(
+                p.relative_to(live_dir).as_posix()
+                for p in Path(live_dir).rglob("*")
+                if p.is_file()
+            )
+            captured["staging"] = sorted(
+                p.relative_to(staging_dir).as_posix()
+                for p in Path(staging_dir).rglob("*")
+                if p.is_file()
+            )
+            return real_swap(live_dir, staging_dir, swap_journal, **kwargs)
+
+        monkeypatch.setattr(orch_mod, "swap_directories", _spy)
+        self._service(env)._swap_previous_tree(SERVER_ID, journal, live, previous, 1)
+
+        # At swap time the staged (previous) tree already carries the planned
+        # world plus Class-C/E local files, and nothing broken.
+        assert "world/level.dat" in captured["staging"]
+        assert "whitelist.json" in captured["staging"]
+        assert "ops.json" in captured["staging"]
+        assert "custom-notes.txt" in captured["staging"]
+        assert "mods/new-broken.jar" not in captured["staging"]
+        assert "config/broken.yml" not in captured["staging"]
+        assert "mods/new-broken.jar" in captured["live"]
+
+        assert (live / "server.properties").read_text(encoding="utf-8") == "motd=previous\n"
+        assert (live / "config" / "app.yml").read_text(encoding="utf-8") == "app: previous\n"
+        assert (live / "world" / "level.dat").read_text(encoding="utf-8") == "live-world"
+        assert (live / "whitelist.json").is_file()
+        assert (live / "ops.json").is_file()
+        assert (live / "custom-notes.txt").read_text(encoding="utf-8") == "local-notes"
+        assert not (live / "mods" / "new-broken.jar").exists()
+        assert not (live / "config" / "broken.yml").exists()
+
+    def test_swap_failure_restores_live_tree(self, refresh_env: RefreshTestEnv) -> None:
+        from app.modules.versioning.application import refresh_orchestrator as orch_mod
+
+        env = refresh_env
+        live, previous, journal = self._setup(env)
+
+        def _boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise OSError("swap boom")
+
+        with (
+            patch.object(orch_mod, "swap_directories", side_effect=_boom),
+            pytest.raises(OSError, match="swap boom"),
+        ):
+            self._service(env)._swap_previous_tree(SERVER_ID, journal, live, previous, 1)
+
+        assert (live / "server.properties").read_text(encoding="utf-8") == "motd=broken\n"
+        assert (live / "world" / "level.dat").read_text(encoding="utf-8") == "live-world"
+        assert (live / "whitelist.json").is_file()
+        assert (live / "ops.json").is_file()
+        assert (live / "mods" / "new-broken.jar").exists()
+        assert (previous / "server.properties").read_text(encoding="utf-8") == "motd=previous\n"
+        assert not os.path.lexists(live.with_name(live.name + ".rollback-prev"))
+
+    def test_nested_planned_carried_dir_creates_missing_parent_in_previous(
+        self, refresh_env: RefreshTestEnv
+    ) -> None:
+        env = refresh_env
+        live, previous, base_journal = self._setup(env)
+        _write(live, "plugins/CustomData/state.dat", "plugin-state")
+        journal = RefreshJournalRecord(
+            journal_id=base_journal.journal_id,
+            server_id=base_journal.server_id,
+            fencing_token=base_journal.fencing_token,
+            phase=base_journal.phase,
+            live_path=base_journal.live_path,
+            staging_path=base_journal.staging_path,
+            previous_path=base_journal.previous_path,
+            carried_entries=("world", "plugins/CustomData"),
+            previous_main_sha=base_journal.previous_main_sha,
+            target_main_sha=base_journal.target_main_sha,
+        )
+        assert not (previous / "plugins").exists()
+
+        self._service(env)._swap_previous_tree(SERVER_ID, journal, live, previous, 1)
+
+        assert (live / "plugins" / "CustomData" / "state.dat").read_text(
+            encoding="utf-8"
+        ) == "plugin-state"
+        assert not (live / "mods" / "new-broken.jar").exists()

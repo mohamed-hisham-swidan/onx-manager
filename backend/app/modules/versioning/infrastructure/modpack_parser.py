@@ -156,6 +156,7 @@ def validate_archive_quarantine(zf: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
             f"Archive has too many entries ({len(infos)} > {MAX_ARCHIVE_ENTRIES})",
             field="archive.entries",
         )
+    require_safe_zip_compression(zf)
 
     total_bytes = sum(info.file_size for info in infos)
     if total_bytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
@@ -227,6 +228,12 @@ def validate_archive_quarantine(zf: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
                     field="archive.compression_ratio",
                 )
     return infos
+
+
+def require_safe_zip_compression(zf: zipfile.ZipFile) -> None:
+    for info in zf.infolist():
+        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise ModpackFormatError("Unsupported ZIP compression method", field="archive.member")
 
 
 def read_zip_member_bounded(

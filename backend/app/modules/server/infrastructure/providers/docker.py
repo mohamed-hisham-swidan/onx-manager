@@ -8,8 +8,10 @@ import logging
 import os
 import posixpath
 import re
+import secrets
 import shlex
 import socket
+import stat
 import sys
 import time
 from collections.abc import Sequence
@@ -17,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from app.core.allowlist import validate_canonical_relpath
+from app.core.allowlist import open_safe_path_fd, validate_canonical_relpath
 from app.core.config import AppSettings
 from app.core.container_hardening import (
     CAP_DROP_ALL_VALUE,
@@ -31,7 +33,7 @@ from app.core.container_hardening import (
     validate_docker_image,
     validate_network_mode,
 )
-from app.core.exceptions import InfrastructureError, ProviderError
+from app.core.exceptions import InfrastructureError, InvalidValueError, ProviderError
 from app.core.fs_utils import assert_inside_root
 from app.core.identity import IDENTITY
 from app.modules.monitoring.infrastructure.rcon_client import (
@@ -45,6 +47,7 @@ from app.modules.server.domain.value_objects import (
     CpuAllocation,
     LaunchConfiguration,
     ServerDeployment,
+    validate_jvm_token,
 )
 from app.modules.server.infrastructure.providers.base import (
     DeploymentResult,
@@ -269,13 +272,13 @@ def extract_unix_args_relpath(
 
 
 def _extract_preserved_loader_flags(lc_flags: Sequence[str]) -> list[str]:
-    """Preserve essential loader flags (@argfiles and JVM module opens/exports/adds)."""
+    """Preserve JVM module opens, exports and adds."""
     preserved: list[str] = []
     i = 0
     flags_list = list(lc_flags)
     while i < len(flags_list):
         token = str(flags_list[i])
-        if token.startswith("@") or token.startswith(
+        if token.startswith(
             ("--add-opens=", "--add-exports=", "--add-modules=")
         ):
             preserved.append(token)
@@ -300,9 +303,14 @@ def _resolve_jvm_flags(
             with contextlib.suppress(ValueError):
                 user_args = [tok for tok in shlex.split(raw_user) if tok]
     elif isinstance(raw_user, (list, tuple)):
-        user_args = [str(tok).strip() for tok in raw_user if str(tok).strip()]
+        user_args = list(raw_user)
 
     lc_args = list(launch_config.jvm_flags) if launch_config and launch_config.jvm_flags else []
+    try:
+        for flag in (*lc_args, *user_args):
+            validate_jvm_token(flag, "jvm_flags")
+    except InvalidValueError as exc:
+        raise ProviderError("docker", "start", "Invalid JVM flag") from exc
 
     if user_args:
         preserved = _extract_preserved_loader_flags(lc_args)
@@ -401,7 +409,9 @@ def _compute_jvm_args_digest(
         jvm_path = Path(server_dir) / "user_jvm_args.txt"
         try:
             if jvm_path.is_file():
-                content = jvm_path.read_text(encoding="utf-8", errors="replace").strip()
+                fd = _open_regular(jvm_path.parent, jvm_path.name)
+                with os.fdopen(fd, encoding="utf-8", errors="replace") as stream:
+                    content = stream.read(1024 * 1024).strip()
                 if content:
                     parts.append(content)
         except OSError:
@@ -866,60 +876,76 @@ def _extract_host_rcon_port_from_inspect(
     return None
 
 
-def _read_persisted_rcon_port(server_dir: str | Path) -> int | None:
-    """Read the last allocated host RCON port from ``.onx-manager/rcon-runtime.json``."""
-    if not server_dir:
-        return None
-    target = Path(server_dir) / _RCON_RUNTIME_RELPATH
-    if not target.is_file():
+def _rcon_meta_dir(server_id: str) -> Path:
+    from app.core.host_state import resolve_host_state_layout
+
+    return resolve_host_state_layout().server_meta_dir(server_id)
+
+
+def _open_regular(root: Path, rel: str) -> int:
+    fd = open_safe_path_fd(str(root), rel, flags=os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError("Expected a regular file")
+    return fd
+
+
+def _read_persisted_rcon_port(server_id: str, server_dir: str | Path) -> int | None:
+    meta = _rcon_meta_dir(server_id)
+    if meta.is_symlink():
         return None
     try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-        raw = data.get("rcon_port")
-        if raw is not None:
-            port = int(raw)
-            if port > 0:
-                return port
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        if meta.exists():
+            try:
+                fd = _open_regular(meta, "rcon-runtime.json")
+            except FileNotFoundError:
+                if not server_dir:
+                    return None
+                fd = _open_regular(Path(server_dir), _RCON_RUNTIME_RELPATH)
+        else:
+            if not server_dir:
+                return None
+            fd = _open_regular(Path(server_dir), _RCON_RUNTIME_RELPATH)
+        with os.fdopen(fd, "rb") as stream:
+            data = json.loads(stream.read(4096))
+        port = int(data["rcon_port"])
+        return port if 0 < port <= 65535 else None
+    except (OSError, ValueError, TypeError, KeyError):
         return None
-    return None
 
 
 def _persist_rcon_port(
-    server_dir: str | Path,
-    *,
-    host_rcon_port: int,
-    container_rcon_port: int,
+    server_id: str, *, host_rcon_port: int, container_rcon_port: int,
 ) -> None:
-    """Persist the allocated host RCON port alongside the server identity dir."""
-    if not server_dir:
-        return
-    base = Path(server_dir)
-    if not base.is_dir():
-        return
-    target = base / _RCON_RUNTIME_RELPATH
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(
-            {
-                "host": "127.0.0.1",
-                "rcon_port": int(host_rcon_port),
-                "container_rcon_port": int(container_rcon_port),
-            },
-            indent=2,
-        )
-        target.write_text(payload, encoding="utf-8")
-    except OSError as exc:
-        logger.debug("Could not persist RCON runtime port at %s: %s", target, exc)
+    from app.modules.versioning.infrastructure.fs_atomic import atomic_write_private
+
+    meta = _rcon_meta_dir(server_id)
+    meta.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if meta.is_symlink():
+        raise ProviderError("docker", "start", "Unsafe server metadata directory")
+    payload = json.dumps({
+        "host": "127.0.0.1", "rcon_port": host_rcon_port,
+        "container_rcon_port": container_rcon_port,
+    })
+    atomic_write_private(meta / "rcon-runtime.json", payload.encode())
 
 
-def _remove_persisted_rcon_port(server_dir: str | Path) -> None:
-    if not server_dir:
-        return
-    target = Path(server_dir) / _RCON_RUNTIME_RELPATH
-    with contextlib.suppress(OSError):
-        if target.is_file():
-            target.unlink()
+def _remove_persisted_rcon_port(server_id: str, server_dir: str | None = None) -> bool:
+    removed = False
+    if server_dir and os.name == "posix":
+        with contextlib.suppress(OSError, ValueError):
+            fd = open_safe_path_fd(server_dir, ".onx-manager", flags=os.O_DIRECTORY)
+            try:
+                os.unlink("rcon-runtime.json", dir_fd=fd)
+                removed = True
+            finally:
+                os.close(fd)
+    meta = _rcon_meta_dir(server_id)
+    if not meta.is_symlink():
+        with contextlib.suppress(OSError):
+            (meta / "rcon-runtime.json").unlink()
+            removed = True
+    return removed
 
 
 class DockerProvider(ServerProvider):
@@ -998,7 +1024,8 @@ class DockerProvider(ServerProvider):
         if not path.exists():
             return result
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
+            fd = _open_regular(path.parent, path.name)
+            with os.fdopen(fd, encoding="utf-8", errors="replace") as f:
                 for line in f:
                     line = line.strip()
                     if not line or line.startswith("#") or "=" not in line:
@@ -1534,7 +1561,7 @@ class DockerProvider(ServerProvider):
                     self._rcon_cache[server_id] = rcon_info_entry
                     if server_dir and live_rcon_port:
                         _persist_rcon_port(
-                            server_dir,
+                            server_id,
                             host_rcon_port=live_rcon_port,
                             container_rcon_port=container_rcon_port,
                         )
@@ -1746,7 +1773,7 @@ class DockerProvider(ServerProvider):
             eff_rcon_port = rcon_port or container_rcon_port
             if rcon_port:
                 _persist_rcon_port(
-                    server_dir,
+                    server_id,
                     host_rcon_port=eff_rcon_port,
                     container_rcon_port=container_rcon_port,
                 )
@@ -1872,7 +1899,7 @@ class DockerProvider(ServerProvider):
                                 inspected, container_rcon_port
                             )
                     if host_rcon_port is None:
-                        host_rcon_port = _read_persisted_rcon_port(server_dir)
+                        host_rcon_port = _read_persisted_rcon_port(handle.server_id, server_dir)
                     resolved_port = host_rcon_port or container_rcon_port
                     if pwd:
                         cip: str | None = None
@@ -1904,7 +1931,7 @@ class DockerProvider(ServerProvider):
         return await self._resolve_rcon_credentials(handle)
 
     async def _observe_runtime(
-        self, handle: ServerHandle
+        self, handle: ServerHandle, *, require_settled: bool = False
     ) -> tuple[ServerRuntimeStatus, str, str]:
         """Read exact Docker object and boot epoch; daemon failures are not exit."""
         target = self._resolve_container_name(handle)
@@ -1956,6 +1983,11 @@ class DockerProvider(ServerProvider):
             if observed_start is None or int(observed_start.timestamp()) != expected_start:
                 return ServerRuntimeStatus.UNKNOWN, "", ""
         status = state.get("Status")
+        if require_settled and (
+            status not in ("running", "exited")
+            or state.get("Paused") is not False or state.get("Restarting") is not False
+        ):
+            return ServerRuntimeStatus.UNKNOWN, identity, epoch
         if status == "paused" and state.get("Paused") is True:
             return ServerRuntimeStatus.PAUSED, identity, epoch
         if status == "running" and state.get("Running") is True:
@@ -1998,7 +2030,7 @@ class DockerProvider(ServerProvider):
                 await client.close()
 
     def _evict_rcon_state(self, handle: ServerHandle) -> None:
-        cached = self._rcon_cache.pop(handle.server_id, None)
+        self._rcon_cache.pop(handle.server_id, None)
         self._rcon_info.pop(handle.server_id, None)
         entry = self._rcon_clients.pop(handle.server_id, None)
         if entry is not None:
@@ -2006,11 +2038,8 @@ class DockerProvider(ServerProvider):
             with contextlib.suppress(RuntimeError):
                 loop = asyncio.get_running_loop()
                 loop.create_task(client.close())
-        server_dir = (handle.metadata or {}).get("server_dir") or (
-            cached.get("server_dir") if isinstance(cached, dict) else None
-        )
-        if server_dir:
-            _remove_persisted_rcon_port(server_dir)
+        if handle.server_id:
+            _remove_persisted_rcon_port(handle.server_id)
 
     async def stop(self, handle: ServerHandle, force: bool = False) -> bool:
         status, identity, epoch = await self._observe_runtime(handle)
@@ -2334,13 +2363,10 @@ class DockerProvider(ServerProvider):
 
     async def destroy(self, handle: ServerHandle) -> None:
         await self._close_rcon_client(handle.server_id)
-        cached = self._rcon_cache.pop(handle.server_id, None)
+        self._rcon_cache.pop(handle.server_id, None)
         self._rcon_info.pop(handle.server_id, None)
-        server_dir = (handle.metadata or {}).get("server_dir") or (
-            cached.get("server_dir") if isinstance(cached, dict) else None
-        )
-        if server_dir:
-            _remove_persisted_rcon_port(server_dir)
+        if handle.server_id:
+            _remove_persisted_rcon_port(handle.server_id)
         container_name = self._resolve_container_name(handle)
         containers_to_remove: set[str] = {container_name}
 
@@ -2658,8 +2684,21 @@ class DockerProvider(ServerProvider):
 
         try:
             target_path.parent.mkdir(parents=True, exist_ok=True)
-            target_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        except OSError as exc:
+            with contextlib.suppress(FileNotFoundError):
+                os.close(_open_regular(target_path.parent, target_path.name))
+            temporary = f".jvm-{secrets.token_hex(16)}.tmp"
+            fd = open_safe_path_fd(
+                server_dir, temporary, flags=os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode=0o644
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write("\n".join(lines) + "\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(target_path.parent / temporary, target_path)
+            finally:
+                (target_path.parent / temporary).unlink(missing_ok=True)
+        except (OSError, ValueError) as exc:
             raise ProviderError(
                 "docker",
                 "start",
@@ -2667,7 +2706,7 @@ class DockerProvider(ServerProvider):
                 details={
                     "path": str(target_path),
                     "os_error": str(exc),
-                    "errno": exc.errno,
+                    "errno": getattr(exc, "errno", None),
                 },
             ) from exc
 

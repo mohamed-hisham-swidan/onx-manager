@@ -75,16 +75,14 @@ class VerifyBackupHandler(CommandHandler[VerifyBackupCommand]):
                                     f"checksum={job.checksum}, got size={actual_size} "
                                     f"checksum={actual_checksum}"
                                 )
-                        except Tier1SnapshotError as exc:
+                        except Tier1SnapshotError:
                             artifact_matches = False
-                            artifact_error = str(exc)
+                            artifact_error = "Incomplete or invalid backup snapshot"
                     else:
                         data = await storage.read(job.storage_path)
                         artifact_present = len(data) > 0
                         if not artifact_present:
-                            artifact_error = (
-                                f"Backup artifact is empty or missing at {job.storage_path}"
-                            )
+                            artifact_error = "Backup artifact is empty or missing"
                         else:
                             actual_checksum = encryption.checksum(data)
                             artifact_matches = (
@@ -97,8 +95,8 @@ class VerifyBackupHandler(CommandHandler[VerifyBackupCommand]):
                                     f"checksum={job.checksum}, got size={len(data)} "
                                     f"checksum={actual_checksum}"
                                 )
-            except Exception as exc:
-                artifact_error = str(exc)
+            except Exception:
+                artifact_error = "Backup artifact is missing or unreadable"
 
         valid = checksum_valid and size_valid and artifact_present and artifact_matches
 

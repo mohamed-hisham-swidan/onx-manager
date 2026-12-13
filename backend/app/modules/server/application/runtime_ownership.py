@@ -1327,7 +1327,7 @@ async def resolve_docker_host_rcon_port(
                     reserved_ports.add(int(row.deployment_port))
                 if row.status in ("starting", "running"):
                     persisted_rcon = (
-                        _read_persisted_rcon_port(row.root_path) if row.root_path else None
+                        _read_persisted_rcon_port(row.id, row.root_path) if row.root_path else None
                     )
                     if persisted_rcon is not None:
                         reserved_ports.add(persisted_rcon)
