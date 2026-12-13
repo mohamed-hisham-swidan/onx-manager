@@ -437,7 +437,13 @@ class CloudflaredSupervisor:
         cmd = [binary, "tunnel", "run", "--token-file", str(token_file)]
         logger.info("spawning cloudflared (pid via subprocess), token via --token-file")
         extra_env = {"TUNNEL_TOKEN": token_str} if token_str else None
-        return await self._spawn_cmd(cmd, extra_env=extra_env, generation=generation)
+        spawned = False
+        try:
+            spawned = await self._spawn_cmd(cmd, extra_env=extra_env, generation=generation)
+            return spawned
+        finally:
+            if not spawned:
+                await self._delete_token_file()
 
     async def _spawn_token_env(self, token: bytes, *, generation: int | None = None) -> bool:
         await self._delete_token_file()
@@ -638,16 +644,17 @@ class CloudflaredSupervisor:
             delay,
         )
         await asyncio.sleep(min(delay, 60.0))
-        if not self._stop_event.is_set() and expected_gen == self._run_generation:
-            if self._mode == "quick" and self._quick_local_url:
-                self._quick_url = None
-                await self._spawn_quick(self._quick_local_url, generation=expected_gen)
-            elif self._mode == "token_env" and self._token_secret:
-                await self._spawn_token_env(self._token_secret, generation=expected_gen)
-            else:
-                await self._spawn(
-                    self._read_token() or self._token_secret, generation=expected_gen
-                )
+        async with self._lifecycle_lock:
+            if not self._stop_event.is_set() and expected_gen == self._run_generation:
+                if self._mode == "quick" and self._quick_local_url:
+                    self._quick_url = None
+                    await self._spawn_quick(self._quick_local_url, generation=expected_gen)
+                elif self._mode == "token_env" and self._token_secret:
+                    await self._spawn_token_env(self._token_secret, generation=expected_gen)
+                else:
+                    await self._spawn(
+                        self._read_token() or self._token_secret, generation=expected_gen
+                    )
 
     async def _probe_health(self) -> bool:
         """Only a ready connection on this process's metrics listener counts."""
@@ -719,16 +726,21 @@ class CloudflaredSupervisor:
             else f"{IDENTITY.temp_prefix_new}cloudflared-"
         )
         # Never chmod /tmp itself — store tokens inside a dedicated 0700 subdir.
-        token_dir = Path(tempfile.gettempdir()) / f"{IDENTITY.temp_prefix_new}cf-tokens"
-        token_dir.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            token_dir.chmod(0o700)
-        fd, path = tempfile.mkstemp(prefix=prefix, suffix=".token", dir=str(token_dir))
-        os.close(fd)
-        token_file = Path(path)
-        token_file.chmod(0o600)
-        token_file.write_bytes(token)
-        return token_file
+        from app.modules.exposure.infrastructure.playit_agent import _get_default_run_dir
+
+        token_dir = _get_default_run_dir().parent / "cloudflared"
+        token_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if token_dir.is_symlink():
+            raise OSError("Invalid cloudflared runtime directory")
+        token_dir.chmod(0o700)
+        fd, path = tempfile.mkstemp(prefix=prefix, suffix=".token", dir=token_dir)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(token)
+        except BaseException:
+            Path(path).unlink(missing_ok=True)
+            raise
+        return Path(path)
 
     async def _delete_token_file(self) -> None:
         if self._token_file is None:
@@ -811,6 +823,15 @@ def get_server_cloudflared_supervisor(server_id: str) -> CloudflaredSupervisor:
     if server_id not in _server_supervisors:
         _server_supervisors[server_id] = CloudflaredSupervisor(server_id=server_id)
     return _server_supervisors[server_id]
+
+
+async def stop_server_cloudflared_supervisors() -> None:
+    results = await asyncio.gather(
+        *(sup.stop() for sup in _server_supervisors.values()), return_exceptions=True
+    )
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
 
 
 def reset_server_cloudflared_supervisors() -> None:

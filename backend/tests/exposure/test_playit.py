@@ -6,6 +6,7 @@ import asyncio
 import copy
 import gc
 import os
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1305,6 +1306,16 @@ class TestServerPlayitCommands:
     async def test_claimed_secret_handler_and_status_enum_persistence(self, tmp_path: Path) -> None:
         await seed_server("srv-enum", "Enum", tmp_path / "e", port=25565)
         secret_hex = "d08c824254113c9cccb943435abd2bcb70f54bcb45b56bc8ede3809988d1d88c"
+        # The claimed-secret handler only accepts a secret while a claim is
+        # recorded in the DB (stale captures after reset/remove are dropped).
+        async with UnitOfWork() as uow:
+            agent_repo = SQLHostAgentRepository(uow.session)
+            agent = await agent_repo.get()
+            agent.generate_claim(
+                "claim-enum-1", datetime.now(UTC) + timedelta(minutes=5)
+            )
+            await agent_repo.save(agent)
+            await uow.commit()
 
         with patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()):
             await _handle_playit_claimed_secret(secret_hex)
@@ -2379,9 +2390,15 @@ class TestPlayitRecoveryClaimAndOrphans:
         daemon_proc = _mock_subprocess(pid=9102)
         # Pre-create the singleton agent row so the concurrent status
         # persistence and secret storage updates cannot race on insert.
+        # Record the in-flight claim in the DB, mirroring GenerateClaimHandler:
+        # the claimed-secret handler drops captures with no recorded claim.
         async with UnitOfWork() as uow:
             agent_repo = SQLHostAgentRepository(uow.session)
-            await agent_repo.save(await agent_repo.get())
+            agent = await agent_repo.get()
+            agent.generate_claim(
+                "6cf8d96f0f", datetime.now(UTC) + timedelta(minutes=5)
+            )
+            await agent_repo.save(agent)
             await uow.commit()
         sup = get_playit_supervisor()
         try:
@@ -3252,3 +3269,395 @@ class TestPlayitTeardownVerificationRetries:
         assert client.delete_calls == []
         assert client.read_calls == 1
         assert sleeps == []
+
+
+class TestRemoveCredentialsWipeAll:
+    """RemoveCredentials wipes every row (incl. disabled), panel, and token files."""
+
+    async def test_wipe_all_rows_panel_supervisors_and_token_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.exposure.application import commands as exposure_commands
+        from app.modules.exposure.domain.aggregate import (
+            PanelExposure,
+            ServerExposure,
+            ServerExposureTarget,
+        )
+        from app.modules.exposure.domain.value_objects import (
+            DesiredState,
+            ExposureMethod,
+            ExposureStatus,
+            PanelExposureMethod,
+        )
+        from app.modules.exposure.infrastructure.cloudflared import (
+            get_server_cloudflared_supervisor,
+            reset_server_cloudflared_supervisors,
+        )
+        from app.modules.exposure.infrastructure.repository import (
+            SQLPanelExposureRepository,
+        )
+
+        await _seed_claimed_agent()
+        await seed_server("srv-wipe-cf", "WipeCf", tmp_path / "wcf", port=25565, status="stopped")
+        await seed_server(
+            "srv-wipe-playit", "WipePl", tmp_path / "wpl", port=25566, status="running"
+        )
+
+        cf_exp = ServerExposure(
+            server_id="srv-wipe-cf",
+            method=ExposureMethod.CLOUDFLARE_TCP,
+            id="exp-wipe-cf",
+            desired_state=DesiredState.DISABLED,
+            targets=[
+                ServerExposureTarget(
+                    id="t-wipe-cf",
+                    exposure_id="exp-wipe-cf",
+                    local_port=25565,
+                    status=ExposureStatus.DISABLED,
+                )
+            ],
+        )
+        cf_exp.set_cloudflare_credentials("tun-wipe-cf", b"cf-ciphertext-wipe")
+        playit_exp = ServerExposure(
+            server_id="srv-wipe-playit",
+            method=ExposureMethod.PLAYIT,
+            id="exp-wipe-playit",
+            desired_state=DesiredState.ENABLED,
+            targets=[
+                ServerExposureTarget(
+                    id="t-wipe-playit",
+                    exposure_id="exp-wipe-playit",
+                    local_port=25566,
+                    status=ExposureStatus.ACTIVE,
+                    playit_tunnel_id="tun-wipe-playit",
+                    public_address="wipe.at.ply.gg:25566",
+                )
+            ],
+        )
+        panel = PanelExposure(
+            id="default",
+            method=PanelExposureMethod.CLOUDFLARE_TUNNEL,
+            desired_state=DesiredState.ENABLED,
+            status=ExposureStatus.ACTIVE,
+            public_address="panel-wipe.example.com",
+        )
+        panel.set_cloudflare_credentials("tun-panel-wipe", b"panel-cf-ciphertext")
+        panel.set_playit_tunnel("tun-panel-playit-wipe")
+        async with UnitOfWork() as uow:
+            repo = SQLServerExposureRepository(uow.session)
+            await repo.save(cf_exp)
+            await repo.save(playit_exp)
+            await SQLPanelExposureRepository(uow.session).save(panel)
+            await uow.commit()
+
+        reset_server_cloudflared_supervisors()
+        token_path = tmp_path / "srv-wipe-cf.token"
+        token_path.write_bytes(b"wipe-token-secret")
+        registry_sup = get_server_cloudflared_supervisor("srv-wipe-cf")
+        registry_sup._token_file = token_path
+
+        panel_cf_stop = AsyncMock()
+        monkeypatch.setattr(
+            exposure_commands,
+            "get_cloudflared_supervisor",
+            lambda: SimpleNamespace(stop=panel_cf_stop, is_running=True),
+        )
+        playit_sup = get_playit_supervisor()
+        playit_sup.stop = AsyncMock()  # type: ignore[method-assign]
+
+        try:
+            res = await RemoveCredentialsHandler(EventBus()).handle(
+                RemoveCredentialsCommand(force=True)
+            )
+        finally:
+            reset_server_cloudflared_supervisors()
+
+        assert res.success is True
+        playit_sup.stop.assert_awaited_once()  # type: ignore[attr-defined]
+        panel_cf_stop.assert_awaited_once()
+        assert not token_path.exists()
+
+        async with UnitOfWork() as uow:
+            agent = await SQLHostAgentRepository(uow.session).get()
+            assert agent.is_claimed is False
+            wiped_cf = await SQLServerExposureRepository(uow.session).get("srv-wipe-cf")
+            assert wiped_cf is not None
+            assert wiped_cf.cloudflare_tunnel_id is None
+            assert wiped_cf.cloudflare_token_ciphertext is None
+            assert wiped_cf.desired_state == DesiredState.DISABLED
+            wiped_playit = await SQLServerExposureRepository(uow.session).get("srv-wipe-playit")
+            assert wiped_playit is not None
+            assert wiped_playit.targets[0].playit_tunnel_id is None
+            assert wiped_playit.targets[0].public_address is None
+            wiped_panel = await SQLPanelExposureRepository(uow.session).get()
+            assert wiped_panel.cloudflare_tunnel_id is None
+            assert wiped_panel.cloudflare_token_ciphertext is None
+            assert wiped_panel.playit_tunnel_id is None
+            assert wiped_panel.desired_state == DesiredState.DISABLED
+            assert wiped_panel.status == ExposureStatus.DISABLED
+            assert wiped_panel.public_address is None
+
+
+class TestPlayitClaimRaceAndStaleCallbacks:
+    """Claimed-secret serialization, stale STOPPED suppression, secret streams."""
+
+    async def _seed_claim(self, code: str) -> None:
+        async with UnitOfWork() as uow:
+            repo = SQLHostAgentRepository(uow.session)
+            agent = await repo.get()
+            agent.generate_claim(code, datetime.now(UTC) + timedelta(minutes=5))
+            await repo.save(agent)
+            await uow.commit()
+
+    @pytest.mark.parametrize("remove_all", [False, True])
+    async def test_claimed_secret_serialized_before_reset_no_delayed_rewrite(
+        self, remove_all: bool
+    ) -> None:
+        handler = RemoveCredentialsHandler if remove_all else ResetAgentHandler
+        command = RemoveCredentialsCommand if remove_all else ResetAgentCommand
+        secret_hex = "d08c824254113c9cccb943435abd2bcb70f54bcb45b56bc8ede3809988d1d88c"
+        await self._seed_claim("claim-race-1")
+        sup = get_playit_supervisor()
+        restart_started = asyncio.Event()
+        restart_release = asyncio.Event()
+
+        async def _blocking_restart(*_args: object, **_kwargs: object) -> None:
+            restart_started.set()
+            await restart_release.wait()
+
+        sup.restart = _blocking_restart  # type: ignore[method-assign]
+        claim_task = asyncio.create_task(
+            _handle_playit_claimed_secret(secret_hex, expected_code="claim-race-1")
+        )
+        await asyncio.wait_for(restart_started.wait(), timeout=2.0)
+        async with UnitOfWork() as uow:
+            stored = await SQLHostAgentRepository(uow.session).get()
+            assert stored.is_claimed is True
+
+        reset_task = asyncio.create_task(
+            handler(EventBus()).handle(command(force=True))
+        )
+        await asyncio.sleep(0.1)
+        assert not reset_task.done()
+        restart_release.set()
+        await asyncio.wait_for(claim_task, timeout=2.0)
+        await asyncio.wait_for(reset_task, timeout=2.0)
+
+        async with UnitOfWork() as uow:
+            agent = await SQLHostAgentRepository(uow.session).get()
+            assert agent.is_claimed is False
+            assert agent.claim_code is None
+
+    @pytest.mark.parametrize("remove_all", [False, True])
+    async def test_claimed_secret_after_reset_is_dropped(
+        self, remove_all: bool
+    ) -> None:
+        handler = RemoveCredentialsHandler if remove_all else ResetAgentHandler
+        command = RemoveCredentialsCommand if remove_all else ResetAgentCommand
+        secret_hex = "d08c824254113c9cccb943435abd2bcb70f54bcb45b56bc8ede3809988d1d88c"
+        await self._seed_claim("claim-old-1")
+        sup = get_playit_supervisor()
+        sup.restart = AsyncMock()  # type: ignore[method-assign]
+
+        await _handle_playit_claimed_secret(secret_hex, expected_code="claim-other")
+        sup.restart.assert_not_awaited()  # type: ignore[attr-defined]
+        async with UnitOfWork() as uow:
+            agent = await SQLHostAgentRepository(uow.session).get()
+            assert agent.is_claimed is False
+            assert agent.claim_code == "claim-old-1"
+
+        await handler(EventBus()).handle(command(force=True))
+        await _handle_playit_claimed_secret(secret_hex, expected_code="claim-old-1")
+        await _handle_playit_claimed_secret(secret_hex)
+        sup.restart.assert_not_awaited()  # type: ignore[attr-defined]
+        async with UnitOfWork() as uow:
+            agent = await SQLHostAgentRepository(uow.session).get()
+            assert agent.is_claimed is False
+            assert agent.claim_code is None
+
+    async def test_stale_stopped_callback_dropped_after_restart_generation(
+        self, tmp_path: Path
+    ) -> None:
+        seen: list[ExposureStatus] = []
+
+        async def _on_status(status: ExposureStatus) -> None:
+            seen.append(status)
+
+        sup = PlayitAgentSupervisor(run_dir=tmp_path / "stale-gen", health_interval=0.1)
+        sup._on_status = _on_status
+        sup._status = ExposureStatus.ACTIVE
+        try:
+            sup._set_status(ExposureStatus.STOPPED)
+            sup._run_generation += 1
+            sup._set_status(ExposureStatus.ACTIVE)
+            for _ in range(100):
+                if seen:
+                    break
+                await asyncio.sleep(0.01)
+            assert seen == [ExposureStatus.ACTIVE]
+        finally:
+            await sup.stop()
+
+    async def test_bare_hex_secret_only_accepted_from_stdout(self, tmp_path: Path) -> None:
+        captured: list[str] = []
+
+        async def _on_secret(secret: str) -> None:
+            captured.append(secret)
+
+        sup = PlayitAgentSupervisor(run_dir=tmp_path / "streams", health_interval=0.1)
+        sup._on_secret = _on_secret
+        bare_hex = "a" * 64
+        await sup._process_output_line(f"{bare_hex}\n", "stderr")
+        for noise in ("https://example.org/path/to/agent", "/var/lib/onx/agent/logs",
+                      "2026-12-13T15:15:15.999Z"):
+            await sup._process_output_line(noise, "stderr")
+        await sup._process_output_line(f"agent registered {'b' * 64}\n", "stderr")
+        await sup._process_output_line(f"noise {'c' * 64} tail\n", "stdout")
+        await asyncio.sleep(0.05)
+        assert captured == []
+
+        await sup._process_output_line(f"{bare_hex}\n", "stdout")
+        for _ in range(100):
+            if captured:
+                break
+            await asyncio.sleep(0.01)
+        assert captured == [bare_hex]
+
+
+class TestDelayedPlayitSupersession:
+    async def test_disable_before_release_compensates_created_tunnel(
+        self, tmp_path: Path
+    ) -> None:
+        from app.modules.exposure.domain.value_objects import DesiredState as _DesiredState
+
+        await _seed_claimed_agent()
+        await seed_server(
+            "srv-delay-playit", "DelayPlayit", tmp_path / "dp", port=25565, status="running"
+        )
+        bus = EventBus()
+        sup = get_playit_supervisor()
+        sup.start = AsyncMock()  # type: ignore[method-assign]
+        sup.stop = AsyncMock()  # type: ignore[method-assign]
+
+        created: list[PlayitTunnelDto] = []
+        deleted: list[str] = []
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def _create_blocked(
+            *,
+            secret: str,
+            name: str,
+            local_ip: str,
+            local_port: int,
+            port_type: str,
+            **_extra: object,
+        ) -> PlayitTunnelDto:
+            _ = secret
+            started.set()
+            await release.wait()
+            dto = PlayitTunnelDto(
+                id="tun-delayed-playit",
+                name=name,
+                display_address="delayed.at.ply.gg:25565",
+                port_type=port_type,
+                local_ip=local_ip,
+                local_port=local_port,
+            )
+            created.append(dto)
+            return dto
+
+        async def _delete_fake(_secret: str, tunnel_id: str) -> bool:
+            deleted.append(tunnel_id)
+            created[:] = [t for t in created if t.id != tunnel_id]
+            return True
+
+        with (
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.get_rundata",
+                AsyncMock(
+                    side_effect=lambda _s: PlayitRundataDto("a", "s", "r", list(created))
+                ),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.create_tunnel",
+                AsyncMock(side_effect=_create_blocked),
+            ),
+            patch(
+                "app.modules.exposure.infrastructure.playit_api.PlayitApiClient.delete_tunnel",
+                AsyncMock(side_effect=_delete_fake),
+            ),
+        ):
+            await EnableServerExposureHandler(bus).handle(
+                EnableServerExposureCommand(server_id="srv-delay-playit")
+            )
+            assert started.is_set() and not release.is_set()
+            dis = await DisableServerExposureHandler(bus).handle(
+                DisableServerExposureCommand(server_id="srv-delay-playit")
+            )
+            assert dis.data["desired_state"] == "DISABLED"
+            release.set()
+            for _ in range(200):
+                if deleted:
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.1)
+
+        assert deleted == ["tun-delayed-playit"]
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-delay-playit")
+            assert exp is not None
+            assert exp.desired_state == _DesiredState.DISABLED
+            assert exp.targets[0].status == ExposureStatus.DISABLED
+            assert exp.targets[0].playit_tunnel_id is None
+
+    async def test_stop_during_crash_backoff_does_not_deadlock_or_respawn(
+        self, tmp_path: Path
+    ) -> None:
+        sup = PlayitAgentSupervisor(
+            run_dir=tmp_path / "stop-backoff",
+            health_interval=0.02,
+            backoff_base=5.0,
+        )
+        sup._secret_file = tmp_path / "stop-backoff" / "agent.secret"
+        sup._status = ExposureStatus.ACTIVE
+        spawn_calls = 0
+
+        async def _fake_spawn() -> bool:
+            nonlocal spawn_calls
+            spawn_calls += 1
+            return True
+
+        sup._spawn_child = _fake_spawn  # type: ignore[method-assign]
+        sup._stop_event.clear()
+        sup._monitor_task = asyncio.create_task(sup._monitor_loop())
+        try:
+            for _ in range(100):
+                if sup._restart_count >= 1:
+                    break
+                await asyncio.sleep(0.01)
+            assert sup._restart_count == 1
+            await asyncio.wait_for(sup.stop(), timeout=2.0)
+        finally:
+            sup._stop_event.set()
+            if sup._monitor_task is not None and not sup._monitor_task.done():
+                sup._monitor_task.cancel()
+                await asyncio.gather(sup._monitor_task, return_exceptions=True)
+
+        assert sup._stop_event.is_set() is True
+        assert spawn_calls == 0
+
+    async def test_start_playit_supervisor_shared_skips_wiped_secret(self) -> None:
+        await _seed_claimed_agent()
+        async with UnitOfWork() as uow:
+            old_ctext = (await SQLHostAgentRepository(uow.session).get()).secret_ciphertext
+        assert old_ctext is not None
+
+        await ResetAgentHandler(EventBus()).handle(ResetAgentCommand(force=True))
+        sup = get_playit_supervisor()
+        sup.start = AsyncMock()  # type: ignore[method-assign]
+
+        await _start_playit_supervisor_shared(
+            b"stale-secret",
+            expected_ciphertext=old_ctext,
+        )
+        sup.start.assert_not_awaited()  # type: ignore[attr-defined]

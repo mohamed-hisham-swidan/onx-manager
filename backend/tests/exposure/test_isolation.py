@@ -59,6 +59,14 @@ def _no_playit_supervisor_stop(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         exposure_commands, "_stop_playit_supervisor_if_idle", AsyncMock(return_value=None)
     )
+    # Hermetic live-branches probe: tests stubbing _snapshot must never shell
+    # out to a real docker CLI. The real _branches_stopped logic is exercised
+    # separately via fake runners in TestBranchesStoppedProbe.
+    monkeypatch.setattr(
+        isolation_mod,
+        "_default_reconcile_docker_runner",
+        AsyncMock(return_value=(0, "")),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1184,3 +1192,79 @@ class TestRoutesDetachedCloudflare:
             await uow.commit()
 
         assert await routes_detached(SERVER_ID) is False
+
+
+class TestBranchesStoppedProbe:
+    """Real _branches_stopped logic via a fake docker runner (no CLI)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("runner_result", "expected"),
+        [
+            ((0, ""), True),
+            ((0, "  \n"), True),
+            ((0, "abc123container\n"), False),
+            ((1, ""), False),
+        ],
+        ids=["empty-ok", "blank-ok", "live-container", "inspect-rc"],
+    )
+    async def test_branches_stopped_interprets_runner_output(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        runner_result: tuple[int, str],
+        expected: bool,
+    ) -> None:
+        seen: list[list[str]] = []
+
+        async def _runner(args: list[str]) -> tuple[int, str]:
+            seen.append(list(args))
+            return runner_result
+
+        monkeypatch.setattr(isolation_mod, "_default_reconcile_docker_runner", _runner)
+        assert await isolation_mod._branches_stopped("srv-verify") is expected
+        assert seen == [[
+            "ps", "--quiet", "--filter", "label=com.onx-manager.role=branch-runtime",
+            "--filter", "label=com.onx-manager.server_id=srv-verify",
+        ]]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "exc", [OSError("no docker"), TimeoutError("timed out")], ids=["oserror", "timeout"]
+    )
+    async def test_branches_stopped_runner_failures_fail_closed(
+        self, monkeypatch: pytest.MonkeyPatch, exc: BaseException
+    ) -> None:
+        async def _runner(_args: list[str]) -> tuple[int, str]:
+            raise exc
+
+        monkeypatch.setattr(isolation_mod, "_default_reconcile_docker_runner", _runner)
+        assert await isolation_mod._branches_stopped("srv-verify") is False
+
+    @pytest.mark.asyncio
+    async def test_stopped_rejected_when_live_docker_branch_exists_despite_rows(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gets: list[Any] = []
+        fake_provider = _FakeProvider(ServerRuntimeStatus.STOPPED)
+        monkeypatch.setattr(
+            isolation_mod,
+            "provider_factory",
+            SimpleNamespace(get=lambda p: gets.append(p) or fake_provider),
+        )
+        monkeypatch.setattr(
+            isolation_mod,
+            "_snapshot",
+            AsyncMock(
+                return_value=(
+                    _stopped_server(ServerStatus.STOPPED, external_id="ctr-1"),
+                    [],
+                )
+            ),
+        )
+
+        async def _runner(_args: list[str]) -> tuple[int, str]:
+            return (0, "livebranchcontainer\n")
+
+        monkeypatch.setattr(isolation_mod, "_default_reconcile_docker_runner", _runner)
+        assert await isolation_mod._stopped("srv-verify") is False
+        assert gets == []

@@ -5981,3 +5981,186 @@ def test_cv24_vanilla_clears_lec_and_resolve_branch_lockfile_fails_closed(
     LockfileService(layout).write("srv1", current_lf)
     assert resolve_branch_lockfile("srv1", srv_root, "feature-missing", layout=layout) is None
     assert resolve_branch_lockfile("srv1", srv_root, "main", layout=layout) is not None
+
+
+class TestBranchResumeLeaseAndStartingVisibility:
+    """Resume must hold the lifecycle lease with status=starting at docker start."""
+
+    @POSIX_ONLY
+    @pytest.mark.asyncio
+    async def test_emergency_during_create_prevents_boot_and_reconcile(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        from app.core.exceptions import InfrastructureError
+        from app.modules.exposure.application import commands
+        from app.modules.versioning.infrastructure.branch_runtime_service import (
+            interrupt_branch_start,
+        )
+
+        helpers = TestBranchRuntimeEngineAndLifecycle
+        layout, server_root, lockfile = await helpers._setup_runtime_env(tmp_path, monkeypatch)
+        reconcile = AsyncMock()
+        monkeypatch.setattr(commands, "reconcile_pending_exposure_on_start", reconcile)
+        base_runner = helpers._make_docker_runner()
+        operations = []
+
+        async def runner(args: list[str]) -> tuple[int, str]:
+            operations.append(args[0])
+            result = await base_runner(args)
+            if args[0] == "create":
+                interrupt_branch_start("srv-1")
+            return result
+
+        p1, p2 = _big_headroom()
+        with p1, p2:
+            svc = BranchRuntimeService(
+                layout,
+                session_factory=database.session_factory,
+                engine=database._engine,
+                docker_runner=runner,
+            )
+            request = BranchStartRequest(
+                server_id="srv-1",
+                server_root=server_root,
+                branch_name="dev",
+                server_mode="advanced",
+                server_provider="docker",
+                lockfile=lockfile,
+                max_concurrent_branch_runs=3,
+            )
+            with pytest.raises(InfrastructureError, match="interrupted"):
+                await svc.start_branch_runtime(request)
+        assert "create" in operations and "rm" in operations and "start" not in operations
+        reconcile.assert_not_awaited()
+
+    @POSIX_ONLY
+    @pytest.mark.asyncio
+    async def test_resume_holds_lease_and_records_starting_before_docker_start(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.server.infrastructure.models import ServerLifecycleLeaseModel
+
+        helpers = TestBranchRuntimeEngineAndLifecycle
+        layout, server_root, lockfile = await helpers._setup_runtime_env(tmp_path, monkeypatch)
+        captured: dict[str, Any] = {}
+        base_runner = helpers._make_docker_runner()
+
+        async def runner(args: list[str]) -> tuple[int, str]:
+            if args and args[0] == "start":
+                async with database.session_factory() as session:
+                    rows = (
+                        await session.execute(select(ServerRuntimeModel))
+                    ).scalars().all()
+                    captured["statuses"] = [row.status for row in rows]
+                    lease = (
+                        await session.execute(
+                            select(ServerLifecycleLeaseModel).where(
+                                ServerLifecycleLeaseModel.server_id == "srv-1"
+                            )
+                        )
+                    ).scalars().first()
+                    captured["holder"] = lease.holder if lease is not None else None
+            return await base_runner(args)
+
+        p1, p2 = _big_headroom()
+        with p1, p2:
+            svc = BranchRuntimeService(
+                layout,
+                session_factory=database.session_factory,
+                engine=database._engine,
+                docker_runner=runner,
+            )
+            request = BranchStartRequest(
+                server_id="srv-1",
+                server_root=server_root,
+                branch_name="dev",
+                server_mode="advanced",
+                server_provider="docker",
+                lockfile=lockfile,
+                max_concurrent_branch_runs=3,
+            )
+            first = await svc.start_branch_runtime(request)
+            await svc.stop_branch_runtime(
+                "srv-1", server_root, "dev", runtime_id=first.runtime_id
+            )
+            captured.clear()
+
+            second = await svc.start_branch_runtime(request)
+
+            assert second.runtime_id == first.runtime_id
+            assert captured["statuses"] == ["starting"]
+            assert captured["holder"] == "branch-start"
+
+    @POSIX_ONLY
+    @pytest.mark.asyncio
+    async def test_resume_start_failure_reverts_starting_and_unlocks_on_stop_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.core.exceptions import InfrastructureError
+        from app.modules.versioning.infrastructure.branch_runtime_service import (
+            interrupt_branch_start,
+        )
+
+        helpers = TestBranchRuntimeEngineAndLifecycle
+        layout, server_root, lockfile = await helpers._setup_runtime_env(tmp_path, monkeypatch)
+        base_runner = helpers._make_docker_runner()
+        mode = {"value": "normal"}
+
+        async def runner(args: list[str]) -> tuple[int, str]:
+            if mode["value"] == "fail_start" and args and args[0] == "start":
+                return (1, "daemon start failed")
+            if mode["value"] == "interrupt_stop_error" and args and args[0] == "start":
+                result = await base_runner(args)
+                interrupt_branch_start("srv-1")
+                return result
+            if mode["value"] == "interrupt_stop_error" and args and args[0] == "stop":
+                raise RuntimeError("docker stop transport error")
+            return await base_runner(args)
+
+        p1, p2 = _big_headroom()
+        with p1, p2:
+            svc = BranchRuntimeService(
+                layout,
+                session_factory=database.session_factory,
+                engine=database._engine,
+                docker_runner=runner,
+            )
+            request = BranchStartRequest(
+                server_id="srv-1",
+                server_root=server_root,
+                branch_name="dev",
+                server_mode="advanced",
+                server_provider="docker",
+                lockfile=lockfile,
+                max_concurrent_branch_runs=3,
+            )
+            first = await svc.start_branch_runtime(request)
+            await svc.stop_branch_runtime(
+                "srv-1", server_root, "dev", runtime_id=first.runtime_id
+            )
+
+            # 1. Clean docker start failure must revert status back to "stopped".
+            mode["value"] = "fail_start"
+            with pytest.raises(RuntimeError, match="docker start failed"):
+                await svc.start_branch_runtime(request)
+
+            async with database.session_factory() as session:
+                rt = await session.get(ServerRuntimeModel, first.runtime_id)
+                assert rt is not None
+                assert rt.status == "stopped"
+
+            # 2. Emergency interrupt with docker stop raising must still unlock
+            # worktree and keep status="starting" (fail-closed) since stop was unconfirmed.
+            mode["value"] = "interrupt_stop_error"
+            with pytest.raises(InfrastructureError, match="interrupted"):
+                await svc.start_branch_runtime(request)
+
+            async with database.session_factory() as session:
+                rt = await session.get(ServerRuntimeModel, first.runtime_id)
+                assert rt is not None
+                assert rt.status == "starting"
+            branch_info = svc.branch_service.get_branch("srv-1", server_root, "dev")
+            assert branch_info is not None
+            assert branch_info.worktree_locked is False

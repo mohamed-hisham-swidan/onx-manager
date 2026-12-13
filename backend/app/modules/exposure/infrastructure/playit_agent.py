@@ -58,9 +58,8 @@ _SECRET_PATTERNS = (
     re.compile(r"secret_key:\s*([a-zA-Z0-9_\-\.\:\=]+)", re.IGNORECASE),
     re.compile(r'secret_key\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE),
     re.compile(r'secret_key\s*[:=]\s*([a-zA-Z0-9_\-\.\:\=]{10,})', re.IGNORECASE),
-    re.compile(r"^([0-9a-fA-F]{64})$"),
-    re.compile(r"^([A-Za-z0-9_\-\.:=\/+]{20,})$"),
 )
+_STDOUT_SECRET_PATTERNS = (*_SECRET_PATTERNS, re.compile(r"^([0-9a-fA-F]{64})$"))
 
 
 class PlayitClaimGenerationError(MCSError):
@@ -274,6 +273,8 @@ class PlayitAgentSupervisor:
         self._starting_since: float | None = None
 
         self._lifecycle_lock = asyncio.Lock()
+        self._callback_lock = asyncio.Lock()
+        self._run_generation = 0
         self._current_secret_bytes: bytes | None = None
         self._process: asyncio.subprocess.Process | None = None
         self._external_pid: int | None = None
@@ -542,6 +543,7 @@ class PlayitAgentSupervisor:
                 self._set_status(ExposureStatus.ERROR)
                 raise
 
+            self._run_generation += 1
             self._stop_event.clear()
             self._restart_count = 0
             self._healthy_probe_streak = 0
@@ -793,7 +795,8 @@ class PlayitAgentSupervisor:
 
         # Match secret from claim exchange (unauthenticated claim mode)
         if not self._secret_file:
-            for pattern in _SECRET_PATTERNS:
+            patterns = _STDOUT_SECRET_PATTERNS if stream_name == "stdout" else _SECRET_PATTERNS
+            for pattern in patterns:
                 sec_match = pattern.search(line)
                 if sec_match:
                     captured_secret = sec_match.group(1).strip()
@@ -1000,10 +1003,15 @@ class PlayitAgentSupervisor:
             logger.info("Playit status changed: %s -> %s", self._status, new_status)
             self._status = new_status
             if self._on_status is not None:
-                try:
-                    self._spawn_background_task(self._on_status(new_status))
-                except Exception as exc:
-                    logger.warning("Failed to dispatch on_status callback: %s", exc)
+                callback = self._on_status
+                generation = self._run_generation
+
+                async def dispatch() -> None:
+                    async with self._callback_lock:
+                        if generation == self._run_generation:
+                            await callback(new_status)
+
+                self._spawn_background_task(dispatch())
 
 
 _GLOBAL_PLAYIT_SUPERVISOR: PlayitAgentSupervisor | None = None

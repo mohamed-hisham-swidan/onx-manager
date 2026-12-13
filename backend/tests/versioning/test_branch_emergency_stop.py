@@ -252,3 +252,142 @@ async def test_graceful_stop_still_uses_name_and_timeout(
     assert ["stop", "-t", "30", CONTAINER_NAME] in calls
     assert all("{{.Name}}" not in call for call in calls)
     teardown.assert_awaited_once_with(SERVER_ID, BRANCH)
+
+
+class _FakeLeaseManager:
+    def __init__(self) -> None:
+        self.token = object()
+        self.acquired: list[tuple[str, Any]] = []
+        self.asserted: list[Any] = []
+        self.released: list[Any] = []
+
+    @asynccontextmanager
+    async def acquire(self, server_id: str, holder: Any = None):  # type: ignore[no-untyped-def]
+        self.acquired.append((server_id, holder))
+        try:
+            yield self.token
+        finally:
+            self.released.append(self.token)
+
+    async def assert_current(self, token: Any) -> None:
+        self.asserted.append(token)
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_emergency_stop_during_fresh_start_resolves_container_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+    fresh_cid = "b" * 64
+    inspected_json = json.dumps([{"State": {"ExitCode": 0, "OOMKilled": False}}])
+    behavior = {
+        "{{.Id}}": (0, f"{fresh_cid}\n"),
+        "{{.Name}}": (0, f"/{CONTAINER_NAME}\n"),
+        "{{.State.Running}}": (0, "false\n"),
+        "stop -t 0": (0, ""),
+        f"inspect {fresh_cid}": (0, inspected_json),
+    }
+    runner = _recording_runner(calls, behavior)
+    runtime = _runtime(container_id=None)
+    runtime.status = "starting"
+    service, _session, teardown = _service(tmp_path, runtime, runner, monkeypatch)
+
+    result = await service.stop_branch_runtime(
+        SERVER_ID, tmp_path, BRANCH, runtime_id=RUNTIME_ID, emergency=True
+    )
+
+    assert result.runtime_id == RUNTIME_ID
+    assert calls[0] == ["inspect", "-f", "{{.Id}}", CONTAINER_NAME]
+    assert calls[1] == ["inspect", "-f", "{{.Name}}", fresh_cid]
+    assert ["stop", "-t", "0", fresh_cid] in calls
+    assert runtime.status == "stopped"
+    teardown.assert_awaited_once_with(SERVER_ID, BRANCH)
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_emergency_stop_starting_without_live_container_still_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+    runner = _recording_runner(calls, {"{{.Id}}": (1, "No such object")})
+    runtime = _runtime(container_id=None)
+    runtime.status = "starting"
+    service, _session, teardown = _service(tmp_path, runtime, runner, monkeypatch)
+
+    with pytest.raises(InfrastructureError, match="Branch runtime identity is not confirmed"):
+        await service.stop_branch_runtime(
+            SERVER_ID, tmp_path, BRANCH, runtime_id=RUNTIME_ID, emergency=True
+        )
+    assert calls == [["inspect", "-f", "{{.Id}}", CONTAINER_NAME]]
+    teardown.assert_not_awaited()
+    assert runtime.status == "starting"
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_leased_start_holds_lease_and_cleans_up_on_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _FakeLeaseManager()
+    monkeypatch.setattr(brs_mod, "get_lifecycle_lease_manager", lambda: manager)
+    inside: list[bool] = []
+
+    class _Svc:
+        @brs_mod._leased_start  # type: ignore[attr-defined]
+        async def op(self, request: Any) -> str:
+            inside.append(request.server_id in brs_mod._branch_starts)
+            return "ok"
+
+    assert await _Svc().op(SimpleNamespace(server_id=SERVER_ID)) == "ok"
+    assert manager.acquired == [(SERVER_ID, "branch-start")]
+    assert manager.asserted == [manager.token]
+    assert manager.released == [manager.token]
+    assert inside == [True]
+    assert SERVER_ID not in brs_mod._branch_starts
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_leased_start_interrupt_releases_lease_without_assert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _FakeLeaseManager()
+    monkeypatch.setattr(brs_mod, "get_lifecycle_lease_manager", lambda: manager)
+
+    class _Svc:
+        @brs_mod._leased_start  # type: ignore[attr-defined]
+        async def op(self, request: Any) -> str:
+            brs_mod.interrupt_branch_start(request.server_id)
+            brs_mod._check_branch_start(request.server_id)
+            return "never"
+
+    with pytest.raises(InfrastructureError, match="interrupted by emergency isolation"):
+        await _Svc().op(SimpleNamespace(server_id=SERVER_ID))
+    assert manager.acquired == [(SERVER_ID, "branch-start")]
+    assert manager.asserted == []
+    assert manager.released == [manager.token]
+    assert SERVER_ID not in brs_mod._branch_starts
+
+
+@POSIX_ONLY
+@pytest.mark.asyncio
+async def test_record_starting_persists_starting_and_container_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = _runtime(container_id=None)
+    runtime.status = "stopped"
+    service, session, _teardown = _service(
+        tmp_path, runtime, _recording_runner([], {}), monkeypatch
+    )
+    await service._record_starting(SERVER_ID, RUNTIME_ID, "c" * 64)
+    assert runtime.status == "starting"
+    assert runtime.container_id == "c" * 64
+    assert session.committed is True
+
+    runtime.status = "stopped"
+    runtime.container_id = None
+    with pytest.raises(InfrastructureError, match="no longer exists"):
+        await service._record_starting("srv-other", RUNTIME_ID, "d" * 64)
+    assert runtime.status == "stopped"

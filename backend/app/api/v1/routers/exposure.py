@@ -676,6 +676,7 @@ async def register_server_port(
 async def delete_server_port(
     server_id: str,
     port_id: str,
+    branch: str | None = Query(default=None),
     command_bus: CommandBus = Depends(get_command_bus),  # noqa: B008
     current_user: dict = Depends(require_exposure_grant("server.{id}.exposure")),  # noqa: B008
 ) -> None:
@@ -683,6 +684,7 @@ async def delete_server_port(
         DeleteServerPortCommand(
             server_id=server_id,
             port_id=port_id,
+            branch_name=branch,
             actor_id=current_user.get("user_id", ""),
         )
     )

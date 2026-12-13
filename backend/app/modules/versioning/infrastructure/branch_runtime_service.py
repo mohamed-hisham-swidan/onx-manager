@@ -15,6 +15,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,7 @@ from app.modules.monitoring.infrastructure.rcon_client import (
     AsyncRCONClient,
     RCONDeliveryUnknownError,
 )
+from app.modules.server.application.lifecycle_lock import get_lifecycle_lease_manager
 from app.modules.server.application.services.jar_service import generate_rcon_password
 from app.modules.server.infrastructure.models import ServerModel
 from app.modules.server.infrastructure.providers.docker import (
@@ -1305,6 +1307,40 @@ class _ServerSaveOffStore:
         return None
 
 
+_branch_starts: dict[str, asyncio.Event] = {}
+
+
+def interrupt_branch_start(server_id: str) -> None:
+    if pending := _branch_starts.get(server_id):
+        pending.set()
+
+
+def _check_branch_start(server_id: str) -> None:
+    if (pending := _branch_starts.get(server_id)) and pending.is_set():
+        raise InfrastructureError("Branch start interrupted by emergency isolation")
+
+
+def _leased_start(operation):
+    @wraps(operation)
+    async def run(self, request, **kwargs):
+        manager = get_lifecycle_lease_manager()
+        sid = request.server_id
+        async with manager.acquire(sid, holder="branch-start") as lease:
+            previous = _branch_starts.get(sid)
+            if previous is None:
+                _branch_starts[sid] = asyncio.Event()
+            try:
+                _check_branch_start(sid)
+                result = await operation(self, request=request, **kwargs)
+                await manager.assert_current(lease)
+                return result
+            finally:
+                if previous is None:
+                    _branch_starts.pop(sid, None)
+
+    return run
+
+
 class BranchRuntimeService:
     def __init__(
         self,
@@ -1602,6 +1638,19 @@ class BranchRuntimeService:
                 with contextlib.suppress(Exception):
                     await self.docker_runner(["rm", "-f", converter_name])
 
+    async def _record_starting(self, server_id: str, runtime_id: str, cid: str) -> None:
+        if self.session_factory is not None:
+            async with self.session_factory() as session:
+                runtime = await session.get(ServerRuntimeModel, runtime_id)
+                if runtime is None or runtime.server_id != server_id:
+                    raise InfrastructureError("Branch runtime no longer exists")
+                runtime.status = "starting"
+                if cid:
+                    runtime.container_id = cid
+                await session.commit()
+        _check_branch_start(server_id)
+
+    @_leased_start
     async def start_branch_runtime(self, request: BranchStartRequest) -> BranchStartResult:
         if os.name != "posix":
             raise ServerModeVersioningDisabledError()
@@ -2001,7 +2050,9 @@ class BranchRuntimeService:
                 raise RuntimeError(f"docker create failed: {out}")
             container_id = str(out).strip()
 
+            await self._record_starting(request.server_id, runtime_id, container_id)
             rc, out = await self.docker_runner(["start", container_name])
+            _check_branch_start(request.server_id)
             if rc != 0:
                 raise RuntimeError(f"docker start failed: {out}")
 
@@ -2031,6 +2082,7 @@ class BranchRuntimeService:
                 rcon_password,
             )
 
+            _check_branch_start(request.server_id)
             with contextlib.suppress(Exception):
                 from app.modules.exposure.application.commands import (
                     reconcile_pending_exposure_on_start,
@@ -2103,6 +2155,7 @@ class BranchRuntimeService:
                         await session.commit()
             raise
 
+    @_leased_start
     async def _resume_stopped_runtime(
         self,
         *,
@@ -2363,10 +2416,18 @@ class BranchRuntimeService:
             # Start existing container; if absent in Docker or specs/ports changed,
             # cleanly remove the stale container and recreate with updated config.
             container_id = str(getattr(runtime, "container_id", None) or "").strip()
+            recorded_starting = False
+            started_container = False
             rc = 1
             out = ""
             if not needs_recreate:
+                recorded_starting = True
+                await self._record_starting(request.server_id, runtime_id, container_id)
+                started_container = True
                 rc, out = await self.docker_runner(["start", container_name])
+                if rc != 0:
+                    started_container = False
+                _check_branch_start(request.server_id)
                 if rc != 0 and (
                     "port is already allocated" in out.lower()
                     or "address already in use" in out.lower()
@@ -2458,7 +2519,13 @@ class BranchRuntimeService:
                 if rc_c != 0:
                     raise RuntimeError(f"docker create failed: {out_c}")
                 container_id = str(out_c).strip()
+                recorded_starting = True
+                await self._record_starting(request.server_id, runtime_id, container_id)
+                started_container = True
                 rc_s, out_s = await self.docker_runner(["start", container_name])
+                if rc_s != 0:
+                    started_container = False
+                _check_branch_start(request.server_id)
                 if rc_s != 0:
                     raise RuntimeError(f"docker start failed: {out_s}")
 
@@ -2496,6 +2563,7 @@ class BranchRuntimeService:
                 rcon_password,
             )
 
+            _check_branch_start(request.server_id)
             with contextlib.suppress(Exception):
                 from app.modules.exposure.application.commands import (
                     reconcile_pending_exposure_on_start,
@@ -2521,6 +2589,22 @@ class BranchRuntimeService:
                 uncommitted_changes_warning=uncommitted_changes_warning,
             )
         except BaseException:
+            stopped_ok = not started_container
+            if (pending := _branch_starts.get(request.server_id)) and pending.is_set():
+                try:
+                    rc_stop, _ = await self.docker_runner(["stop", "-t", "0", container_name])
+                    if started_container:
+                        stopped_ok = rc_stop == 0
+                except Exception:
+                    if started_container:
+                        stopped_ok = False
+            if recorded_starting and stopped_ok and self.session_factory is not None:
+                with contextlib.suppress(Exception):
+                    async with self.session_factory() as session:
+                        rt = await session.get(ServerRuntimeModel, runtime_id)
+                        if rt is not None and rt.status == "starting":
+                            rt.status = "stopped"
+                            await session.commit()
             if locked:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(
@@ -2591,7 +2675,15 @@ class BranchRuntimeService:
         container_name = build_branch_container_name(server_id, branch_name, rid)
         if emergency:
             # Pin the exact container, not the shortened name, before destructive work.
+            interrupt_branch_start(server_id)
             cid = runtime.container_id
+            if not cid and runtime.status == "starting":
+                async with asyncio.timeout(10):
+                    rc, identity = await self.docker_runner(
+                        ["inspect", "-f", "{{.Id}}", container_name]
+                    )
+                if not rc:
+                    cid = identity.strip()
             if not cid or not re.fullmatch(r"[0-9a-f]{64}", cid):
                 raise InfrastructureError("Branch runtime identity is not confirmed")
             async with asyncio.timeout(20):

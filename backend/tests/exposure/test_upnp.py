@@ -233,7 +233,9 @@ class TestAsyncUPnPService:
                 25566, "TCP", "192.168.1.22", 25565, "ONX-test", ""
             )
             native.getspecificportmapping.return_value = ("192.168.1.22", 25565, "other", True, 0)
-            assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565)
+            assert (
+                await service.delete_mapping(25566, owner="ONX-test", internal_port=25565) is False
+            )
             native.deleteportmapping.assert_not_called()
             native.getspecificportmapping.return_value = (
                 "192.168.1.22", 25565, "ONX-test", True, 0
@@ -711,3 +713,90 @@ class TestServerUPnPCommands:
 
             mock_delete.assert_awaited_once()
             assert mock_delete.await_args[0][0] == 25565
+
+
+class TestDeleteMappingNativeProbe:
+    """delete_mapping must prove absence live before reporting detached."""
+
+    def _service_with_native(self, native: object) -> AsyncUPnPService:
+        from app.modules.exposure.infrastructure.upnp import _Gateway
+
+        service = AsyncUPnPService(timeout=1)
+        # Patch discovery on the instance to return the native-backed gateway.
+        service._discover_igd = AsyncMock(return_value=_Gateway(native))  # type: ignore[attr-defined,arg-type]
+        return service
+
+    async def test_specific_none_generic_exhausted_live_gateway_returns_true(self) -> None:
+        native = MagicMock(lanaddr="192.168.1.22")
+        native.getspecificportmapping.return_value = None
+        native.getgenericportmapping.side_effect = [
+            (8000, "TCP", 8000, "192.168.1.22", "other-app", True, 0),
+            None,
+        ]
+        native.statusinfo.return_value = (True, "Connected", "")
+        service = self._service_with_native(native)
+
+        assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565) is True
+        native.deleteportmapping.assert_not_called()
+        assert [c.args[0] for c in native.getgenericportmapping.call_args_list] == [0, 1]
+        native.statusinfo.assert_called_once_with()
+
+    async def test_specific_none_generic_conflict_fails_closed(self) -> None:
+        native = MagicMock(lanaddr="192.168.1.22")
+        native.getspecificportmapping.return_value = None
+        native.getgenericportmapping.side_effect = [
+            (25566, "TCP", 25565, "192.168.1.22", "ONX-test", True, 0),
+        ]
+        native.statusinfo.return_value = (True, "Connected", "")
+        service = self._service_with_native(native)
+
+        assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565) is False
+        native.deleteportmapping.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "statusinfo", [(False, "Disconnected", ""), None, ("", "Connected", "")],
+        ids=["false", "none", "empty"],
+    )
+    async def test_specific_none_gateway_liveness_unconfirmed_fails_closed(
+        self, statusinfo: object
+    ) -> None:
+        native = MagicMock(lanaddr="192.168.1.22")
+        native.getspecificportmapping.return_value = None
+        native.getgenericportmapping.return_value = None
+        native.statusinfo.return_value = statusinfo
+        service = self._service_with_native(native)
+
+        assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565) is False
+        native.deleteportmapping.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "mapping",
+        [
+            ("192.168.1.22", 25565, "foreign-owner", True, 0),
+            ("192.168.1.22", 25599, "ONX-test", True, 0),
+            ("192.168.1.99", 25565, "ONX-test", True, 0),
+        ],
+        ids=["foreign-owner", "internal-mismatch", "lan-mismatch"],
+    )
+    async def test_foreign_or_conflicting_mapping_fails_closed(self, mapping: tuple) -> None:
+        native = MagicMock(lanaddr="192.168.1.22")
+        native.getspecificportmapping.return_value = mapping
+        service = self._service_with_native(native)
+
+        assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565) is False
+        native.deleteportmapping.assert_not_called()
+        native.getgenericportmapping.assert_not_called()
+
+    async def test_transport_failure_fails_closed(self) -> None:
+        native = MagicMock(lanaddr="192.168.1.22")
+        native.getspecificportmapping.return_value = None
+        native.getgenericportmapping.side_effect = RuntimeError("soap transport down")
+        service = self._service_with_native(native)
+
+        assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565) is False
+        native.deleteportmapping.assert_not_called()
+
+    async def test_missing_gateway_fails_closed(self) -> None:
+        service = AsyncUPnPService(timeout=1)
+        service._discover_igd = AsyncMock(return_value=None)  # type: ignore[attr-defined]
+        assert await service.delete_mapping(25566, owner="ONX-test", internal_port=25565) is False

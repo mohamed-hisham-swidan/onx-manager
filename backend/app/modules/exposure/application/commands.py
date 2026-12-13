@@ -7,6 +7,7 @@ import logging
 import re
 import uuid
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from functools import wraps
 from typing import Any
@@ -73,6 +74,7 @@ from app.modules.exposure.infrastructure.cloudflared import (
     CloudflaredSupervisor,
     get_cloudflared_supervisor,
     get_server_cloudflared_supervisor,
+    stop_server_cloudflared_supervisors,
 )
 from app.modules.exposure.infrastructure.models import ServerRegisteredPortModel
 from app.modules.exposure.infrastructure.playit_agent import (
@@ -152,15 +154,140 @@ def _is_pending_start(exposure: ServerExposure) -> bool:
     )
 
 
-_SERVER_ROUTE_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+class _RouteLock(asyncio.Lock):
+    def __init__(self):
+        super().__init__()
+        self.generations: dict[str, int] = {}
+
+    @contextlib.asynccontextmanager
+    async def suspended(self):
+        self.release()
+        try:
+            yield
+        finally:
+            await self.acquire()
 
 
-def _server_route_lock(server_id: str) -> asyncio.Lock:
+_SERVER_ROUTE_LOCKS: WeakValueDictionary[str, _RouteLock] = WeakValueDictionary()
+
+
+def _server_route_lock(server_id: str) -> _RouteLock:
     lock = _SERVER_ROUTE_LOCKS.get(server_id)
     if lock is None:
-        lock = asyncio.Lock()
+        lock = _RouteLock()
         _SERVER_ROUTE_LOCKS[server_id] = lock
     return lock
+
+
+def _panel_exposure_lock() -> _RouteLock:
+    return _server_route_lock("@panel")
+
+
+def _inventory_lock() -> _RouteLock:
+    return _server_route_lock("@playit-inventory")
+
+
+def _invalidate_route(route):
+    work = _RouteWork(route)
+    work.lock.generations[route.id] = work.generation + 1
+
+
+def _invalidate_provider_work():
+    for lock in list(_SERVER_ROUTE_LOCKS.values()):
+        for key in lock.generations:
+            lock.generations[key] += 1
+
+
+class _SupersededError(Exception):
+    pass
+
+
+class _RouteWork:
+    def __init__(self, route: ServerExposure | PanelExposure):
+        self.route = route
+        self.lock = (_server_route_lock(route.server_id) if isinstance(route, ServerExposure)
+                     else _panel_exposure_lock())
+        self.generation = self.lock.generations.setdefault(route.id, 0)
+        self.method = route.method
+        self.desired = route.desired_state
+
+    async def current(self) -> bool:
+        route = self.route
+        async with UnitOfWork() as uow:
+            if isinstance(route, ServerExposure):
+                live = await SQLServerExposureRepository(uow.session).get(
+                    route.server_id, branch_name=route.branch_name
+                )
+            else:
+                live = await SQLPanelExposureRepository(uow.session).get()
+        return (
+            live is not None and live.id == route.id and live.method == self.method
+            and live.desired_state == self.desired
+            and self.lock.generations.get(route.id, 0) == self.generation
+            and not (isinstance(live, ServerExposure) and self.desired == DesiredState.ENABLED
+                     and live.aggregate_status == ExposureStatus.PENDING_START)
+        )
+
+    def guard(self, action):
+        async def run():
+            async with self.lock:
+                if await self.current():
+                    with contextlib.suppress(_SupersededError):
+                        await action()
+        return run
+
+
+_rollback: ContextVar[list[tuple[Any, tuple[Any, ...], dict[str, Any]]] | None] = ContextVar(
+    "route_rollback", default=None
+)
+
+
+def _undo_on_supersession(callback, *args, **kwargs):
+    if (stack := _rollback.get()) is not None:
+        stack.append((callback, args, kwargs))
+
+
+@contextlib.asynccontextmanager
+async def _provider_io(route):
+    """Yield the transition lock during network I/O, never during publication."""
+    work = _RouteWork(route)
+    rollbacks: list[tuple[Any, tuple[Any, ...], dict[str, Any]]] = []
+    token = _rollback.set(rollbacks)
+    try:
+        async with work.lock.suspended():
+            yield
+    finally:
+        _rollback.reset(token)
+        if not await work.current():
+            for callback, args, kwargs in reversed(rollbacks):
+                try:
+                    await callback(*args, **kwargs)
+                except Exception:
+                    logger.warning(
+                        "Failed to roll back superseded provider resource",
+                        exc_info=True,
+                    )
+            raise _SupersededError
+
+
+@contextlib.asynccontextmanager
+async def _credential_transition():
+    async with contextlib.AsyncExitStack() as stack:
+        await stack.enter_async_context(_panel_exposure_lock())
+        for key, lock in sorted(list(_SERVER_ROUTE_LOCKS.items())):
+            if not key.startswith("@"):
+                await stack.enter_async_context(lock)
+        await stack.enter_async_context(_playit_supervisor_lock())
+        yield
+
+
+def _serialized_panel_route(handler):
+    @wraps(handler)
+    async def run(self, command):
+        async with _panel_exposure_lock():
+            return await handler(self, command)
+
+    return run
 
 
 def _serialized_server_route(handler):
@@ -207,14 +334,23 @@ def _playit_port_type_matches(route_port_type: Any, expected_protocol: Any) -> b
     return expected in tokens
 
 
-async def _start_playit_supervisor_shared(*args: Any, **kwargs: Any) -> None:
+async def _start_playit_supervisor_shared(
+    *args: Any,
+    expected_ciphertext: bytes | None = None,
+    **kwargs: Any,
+) -> None:
     async with _playit_supervisor_lock():
+        if expected_ciphertext is not None:
+            async with UnitOfWork() as fresh:
+                live = await SQLHostAgentRepository(fresh.session).get()
+                if live.secret_ciphertext != expected_ciphertext or not (
+                    await compute_desired_agent_running(fresh.session)
+                ):
+                    return
         await get_playit_supervisor().start(*args, **kwargs)
 
 
-async def _restart_playit_supervisor_shared(*args: Any, **kwargs: Any) -> None:
-    async with _playit_supervisor_lock():
-        await get_playit_supervisor().restart(*args, **kwargs)
+
 
 
 async def _stop_playit_supervisor_if_idle(*, force: bool = False) -> bool:
@@ -292,30 +428,41 @@ def _make_panel_post_commit_failure_handler(panel: PanelExposure):
     return _persist_failure
 
 
-async def _run_post_commit_guarded(actions, persist_failure) -> None:
+async def _run_post_commit_guarded(actions, persist_failure, work=None) -> None:
     try:
         for action in actions:
             await action()
+    except _SupersededError:
+        return
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         logger.exception("Post-commit exposure action failed")
-        if persist_failure is not None:
+        if persist_failure is not None and (work is None or await work.current()):
             try:
                 await persist_failure(exc)
             except Exception:
                 logger.exception("Failed to persist post-commit exposure failure")
 
 
-async def _execute_post_commit(actions, *, persist_failure=None) -> None:
-    """Run post-commit actions inline, bounded, or on a tracked background task."""
+async def _execute_post_commit(actions, *, route=None, persist_failure=None) -> None:
+    """Run provider actions under the same transition lock, even after the inline wait."""
+    work = _RouteWork(route) if route is not None else None
+    if work:
+        work.generation += 1
+        work.lock.generations[route.id] = work.generation
     actions = list(actions)
     if not actions:
         return
-    task = asyncio.create_task(_run_post_commit_guarded(actions, persist_failure))
-    done, _pending = await asyncio.wait(
-        {task}, timeout=_POST_COMMIT_INLINE_TIMEOUT_SECONDS
-    )
+
+    async def run():
+        await _run_post_commit_guarded(actions, persist_failure, work)
+
+    async with work.lock.suspended() if work else contextlib.nullcontext():
+        task = asyncio.create_task(work.guard(run)() if work else run())
+        done, _pending = await asyncio.wait(
+            {task}, timeout=_POST_COMMIT_INLINE_TIMEOUT_SECONDS
+        )
     if task in done:
         return
     _BACKGROUND_POST_COMMIT_TASKS.add(task)
@@ -549,6 +696,10 @@ async def _attempt_server_upnp_mapping(
     )
     if result.success:
         mapped_port = result.external_port or req_ext
+        _undo_on_supersession(
+            upnp.delete_mapping, mapped_port, protocol=target.protocol.value.upper(),
+            owner=_managed_target_name(target), internal_port=target.local_port,
+        )
         addr = (
             f"{subdomain_host}:{mapped_port}"
             if subdomain_host
@@ -777,7 +928,15 @@ async def _disable_server_route(
         if exposure.desired_state == DesiredState.DISABLED:
             targets = [t for t in exposure.targets if t.error_code == TEARDOWN_PENDING]
             if not targets:
-                return exposure
+                if exposure.method != ExposureMethod.CLOUDFLARE_TCP or not (
+                    get_server_cloudflared_supervisor(
+                        _exposure_supervisor_key(server_id, branch_name)
+                    ).is_running
+                ):
+                    return exposure
+                targets = exposure.targets
+                for target in targets:
+                    target.set_error(TEARDOWN_PENDING, "Managed tunnel stop is not confirmed.")
         else:
             exposure.disable()
             targets = exposure.targets
@@ -964,7 +1123,7 @@ async def _sync_server_playit_targets(
         async def _create_owned_tunnel(
             _owner=owner, _target=target, _tunnel_type=tunnel_type, _secret=secret_hex
         ):
-            return await client.create_tunnel(
+            created = await client.create_tunnel(
                 secret=_secret,
                 name=_owner,
                 local_ip="127.0.0.1",
@@ -972,6 +1131,9 @@ async def _sync_server_playit_targets(
                 port_type=_target.protocol.value,
                 tunnel_type=_tunnel_type,
             )
+            if created.id:
+                _undo_on_supersession(client.delete_tunnel, _secret, created.id)
+            return created
 
         try:
             new_t = await _create_owned_tunnel()
@@ -1112,6 +1274,9 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
 
     @_serialized_server_route
     async def handle(self, command: SetServerExposureCommand) -> CommandResult:
+        return await self._handle_locked(command)
+
+    async def _handle_locked(self, command: SetServerExposureCommand) -> CommandResult:
         server_id = ServerId(command.server_id)
         raw_method = command.method.lower()
         # Off never reconfigures a runtime or overwrites the provider retry identity.
@@ -1236,6 +1401,8 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                     id=str(uuid.uuid4().hex),
                 )
             else:
+                if exposure.method == ExposureMethod.CLOUDFLARE_TCP and method != exposure.method:
+                    exposure.clear_cloudflare_credentials()
                 exposure.set_method(method)
 
             if desired == DesiredState.ENABLED:
@@ -1318,7 +1485,8 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                         await agent_repo.save(agent_d)
                     for event in exposure.collect_events():
                         uow.add_event(event)
-                    await uow.commit()
+                    async with _inventory_lock():
+                        await uow.commit()
                     return CommandResult(
                         success=True,
                         data=_exposure_payload(exposure, branch_context=ctx_info),
@@ -1370,9 +1538,10 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                         target.mark_starting()
 
                     async def _run_server_upnp(exp_ref=exposure, ep_req=command.external_port):
-                        for target in exp_ref.targets:
-                            port = ep_req if target.service_type == ServiceType.JAVA else None
-                            await _activate_forward(exp_ref, target, port)
+                        async with _provider_io(exp_ref):
+                            for target in exp_ref.targets:
+                                port = ep_req if target.service_type == ServiceType.JAVA else None
+                                await _activate_forward(exp_ref, target, port)
                         _fold_aggregate(exp_ref)
                         async with UnitOfWork() as post_uow:
                             p_repo = SQLServerExposureRepository(post_uow.session)
@@ -1393,14 +1562,19 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                         agent.set_desired_agent_running(True)
                         await agent_repo.save(agent)
                         try:
-                            secret_bytes = _panel_encryption().decrypt(agent.secret_ciphertext)
+                            ctext = agent.secret_ciphertext
+                            secret_bytes = _panel_encryption().decrypt(ctext)
                             for target in exposure.targets:
                                 target.mark_starting()
 
                             async def _run_server_playit(
-                                s=secret_bytes, exp_ref=exposure, sid=command.server_id
+                                s=secret_bytes,
+                                exp_ref=exposure,
+                                sid=command.server_id,
+                                expected_ct=ctext,
                             ):
-                                await _sync_server_playit_targets(sid, exp_ref, s)
+                                async with _provider_io(exp_ref):
+                                    await _sync_server_playit_targets(sid, exp_ref, s)
                                 _fold_aggregate(exp_ref)
                                 async with UnitOfWork() as post_uow:
                                     p_repo = SQLServerExposureRepository(post_uow.session)
@@ -1408,6 +1582,7 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                                     await post_uow.commit()
                                 await _start_playit_supervisor_shared(
                                     s,
+                                    expected_ciphertext=expected_ct,
                                     on_status=_persist_playit_status,
                                     on_reconcile=_reconcile_playit_tunnels,
                                 )
@@ -1462,10 +1637,11 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
 
             for event in exposure.collect_events():
                 uow.add_event(event)
-            await uow.commit()
+            async with _inventory_lock():
+                await uow.commit()
 
         await _execute_post_commit(
-            post_commit,
+            post_commit, route=exposure,
             persist_failure=_make_server_post_commit_failure_handler(exposure),
         )
 
@@ -1568,7 +1744,10 @@ class SetServerExposureHandler(CommandHandler[SetServerExposureCommand]):
                     tunnel_name = f"{IDENTITY.temp_prefix_new}srv-{exposure.server_id[:8]}"
                     if exposure.branch_name != "main":
                         tunnel_name += f"-{exposure.targets[0].id}"
-                    provisioned = await _provision_named_tunnel(client, tunnel_name, ingress_rules)
+                    async with _provider_io(exposure):
+                        provisioned = await _provision_named_tunnel(
+                            client, tunnel_name, ingress_rules
+                        )
                 except CloudflareAuthError as exc:
                     for target in exposure.targets:
                         target.mark_reclaim_required(code="RECLAIM_REQUIRED", message=str(exc))
@@ -1727,7 +1906,8 @@ class EnableServerExposureHandler(CommandHandler[EnableServerExposureCommand]):
                     await agent_repo.save(agent_e)
                 for event in exposure.collect_events():
                     uow.add_event(event)
-                await uow.commit()
+                async with _inventory_lock():
+                    await uow.commit()
                 payload_e = _exposure_payload(exposure, branch_context=ctx)
                 payload_e["target"] = payload_e["targets"][-1] if payload_e["targets"] else None
                 return CommandResult(success=True, data=payload_e)
@@ -1741,8 +1921,9 @@ class EnableServerExposureHandler(CommandHandler[EnableServerExposureCommand]):
                     t.mark_starting()
 
                 async def _run_enable_upnp():
-                    for t in exposure.targets:
-                        await _activate_forward(exposure, t)
+                    async with _provider_io(exposure):
+                        for t in exposure.targets:
+                            await _activate_forward(exposure, t)
                     _fold_aggregate(exposure)
                     async with UnitOfWork() as post_uow:
                         p_repo = SQLServerExposureRepository(post_uow.session)
@@ -1755,12 +1936,14 @@ class EnableServerExposureHandler(CommandHandler[EnableServerExposureCommand]):
                     agent.set_desired_agent_running(True)
                     await agent_repo.save(agent)
                     try:
-                        secret_bytes = _panel_encryption().decrypt(agent.secret_ciphertext)
+                        ctext = agent.secret_ciphertext
+                        secret_bytes = _panel_encryption().decrypt(ctext)
                         for t in exposure.targets:
                             t.mark_starting()
 
-                        async def _run_enable_playit(s=secret_bytes):
-                            await _sync_server_playit_targets(command.server_id, exposure, s)
+                        async def _run_enable_playit(s=secret_bytes, expected_ct=ctext):
+                            async with _provider_io(exposure):
+                                await _sync_server_playit_targets(command.server_id, exposure, s)
                             _fold_aggregate(exposure)
                             async with UnitOfWork() as post_uow:
                                 p_repo = SQLServerExposureRepository(post_uow.session)
@@ -1768,6 +1951,7 @@ class EnableServerExposureHandler(CommandHandler[EnableServerExposureCommand]):
                                 await post_uow.commit()
                             await _start_playit_supervisor_shared(
                                 s,
+                                expected_ciphertext=expected_ct,
                                 on_status=_persist_playit_status,
                                 on_reconcile=_reconcile_playit_tunnels,
                             )
@@ -1822,10 +2006,11 @@ class EnableServerExposureHandler(CommandHandler[EnableServerExposureCommand]):
 
             for event in exposure.collect_events():
                 uow.add_event(event)
-            await uow.commit()
+            async with _inventory_lock():
+                await uow.commit()
 
         await _execute_post_commit(
-            post_commit,
+            post_commit, route=exposure,
             persist_failure=_make_server_post_commit_failure_handler(exposure),
         )
 
@@ -1974,18 +2159,24 @@ class CreateExposureTargetHandler(CommandHandler[CreateExposureTargetCommand]):
                     raise ValidationError("Invalid public address format")
                 target.set_public_address(val)
 
-            if (
-                exposure.desired_state == DesiredState.ENABLED
-                and exposure.method == ExposureMethod.PORT_FORWARD
-            ):
-                await _attempt_server_upnp_mapping(command.server_id, target)
-
+            pending = _is_pending_start(exposure)
+            if pending:
+                target.mark_pending_start(_pending_start_message(exposure.branch_name))
             _fold_aggregate(exposure)
             await repo.save(exposure)
             for event in exposure.collect_events():
                 uow.add_event(event)
-            await uow.commit()
+            async with _inventory_lock():
+                await uow.commit()
 
+        _invalidate_route(exposure)
+        if (not pending and exposure.desired_state == DesiredState.ENABLED
+                and exposure.method == ExposureMethod.PORT_FORWARD):
+            await _attempt_server_upnp_mapping(command.server_id, target)
+            _fold_aggregate(exposure)
+            async with UnitOfWork(self._event_bus) as uow:
+                await SQLServerExposureRepository(uow.session).save(exposure)
+                await uow.commit()
         return CommandResult(success=True, data=_target_payload(target))
 
 
@@ -2162,6 +2353,7 @@ class DeleteServerPortCommand(Command):
     server_id: str
     port_id: str
     actor_id: str = ""
+    branch_name: str | None = None
 
 
 class DeleteServerPortHandler(CommandHandler[DeleteServerPortCommand]):
@@ -2176,76 +2368,60 @@ class DeleteServerPortHandler(CommandHandler[DeleteServerPortCommand]):
             ports_repo = SQLServerRegisteredPortRepository(uow.session)
             repo: ServerExposureRepository = SQLServerExposureRepository(uow.session)
             port_model = await ports_repo.get(command.port_id)
-            exposure = await repo.get(command.server_id)
-
-            target_to_remove = None
-            if port_model is not None and port_model.server_id == command.server_id:
-                st = port_model.service_type
-                if exposure:
-                    target_to_remove = next(
-                        (t for t in exposure.targets if t.service_type.value == st), None
-                    )
+            if command.branch_name is not None:
+                selected = await repo.get(command.server_id, branch_name=command.branch_name)
+                rows = [selected] if selected else []
+            else:
+                rows = await repo.list_by_server(command.server_id)
+            registered = port_model is not None and port_model.server_id == command.server_id
+            matches = [
+                (exp, target) for exp in rows for target in exp.targets
+                if (target.service_type.value == port_model.service_type if registered
+                    else target.id == command.port_id)
+            ]
+            if not registered and not matches:
+                raise NotFoundError(
+                    f"Registered port or target {command.port_id} not found "
+                    f"on server {command.server_id}"
+                )
+            if registered:
                 port_ids = [command.port_id]
             else:
-                # Also allow deleting a companion exposure target directly by target_id
-                if exposure:
-                    target_to_remove = next(
-                        (t for t in exposure.targets if t.id == command.port_id), None
-                    )
-                if target_to_remove is None:
-                    raise NotFoundError(
-                        f"Registered port or target {command.port_id} "
-                        f"not found on server {command.server_id}"
-                    )
-                if target_to_remove.service_type == ServiceType.JAVA:
+                service = matches[0][1].service_type
+                port_ids = [p.id for p in await ports_repo.list_for_server(command.server_id)
+                            if p.service_type == service.value]
+            for exp, target in matches:
+                if target.service_type == ServiceType.JAVA:
                     raise ValidationError(
-                        "Cannot delete the primary Java game target.",
-                        field="target_id",
+                        "Cannot delete the primary Java game target.", field="target_id"
                     )
-                all_ports = await ports_repo.list_for_server(command.server_id)
-                port_ids = [
-                    p.id for p in all_ports if p.service_type == target_to_remove.service_type.value
-                ]
-
-            if exposure and target_to_remove:
-                if exposure.method == ExposureMethod.CLOUDFLARE_TCP and (
-                    exposure.desired_state == DesiredState.ENABLED
+                if (
+                    exp.method == ExposureMethod.CLOUDFLARE_TCP
+                    and exp.desired_state == DesiredState.ENABLED
                 ):
                     raise ConflictError(
                         "Turn the managed Cloudflare route off before removing a target."
                     )
-                # Always detach the remote route before discarding the target
-                # row, even when the exposure is currently disabled: a leaked
-                # tunnel must not outlive its target. Without a claimed agent
-                # secret a PlayIt detach is impossible, so proceed and let
-                # the operator sweep catch up once an agent is claimed again.
-                agent = await SQLHostAgentRepository(uow.session).get()
-                if (
-                    exposure.method == ExposureMethod.PORT_FORWARD
-                    or agent.secret_ciphertext
-                    or exposure.method == ExposureMethod.PLAYIT
-                ):
-                    try:
-                        detached = await _detach_target(exposure.method, target_to_remove, agent)
-                    except Exception:
-                        detached = False
-                    if not detached:
-                        logger.warning("Could not detach owned target %s", target_to_remove.id)
-                        if agent.secret_ciphertext or exposure.method != ExposureMethod.PLAYIT:
-                            raise ConflictError(
-                                "Provider removal is unconfirmed; retry removing this port."
-                            )
-                        logger.warning(
-                            "PlayIt detach impossible without a claimed secret for target %s; "
-                            "removing the local target anyway",
-                            target_to_remove.id,
-                        )
-                exposure.remove_target(target_to_remove.id)
-                _fold_aggregate(exposure)
-                await repo.save(exposure)
+            agent = await SQLHostAgentRepository(uow.session).get()
+
+        for exp, target in matches:
+            try:
+                detached = await _detach_target(exp.method, target, agent)
+            except Exception:
+                detached = False
+            if not detached and (agent.secret_ciphertext or exp.method != ExposureMethod.PLAYIT):
+                raise ConflictError("Provider removal is unconfirmed; retry removing this port.")
+
+        async with UnitOfWork(self._event_bus) as uow:
+            ports_repo = SQLServerRegisteredPortRepository(uow.session)
+            repo = SQLServerExposureRepository(uow.session)
+            for exp, target in matches:
+                exp.remove_target(target.id)
+                _fold_aggregate(exp)
+                await repo.save(exp)
+                _invalidate_route(exp)
             for port_id in port_ids:
                 await ports_repo.delete(port_id)
-
             await uow.commit()
 
         return CommandResult(success=True, data={"deleted": True})
@@ -2270,15 +2446,64 @@ class StopAllExposuresHandler(CommandHandler[StopAllExposuresCommand]):
         for exposure in exposures:
             if exposure.desired_state == DesiredState.ENABLED:
                 count += 1
-            async with _server_route_lock(exposure.server_id):
-                disabled = await _disable_server_route(
-                    exposure.server_id, exposure.branch_name, event_bus=self._event_bus
-                )
-            if disabled and any(t.error_code == TEARDOWN_PENDING for t in disabled.targets):
+            try:
+                async with _server_route_lock(exposure.server_id):
+                    disabled = await _disable_server_route(
+                        exposure.server_id, exposure.branch_name, event_bus=self._event_bus
+                    )
+            except Exception:
+                logger.warning("Server exposure stop unconfirmed for %s", exposure.server_id)
+                disabled = None
+            if disabled is None or any(t.error_code == TEARDOWN_PENDING for t in disabled.targets):
                 failures.append(
                     {"server_id": exposure.server_id, "branch_name": exposure.branch_name}
                 )
-        return CommandResult(success=True, data={"disabled_count": count, "pending": failures})
+        async with _panel_exposure_lock():
+            async with UnitOfWork(self._event_bus) as uow:
+                repo = SQLPanelExposureRepository(uow.session)
+                panel = await repo.get()
+                detached = await _detach_panel_provider(uow, panel)
+                panel.update(panel.method, DesiredState.DISABLED)
+                panel.set_public_address(None)
+                if detached:
+                    panel.set_status(ExposureStatus.DISABLED)
+                    panel.set_error(None)
+                    panel.clear_port_forward_details()
+                    panel.clear_playit_credentials()
+                else:
+                    panel.set_status(ExposureStatus.ERROR)
+                    panel.set_error(TEARDOWN_PENDING, "Managed panel route removal is unconfirmed.")
+                await repo.save(panel)
+                agent_repo = SQLHostAgentRepository(uow.session)
+                agent = await agent_repo.get()
+                agent.set_desired_agent_running(await compute_desired_agent_running(uow.session))
+                await agent_repo.save(agent)
+                await uow.commit()
+            _restore_loopback_panel_bind()
+            try:
+                await get_cloudflared_supervisor().stop()
+            except Exception:
+                detached = False
+                with contextlib.suppress(Exception):
+                    async with UnitOfWork(self._event_bus) as err_uow:
+                        err_repo = SQLPanelExposureRepository(err_uow.session)
+                        err_panel = await err_repo.get()
+                        err_panel.set_status(ExposureStatus.ERROR)
+                        err_panel.set_error(
+                            TEARDOWN_PENDING,
+                            "Managed panel tunnel stop is unconfirmed.",
+                        )
+                        await err_repo.save(err_panel)
+                        await err_uow.commit()
+        if not detached:
+            failures.append({"scope": "panel"})
+        try:
+            await _stop_playit_supervisor_if_idle()
+        except Exception:
+            failures.append({"scope": "playit"})
+        return CommandResult(success=True, data={
+            "disabled_count": count, "pending": failures, "panel_disabled": detached,
+        })
 
 
 async def _snapshot_agent_secret(event_bus: EventBus | None) -> str | None:
@@ -2467,6 +2692,10 @@ class ResetAgentHandler(CommandHandler[ResetAgentCommand]):
         self._event_bus = event_bus
 
     async def handle(self, command: ResetAgentCommand) -> CommandResult:
+        async with _credential_transition():
+            return await self._clear(command)
+
+    async def _clear(self, command: ResetAgentCommand) -> CommandResult:
         # Delete the current agent's remote tunnels BEFORE wiping its
         # secret; fail closed (secret kept) when deletion is unverified.
         if not command.force:
@@ -2474,7 +2703,6 @@ class ResetAgentHandler(CommandHandler[ResetAgentCommand]):
             if existing_secret and not await _clear_current_agent_tunnels(existing_secret):
                 raise ConflictError(_AGENT_CLEAR_CONFLICT)
 
-        post_commit: list[Callable[[], Awaitable[Any]]] = []
         async with UnitOfWork(self._event_bus) as uow:
             repo: HostAgentRepository = SQLHostAgentRepository(uow.session)
             exp_repo: ServerExposureRepository = SQLServerExposureRepository(uow.session)
@@ -2508,12 +2736,8 @@ class ResetAgentHandler(CommandHandler[ResetAgentCommand]):
                 await panel_repo.save(panel)
             await uow.commit()
 
-        post_commit.append(lambda: _stop_playit_supervisor_if_idle(force=True))
-        for action in post_commit:
-            try:
-                await action()
-            except Exception:
-                logger.warning("Error executing post-commit action", exc_info=True)
+        _invalidate_provider_work()
+        await get_playit_supervisor().stop()
 
         return CommandResult(success=True, data=_agent_payload(agent))
 
@@ -2531,12 +2755,15 @@ class RemoveCredentialsHandler(CommandHandler[RemoveCredentialsCommand]):
         self._event_bus = event_bus
 
     async def handle(self, command: RemoveCredentialsCommand) -> CommandResult:
+        async with _credential_transition():
+            return await self._clear(command)
+
+    async def _clear(self, command: RemoveCredentialsCommand) -> CommandResult:
         if not command.force:
             existing_secret = await _snapshot_agent_secret(self._event_bus)
             if existing_secret and not await _clear_current_agent_tunnels(existing_secret):
                 raise ConflictError(_AGENT_CLEAR_CONFLICT)
 
-        post_commit: list[Callable[[], Awaitable[Any]]] = []
         async with UnitOfWork(self._event_bus) as uow:
             repo: HostAgentRepository = SQLHostAgentRepository(uow.session)
             exp_repo: ServerExposureRepository = SQLServerExposureRepository(uow.session)
@@ -2545,37 +2772,44 @@ class RemoveCredentialsHandler(CommandHandler[RemoveCredentialsCommand]):
             await repo.save(agent)
             for event in agent.collect_events():
                 uow.add_event(event)
-            for exp in await exp_repo.list_playit_enabled():
-                for target in exp.targets:
-                    target._transition_to(ExposureStatus.CLAIM_REQUIRED)
-                    target.set_error(
-                        "CLAIM_REQUIRED",
-                        "playit.gg host agent credentials were removed; claim required",
-                    )
-                    target.playit_tunnel_id = None
-                    target.set_public_address(None)
-                _fold_aggregate(exp)
+            for exp in await exp_repo.list():
+                exp.clear_cloudflare_credentials()
+                if exp.method == ExposureMethod.CLOUDFLARE_TCP:
+                    exp.disable()
+                    for target in exp.targets:
+                        target.mark_disabled()
+                    _fold_aggregate(exp)
+                elif exp.method == ExposureMethod.PLAYIT:
+                    for target in exp.targets:
+                        target.playit_tunnel_id = None
+                        target.set_public_address(None)
+                        if exp.desired_state == DesiredState.ENABLED:
+                            target._transition_to(ExposureStatus.CLAIM_REQUIRED)
+                            target.set_error("CLAIM_REQUIRED", "Agent credentials were removed.")
+                    _fold_aggregate(exp)
                 await exp_repo.save(exp)
             panel_repo = SQLPanelExposureRepository(uow.session)
             panel = await panel_repo.get()
-            if panel.method == PanelExposureMethod.PLAYIT_HTTP:
-                panel.clear_playit_credentials()
+            panel.clear_cloudflare_credentials()
+            panel.clear_playit_credentials()
+            if panel.method == PanelExposureMethod.CLOUDFLARE_TUNNEL:
+                panel.update(panel.method, DesiredState.DISABLED)
+                panel.set_status(ExposureStatus.DISABLED)
+                panel.set_error(None)
+                panel.set_public_address(None)
+            elif panel.method == PanelExposureMethod.PLAYIT_HTTP:
                 panel.set_public_address(None)
                 if panel.desired_state == DesiredState.ENABLED:
                     panel.set_status(ExposureStatus.CLAIM_REQUIRED)
-                    panel.set_error(
-                        "CLAIM_REQUIRED",
-                        "playit.gg host agent credentials were removed; claim required",
-                    )
-                await panel_repo.save(panel)
+                    panel.set_error("CLAIM_REQUIRED", "Agent credentials were removed.")
+            await panel_repo.save(panel)
             await uow.commit()
 
-        post_commit.append(lambda: _stop_playit_supervisor_if_idle(force=True))
-        for action in post_commit:
-            try:
-                await action()
-            except Exception:
-                logger.warning("Error executing post-commit action", exc_info=True)
+        _invalidate_provider_work()
+        await asyncio.gather(
+            get_playit_supervisor().stop(), get_cloudflared_supervisor().stop(),
+            stop_server_cloudflared_supervisors(),
+        )
 
         return CommandResult(success=True, data={"success": True})
 
@@ -2678,6 +2912,9 @@ async def _provision_named_tunnel(
         except (CloudflareAuthError, CloudflareApiError):
             logger.warning("Cloudflare could not remove the unconfigured tunnel")
         raise
+    _undo_on_supersession(client.delete_tunnel, provisioned.tunnel_id)
+    for host, record in created:
+        _undo_on_supersession(client.delete_cname, host, record)
     return provisioned
 
 
@@ -2701,7 +2938,11 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
     def __init__(self, event_bus: EventBus) -> None:
         self._event_bus = event_bus
 
+    @_serialized_panel_route
     async def handle(self, command: SetPanelExposureCommand) -> CommandResult:
+        return await self._handle_locked(command)
+
+    async def _handle_locked(self, command: SetPanelExposureCommand) -> CommandResult:
         method = PanelExposureMethod(command.method.lower())
         desired = DesiredState(command.desired_state.upper())
         requested_cf_mode = (command.cloudflare_mode or "").strip().lower() or None
@@ -2865,12 +3106,13 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
             await repo.save(panel)
             for event in panel.collect_events():
                 uow.add_event(event)
-            await uow.commit()
+            async with _inventory_lock():
+                await uow.commit()
         if boundary_changed or access_mode_changed:
             await close_local_authority()
 
         await _execute_post_commit(
-            post_commit,
+            post_commit, route=panel,
             persist_failure=_make_panel_post_commit_failure_handler(panel),
         )
 
@@ -2972,9 +3214,9 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
                         await asyncio.sleep(0.05)
 
                 if getattr(sup, "quick_url", None):
-                    await _persist_panel_quick_url(sup.quick_url)
+                    await _persist_panel_quick_url_locked(sup.quick_url)
                 elif sup.status == ExposureStatus.ERROR or not sup.is_running:
-                    await _persist_panel_status(ExposureStatus.ERROR)
+                    await _persist_panel_status_locked(ExposureStatus.ERROR)
 
             post_commit.append(_run_quick_cf)
             return
@@ -3053,7 +3295,7 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
                     ExposureStatus.RECLAIM_REQUIRED,
                     ExposureStatus.ACTIVE,
                 ):
-                    await _persist_panel_status(sup.status)
+                    await _persist_panel_status_locked(sup.status)
 
             post_commit.append(_run_token_cf)
             return
@@ -3073,12 +3315,13 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
         async def _run_panel_cf(tok=raw_token, host=hostname, ing=ingress):
             client = CloudflareClient(tok)
             try:
-                provisioned = await _provision_named_tunnel(
-                    client,
-                    f"{IDENTITY.temp_prefix_new}panel-{host}",
+                async with _provider_io(panel):
+                    provisioned = await _provision_named_tunnel(
+                        client,
+                        f"{IDENTITY.temp_prefix_new}panel-{host}",
 
-                    [{"hostname": host, "service": ing}, {"service": "http_status:404"}],
-                )
+                        [{"hostname": host, "service": ing}, {"service": "http_status:404"}],
+                    )
             except CloudflareAuthError as exc:
                 panel.set_status(ExposureStatus.RECLAIM_REQUIRED)
                 panel.set_public_address(None)
@@ -3220,7 +3463,8 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
 
                 # 1. Idempotency check across allocated + pending inventory
                 try:
-                    panel_inventory = await _fetch_playit_inventory(api_client, s_hex)
+                    async with _provider_io(panel):
+                        panel_inventory = await _fetch_playit_inventory(api_client, s_hex)
                     allocated = [
                         t
                         for t in panel_inventory.tunnels
@@ -3255,6 +3499,8 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
                             )
                         await _save_panel_state()
                         return
+                except _SupersededError:
+                    raise
                 except Exception as exc:
                     logger.warning("Failed to query playit inventory on panel enable: %s", exc)
 
@@ -3263,13 +3509,17 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
                 if tunnel_obj is None:
 
                     async def _create_panel_tunnel() -> PlayitTunnelDto:
-                        return await api_client.create_tunnel(
-                            secret=s_hex,
-                            name=panel_name,
-                            local_ip="127.0.0.1",
-                            local_port=port,
-                            port_type="tcp",
-                        )
+                        async with _provider_io(panel):
+                            created = await api_client.create_tunnel(
+                                secret=s_hex,
+                                name=panel_name,
+                                local_ip="127.0.0.1",
+                                local_port=port,
+                                port_type="tcp",
+                            )
+                            if created.id:
+                                _undo_on_supersession(api_client.delete_tunnel, s_hex, created.id)
+                            return created
 
                     try:
                         tunnel_obj = await _create_panel_tunnel()
@@ -3339,6 +3589,8 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
                         )
                         await _save_panel_state()
                         return
+                    except _SupersededError:
+                        raise
                     except Exception as exc:
                         logger.warning("Automatic playit tunnel creation failed: %s", exc)
                         panel.set_status(ExposureStatus.STARTING)
@@ -3465,11 +3717,16 @@ class SetPanelExposureHandler(CommandHandler[SetPanelExposureCommand]):
 
         async def _run_panel_upnp(in_port=internal_port, req_port=requested_port):
             upnp = AsyncUPnPService()
-            result = await upnp.attempt_mapping(
-                internal_port=in_port,
-                requested_external_port=req_port,
-                description="ONX-Manager-Panel",
-            )
+            async with _provider_io(panel):
+                result = await upnp.attempt_mapping(
+                    internal_port=in_port,
+                    requested_external_port=req_port,
+                    description="ONX-Manager-Panel",
+                )
+                if result.success:
+                    _undo_on_supersession(
+                        upnp.delete_mapping, result.external_port, owner="ONX-Manager-Panel"
+                    )
             if result.success:
                 panel.set_public_address(f"http://{result.external_ip}:{result.external_port}")
                 panel.set_port_forward_details(result.external_port, "SUCCEEDED", datetime.now(UTC))
@@ -3698,7 +3955,29 @@ async def reconcile_orphan_playit_tunnels(
                     delete_exc: BaseException | None = None
                     deleted_ok = False
                     try:
-                        deleted_ok = bool(await client.delete_tunnel(resolved_secret, tunnel.id))
+                        async with _inventory_lock():
+                            async with database.session_factory() as fresh:
+                                rows = await SQLServerExposureRepository(
+                                    fresh
+                                ).list_playit_enabled()
+                                panel = await SQLPanelExposureRepository(fresh).get()
+                                existing = await fresh.scalars(_sa_select(ServerModel.id))
+                                owners = {str(sid) for sid in existing}
+                                if any(
+                                    target.playit_tunnel_id == tunnel.id
+                                    or _managed_target_name(target) == name
+                                    for row in rows if str(row.server_id) in owners
+                                    for target in row.targets
+                                ) or (
+                                    panel.method == PanelExposureMethod.PLAYIT_HTTP
+                                    and panel.desired_state == DesiredState.ENABLED
+                                    and (panel.playit_tunnel_id == tunnel.id
+                                         or name == f"{IDENTITY.temp_prefix_new}panel-{panel.id}")
+                                ):
+                                    continue
+                            deleted_ok = bool(
+                                await client.delete_tunnel(resolved_secret, tunnel.id)
+                            )
                     except Exception as exc:
                         delete_exc = exc
                         deleted_ok = False
@@ -3815,10 +4094,12 @@ async def _reconcile_playit_tunnels() -> None:
             except Exception:
                 return
 
-            api_client = PlayitApiClient()
-            rundata = await api_client.get_rundata(secret_hex)
-
-            # Reconcile Panel Exposure
+        api_client = PlayitApiClient()
+        rundata = await api_client.get_rundata(secret_hex)
+        async with _credential_transition(), UnitOfWork() as uow:
+            current_agent = await SQLHostAgentRepository(uow.session).get()
+            if current_agent.secret_ciphertext != agent.secret_ciphertext:
+                return
             panel_repo = SQLPanelExposureRepository(uow.session)
             panel = await panel_repo.get()
             if (
@@ -3881,12 +4162,20 @@ async def _reconcile_playit_tunnels() -> None:
 
 
 async def _persist_panel_status(status: ExposureStatus) -> None:
+    async with _panel_exposure_lock():
+        await _persist_panel_status_locked(status)
+
+
+async def _persist_panel_status_locked(status: ExposureStatus) -> None:
     try:
         sup = get_cloudflared_supervisor()
         async with UnitOfWork() as uow:
             repo: PanelExposureRepository = SQLPanelExposureRepository(uow.session)
             panel = await repo.get()
-            if panel.desired_state == DesiredState.DISABLED:
+            if (
+                panel.desired_state == DesiredState.DISABLED
+                or panel.method != PanelExposureMethod.CLOUDFLARE_TUNNEL
+            ):
                 return
             # An enabled exposure must never silently revert to STOPPED from an old stop callback.
             if status == ExposureStatus.STOPPED:
@@ -3896,6 +4185,15 @@ async def _persist_panel_status(status: ExposureStatus) -> None:
                 status == ExposureStatus.STARTING
                 and panel.status == ExposureStatus.ACTIVE
                 and panel.public_address
+            ):
+                return
+            # A stale STARTING callback queued on this lock must not revert a
+            # terminal/non-initial state recorded by a later callback.
+            if status == ExposureStatus.STARTING and panel.status in (
+                ExposureStatus.ERROR,
+                ExposureStatus.RECLAIM_REQUIRED,
+                ExposureStatus.ACTIVE,
+                ExposureStatus.DEGRADED,
             ):
                 return
             panel.set_status(status)
@@ -3926,6 +4224,11 @@ async def _persist_panel_status(status: ExposureStatus) -> None:
 
 async def _persist_panel_quick_url(url: str) -> None:
     """Persist ephemeral Quick Tunnel HTTPS URL once parsed from cloudflared output."""
+    async with _panel_exposure_lock():
+        await _persist_panel_quick_url_locked(url)
+
+
+async def _persist_panel_quick_url_locked(url: str) -> None:
     try:
         async with UnitOfWork() as uow:
             repo: PanelExposureRepository = SQLPanelExposureRepository(uow.session)
@@ -3950,10 +4253,15 @@ def _make_persist_server_cloudflare_status(
 ) -> Callable[[ExposureStatus], Awaitable[None]]:
     async def _persist_status(status: ExposureStatus) -> None:
         try:
-            async with UnitOfWork() as uow:
+            async with _server_route_lock(server_id), UnitOfWork() as uow:
                 repo: ServerExposureRepository = SQLServerExposureRepository(uow.session)
                 exposure = await repo.get(server_id, branch_name=branch_name)
-                if exposure is None or exposure.desired_state == DesiredState.DISABLED:
+                if (
+                    exposure is None
+                    or exposure.desired_state == DesiredState.DISABLED
+                    or exposure.method != ExposureMethod.CLOUDFLARE_TCP
+                    or _is_pending_start(exposure)
+                ):
                     return
                 for target in exposure.targets:
                     if target.status != ExposureStatus.DISABLED:
@@ -3996,7 +4304,7 @@ async def _persist_playit_status(status: ExposureStatus) -> None:
         supervisor = get_playit_supervisor()
         sup_error_code = getattr(supervisor, "error_code", None)
         sup_error_message = getattr(supervisor, "error_message", None)
-        async with UnitOfWork() as uow:
+        async with _credential_transition(), UnitOfWork() as uow:
             # Targeted column update only: a full-row save from a stale
             # snapshot could resurrect claim/secret fields changed meanwhile.
             from sqlalchemy import update as _sa_update
@@ -4110,40 +4418,43 @@ async def _persist_playit_status(status: ExposureStatus) -> None:
 
 async def _handle_playit_claimed_secret(secret: str, expected_code: str | None = None) -> None:
     """Invoked when PlayitAgentSupervisor captures the secret key from claim exchange."""
-    try:
-        secret_bytes = secret.strip().encode("utf-8")
-        ciphertext = _panel_encryption().encrypt(secret_bytes)
-
-        from app.api.deps import get_event_bus
-
-        event_bus = None
+    async with _playit_supervisor_lock():
         try:
-            event_bus = await get_event_bus()
-        except RuntimeError:
+            secret_bytes = secret.strip().encode("utf-8")
+            ciphertext = _panel_encryption().encrypt(secret_bytes)
+
+            from app.api.deps import get_event_bus
+
             event_bus = None
+            try:
+                event_bus = await get_event_bus()
+            except RuntimeError:
+                event_bus = None
 
-        async with UnitOfWork(event_bus) as uow:
-            repo: HostAgentRepository = SQLHostAgentRepository(uow.session)
-            agent = await repo.get()
-            if expected_code is not None and agent.claim_code != expected_code:
-                return
-            agent.store_secret(ciphertext)
-            agent.set_process_status(AgentProcessStatus.STARTING)
-            await repo.save(agent)
-            for event in agent.collect_events():
-                uow.add_event(event)
-            await uow.commit()
+            async with UnitOfWork(event_bus) as uow:
+                repo: HostAgentRepository = SQLHostAgentRepository(uow.session)
+                agent = await repo.get()
+                if not agent.claim_code or (
+                    expected_code is not None and agent.claim_code != expected_code
+                ):
+                    return
+                agent.store_secret(ciphertext)
+                agent.set_process_status(AgentProcessStatus.STARTING)
+                await repo.save(agent)
+                for event in agent.collect_events():
+                    uow.add_event(event)
+                await uow.commit()
 
-        logger.info("Host playit agent secret encrypted and persisted to database")
+            logger.info("Host playit agent secret encrypted and persisted to database")
 
-        # Now start the daemon with the newly encrypted secret
-        await _restart_playit_supervisor_shared(
-            secret=secret_bytes,
-            on_status=_persist_playit_status,
-            on_reconcile=_reconcile_playit_tunnels,
-        )
-    except Exception as exc:
-        logger.exception("Failed to handle playit claimed secret: %s", exc)
+            # Now start the daemon with the newly encrypted secret
+            await get_playit_supervisor().restart(
+                secret=secret_bytes,
+                on_status=_persist_playit_status,
+                on_reconcile=_reconcile_playit_tunnels,
+            )
+        except Exception as exc:
+            logger.exception("Failed to handle playit claimed secret: %s", exc)
 
 
 class ReconcileExposureCommand(Command):
@@ -4175,9 +4486,10 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
 
                     def _make_reconcile_upnp(exp=exposure):
                         async def _act():
-                            for target in exp.targets:
-                                if target.status != ExposureStatus.PENDING_START:
-                                    await _activate_forward(exp, target)
+                            async with _provider_io(exp):
+                                for target in exp.targets:
+                                    if target.status != ExposureStatus.PENDING_START:
+                                        await _activate_forward(exp, target)
                             _fold_aggregate(exp)
                             async with UnitOfWork() as post_uow:
                                 p_repo = SQLServerExposureRepository(post_uow.session)
@@ -4186,7 +4498,7 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
 
                         return _act
 
-                    post_commit.append(_make_reconcile_upnp())
+                    post_commit.append(_RouteWork(exposure).guard(_make_reconcile_upnp()))
                 elif (
                     exposure.desired_state == DesiredState.ENABLED
                     and exposure.method == ExposureMethod.CLOUDFLARE_TCP
@@ -4196,6 +4508,7 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
                     srv_supervisor = get_server_cloudflared_supervisor(sup_key)
                     should_start = (
                         exposure.aggregate_status != ExposureStatus.RECLAIM_REQUIRED
+                        and exposure.aggregate_status != ExposureStatus.PENDING_START
                         and not srv_supervisor.is_running
                     )
                     if should_start:
@@ -4223,7 +4536,7 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
 
                             return _act
 
-                        post_commit.append(_make_reconcile_cf())
+                        post_commit.append(_RouteWork(exposure).guard(_make_reconcile_cf()))
                 elif (
                     exposure.desired_state == DesiredState.DISABLED
                     and exposure.method == ExposureMethod.CLOUDFLARE_TCP
@@ -4231,7 +4544,7 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
                     sup_key = _exposure_supervisor_key(exposure.server_id, exposure.branch_name)
                     srv_supervisor = get_server_cloudflared_supervisor(sup_key)
                     if srv_supervisor.is_running:
-                        post_commit.append(srv_supervisor.stop)
+                        post_commit.append(_RouteWork(exposure).guard(srv_supervisor.stop))
                 _fold_aggregate(exposure)
                 await repo.save(exposure)
 
@@ -4254,13 +4567,20 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
                         if sup.is_running:
                             return
                         try:
-                            secret_bytes = _panel_encryption().decrypt(ctext)
-                            await _start_playit_supervisor_shared(
-                                secret_bytes,
-                                on_status=_persist_playit_status,
-                                on_secret=_handle_playit_claimed_secret,
-                                on_reconcile=_reconcile_playit_tunnels,
-                            )
+                            async with _playit_supervisor_lock():
+                                async with UnitOfWork() as fresh:
+                                    live = await SQLHostAgentRepository(fresh.session).get()
+                                    if live.secret_ciphertext != ctext or not (
+                                        await compute_desired_agent_running(fresh.session)
+                                    ):
+                                        return
+                                secret_bytes = _panel_encryption().decrypt(ctext)
+                                await sup.start(
+                                    secret_bytes,
+                                    on_status=_persist_playit_status,
+                                    on_secret=_handle_playit_claimed_secret,
+                                    on_reconcile=_reconcile_playit_tunnels,
+                                )
                         except Exception:
                             logger.exception("Failed to decrypt secret on reconcile")
 
@@ -4322,7 +4642,7 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
 
                     return _act
 
-                post_commit.append(_make_panel_quick())
+                post_commit.append(_RouteWork(panel).guard(_make_panel_quick()))
             elif panel.has_cloudflare_credentials:
                 is_token_mode = panel.cloudflare_tunnel_id == "token"
 
@@ -4347,7 +4667,7 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
 
                     return _act
 
-                post_commit.append(_make_panel_cf())
+                post_commit.append(_RouteWork(panel).guard(_make_panel_cf()))
         elif (
             panel.method == PanelExposureMethod.PORT_FORWARD
             and panel.desired_state == DesiredState.ENABLED
@@ -4359,7 +4679,7 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
 
                 def _make_panel_upnp(port=ext_port, bus=eb):
                     async def _act():
-                        await SetPanelExposureHandler(bus).handle(
+                        await SetPanelExposureHandler(bus)._handle_locked(
                             SetPanelExposureCommand(
                                 method="port_forward",
                                 desired_state="ENABLED",
@@ -4369,12 +4689,12 @@ class ReconcileExposureHandler(CommandHandler[ReconcileExposureCommand]):
 
                     return _act
 
-                post_commit.append(_make_panel_upnp())
+                post_commit.append(_RouteWork(panel).guard(_make_panel_upnp()))
         elif (
             panel.method == PanelExposureMethod.CLOUDFLARE_TUNNEL
             and panel.desired_state == DesiredState.DISABLED
         ):
-            post_commit.append(supervisor.stop)
+            post_commit.append(_RouteWork(panel).guard(supervisor.stop))
 
 
 async def reconcile_panel_exposure_on_startup(event_bus: EventBus) -> None:
@@ -4386,6 +4706,11 @@ async def reconcile_panel_exposure_on_startup(event_bus: EventBus) -> None:
       - ``cloudflare_tunnel`` resumes automatically in Permanent Token or Quick
         Preview mode when ``desired_state == ENABLED``.
     """
+    async with _panel_exposure_lock():
+        await _restore_panel_locked(event_bus)
+
+
+async def _restore_panel_locked(event_bus):
     async with UnitOfWork() as uow:
         repo = SQLPanelExposureRepository(uow.session)
         panel = await repo.get()
@@ -4396,7 +4721,7 @@ async def reconcile_panel_exposure_on_startup(event_bus: EventBus) -> None:
     if panel.method == PanelExposureMethod.PORT_FORWARD:
         active_host, _ = get_active_panel_bind()
         if not _is_loopback_bind_host(active_host):
-            await SetPanelExposureHandler(event_bus).handle(
+            await SetPanelExposureHandler(event_bus)._handle_locked(
                 SetPanelExposureCommand(
                     method="port_forward",
                     desired_state="ENABLED",
@@ -4457,6 +4782,11 @@ async def reconcile_pending_exposure_on_start(
     Activation failures are recorded on the exposure targets as a readable
     error instead of raising into the container-start lifecycle.
     """
+    async with _server_route_lock(server_id):
+        return await _activate_pending_locked(server_id, branch_name, event_bus)
+
+
+async def _activate_pending_locked(server_id, branch_name, event_bus):
     eff_branch = (branch_name or "main").strip() or "main"
     async with UnitOfWork(event_bus) as uow:
         exposure = await SQLServerExposureRepository(uow.session).get(
@@ -4506,7 +4836,7 @@ async def reconcile_pending_exposure_on_start(
             actor_id="container-start",
         )
     try:
-        result = await SetServerExposureHandler(event_bus or EventBus()).handle(cmd)
+        result = await SetServerExposureHandler(event_bus or EventBus())._handle_locked(cmd)
         if not result.success:
             raise ConflictError(result.error or "Exposure activation failed after container start.")
     except Exception as exc:

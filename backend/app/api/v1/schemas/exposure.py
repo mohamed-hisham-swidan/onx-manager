@@ -206,3 +206,5 @@ class ReconcileRequest(BaseModel):
 
 class StopAllResponse(BaseResponse):
     disabled_count: int
+    pending: list[dict[str, str]] = Field(default_factory=list)
+    panel_disabled: bool = False

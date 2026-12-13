@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -103,6 +105,8 @@ class _FakeCloudflareClient:
     def __init__(self) -> None:
         self.ingresses: list[tuple[str, list[dict[str, str]]]] = []
         self.cnames: list[tuple[str, str]] = []
+        self.deleted_tunnels: list[str] = []
+        self.deleted_cnames: list[tuple[str, str]] = []
 
     async def create_named_tunnel(self, name: str) -> TunnelProvisionResult:
         _ = name
@@ -114,6 +118,12 @@ class _FakeCloudflareClient:
     async def create_cname(self, hostname: str, tunnel_id: str) -> str:
         self.cnames.append((hostname, tunnel_id))
         return "dns-srv-multi"
+
+    async def delete_tunnel(self, tunnel_id: str) -> None:
+        self.deleted_tunnels.append(tunnel_id)
+
+    async def delete_cname(self, hostname: str, record_id: str) -> None:
+        self.deleted_cnames.append((hostname, record_id))
 
 
 class _FakeServerSupervisor:
@@ -696,6 +706,7 @@ class TestDerivedStateAndSecurityRegressions:
             await delete_server_port(
                 server_id="s1",
                 port_id="p1",
+                branch=None,
                 command_bus=mock_cmd_bus,
                 current_user={"user_id": "u1"},
             )
@@ -2504,6 +2515,9 @@ class TestDeferredExposureActivation:
             async def handle(self, _cmd: object) -> object:
                 raise RuntimeError("provider unreachable")
 
+            async def _handle_locked(self, _cmd: object) -> object:
+                raise RuntimeError("provider unreachable")
+
         with patch.object(exposure_commands, "SetServerExposureHandler", _BoomHandler):
             assert (
                 await exposure_commands.reconcile_pending_exposure_on_start(
@@ -2831,3 +2845,527 @@ class TestPortForwardManualAndUpnp:
                     external_port=70000,
                 )
             )
+
+
+class TestBranchScopedDeletePort:
+    async def _setup_branch_targets(
+        self, tmp_path: Path, sid: str
+    ) -> tuple[EventBus, str, str]:
+        await seed_server(sid, sid, tmp_path / sid, port=25565, status="running")
+        bus = EventBus()
+        reg = await RegisterServerPortHandler(bus).handle(
+            RegisterServerPortCommand(
+                server_id=sid, service_type="bedrock", protocol="udp", port=19132
+            )
+        )
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id=sid, service_type="java")
+        )
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(
+                server_id=sid, branch_name="dev", service_type="bedrock"
+            )
+        )
+        async with UnitOfWork() as uow:
+            dev = await SQLServerExposureRepository(uow.session).get(sid, branch_name="dev")
+        assert dev is not None and len(dev.targets) == 1
+        return bus, reg.data["id"], dev.targets[0].id or ""
+
+    async def _targets(self, sid: str, branch: str) -> list[str]:
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get(sid, branch_name=branch)
+        assert exp is not None
+        return [t.service_type.value for t in exp.targets]
+
+    async def test_explicit_branch_registered_port_deletes_only_that_branch(
+        self, tmp_path: Path
+    ) -> None:
+        bus, port_id, _dev_target_id = await self._setup_branch_targets(tmp_path, "srv-del-dev")
+        res = await DeleteServerPortHandler(bus).handle(
+            DeleteServerPortCommand(
+                server_id="srv-del-dev", port_id=port_id, branch_name="dev"
+            )
+        )
+        assert res.success is True
+        assert await self._targets("srv-del-dev", "dev") == []
+        assert await self._targets("srv-del-dev", "main") == ["java"]
+        ports = await ListServerPortsHandler().handle(
+            ListServerPortsQuery(server_id="srv-del-dev")
+        )
+        assert ports == []
+
+    async def test_omitted_branch_searches_all_branches(self, tmp_path: Path) -> None:
+        bus, _port_id, dev_target_id = await self._setup_branch_targets(
+            tmp_path, "srv-del-any"
+        )
+        res = await DeleteServerPortHandler(bus).handle(
+            DeleteServerPortCommand(server_id="srv-del-any", port_id=dev_target_id)
+        )
+        assert res.success is True
+        assert await self._targets("srv-del-any", "dev") == []
+        assert await self._targets("srv-del-any", "main") == ["java"]
+
+    async def test_explicit_wrong_branch_does_not_delete_dev_target(
+        self, tmp_path: Path
+    ) -> None:
+        bus, _port_id, dev_target_id = await self._setup_branch_targets(
+            tmp_path, "srv-del-wrong"
+        )
+        with pytest.raises(NotFoundError):
+            await DeleteServerPortHandler(bus).handle(
+                DeleteServerPortCommand(
+                    server_id="srv-del-wrong",
+                    port_id=dev_target_id,
+                    branch_name="main",
+                )
+            )
+        assert await self._targets("srv-del-wrong", "dev") == ["bedrock"]
+
+
+class TestProviderIoOutsideUoW:
+    async def test_create_target_upnp_attempt_after_commit_with_no_open_session(
+        self, tmp_path: Path
+    ) -> None:
+        await seed_server(
+            "srv-io-create", "IoCreate", tmp_path / "ic", port=25565, status="running"
+        )
+        bus = EventBus()
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-io-create")
+        )
+        ok = UPnPResult(
+            success=True, external_ip="198.51.100.9", external_port=25565, internal_port=25565
+        )
+        with patch(
+            "app.modules.exposure.application.commands.AsyncUPnPService.attempt_mapping",
+            AsyncMock(return_value=ok),
+        ):
+            await SetServerExposureHandler(bus).handle(
+                SetServerExposureCommand(
+                    server_id="srv-io-create", method="port_forward", desired_state="ENABLED"
+                )
+            )
+        await RegisterServerPortHandler(bus).handle(
+            RegisterServerPortCommand(
+                server_id="srv-io-create", service_type="bedrock", protocol="udp", port=19132
+            )
+        )
+
+        call_order: list[str] = []
+        pools: list[int] = []
+        orig_commit = UnitOfWork.commit
+
+        async def tracking_commit(self: UnitOfWork) -> None:
+            call_order.append("uow_commit")
+            await orig_commit(self)
+
+        async def tracking_attempt(*_args: object, **_kwargs: object) -> UPnPResult:
+            call_order.append("network_attempt")
+            assert database.engine is not None
+            pools.append(database.engine.pool.checkedout())
+            return UPnPResult(
+                success=True,
+                external_ip="198.51.100.9",
+                external_port=19132,
+                internal_port=19132,
+            )
+
+        with (
+            patch.object(UnitOfWork, "commit", tracking_commit),
+            patch(
+                "app.modules.exposure.application.commands.AsyncUPnPService.attempt_mapping",
+                side_effect=tracking_attempt,
+            ),
+        ):
+            res = await CreateExposureTargetHandler(bus).handle(
+                CreateExposureTargetCommand(
+                    server_id="srv-io-create", service_type="bedrock"
+                )
+            )
+        assert res.success is True
+        assert call_order.index("uow_commit") < call_order.index("network_attempt")
+        assert pools == [0]
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-io-create")
+        assert exp is not None
+        bedrock = next(t for t in exp.targets if t.service_type == ServiceType.BEDROCK)
+        assert bedrock.public_address == "198.51.100.9:19132"
+
+    async def test_delete_port_detach_runs_with_no_open_session(self, tmp_path: Path) -> None:
+        await seed_server(
+            "srv-io-delete", "IoDelete", tmp_path / "id", port=25565, status="running"
+        )
+        bus = EventBus()
+        reg = await RegisterServerPortHandler(bus).handle(
+            RegisterServerPortCommand(
+                server_id="srv-io-delete", service_type="bedrock", protocol="udp", port=19132
+            )
+        )
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-io-delete")
+        )
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-io-delete", service_type="bedrock")
+        )
+        async with UnitOfWork() as uow:
+            repo = SQLServerExposureRepository(uow.session)
+            exp = await repo.get("srv-io-delete")
+            assert exp is not None
+            bedrock = next(t for t in exp.targets if t.service_type == ServiceType.BEDROCK)
+            bedrock.set_public_address("198.51.100.9:19132")
+            exp.set_method(ExposureMethod.PORT_FORWARD)
+            await repo.save(exp)
+            await uow.commit()
+
+        pools: list[int] = []
+
+        async def tracking_delete(*_args: object, **_kwargs: object) -> bool:
+            assert database.engine is not None
+            pools.append(database.engine.pool.checkedout())
+            return True
+
+        with patch(
+            "app.modules.exposure.application.commands.AsyncUPnPService.delete_mapping",
+            side_effect=tracking_delete,
+        ):
+            res = await DeleteServerPortHandler(bus).handle(
+                DeleteServerPortCommand(server_id="srv-io-delete", port_id=reg.data["id"])
+            )
+        assert res.success is True
+        assert pools == [0]
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get("srv-io-delete")
+        assert exp is not None
+        assert [t.service_type for t in exp.targets] == [ServiceType.JAVA]
+
+    async def test_create_target_on_pending_start_never_attempts_upnp(
+        self, tmp_path: Path
+    ) -> None:
+        await seed_server(
+            "srv-io-pending", "IoPending", tmp_path / "ip", port=25565, status="stopped"
+        )
+        bus = EventBus()
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-io-pending")
+        )
+        attempt = AsyncMock(
+            return_value=UPnPResult(
+                success=True, external_ip="198.51.100.9", external_port=25565, internal_port=25565
+            )
+        )
+        with patch(
+            "app.modules.exposure.application.commands.AsyncUPnPService.attempt_mapping",
+            attempt,
+        ):
+            await SetServerExposureHandler(bus).handle(
+                SetServerExposureCommand(
+                    server_id="srv-io-pending", method="port_forward", desired_state="ENABLED"
+                )
+            )
+            attempt.assert_not_awaited()
+            await RegisterServerPortHandler(bus).handle(
+                RegisterServerPortCommand(
+                    server_id="srv-io-pending", service_type="bedrock", protocol="udp", port=19132
+                )
+            )
+            res = await CreateExposureTargetHandler(bus).handle(
+                CreateExposureTargetCommand(server_id="srv-io-pending", service_type="bedrock")
+            )
+            attempt.assert_not_awaited()
+        assert res.data["status"] == "PENDING_START"
+
+
+class TestDelayedProviderIoSupersession:
+    """Delayed provider I/O must never overwrite a newer Off/switch state."""
+
+    async def _wait_for(self, predicate: Callable[[], bool]) -> None:
+        for _ in range(200):
+            if predicate():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("condition not met in time")
+
+    async def _seed_enabled_target(self, tmp_path: Path, sid: str) -> EventBus:
+        await seed_server(sid, sid, tmp_path / sid, port=25565, status="running")
+        bus = EventBus()
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id=sid)
+        )
+        return bus
+
+    async def _load(self, sid: str) -> ServerExposure:
+        async with UnitOfWork() as uow:
+            exp = await SQLServerExposureRepository(uow.session).get(sid)
+        assert exp is not None
+        return exp
+
+    async def test_disable_before_release_compensates_upnp_and_keeps_off(
+        self, tmp_path: Path
+    ) -> None:
+        sid = "srv-delay-disable"
+        bus = await self._seed_enabled_target(tmp_path, sid)
+        started, release = asyncio.Event(), asyncio.Event()
+        delete_mock = AsyncMock(return_value=True)
+
+        async def blocking_attempt(*_args: object, **_kwargs: object) -> UPnPResult:
+            started.set()
+            await release.wait()
+            return UPnPResult(
+                success=True,
+                external_ip="198.51.100.5",
+                external_port=25565,
+                internal_port=25565,
+            )
+
+        with (
+            patch(
+                "app.modules.exposure.application.commands.AsyncUPnPService.attempt_mapping",
+                side_effect=blocking_attempt,
+            ),
+            patch(
+                "app.modules.exposure.application.commands.AsyncUPnPService.delete_mapping",
+                delete_mock,
+            ),
+        ):
+            res = await SetServerExposureHandler(bus).handle(
+                SetServerExposureCommand(
+                    server_id=sid, method="port_forward", desired_state="ENABLED"
+                )
+            )
+            assert started.is_set() and not release.is_set()
+            dis = await DisableServerExposureHandler(bus).handle(
+                DisableServerExposureCommand(server_id=sid)
+            )
+            assert dis.data["desired_state"] == "DISABLED"
+            release.set()
+            await self._wait_for(lambda: delete_mock.await_count >= 1)
+
+        assert res.success is True
+        assert delete_mock.await_count == 1
+        assert delete_mock.await_args.args[0] == 25565
+        exp = await self._load(sid)
+        assert exp.desired_state == DesiredState.DISABLED
+        assert exp.targets[0].status == ExposureStatus.DISABLED
+        assert exp.targets[0].public_address is None
+
+    async def test_provider_failure_after_disable_never_overwrites_off(
+        self, tmp_path: Path
+    ) -> None:
+        sid = "srv-delay-failure"
+        bus = await self._seed_enabled_target(tmp_path, sid)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def failing_attempt(*_args: object, **_kwargs: object) -> UPnPResult:
+            started.set()
+            await release.wait()
+            raise RuntimeError("provider boom after disable")
+
+        with patch(
+            "app.modules.exposure.application.commands.AsyncUPnPService.attempt_mapping",
+            side_effect=failing_attempt,
+        ):
+            await SetServerExposureHandler(bus).handle(
+                SetServerExposureCommand(
+                    server_id=sid, method="port_forward", desired_state="ENABLED"
+                )
+            )
+            assert started.is_set()
+            await DisableServerExposureHandler(bus).handle(
+                DisableServerExposureCommand(server_id=sid)
+            )
+            release.set()
+            await asyncio.sleep(0.3)
+
+        exp = await self._load(sid)
+        assert exp.desired_state == DesiredState.DISABLED
+        assert exp.targets[0].status == ExposureStatus.DISABLED
+        assert exp.targets[0].error_code is None
+
+    async def test_reenable_before_release_compensates_only_stale_mapping(
+        self, tmp_path: Path
+    ) -> None:
+        sid = "srv-delay-reenable"
+        bus = await self._seed_enabled_target(tmp_path, sid)
+        started, release = asyncio.Event(), asyncio.Event()
+        delete_mock = AsyncMock(return_value=True)
+        calls = 0
+
+        async def attempt(*_args: object, **_kwargs: object) -> UPnPResult:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                started.set()
+                await release.wait()
+                return UPnPResult(
+                    success=True,
+                    external_ip="198.51.100.5",
+                    external_port=25565,
+                    internal_port=25565,
+                )
+            return UPnPResult(
+                success=True,
+                external_ip="198.51.100.6",
+                external_port=25565,
+                internal_port=25565,
+            )
+
+        with (
+            patch(
+                "app.modules.exposure.application.commands.AsyncUPnPService.attempt_mapping",
+                side_effect=attempt,
+            ),
+            patch(
+                "app.modules.exposure.application.commands.AsyncUPnPService.delete_mapping",
+                delete_mock,
+            ),
+        ):
+            await SetServerExposureHandler(bus).handle(
+                SetServerExposureCommand(
+                    server_id=sid, method="port_forward", desired_state="ENABLED"
+                )
+            )
+            assert started.is_set()
+            second = await SetServerExposureHandler(bus).handle(
+                SetServerExposureCommand(
+                    server_id=sid, method="port_forward", desired_state="ENABLED"
+                )
+            )
+            assert second.data["targets"][0]["public_address"] == "198.51.100.6:25565"
+            release.set()
+            await self._wait_for(lambda: delete_mock.await_count >= 1)
+            await asyncio.sleep(0.1)
+
+        assert delete_mock.await_count == 1
+        exp = await self._load(sid)
+        assert exp.desired_state == DesiredState.ENABLED
+        assert exp.targets[0].status == ExposureStatus.ACTIVE
+        assert exp.targets[0].public_address == "198.51.100.6:25565"
+
+    async def test_reconcile_delayed_upnp_compensated_and_off_preserved(
+        self, tmp_path: Path
+    ) -> None:
+        sid = "srv-delay-reconcile"
+        await seed_server(sid, sid, tmp_path / sid, port=25565, status="running")
+        exp = ServerExposure(
+            server_id=sid,
+            method=ExposureMethod.PORT_FORWARD,
+            id="exp-delay-reconcile",
+            desired_state=DesiredState.ENABLED,
+            targets=[
+                ServerExposureTarget(
+                    id="t-delay-reconcile",
+                    exposure_id="exp-delay-reconcile",
+                    local_port=25565,
+                    status=ExposureStatus.ACTIVE,
+                    public_address="198.51.100.5:25565",
+                )
+            ],
+        )
+        async with UnitOfWork() as uow:
+            await SQLServerExposureRepository(uow.session).save(exp)
+            await uow.commit()
+
+        bus = EventBus()
+        started, release = asyncio.Event(), asyncio.Event()
+        delete_mock = AsyncMock(return_value=True)
+
+        async def blocking_attempt(*_args: object, **_kwargs: object) -> UPnPResult:
+            started.set()
+            await release.wait()
+            return UPnPResult(
+                success=True,
+                external_ip="198.51.100.5",
+                external_port=25565,
+                internal_port=25565,
+            )
+
+        with (
+            patch(
+                "app.modules.exposure.application.commands.AsyncUPnPService.attempt_mapping",
+                side_effect=blocking_attempt,
+            ),
+            patch(
+                "app.modules.exposure.application.commands.AsyncUPnPService.delete_mapping",
+                delete_mock,
+            ),
+        ):
+            # Reconcile awaits guarded actions inline (no inline timeout), so
+            # drive it as a task and release the provider from the test task.
+            reconcile_task = asyncio.create_task(
+                ReconcileExposureHandler(bus).handle(ReconcileExposureCommand())
+            )
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            await DisableServerExposureHandler(bus).handle(
+                DisableServerExposureCommand(server_id=sid)
+            )
+            count_after_disable = delete_mock.await_count
+            release.set()
+            await asyncio.wait_for(reconcile_task, timeout=2.0)
+            assert delete_mock.await_count > count_after_disable
+
+        assert delete_mock.await_count >= 2
+        saved = await self._load(sid)
+        assert saved.desired_state == DesiredState.DISABLED
+        assert saved.targets[0].status == ExposureStatus.DISABLED
+
+    async def test_method_switch_before_release_compensates_stale_upnp(
+        self, tmp_path: Path
+    ) -> None:
+        sid = "srv-delay-switch"
+        bus = await self._seed_enabled_target(tmp_path, sid)
+        started, release = asyncio.Event(), asyncio.Event()
+        delete_mock = AsyncMock(return_value=True)
+
+        async def blocking_attempt(*_args: object, **_kwargs: object) -> UPnPResult:
+            started.set()
+            await release.wait()
+            return UPnPResult(
+                success=True,
+                external_ip="198.51.100.5",
+                external_port=25565,
+                internal_port=25565,
+            )
+
+        with (
+            patch(
+                "app.modules.exposure.application.commands.AsyncUPnPService.attempt_mapping",
+                side_effect=blocking_attempt,
+            ),
+            patch(
+                "app.modules.exposure.application.commands.AsyncUPnPService.delete_mapping",
+                delete_mock,
+            ),
+            patch("asyncio.create_subprocess_exec", return_value=_mock_subprocess()),
+            patch.object(
+                exposure_commands,
+                "get_playit_supervisor",
+                lambda: SimpleNamespace(
+                    start=AsyncMock(),
+                    stop=AsyncMock(),
+                    is_running=False,
+                    status=ExposureStatus.STOPPED,
+                ),
+            ),
+        ):
+            await SetServerExposureHandler(bus).handle(
+                SetServerExposureCommand(
+                    server_id=sid, method="port_forward", desired_state="ENABLED"
+                )
+            )
+            assert started.is_set()
+            switched = await SetServerExposureHandler(bus).handle(
+                SetServerExposureCommand(
+                    server_id=sid, method="playit", desired_state="ENABLED"
+                )
+            )
+            assert switched.data["method"] == "playit"
+            release.set()
+            await self._wait_for(lambda: delete_mock.await_count >= 1)
+            await asyncio.sleep(0.1)
+
+        assert delete_mock.await_count == 1
+        exp = await self._load(sid)
+        assert exp.method == ExposureMethod.PLAYIT
+        assert exp.desired_state == DesiredState.ENABLED
+        assert exp.targets[0].status == ExposureStatus.CLAIM_REQUIRED
+        assert exp.targets[0].public_address is None

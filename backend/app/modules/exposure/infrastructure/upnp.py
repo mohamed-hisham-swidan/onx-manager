@@ -71,12 +71,22 @@ class _Gateway:
             internal_port, description, "",
         )
 
-    async def get_specific_port_mapping(self, port: int, protocol: str) -> _Mapping:
+    async def get_specific_port_mapping(self, port: int, protocol: str) -> _Mapping | None:
         entry = await asyncio.to_thread(self._client.getspecificportmapping, port, protocol)
-        if entry is None:
-            # The binding also returns None on transport errors, not only IGD 714.
-            raise RuntimeError("Cannot confirm mapping ownership")
-        return _Mapping(entry[0], entry[1], entry[2])
+        if entry is not None:
+            return _Mapping(entry[0], entry[1], entry[2])
+        # Both a missing entry and a failed SOAP request can produce None.
+        index = 0
+        while True:
+            row = await asyncio.to_thread(self._client.getgenericportmapping, index)
+            if row is None:
+                status = await asyncio.to_thread(self._client.statusinfo)
+                if not status or not status[0]:
+                    raise RuntimeError("Gateway liveness unconfirmed")
+                return None
+            if int(row[0]) == port and row[1].upper() == protocol.upper():
+                raise RuntimeError("Gateway returned conflicting mapping information")
+            index += 1
 
     async def delete_port_mapping(self, external_port: int, protocol: str) -> None:
         deleted = await asyncio.to_thread(self._client.deleteportmapping, external_port, protocol)
@@ -349,13 +359,15 @@ class AsyncUPnPService:
                 if "NoSuchEntryInArray" in str(exc) or str(exc).strip() == "714":
                     return True
                 raise
+            if mapping is None:
+                return True
             if mapping.description != owner or (
                 internal_port is not None and mapping.internal_port != internal_port
             ):
-                return True
+                return False
             lan_address = getattr(upnp, "lan_address", "") or self._detect_lan_ip()
             if mapping.lan_address != lan_address:
-                return True
+                return False
             await asyncio.wait_for(
                 upnp.delete_port_mapping(external_port=external_port, protocol=protocol),
                 timeout=rpc_timeout,

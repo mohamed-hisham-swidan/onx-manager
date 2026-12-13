@@ -23,6 +23,10 @@ from app.modules.server.infrastructure.providers import provider_factory
 from app.modules.server.infrastructure.providers.base import ServerRuntimeStatus
 from app.modules.server.infrastructure.repository import SQLServerRepository
 from app.modules.shared.value_objects import ServerId
+from app.modules.versioning.infrastructure.branch_runtime_service import (
+    _default_reconcile_docker_runner,
+    interrupt_branch_start,
+)
 from app.modules.versioning.infrastructure.models import ServerRuntimeModel
 
 logger = logging.getLogger(__name__)
@@ -54,6 +58,17 @@ async def _snapshot(server_id: str):
         return server, list(runtimes)
 
 
+async def _branches_stopped(server_id: str) -> bool:
+    try:
+        rc, output = await _default_reconcile_docker_runner([
+            "ps", "--quiet", "--filter", "label=com.onx-manager.role=branch-runtime",
+            "--filter", f"label=com.onx-manager.server_id={server_id}",
+        ])
+    except (OSError, TimeoutError):
+        return False
+    return rc == 0 and not output.strip()
+
+
 async def _stopped(server_id: str) -> bool:
     server, runtimes = await _snapshot(server_id)
     if runtimes or server.status not in (
@@ -61,6 +76,8 @@ async def _stopped(server_id: str) -> bool:
         ServerStatus.CREATED,
         ServerStatus.CRASHED,
     ):
+        return False
+    if not await _branches_stopped(server_id):
         return False
     if not server.runtime or not server.runtime.external_id:
         return server.status in (ServerStatus.CREATED, ServerStatus.STOPPED)
@@ -126,6 +143,7 @@ async def isolate_server(
     events: EventBus | None,
     branches: Any,
 ) -> None:
+    interrupt_branch_start(server_id)
     await _snapshot(server_id)
     await _audit(server_id, actor_id, "requested")
     outcome = "failed"

@@ -321,3 +321,96 @@ async def test_orphan_sweep_broadened_inventory_and_live_set(tmp_path: Path, cap
         "tun-pend1",
         "tun-pend2",
     ]
+
+
+class _LateLiveApiClient:
+    """Adds live server+panel tunnels after the phase-1 snapshot, before deletes."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self._tmp_path = tmp_path
+        self.deleted_ids: list[str] = []
+
+    async def get_rundata(self, _secret: str) -> PlayitRundataDto:
+        from app.core.identity import IDENTITY
+        from app.modules.exposure.domain.aggregate import PanelExposure
+        from app.modules.exposure.domain.value_objects import PanelExposureMethod
+        from app.modules.exposure.infrastructure.repository import (
+            SQLPanelExposureRepository,
+        )
+
+        route_name = f"{IDENTITY.temp_prefix_new}route-late-target"
+        panel_name = f"{IDENTITY.temp_prefix_new}panel-default"
+        # Between snapshot and deletion: a live server target and an enabled
+        # panel tunnel appear. The pre-delete requery must protect both.
+        async with UnitOfWork() as uow:
+            await SQLServerExposureRepository(uow.session).save(
+                ServerExposure(
+                    server_id="srv-live",
+                    method=ExposureMethod.PLAYIT,
+                    id="exp-late",
+                    desired_state=DesiredState.ENABLED,
+                    targets=[
+                        ServerExposureTarget(
+                            id="late-target",
+                            exposure_id="exp-late",
+                            local_port=25565,
+                            status=ExposureStatus.ACTIVE,
+                            playit_tunnel_id="tun-late",
+                        )
+                    ],
+                )
+            )
+            await SQLPanelExposureRepository(uow.session).save(
+                PanelExposure(
+                    id="default",
+                    method=PanelExposureMethod.PLAYIT_HTTP,
+                    desired_state=DesiredState.ENABLED,
+                    status=ExposureStatus.ACTIVE,
+                    playit_tunnel_id="tun-late-panel",
+                )
+            )
+            await uow.commit()
+
+        def _tun(tid: str, name: str) -> PlayitTunnelDto:
+            return PlayitTunnelDto(
+                id=tid,
+                name=name,
+                display_address=f"{tid}.tun.ply.gg",
+                port_type="tcp",
+                local_ip="127.0.0.1",
+                local_port=25565,
+                agent_id="agent-1",
+            )
+
+        return PlayitRundataDto(
+            agent_id="agent-1",
+            agent_type="self-managed",
+            account_status="ready",
+            tunnels=[
+                _tun("tun-late", route_name),
+                _tun("tun-late-panel", panel_name),
+                _tun("tun-orphan-real", f"{IDENTITY.temp_prefix_new}route-gone-target"),
+            ],
+        )
+
+    async def delete_tunnel(self, _secret: str, tunnel_id: str) -> bool:
+        self.deleted_ids.append(tunnel_id)
+        return True
+
+
+async def test_orphan_requery_skips_tunnels_that_became_live(tmp_path: Path) -> None:
+    await seed_server("srv-live", "Live", tmp_path / "live", port=25565, status="running")
+    client = _LateLiveApiClient(tmp_path)
+
+    counts = await reconcile_orphan_playit_tunnels(
+        secret_hex="valid-agent-secret", api_client=client  # type: ignore[arg-type]
+    )
+
+    assert client.deleted_ids == ["tun-orphan-real"]
+    assert counts["remote_tunnels_deleted"] == 1
+    assert counts["remote_tunnels_failed"] == 0
+
+    async with UnitOfWork() as uow:
+        live = await SQLServerExposureRepository(uow.session).get("srv-live")
+        assert live is not None
+        assert live.targets[0].playit_tunnel_id == "tun-late"

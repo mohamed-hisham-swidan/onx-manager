@@ -131,6 +131,8 @@ class _FakeCloudflareClient:
         self.created_names: list[str] = []
         self.ingresses: list[tuple[str, list[dict[str, str]]]] = []
         self.cnames: list[tuple[str, str]] = []
+        self.deleted_tunnels: list[str] = []
+        self.deleted_cnames: list[tuple[str, str]] = []
 
     async def create_named_tunnel(self, name: str) -> TunnelProvisionResult:
         self.create_attempts += 1
@@ -147,6 +149,12 @@ class _FakeCloudflareClient:
     async def create_cname(self, hostname: str, tunnel_id: str) -> str:
         self.cnames.append((hostname, tunnel_id))
         return "dns-srv-1"
+
+    async def delete_tunnel(self, tunnel_id: str) -> None:
+        self.deleted_tunnels.append(tunnel_id)
+
+    async def delete_cname(self, hostname: str, record_id: str) -> None:
+        self.deleted_cnames.append((hostname, record_id))
 
 
 class _FakeServerSupervisor:
@@ -911,3 +919,391 @@ class TestServerCloudflareTcpCommands:
             exp.validate_target_port(25566, 25565)
         with pytest.raises(InvalidValueError, match="(?i)deny-list"):
             exp.validate_target_port(25575, 25575)
+
+
+class TestDisabledCloudflareSupervisorStop:
+    """A disabled CF-TCP exposure must still stop a running supervisor."""
+
+    async def test_disabled_cf_running_supervisor_stopped_and_detached(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.core.persistence.unit_of_work import UnitOfWork
+        from app.modules.exposure.application.commands import routes_detached
+        from app.modules.exposure.domain.aggregate import ServerExposureTarget
+        from app.modules.exposure.domain.value_objects import DesiredState
+        from app.modules.exposure.infrastructure.repository import (
+            SQLServerExposureRepository,
+        )
+
+        await seed_server("srv-dcf", "DisabledCf", tmp_path / "dcf", port=25565, status="running")
+        exp = ServerExposure(
+            server_id="srv-dcf",
+            method=ExposureMethod.CLOUDFLARE_TCP,
+            id="exp-dcf",
+            desired_state=DesiredState.DISABLED,
+            targets=[
+                ServerExposureTarget(
+                    id="t-dcf",
+                    exposure_id="exp-dcf",
+                    local_port=25565,
+                    status=ExposureStatus.ACTIVE,
+                    public_address="mc.example.com",
+                )
+            ],
+        )
+        exp.set_cloudflare_credentials("tun-dcf", b"cf-cipher-dcf")
+        async with UnitOfWork() as uow:
+            await SQLServerExposureRepository(uow.session).save(exp)
+            await uow.commit()
+
+        supervisors: dict[str, _FakeServerSupervisor] = {}
+        TestServerCloudflareTcpCommands()._patch_boundaries(
+            monkeypatch, _FakeCloudflareClient(), supervisors
+        )
+        sup = exposure_commands.get_server_cloudflared_supervisor("srv-dcf")
+        sup._running = True
+        assert await routes_detached("srv-dcf") is False
+
+        res = await DisableServerExposureHandler(EventBus()).handle(
+            DisableServerExposureCommand(server_id="srv-dcf")
+        )
+        assert res.success is True
+        assert sup.stops == 1
+        assert sup.is_running is False
+        assert await routes_detached("srv-dcf") is True
+
+        async with UnitOfWork() as uow:
+            saved = await SQLServerExposureRepository(uow.session).get("srv-dcf")
+        assert saved is not None
+        assert saved.targets[0].status == ExposureStatus.DISABLED
+        assert saved.targets[0].error_code is None
+        assert saved.targets[0].public_address == "mc.example.com"
+
+        # Idempotent second disable: supervisor already stopped, no re-stop.
+        await DisableServerExposureHandler(EventBus()).handle(
+            DisableServerExposureCommand(server_id="srv-dcf")
+        )
+        assert sup.stops == 1
+
+
+class TestCloudflareSwitchAwayAndPendingReconcile:
+    async def test_switch_away_clears_cf_credentials_then_api_token_reprovisions(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.modules.exposure.infrastructure.upnp import UPnPResult
+
+        await seed_server("srv-switch", "Switch", tmp_path / "sw", port=25565, status="running")
+        client = _FakeCloudflareClient()
+        supervisors: dict[str, _FakeServerSupervisor] = {}
+        TestServerCloudflareTcpCommands()._patch_boundaries(monkeypatch, client, supervisors)
+        bus = EventBus()
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-switch")
+        )
+        await SetServerExposureHandler(bus).handle(
+            SetServerExposureCommand(
+                server_id="srv-switch",
+                method="cloudflare_tcp",
+                desired_state="ENABLED",
+                cloudflare_token=_API_TOKEN,
+                hostname="mc.switch.example.com",
+                acknowledged_warning=True,
+            )
+        )
+        sup = supervisors["srv-switch"]
+        assert sup.is_running is True
+        assert client.create_attempts == 1
+
+        with patch(
+            "app.modules.exposure.application.commands.AsyncUPnPService.attempt_mapping",
+            AsyncMock(
+                return_value=UPnPResult(
+                    success=True,
+                    external_ip="198.51.100.7",
+                    external_port=25565,
+                    internal_port=25565,
+                )
+            ),
+        ):
+            switched = await SetServerExposureHandler(bus).handle(
+                SetServerExposureCommand(
+                    server_id="srv-switch", method="port_forward", desired_state="ENABLED"
+                )
+            )
+        assert switched.data["method"] == "port_forward"
+        assert switched.data["has_cloudflare_credentials"] is False
+        assert sup.is_running is False
+
+        # Switching back with an API token provisions a fresh tunnel.
+        reenabled = await SetServerExposureHandler(bus).handle(
+            SetServerExposureCommand(
+                server_id="srv-switch",
+                method="cloudflare_tcp",
+                desired_state="ENABLED",
+                cloudflare_token=_API_TOKEN,
+                hostname="mc.switch.example.com",
+                acknowledged_warning=True,
+            )
+        )
+        assert reenabled.data["has_cloudflare_credentials"] is True
+        assert reenabled.data["cloudflare_tunnel_id"] == "tun-srv-abc"
+        assert client.create_attempts == 2
+        assert sup.is_running is True
+
+    async def test_pending_start_reconcile_does_not_spawn_cloudflare(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.core.persistence.unit_of_work import UnitOfWork
+        from app.modules.exposure.domain.aggregate import ServerExposureTarget
+        from app.modules.exposure.domain.value_objects import DesiredState
+        from app.modules.exposure.infrastructure.repository import (
+            SQLServerExposureRepository,
+        )
+
+        await seed_server("srv-pendcf", "PendCf", tmp_path / "pcf", port=25565, status="running")
+        exp = ServerExposure(
+            server_id="srv-pendcf",
+            method=ExposureMethod.CLOUDFLARE_TCP,
+            id="exp-pendcf",
+            desired_state=DesiredState.ENABLED,
+            aggregate_status=ExposureStatus.PENDING_START,
+            targets=[
+                ServerExposureTarget(
+                    id="t-pendcf",
+                    exposure_id="exp-pendcf",
+                    local_port=25565,
+                    status=ExposureStatus.PENDING_START,
+                )
+            ],
+        )
+        exp.set_cloudflare_credentials("tun-pendcf", b"cipher-pendcf")
+        async with UnitOfWork() as uow:
+            await SQLServerExposureRepository(uow.session).save(exp)
+            await uow.commit()
+
+        supervisors: dict[str, _FakeServerSupervisor] = {}
+        TestServerCloudflareTcpCommands()._patch_boundaries(
+            monkeypatch, _FakeCloudflareClient(), supervisors
+        )
+        sup = exposure_commands.get_server_cloudflared_supervisor("srv-pendcf")
+
+        await ReconcileExposureHandler(EventBus()).handle(ReconcileExposureCommand())
+
+        assert sup.starts == []
+        assert sup.is_running is False
+
+
+class TestCloudflaredTokenFileAndRespawn:
+    async def test_token_file_in_private_0700_dir_with_0600_contents(self) -> None:
+        supervisor = CloudflaredSupervisor(server_id="srv-token-dir")
+        token_file = supervisor._write_token_file(b"token-dir-secret")
+        try:
+            assert token_file.read_bytes() == b"token-dir-secret"
+            assert token_file.parent.name == "cloudflared"
+            if sys.platform != "win32":
+                assert token_file.parent.stat().st_mode & 0o777 == 0o700
+                assert token_file.stat().st_mode & 0o777 == 0o600
+        finally:
+            token_file.unlink(missing_ok=True)
+
+    async def test_token_file_write_failure_leaves_no_file(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        supervisor = CloudflaredSupervisor(server_id="srv-token-fail")
+        created: list[Path] = []
+        real_mkstemp = cloudflared_module.tempfile.mkstemp
+
+        def _tracking_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
+            fd, path = real_mkstemp(*args, **kwargs)  # type: ignore[arg-type]
+            created.append(Path(path))
+            return fd, path
+
+        class _FailingStream:
+            def __enter__(self) -> _FailingStream:
+                return self
+
+            def __exit__(self, *exc: object) -> bool:
+                return False
+
+            def write(self, _data: bytes) -> int:
+                raise OSError("simulated write failure")
+
+        monkeypatch.setattr(cloudflared_module.tempfile, "mkstemp", _tracking_mkstemp)
+        monkeypatch.setattr(os, "fdopen", lambda _fd, _mode="wb": _FailingStream())
+        with pytest.raises(OSError, match="simulated write failure"):
+            supervisor._write_token_file(b"token-write-fail")
+        assert created and all(not path.exists() for path in created)
+
+    async def test_spawn_failure_deletes_token_file(self) -> None:
+        captured_paths: list[str] = []
+
+        def fake_create(*args: object, **_kwargs: object) -> object:
+            argv = list(args)  # type: ignore[arg-type]
+            captured_paths.append(argv[argv.index("--token-file") + 1])
+            raise FileNotFoundError("no binary")
+
+        supervisor = CloudflaredSupervisor()
+        with patch(
+            "asyncio.create_subprocess_exec", new=AsyncMock(side_effect=fake_create)
+        ):
+            await supervisor.start(b"spawn-fail-token")
+        assert supervisor.is_running is False
+        assert supervisor._token_file is None
+        assert captured_paths
+        assert not Path(captured_paths[0]).exists()
+
+    @pytest.mark.parametrize(
+        "interrupt", ["stop-event", "generation"], ids=["stop-event", "generation"]
+    )
+    async def test_stop_during_respawn_prevents_spawn_after_backoff(
+        self, interrupt: str
+    ) -> None:
+        supervisor = CloudflaredSupervisor(backoff_base=0.05)
+        supervisor._mode = "token_file"
+        supervisor._token_secret = b"respawn-token"
+        supervisor._status = ExposureStatus.STARTING
+        supervisor._run_generation = 7
+        spawn = AsyncMock(return_value=True)
+        supervisor._spawn = spawn  # type: ignore[method-assign]
+        try:
+            async with supervisor._lifecycle_lock:
+                task = asyncio.create_task(supervisor._handle_process_exit(7))
+                await asyncio.sleep(0.15)
+                assert not task.done()
+                if interrupt == "stop-event":
+                    supervisor._stop_event.set()
+                else:
+                    supervisor._run_generation += 1
+            await asyncio.wait_for(task, timeout=2.0)
+        finally:
+            supervisor._stop_event.set()
+            supervisor._process = None
+        spawn.assert_not_awaited()
+
+
+class TestDelayedCloudflareSupersession:
+    async def test_disable_before_release_compensates_tunnel_and_dns(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.core.persistence.unit_of_work import UnitOfWork
+        from app.modules.exposure.domain.value_objects import DesiredState
+        from app.modules.exposure.infrastructure.repository import (
+            SQLServerExposureRepository,
+        )
+
+        await seed_server(
+            "srv-dcf-delay", "CfDelay", tmp_path / "dcfd", port=25565, status="running"
+        )
+        client = _FakeCloudflareClient()
+        started, release = asyncio.Event(), asyncio.Event()
+        real_create = client.create_named_tunnel
+
+        async def blocking_create(name: str) -> TunnelProvisionResult:
+            started.set()
+            await release.wait()
+            return await real_create(name)
+
+        client.create_named_tunnel = blocking_create  # type: ignore[method-assign]
+        supervisors: dict[str, _FakeServerSupervisor] = {}
+        TestServerCloudflareTcpCommands()._patch_boundaries(monkeypatch, client, supervisors)
+        bus = EventBus()
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-dcf-delay")
+        )
+
+        res = await SetServerExposureHandler(bus).handle(
+            SetServerExposureCommand(
+                server_id="srv-dcf-delay",
+                method="cloudflare_tcp",
+                desired_state="ENABLED",
+                cloudflare_token=_API_TOKEN,
+                hostname="mc.delay.example.com",
+                acknowledged_warning=True,
+            )
+        )
+        assert started.is_set() and not release.is_set()
+        dis = await DisableServerExposureHandler(bus).handle(
+            DisableServerExposureCommand(server_id="srv-dcf-delay")
+        )
+        assert dis.data["desired_state"] == "DISABLED"
+        release.set()
+        for _ in range(200):
+            if client.deleted_tunnels:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)
+
+        assert res.success is True
+        assert client.deleted_tunnels == ["tun-srv-abc"]
+        assert client.deleted_cnames == [("mc.delay.example.com", "dns-srv-1")]
+        async with UnitOfWork() as uow:
+            saved = await SQLServerExposureRepository(uow.session).get("srv-dcf-delay")
+        assert saved is not None
+        assert saved.desired_state == DesiredState.DISABLED
+        assert saved.cloudflare_tunnel_id is None
+        assert saved.targets[0].status == ExposureStatus.DISABLED
+
+    async def test_rollback_api_error_after_disable_never_resurrects_server(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.core.persistence.unit_of_work import UnitOfWork
+        from app.modules.exposure.domain.value_objects import DesiredState
+        from app.modules.exposure.infrastructure.repository import (
+            SQLServerExposureRepository,
+        )
+
+        await seed_server(
+            "srv-dcf-rberr", "CfRbErr", tmp_path / "dcfrb", port=25565, status="running"
+        )
+        client = _FakeCloudflareClient()
+        started, release = asyncio.Event(), asyncio.Event()
+        rollback_attempted = asyncio.Event()
+        real_create = client.create_named_tunnel
+
+        async def blocking_create(name: str) -> TunnelProvisionResult:
+            started.set()
+            await release.wait()
+            return await real_create(name)
+
+        async def failing_delete_cname(_hostname: str, _record_id: str) -> None:
+            rollback_attempted.set()
+            raise CloudflareApiError("transient delete_cname failure")
+
+        client.create_named_tunnel = blocking_create  # type: ignore[method-assign]
+        client.delete_cname = failing_delete_cname  # type: ignore[method-assign]
+        supervisors: dict[str, _FakeServerSupervisor] = {}
+        TestServerCloudflareTcpCommands()._patch_boundaries(monkeypatch, client, supervisors)
+        bus = EventBus()
+        await CreateExposureTargetHandler(bus).handle(
+            CreateExposureTargetCommand(server_id="srv-dcf-rberr")
+        )
+
+        await SetServerExposureHandler(bus).handle(
+            SetServerExposureCommand(
+                server_id="srv-dcf-rberr",
+                method="cloudflare_tcp",
+                desired_state="ENABLED",
+                cloudflare_token=_API_TOKEN,
+                hostname="mc.rberr.example.com",
+                acknowledged_warning=True,
+            )
+        )
+        assert started.is_set() and not release.is_set()
+        await DisableServerExposureHandler(bus).handle(
+            DisableServerExposureCommand(server_id="srv-dcf-rberr")
+        )
+        release.set()
+        await asyncio.wait_for(rollback_attempted.wait(), timeout=2.0)
+        for _ in range(100):
+            if client.deleted_tunnels:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)
+
+        assert client.deleted_tunnels == ["tun-srv-abc"]
+        async with UnitOfWork() as uow:
+            saved = await SQLServerExposureRepository(uow.session).get("srv-dcf-rberr")
+        assert saved is not None
+        assert saved.desired_state == DesiredState.DISABLED
+        assert saved.targets[0].status == ExposureStatus.DISABLED
+        assert saved.targets[0].error_code is None
