@@ -2046,7 +2046,6 @@ class BranchRuntimeService:
                     data_template_dir=template_dir,
                     class_c_overlay_dir=overlay_dir,
                     dynamic_class_c=frozenset(dynamic_class_c),
-                    joinable_test_container=not request.allow_public_test_join,
                     export_id=runtime_id,
                 )
                 export_task = asyncio.create_task(
@@ -2404,35 +2403,32 @@ class BranchRuntimeService:
             )
 
             previous_commit = str(getattr(runtime, "commit_id", None) or "")
-            if (previous_commit != commit_sha or bool(request.allow_public_test_join)
-                    != bool(getattr(runtime, "allow_public_test_join", False))):
-                dynamic = frozenset()
-                if self.session_factory is not None:
-                    async with self.session_factory() as session:
-                        dynamic = frozenset(await session.scalars(
-                            select(ServerDynamicClassCModel.relpath).where(
-                                ServerDynamicClassCModel.server_id == request.server_id
-                            )
-                        ))
-                refresh = CleanExportRequest(
-                    server_id=request.server_id,
-                    server_root=request.server_root,
-                    commit_sha=commit_sha,
-                    destination=export_root,
-                    lockfile=lockfile,
-                    panel_properties=port_set.to_panel_properties(rcon_password),
-                    jvm_args=eff_jvm_str or "",
-                    memory_min_mb=memory_min_mb,
-                    memory_max_mb=memory_max_mb,
-                    cpu_cores=cpu_cores,
-                    secrets=secrets,
-                    dynamic_class_c=dynamic,
-                    joinable_test_container=not request.allow_public_test_join,
-                    export_id=runtime_id,
-                )
-                await asyncio.to_thread(
-                    self.clean_export_service.refresh_branch, refresh, previous_commit
-                )
+            dynamic = frozenset()
+            if previous_commit != commit_sha and self.session_factory is not None:
+                async with self.session_factory() as session:
+                    dynamic = frozenset(await session.scalars(
+                        select(ServerDynamicClassCModel.relpath).where(
+                            ServerDynamicClassCModel.server_id == request.server_id
+                        )
+                    ))
+            refresh = CleanExportRequest(
+                server_id=request.server_id,
+                server_root=request.server_root,
+                commit_sha=commit_sha,
+                destination=export_root,
+                lockfile=lockfile,
+                panel_properties=port_set.to_panel_properties(rcon_password),
+                jvm_args=eff_jvm_str or "",
+                memory_min_mb=memory_min_mb,
+                memory_max_mb=memory_max_mb,
+                cpu_cores=cpu_cores,
+                secrets=secrets,
+                dynamic_class_c=dynamic,
+                export_id=runtime_id,
+            )
+            await asyncio.to_thread(
+                self.clean_export_service.refresh_branch, refresh, previous_commit
+            )
 
             needs_recreate = port_conflict or jvm_args_changed or (
                 previous_ports is not None and previous_ports != port_set

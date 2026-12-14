@@ -5188,10 +5188,14 @@ class TestBranchRuntimeEngineAndLifecycle:
 
     @POSIX_ONLY
     @pytest.mark.asyncio
-    async def test_class_c_overlay_cleanup_dynamic_class_c_and_public_join_props(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("whitelist", ["false", "true"])
+    async def test_class_c_overlay_cleanup_dynamic_class_c_and_whitelist_props(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, whitelist: str
     ) -> None:
-        layout, server_root, lockfile = await self._setup_runtime_env(tmp_path, monkeypatch)
+        settings = f"white-list={whitelist}\nenforce-whitelist=false\n"
+        layout, server_root, lockfile = await self._setup_runtime_env(
+            tmp_path, monkeypatch, server_properties=settings
+        )
         live = tmp_path / "live"
         _write_file(live, "ops.json", '["alice"]')
         cc = ClassCSnapshotService(layout)
@@ -5243,7 +5247,7 @@ class TestBranchRuntimeEngineAndLifecycle:
             assert not captured["overlay_ok"].exists()
             assert captured["dynamic"] == frozenset({"ops.json", "plugins/x.yml"})
             props = (Path(res.export_path) / "server.properties").read_text(encoding="utf-8")
-            assert "white-list=true" in props and "enforce-whitelist=true" in props
+            assert set(settings.splitlines()) <= set(props.splitlines())
 
             # Injected export failure still cleans up ephemeral Class-C overlay
             def _fail_export(_self: Any, req: Any, *_a: Any, **_k: Any) -> Any:
@@ -5267,7 +5271,6 @@ class TestBranchRuntimeEngineAndLifecycle:
                     )
             assert not captured["overlay_fail"].exists()
 
-            # allow_public_test_join=True omits whitelist overrides
             res2 = await svc.start_branch_runtime(
                 BranchStartRequest(
                     server_id="srv-1",
@@ -5281,7 +5284,50 @@ class TestBranchRuntimeEngineAndLifecycle:
                 )
             )
             props2 = (Path(res2.export_path) / "server.properties").read_text(encoding="utf-8")
-            assert "white-list=true" not in props2 and "enforce-whitelist=true" not in props2
+            assert set(settings.splitlines()) <= set(props2.splitlines())
+            async with database.session_factory() as session:
+                row = await session.get(ServerRuntimeModel, res2.runtime_id)
+                assert row is not None and row.allow_public_test_join is True
+
+    @POSIX_ONLY
+    @pytest.mark.asyncio
+    async def test_resume_same_commit_restores_properties_without_replacing_world(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        settings = "white-list=false\nenforce-whitelist=false\n"
+        layout, root, lockfile = await self._setup_runtime_env(
+            tmp_path, monkeypatch, server_properties=settings
+        )
+        svc = BranchRuntimeService(
+            layout,
+            session_factory=database.session_factory,
+            engine=database._engine,
+            docker_runner=self._make_docker_runner(),
+        )
+        request = BranchStartRequest(
+            server_id="srv-1",
+            server_root=root,
+            branch_name="dev",
+            server_mode="advanced",
+            server_provider="docker",
+            lockfile=lockfile,
+            max_concurrent_branch_runs=3,
+        )
+        p1, p2 = _big_headroom()
+        with p1, p2:
+            first = await svc.start_branch_runtime(request)
+            await svc.stop_branch_runtime("srv-1", root, "dev", runtime_id=first.runtime_id)
+            export = Path(first.export_path)
+            props = export / "server.properties"
+            props.write_text("white-list=true\nenforce-whitelist=true\n", encoding="utf-8")
+            _write_file(export, "world/level.dat", b"saved-world")
+            resumed = await svc.start_branch_runtime(request)
+
+        assert resumed.runtime_id == first.runtime_id
+        assert resumed.commit_sha == first.commit_sha
+        assert resumed.export_path == first.export_path
+        assert set(settings.splitlines()) <= set(props.read_text(encoding="utf-8").splitlines())
+        assert (export / "world/level.dat").read_bytes() == b"saved-world"
 
     @POSIX_ONLY
     @pytest.mark.asyncio
@@ -5658,7 +5704,8 @@ class TestBranchRuntimeEngineAndLifecycle:
             )
         export_path = Path(result.export_path)
         props = (export_path / "server.properties").read_text(encoding="utf-8")
-        assert "white-list=true" in props and "server-port=25565" in props
+        assert "white-list=" not in props and "enforce-whitelist=" not in props
+        assert "server-port=25565" in props
         assert "${ONX_SECRET_DB_PASS}" not in props and "s3cr3t" in props
         assert (export_path / "ops.json").exists() and (export_path / "whitelist.json").exists()
         assert not (export_path / ".git").exists()

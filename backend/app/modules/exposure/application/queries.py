@@ -122,9 +122,7 @@ def _game_security_warnings(server, ctx: dict) -> list[str]:
         except (OSError, ValueError):
             return unknown
         online = props.get("online-mode", "true").lower() == "true"
-        whitelist = not ctx.get("allow_public_test_join", False) or (
-            props.get("white-list", "false").lower() == "true"
-        )
+        whitelist = props.get("white-list", "false").lower() == "true"
     else:
         online = server.properties.online_mode
         whitelist = server.properties.whitelist

@@ -1380,6 +1380,8 @@ class TestResumeAdmission:
             return (0, "cid-old")
 
         svc = await self._resume_service(tmp_path, sid, _docker)
+        refresh = MagicMock()
+        svc.clean_export_service.refresh_branch = refresh
         runtime = await _fetch(ServerRuntimeModel, "runtime-stopped-ok")
         assert runtime is not None
         old_started_at = datetime(2020, 1, 1, tzinfo=UTC)
@@ -1413,6 +1415,10 @@ class TestResumeAdmission:
                 secrets={},
             )
         assert result.runtime_id == "runtime-stopped-ok"
+        refresh.assert_called_once()
+        refresh_request, previous_commit = refresh.call_args.args
+        assert refresh_request.commit_sha == previous_commit == "commit-admission-1"
+        assert refresh_request.destination == export_root
         assert any(call and call[0] == "start" for call in docker_calls)
         svc.branch_service.lock_worktree.assert_called_once()
         after = await _fetch(ServerRuntimeModel, "runtime-stopped-ok")

@@ -156,7 +156,7 @@ describe("BranchRunModals", () => {
   });
 
   describe("StartBranchRunModal", () => {
-    it("renders defaults with public join unchecked and submits the selected template", async () => {
+    it("submits the selected template without overriding branch whitelist settings", async () => {
       const onStarted = vi.fn();
       const onClose = vi.fn();
       render(
@@ -174,20 +174,17 @@ describe("BranchRunModals", () => {
       expect(screen.getByRole("dialog", { name: "Start Branch Run" })).toBeInTheDocument();
       expect(screen.getByLabelText("Data Template")).toHaveValue("");
       expect(screen.getByText("Fresh world from seed")).toBeInTheDocument();
-      expect(screen.getByLabelText("Allow Public Test Join")).not.toBeChecked();
+      expect(screen.queryByLabelText("Allow Public Test Join")).not.toBeInTheDocument();
+      expect(screen.getByText(/server\.properties controls/)).toBeInTheDocument();
 
       fireEvent.change(screen.getByLabelText("Data Template"), { target: { value: "tpl-1" } });
-      fireEvent.click(screen.getByLabelText("Allow Public Test Join"));
       fireEvent.click(screen.getByRole("button", { name: "Start Branch Run" }));
 
       await waitFor(() => {
         expect(mockApi.startBranchRun).toHaveBeenCalledWith(
           "s1",
           "feat-trial",
-          expect.objectContaining({
-            data_template_id: "tpl-1",
-            allow_public_test_join: true,
-          }),
+          { data_template_id: "tpl-1", include_query: false },
         );
       });
       expect(onStarted).toHaveBeenCalled();
