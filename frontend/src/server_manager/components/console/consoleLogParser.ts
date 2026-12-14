@@ -282,63 +282,35 @@ export function mergeDeduplicatedLines(
     return incoming.length > maxLines ? incoming.slice(-maxLines) : incoming;
   }
 
-  // If existing ends with the entire incoming slice (no new lines), return existing
-  const maxOverlap = Math.min(existing.length, incoming.length, 200);
+  // A single Docker tail can arrive over several independent WebSocket frames.
+  const lower = Math.max(0, existing.length - incoming.length - 250);
   let overlap = 0;
-
-  for (let len = maxOverlap; len >= 1; len--) {
-    let matches = true;
-    const startIdx = existing.length - len;
-    for (let i = 0; i < len; i++) {
-      if (existing[startIdx + i] !== incoming[i]) {
-        matches = false;
-        break;
-      }
+  for (let start = lower; start < existing.length; start++) {
+    if (existing[start] !== incoming[0]) continue;
+    let matched = 1;
+    while (matched < incoming.length && start + matched < existing.length &&
+      existing[start + matched] === incoming[matched]) matched++;
+    if (matched === incoming.length) {
+      return existing.length > maxLines ? existing.slice(-maxLines) : existing;
     }
-    if (matches) {
-      overlap = len;
+    if (start + matched === existing.length) {
+      overlap = matched;
       break;
     }
   }
-
-  if (overlap > 0) {
-    const appended = incoming.slice(overlap);
-    if (appended.length === 0) {
-      return existing.length > maxLines ? existing.slice(-maxLines) : existing;
-    }
-    return [...existing, ...appended].slice(-maxLines);
+  // A partial replay may interleave stdout and stderr differently on reconnect.
+  if (!overlap && existing.includes(incoming[0], -250)) {
+    const recent = new Set(existing.slice(-250));
+    while (overlap < incoming.length && recent.has(incoming[overlap])) overlap++;
   }
-
-  // Check if incoming is completely contained near the tail of existing
-  if (incoming.length <= existing.length) {
-    const tailWindow = existing.slice(-Math.min(existing.length, incoming.length + 50));
-    const first = incoming[0];
-    for (let idx = tailWindow.length - incoming.length; idx >= 0; idx--) {
-      if (tailWindow[idx] !== first) continue;
-      let allMatch = true;
-      for (let j = 1; j < incoming.length; j++) {
-        if (tailWindow[idx + j] !== incoming[j]) {
-          allMatch = false;
-          break;
-        }
-      }
-      if (allMatch) {
-        return existing.length > maxLines ? existing.slice(-maxLines) : existing;
-      }
-    }
-  }
-
-  // Fallback: append only lines from incoming that weren't in the last 30 lines
-  const recentSet = new Set(existing.slice(-30));
-  let firstNewIdx = 0;
-  while (firstNewIdx < incoming.length && recentSet.has(incoming[firstNewIdx])) {
-    firstNewIdx++;
-  }
-  const toAppend = incoming.slice(firstNewIdx);
-  if (toAppend.length === 0) {
+  if (overlap === incoming.length) {
     return existing.length > maxLines ? existing.slice(-maxLines) : existing;
   }
-  return [...existing, ...toAppend].slice(-maxLines);
+  const result = existing.slice(Math.max(0, existing.length + incoming.length - overlap - maxLines));
+  for (let i = Math.max(overlap, incoming.length - maxLines); i < incoming.length; i++) {
+    result.push(incoming[i]);
+  }
+  return result;
 }
 
 /**

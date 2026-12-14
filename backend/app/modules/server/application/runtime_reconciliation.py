@@ -14,11 +14,17 @@ from enum import Enum
 from typing import Literal
 
 from app.core.config import AppSettings
+from app.core.event_bus import EventBus
 from app.core.identity import IDENTITY
 from app.core.process_utils import (
     platform_force_kill,
     platform_pid_alive,
     verify_process_identity,
+)
+from app.modules.server.application.reconciliation import (
+    crash_from_runtime,
+    save_reconciled,
+    watch_running_server,
 )
 from app.modules.server.application.supervisor import RuntimeSupervisor
 from app.modules.server.domain.aggregate import Server, ServerStatus
@@ -30,6 +36,7 @@ from app.modules.server.infrastructure.providers import provider_factory
 from app.modules.server.infrastructure.providers.base import (
     ServerHandle,
     ServerProvider,
+    ServerRuntimeStatus,
 )
 from app.modules.shared.value_objects import ServerId
 
@@ -468,7 +475,11 @@ async def _auto_repair(
     state: ServerRuntimeState,
     mismatches: list[MismatchReport],
     repo: ServerRepository,
+    event_bus: EventBus | None = None,
 ) -> tuple[bool, list[str]]:
+    provider_type = server.runtime.provider or default_provider_for_platform()
+    provider = provider_factory.get(provider_type)
+    handle = server.build_handle(provider_type)
     actions: list[str] = []
     repaired = False
 
@@ -483,7 +494,8 @@ async def _auto_repair(
                 external_id=state.external_id or f"{IDENTITY.temp_prefix_new}{state.server_id}",
                 start_time=server.runtime.start_time if server.runtime else None,
             )
-            await repo.save(server)
+            await save_reconciled(repo, server, event_bus)
+            watch_running_server(server, provider, handle, event_bus)
             actions.append(
                 f"Transitioned STARTING → RUNNING (process is alive on port {state.port})"
             )
@@ -496,18 +508,16 @@ async def _auto_repair(
             MismatchType.DB_STARTING_DEAD,
         ):
             if server.status != ServerStatus.CRASHED:
-                server.crash(
-                    exit_code=-1,
-                    last_log_lines=[
-                        f"Runtime reconciliation: {m.detail}",
-                    ],
-                )
-                await repo.save(server)
+                await crash_from_runtime(server, provider, handle)
+                await save_reconciled(repo, server, event_bus)
                 actions.append(f"Marked CRASHED: {m.detail}")
                 repaired = True
 
         elif m.mismatch_type == MismatchType.DB_RUNNING_NO_SUPERVISOR:
-            actions.append("No automatic repair — supervisor not running but DB says RUNNING")
+            if state.has_tmux and state.pid_alive:
+                watch_running_server(server, provider, handle, event_bus)
+                actions.append("Attached running supervisor")
+                repaired = True
 
     if state.supervisor_running and not state.has_tmux:
         await RuntimeSupervisor.stop_for(state.server_id)
@@ -520,6 +530,7 @@ async def _auto_repair(
 async def reconcile_server_runtime(
     server: Server,
     repo: ServerRepository,
+    event_bus: EventBus | None = None,
 ) -> ReconciliationOutcome:
     sid = str(server.id)
     outcome = ReconciliationOutcome(server_id=sid, server_name=server.name)
@@ -536,11 +547,19 @@ async def reconcile_server_runtime(
         return outcome
 
     state = await _get_server_state(server, provider)
+    if provider_type == "docker" and not state.has_tmux and state.external_id:
+        try:
+            async with asyncio.timeout(3):
+                status = await provider.status(server.build_handle(provider_type))
+        except Exception:
+            return outcome
+        if status not in (ServerRuntimeStatus.STOPPED, ServerRuntimeStatus.EXITED_ERROR):
+            return outcome
     mismatches = _detect_mismatches(state)
     outcome.mismatches = mismatches
 
     if mismatches:
-        repaired, actions = await _auto_repair(server, state, mismatches, repo)
+        repaired, actions = await _auto_repair(server, state, mismatches, repo, event_bus)
         outcome.repaired = repaired
         outcome.actions = actions
 
@@ -554,6 +573,8 @@ async def reconcile_server_runtime(
 async def reconcile_all_runtimes(
     repo: ServerRepository,
     server_ids: list[str] | None = None,
+    *,
+    event_bus: EventBus | None = None,
 ) -> list[ReconciliationOutcome]:
     if server_ids:
         servers: list[Server] = []
@@ -571,7 +592,7 @@ async def reconcile_all_runtimes(
 
     outcomes: list[ReconciliationOutcome] = []
     for server in servers:
-        outcome = await reconcile_server_runtime(server, repo)
+        outcome = await reconcile_server_runtime(server, repo, event_bus)
         outcomes.append(outcome)
 
     repaired_count = sum(1 for o in outcomes if o.repaired)
@@ -628,7 +649,8 @@ async def reconcile_orphans(
                 is_owned = pid is not None and _is_project_owned_process(pid, servers_data_dir)
             except Exception:
                 logger.warning(
-                    "KILL_DECISION session=%s pid=%s scope=%s decision=SKIP reason='ownership-check-failed'",
+                    "KILL_DECISION session=%s pid=%s scope=%s decision=SKIP "
+                    "reason='ownership-check-failed'",
                     session,
                     pid,
                     scope,
@@ -650,7 +672,8 @@ async def reconcile_orphans(
                 )
                 proc_cwd = _get_process_cwd(pid) if pid else None
                 logger.info(
-                    "KILL_DECISION session=%s pid=%s scope=%s marker=%s cwd=%s decision=SKIP reason='not-project-owned'",
+                    "KILL_DECISION session=%s pid=%s scope=%s marker=%s cwd=%s "
+                    "decision=SKIP reason='not-project-owned'",
                     session,
                     pid,
                     scope,
@@ -676,7 +699,8 @@ async def reconcile_orphans(
         proc_cwd = _get_process_cwd(pid) if pid else None
         proc_start = _get_process_start_time(pid) if pid else None
         logger.info(
-            "KILL_DECISION session=%s pid=%s scope=%s marker=%s cwd=%s start_time=%s decision=KILL reason=%s",
+            "KILL_DECISION session=%s pid=%s scope=%s marker=%s cwd=%s start_time=%s "
+            "decision=KILL reason=%s",
             session,
             pid,
             scope,
@@ -741,7 +765,8 @@ async def reconcile_orphans(
                 )
                 proc_cwd = _get_process_cwd(pid)
                 logger.info(
-                    "KILL_DECISION pid=%s scope=%s marker=%s cwd=%s decision=SKIP reason='not-project-owned'",
+                    "KILL_DECISION pid=%s scope=%s marker=%s cwd=%s "
+                    "decision=SKIP reason='not-project-owned'",
                     pid,
                     scope,
                     env_marker,

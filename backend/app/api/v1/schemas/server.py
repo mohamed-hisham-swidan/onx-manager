@@ -175,7 +175,7 @@ class RuntimeDiagnosticsResponse(BaseResponse):
     alive: bool
     pid: int | None = None
     provider: str | None = None
-    uptime_seconds: float = 0.0
+    uptime_seconds: float | None = None
     heartbeat_age_seconds: float | None = None
     startup_duration_seconds: float | None = None
     restart_count: int = 0

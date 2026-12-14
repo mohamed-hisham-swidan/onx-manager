@@ -35,6 +35,65 @@ class _MockStreamReader:
         return b""
 
 
+async def test_dead_follow_drains_once_and_reconnects_only_after_start() -> None:
+    manager = ConsoleStreamManager(AsyncMock())
+    manager._running = True
+    queue: asyncio.Queue[str] = asyncio.Queue()
+    channel = "server:dead:console"
+    lines = [b"2026-01-01T00:00:00.123456789Z last", b"2026-01-01T00:01:00.000000001Z boot"]
+    processes = [MagicMock(stdout=_MockStreamReader([line]), stderr=None, returncode=0,
+                           wait=AsyncMock(return_value=0)) for line in lines]
+    waits = []
+
+    async def wake(key, timeout):
+        waits.append(timeout)
+        if len(waits) == 1:
+            return False
+        if len(waits) == 2:
+            manager.notify_container_started(key)
+            return True
+        manager._running = False
+        return False
+
+    with (
+        patch.object(manager, "_resolve_target", AsyncMock(return_value=("cid", "docker", None))),
+        patch.object(manager, "_container_exited", AsyncMock(return_value=True)),
+        patch.object(manager, "_wait_or_wake", wake),
+        patch("asyncio.create_subprocess_exec", AsyncMock(side_effect=processes)) as spawn,
+    ):
+        await manager._docker_logs_producer("cid", queue, tail="200", channel=channel)
+    assert spawn.await_count == 2 and min(waits) >= 5
+    assert [queue.get_nowait(), queue.get_nowait()] == [line.decode() for line in lines]
+    assert queue.empty()
+
+
+async def test_same_container_resume_skips_inclusive_boundary_and_backs_off() -> None:
+    manager = ConsoleStreamManager(AsyncMock())
+    manager._running = True
+    stamp = "2026-01-01T00:00:00.123456789Z"
+    old = f"{stamp} old".encode()
+    new = b"2026-01-01T00:00:00.123456790Z next"
+    queue: asyncio.Queue[str] = asyncio.Queue()
+    processes = [MagicMock(stdout=_MockStreamReader(lines), stderr=None, returncode=1,
+                           wait=AsyncMock(return_value=1)) for lines in ([old], [old, new])]
+    waits = []
+
+    async def wait(_channel, delay):
+        waits.append(delay)
+        manager._running = len(waits) < 2
+        return False
+
+    with (
+        patch.object(manager, "_wait_or_wake", wait),
+        patch("asyncio.create_subprocess_exec", AsyncMock(side_effect=processes)) as spawn,
+    ):
+        await manager._docker_logs_producer("cid", queue, tail="200")
+    assert waits == [0.5, 1.0]
+    assert spawn.await_args.args[-3:] == ("--since", stamp, "cid")
+    assert [queue.get_nowait(), queue.get_nowait()] == [old.decode(), new.decode()]
+    assert queue.empty()
+
+
 @pytest.mark.asyncio
 async def test_notify_container_started_reattaches_with_tail_200_and_filters_daemon_stderr() -> (
     None

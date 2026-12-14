@@ -194,7 +194,15 @@ class GetServerRuntimeDiagnosticsHandler(QueryHandler[GetServerRuntimeDiagnostic
             except Exception:
                 pass
 
-        if container_info.get("running") and container_info.get("uptime_seconds"):
+        if provider_type == "docker" and not alive and provider_status != "unprovisioned":
+            uptime = None
+            pid = None
+            provider_status = container_info.get("state") or provider_status
+            if status in ("running", "starting") and provider_status in (
+                "exited", "dead", "exited_error", "stopped",
+            ):
+                status = "crashed"
+        elif container_info.get("running") and container_info.get("uptime_seconds"):
             uptime = float(container_info["uptime_seconds"])
         elif alive and branch_started_at:
             uptime = max(0.0, time.time() - branch_started_at)

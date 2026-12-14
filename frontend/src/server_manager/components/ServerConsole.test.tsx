@@ -529,6 +529,22 @@ describe("ServerConsole Component", () => {
     expect(screen.queryByTestId("crash-alert-banner")).not.toBeInTheDocument();
   });
 
+  it("scrolls for new output but not a replay split across four frames", async () => {
+    const history = Array.from({ length: 200 }, (_, i) => `[INFO] event ${i}`);
+    mockGetServerConsole.mockResolvedValue({ lines: history });
+    renderConsole({ serverId: "replay" });
+    await findConsoleLine(history[199]);
+    const viewport = screen.getByTestId("console-output-viewport");
+    const scroll = vi.fn();
+    Object.defineProperty(viewport, "scrollTop", { set: scroll, get: () => 0, configurable: true });
+    for (let i = 0; i < 200; i += 50) {
+      act(() => notifyConsoleListeners("replay", history.slice(i, i + 50)));
+    }
+    expect(scroll).not.toHaveBeenCalled();
+    act(() => notifyConsoleListeners("replay", ["[INFO] fresh"]));
+    expect(scroll).toHaveBeenCalledTimes(1);
+  });
+
   it("appends live console lines received via WebSocket stream", async () => {
     renderConsole({ serverId: "srv-live" });
     await screen.findByText(/Done \(2\.4s\)!/);

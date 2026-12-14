@@ -31,6 +31,7 @@ from app.core.container_hardening import (
     validate_docker_image,
     validate_network_mode,
 )
+from app.core.event_bus import EventBus
 from app.core.exceptions import (
     InfrastructureError,
     NotFoundError,
@@ -56,6 +57,7 @@ from app.modules.versioning.application.mode_guard import ensure_versioning_allo
 from app.modules.versioning.application.scheduling.admission import (
     RuntimeAdmissionScheduler,
 )
+from app.modules.versioning.domain.events import BranchRuntimeStoppedEvent
 from app.modules.versioning.domain.port_sets import HostPortSet
 from app.modules.versioning.infrastructure.class_c_snapshot import ClassCSnapshotService
 from app.modules.versioning.infrastructure.clean_export import (
@@ -85,7 +87,10 @@ _ACTIVE_BRANCH_RECONCILE_STATUSES = ("starting", "running", "stopping")
 _PROVISIONED_BRANCH_STATUSES = ("starting", "running", "stopped", "crashed")
 _RESUMABLE_BRANCH_STATUSES = ("stopped", "crashed")
 _DOCKER_INSPECT_TIMEOUT_SECONDS = 2.5
-_DOCKER_INSPECT_FORMAT = "{{.State.Running}}|{{.State.ExitCode}}|{{.State.OOMKilled}}"
+_DOCKER_INSPECT_FORMAT = (
+    "{{.State.Running}}|{{.State.ExitCode}}|{{.State.OOMKilled}}|"
+    "{{.State.Status}}|{{.State.FinishedAt}}"
+)
 
 
 async def _default_reconcile_docker_runner(args: list[str]) -> tuple[int, str]:
@@ -131,6 +136,8 @@ def _parse_docker_inspect_liveness(
         if running_token == "true":
             return False, None, None, False
         if running_token == "false":
+            if len(parts) >= 4 and parts[3] not in ("exited", "dead"):
+                return False, None, None, False
             exit_code: int | None = None
             if len(parts) >= 2 and parts[1]:
                 with contextlib.suppress(ValueError):
@@ -141,7 +148,7 @@ def _parse_docker_inspect_liveness(
         return False, None, None, False
 
     lower_out = str(out).lower()
-    if "no such" in lower_out or "not found" in lower_out:
+    if "no such container" in lower_out or "no such object" in lower_out:
         return True, "crashed", None, False
     return False, None, None, False
 
@@ -230,6 +237,22 @@ async def _check_branch_boot_ready(
         return False
 
 
+async def reconcile_branch_exits(
+    event_bus: EventBus | None, *, runtime_id: str | None = None
+) -> list[str]:
+    from app.core.persistence.unit_of_work import UnitOfWork
+
+    events: list[BranchRuntimeStoppedEvent] = []
+    async with UnitOfWork(event_bus) as uow:
+        healed = await reconcile_stale_branch_runtimes(
+            uow.session, runtime_id=runtime_id, event_bus=event_bus, stopped_events=events,
+            require_container_id=runtime_id is not None,
+        )
+        for event in events:
+            uow.add_event(event)
+    return healed
+
+
 async def reconcile_stale_branch_runtimes(
     db: AsyncSession | AsyncConnection,
     *,
@@ -237,6 +260,9 @@ async def reconcile_stale_branch_runtimes(
     docker_runner: Callable[[list[str]], Awaitable[tuple[int, str]]] | None = None,
     grace_seconds: float = 120.0,
     require_container_id: bool = False,
+    runtime_id: str | None = None,
+    event_bus: EventBus | None = None,
+    stopped_events: list[BranchRuntimeStoppedEvent] | None = None,
     branch_service: GitBranchService | None = None,
     server_roots: Mapping[str, str | os.PathLike[str]] | None = None,
 ) -> list[str]:
@@ -266,6 +292,8 @@ async def reconcile_stale_branch_runtimes(
     )
     if server_id is not None:
         stmt = stmt.where(rt_tbl.c.server_id == server_id)
+    if runtime_id is not None:
+        stmt = stmt.where(rt_tbl.c.id == runtime_id)
     if require_container_id:
         stmt = stmt.where(
             rt_tbl.c.container_id.is_not(None),
@@ -316,15 +344,37 @@ async def reconcile_stale_branch_runtimes(
             rc, out
         )
         if confirmed_dead and new_status is not None:
+            fields = out.strip().split("|")
+            if rc == 0 and len(fields) >= 5:
+                from app.modules.server.infrastructure.signal_detection import (
+                    parse_rfc3339_timestamp,
+                )
+
+                row["finished_at"] = parse_rfc3339_timestamp(fields[4])
+                if stopped_events is not None:
+                    with contextlib.suppress(TimeoutError, OSError):
+                        rc_logs, logs = await asyncio.wait_for(
+                            runner(["logs", "--tail", "200", target]),
+                            timeout=_DOCKER_INSPECT_TIMEOUT_SECONDS,
+                        )
+                        if rc_logs == 0:
+                            row["last_log_lines"] = logs.splitlines()
+                if row["status"] != "stopping" or oom_killed:
+                    new_status = "crashed"
             dead_rows.append((row, new_status, exit_code, oom_killed))
-        elif str(row.get("status") or "") == "starting":
+        elif runtime_id is None and str(row.get("status") or "") == "starting":
             live_starting_rows.append((row, target))
 
     # Detach before flushing runtime updates: provider cleanup uses its own transaction.
     for row, *_ in dead_rows:
         branch = str(row.get("branch_name") or "").strip()
         if branch and branch != "main":
-            await _teardown_branch_exposure_best_effort(str(row["server_id"]), branch)
+            if event_bus is not None:
+                await _teardown_branch_exposure_best_effort(
+                    str(row["server_id"]), branch, event_bus=event_bus
+                )
+            else:
+                await _teardown_branch_exposure_best_effort(str(row["server_id"]), branch)
 
     healed_rows: list[dict[str, Any]] = []
     healed_ids: list[str] = []
@@ -340,7 +390,7 @@ async def reconcile_stale_branch_runtimes(
             if db_rt is None or db_rt.status not in _ACTIVE_BRANCH_RECONCILE_STATUSES:
                 continue
             db_rt.status = new_status
-            db_rt.stopped_at = now
+            db_rt.stopped_at = row.get("finished_at") or now
             db_rt.exit_code = exit_code
             db_rt.oom_killed = oom_killed
             healed_rows.append(row)
@@ -377,7 +427,7 @@ async def reconcile_stale_branch_runtimes(
                 )
                 .values(
                     status=new_status,
-                    stopped_at=now,
+                    stopped_at=row.get("finished_at") or now,
                     exit_code=exit_code,
                     oom_killed=oom_killed,
                 )
@@ -516,6 +566,15 @@ async def reconcile_stale_branch_runtimes(
                     resolved_branch_service.unlock_worktree, sid, root_path, bname
                 )
 
+    if stopped_events is not None:
+        for row, _, exit_code, oom_killed in dead_rows:
+            if str(row["id"]) in healed_ids:
+                stopped_events.append(BranchRuntimeStoppedEvent(
+                    server_id=str(row["server_id"]), branch_name=str(row["branch_name"]),
+                    runtime_id=str(row["id"]), exit_code=exit_code, oom_killed=oom_killed,
+                    last_log_lines=row.get("last_log_lines", []),
+                    actor_type="system",
+                ))
     return [*healed_ids, *promoted_ids]
 
 
@@ -1233,12 +1292,14 @@ def read_branch_rcon_password(runtime: ServerRuntimeModel) -> str:
     return ""
 
 
-async def _teardown_branch_exposure_best_effort(server_id: str, branch_name: str) -> None:
+async def _teardown_branch_exposure_best_effort(
+    server_id: str, branch_name: str, event_bus: EventBus | None = None
+) -> None:
     """Stop any branch-scoped tunnel or UPnP mapping on container stop/destroy."""
     with contextlib.suppress(Exception):
         from app.modules.exposure.application.commands import teardown_branch_exposure
 
-        await teardown_branch_exposure(server_id, branch_name)
+        await teardown_branch_exposure(server_id, branch_name, event_bus=event_bus)
 
 
 @dataclass

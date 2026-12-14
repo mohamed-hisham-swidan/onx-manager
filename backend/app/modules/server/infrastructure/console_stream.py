@@ -8,6 +8,7 @@ import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+from app.core.event_bus import EventBus
 from app.core.persistence.db import database
 from app.modules.server.infrastructure.models import ServerModel
 
@@ -74,8 +75,10 @@ class ConsoleStreamManager:
         batch_lines: int = MAX_BATCH_LINES,
         batch_timeout: float = BATCH_TIMEOUT_SECONDS,
         max_buffer_lines: int = MAX_BUFFER_LINES,
+        event_bus: EventBus | None = None,
     ) -> None:
         self._broadcast_fn = broadcast_fn
+        self._event_bus = event_bus
         self._debounce_seconds = debounce_seconds
         self._batch_lines = batch_lines
         self._batch_timeout = batch_timeout
@@ -381,6 +384,37 @@ class ConsoleStreamManager:
             except asyncio.CancelledError:
                 return
 
+    async def _container_exited(self, channel: str | None, name: str) -> bool:
+        if channel and channel.startswith("server:") and self._event_bus is not None:
+            from app.modules.server.application.lifecycle_lock import (
+                get_lifecycle_lease_manager,
+            )
+            from app.modules.server.application.reconciliation import (
+                check_container_exit,
+                sql_get_server,
+            )
+            from app.modules.server.domain.aggregate import ServerStatus
+            from app.modules.shared.value_objects import ServerId
+
+            sid = channel.split(":")[1]
+            server = await sql_get_server(ServerId(sid))
+            if server.runtime.external_id != name:
+                return False
+            if server.status in (ServerStatus.STOPPED, ServerStatus.CRASHED):
+                return True
+            if not await get_lifecycle_lease_manager().has_active_lease(sid):
+                return await check_container_exit(server, self._event_bus)
+
+        from app.modules.server.infrastructure.providers import provider_factory
+        from app.modules.server.infrastructure.providers.base import (
+            ServerHandle,
+            ServerRuntimeStatus,
+        )
+
+        async with asyncio.timeout(3):
+            status = await provider_factory.get("docker").status(ServerHandle("docker", "", name))
+        return status in (ServerRuntimeStatus.STOPPED, ServerRuntimeStatus.EXITED_ERROR)
+
     async def _stream_pipe_lines(
         self,
         stream: asyncio.StreamReader | None,
@@ -388,6 +422,8 @@ class ConsoleStreamManager:
         container_name: str,
         *,
         filter_daemon_errors: bool,
+        cursor: list[str],
+        since: str,
     ) -> None:
         if stream is None:
             return
@@ -399,6 +435,14 @@ class ConsoleStreamManager:
             if filter_daemon_errors and _is_docker_daemon_error(line):
                 logger.debug("docker logs daemon stderr [%s]: %s", container_name, line)
                 continue
+            stamp, _, _ = line.partition(" ")
+            if stamp.endswith("Z") and len(stamp) >= 20 and stamp[10] == "T":
+                # Docker --since includes the boundary. Never drop equal timestamps
+                # within a live batch, only the prefix from a previous attachment.
+                if stamp <= since:
+                    continue
+                if stamp > cursor[0]:
+                    cursor[0] = stamp
             await self._enqueue_line(queue, line)
 
     async def _docker_logs_producer(
@@ -412,6 +456,8 @@ class ConsoleStreamManager:
         backoff = 0.5
         current_container = container_name
         current_tail = tail
+        cursor = [""]
+        exited = False
         first_attempt = True
         while self._running:
             if channel is not None and not first_attempt:
@@ -433,7 +479,15 @@ class ConsoleStreamManager:
                 if resolved_name != current_container:
                     current_container = resolved_name
                     current_tail = REATTACH_TAIL_LINES
+                    cursor[0] = ""
+                    exited = False
                     backoff = 0.5
+                elif exited:
+                    if await self._wait_or_wake(channel, 10.0):
+                        exited = False
+                        current_tail = REATTACH_TAIL_LINES
+                        cursor[0] = ""
+                    continue
             first_attempt = False
 
             proc = None
@@ -442,13 +496,14 @@ class ConsoleStreamManager:
                 # Keep stderr separated so transient Docker daemon errors (e.g.
                 # "No such container" during container swap) are filtered out while
                 # genuine container stderr (JVM errors / crash traces) still streams.
+                since = cursor[0]
+                position = ("--since", since) if since else ("--tail", current_tail)
                 proc = await asyncio.create_subprocess_exec(
                     "docker",
                     "logs",
                     "--follow",
                     "--timestamps",
-                    "--tail",
-                    current_tail,
+                    *position,
                     current_container,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -456,10 +511,8 @@ class ConsoleStreamManager:
                 )
                 if channel is not None:
                     self._active_procs[channel] = proc
-                # On any subsequent re-attach after container stop/swap/error, capture
-                # early boot lines instead of dropping output printed during recreation.
-                current_tail = REATTACH_TAIL_LINES
-                backoff = 0.5
+                started = time.monotonic()
+                current_tail = "0"
 
                 if proc.stderr is not None:
                     stderr_task = asyncio.create_task(
@@ -468,6 +521,8 @@ class ConsoleStreamManager:
                             queue,
                             current_container,
                             filter_daemon_errors=True,
+                            cursor=cursor,
+                            since=since,
                         ),
                         name=f"docker-stderr-{current_container}",
                     )
@@ -476,12 +531,21 @@ class ConsoleStreamManager:
                     queue,
                     current_container,
                     filter_daemon_errors=True,
+                    cursor=cursor,
+                    since=since,
                 )
                 if stderr_task is not None:
                     with contextlib.suppress(asyncio.CancelledError):
                         await stderr_task
-                with contextlib.suppress(Exception):
-                    await proc.wait()
+                await proc.wait()
+                if time.monotonic() - started >= 10:
+                    backoff = 0.5
+                if self._running and (proc.returncode == 0 or self._event_bus is not None):
+                    exited = await self._container_exited(channel, current_container)
+                    if exited:
+                        if channel is None:
+                            return
+                        continue
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -507,6 +571,9 @@ class ConsoleStreamManager:
                 woken = await self._wait_or_wake(channel, backoff)
             except asyncio.CancelledError:
                 break
+            if woken:
+                cursor[0] = ""
+                current_tail = REATTACH_TAIL_LINES
             backoff = 0.5 if woken else min(5.0, backoff * 2)
 
     async def _file_tail_producer(

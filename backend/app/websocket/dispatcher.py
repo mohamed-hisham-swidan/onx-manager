@@ -29,6 +29,7 @@ WS_DISPATCH_ALLOWLIST: list[str] = [
     "ServerStoppingEvent",
     "ServerStoppedEvent",
     "ServerCrashedEvent",
+    "BranchRuntimeStoppedEvent",
     "ServerConfigChangedEvent",
     "ServerDeletedEvent",
     "ServerDiscoveredEvent",

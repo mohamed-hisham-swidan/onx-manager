@@ -17,9 +17,10 @@ from app.modules.server.application.lifecycle_lock import (
     LifecycleRecoveryRequiredError,
     get_lifecycle_lease_manager,
 )
+from app.modules.server.application.reconciliation import sql_get_server, sql_save_server
 from app.modules.server.application.runtime_ownership import _port_is_listening, _wait_for_port_free
 from app.modules.server.application.supervisor import RuntimeSupervisor
-from app.modules.server.domain.aggregate import Server, ServerStatus
+from app.modules.server.domain.aggregate import ServerStatus
 from app.modules.server.domain.value_objects import (
     build_server_handle,
     default_provider_for_platform,
@@ -192,7 +193,7 @@ class StopServerHandler(CommandHandler[StopServerCommand]):
                     provider=provider,
                     handle=handle,
                     repo_get=sql_get_server,
-                    repo_save=lambda s: sql_save_server(s, self._event_bus),
+                    repo_save=lambda s: sql_save_server(s, self._event_bus, expected_handle=handle),
                     startup_timeout=effective_startup_timeout(current.startup_timeout_seconds),
                 )
             warnings = [] if confirmed else [failure]
@@ -220,16 +221,3 @@ class StopServerHandler(CommandHandler[StopServerCommand]):
                     "provider_errors": warnings,
                 },
             )
-
-
-async def sql_get_server(sid: ServerId) -> Server:
-    async with UnitOfWork() as uow:
-        return await SQLServerRepository(uow.session).get(sid)
-
-
-async def sql_save_server(server: Server, event_bus: EventBus) -> None:
-    async with UnitOfWork(event_bus) as uow:
-        await SQLServerRepository(uow.session).save(server)
-        for event in server.collect_events():
-            uow.add_event(event)
-        await uow.commit()

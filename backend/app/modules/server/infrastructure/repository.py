@@ -3,13 +3,16 @@ from __future__ import annotations
 import json
 import shlex
 from dataclasses import asdict
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, cast
 
-from sqlalchemy import select
+from sqlalchemy import CursorResult, select, text, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.event_bus import EventBus
 from app.core.exceptions import InvalidValueError
-from app.modules.server.domain.aggregate import Server
+from app.modules.server.domain.aggregate import Server, ServerStatus
 from app.modules.server.domain.repository import ServerFilters, ServerRepository
 from app.modules.server.domain.value_objects import (
     CpuAllocation,
@@ -26,12 +29,59 @@ from app.modules.server.domain.value_objects import (
     default_provider_for_platform,
 )
 from app.modules.server.infrastructure.models import ServerMembershipModel, ServerModel
+from app.modules.server.infrastructure.providers.base import ServerHandle
 from app.modules.shared.value_objects import MinecraftVersion, ServerId
 
 
 class SQLServerRepository(ServerRepository):
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def claim_exit(
+        self, handle: ServerHandle, status: ServerStatus, *, stopping: bool
+    ) -> bool:
+        """Only one observer may finish a particular Docker boot."""
+        if handle.provider != "docker" or status not in (
+            ServerStatus.STOPPED, ServerStatus.CRASHED,
+        ):
+            return True
+        now = datetime.now(UTC)
+        try:
+            conn = await self._session.connection()
+            lease_row = await self._session.execute(
+                text(
+                    "SELECT 1 FROM server_lifecycle_leases "
+                    "WHERE server_id = :sid AND owner_token IS NOT NULL "
+                    "AND (expires_at > :now OR owner_token LIKE 'effect:%')"
+                ),
+                {
+                    "sid": handle.server_id,
+                    "now": now.isoformat() if conn.dialect.name == "sqlite" else now,
+                },
+            )
+            if lease_row.scalar_one_or_none() == 1:
+                return False
+        except OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+        result = await self._session.execute(
+            update(ServerModel)
+            .where(
+                ServerModel.id == handle.server_id,
+                ServerModel.external_id == handle.external_id,
+                ServerModel.deployment_start_time == handle.metadata.get("start_time"),
+                ServerModel.status.in_(
+                    ("stopping",) if stopping else ("starting", "running")
+                ),
+            )
+            .values(status=status.value)
+        )
+        return cast(CursorResult[Any], result).rowcount == 1
+
+    async def commit_events(self, server: Server, event_bus: EventBus) -> None:
+        await self._session.commit()
+        for event in server.collect_events():
+            await event_bus.publish(event)
 
     async def get(self, id: ServerId) -> Server:
         model = await self._session.get(ServerModel, str(id))

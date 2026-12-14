@@ -22,7 +22,6 @@ from app.modules.backup.application.restore_service import RestoreError, consume
 from app.modules.plugin.application.services.plugin_deletion_service import (
     consume_pending_plugin_deletions,
 )
-from app.modules.server.application.commands.stop_server import sql_get_server, sql_save_server
 from app.modules.server.application.lifecycle_lock import (
     LeaseToken,
     LifecycleRecoveryRequiredError,
@@ -37,6 +36,7 @@ from app.modules.server.application.logging_utils import (
     progress_phase,
     startup_timeline,
 )
+from app.modules.server.application.reconciliation import sql_get_server, sql_save_server
 from app.modules.server.application.runtime_ownership import (
     _port_is_listening,
     resolve_docker_host_rcon_port,
@@ -475,7 +475,9 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                         provider=provider,
                         handle=handle,
                         repo_get=sql_get_server,
-                        repo_save=lambda s: sql_save_server(s, self._event_bus),
+                        repo_save=lambda s: sql_save_server(
+                            s, self._event_bus, expected_handle=handle
+                        ),
                         startup_timeout=float(
                             server.startup_timeout_seconds
                             or get_live_settings().server_startup_timeout_seconds
@@ -1126,8 +1128,8 @@ class StartServerHandler(CommandHandler[StartServerCommand]):
                 server=server,
                 provider=provider,
                 handle=handle,
-                repo_get=lambda s_id: sql_get_server(s_id),
-                repo_save=lambda s: sql_save_server(s, self._event_bus),
+                repo_get=sql_get_server,
+                repo_save=lambda s: sql_save_server(s, self._event_bus, expected_handle=handle),
                 startup_timeout=float(
                     server.startup_timeout_seconds
                     or get_live_settings().server_startup_timeout_seconds

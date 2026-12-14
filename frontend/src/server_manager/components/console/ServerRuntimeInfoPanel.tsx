@@ -88,7 +88,7 @@ export function ServerRuntimeInfoPanel({
   const resolvedGamePort = gamePort ?? runtime?.port ?? (isBranchView ? "—" : server.port);
   const resolvedRconPort = rconPort ?? runtime?.rcon_port ?? null;
   const uptimeSeconds =
-    runtime?.uptime_seconds ?? (isBranchView ? null : server.uptime_seconds ?? null);
+    runtime ? runtime.uptime_seconds : isBranchView ? null : server.uptime_seconds ?? null;
   const rootPath = isBranchView ? null : server.root_path ?? null;
   const [hidden, setHidden] = useState(() => {
     try { return localStorage.getItem("onx.hideHostPath") === "true"; }

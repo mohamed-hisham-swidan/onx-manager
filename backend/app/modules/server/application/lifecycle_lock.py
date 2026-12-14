@@ -384,6 +384,29 @@ class ServerLifecycleLeaseManager:
                 logger.debug("Lease renewal failed for %s: %s", token.server_id, exc)
                 return False
 
+    async def has_active_lease(self, server_id: str) -> bool:
+        """Return True if a lifecycle lease or recovery fence is currently held."""
+        now = datetime.now(UTC)
+        try:
+            async with self._get_session_factory()() as session:
+                conn = await session.connection()
+                row = await session.execute(
+                    text(
+                        "SELECT 1 FROM server_lifecycle_leases "
+                        "WHERE server_id = :sid AND owner_token IS NOT NULL "
+                        "AND (expires_at > :now OR owner_token LIKE 'effect:%')"
+                    ),
+                    {
+                        "sid": server_id,
+                        "now": now.isoformat() if conn.dialect.name == "sqlite" else now,
+                    },
+                )
+                return row.scalar_one_or_none() == 1
+        except OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return False
+            raise
+
     async def assert_current(self, token: LeaseToken) -> None:
         """Recheck the durable fence before committing a lifecycle transition."""
         if not token.is_lost:

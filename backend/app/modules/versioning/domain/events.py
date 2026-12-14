@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pydantic import Field
+
 from app.core.event_bus import DomainEvent
 
 
@@ -47,6 +49,7 @@ class BranchRuntimeStartedEvent(DomainEvent):
 
 
 class BranchRuntimeStoppedEvent(DomainEvent):
+    last_log_lines: list[str] = Field(default_factory=list, exclude=True)
     server_id: str
     branch_name: str
     runtime_id: str

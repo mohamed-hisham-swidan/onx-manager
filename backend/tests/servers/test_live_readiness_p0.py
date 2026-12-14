@@ -26,6 +26,7 @@ from app.modules.server.application.commands.stop_server import (
 from app.modules.server.application.reconciliation import reconcile_servers
 from app.modules.server.application.supervisor import RuntimeSupervisor
 from app.modules.server.domain.aggregate import Server, ServerStatus
+from app.modules.server.domain.diagnostics import RuntimeDiagnostics
 from app.modules.server.domain.value_objects import (
     JavaArguments,
     MemoryAllocation,
@@ -449,6 +450,305 @@ async def test_reconciliation_running_live_container_not_ready_demotes_to_starti
         assert reloaded.status == ServerStatus.STARTING
 
 
+@pytest.mark.parametrize(
+    "initial", [ServerStatus.RUNNING, ServerStatus.STARTING, ServerStatus.CRASHED]
+)
+async def test_ready_server_watch_publishes_external_exit(initial, tmp_path: Path) -> None:
+    from app.modules.health.application.event_handlers.server_crashed_handler import (
+        HandleServerCrashHandler,
+    )
+    from app.modules.health.domain.value_objects import EvidenceBundle
+
+    sid = "ready-watch"
+    server = _make_server(sid, status=initial, start_time=100, root_path=str(tmp_path))
+    async with database.session_factory() as session:
+        await SQLServerRepository(session).save(server)
+        await session.commit()
+    bus = EventBus()
+    handler = HandleServerCrashHandler(bus)
+    handler._collector.collect = AsyncMock(return_value=EvidenceBundle(sid, "exit-evidence"))
+    handler._recovery.trigger = AsyncMock(return_value=MagicMock(events=[]))
+    classified = MagicMock(handle=AsyncMock())
+    crashed = MagicMock(handle=AsyncMock())
+    bus.subscribe("ServerCrashedEvent", handler)
+    bus.subscribe("ServerCrashedEvent", crashed)
+    bus.subscribe("CrashClassifiedEvent", classified)
+    provider = MagicMock(provider_type="docker")
+    provider.status = AsyncMock(
+        side_effect=[ServerRuntimeStatus.RUNNING, ServerRuntimeStatus.EXITED_ERROR]
+    )
+    provider.verify_process = AsyncMock(return_value=False)
+    provider.collect_diagnostics = AsyncMock(
+        return_value=RuntimeDiagnostics(
+            exit_code=143,
+            last_log_lines=["process terminated"],
+        )
+    )
+    with (
+        patch(
+            "app.modules.server.application.reconciliation.provider_factory.get",
+            return_value=provider,
+        ),
+        patch(
+            "app.modules.server.infrastructure.signal_detection.check_runtime_boot_readiness",
+            AsyncMock(return_value=True),
+        ) as ready,
+        patch.object(RuntimeSupervisor, "start", new=AsyncMock()),
+        patch.object(RuntimeSupervisor, "_verify_startup", new=AsyncMock()) as verify,
+        patch("app.modules.server.application.supervisor.asyncio.sleep", new=AsyncMock()),
+    ):
+        async with database.session_factory() as session:
+            result = await reconcile_servers(SQLServerRepository(session), event_bus=bus)
+        assert result[0]["new_status"] == "running"
+        supervisor = RuntimeSupervisor.get_for(sid)
+        assert supervisor is not None
+        await supervisor._run()
+    ready.assert_awaited_once()
+    verify.assert_not_awaited()
+    crashed.handle.assert_awaited_once()
+    assert crashed.handle.await_args.args[0].exit_code == 143
+    classified.handle.assert_awaited_once()
+    async with database.session_factory() as session:
+        assert (
+            await SQLServerRepository(session).get(ServerId(sid))
+        ).status == ServerStatus.CRASHED
+
+
+@pytest.mark.parametrize(
+    "status", [ServerStatus.RUNNING, ServerStatus.STARTING, ServerStatus.STOPPING]
+)
+async def test_missing_stats_confirm_exit_without_metric_replay(status, tmp_path: Path) -> None:
+    sid = "lost-runtime"
+    server = _make_server(sid, status=status, start_time=100, root_path=str(tmp_path))
+    async with database.session_factory() as session:
+        await SQLServerRepository(session).save(server)
+        await session.commit()
+    bus = EventBus()
+    listener = MagicMock(handle=AsyncMock())
+    stopping = status == ServerStatus.STOPPING
+    bus.subscribe("ServerStoppedEvent" if stopping else "ServerCrashedEvent", listener)
+    collector = MetricsCollector(bus)
+    collector._last_valid_container_stats[sid] = (100.0, ContainerStats("old", ram_used_mb=512))
+    provider = MagicMock()
+    provider.status = AsyncMock(
+        return_value=(ServerRuntimeStatus.STOPPED if stopping else ServerRuntimeStatus.EXITED_ERROR)
+    )
+    provider.collect_diagnostics = AsyncMock(
+        return_value=RuntimeDiagnostics(
+            exit_code=0 if stopping else 137,
+            oom_killed=not stopping,
+            finished_at="2026-01-01T00:00:00Z",
+            last_log_lines=["last message"],
+        )
+    )
+    prometheus = MagicMock()
+    with (
+        patch.object(mc_task, "_collector", collector),
+        patch.object(mc_task, "_prometheus", prometheus),
+        patch.object(collector, "fetch_docker_stats", AsyncMock(return_value={})),
+        patch(
+            "app.modules.server.application.reconciliation.provider_factory.get",
+            return_value=provider,
+        ),
+        patch(
+            "app.modules.monitoring.infrastructure.collector.SQLMetricRepository.record"
+        ) as record,
+    ):
+        await mc_task.run_metrics_collection_task({})
+    listener.handle.assert_awaited_once()
+    if not stopping:
+        event = listener.handle.await_args.args[0]
+        assert event.exit_code == 137 and event.oom_killed
+        assert event.last_log_lines == ["last message"]
+        assert event.finished_at == "2026-01-01T00:00:00Z"
+    assert sid not in collector._last_valid_container_stats
+    record.assert_not_called()
+    prometheus.update_cpu.assert_not_called()
+    prometheus.update_ram.assert_not_called()
+    async with database.session_factory() as session:
+        saved = await SQLServerRepository(session).get(ServerId(sid))
+        assert saved.status == (ServerStatus.STOPPED if stopping else ServerStatus.CRASHED)
+
+
+async def test_dead_branch_missing_from_stats_publishes_exit() -> None:
+    from app.modules.versioning.infrastructure import branch_runtime_service as service
+    from app.modules.versioning.infrastructure.models import (
+        ServerBranchModel,
+        ServerCommitModel,
+        ServerRuntimeModel,
+    )
+    from tests.helpers import seed_server
+
+    await seed_server("branch-host", "Branch host", None)
+    runtime = ServerRuntimeModel(
+        id="lost",
+        server_id="branch-host",
+        branch_name="dev",
+        status="running",
+        container_id="gone",
+        commit_id="a" * 40,
+    )
+    async with database.session_factory() as session:
+        session.add(
+            ServerCommitModel(
+                id="a" * 40, server_id="branch-host", message="base", manifest_json={}
+            )
+        )
+        session.add(
+            ServerBranchModel(
+                id="dev",
+                server_id="branch-host",
+                name="dev",
+                active_runtime_id="lost",
+                runtime_status="running",
+            )
+        )
+        await session.flush()
+        session.add(runtime)
+        await session.commit()
+    bus = EventBus()
+    listener = MagicMock(handle=AsyncMock())
+    bus.subscribe("BranchRuntimeStoppedEvent", listener)
+    collector = MetricsCollector(bus)
+    runner = AsyncMock(side_effect=[(0, "false|137|true|exited|2026-01-01T00:00:00Z"), (0, "end")])
+    with (
+        patch.object(collector, "fetch_docker_stats", AsyncMock(return_value={})),
+        patch.object(service, "_default_reconcile_docker_runner", runner),
+        patch.object(service, "_teardown_branch_exposure_best_effort", AsyncMock()),
+    ):
+        await collector.collect_all(branches=[runtime])
+        await collector.collect_all(branches=[runtime])
+    listener.handle.assert_awaited_once()
+    event = listener.handle.await_args.args[0]
+    assert event.branch_name == "dev" and event.exit_code == 137 and event.oom_killed
+    assert event.last_log_lines == ["end"]
+    assert runner.await_count == 2
+    async with database.session_factory() as session:
+        row = await session.get(ServerRuntimeModel, "lost")
+        assert row.status == "crashed" and row.stopped_at.year == 2026
+        assert (await session.get(ServerBranchModel, "dev")).runtime_status == "crashed"
+
+
+@pytest.mark.asyncio
+async def test_stop_server_does_not_race_with_metrics_collector_or_console_exit_check(
+    tmp_path: Path,
+) -> None:
+    from app.modules.server.application.lifecycle_lock import get_lifecycle_lease_manager
+    from app.modules.server.infrastructure.console_stream import ConsoleStreamManager
+
+    sid = "stop-race-docker"
+    server = _make_server(
+        sid,
+        status=ServerStatus.RUNNING,
+        external_id="cid-stop-race",
+        start_time=100,
+        root_path=str(tmp_path),
+    )
+    async with database.session_factory() as session:
+        await SQLServerRepository(session).save(server)
+        await session.commit()
+
+    bus = EventBus()
+    crashed_listener = MagicMock(handle=AsyncMock())
+    stopped_listener = MagicMock(handle=AsyncMock())
+    bus.subscribe("ServerCrashedEvent", crashed_listener)
+    bus.subscribe("ServerStoppedEvent", stopped_listener)
+
+    collector = MetricsCollector(bus)
+    stream_manager = ConsoleStreamManager(AsyncMock(), event_bus=bus)
+    console_saw_exit: list[bool] = []
+
+    provider = MagicMock(provider_type="docker")
+    provider.status = AsyncMock(return_value=ServerRuntimeStatus.EXITED_ERROR)
+    provider.collect_diagnostics = AsyncMock(
+        return_value=RuntimeDiagnostics(exit_code=137, last_log_lines=["killed"])
+    )
+
+    async def _stop_with_concurrent_observers(_handle: object, force: bool = False) -> bool:
+        assert force is True
+        # Simulate both MetricsCollector and ConsoleStreamManager observing the
+        # just-killed container while StopServerHandler holds the lifecycle lease.
+        await mc_task.run_metrics_collection_task({})
+        exited = await stream_manager._container_exited(f"server:{sid}:console", "cid-stop-race")
+        console_saw_exit.append(exited)
+        return False
+
+    provider.stop = AsyncMock(side_effect=_stop_with_concurrent_observers)
+
+    with (
+        patch.object(mc_task, "_collector", collector),
+        patch.object(collector, "fetch_docker_stats", AsyncMock(return_value={})),
+        patch(
+            "app.modules.server.application.commands.stop_server.provider_factory.get",
+            return_value=provider,
+        ),
+        patch(
+            "app.modules.server.application.reconciliation.provider_factory.get",
+            return_value=provider,
+        ),
+        patch(
+            "app.modules.server.infrastructure.providers.provider_factory.get",
+            return_value=provider,
+        ),
+    ):
+        result = await StopServerHandler(bus).handle(
+            StopServerCommand(server_id=sid, force=True, reason="user_force_stop")
+        )
+
+    assert result.success is True
+    assert result.data is not None and result.data["stop_confirmed"] is True
+    assert console_saw_exit == [True]
+    crashed_listener.handle.assert_not_awaited()
+    stopped_listener.handle.assert_awaited_once()
+    assert not await get_lifecycle_lease_manager().has_active_lease(sid)
+    async with database.session_factory() as session:
+        saved = await SQLServerRepository(session).get(ServerId(sid))
+        assert saved.status == ServerStatus.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_docker_cli_absent_does_not_crash_exit_check_or_runtime_reconciliation(
+    tmp_path: Path,
+) -> None:
+    from app.modules.server.application.reconciliation import check_container_exit
+    from app.modules.server.application.runtime_reconciliation import reconcile_server_runtime
+
+    sid = "no-docker-cli"
+    server = _make_server(
+        sid,
+        status=ServerStatus.RUNNING,
+        external_id="cid-no-docker",
+        start_time=100,
+        root_path=str(tmp_path),
+    )
+    async with database.session_factory() as session:
+        await SQLServerRepository(session).save(server)
+        await session.commit()
+
+    bus = EventBus()
+    provider = MagicMock(provider_type="docker")
+    provider.verify_process = AsyncMock(side_effect=FileNotFoundError("docker"))
+    provider.status = AsyncMock(side_effect=FileNotFoundError("docker"))
+
+    with (
+        patch(
+            "app.modules.server.application.reconciliation.provider_factory.get",
+            return_value=provider,
+        ),
+        patch(
+            "app.modules.server.application.runtime_reconciliation.provider_factory.get",
+            return_value=provider,
+        ),
+    ):
+        assert await check_container_exit(server, bus) is False
+        async with database.session_factory() as session:
+            repo = SQLServerRepository(session)
+            outcome = await reconcile_server_runtime(server, repo, bus)
+            assert outcome.repaired is False
+            saved = await repo.get(ServerId(sid))
+            assert saved.status == ServerStatus.RUNNING
+
+
 @pytest.mark.asyncio
 async def test_reconciliation_running_boot_ready_stays_confirmed() -> None:
     sid = "srv-running-ready-p0"
@@ -489,7 +789,9 @@ async def test_reconciliation_running_boot_ready_stays_confirmed() -> None:
     assert len(matched) == 1
     assert matched[0]["new_status"] == "running"
     assert matched[0]["action"] == "confirmed"
-    mock_start_sup.assert_not_called()
+    mock_start_sup.assert_called_once()
+    assert mock_start_sup.call_args.kwargs["watch_running"] is True
+    assert mock_start_sup.call_args.kwargs["server"].status == ServerStatus.RUNNING
 
 
 @pytest.mark.asyncio

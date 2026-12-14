@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 
+from app.core.event_bus import EventBus
 from app.core.identity import IDENTITY
 from app.modules.server.application.services.jar_service import server_dir_name
 from app.modules.server.domain.aggregate import Server, ServerStatus
+from app.modules.server.domain.diagnostics import RuntimeDiagnostics
 from app.modules.server.domain.repository import ServerRepository
 from app.modules.server.domain.value_objects import (
     build_server_handle,
@@ -117,7 +120,90 @@ STALE_STATUSES = {
 }
 
 
-async def reconcile_servers(repo: ServerRepository) -> list[dict]:
+async def save_reconciled(repo: ServerRepository, server: Server, bus: EventBus | None) -> None:
+    from app.modules.server.infrastructure.repository import SQLServerRepository
+
+    await repo.save(server)
+    if bus is not None:
+        if isinstance(repo, SQLServerRepository):
+            await repo.commit_events(server, bus)
+        else:
+            for event in server.collect_events():
+                await bus.publish(event)
+
+
+def watch_running_server(
+    server: Server, provider: ServerProvider, handle: ServerHandle, bus: EventBus | None
+) -> None:
+    from app.modules.server.application.supervisor import RuntimeSupervisor
+
+    current = RuntimeSupervisor.get_for(str(server.id))
+    if current and current.is_running:
+        return
+    RuntimeSupervisor.start_for(
+        server=server,
+        provider=provider,
+        handle=handle,
+        repo_get=sql_get_server,
+        repo_save=lambda updated: sql_save_server(updated, bus, expected_handle=handle),
+        watch_running=True,
+    )
+
+
+async def crash_from_runtime(
+    server: Server, provider: ServerProvider, handle: ServerHandle
+) -> None:
+    try:
+        async with asyncio.timeout(5):
+            diag = await provider.collect_diagnostics(handle)
+    except Exception:
+        logger.warning("Runtime diagnostics unavailable for %s", server.id)
+        diag = None
+    if not isinstance(diag, RuntimeDiagnostics):
+        diag = RuntimeDiagnostics()
+    if server.status == ServerStatus.STOPPING and diag.exit_code == 0 and not diag.oom_killed:
+        server.mark_stopped()
+        return
+    server.crash(
+        exit_code=diag.exit_code if diag.exit_code is not None else -1,
+        last_log_lines=diag.last_log_lines,
+        reason=diag.failure_reason or "Runtime process lost",
+        oom_killed=diag.oom_killed,
+        finished_at=diag.finished_at,
+    )
+
+
+async def check_container_exit(server: Server, event_bus: EventBus | None) -> bool:
+    """An empty stats sweep or stream EOF alone is never evidence of exit."""
+    if server.status not in (ServerStatus.RUNNING, ServerStatus.STARTING, ServerStatus.STOPPING):
+        return False
+    if server.runtime.provider != "docker" or not server.runtime.external_id:
+        return False
+    from app.modules.server.application.lifecycle_lock import get_lifecycle_lease_manager
+
+    if await get_lifecycle_lease_manager().has_active_lease(str(server.id)):
+        return False
+    handle = server.build_handle("docker")
+    provider = provider_factory.get("docker")
+    try:
+        async with asyncio.timeout(3):
+            status = await provider.status(handle)
+    except Exception:
+        return False
+    if status == ServerRuntimeStatus.RUNNING and server.status == ServerStatus.RUNNING:
+        watch_running_server(server, provider, handle, event_bus)
+    if status not in (ServerRuntimeStatus.STOPPED, ServerRuntimeStatus.EXITED_ERROR):
+        return False
+
+    stopping = server.status == ServerStatus.STOPPING
+    await crash_from_runtime(server, provider, handle)
+    await sql_save_server(server, event_bus, expected_handle=handle, stopping=stopping)
+    return True
+
+
+async def reconcile_servers(
+    repo: ServerRepository, *, event_bus: EventBus | None = None
+) -> list[dict]:
     results: list[dict] = []
     reconciled_running = 0
 
@@ -176,6 +262,16 @@ async def reconcile_servers(repo: ServerRepository) -> list[dict]:
                     status = ServerRuntimeStatus.ERROR
 
             old_status = server.status.value
+            if (
+                provider_type == "docker"
+                and server.status != ServerStatus.PROVISIONING
+                and status not in (
+                    ServerRuntimeStatus.RUNNING,
+                    ServerRuntimeStatus.STOPPED,
+                    ServerRuntimeStatus.EXITED_ERROR,
+                )
+            ):
+                continue
 
             if server.status == ServerStatus.PROVISIONING:
                 logger.info(
@@ -243,7 +339,8 @@ async def reconcile_servers(repo: ServerRepository) -> list[dict]:
                             external_id=server.runtime.external_id,
                             start_time=server.runtime.start_time,
                         )
-                        await repo.save(server)
+                        await save_reconciled(repo, server, event_bus)
+                        watch_running_server(server, provider, handle, event_bus)
                         results.append(
                             {
                                 "server_id": sid,
@@ -270,7 +367,9 @@ async def reconcile_servers(repo: ServerRepository) -> list[dict]:
                                     provider=provider,
                                     handle=handle,
                                     repo_get=lambda s_id: sql_get_server(s_id),
-                                    repo_save=lambda s: sql_save_server(s),
+                                    repo_save=lambda s, h=handle: sql_save_server(
+                                        s, event_bus, expected_handle=h
+                                    ),
                                     startup_timeout=startup_timeout,
                                 )
                             except Exception as exc:
@@ -294,13 +393,8 @@ async def reconcile_servers(repo: ServerRepository) -> list[dict]:
                         "Server %s was STARTING but no runtime — marking CRASHED",
                         label,
                     )
-                    server.crash(
-                        exit_code=-1,
-                        last_log_lines=[
-                            "Backend restart: server was in STARTING state but no runtime found",
-                        ],
-                    )
-                    await repo.save(server)
+                    await crash_from_runtime(server, provider, handle)
+                    await save_reconciled(repo, server, event_bus)
                     results.append(
                         {
                             "server_id": sid,
@@ -341,6 +435,7 @@ async def reconcile_servers(repo: ServerRepository) -> list[dict]:
                             )
                     if boot_ready:
                         logger.info("Server %s confirmed RUNNING during reconciliation", label)
+                        watch_running_server(server, provider, handle, event_bus)
                         results.append(
                             {
                                 "server_id": sid,
@@ -372,7 +467,9 @@ async def reconcile_servers(repo: ServerRepository) -> list[dict]:
                                     provider=provider,
                                     handle=handle,
                                     repo_get=lambda s_id: sql_get_server(s_id),
-                                    repo_save=lambda s: sql_save_server(s),
+                                    repo_save=lambda s, h=handle: sql_save_server(
+                                        s, event_bus, expected_handle=h
+                                    ),
                                     startup_timeout=startup_timeout,
                                 )
                             except Exception as exc:
@@ -396,13 +493,8 @@ async def reconcile_servers(repo: ServerRepository) -> list[dict]:
                         "Server %s was RUNNING but no runtime — marking CRASHED",
                         label,
                     )
-                    server.crash(
-                        exit_code=-1,
-                        last_log_lines=[
-                            "Backend restart: server was in RUNNING state but no runtime found",
-                        ],
-                    )
-                    await repo.save(server)
+                    await crash_from_runtime(server, provider, handle)
+                    await save_reconciled(repo, server, event_bus)
                     results.append(
                         {
                             "server_id": sid,
@@ -449,7 +541,8 @@ async def reconcile_servers(repo: ServerRepository) -> list[dict]:
                             external_id=server.runtime.external_id,
                             start_time=server.runtime.start_time,
                         )
-                        await repo.save(server)
+                        await save_reconciled(repo, server, event_bus)
+                        watch_running_server(server, provider, handle, event_bus)
                         results.append(
                             {
                                 "server_id": sid,
@@ -490,7 +583,9 @@ async def reconcile_servers(repo: ServerRepository) -> list[dict]:
                                     provider=provider,
                                     handle=handle,
                                     repo_get=lambda s_id: sql_get_server(s_id),
-                                    repo_save=lambda s: sql_save_server(s),
+                                    repo_save=lambda s, h=handle: sql_save_server(
+                                        s, event_bus, expected_handle=h
+                                    ),
                                     startup_timeout=startup_timeout,
                                 )
                             except Exception as exc:
@@ -512,14 +607,21 @@ async def reconcile_servers(repo: ServerRepository) -> list[dict]:
 
             elif server.status == ServerStatus.STOPPING:
                 has_handle = bool(server.runtime and server.runtime.external_id)
-                if status == ServerRuntimeStatus.STOPPED and has_handle:
+                if status == ServerRuntimeStatus.EXITED_ERROR and has_handle:
+                    await crash_from_runtime(server, provider, handle)
+                    await save_reconciled(repo, server, event_bus)
+                    results.append({
+                        "server_id": sid, "old_status": old_status,
+                        "new_status": server.status.value, "action": "repaired",
+                    })
+                elif status == ServerRuntimeStatus.STOPPED and has_handle:
                     logger.info(
                         "Server %s was STOPPING and confirmed STOPPED by provider"
                         " — marking STOPPED",
                         label,
                     )
                     server.mark_stopped()
-                    await repo.save(server)
+                    await save_reconciled(repo, server, event_bus)
                     results.append(
                         {
                             "server_id": sid,
@@ -555,7 +657,10 @@ async def reconcile_servers(repo: ServerRepository) -> list[dict]:
                                 provider=provider,
                                 handle=handle,
                                 repo_get=lambda s_id: sql_get_server(s_id),
-                                repo_save=lambda s: sql_save_server(s),
+                                repo_save=lambda s, h=handle: sql_save_server(
+                                    s, event_bus, expected_handle=h
+                                ),
+                                watch_running=True,
                                 startup_timeout=startup_timeout,
                             )
                         except Exception as exc:
@@ -620,12 +725,23 @@ async def sql_get_server(sid: ServerId) -> Server:
         return await repo.get(sid)
 
 
-async def sql_save_server(server: Server) -> None:
-    from app.core.persistence.db import database
+async def sql_save_server(
+    server: Server,
+    event_bus: EventBus | None = None,
+    *,
+    expected_handle: ServerHandle | None = None,
+    stopping: bool = False,
+) -> None:
+    from app.core.persistence.unit_of_work import UnitOfWork
     from app.modules.server.infrastructure.repository import SQLServerRepository
 
-    async with database.session_factory() as session:
-        repo = SQLServerRepository(session)
+    async with UnitOfWork(event_bus) as uow:
+        repo = SQLServerRepository(uow.session)
+        if expected_handle and not await repo.claim_exit(
+            expected_handle, server.status, stopping=stopping
+        ):
+            return
         await repo.save(server)
-        await session.commit()
+        for event in server.collect_events():
+            uow.add_event(event)
 

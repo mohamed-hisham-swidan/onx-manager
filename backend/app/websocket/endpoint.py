@@ -107,7 +107,7 @@ def init_websocket(event_bus: EventBus) -> None:
 
     from app.modules.server.infrastructure.console_stream import ConsoleStreamManager
 
-    _console_stream_manager = ConsoleStreamManager(broadcast_channel_lines)
+    _console_stream_manager = ConsoleStreamManager(broadcast_channel_lines, event_bus=event_bus)
     _registry.add_subscription_listener(_console_stream_manager.on_subscription_change)
 
 

@@ -23,7 +23,7 @@ from app.core.config import (
     local_panel_ingress_target,
     panel_ingress_target,
 )
-from app.core.event_bus import EventBus
+from app.core.event_bus import DomainEvent, EventBus, EventHandler
 from app.core.exceptions import ConflictError, InvalidValueError, NotFoundError, ValidationError
 from app.core.idempotency import IdempotencyKey
 from app.core.identity import IDENTITY
@@ -1064,13 +1064,42 @@ async def teardown_server_routes(server_id: str, *, event_bus: EventBus | None =
             )
 
 
-async def teardown_branch_exposure(server_id: str, branch_name: str) -> None:
+class DeferCrashedExposure(EventHandler):
+    async def handle(self, event: DomainEvent) -> None:
+        from app.modules.server.domain.events import ServerCrashedEvent
+
+        if not isinstance(event, ServerCrashedEvent):
+            return
+        sid = event.server_id
+        async with _server_route_lock(sid):
+            async with UnitOfWork() as uow:
+                repo = SQLServerExposureRepository(uow.session)
+                exposure = await repo.get(sid, branch_name="main")
+                if not exposure or exposure.desired_state != DesiredState.ENABLED:
+                    return
+                server = await SQLServerRepository(uow.session).get(ServerId(sid))
+                if server.status.value != "crashed":
+                    return
+                if exposure.method == ExposureMethod.PLAYIT:
+                    # Retain the owned allocation and public address across restarts.
+                    _invalidate_route(exposure)
+                    for target in exposure.targets:
+                        target.mark_pending_start(_pending_start_message("main"))
+                    _fold_aggregate(exposure)
+                    await repo.save(exposure)
+                    return
+            await _disable_server_route(sid, "main", event_bus=None, defer=True)
+
+
+async def teardown_branch_exposure(
+    server_id: str, branch_name: str, *, event_bus: EventBus | None = None
+) -> None:
     """Retire the selected branch's route without altering sibling runtime binds."""
     branch = (branch_name or "main").strip() or "main"
     if branch != "main":
         async with _server_route_lock(server_id):
             route = await _disable_server_route(
-                server_id, branch, event_bus=None, defer=True
+                server_id, branch, event_bus=event_bus, defer=True
             )
             _require_routes_detached(route)
 

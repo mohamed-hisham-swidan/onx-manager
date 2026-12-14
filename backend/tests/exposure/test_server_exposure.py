@@ -523,6 +523,60 @@ class TestExposureApiAndGrants:
 
 class TestDerivedStateAndSecurityRegressions:
     @pytest.mark.parametrize(
+        "method",
+        [ExposureMethod.PLAYIT, ExposureMethod.CLOUDFLARE_TCP, ExposureMethod.PORT_FORWARD],
+    )
+    async def test_main_crash_defers_owned_route(self, method, tmp_path: Path) -> None:
+        from app.modules.server.domain.events import ServerCrashedEvent
+        from app.modules.shared.value_objects import ServerId
+
+        sid = "offline-main"
+        await seed_server(sid, "Offline", tmp_path, status="crashed")
+        route = ServerExposure(
+            server_id=sid, id="route", method=method, desired_state=DesiredState.ENABLED
+        )
+        route._targets.append(
+            ServerExposureTarget(
+                id="java",
+                exposure_id="route",
+                local_port=25565,
+                status=ExposureStatus.ACTIVE,
+                public_address="host.example:25565",
+                playit_tunnel_id="owned" if method == ExposureMethod.PLAYIT else None,
+            )
+        )
+        _fold_aggregate(route)
+        async with UnitOfWork() as uow:
+            await SQLServerExposureRepository(uow.session).save(route)
+        connector = _FakeServerSupervisor()
+        with (
+            patch.object(
+                exposure_commands, "get_server_cloudflared_supervisor", return_value=connector
+            ),
+            patch.object(
+                exposure_commands, "_detach_target", AsyncMock(return_value=True)
+            ) as detach,
+            patch.object(exposure_commands, "_stop_playit_supervisor_if_idle", AsyncMock()),
+            patch.object(exposure_commands, "_delete_owned_playit_route", AsyncMock()) as delete,
+        ):
+            await exposure_commands.DeferCrashedExposure().handle(
+                ServerCrashedEvent(ServerId(sid), 137)
+            )
+        delete.assert_not_called()
+        async with UnitOfWork() as uow:
+            saved = await SQLServerExposureRepository(uow.session).get(sid, branch_name="main")
+        assert saved.desired_state == DesiredState.ENABLED
+        assert saved.aggregate_status == ExposureStatus.PENDING_START
+        if method == ExposureMethod.PLAYIT:
+            detach.assert_not_called()
+            assert saved.targets[0].playit_tunnel_id == "owned"
+            assert saved.targets[0].public_address == "host.example:25565"
+        elif method == ExposureMethod.CLOUDFLARE_TCP:
+            assert connector.stops == 1
+        else:
+            detach.assert_awaited_once()
+
+    @pytest.mark.parametrize(
         "desired_state,target_statuses,expected",
         [
             (DesiredState.DISABLED, [ExposureStatus.ACTIVE], ExposureStatus.DISABLED),
